@@ -6,5 +6,6 @@ mod delim;
 mod expressions;
 mod joins;
 mod operators;
+mod set_operations;
 mod unnest;
 mod variant;

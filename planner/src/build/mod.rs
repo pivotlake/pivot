@@ -34,7 +34,7 @@ use crate::operator::{
     Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan,
     Distinct, DropTable, DummyScan, Error as OperatorError, Explain, Filter, Input, Insert, Join,
     JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable, TableFunctionScan,
-    TopN, TransactionStatement, Unnest, Values, Window,
+    TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
 };
 use crate::plan::{self, PlanNode};
 use crate::types::{Type, physical_arrow_type, type_from_logical};
@@ -250,6 +250,15 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
             Operator::CteScan(ctx.create_cte_scan(cte_ref.cte_index()?)?)
         }
         DuckOperator::DelimGet(get) => Operator::CteScan(build_delim_get_scan(get, ctx)?),
+        DuckOperator::Union => {
+            // DuckDB's filter pushdown drops a union input it proved empty,
+            // which can leave a single input: that input is then the whole
+            // result, and the union has nothing to concatenate.
+            if inputs.len() == 1 {
+                return Ok(inputs.pop().expect("one input was just counted"));
+            }
+            Operator::UnionAll(UnionAll::from_inputs(&inputs)?)
+        }
         // A delim join is walked above, before its children.
         DuckOperator::DelimJoin(_) => {
             unreachable!("a delim join walks its own children")

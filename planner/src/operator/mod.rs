@@ -38,6 +38,7 @@ mod set_variable;
 mod table_function;
 mod top_n;
 mod transaction;
+mod union_all;
 mod unnest;
 mod values;
 mod window;
@@ -67,6 +68,7 @@ pub use table_function::{TableFunction, TableFunctionScan, TableFunctionSignatur
 pub(crate) use table_function::{built_in_table_function, built_in_table_function_defs};
 pub use top_n::TopN;
 pub use transaction::TransactionStatement;
+pub use union_all::UnionAll;
 pub use unnest::{Unnest, UnnestedList};
 pub use values::Values;
 pub use window::{Window, WindowFunction, WindowRowLimit};
@@ -150,6 +152,8 @@ pub enum Operator {
     Unnest(Unnest),
     /// Window functions sharing one `OVER` clause (see [`Window`]).
     Window(Window),
+    /// The rows of every input, concatenated (see [`UnionAll`]).
+    UnionAll(UnionAll),
 }
 
 impl Operator {
@@ -230,6 +234,9 @@ impl Operator {
                 types.extend(window.function_types(&inputs[0])?);
                 Ok(types)
             }
+            // A union's inputs all emit the same columns, so any one of them
+            // speaks for the output.
+            Operator::UnionAll(_) => Ok(inputs[0].clone()),
             // Statements, not queries: no result columns.
             Operator::CreateTable(_)
             | Operator::CreateSchema(_)
@@ -337,6 +344,10 @@ impl Operator {
                 nullable.extend(window.function_nullability());
                 nullable
             }
+            // A union column holds a NULL wherever any input can put one.
+            Operator::UnionAll(_) => (0..inputs[0].len())
+                .map(|column| inputs.iter().any(|input| input[column]))
+                .collect(),
             Operator::CreateTable(_)
             | Operator::CreateSchema(_)
             | Operator::DropTable(_)
@@ -386,6 +397,7 @@ impl fmt::Display for Operator {
             Operator::Distinct(d) => write!(f, "{d}"),
             Operator::Unnest(u) => write!(f, "{u}"),
             Operator::Window(w) => write!(f, "{w}"),
+            Operator::UnionAll(u) => write!(f, "{u}"),
         }
     }
 }

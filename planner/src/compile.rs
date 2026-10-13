@@ -348,6 +348,7 @@ impl PlanNode {
             crate::Operator::Window(o) => {
                 o.compile(inputs.remove(0), &self.inputs[0].output_types()?)
             }
+            crate::Operator::UnionAll(o) => o.compile(inputs, self.output_nullability()),
             crate::Operator::Materialize(o) => o.compile(inputs.remove(0)),
             crate::Operator::CreateTable(o) => {
                 if !inputs.is_empty() {
