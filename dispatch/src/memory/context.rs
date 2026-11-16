@@ -525,43 +525,22 @@ impl MemoryContext {
                 );
             }
 
-            // One round: a step of one hand for each family with a slot to
-            // give. A hand can only take a slot its cache owns and no reader
-            // holds. The counts of those are shared with peer workers, so a
-            // slot may be bound or let go of between reading them and
-            // sweeping. Passing over a member that has none is still safe: at
-            // worst such a slot waits until the next time round to be found.
-            let mut moved_a_hand = false;
-            for family in self.caches.families() {
-                let Some(cache) = family.choose_member_to_evict(
-                    |member| self.clock.count_owned_in_region(member, self.node),
-                    |member| self.clock.count_unpinned_in_region(member, self.node) > 0,
-                    sweeps_given_up,
-                ) else {
+            match self.sweep_caches_of_node_once(self.node, sweeps_given_up) {
+                CacheSweepRound::Reclaimed(write_buffer) => return write_buffer,
+                CacheSweepRound::Swept { aged_slots } => aged_this_revolution += aged_slots,
+                CacheSweepRound::NothingToSweep => {
+                    // Whatever is cached in this region is held by readers, so
+                    // the caches have nothing to give back and only the
+                    // operators can.
+                    if let Some(buffer) = self.evict_from_dataflow_operators() {
+                        return buffer;
+                    }
+                    if self.has_spill_writes_in_flight() {
+                        self.wait_for_a_spill_write_to_land();
+                        iterations = 0;
+                    }
                     continue;
-                };
-                moved_a_hand = true;
-                let step = self.clock.sweep(cache, self.node);
-                if let Sweep::Candidate(slot) = step
-                    && let Some(write_buffer) = self.caches.reclaim(cache, slot)
-                {
-                    return write_buffer;
                 }
-                if step == Sweep::Aged {
-                    aged_this_revolution += 1;
-                }
-            }
-            if !moved_a_hand {
-                // Whatever is cached in this region is held by readers, so the
-                // caches have nothing to give back and only the operators can.
-                if let Some(buffer) = self.evict_from_dataflow_operators() {
-                    return buffer;
-                }
-                if self.has_spill_writes_in_flight() {
-                    self.wait_for_a_spill_write_to_land();
-                    iterations = 0;
-                }
-                continue;
             }
 
             rounds_without_a_slot += 1;
@@ -583,6 +562,118 @@ impl MemoryContext {
                 aged_this_revolution = 0;
             }
         }
+    }
+
+    /// One round of cache sweeping in `node`'s region: a step of one hand for
+    /// each family with a slot to give there.
+    ///
+    /// A hand can only take a slot its cache owns and no reader holds. The
+    /// counts of those are shared with peer workers, so a slot may be bound
+    /// or let go of between reading them and sweeping. Passing over a member
+    /// that has none is still safe: at worst such a slot waits until the
+    /// next time round to be found.
+    ///
+    /// The hands, the counts and the caches are shared by every worker, so
+    /// the region may be another node's.
+    ///
+    /// Always inlined: the eviction loop runs one round per iteration, and a
+    /// round is a few atomic reads and one step of a hand, so a call for
+    /// each would be a visible part of it.
+    #[inline(always)]
+    fn sweep_caches_of_node_once(&self, node: usize, sweeps_given_up: usize) -> CacheSweepRound {
+        let mut moved_a_hand = false;
+        let mut aged_slots = 0;
+        for family in self.caches.families() {
+            let Some(cache) = family.choose_member_to_evict(
+                |member| self.clock.count_owned_in_region(member, node),
+                |member| self.clock.count_unpinned_in_region(member, node) > 0,
+                sweeps_given_up,
+            ) else {
+                continue;
+            };
+            moved_a_hand = true;
+            let step = self.clock.sweep(cache, node);
+            if let Sweep::Candidate(slot) = step
+                && let Some(write_buffer) = self.caches.reclaim(cache, slot)
+            {
+                return CacheSweepRound::Reclaimed(write_buffer);
+            }
+            if step == Sweep::Aged {
+                aged_slots += 1;
+            }
+        }
+        if moved_a_hand {
+            CacheSweepRound::Swept { aged_slots }
+        } else {
+            CacheSweepRound::NothingToSweep
+        }
+    }
+
+    /// Takes a buffer of `node`, a node other than this worker's, for a
+    /// worker that has to write into that node's memory. `None` when the
+    /// node has no buffer to give, and the caller then has to write to its
+    /// own node.
+    ///
+    /// The buffer comes from the free pools of that node's workers, or, when
+    /// those are empty, from that node's caches: a server that has been
+    /// reading for a while keeps its ring full of cached data, so an empty
+    /// free pool is the usual state and not a sign that the node is full.
+    ///
+    /// The caches are swept for as long as a hand needs to reach any slot it
+    /// can take: one revolution of the node's region per life a slot can
+    /// hold, plus the one that finds it at zero. Unlike
+    /// [`evict`](Self::evict) this gives up after that, and asks neither the
+    /// operators of that node's workers for memory nor waits for their spill
+    /// writes, which only those workers can do.
+    ///
+    /// The workers of `node` are not told that a buffer of theirs was taken.
+    /// They count the node's reclaimable slots when they next take a buffer
+    /// themselves (see [`is_pressure_check_due`](Self::is_pressure_check_due)).
+    pub fn try_get_write_buffer_of_node(
+        &self,
+        node: usize,
+        prefer_zeroed: bool,
+    ) -> Option<WriteBuffer> {
+        debug_assert_ne!(
+            node, self.node,
+            "get_write_buffer takes this node's buffers"
+        );
+        let (first, second) = if prefer_zeroed {
+            (&self.zeroed_pool, &self.dirty_pool)
+        } else {
+            (&self.dirty_pool, &self.zeroed_pool)
+        };
+        // Held out of the pools during the loop so the retry pops a different
+        // index, and handed back to them when this returns.
+        let mut contended = ContendedIndices::new(self);
+        while let Some(idx) = first
+            .pop_from_node(node)
+            .or_else(|| second.pop_from_node(node))
+        {
+            debug_assert_eq!(
+                self.clock.owner(idx),
+                None,
+                "pooled slot {idx} still owned by a cache",
+            );
+            match self.ring.try_write(idx) {
+                Some(buffer) => return Some(buffer),
+                None => contended.set_aside(idx),
+            }
+        }
+        if let Some(buffer) = contended.pop_writable() {
+            return Some(buffer);
+        }
+        contended.release();
+
+        let rounds = (self.clock.max_lives() as usize + 1) * self.layout.node_slots(node).len();
+        for _ in 0..rounds {
+            match self.sweep_caches_of_node_once(node, 0) {
+                CacheSweepRound::Reclaimed(write_buffer) => return Some(write_buffer),
+                CacheSweepRound::Swept { .. } => {}
+                CacheSweepRound::NothingToSweep => return None,
+            }
+        }
+        None
     }
 
     /// How many slots this worker's operators should spill now: this worker's
@@ -803,6 +894,18 @@ impl MemoryContext {
     }
 }
 
+/// What one round of cache sweeping in a node's region came to (see
+/// [`MemoryContext::sweep_caches_of_node_once`]).
+enum CacheSweepRound {
+    /// A cache gave this slot back.
+    Reclaimed(WriteBuffer),
+    /// Hands moved without a slot being given back. `aged_slots` of the
+    /// slots they passed spent a life.
+    Swept { aged_slots: u64 },
+    /// No cache has a slot in the region that no reader holds.
+    NothingToSweep,
+}
+
 /// Free-pool indices set aside because their ring slot was transiently locked
 /// (e.g. an evictor probing the slot before backing off). The contender never
 /// re-pools an index it did not pop, so the popper must return every set-aside
@@ -872,6 +975,31 @@ pub fn init_test_free_pool(dirty_count: usize) {
     }
 }
 
+/// Install a fresh [`MemoryContext`] on the calling test thread for worker 0
+/// of a machine with two NUMA nodes, one worker and `slots_per_node` ring
+/// slots on each, with every pool empty. Node 0 holds the slots below
+/// `slots_per_node` and node 1 the rest.
+#[cfg(test)]
+pub(crate) fn init_two_node_test_free_pool(slots_per_node: usize) {
+    WORKER_IDX.set(0);
+    crate::worker::NUM_WORKERS.set(2);
+    crate::waker::install_test_worker_waker();
+    let topology = crate::numa::Topology {
+        workers_per_node: 1,
+        node_count: 2,
+    };
+    let mut factories =
+        MemoryContextFactory::create_for_layout(RingLayout::new(topology, slots_per_node));
+    // Building a context waits until every worker has built one.
+    let other_nodes_factory = factories.pop().unwrap();
+    let other_nodes_worker = std::thread::spawn(move || {
+        WORKER_IDX.set(1);
+        drop(other_nodes_factory.create_memory_ctx());
+    });
+    init_memory_context(factories.pop().unwrap().create_memory_ctx());
+    other_nodes_worker.join().unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     //! Tests for [`MemoryContext`] - the zeroed/dirty pair, fallback rules,
@@ -905,6 +1033,41 @@ mod tests {
         assert_eq!(evicted.slot_idx, held_slot);
         assert_eq!(*log.borrow(), ["group"]);
         memory_ctx().unregister_dataflow_evictors(7);
+    }
+
+    #[test]
+    fn a_free_buffer_of_another_node_is_taken_when_that_node_is_named() {
+        init_two_node_test_free_pool(4);
+        memory_ctx().push_free_idx(1, false);
+        memory_ctx().push_free_idx(6, false);
+
+        let taken = memory_ctx().try_get_write_buffer_of_node(1, false);
+
+        assert_eq!(taken.map(|buffer| buffer.slot_idx), Some(6));
+    }
+
+    #[test]
+    fn a_cached_buffer_of_another_node_is_taken_when_that_node_has_none_free() {
+        init_two_node_test_free_pool(4);
+        memory_ctx().push_free_idx(6, false);
+        let cached = memory_ctx().try_get_write_buffer_of_node(1, false).unwrap();
+        let decompressed = memory_ctx().page_caches().decompressed.id();
+        memory_ctx().clock().bind(cached.slot_idx, decompressed);
+        drop(ReadBuffer::from(cached));
+
+        let taken = memory_ctx().try_get_write_buffer_of_node(1, false);
+
+        assert_eq!(taken.map(|buffer| buffer.slot_idx), Some(6));
+    }
+
+    #[test]
+    fn no_buffer_of_another_node_is_taken_when_that_node_has_none_to_give() {
+        init_two_node_test_free_pool(4);
+        memory_ctx().push_free_idx(1, false);
+
+        let taken = memory_ctx().try_get_write_buffer_of_node(1, false);
+
+        assert!(taken.is_none());
     }
 
     #[test]
