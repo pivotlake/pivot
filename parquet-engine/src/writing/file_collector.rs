@@ -369,6 +369,7 @@ impl FileCollector {
             local_outputs: (0..self.topology.node_count)
                 .map(|_| OnceLock::new())
                 .collect(),
+            workers_per_node: self.topology.workers_per_node,
             nodes_remaining: participating_nodes.into(),
         });
         for (node_id, runs) in pending_file.runs_by_node.into_iter().enumerate() {

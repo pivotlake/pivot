@@ -102,6 +102,9 @@ pub(crate) struct FileMergeContext {
     pub(crate) order_by: Arc<[OrderBy]>,
     pub(crate) row_count: usize,
     pub(crate) local_outputs: Box<[OnceLock<MergedOutput>]>,
+    /// How many workers each NUMA node has, which decides how many merge
+    /// tasks a merge of the file's runs is divided into.
+    pub(crate) workers_per_node: usize,
     pub(crate) nodes_remaining: AtomicUsize,
 }
 

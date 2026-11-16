@@ -36,6 +36,7 @@ impl Unary<FileOrderInput, LocalMergeJob> for LocalMergePlanner {
             request.context.order_by.clone(),
             request.runs,
             request.context.local_outputs.len(),
+            request.context.workers_per_node,
         )?;
         match plan {
             KWayMergePlan::Empty => sender.send(LocalMergeJob::Identity {
@@ -147,6 +148,7 @@ impl Unary<LocalMergeResult, GlobalMergeJob> for GlobalMergePlanner {
             context.order_by.clone(),
             node_runs,
             context.local_outputs.len(),
+            context.workers_per_node * context.local_outputs.len(),
         )?;
         match plan {
             KWayMergePlan::Empty => unreachable!("a completed file has at least one row"),
@@ -252,6 +254,7 @@ mod tests {
             order_by: Arc::from([OrderBy::new(0, false, true)]),
             row_count: 8,
             local_outputs: (0..2).map(|_| OnceLock::new()).collect(),
+            workers_per_node: 1,
             nodes_remaining: 2.into(),
         });
         let inputs = [

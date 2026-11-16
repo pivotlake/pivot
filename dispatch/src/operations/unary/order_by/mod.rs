@@ -1,10 +1,18 @@
 //! Parallel ORDER BY over a complete input stream.
 //!
-//! This operator is a pipeline breaker. Each worker sorts incoming record
-//! batches and joins adjacent batches that already form one ordered run. Once
+//! This operator is a pipeline breaker. Each worker sorts the record batches
+//! it receives into runs, several batches to a run, and passes batches that
+//! already arrive in key order on as they are. Once
 //! input ends, workers on each NUMA node merge their runs locally. A second
 //! k-way merge combines the node results. On a single-node machine that second
 //! level is an identity operation and copies no rows.
+//!
+//! A node's merge is divided among its merge tasks by key range. With many
+//! runs, the boundaries between those ranges come from a sample of the runs:
+//! every worker samples each run while it makes it and sorts its own sampled
+//! rows when its input ends, the node's workers then merge those sorted
+//! samples, and the boundaries are read off the result (see
+//! [`KWayMergePlan::try_new_from_sorted_sample`]).
 //!
 //! Merge tasks compare only key rows to construct a gather order, then apply
 //! that order to every column through [`crate::arrays::take_chunked`].
@@ -13,19 +21,21 @@
 mod batch_sort;
 mod k_way_merge;
 mod keys;
+mod run_sample;
 
 pub use k_way_merge::{KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput};
 
 use crate::api::BuildContext;
 use crate::operations::{Built, BuiltUnary};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use crossbeam_deque::{Injector, Steal};
 
+use crate::RECORD_BATCH_SIZE;
 use crate::Topology;
-use crate::arrays::take;
+use crate::arrays::take_chunked;
 use crate::gather_barrier::GatherBarrier;
 use crate::memory::SlabAllocator;
 use crate::operations::channels::{NodeIdOutput, Sender};
@@ -40,8 +50,9 @@ use crate::operations::unary::{
 };
 use crate::waker::waker_set;
 
-use batch_sort::{batch_arrives_sorted, sorted_row_indices};
-use keys::{KeyOrdering, RunRow, SelectedKeyOrdering, select_key_ordering, with_key_ordering};
+use batch_sort::sort_chunked_row_positions;
+use keys::{KeyOrdering, KeyedRow, Packed, PackedKeyPrefix, RunRow};
+use run_sample::RunSampler;
 
 /// Returns a valid row order for one batch. The identity order is returned
 /// when the batch already satisfies `order_by`.
@@ -49,40 +60,193 @@ pub fn batch_sort_indices(
     order_by: &[OrderBy],
     batch: &RecordBatch,
 ) -> Result<Vec<u32>, arrow_schema::ArrowError> {
-    let batches = std::slice::from_ref(batch);
-    let selected = select_key_ordering(order_by, batches, batches)?;
-    Ok(with_key_ordering!(selected, |ordering| {
-        if batch_arrives_sorted(&mut ordering, batch.num_rows()) {
-            (0..batch.num_rows() as u32).collect()
+    let mut sorter = ChunkedRowSorter::try_new(order_by, std::slice::from_ref(batch))?;
+    if sorter.ordering.chunk_arrives_sorted(batch.num_rows()) {
+        return Ok((0..batch.num_rows() as u32).collect());
+    }
+    let mut positions: Vec<(u32, u32)> = (0..batch.num_rows() as u32).map(|row| (0, row)).collect();
+    sorter.sort(&mut positions);
+    Ok(positions.into_iter().map(|(_, row)| row).collect())
+}
+
+/// Sorts row positions that are spread over several batches.
+///
+/// The sorter is bound to the batches once and can then sort any number of
+/// position lists over them, so a caller that sorts several subsets of the
+/// same batches reads the key columns' buffers once. No row data moves: a
+/// caller gathers the rows once, in the final order.
+pub struct ChunkedRowSorter<'chunks> {
+    ordering: KeyOrdering<'chunks>,
+    /// Packs the key's leading columns next to each row's position, when
+    /// they can be (see [`PackedKeyPrefix`]). The sort then compares those
+    /// packed keys and reads the key columns once per row.
+    packed_key_prefix: Option<PackedKeyPrefix<'chunks>>,
+    /// Scratch space reused from sort to sort.
+    keyed_rows: KeyedRowsByKeyWidth,
+}
+
+/// The entries a sort moves around, kept from sort to sort so their memory
+/// is reused. There is one list per key width: every sort uses the narrowest
+/// key that holds the columns it packs, and that can differ from one sort to
+/// the next when a string column is packed. A width that no sort used holds
+/// no memory.
+#[derive(Default)]
+struct KeyedRowsByKeyWidth {
+    bits32: Vec<KeyedRow<u32>>,
+    bits64: Vec<KeyedRow<Packed<1>>>,
+    bits128: Vec<KeyedRow<Packed<2>>>,
+    bits192: Vec<KeyedRow<Packed<3>>>,
+    bits256: Vec<KeyedRow<Packed<4>>>,
+}
+
+impl<'chunks> ChunkedRowSorter<'chunks> {
+    pub fn try_new<Batch: std::borrow::Borrow<RecordBatch>>(
+        order_by: &[OrderBy],
+        chunks: &'chunks [Batch],
+    ) -> Result<Self, arrow_schema::ArrowError> {
+        Ok(Self {
+            ordering: KeyOrdering::try_new(order_by, chunks, chunks)?,
+            packed_key_prefix: PackedKeyPrefix::try_new(order_by, chunks),
+            keyed_rows: KeyedRowsByKeyWidth::default(),
+        })
+    }
+
+    /// Sorts all the rows of `batches` into one run, written to the
+    /// allocator's memory in batches of [`RECORD_BATCH_SIZE`] rows. The
+    /// batches must have the same columns.
+    ///
+    /// With `batches_are_in_key_order`, the rows of each batch are already
+    /// in key order, and the sort merges the batches.
+    pub(crate) fn sort_batches_into_run(
+        order_by: &[OrderBy],
+        batches: &[RecordBatch],
+        batches_are_in_key_order: bool,
+        allocator: &mut SlabAllocator,
+    ) -> Result<Vec<RecordBatch>, arrow_schema::ArrowError> {
+        let mut positions: Vec<(u32, u32)> = batches
+            .iter()
+            .enumerate()
+            .flat_map(|(batch_index, batch)| {
+                (0..batch.num_rows() as u32).map(move |row| (batch_index as u32, row))
+            })
+            .collect();
+        let mut sorter = ChunkedRowSorter::try_new(order_by, batches)?;
+        if batches_are_in_key_order {
+            let batch_rows: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+            sorter.merge_sorted_runs(&mut positions, &batch_rows);
         } else {
-            sorted_row_indices(&mut ordering, batch.num_rows())
+            sorter.sort(&mut positions);
         }
-    }))
+
+        let schema = batches[0].schema();
+        // The batches' columns regrouped per column, which is how a gather
+        // across batches reads them.
+        let batches_of_column: Vec<Vec<&ArrayRef>> = (0..schema.fields().len())
+            .map(|column| batches.iter().map(|batch| batch.column(column)).collect())
+            .collect();
+        positions
+            .chunks(RECORD_BATCH_SIZE)
+            .map(|chunk_positions| {
+                let columns = batches_of_column
+                    .iter()
+                    .map(|column_batches| take_chunked(allocator, column_batches, chunk_positions))
+                    .collect::<Result<Vec<ArrayRef>, _>>()?;
+                RecordBatch::try_new(schema.clone(), columns)
+            })
+            .collect()
+    }
+
+    /// Reorders `rows`, each a `(chunk, row)` pair naming a row of the
+    /// sorter's batches, from lowest key to highest.
+    pub fn sort(&mut self, rows: &mut [(u32, u32)]) {
+        self.sort_rows(rows, None)
+    }
+
+    /// Reorders `rows` like [`sort`](Self::sort), for rows that are a
+    /// sequence of stretches of `run_lengths` rows, each already in key
+    /// order. Merging the stretches takes fewer comparisons than sorting
+    /// from scratch, and rows with equal keys stay in the order they were
+    /// given.
+    pub fn merge_sorted_runs(&mut self, rows: &mut [(u32, u32)], run_lengths: &[usize]) {
+        self.sort_rows(rows, Some(run_lengths))
+    }
+
+    fn sort_rows(&mut self, rows: &mut [(u32, u32)], sorted_run_lengths: Option<&[usize]>) {
+        let Some(packed_key_prefix) = &self.packed_key_prefix else {
+            sort_chunked_row_positions(&self.ordering, rows, sorted_run_lengths.is_some());
+            return;
+        };
+        let column_bits = packed_key_prefix.plan_column_bits(rows);
+        let ordering = &self.ordering;
+        let keyed_rows = &mut self.keyed_rows;
+        macro_rules! sort_with_keys_in {
+            ($scratch:expr) => {
+                KeyedRow::sort_positions(
+                    $scratch,
+                    packed_key_prefix,
+                    &column_bits,
+                    ordering,
+                    rows,
+                    sorted_run_lengths,
+                )
+            };
+        }
+        // One arm per key width, so the sort is compiled for each.
+        match column_bits.iter().sum::<u32>() {
+            0..=32 => sort_with_keys_in!(&mut keyed_rows.bits32),
+            33..=64 => sort_with_keys_in!(&mut keyed_rows.bits64),
+            65..=128 => sort_with_keys_in!(&mut keyed_rows.bits128),
+            129..=192 => sort_with_keys_in!(&mut keyed_rows.bits192),
+            _ => sort_with_keys_in!(&mut keyed_rows.bits256),
+        }
+    }
+}
+
+/// Compares rows of one set of batches with rows of another by a sort key.
+///
+/// The comparer is bound to both sets once and can then compare any number
+/// of row pairs, so the key columns' buffers are read once.
+pub struct RowComparer<'chunks> {
+    ordering: KeyOrdering<'chunks>,
+}
+
+impl<'chunks> RowComparer<'chunks> {
+    pub fn try_new(
+        order_by: &[OrderBy],
+        left_chunks: &'chunks [RecordBatch],
+        right_chunks: &'chunks [RecordBatch],
+    ) -> Result<Self, arrow_schema::ArrowError> {
+        Ok(Self {
+            ordering: KeyOrdering::try_new(order_by, left_chunks, right_chunks)?,
+        })
+    }
+
+    /// How row `left`, a `(chunk, row)` position in the left batches, orders
+    /// against row `right` of the right batches.
+    #[inline(always)]
+    pub fn compare(&self, left: (usize, usize), right: (usize, usize)) -> std::cmp::Ordering {
+        let left = RunRow {
+            chunk: left.0,
+            row: left.1,
+        };
+        let right = RunRow {
+            chunk: right.0,
+            row: right.1,
+        };
+        self.ordering.compare(left, right)
+    }
 }
 
 /// A maximal stretch of rows already in key order, held as the batch-sized
 /// chunks in which it arrived.
 pub(crate) struct SortedRun {
     chunks: Vec<RecordBatch>,
+    /// Samples the chunks as they join the run. It also holds the number
+    /// the run is sampled under.
+    sampler: RunSampler,
 }
 
 impl SortedRun {
-    fn from_chunks(chunks: Vec<RecordBatch>) -> Self {
-        Self { chunks }
-    }
-
-    fn starting_with(chunk: RecordBatch) -> Self {
-        Self::from_chunks(vec![chunk])
-    }
-
-    fn extend_with(&mut self, chunk: RecordBatch) {
-        self.chunks.push(chunk);
-    }
-
-    fn into_chunks(self) -> Vec<RecordBatch> {
-        self.chunks
-    }
-
     fn last_chunk(&self) -> &RecordBatch {
         self.chunks.last().expect("a run is never empty")
     }
@@ -91,6 +255,9 @@ impl SortedRun {
 /// Runs and ownership context produced by one worker during the consume phase.
 pub(crate) struct WorkerRuns {
     runs: Vec<SortedRun>,
+    /// The rows the worker sampled of its runs, sorted into runs of their
+    /// own (see [`RunSampler`]).
+    sample_runs: Vec<Vec<RecordBatch>>,
     node_id: usize,
     local_worker_id: usize,
     allocator: Option<SlabAllocator>,
@@ -109,7 +276,12 @@ impl NormalizationBatches for WorkerRuns {
 /// Coordination shared by every worker participating in one ORDER BY.
 struct SharedMergeState {
     order_by: Arc<[OrderBy]>,
+    /// The sort key of the rows the workers sample of their runs.
+    sample_order_by: Arc<[OrderBy]>,
     topology: Topology,
+    /// Each node's runs while the node's workers merge the sample of them.
+    /// Only a node with enough runs to need the sample puts its runs here.
+    runs_awaiting_sample: Box<[Mutex<Option<SampledRuns>>]>,
     node_gathers: Box<[GatherBarrier<WorkerRuns>]>,
     node_outputs: Box<[OnceLock<MergedOutput>]>,
     nodes_remaining: AtomicUsize,
@@ -119,8 +291,17 @@ struct SharedMergeState {
     output_claimed: AtomicBool,
 }
 
+/// A node's runs, with the number each was sampled under.
+struct SampledRuns {
+    runs: Vec<MergeRun>,
+    run_numbers: Vec<u32>,
+}
+
 #[derive(Clone, Copy)]
 enum MergeLevel {
+    /// The merge of the rows a node's workers sampled of their runs, which
+    /// comes before the node's merge of the runs themselves.
+    LocalSample(usize),
     Local(usize),
     Global,
 }
@@ -142,12 +323,60 @@ impl SharedMergeState {
         node_id: usize,
         gathered_by_worker: Vec<WorkerRuns>,
     ) -> unary::Result<()> {
-        let runs = gathered_by_worker
-            .into_iter()
-            .flat_map(|worker| worker.runs)
-            .map(|run| MergeRun::new(run.into_chunks(), node_id))
-            .collect();
-        let plan = KWayMergePlan::try_new(self.order_by.clone(), runs, self.topology.node_count)?;
+        let mut runs = Vec::new();
+        let mut run_numbers = Vec::new();
+        let mut sample_runs = Vec::new();
+        for worker in gathered_by_worker {
+            for run in worker.runs {
+                run_numbers.push(run.sampler.run_number());
+                runs.push(MergeRun::new(run.chunks, node_id));
+            }
+            for sample_run in worker.sample_runs {
+                sample_runs.push(MergeRun::new(sample_run, node_id));
+            }
+        }
+        let node_count = self.topology.node_count;
+        // A node's merges are run by the workers of that node.
+        let node_workers = self.topology.workers_per_node;
+        let row_count = runs.iter().map(MergeRun::row_count).sum();
+        if !KWayMergePlan::needs_sorted_sample(runs.len(), row_count) {
+            let plan =
+                KWayMergePlan::try_new(self.order_by.clone(), runs, node_count, node_workers)?;
+            return self.schedule(plan, MergeLevel::Local(node_id));
+        }
+        *self.runs_awaiting_sample[node_id]
+            .lock()
+            .expect("no worker panics while it holds a node's runs") =
+            Some(SampledRuns { runs, run_numbers });
+        let sample_plan = KWayMergePlan::try_new(
+            self.sample_order_by.clone(),
+            sample_runs,
+            node_count,
+            node_workers,
+        )?;
+        self.schedule(sample_plan, MergeLevel::LocalSample(node_id))
+    }
+
+    /// Plans a node's merge of its runs, now that the sample of them is
+    /// sorted, with the boundaries between the merge tasks taken from it.
+    fn start_local_merge_from_sorted_sample(
+        &self,
+        node_id: usize,
+        sorted_sample: MergedOutput,
+    ) -> unary::Result<()> {
+        let SampledRuns { runs, run_numbers } = self.runs_awaiting_sample[node_id]
+            .lock()
+            .expect("no worker panics while it holds a node's runs")
+            .take()
+            .expect("a node's sample is merged once, after its runs were set aside");
+        let plan = KWayMergePlan::try_new_from_sorted_sample(
+            self.order_by.clone(),
+            runs,
+            &run_numbers,
+            &sorted_sample,
+            self.topology.node_count,
+            self.topology.workers_per_node,
+        )?;
         self.schedule(plan, MergeLevel::Local(node_id))
     }
 
@@ -173,6 +402,9 @@ impl SharedMergeState {
 
     fn complete_level(&self, level: MergeLevel, output: MergedOutput) -> unary::Result<()> {
         match level {
+            MergeLevel::LocalSample(node_id) => {
+                self.start_local_merge_from_sorted_sample(node_id, output)
+            }
             MergeLevel::Local(node_id) => self.complete_local_merge(node_id, output),
             MergeLevel::Global => {
                 self.finish_output(output);
@@ -201,8 +433,12 @@ impl SharedMergeState {
                 (output.row_count() > 0).then(|| output.into_run(node_id))
             })
             .collect();
-        let global =
-            KWayMergePlan::try_new(self.order_by.clone(), node_runs, self.topology.node_count)?;
+        let global = KWayMergePlan::try_new(
+            self.order_by.clone(),
+            node_runs,
+            self.topology.node_count,
+            self.topology.total_workers(),
+        )?;
         self.schedule(global, MergeLevel::Global)
     }
 
@@ -251,7 +487,9 @@ impl OrderByFactory<RunMerger> {
         let order_by: Arc<[OrderBy]> = order_by.into();
         let shared = Arc::new(SharedMergeState {
             order_by: order_by.clone(),
+            sample_order_by: RunSampler::build_sample_order_by(&order_by).into(),
             topology,
+            runs_awaiting_sample: (0..topology.node_count).map(|_| Mutex::new(None)).collect(),
             node_gathers: (0..topology.node_count)
                 .map(|_| GatherBarrier::new(topology.workers_per_node))
                 .collect(),
@@ -323,51 +561,149 @@ where
             order_by: self.order_by,
             node_id: self.node_id,
             local_worker_id: self.local_worker_id,
+            pending_batches: Vec::new(),
+            pending_row_count: 0,
             open_run: None,
             completed_runs: Vec::new(),
+            sample_batches: Vec::new(),
             allocator: None,
+            sample_allocator: None,
             outputter: self.outputter,
         }))
     }
 }
 
-/// Sorts batches received by one worker and combines adjacent ordered batches
-/// into runs.
+/// How many rows a worker gathers before it sorts them into one run.
+///
+/// The merge cuts its output into record batches, and every cut takes a
+/// search in every run. So the cost of planning the merge grows with the
+/// number of runs, and a run per incoming batch makes planning take longer
+/// than everything else in the sort. Sixteen batches to a run keep the rows
+/// of one sort within a worker's cache.
+const PENDING_RUN_ROWS: usize = 16 * RECORD_BATCH_SIZE;
+
+/// Sorts the batches received by one worker into runs.
 pub struct OrderBySorter<O = RunMerger> {
     order_by: Arc<[OrderBy]>,
     node_id: usize,
     local_worker_id: usize,
-    /// Most recent run, retained separately so the next batch can extend it.
+    /// Batches that did not arrive in key order and are not sorted yet. They
+    /// are sorted together into one run when they hold [`PENDING_RUN_ROWS`]
+    /// rows, or when the input ends. All of them have the same schema.
+    pending_batches: Vec<RecordBatch>,
+    /// How many rows `pending_batches` hold.
+    pending_row_count: usize,
+    /// Most recent run, retained separately so the next batches can extend it.
     open_run: Option<SortedRun>,
     completed_runs: Vec<SortedRun>,
+    /// The rows sampled of the worker's runs so far, a batch for every time
+    /// chunks joined a run. Each batch is in the sample's sort order.
+    sample_batches: Vec<RecordBatch>,
     /// Ring memory the sorted copies of unsorted batches land in. Taken on
     /// first use, so a worker whose batches all arrive sorted holds none.
     allocator: Option<SlabAllocator>,
+    /// Ring memory for the rows sampled of the worker's runs, taken on first
+    /// use. The samples have an allocator of their own because they are
+    /// small and live as long as their runs do: written with the same
+    /// allocator as the run data, a sample of a few hundred bytes would keep
+    /// the whole buffer it shares with that data from being reused after the
+    /// data is gone.
+    sample_allocator: Option<SlabAllocator>,
     outputter: O,
 }
 
 impl<O> OrderBySorter<O> {
-    /// Returns the input unchanged when it is already ordered; otherwise
-    /// returns a reordered batch backed by ring memory.
-    fn sort_batch(&mut self, batch: RecordBatch) -> unary::Result<RecordBatch> {
-        let chunks = std::slice::from_ref(&batch);
-        let selected = select_key_ordering(&self.order_by, chunks, chunks)?;
-        let sorted_indices = with_key_ordering!(selected, |ordering| {
-            if batch_arrives_sorted(&mut ordering, batch.num_rows()) {
-                return Ok(batch);
-            }
-            sorted_row_indices(&mut ordering, batch.num_rows())
-        });
-
+    /// Sorts the rows of the pending batches into one run, written to ring
+    /// memory in batches of [`RECORD_BATCH_SIZE`] rows, and adds it to the
+    /// worker's runs.
+    fn sort_pending_into_run(&mut self) -> unary::Result<()> {
+        if self.pending_batches.is_empty() {
+            return Ok(());
+        }
+        let pending_batches = std::mem::take(&mut self.pending_batches);
+        self.pending_row_count = 0;
         let allocator = self
             .allocator
             .get_or_insert_with(|| SlabAllocator::new(false));
-        let columns = batch
-            .columns()
-            .iter()
-            .map(|column| take(allocator, column, &sorted_indices))
-            .collect::<Result<Vec<ArrayRef>, _>>()?;
-        RecordBatch::try_new(batch.schema(), columns).map_err(unary::Error::from)
+        let sorted_chunks = ChunkedRowSorter::sort_batches_into_run(
+            &self.order_by,
+            &pending_batches,
+            false,
+            allocator,
+        )?;
+        self.append_sorted_chunks(sorted_chunks)
+    }
+
+    /// Sorts the rows this worker sampled of its runs into runs of their
+    /// own, of up to [`PENDING_RUN_ROWS`] sampled rows each, and returns
+    /// them.
+    fn sort_sample_into_runs(&mut self, run_count: usize) -> unary::Result<Vec<Vec<RecordBatch>>> {
+        let sample_batches = std::mem::take(&mut self.sample_batches);
+        if run_count <= 1 {
+            // The sample of a single run is in order as it was taken.
+            return Ok(vec![sample_batches]);
+        }
+        let sample_allocator = self
+            .sample_allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        let sample_order_by = RunSampler::build_sample_order_by(&self.order_by);
+        let mut sample_runs = Vec::new();
+        let mut first_batch_of_run = 0;
+        while first_batch_of_run < sample_batches.len() {
+            let mut end_batch_of_run = first_batch_of_run;
+            let mut run_rows = 0;
+            while end_batch_of_run < sample_batches.len() && run_rows < PENDING_RUN_ROWS {
+                run_rows += sample_batches[end_batch_of_run].num_rows();
+                end_batch_of_run += 1;
+            }
+            sample_runs.push(ChunkedRowSorter::sort_batches_into_run(
+                &sample_order_by,
+                &sample_batches[first_batch_of_run..end_batch_of_run],
+                true,
+                sample_allocator,
+            )?);
+            first_batch_of_run = end_batch_of_run;
+        }
+        Ok(sample_runs)
+    }
+
+    /// Adds `chunks`, whose rows are in key order from the first chunk's
+    /// first row to the last chunk's last, to the worker's runs: to the open
+    /// run when they continue it, and as a new open run when they do not.
+    fn append_sorted_chunks(&mut self, chunks: Vec<RecordBatch>) -> unary::Result<()> {
+        if !self.extends_open_run(&chunks[0])? {
+            self.completed_runs.extend(self.open_run.take());
+            // A run's number is unique among the runs of its NUMA node, and
+            // ascends in the order the node's runs are handed to the merge:
+            // worker by worker, each worker's runs in the order it made them.
+            let run_number =
+                RunSampler::number_run(self.local_worker_id, self.completed_runs.len())?;
+            self.open_run = Some(SortedRun {
+                chunks: Vec::new(),
+                sampler: RunSampler::new(&self.order_by, run_number),
+            });
+        }
+        let open_run = self
+            .open_run
+            .as_mut()
+            .expect("the chunks extend the open run, or a new one was opened for them");
+        let sample_allocator = self
+            .sample_allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        self.sample_batches.extend(
+            open_run
+                .sampler
+                .sample_next_chunks(sample_allocator, &chunks)?,
+        );
+        open_run.chunks.extend(chunks);
+        Ok(())
+    }
+
+    /// Whether the rows of `batch` are in key order as they arrive.
+    fn arrives_in_key_order(&self, batch: &RecordBatch) -> unary::Result<bool> {
+        let batches = std::slice::from_ref(batch);
+        let ordering = KeyOrdering::try_new(&self.order_by, batches, batches)?;
+        Ok(ordering.chunk_arrives_sorted(batch.num_rows()))
     }
 
     /// Whether appending `batch` preserves the ordering of the open run.
@@ -376,15 +712,13 @@ impl<O> OrderBySorter<O> {
             return Ok(false);
         };
         let run_tail = std::slice::from_ref(run.last_chunk());
-        let selected = select_key_ordering(&self.order_by, run_tail, std::slice::from_ref(batch))?;
+        let ordering = KeyOrdering::try_new(&self.order_by, run_tail, std::slice::from_ref(batch))?;
         let last_of_run = RunRow {
             chunk: 0,
             row: run.last_chunk().num_rows() - 1,
         };
         let first_of_batch = RunRow { chunk: 0, row: 0 };
-        Ok(with_key_ordering!(selected, |ordering| {
-            ordering.compare(last_of_run, first_of_batch) != std::cmp::Ordering::Greater
-        }))
+        Ok(ordering.compare(last_of_run, first_of_batch) != std::cmp::Ordering::Greater)
     }
 }
 
@@ -398,25 +732,36 @@ where
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let sorted = self.sort_batch(batch)?;
-        if self.extends_open_run(&sorted)? {
-            self.open_run
-                .as_mut()
-                .expect("extends_open_run saw a run")
-                .extend_with(sorted);
-        } else {
-            if let Some(finished) = self.open_run.take() {
-                self.completed_runs.push(finished);
-            }
-            self.open_run = Some(SortedRun::starting_with(sorted));
+        // A batch that is already in key order joins the runs as it is,
+        // uncopied. It can only do that while nothing is pending, because
+        // the pending rows arrived before it.
+        if self.pending_batches.is_empty() && self.arrives_in_key_order(&batch)? {
+            return self.append_sorted_chunks(vec![batch]);
+        }
+        // Rows are gathered across the pending batches column by column,
+        // which needs the batches to have the same columns.
+        let schema_differs = self
+            .pending_batches
+            .first()
+            .is_some_and(|pending_batch| pending_batch.schema() != batch.schema());
+        if schema_differs {
+            self.sort_pending_into_run()?;
+        }
+        self.pending_row_count += batch.num_rows();
+        self.pending_batches.push(batch);
+        if self.pending_row_count >= PENDING_RUN_ROWS {
+            self.sort_pending_into_run()?;
         }
         Ok(())
     }
 
     fn into_outputter(mut self) -> unary::Result<Option<Self::Outputter>> {
+        self.sort_pending_into_run()?;
         self.completed_runs.extend(self.open_run.take());
+        let sample_runs = self.sort_sample_into_runs(self.completed_runs.len())?;
         let group = WorkerRuns {
             runs: std::mem::take(&mut self.completed_runs),
+            sample_runs,
             node_id: self.node_id,
             local_worker_id: self.local_worker_id,
             allocator: self.allocator.take(),
@@ -466,7 +811,10 @@ impl InitializableOutputter<WorkerRuns, RecordBatch> for RunMerger {
             }
             by_node[group.node_id].push(group);
         }
-        for (node_id, groups) in by_node.into_iter().enumerate() {
+        for (node_id, mut groups) in by_node.into_iter().enumerate() {
+            // A node's runs go to its merge worker by worker, which is the
+            // order their run numbers ascend in.
+            groups.sort_by_key(|group| group.local_worker_id);
             self.shared.start_local_merge(node_id, groups)?;
         }
         Ok(())
@@ -635,6 +983,48 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_already_in_descending_order_passes_through_as_the_same_array() {
+        init_test_free_pool(16);
+        let batch = int_batch(&[9, 5, 5, 1]);
+        let descending_by_key = vec![OrderBy::new(0, true, false)];
+
+        let output = run_consumers(consumers(descending_by_key, 1), vec![vec![batch.clone()]]);
+
+        assert_eq!(output.items.len(), 1);
+        assert!(Arc::ptr_eq(output.items[0].column(0), batch.column(0)));
+    }
+
+    #[test]
+    fn a_sorted_batch_that_follows_an_unsorted_one_is_sorted_with_it() {
+        init_test_free_pool(16);
+        let worker_batches = vec![vec![int_batch(&[9, 1, 5]), int_batch(&[2, 3, 4])]];
+
+        let output = run_consumers(consumers(ascending_by_key(), 1), worker_batches);
+
+        assert_eq!(output.i64_column(0), vec![1, 2, 3, 4, 5, 9]);
+    }
+
+    #[test]
+    fn a_hundred_sorted_batches_that_overlap_come_out_in_key_order() {
+        init_test_free_pool(64);
+        // Batch `i` holds `i`, `i + 100`, `i + 200` and so on: it is in key
+        // order and overlaps every other batch, so each batch is a run.
+        let batch_of = |batch_index: i64| {
+            let values: Vec<i64> = (0..300).map(|row| batch_index + 100 * row).collect();
+            int_batch(&values)
+        };
+        let worker_batches = vec![
+            (0..50).map(batch_of).collect(),
+            (50..100).map(batch_of).collect(),
+        ];
+
+        let output = run_consumers(consumers(ascending_by_key(), 2), worker_batches);
+
+        let expected_keys: Vec<i64> = (0..30_000).collect();
+        assert_eq!(output.i64_column(0), expected_keys);
+    }
+
+    #[test]
     fn a_descending_key_reverses_the_order() {
         init_test_free_pool(16);
         let worker_batches = vec![vec![int_batch(&[3, 41, 9])], vec![int_batch(&[25, 7])]];
@@ -673,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn null_keys_take_the_general_path_and_order_first() {
+    fn null_keys_order_first() {
         init_test_free_pool(16);
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, true)]));
         let with_null = RecordBatch::try_new(
@@ -728,6 +1118,142 @@ mod tests {
         assert_eq!(payloads, vec![10, 20, 30, 40]);
     }
 
+    fn nullable_int_pair_batch(rows: &[(Option<i64>, Option<i64>)]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("first", DataType::Int64, true),
+            Field::new("second", DataType::Int64, true),
+        ]));
+        let first: Int64Array = rows.iter().map(|&(first, _)| first).collect();
+        let second: Int64Array = rows.iter().map(|&(_, second)| second).collect();
+        RecordBatch::try_new(schema, vec![Arc::new(first), Arc::new(second)]).unwrap()
+    }
+
+    fn nullable_int_pairs(batches: &[RecordBatch]) -> Vec<(Option<i64>, Option<i64>)> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |index: usize| {
+                    batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .collect::<Vec<_>>()
+                };
+                column(0).into_iter().zip(column(1))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_keys_each_follow_their_own_direction_and_null_placement() {
+        init_test_free_pool(16);
+        let worker_batches = vec![
+            vec![nullable_int_pair_batch(&[
+                (Some(1), Some(9)),
+                (None, Some(3)),
+                (Some(1), None),
+            ])],
+            vec![nullable_int_pair_batch(&[
+                (Some(1), Some(2)),
+                (None, Some(5)),
+            ])],
+        ];
+        let first_ascending_nulls_first = OrderBy::new(0, false, true);
+        let second_descending_nulls_last = OrderBy::new(1, true, false);
+
+        let output = run_consumers(
+            consumers(
+                vec![first_ascending_nulls_first, second_descending_nulls_last],
+                2,
+            ),
+            worker_batches,
+        );
+
+        assert_eq!(
+            nullable_int_pairs(&output.items),
+            vec![
+                (None, Some(5)),
+                (None, Some(3)),
+                (Some(1), Some(9)),
+                (Some(1), Some(2)),
+                (Some(1), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn boolean_and_wide_decimal_keys_sort_by_value() {
+        init_test_free_pool(16);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("amount", DataType::Decimal128(38, 0), false),
+        ]));
+        let batch = |flags: Vec<Option<bool>>, amounts: Vec<i128>| {
+            let amounts = arrow_array::Decimal128Array::from(amounts)
+                .with_precision_and_scale(38, 0)
+                .unwrap();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow_array::BooleanArray::from(flags)),
+                    Arc::new(amounts),
+                ],
+            )
+            .unwrap()
+        };
+        let beyond_64_bits = 1i128 << 100;
+        let worker_batches = vec![
+            vec![batch(
+                vec![Some(true), Some(false), None],
+                vec![-beyond_64_bits, 7, 1],
+            )],
+            vec![batch(
+                vec![Some(true), Some(false)],
+                vec![beyond_64_bits, -3],
+            )],
+        ];
+        let flag_ascending_nulls_last = OrderBy::new(0, false, false);
+        let amount_descending = OrderBy::new(1, true, false);
+
+        let output = run_consumers(
+            consumers(vec![flag_ascending_nulls_last, amount_descending], 2),
+            worker_batches,
+        );
+
+        let rows: Vec<(Option<bool>, i128)> = output
+            .items
+            .iter()
+            .flat_map(|batch| {
+                let flags = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::BooleanArray>()
+                    .unwrap();
+                let amounts = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Decimal128Array>()
+                    .unwrap();
+                flags
+                    .iter()
+                    .zip(amounts.values().iter().copied())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (Some(false), 7),
+                (Some(false), -3),
+                (Some(true), beyond_64_bits),
+                (Some(true), -beyond_64_bits),
+                (None, 1),
+            ]
+        );
+    }
+
     #[test]
     fn empty_input_emits_nothing() {
         init_test_free_pool(16);
@@ -765,5 +1291,322 @@ mod tests {
         let keys = output.i64_column(0);
         assert_eq!(keys.len(), 8 * rows_per_batch);
         assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    /// A batch of `(day, amount, name)` rows.
+    fn day_amount_name_batch(rows: &[(i32, i64, &str)]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("day", DataType::Date32, false),
+            Field::new("amount", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, false),
+        ]));
+        let days = arrow_array::Date32Array::from_iter_values(rows.iter().map(|row| row.0));
+        let amounts = Int64Array::from_iter_values(rows.iter().map(|row| row.1));
+        let names = StringViewArray::from_iter_values(rows.iter().map(|row| row.2));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(days), Arc::new(amounts), Arc::new(names)],
+        )
+        .unwrap()
+    }
+
+    /// Every `(batch, row)` position of two batches of two rows.
+    fn positions_of_two_batches_of_two_rows() -> Vec<(u32, u32)> {
+        vec![(0, 0), (0, 1), (1, 0), (1, 1)]
+    }
+
+    #[test]
+    fn row_positions_sort_by_keys_of_different_widths_and_directions() {
+        let batches = [
+            day_amount_name_batch(&[(-3, 10, "a"), (7, -5, "b")]),
+            day_amount_name_batch(&[(7, -9, "c"), (-3, 2, "d")]),
+        ];
+        let descending_day_then_amount =
+            [OrderBy::new(0, true, false), OrderBy::new(1, false, false)];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&descending_day_then_amount, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn row_positions_that_tie_on_the_fixed_width_keys_sort_by_the_string_key() {
+        let batches = [
+            day_amount_name_batch(&[(1, 5, "pear"), (1, 5, "apple")]),
+            day_amount_name_batch(&[(0, 9, "zebra"), (1, 5, "fig")]),
+        ];
+        let day_then_amount_then_name = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(1, false, false),
+            OrderBy::new(2, false, false),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&day_then_amount_then_name, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn sorted_stretches_merge_into_key_order_with_equal_rows_in_the_order_given() {
+        let batches = [
+            day_amount_name_batch(&[(1, 5, "apple"), (1, 5, "pear")]),
+            day_amount_name_batch(&[(0, 9, "zebra"), (1, 5, "fig")]),
+            day_amount_name_batch(&[(1, 5, "apple")]),
+        ];
+        let day_then_amount_then_name = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(1, false, false),
+            OrderBy::new(2, false, false),
+        ];
+        let mut positions = vec![(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)];
+
+        ChunkedRowSorter::try_new(&day_then_amount_then_name, &batches)
+            .unwrap()
+            .merge_sorted_runs(&mut positions, &[2, 2, 1]);
+
+        assert_eq!(positions, vec![(1, 0), (0, 0), (2, 0), (1, 1), (0, 1)]);
+    }
+
+    fn name_then_day() -> [OrderBy; 2] {
+        [OrderBy::new(2, false, false), OrderBy::new(0, false, false)]
+    }
+
+    #[test]
+    fn row_positions_that_tie_on_a_short_string_key_sort_by_the_next_key() {
+        let batches = [
+            day_amount_name_batch(&[(5, 0, "ab"), (3, 0, "b")]),
+            day_amount_name_batch(&[(1, 0, "ab"), (9, 0, "a")]),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&name_then_day(), &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 1), (1, 0), (0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn a_string_sorts_before_the_same_string_followed_by_zero_bytes() {
+        let batches = [
+            day_amount_name_batch(&[(0, 0, "a\0"), (0, 0, "a")]),
+            day_amount_name_batch(&[(0, 0, ""), (0, 0, "a\0\0")]),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&name_then_day(), &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 0), (0, 1), (0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn long_strings_that_share_their_first_bytes_sort_by_the_rest_of_the_key() {
+        let batches = [
+            day_amount_name_batch(&[
+                (2, 0, "same first bytes, last"),
+                (1, 0, "same first bytes, first"),
+            ]),
+            day_amount_name_batch(&[(0, 0, "same first b"), (7, 0, "same first bytes, first")]),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&name_then_day(), &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn short_strings_next_to_a_long_one_still_tie_break_on_the_next_key() {
+        let batches = [
+            day_amount_name_batch(&[(5, 0, "pear"), (1, 0, "a string of over twelve bytes")]),
+            day_amount_name_batch(&[(2, 0, "pear"), (0, 0, "apple")]),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&name_then_day(), &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(0, 1), (1, 1), (1, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn row_positions_sort_by_a_descending_string_key_of_short_and_long_values() {
+        let batches = [
+            day_amount_name_batch(&[(0, 0, "same first bytes, a"), (0, 0, "same first bytes, b")]),
+            day_amount_name_batch(&[(0, 0, "same first b"), (0, 0, "zz")]),
+        ];
+        let descending_name = [OrderBy::new(2, true, false)];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&descending_name, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 1), (0, 1), (0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn a_key_after_two_strings_of_twelve_bytes_still_breaks_their_ties() {
+        let names_and_amount_batch = |rows: &[(&str, &str, i64)]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("first_name", DataType::Utf8View, false),
+                Field::new("last_name", DataType::Utf8View, false),
+                Field::new("amount", DataType::Int64, false),
+            ]));
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(StringViewArray::from_iter_values(
+                    rows.iter().map(|row| row.0),
+                )),
+                Arc::new(StringViewArray::from_iter_values(
+                    rows.iter().map(|row| row.1),
+                )),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+            ];
+            RecordBatch::try_new(schema, columns).unwrap()
+        };
+        let batches = [
+            names_and_amount_batch(&[
+                ("twelve bytes", "twelve bytes", 30),
+                ("twelve bytes", "twelve bytes", -40),
+            ]),
+            names_and_amount_batch(&[
+                ("twelve bytes", "twelve bytes", 0),
+                ("twelve bytes", "eleven byte", 99),
+            ]),
+        ];
+        let all_three_ascending = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(1, false, false),
+            OrderBy::new(2, false, false),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&all_three_ascending, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 1), (0, 1), (1, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn a_batch_sorts_by_a_string_column_that_holds_offsets() {
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let names: ArrayRef =
+            Arc::new(arrow_array::StringArray::from(vec!["pear", "apple", "fig"]));
+        let batch = RecordBatch::try_new(schema, vec![names]).unwrap();
+
+        let sorted_rows = batch_sort_indices(&ascending_by_key(), &batch).unwrap();
+
+        assert_eq!(sorted_rows, vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn ordering_by_a_struct_column_is_an_error_that_names_the_type() {
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![2, 1]));
+        let pair_type = DataType::Struct(vec![Field::new("number", DataType::Int64, false)].into());
+        let pairs: ArrayRef = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("number", DataType::Int64, false)),
+            numbers,
+        )]));
+        let schema = Arc::new(Schema::new(vec![Field::new("pair", pair_type, false)]));
+        let batch = RecordBatch::try_new(schema, vec![pairs]).unwrap();
+
+        let result = batch_sort_indices(&ascending_by_key(), &batch);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("cannot be ordered by a column of type Struct"));
+    }
+
+    #[test]
+    fn row_positions_sort_by_negative_8_bit_and_16_bit_keys() {
+        let narrow_numbers_batch = |rows: &[(i8, i16)]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("tiny", DataType::Int8, false),
+                Field::new("small", DataType::Int16, false),
+            ]));
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(arrow_array::Int8Array::from_iter_values(
+                    rows.iter().map(|row| row.0),
+                )),
+                Arc::new(arrow_array::Int16Array::from_iter_values(
+                    rows.iter().map(|row| row.1),
+                )),
+            ];
+            RecordBatch::try_new(schema, columns).unwrap()
+        };
+        let batches = [
+            narrow_numbers_batch(&[(-1, 5), (-128, 0)]),
+            narrow_numbers_batch(&[(127, -3), (-1, -7)]),
+        ];
+        let tiny_then_descending_small =
+            [OrderBy::new(0, false, false), OrderBy::new(1, true, false)];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&tiny_then_descending_small, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(0, 1), (0, 0), (1, 1), (1, 0)]);
+    }
+
+    #[test]
+    fn row_positions_sort_by_a_single_descending_32_bit_key() {
+        let batches = [
+            day_amount_name_batch(&[(-3, 0, "a"), (7, 0, "b")]),
+            day_amount_name_batch(&[(0, 0, "c"), (-9, 0, "d")]),
+        ];
+        let descending_day = [OrderBy::new(0, true, false)];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&descending_day, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(0, 1), (1, 0), (0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn row_positions_sort_by_three_64_bit_keys_when_only_the_last_differs() {
+        let numbers_batch = |rows: &[(i64, i64, i64)]| {
+            let column = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("first", DataType::Int64, false),
+                Field::new("second", DataType::Int64, false),
+                Field::new("third", DataType::Int64, false),
+            ]));
+            let columns = vec![
+                column(rows.iter().map(|row| row.0).collect()),
+                column(rows.iter().map(|row| row.1).collect()),
+                column(rows.iter().map(|row| row.2).collect()),
+            ];
+            RecordBatch::try_new(schema, columns).unwrap()
+        };
+        let batches = [
+            numbers_batch(&[(5, -1, 30), (5, -1, -40)]),
+            numbers_batch(&[(5, -1, 0), (4, 9, 99)]),
+        ];
+        let all_three_ascending = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(1, false, false),
+            OrderBy::new(2, false, false),
+        ];
+        let mut positions = positions_of_two_batches_of_two_rows();
+
+        ChunkedRowSorter::try_new(&all_three_ascending, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        assert_eq!(positions, vec![(1, 1), (0, 1), (1, 0), (0, 0)]);
     }
 }
