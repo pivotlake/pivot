@@ -52,7 +52,7 @@ use crate::waker::waker_set;
 
 use batch_sort::sort_chunked_row_positions;
 use keys::{KeyOrdering, KeyedRow, Packed, PackedKeyPrefix, RunRow};
-use run_sample::RunSampler;
+pub(crate) use run_sample::RunSampler;
 
 /// Returns a valid row order for one batch. The identity order is returned
 /// when the batch already satisfies `order_by`.

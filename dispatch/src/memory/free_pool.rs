@@ -9,10 +9,14 @@
 //! 3. work-stealing from same-node sibling workers' deques.
 //!
 //! Pools belonging to the same `MemoryContextFactory` batch share one global
-//! injector array (so a buffer released *anywhere* can be routed back), but a
-//! worker's stealer list covers only its own NUMA node's siblings: acquiring a
-//! slot is what places memory, so it must stay node-local (see
-//! [`RingLayout`]).
+//! injector array (so a buffer released *anywhere* can be routed back), but
+//! [`pop`](FreePool::pop) consults only the worker's own NUMA node: acquiring
+//! a slot is what places memory, so it stays node-local (see [`RingLayout`])
+//! unless the caller names another node.
+//!
+//! A worker that has to write into another node's memory names that node
+//! with [`pop_from_node`](FreePool::pop_from_node), which takes from the
+//! deques and injectors of that node's workers.
 //!
 //! On push, the index is routed to its *home worker*
 //! ([`RingLayout::home_worker`](super::RingLayout::home_worker), always a
@@ -31,26 +35,27 @@ use std::sync::{Arc, Barrier, Mutex};
 ///
 /// Each factory holds Arc clones of the shared state; calling
 /// [`create_pool`](Self::create_pool) on the calling worker thread registers
-/// that worker's stealer and waits on its node's barrier so every same-node
-/// pool sees the final stealer list.
+/// that worker's stealer and waits on the barrier until every worker has
+/// registered its own, so every pool sees the final stealer lists.
 pub struct PoolFactory {
-    /// This worker's node's stealer registry (same-node siblings only).
-    registry: Arc<Mutex<Vec<Stealer<usize>>>>,
+    /// Per node, the stealers of the node's workers that have created their
+    /// pool so far. Every pool copies these once they are complete.
+    stealers_by_node: Arc<[Mutex<Vec<Stealer<usize>>>]>,
     /// One injector per worker across all nodes, indexed by global worker index.
     injectors: Arc<Vec<Injector<usize>>>,
     /// How many indices each node's pools hold, indexed by node.
     node_free_counts: Arc<[AtomicUsize]>,
     /// The node of the worker this factory is for.
     node: usize,
-    /// Registration barrier for this worker's node.
+    /// Registration barrier, shared by the workers of every node.
     barrier: Arc<Barrier>,
     layout: RingLayout,
 }
 
 impl PoolFactory {
     /// Returns one factory per worker (global worker order), sharing a global
-    /// injector array, with stealer registries and registration barriers per
-    /// node. Pass one factory to each worker.
+    /// injector array, a stealer registry per node and one registration
+    /// barrier. Pass one factory to each worker.
     pub fn create_for_layout(layout: RingLayout) -> Vec<PoolFactory> {
         let topology = layout.topology();
         let injectors: Arc<Vec<_>> = Arc::new(
@@ -58,12 +63,10 @@ impl PoolFactory {
                 .map(|_| Injector::new())
                 .collect(),
         );
-        let node_registries: Vec<_> = (0..topology.node_count)
-            .map(|_| Arc::new(Mutex::new(Vec::new())))
+        let stealers_by_node: Arc<[Mutex<Vec<Stealer<usize>>>]> = (0..topology.node_count)
+            .map(|_| Mutex::new(Vec::new()))
             .collect();
-        let node_barriers: Vec<_> = (0..topology.node_count)
-            .map(|_| Arc::new(Barrier::new(topology.workers_per_node)))
-            .collect();
+        let barrier = Arc::new(Barrier::new(topology.total_workers()));
         let node_free_counts: Arc<[AtomicUsize]> = (0..topology.node_count)
             .map(|_| AtomicUsize::new(0))
             .collect();
@@ -71,11 +74,11 @@ impl PoolFactory {
             .map(|worker| {
                 let node = topology.node_of_worker(worker);
                 Self {
-                    registry: node_registries[node].clone(),
+                    stealers_by_node: stealers_by_node.clone(),
                     injectors: injectors.clone(),
                     node_free_counts: node_free_counts.clone(),
                     node,
-                    barrier: node_barriers[node].clone(),
+                    barrier: barrier.clone(),
                     layout,
                 }
             })
@@ -84,16 +87,24 @@ impl PoolFactory {
 
     /// Register this worker's local deque and return its [`FreePool`].
     ///
-    /// Blocks on the node's barrier until every same-node sibling factory has
-    /// also called `create_pool`, so the snapshot of stealers is complete.
+    /// Blocks on the barrier until the factory of every worker, on every
+    /// node, has also called `create_pool`, so the pool's copy of each node's
+    /// stealers is complete.
     pub fn create_pool(&self) -> FreePool {
         let local = Worker::new_lifo();
-        self.registry.lock().unwrap().push(local.stealer());
+        self.stealers_by_node[self.node]
+            .lock()
+            .unwrap()
+            .push(local.stealer());
         self.barrier.wait();
-        let stealers = self.registry.lock().unwrap().clone();
+        let stealers_by_node = self
+            .stealers_by_node
+            .iter()
+            .map(|node_stealers| node_stealers.lock().unwrap().clone())
+            .collect();
         FreePool {
             worker: local,
-            stealers,
+            stealers_by_node,
             injectors: self.injectors.clone(),
             node_free_counts: self.node_free_counts.clone(),
             node: self.node,
@@ -103,11 +114,16 @@ impl PoolFactory {
     }
 }
 
-/// One worker's view of the free pool. It holds a private LIFO deque,
-/// same-node peer stealer handles, and the shared per-worker injector array.
+/// One worker's view of the free pool. It holds a private LIFO deque, the
+/// stealer handles of every worker, and the shared per-worker injector array.
 pub struct FreePool {
     worker: Worker<usize>,
-    stealers: Vec<Stealer<usize>>,
+    /// Per node, the stealers of the node's workers: this pool's own copy,
+    /// taken once every worker had created its pool, so that reading it takes
+    /// no lock. [`pop`](Self::pop) steals through those of this worker's
+    /// node, and [`pop_from_node`](Self::pop_from_node) through another
+    /// node's.
+    stealers_by_node: Vec<Vec<Stealer<usize>>>,
     injectors: Arc<Vec<Injector<usize>>>,
     /// How many indices each node's pools hold, indexed by node and shared by
     /// every pool of the set. An index joins a node's count when it is pushed
@@ -170,9 +186,44 @@ impl FreePool {
             return None;
         }
 
+        if let Some(idx) = self.steal_from_deques(&self.stealers_by_node[self.node]) {
+            return Some(idx);
+        }
+
+        // A slot released by a worker other than its home worker waits in the
+        // home worker's injector, which that worker empties only when it pops
+        // itself. While it is parked or busy the slot is free but out of
+        // reach, so a worker that found nothing else takes from its siblings'
+        // injectors too, before it goes on to evict.
+        self.steal_from_injectors(self.layout.topology().node_siblings(WORKER_IDX.get()))
+    }
+
+    /// Takes a free index of `node`, a node other than this worker's, from
+    /// the pools of that node's workers: from their deques, and from their
+    /// injectors, where a slot released by a worker that is not its home
+    /// worker waits. `None` when that node has none free.
+    ///
+    /// This is how a worker gets a slot to write another node's memory. It
+    /// is one steal for a whole slot, from a deque or an injector that its
+    /// owner's node siblings take from in the same way.
+    pub fn pop_from_node(&self, node: usize) -> Option<usize> {
+        debug_assert_ne!(node, self.node, "a worker pops its own node's slots");
+        let topology = self.layout.topology();
+        let idx = self
+            .steal_from_deques(&self.stealers_by_node[node])
+            .or_else(|| {
+                self.steal_from_injectors(topology.node_siblings(node * topology.workers_per_node))
+            })?;
+        self.node_free_counts[node].fetch_sub(1, Ordering::Relaxed);
+        Some(idx)
+    }
+
+    /// Steals an index from one of the deques behind `stealers`, starting at
+    /// a different one each call.
+    fn steal_from_deques(&self, stealers: &[Stealer<usize>]) -> Option<usize> {
         let start = self.last_stealer_idx.fetch_add(1, Ordering::Relaxed);
-        for i in 0..self.stealers.len() {
-            let stealer = &self.stealers[(start + i) % self.stealers.len()];
+        for i in 0..stealers.len() {
+            let stealer = &stealers[(start + i) % stealers.len()];
             // Retry on a benign CAS collision rather than treating it as empty:
             // a spurious `None` here sends the caller to eviction while free
             // slots exist.
@@ -184,27 +235,21 @@ impl FreePool {
                 }
             }
         }
+        None
+    }
 
-        // A slot released by a worker other than its home worker waits in the
-        // home worker's injector, which that worker empties only when it pops
-        // itself. While it is parked or busy the slot is free but out of
-        // reach, so a worker that found nothing else takes from its siblings'
-        // injectors too, before it goes on to evict.
-        let own_worker = WORKER_IDX.get();
-        for sibling in self.layout.topology().node_siblings(own_worker) {
-            if sibling == own_worker {
-                continue;
-            }
-            let sibling_injector = &self.injectors[sibling];
-            while !sibling_injector.is_empty() {
-                match sibling_injector.steal() {
+    /// Takes an index from the injector of one of `workers`.
+    fn steal_from_injectors(&self, workers: std::ops::Range<usize>) -> Option<usize> {
+        for worker in workers {
+            let injector = &self.injectors[worker];
+            while !injector.is_empty() {
+                match injector.steal() {
                     Steal::Success(idx) => return Some(idx),
                     Steal::Retry => continue,
                     Steal::Empty => break,
                 }
             }
         }
-
         None
     }
 
@@ -261,7 +306,7 @@ mod tests {
             .into_iter()
             .map(|w| FreePool {
                 worker: w,
-                stealers: stealers.clone(),
+                stealers_by_node: vec![stealers.clone()],
                 injectors: injectors.clone(),
                 node_free_counts: node_free_counts.clone(),
                 node: 0,
@@ -369,6 +414,8 @@ mod tests {
 
     /// One pool per worker of a 2-node topology with 1 worker per node and 2
     /// slots per node (built via the factory so stealer lists are per node).
+    /// Creating a pool waits until every worker has created its own, so each
+    /// is created on a thread of its own.
     fn build_two_node_pools() -> Vec<FreePool> {
         let layout = RingLayout::new(
             crate::numa::Topology {
@@ -377,9 +424,13 @@ mod tests {
             },
             2,
         );
-        PoolFactory::create_for_layout(layout)
+        let creators: Vec<_> = PoolFactory::create_for_layout(layout)
             .into_iter()
-            .map(|factory| factory.create_pool())
+            .map(|factory| std::thread::spawn(move || factory.create_pool()))
+            .collect();
+        creators
+            .into_iter()
+            .map(|creator| creator.join().unwrap())
             .collect()
     }
 
@@ -405,6 +456,31 @@ mod tests {
         act_as_worker(0, 2);
 
         assert_eq!(pools[0].pop(true), None);
+    }
+
+    #[test]
+    fn a_worker_takes_a_free_slot_of_another_node_when_it_names_that_node() {
+        let pools = build_two_node_pools();
+        act_as_worker(1, 2);
+        pools[1].push(3);
+
+        act_as_worker(0, 2);
+        let taken = [pools[0].pop_from_node(1), pools[0].pop_from_node(1)];
+
+        assert_eq!(taken, [Some(3), None]);
+    }
+
+    #[test]
+    fn a_slot_of_another_node_is_taken_from_its_home_workers_injector() {
+        // Slot 2's home is worker 1; released by worker 0, it waits in worker
+        // 1's injector.
+        let pools = build_two_node_pools();
+        act_as_worker(0, 2);
+        pools[0].push(2);
+
+        let taken = pools[0].pop_from_node(1);
+
+        assert_eq!(taken, Some(2));
     }
 
     #[test]

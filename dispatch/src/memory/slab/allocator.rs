@@ -27,6 +27,9 @@ pub struct SlabAllocator {
     working_buffer_zeroed: bool,
     /// Ring buffers this allocator has taken so far, the working one included.
     buffers_taken: usize,
+    /// The NUMA node whose buffers this allocator takes, when that is not
+    /// the calling worker's own node (see [`new_on_node`](Self::new_on_node)).
+    other_node: Option<usize>,
 }
 
 impl SlabAllocator {
@@ -39,7 +42,39 @@ impl SlabAllocator {
             working_buffer: Arc::new(working_buffer),
             offset: 0,
             buffers_taken: 1,
+            other_node: None,
         }
+    }
+
+    /// Creates an allocator whose slabs lie in the memory of `node`, a NUMA
+    /// node other than the calling worker's, for data that the workers of
+    /// that node will read.
+    ///
+    /// Each buffer is taken from that node: from the free pools of its
+    /// workers, or from its caches when those pools are empty (see the
+    /// memory context's `try_get_write_buffer_of_node`).
+    /// A worker cannot make room on another node the way it can on its own,
+    /// by asking operators for memory or waiting for spill writes. So when
+    /// that node has neither a free buffer nor cached data to give up, the
+    /// buffer comes from the calling worker's node, and the slabs carved
+    /// from that buffer lie there.
+    pub fn new_on_node(node: usize) -> Self {
+        let working_buffer = Self::take_buffer(Some(node), false);
+        Self {
+            working_buffer_zeroed: working_buffer.zeroed,
+            working_buffer: Arc::new(working_buffer),
+            offset: 0,
+            buffers_taken: 1,
+            other_node: Some(node),
+        }
+    }
+
+    /// Takes a buffer of `other_node` when one is named and that node has
+    /// one to give, and of the calling worker's node otherwise.
+    fn take_buffer(other_node: Option<usize>, zeroed: bool) -> WriteBuffer {
+        other_node
+            .and_then(|node| memory_ctx().try_get_write_buffer_of_node(node, zeroed))
+            .unwrap_or_else(|| memory_ctx().get_write_buffer(zeroed))
     }
 
     /// Ring memory handed out through this allocator, counted in whole buffers:
@@ -80,7 +115,7 @@ impl SlabAllocator {
     /// Discards the remaining space in the current buffer and acquires a fresh one.
     fn advance_to_new_buffer(&mut self, zeroed: bool) {
         self.offset = 0;
-        let working_buffer = memory_ctx().get_write_buffer(zeroed);
+        let working_buffer = Self::take_buffer(self.other_node, zeroed);
         self.working_buffer_zeroed = working_buffer.zeroed;
         self.working_buffer = Arc::new(working_buffer);
         self.buffers_taken += 1;
@@ -232,6 +267,7 @@ impl SlabAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::context::init_two_node_test_free_pool;
     use crate::memory::{BUFFER_SIZE, init_test_free_pool};
 
     #[test]
@@ -243,6 +279,23 @@ mod tests {
 
         let slice = unsafe { std::slice::from_raw_parts(slab.ptr, 1024) };
         assert!(slice.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn carves_slabs_from_the_node_it_was_created_for_and_from_its_own_node_once_that_has_none() {
+        // Node 0 holds slots 0 to 3 and node 1 slots 4 to 7.
+        init_two_node_test_free_pool(4);
+        memory_ctx().push_free_idx(1, false);
+        memory_ctx().push_free_idx(6, false);
+        let start_of_own_slot = memory_ctx().ring().try_write(1).unwrap().ptr;
+        let start_of_other_nodes_slot = memory_ctx().ring().try_write(6).unwrap().ptr;
+
+        let mut alloc = SlabAllocator::new_on_node(1);
+        let from_other_node = alloc.get_slab_of_size(BUFFER_SIZE, false);
+        let from_own_node = alloc.get_slab_of_size(64, false);
+
+        assert_eq!(from_other_node.ptr, start_of_other_nodes_slot);
+        assert_eq!(from_own_node.ptr, start_of_own_slot);
     }
 
     #[test]
