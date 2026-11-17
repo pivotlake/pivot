@@ -82,7 +82,7 @@
 //! - [`values`] — the [`AggregationValue`] trait and its container
 //!   implementations (`Compiled`, `Dynamic`), the per-op folds (`Count`, `Sum`,
 //!   …), plus [`AggregationKind`]/[`AggregationSlot`]
-//! - [`hashtables`] — [`AggregatedTable`], [`HashTable`](hashtables::HashTable),
+//! - [`hashtables`] — [`AggregatedTable`], [`HashTable`],
 //!   and associated type machinery
 //! - [`output`] — the merge phase: [`GroupOutputter`] drives it, one
 //!   [`PartitionJob`] per hash partition merges its sources
@@ -105,10 +105,13 @@ pub use output::{GroupOutputter, PartitionJob};
 pub use factory::GroupFactory;
 mod hashtables;
 
+pub(crate) use hashtables::{DEFAULT_CAPACITY, HashTable};
+pub(crate) use keys::RowScratch;
 pub use keys::{
     ArenaKey, HashOnlyIntKeyExtractor, IntKeyExtractor, IntPairKeyExtractor, IntStrKeyExtractor,
     KeyExtractor, RowKeyExtractor, RowKeySchema, StringKeyExtractor,
 };
+pub(crate) use values::StoredValue;
 pub(crate) use values::cast_value_column;
 pub use values::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
