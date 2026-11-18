@@ -1,7 +1,8 @@
 //! Numeric column readers used by the dynamic container.
 //!
-//! - [`I64Reader`] — an integer column (Int16/Int32/Int64) widened to `i64`, or a
-//!   `Decimal64` column's raw unscaled `i64` values read as-is.
+//! - [`I64Reader`] — an integer column (Int16/Int32/Int64) widened to `i64`, a
+//!   `Decimal64` column's raw unscaled `i64` values read as-is, or a date or
+//!   timestamp column read as the day or microsecond count it stores.
 //! - [`F64Reader`] — a float column (Float32/Float64), widened to `f64`.
 //! - [`U128Reader`] — a `Decimal128` column, read as a full `i128`.
 //!
@@ -10,42 +11,48 @@
 //! the op the reader feeds is chosen by the
 //! [`OperationReader`](super::OperationReader) variant, not by the reader.
 
-use crate::operations::unary::group::values::read::{IntRead, Read};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type,
+    Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type,
+    Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{PrimitiveArray, RecordBatch};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 
-/// An Int16, Int32, or Int64 column read as `i64`, or a `Decimal64` column's raw
-/// unscaled `i64` values read as-is (every value of a column shares its scale, so
-/// the raw ordering and sums are the decimal ones).
+/// The values of an integer column read as `i64`. A `Decimal64` column reads as
+/// its raw unscaled `i64` values (every value of a column shares its scale, so
+/// the raw ordering and sums are the decimal ones), a `Date32` column as the
+/// `i32` day counts it stores, and a `Timestamp` column as the `i64` microsecond
+/// counts it stores.
 pub enum I64Reader<'b> {
-    I16(&'b PrimitiveArray<Int16Type>),
-    I32(&'b PrimitiveArray<Int32Type>),
-    I64(&'b PrimitiveArray<Int64Type>),
-    Dec64(&'b PrimitiveArray<Decimal64Type>),
+    I16(&'b [i16]),
+    I32(&'b [i32]),
+    I64(&'b [i64]),
 }
 
 impl<'b> I64Reader<'b> {
     pub(crate) fn bind(batch: &'b RecordBatch, column: usize) -> Self {
         let col = batch.column(column);
         match col.data_type() {
-            DataType::Int16 => I64Reader::I16(col.as_primitive::<Int16Type>()),
-            DataType::Int32 => I64Reader::I32(col.as_primitive::<Int32Type>()),
-            DataType::Int64 => I64Reader::I64(col.as_primitive::<Int64Type>()),
-            DataType::Decimal64(_, _) => I64Reader::Dec64(col.as_primitive::<Decimal64Type>()),
+            DataType::Int16 => I64Reader::I16(col.as_primitive::<Int16Type>().values()),
+            DataType::Int32 => I64Reader::I32(col.as_primitive::<Int32Type>().values()),
+            DataType::Date32 => I64Reader::I32(col.as_primitive::<Date32Type>().values()),
+            DataType::Int64 => I64Reader::I64(col.as_primitive::<Int64Type>().values()),
+            DataType::Decimal64(_, _) => {
+                I64Reader::I64(col.as_primitive::<Decimal64Type>().values())
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                I64Reader::I64(col.as_primitive::<TimestampMicrosecondType>().values())
+            }
             other => panic!("integer aggregate over unsupported column type {other:?}"),
         }
     }
     #[inline(always)]
     pub(crate) fn read(&self, idx: usize) -> i64 {
         match self {
-            I64Reader::I16(a) => IntRead::<Int16Type>::read(a, idx),
-            I64Reader::I32(a) => IntRead::<Int32Type>::read(a, idx),
-            I64Reader::I64(a) => IntRead::<Int64Type>::read(a, idx),
-            I64Reader::Dec64(a) => IntRead::<Decimal64Type>::read(a, idx),
+            I64Reader::I16(values) => (unsafe { *values.get_unchecked(idx) }) as i64,
+            I64Reader::I32(values) => (unsafe { *values.get_unchecked(idx) }) as i64,
+            I64Reader::I64(values) => unsafe { *values.get_unchecked(idx) },
         }
     }
 }
