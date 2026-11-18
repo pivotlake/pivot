@@ -271,11 +271,12 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> Group<K, V> {
         let shared_context = <V::SharedContext as SharedContext>::build(&value_slots, &value_arena);
         let value_output_types: Arc<[DataType]> =
             value_slots.iter().map(|s| s.output_type.clone()).collect();
-        // A string extreme persists its winner lazily during the in-place fold, so
-        // it must not take the radix scatter path (which seeds — and thus
-        // persists — every row's string before any comparison). Disable the switch
-        // when any value slot is a string extreme; other signatures keep radix.
-        let radix = if value_slots.iter().any(|s| s.is_string_extreme()) {
+        // A string extreme persists its winner lazily during the in-place fold,
+        // and a string ANY_VALUE persists once per group, so neither may take the
+        // radix scatter path (which seeds, and thus persists, every row's string).
+        // Disable the switch when any value slot keeps a string in the arena;
+        // other signatures keep radix.
+        let radix = if value_slots.iter().any(|s| s.keeps_string_in_arena()) {
             radix.without_radix()
         } else {
             radix
@@ -1319,6 +1320,175 @@ mod tests {
             .map(|k| (k, format!("a{k:04}"), format!("z{k:04}")))
             .collect();
         assert_eq!(rows, expected);
+    }
+
+    /// Group 1 has only NULL names on the first worker and one repeated name on
+    /// the second, so the merge has to take the side that holds a value. Group
+    /// 2 has no name on either worker.
+    #[test]
+    fn any_value_merges_across_workers_and_skips_nulls() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+
+        let name = "a name longer than twelve bytes";
+        let nullable_batch = |ids: &[i64], names: &[Option<&str>]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ]));
+            let id: ArrayRef = Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+            let names: ArrayRef = Arc::new(StringViewArray::from(names.to_vec()));
+            RecordBatch::try_new(schema, vec![id, names]).unwrap()
+        };
+        let first_worker = nullable_batch(&[1, 1, 2], &[None, None, None]);
+        let second_worker = nullable_batch(&[2, 1, 1], &[None, Some(name), Some(name)]);
+        let slots = vec![AggregationSlot::new(
+            AggregationKind::AnyValue,
+            1,
+            DataType::Utf8View,
+        )];
+
+        let sender = run_group_full::<
+            IntKeyExtractor<arrow_array::types::Int64Type>,
+            Dynamic<i128, false, u8>,
+        >(
+            vec![vec![first_worker], vec![second_worker]],
+            vec![0],
+            slots,
+            None,
+            RadixConfig::DEFAULT,
+        );
+
+        let mut rows: Vec<(i64, Option<String>)> = sender
+            .items
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                let names = batch.column(1).as_string_view();
+                (0..batch.num_rows())
+                    .map(|row| {
+                        let name = names.is_valid(row).then(|| names.value(row).to_string());
+                        (ids.value(row), name)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows, vec![(1, Some(name.to_string())), (2, None)]);
+    }
+
+    /// Group 1 has only NULL values on the first worker and one repeated value
+    /// on the second, so the merge has to take the side that holds a value.
+    /// Group 2 has no value on either worker.
+    #[test]
+    fn any_value_of_a_number_merges_across_workers_and_skips_nulls() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+
+        let nullable_batch = |ids: &[i64], values: &[Option<i64>]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+            ]));
+            let id: ArrayRef = Arc::new(arrow_array::Int64Array::from(ids.to_vec()));
+            let values: ArrayRef = Arc::new(arrow_array::Int64Array::from(values.to_vec()));
+            RecordBatch::try_new(schema, vec![id, values]).unwrap()
+        };
+        let first_worker = nullable_batch(&[1, 1, 2], &[None, None, None]);
+        let second_worker = nullable_batch(&[2, 1, 1], &[None, Some(7), Some(7)]);
+        let slots = vec![AggregationSlot::new(
+            AggregationKind::AnyValue,
+            1,
+            DataType::Int64,
+        )];
+
+        let sender = run_group_full::<IntKeyExtractor<Int64Type>, Dynamic<i64, false, u8>>(
+            vec![vec![first_worker], vec![second_worker]],
+            vec![0],
+            slots,
+            None,
+            RadixConfig::DEFAULT,
+        );
+
+        let mut rows: Vec<(i64, Option<i64>)> = sender
+            .items
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>();
+                let values = batch.column(1).as_primitive::<Int64Type>();
+                (0..batch.num_rows())
+                    .map(|row| {
+                        (
+                            ids.value(row),
+                            values.is_valid(row).then(|| values.value(row)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(rows, vec![(1, Some(7)), (2, None)]);
+    }
+
+    /// Each worker holds one row of the group, with a NULL in a different
+    /// column. Two FIRST slots together must give one of those two rows.
+    #[test]
+    fn first_slots_of_a_group_come_from_one_row_across_workers() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+
+        let name = "a name longer than twelve bytes";
+        let one_row_batch = |value: Option<i64>, name: Option<&str>| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+                Field::new("name", DataType::Utf8View, true),
+            ]));
+            let id: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1]));
+            let values: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![value]));
+            let names: ArrayRef = Arc::new(StringViewArray::from(vec![name]));
+            RecordBatch::try_new(schema, vec![id, values, names]).unwrap()
+        };
+        let first_worker = one_row_batch(None, Some(name));
+        let second_worker = one_row_batch(Some(7), None);
+        let slots = vec![
+            AggregationSlot::new(AggregationKind::First, 1, DataType::Int64),
+            AggregationSlot::new(AggregationKind::First, 2, DataType::Utf8View),
+        ];
+
+        let sender = run_group_full::<IntKeyExtractor<Int64Type>, Dynamic<i128, false, u8>>(
+            vec![vec![first_worker], vec![second_worker]],
+            vec![0],
+            slots,
+            None,
+            RadixConfig::DEFAULT,
+        );
+
+        let rows: Vec<(Option<i64>, Option<String>)> = sender
+            .items
+            .iter()
+            .flat_map(|batch| {
+                let values = batch.column(1).as_primitive::<Int64Type>();
+                let names = batch.column(2).as_string_view();
+                (0..batch.num_rows())
+                    .map(|row| {
+                        (
+                            values.is_valid(row).then(|| values.value(row)),
+                            names.is_valid(row).then(|| names.value(row).to_string()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0] == (None, Some(name.to_string())) || rows[0] == (Some(7), None),
+            "{rows:?}"
+        );
     }
 
     // ---- LIMIT pushdown (per-worker TopK / First) ----
