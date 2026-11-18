@@ -33,13 +33,12 @@
 use super::{
     DataFileLocation, DirectoryListing, FileRef, ListedObject, ObjectPath, ObjectStore,
     ObjectVersion, Result, StoreConnection, StoreCredentials, StoreError, absolute_object_key,
-    encode_child_key, object_key, parse_iso8601_millis, percent_encode,
+    encode_child_key, object_key, parse_iso8601_millis, percent_encode, unix_now,
 };
 use base64::Engine;
 use dispatch::io::RequestAuth;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Re-mint a token once it's within this many seconds of expiry. Generous so a
 /// token primed at query start stays valid for the whole query's worker reads.
@@ -771,13 +770,6 @@ fn field(credentials: &serde_json::Value, name: &str) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| StoreError::Config(format!("credential file missing `{name}`")))
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs()
 }
 
 fn base64url(bytes: &[u8]) -> String {
