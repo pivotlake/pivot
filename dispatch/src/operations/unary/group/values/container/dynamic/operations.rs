@@ -13,7 +13,7 @@ use super::super::super::{
 };
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use arrow_array::{RecordBatch, StringViewArray};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use std::array;
 use std::sync::Arc;
 
@@ -70,9 +70,10 @@ impl<'b> OperationReader<'b> {
         }
     }
 
-    /// Binds a numeric column to the reader for its value family. An integer or
-    /// `Decimal64` column reads as `i64` (a decimal's raw unscaled values fold
-    /// like an integer's), a float as `f64`, a `Decimal128` (a decimal column or
+    /// Binds a numeric column to the reader for its value family. An integer,
+    /// `Decimal64`, date, or timestamp column reads as `i64` (a decimal's raw
+    /// unscaled values and a date's or timestamp's stored count fold like an
+    /// integer's), a float as `f64`, a `Decimal128` (a decimal column or
     /// a re-read wide partial) as `i128`.
     fn bind_numeric(
         batch: &'b RecordBatch,
@@ -82,7 +83,12 @@ impl<'b> OperationReader<'b> {
         on_u128: fn(U128Reader<'b>) -> Self,
     ) -> Self {
         match batch.column(column).data_type() {
-            DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Decimal64(_, _) => {
+            DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Decimal64(_, _)
+            | DataType::Date32
+            | DataType::Timestamp(TimeUnit::Microsecond, _) => {
                 on_i64(I64Reader::bind(batch, column))
             }
             DataType::Float32 | DataType::Float64 => on_f64(F64Reader::bind(batch, column)),

@@ -23,11 +23,10 @@ pub(super) mod grouped;
 mod grouped_distinct;
 pub(super) mod reinterpret;
 
-use self::reinterpret::{reinterpret_columns, reinterpret_output, temporal_to_int};
+use self::reinterpret::{reinterpret_output, temporal_to_int};
 use crate::compile::Error;
 use crate::expression::{AggregateFunc, Expression};
 use crate::types::Type;
-use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use dispatch::{
     AggregationKind, AggregationSlot, GroupLimit, RecordBatchOperatorSpec, RowKeySchema,
@@ -119,15 +118,6 @@ impl Aggregate {
             }
         }
 
-        // Aggregates compute on the int a temporal column stores (a DATE is Int32
-        // days, a TIMESTAMP is Int64 seconds), so reinterpret any temporal value
-        // column to that int before the readers see it, and restore the temporal
-        // type on the output (group keys, and MIN/MAX of a date) afterwards. The
-        // int-ify is gated to a MIN/MAX of a date/timestamp, so ordinary
-        // aggregates and a plain `GROUP BY date` (whose key the row reader already
-        // casts) pay nothing.
-        let input = self.int_ify_temporal_values(input);
-
         // One `COUNT(DISTINCT)` over a GROUP BY, alone or mixed with non-distinct
         // aggregates, lowers to a two-level GROUP BY.
         let n_distinct = self
@@ -149,43 +139,23 @@ impl Aggregate {
             // a single computed key) lowers through the general grouped path.
             self.compile_grouped(input, nullability)?
         };
-        Ok(self.restore_declared_output(grouped))
+        Ok(self.restore_declared_key_types(grouped))
     }
 
-    /// Reinterpret every temporal column of the aggregate input to the int it
-    /// stores (`Date32 -> Int32`, `Timestamp -> Int64`), zero-copy, so the value
-    /// readers (which only know int columns) can read a `MIN`/`MAX` of a date.
-    /// A no-op unless the aggregate actually takes a `MIN`/`MAX` of a date/
-    /// timestamp, so the common paths are untouched.
-    fn int_ify_temporal_values(&self, input: RecordBatchOperatorSpec) -> RecordBatchOperatorSpec {
-        let has_temporal_value = self
-            .expressions
-            .iter()
-            .any(|e| aggregate_value_temporal(e).is_some());
-        if !has_temporal_value {
-            return input;
-        }
-        input.project(|| {
-            |batch: RecordBatch| Ok(reinterpret_columns(batch, |_, dt| temporal_to_int(dt))?)
-        })
-    }
-
-    /// Restore the declared arrow type on the grouped/global output's columns:
-    /// the group-key columns lead (one per `self.groups`, typed by its
-    /// `result_type`), followed by one value column per `self.expressions` (typed
-    /// only for a `MIN`/`MAX` of a date). A temporal key/value gets its
-    /// `Date32`/`Timestamp` back; a decimal key gets its declared
+    /// Restore the declared arrow type on the output's group-key columns, which
+    /// lead the output (one per `self.groups`, typed by its `result_type`). The
+    /// value columns that follow already carry their declared types. A temporal
+    /// key gets its `Date32`/`Timestamp` back; a decimal key gets its declared
     /// `Decimal64(p, s)`/`Decimal128(p, s)` restamped over the raw values the
     /// group operator emits (a metadata-only restamp inside
     /// [`reinterpret_columns`], never a rescaling arrow cast). Zero-copy where
     /// the widths match.
-    fn restore_declared_output(&self, op: RecordBatchOperatorSpec) -> RecordBatchOperatorSpec {
-        let mut targets: Vec<Option<DataType>> = self
+    fn restore_declared_key_types(&self, op: RecordBatchOperatorSpec) -> RecordBatchOperatorSpec {
+        let targets: Vec<Option<DataType>> = self
             .groups
             .iter()
             .map(|g| g.result_type().ok().and_then(|t| key_output_type(&t)))
             .collect();
-        targets.extend(self.expressions.iter().map(aggregate_value_temporal));
         reinterpret_output(op, targets)
     }
 
@@ -206,9 +176,7 @@ impl Aggregate {
 /// Each slot's output type is DuckDB's declared result type for the call (its
 /// physical arrow type: `BIGINT`→`Int64` for a count, `HUGEINT`→`Decimal128` for
 /// a sum, the input type for a `MIN`/`MAX`). The accumulator may store it at a
-/// different width; the output phase casts to this. A `MIN`/`MAX` of a date keeps
-/// its physical int here and is restored to the temporal type by
-/// [`Aggregate::restore_declared_output`], the one place dates are coerced.
+/// different width; the output phase casts to this, a date or timestamp included.
 fn aggregation_slots(exprs: &[Expression]) -> Result<Vec<AggregationSlot>, Error> {
     exprs
         .iter()
@@ -246,8 +214,7 @@ fn aggregation_slots(exprs: &[Expression]) -> Result<Vec<AggregationSlot>, Error
 /// `MIN`/`MAX` `kind` if so. The value family (string / integer / float) is chosen
 /// by the column type at bind, not encoded in the kind: a `Utf8` column folds the
 /// byte extreme through the value arena, an integer/temporal one the numeric extreme
-/// (`Date`/`Timestamp` seen as the int they store, after
-/// [`Aggregate::int_ify_temporal_values`]), a float one in `f64`, a decimal one at
+/// (`Date`/`Timestamp` read as the int they store), a float one in `f64`, a decimal one at
 /// its carrier width (`i64` for `Decimal64`, the wide `i128` for `Decimal128`; its
 /// raw unscaled values order exactly as the decimal values, since every value of a
 /// column shares its scale). `None` for any other type, so
@@ -295,18 +262,6 @@ pub(super) fn key_output_type(t: &Type) -> Option<DataType> {
     match t {
         Type::Decimal { .. } | Type::Boolean => Some(crate::types::physical_arrow_type(t)),
         _ => temporal_output_type(t),
-    }
-}
-
-/// The temporal arrow type a `MIN`/`MAX` aggregate emits, or `None` for any other
-/// expression (or a `MIN`/`MAX` over a non-temporal column). Used to gate the
-/// int-ify of value columns and to restore the temporal type on the output.
-fn aggregate_value_temporal(e: &Expression) -> Option<DataType> {
-    match e {
-        Expression::AggregateFunc(AggregateFunc::Min(a) | AggregateFunc::Max(a)) => {
-            temporal_output_type(&a.column().return_type)
-        }
-        _ => None,
     }
 }
 

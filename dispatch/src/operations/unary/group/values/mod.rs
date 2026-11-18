@@ -111,6 +111,9 @@ impl AggregationSlot {
 /// - `Decimal128 -> Decimal64`: an `i128` cell (a signature another slot forced
 ///   wide) whose slot declares `Decimal64(p, s)` — narrow each raw value to
 ///   `i64`, exact because a declared precision of at most 18 digits fits.
+///
+/// A date held in an `i128` cell goes through the `Int32` day count it stores,
+/// because arrow has no cast from a decimal to `Date32`.
 pub(crate) fn cast_value_column(
     field: Field,
     column: ArrayRef,
@@ -157,6 +160,11 @@ pub(crate) fn cast_value_column(
                     .with_precision_and_scale(*precision, *scale)
                     .expect("declared decimal shape is valid"),
             )
+        }
+        (DataType::Decimal128(_, _), DataType::Date32) => {
+            let days = arrow::compute::cast(&column, &DataType::Int32)
+                .expect("a value of a Date32-declared slot fits in i32");
+            arrow::compute::cast(&days, output_type).expect("an Int32 column casts to Date32")
         }
         _ => arrow::compute::cast(&column, output_type).expect("aggregate output column cast"),
     };

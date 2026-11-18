@@ -2,8 +2,8 @@
 //!
 //! Used wherever pivot crosses the int/temporal boundary: the scan that
 //! introduces `Date32`/`Timestamp`, the late-materialization fetch that does the
-//! same for late-read columns, and the aggregate's int-in / temporal-out
-//! boundary. The cast between an int and its same-width temporal type is
+//! same for late-read columns, and the aggregate's group keys, which group as
+//! ints and come out temporal. The cast between an int and its same-width temporal type is
 //! zero-copy (it shares the underlying buffer); only the per-column schema is
 //! rebuilt.
 
@@ -88,9 +88,8 @@ fn reinterpret_array(col: &ArrayRef, dt: &DataType) -> ArrayRef {
 }
 
 /// The backing int a temporal arrow column drops to (`Date32 -> Int32`,
-/// `Timestamp -> Int64`), or `None` for a non-temporal column. This is the
-/// group-by boundary coercion: the only place a temporal column becomes an int,
-/// so the row encoder and int reducers can compute on the day/second count.
+/// `Timestamp -> Int64`), or `None` for a non-temporal column. The row encoder
+/// groups a temporal key on this int.
 pub(crate) fn temporal_to_int(data_type: &DataType) -> Option<DataType> {
     match data_type {
         DataType::Date32 => Some(DataType::Int32),

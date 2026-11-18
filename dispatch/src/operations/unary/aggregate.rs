@@ -37,13 +37,13 @@ use crate::operations::{Built, BuiltUnary};
 use crate::waker::waker_set;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowPrimitiveType, Decimal64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, UInt8Type, UInt16Type, UInt32Type,
+    ArrowPrimitiveType, Date32Type, Decimal64Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
 };
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int64Array, PrimitiveArray, RecordBatch, StringViewArray,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use std::sync::Arc;
 use std::sync::mpsc;
 
@@ -71,7 +71,9 @@ impl NumOp {
     /// Reduce one batch's integer column by this op, or `None` if the column is
     /// empty. Dispatches the column width here, once per batch, into a
     /// monomorphic loop. A `Decimal64` column folds its raw unscaled `i64`s
-    /// through the integer ops like any other 64-bit width. A `Decimal128`
+    /// through the integer ops like any other 64-bit width. A `Date32` or
+    /// `Timestamp` column folds the day or microsecond counts it stores, through
+    /// the loop of the integer width that holds them. A `Decimal128`
     /// column (a wide decimal's raw unscaled values, or a re-read wide partial)
     /// folds its full `i128`s through the wide ops into the wide cell the
     /// planner picked.
@@ -87,6 +89,14 @@ impl NumOp {
             DataType::Decimal64(_, _) => {
                 self.reduce_int_primitive::<A, Decimal64Type>(arr.as_primitive())
             }
+            DataType::Date32 => self.reduce_int_primitive::<A, Int32Type>(
+                &arr.as_primitive::<Date32Type>().reinterpret_cast(),
+            ),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => self
+                .reduce_int_primitive::<A, Int64Type>(
+                    &arr.as_primitive::<TimestampMicrosecondType>()
+                        .reinterpret_cast(),
+                ),
             DataType::Decimal128(_, _) => self.reduce_wide_primitive::<A>(arr.as_primitive()),
             other => panic!("aggregate: unsupported column type {other:?}"),
         }

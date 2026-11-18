@@ -411,9 +411,9 @@ pub(super) fn column_nullable(nullability: &[bool], column: usize) -> bool {
 
 /// The canonical column type a computed group key or aggregate argument is
 /// materialised as. Strings and temporal values keep their own type (a temporal
-/// key/value flows through the same int-ify/restore path a plain temporal column
-/// does, so its output is restored to `Date`/`Timestamp` rather than left a raw
-/// int); integer widths are widened to the `Int64` the numeric readers consume
+/// key or value is grouped and aggregated exactly as a plain temporal column
+/// is, so its output is a `Date`/`Timestamp` rather than a raw int); integer
+/// widths are widened to the `Int64` the numeric readers consume
 /// (an integer group key is the exception: the caller keeps its declared width).
 /// Any other result type has no materialised column, so the caller rejects it
 /// rather than silently coercing it.
