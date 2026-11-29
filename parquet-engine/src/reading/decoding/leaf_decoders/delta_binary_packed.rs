@@ -131,7 +131,7 @@ where
 {
     type Builder = PrimitiveBuilder<T>;
 
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         self.position = self.position.flatten_over(&self.data);
         self.data = Vec::new();
     }

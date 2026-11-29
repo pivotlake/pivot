@@ -266,7 +266,7 @@ impl Decoder {
             let mut decoder = self.active.take().unwrap();
             decoder.finish_range().decoded();
             if self.lets_go_of_pages_between_ranges {
-                decoder.let_go_of_page_bytes();
+                decoder.unpin_pages_of_sent_rows();
             }
             self.idle.push(decoder);
             // A row group whose ranges are all decoded gets no further range

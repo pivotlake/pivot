@@ -163,7 +163,7 @@ pub trait LeafDecoder {
     /// [`take_back_page_bytes`](Self::take_back_page_bytes) has given the
     /// bytes back and [`adopt_dictionary`](Self::adopt_dictionary) the
     /// dictionary.
-    fn let_go_of_page_bytes(&mut self);
+    fn unpin_pages_of_sent_rows(&mut self);
 
     /// Takes back, as `data`, the bytes of the page being read: the bytes
     /// it let go of, in buffers that may be cut differently.
@@ -237,7 +237,7 @@ pub trait DecodePlain {
     fn skip(&mut self, size: usize);
 
     /// Lets go of the page's bytes and keeps the place in them.
-    fn let_go_of_page_bytes(&mut self);
+    fn unpin_pages_of_sent_rows(&mut self);
 
     /// Takes back, as `data`, the bytes it let go of, in buffers that may
     /// be cut differently.
@@ -264,7 +264,7 @@ pub trait DecodeEncoding: Sized {
     fn skip(&mut self, size: usize);
 
     /// Lets go of the page's bytes and keeps the place in them.
-    fn let_go_of_page_bytes(&mut self);
+    fn unpin_pages_of_sent_rows(&mut self);
 
     /// Takes back, as `data`, the bytes it let go of, in buffers that may
     /// be cut differently.
@@ -291,7 +291,7 @@ impl<B: ArrayBuilder> DecodeEncoding for Unsupported<B> {
         match self.0 {}
     }
 
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         match self.0 {}
     }
 

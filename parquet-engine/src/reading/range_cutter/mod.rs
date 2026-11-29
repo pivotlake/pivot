@@ -123,11 +123,13 @@ mod tests {
     use crate::types::metadata::{
         ColumnChunkMeta, QueryRowGroupMetadata, RowGroupMetadata, RowSelection,
     };
+    use crate::types::page::DecompressedPageType;
     use crate::types::table::ParquetTable;
     use arrow_array::{ArrayRef, Int32Array, Scalar};
     use bytes::Bytes;
     use dispatch::memory::init_test_free_pool;
     use dispatch::test_utils::{feed_unary, run_unary_to_completion};
+    use std::sync::atomic::Ordering;
 
     /// A table over one dictionary encoded `Int32` column.
     fn i32_dictionary_table(num_rows: i64) -> Arc<ParquetTable> {

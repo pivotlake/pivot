@@ -261,7 +261,7 @@ impl<V: ByteViewType> PlainPageDecoder<V> {
 impl<V: ByteViewType> DecodePlain for PlainPageDecoder<V> {
     type Builder = ViewBuilder<V>;
 
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         self.position = self.position.flatten_over(&self.data);
         self.data = Vec::new();
         self.buffers = Vec::new();

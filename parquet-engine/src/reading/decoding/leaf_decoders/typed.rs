@@ -44,13 +44,13 @@ pub enum ValueDecoder<L: LeafType> {
 
 impl<L: LeafType> ValueDecoder<L> {
     /// Lets go of the page's bytes and keeps the place in them.
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         match self {
-            ValueDecoder::Plain(p) => p.let_go_of_page_bytes(),
-            ValueDecoder::Dictionary(r) => r.let_go_of_page_bytes(),
-            ValueDecoder::DeltaBinaryPacked(d) => d.let_go_of_page_bytes(),
-            ValueDecoder::DeltaLengthByteArray(d) => d.let_go_of_page_bytes(),
-            ValueDecoder::Rle(d) => d.let_go_of_page_bytes(),
+            ValueDecoder::Plain(p) => p.unpin_pages_of_sent_rows(),
+            ValueDecoder::Dictionary(r) => r.unpin_pages_of_sent_rows(),
+            ValueDecoder::DeltaBinaryPacked(d) => d.unpin_pages_of_sent_rows(),
+            ValueDecoder::DeltaLengthByteArray(d) => d.unpin_pages_of_sent_rows(),
+            ValueDecoder::Rle(d) => d.unpin_pages_of_sent_rows(),
         }
     }
 
@@ -520,9 +520,9 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
     /// definition levels were decoded when it was opened, so only its
     /// values' decoder reads the bytes. The dictionary may hold the bytes
     /// of its page, and comes again with the next rows.
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         if let Some(read_page) = &mut self.read_page {
-            read_page.decoder.let_go_of_page_bytes();
+            read_page.decoder.unpin_pages_of_sent_rows();
         }
         self.dict = None;
     }
@@ -725,7 +725,7 @@ mod tests {
         dec.insert_page(data_page(bytes.clone(), 4, 0));
         let first = dec.read(&mut alloc, 1).unwrap();
 
-        dec.let_go_of_page_bytes();
+        dec.unpin_pages_of_sent_rows();
         dec.take_back_page_bytes(bytes.chunks(6).map(Bytes::copy_from_slice).collect());
         let rest = dec.read(&mut alloc, 3).unwrap();
 

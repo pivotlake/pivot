@@ -76,7 +76,7 @@ impl BooleanPlainDecoder {
 impl DecodePlain for BooleanPlainDecoder {
     type Builder = BooleanBuilder;
 
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         self.position = self.position.flatten_over(&self.data);
         self.data = Vec::new();
     }
@@ -176,8 +176,8 @@ fn decode_varint(bytes: &[u8]) -> (usize, usize) {
 impl DecodeEncoding for BooleanRleDecoder {
     type Builder = BooleanBuilder;
 
-    fn let_go_of_page_bytes(&mut self) {
-        self.bits.let_go_of_page_bytes();
+    fn unpin_pages_of_sent_rows(&mut self) {
+        self.bits.unpin_pages_of_sent_rows();
     }
 
     fn take_back_page_bytes(&mut self, data: Vec<Bytes>) {

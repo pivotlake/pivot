@@ -296,10 +296,10 @@ impl RowGroupDecoder {
     /// their dictionaries, between two ranges. Each keeps its place, and
     /// the next range brings the dictionaries, and the pages if it
     /// continues this one.
-    pub fn let_go_of_page_bytes(&mut self) {
+    pub fn unpin_pages_of_sent_rows(&mut self) {
         assert!(self.range.is_none(), "pages are let go of between ranges");
         for leaf_decoder in &mut self.leaf_decoders {
-            leaf_decoder.let_go_of_page_bytes();
+            leaf_decoder.unpin_pages_of_sent_rows();
         }
         self.has_let_go_of_pages = true;
     }

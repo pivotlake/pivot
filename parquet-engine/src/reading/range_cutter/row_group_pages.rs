@@ -455,7 +455,7 @@ impl RowGroupPages {
     /// A reader does this when the rows it cuts next are long in being
     /// asked for: the cache may then give the pages' memory to something
     /// else, and keeps them for as long as nothing else needs it.
-    pub(crate) fn let_go_of_page_bytes(&mut self) {
+    pub(crate) fn unpin_pages_of_sent_rows(&mut self) {
         for column in &mut self.columns {
             if let Some(dictionary) = &column.dictionary
                 && column.dictionary_page_key.is_some()
@@ -694,7 +694,7 @@ mod tests {
     fn a_dictionary_unpinned_with_its_pages_is_read_through_again_once_its_bytes_are_back() {
         let mut pages = pages_of_one_cached_page_and_its_dictionary();
 
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
         let is_every_page_back = pages.take_back_page_bytes(|_| Some(vec![Bytes::new()]));
         let range = pages.cut_range(0);
 
@@ -706,7 +706,7 @@ mod tests {
     fn a_dictionary_whose_page_comes_back_cut_otherwise_is_asked_for_again() {
         let mut pages = pages_of_one_cached_page_and_its_dictionary();
 
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
         let cut_in_two = || Some(vec![Bytes::new(), Bytes::new()]);
         let is_every_page_back = pages.take_back_page_bytes(|_| cut_in_two());
         let stretches = pages.list_stretches_to_ask_for(3);
@@ -750,7 +750,7 @@ mod tests {
         let mut pages = pages_of_one_cached_page();
         let first = pages.cut_range(0);
 
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
         let held_while_let_go = pages.held_pages(0);
         let is_every_page_back = pages.take_back_page_bytes(|_| Some(Vec::new()));
         let second = pages.cut_range(1);
@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn a_page_the_cache_holds_no_more_is_asked_for_again_once() {
         let mut pages = pages_of_one_cached_page();
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
 
         let is_every_page_back = pages.take_back_page_bytes(|_| None);
         let asked_for = pages.list_stretches_to_ask_for(3);
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn a_page_asked_for_again_is_not_taken_from_the_cache_before_it_arrives() {
         let mut pages = pages_of_one_cached_page();
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
         pages.take_back_page_bytes(|_| None);
         pages.list_stretches_to_ask_for(3);
 
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn a_page_asked_for_again_is_cut_once_it_arrives() {
         let mut pages = pages_of_one_cached_page();
-        pages.let_go_of_page_bytes();
+        pages.unpin_pages_of_sent_rows();
         pages.take_back_page_bytes(|_| None);
 
         pages.insert_page(0, 0, 0, 40_000, data_page(40_000), None);

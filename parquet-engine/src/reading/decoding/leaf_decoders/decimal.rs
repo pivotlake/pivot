@@ -204,7 +204,7 @@ pub struct DecimalPlainDecoder<T: DecimalCarrier, S: DecimalStorage> {
 impl<T: DecimalCarrier, S: DecimalStorage> DecodePlain for DecimalPlainDecoder<T, S> {
     type Builder = PrimitiveBuilder<T>;
 
-    fn let_go_of_page_bytes(&mut self) {
+    fn unpin_pages_of_sent_rows(&mut self) {
         self.position = self.position.flatten_over(&self.data);
         self.data = Vec::new();
     }
@@ -420,8 +420,8 @@ impl<T: DecimalCarrier, S: DecimalStorage> LeafDecoder for DecimalLeafDecoder<T,
         self.inner.restart_at_page(page_idx);
     }
 
-    fn let_go_of_page_bytes(&mut self) {
-        self.inner.let_go_of_page_bytes();
+    fn unpin_pages_of_sent_rows(&mut self) {
+        self.inner.unpin_pages_of_sent_rows();
     }
 
     fn take_back_page_bytes(&mut self, data: Vec<Bytes>) {

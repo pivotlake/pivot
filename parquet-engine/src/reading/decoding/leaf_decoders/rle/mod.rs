@@ -406,7 +406,7 @@ impl RleDecoder {
 
     /// Lets go of the page's bytes and keeps the place in them, with the
     /// run it is in.
-    pub fn let_go_of_page_bytes(&mut self) {
+    pub fn unpin_pages_of_sent_rows(&mut self) {
         self.position = self.position.flatten_over(&self.data);
         self.data = Vec::new();
     }
