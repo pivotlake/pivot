@@ -27,24 +27,17 @@
 //! into its pages and its dictionary, so those blocks stay counted until
 //! the last array of them is dropped.
 //!
-//! # Who waits for room, and what goes ahead without it
-//!
-//! The compacter releases rows to be decoded while the budget has room
-//! for their decoded values. Their pages are another matter: a page is
-//! decompressed whole, however few of its rows are released, so its size
-//! is only known where the page is. The `DecompressGate` lets a released
-//! page through only if the budget has room for the page's decompressed
-//! size, and lets go of it otherwise, until memory is given back.
+//! # What goes ahead when there is no room
 //!
 //! The read does what the output cannot go on without even when the
-//! budget has no room, since nothing else would give memory back: the
-//! compacter marks those rows as *required*, and a page that holds one
-//! goes through whatever the budget says. That holds only while no output
-//! row group is *in flight*: sent on by the read in every column, with its
-//! last column chunks not stored yet. A row group in flight is being
-//! encoded or stored, which gives its memory back without anything more
-//! from the read, so the read waits for it instead. Otherwise a storage
-//! that has stopped taking bytes would be fed row groups without end.
+//! budget has no room, since nothing else would give memory back. That
+//! holds only while no output row group is *in flight*: sent on by the
+//! read in every column, with its last column chunks not stored yet. A
+//! row group in flight is
+//! being encoded or stored, which gives its memory back without anything
+//! more from the read, so the read waits for it instead. Otherwise a
+//! storage that has stopped taking bytes would be fed row groups without
+//! end.
 //!
 //! Pins are dropped on any thread, so the count is shared between
 //! threads. Giving memory back wakes the compaction worker, where the
@@ -91,12 +84,6 @@ impl MemoryBudget {
     /// Count `bytes` more as held, by their size.
     pub(super) fn add(&self, bytes: usize) {
         self.blocks.add_bytes(bytes);
-    }
-
-    /// Count `bytes` more as held, by their size, if that does not pass
-    /// the limit. Returns whether they were counted.
-    pub(super) fn try_add(&self, bytes: usize) -> bool {
-        self.blocks.try_add_bytes(bytes)
     }
 
     /// Count `bytes` fewer as held.

@@ -171,7 +171,6 @@ impl CompactionRead {
         has_progressed |= self.fetch_sort_columns_of_overlapping_row_groups();
         has_progressed |= self.decide_row_order_of_output_row_groups()?;
         has_progressed |= self.start_decoding_other_columns();
-        self.require_rows_the_output_waits_for();
         has_progressed |= self.start_decoding_sort_keys_ahead();
         self.requests.wake_gates_after_releases();
         has_progressed |= self.fetch_other_columns_ahead();
@@ -397,10 +396,6 @@ impl CompactionRead {
                                 &mut self.requests,
                             );
                         }
-                        if is_required {
-                            let key_row = needed_key.row..rows_end;
-                            file.require_rows(column, &key_row, &mut self.requests);
-                        }
                     }
                     break;
                 }
@@ -492,30 +487,6 @@ impl CompactionRead {
             }
         }
         has_started
-    }
-
-    /// Mark as required the rows the output cannot go on without, so that
-    /// their pages are decompressed whatever the memory budget says: the
-    /// next merged batch to send of the first unsent column of the oldest
-    /// output row group, while no output row group is being encoded or
-    /// stored. Those rows may have been released earlier, while the budget
-    /// had room, and their pages refused since.
-    fn require_rows_the_output_waits_for(&mut self) {
-        if self.requests.memory_budget.has_output_row_group_in_flight() {
-            return;
-        }
-        let Some(row_group) = self.output_row_groups.front() else {
-            return;
-        };
-        let Some(next) = row_group.find_first_unsent() else {
-            return;
-        };
-        let rows_per_file = &row_group.merged_batches[next.batch].rows_per_file;
-        for (file, rows) in rows_per_file.iter().enumerate() {
-            if !rows.is_empty() {
-                self.files[file].require_rows(next.column, rows, &mut self.requests);
-            }
-        }
     }
 
     /// Let the workers decompress and decode sort keys further ahead than

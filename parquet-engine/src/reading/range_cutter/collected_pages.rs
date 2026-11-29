@@ -144,7 +144,6 @@ impl CollectedPages {
                 // read through; a dictionary excluding the pushed-down
                 // constant prunes the row group before any range is cut.
                 let leaf = &open.leaf_decoders[column];
-                let page_bytes = data.iter().map(|buffer| buffer.len()).sum();
                 let built = self
                     .allocator
                     .with(|allocator| leaf.build_dictionary(header, data, allocator));
@@ -159,7 +158,7 @@ impl CollectedPages {
                     }
                     BuiltDictionary::Built(dictionary) => {
                         open.pages
-                            .insert_dictionary(column, dictionary, page.cache_key, page_bytes)
+                            .insert_dictionary(column, dictionary, page.cache_key)
                     }
                 }
             }

@@ -187,7 +187,8 @@ impl ReleasedRowsCutter {
     /// whether every page is pinned.
     ///
     /// A page the cache holds no more is asked for again, and arrives like
-    /// any page: its decompressed size is counted as held from here on.
+    /// any page: its compressed size is counted as held from here on, as a
+    /// chunk's is when it is requested.
     fn pin_pages_of(&mut self, read: usize) -> UnaryResult<bool> {
         let read_key = self.open_column_reads[&read].read_key;
         let pages = self.collected_pages.pages_of(read_key);
@@ -208,7 +209,7 @@ impl ReleasedRowsCutter {
         }
         let (row_group, column) = self.gated_reads.find_row_group_and_column(read);
         for page_stretch in pages.list_stretches_to_ask_for(self.worker) {
-            self.memory_budget.add(page_stretch.decompressed_bytes);
+            self.memory_budget.add(page_stretch.len);
             let selection = RowSelection::PageStretch(Arc::new(page_stretch));
             let page_request =
                 QueryRowGroupMetadata::new_of_column(&self.table, row_group, column, selection);

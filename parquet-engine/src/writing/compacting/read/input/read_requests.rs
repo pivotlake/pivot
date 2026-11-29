@@ -110,34 +110,16 @@ impl ReadRequests {
         self.has_releases_to_wake_gates_for = true;
     }
 
-    /// Let the pages of every row before `rows_end` of table column
-    /// `column` of the row group at `row_group` be decompressed whatever
-    /// the memory budget says: the output cannot go on without those rows.
-    pub(crate) fn require_rows_before(&mut self, row_group: usize, column: usize, rows_end: u32) {
-        let read = self.gated_reads.index_read(row_group, column);
-        if self.gated_reads.require_rows_before(read, rows_end) {
-            self.has_releases_to_wake_gates_for = true;
-        }
-    }
-
-    /// If rows were released or became required since the last call, wake
-    /// the workers whose gates and cutters hold pages, so that they look
-    /// again at what may go on. The gates are woken too when one of them
-    /// was refused room for a released page and the memory budget has room
-    /// again.
+    /// If rows were released since the last call, wake the workers whose
+    /// gates and cutters hold pages, so that they look again at what is
+    /// released.
     pub(crate) fn wake_gates_after_releases(&mut self) {
-        let waker_set = dispatch::waker::waker_set();
         if std::mem::take(&mut self.has_releases_to_wake_gates_for) {
+            let waker_set = dispatch::waker::waker_set();
             self.gated_reads
                 .waiting_decompress_gates
                 .wake_all(waker_set);
             self.gated_reads.waiting_cutters.wake_all(waker_set);
-        } else if self.memory_budget.has_room_for(0)
-            && self.gated_reads.take_page_waiting_for_room()
-        {
-            self.gated_reads
-                .waiting_decompress_gates
-                .wake_all(waker_set);
         }
     }
 

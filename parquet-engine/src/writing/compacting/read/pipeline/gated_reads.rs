@@ -24,7 +24,7 @@
 //! let through.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use dispatch::waker::WaitingWorkers;
 
@@ -53,14 +53,6 @@ pub(crate) struct GatedReads {
     /// For each read, the row of its row group before which every row is
     /// released. Only the compacter writes it.
     released_rows_end: Vec<AtomicU32>,
-    /// For each read, the row of its row group before which the output
-    /// cannot go on without every row: their pages are decompressed
-    /// whatever the memory budget says. Only the compacter writes it.
-    required_rows_end: Vec<AtomicU32>,
-    /// Whether a `DecompressGate` may hold a released page that the memory
-    /// budget had no room for. The compacter wakes the gates when memory
-    /// was given back since.
-    has_page_waiting_for_room: AtomicBool,
     /// The workers whose `DecompressGate` has a page waiting that is not
     /// released.
     pub(crate) waiting_decompress_gates: WaitingWorkers,
@@ -94,10 +86,6 @@ impl GatedReads {
             released_rows_end: (0..row_group_count * column_count)
                 .map(|_| AtomicU32::new(0))
                 .collect(),
-            required_rows_end: (0..row_group_count * column_count)
-                .map(|_| AtomicU32::new(0))
-                .collect(),
-            has_page_waiting_for_room: AtomicBool::new(false),
             waiting_decompress_gates: WaitingWorkers::new(worker_count),
             waiting_cutters: WaitingWorkers::new(worker_count),
             let_through_compressed_bytes: AtomicUsize::new(0),
@@ -131,31 +119,6 @@ impl GatedReads {
     /// workers are woken.
     pub(crate) fn release_rows_before(&self, read: usize, rows_end: u32) {
         self.released_rows_end[read].store(rows_end, Ordering::SeqCst);
-    }
-
-    /// Let the pages of every row of `read` before `rows_end` be
-    /// decompressed whatever the memory budget says: the output cannot go
-    /// on without those rows. Returns whether that is news.
-    pub(crate) fn require_rows_before(&self, read: usize, rows_end: u32) -> bool {
-        self.required_rows_end[read].fetch_max(rows_end, Ordering::SeqCst) < rows_end
-    }
-
-    /// Whether the output cannot go on without row `row` of `read`.
-    pub(crate) fn is_row_required(&self, read: usize, row: u32) -> bool {
-        row < self.required_rows_end[read].load(Ordering::SeqCst)
-    }
-
-    /// Record that a gate is about to ask the memory budget for room for a
-    /// released page, and will hold the page if there is none. It is
-    /// recorded before the gate asks, so that memory given back right
-    /// after the budget refused is not missed.
-    pub(crate) fn record_page_asking_for_room(&self) {
-        self.has_page_waiting_for_room.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether a gate has asked for room since this was last called.
-    pub(crate) fn take_page_waiting_for_room(&self) -> bool {
-        self.has_page_waiting_for_room.swap(false, Ordering::SeqCst)
     }
 
     /// The most rows of `read` that are cut into one range for the

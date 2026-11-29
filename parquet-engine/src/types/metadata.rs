@@ -341,9 +341,6 @@ pub struct PageStretch {
     /// The worker the pages are sent to: the one that holds the rest of
     /// the read.
     pub worker: usize,
-    /// How many bytes the pages are once decompressed. Whoever asks for
-    /// them counts that as held from when it asks.
-    pub decompressed_bytes: usize,
 }
 
 /// Row-group metadata augmented with per-query filtering state.
