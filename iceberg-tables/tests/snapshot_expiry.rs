@@ -1,9 +1,11 @@
 //! Which snapshots and previous metadata files a table expires, and what an
 //! expiry commits: only what has outlived the retention window, the oldest
-//! snapshots of the table's linear history, nothing when garbage
-//! collection is off, nothing of a table whose history is not linear (it
-//! has a tag, a second branch or a snapshot that is no ancestor of the
-//! current one), and never as a side effect of a commit of files.
+//! snapshots of the table's linear history, of the previous metadata files
+//! only those past the count the table keeps whatever their age and never
+//! one alone, nothing when garbage collection is off, nothing of a table
+//! whose history is not linear (it has a tag, a second branch or a snapshot
+//! that is no ancestor of the current one), and never as a side effect of a
+//! commit of files.
 
 mod support;
 
@@ -21,14 +23,24 @@ use iceberg_tables::maintenance::retention::{
 };
 use iceberg_tables::{Error, Table};
 use support::{
-    Fixture, HOUR_MS, append, avro_objects, create_table, entry, expire_at,
-    is_non_linear_history_error, list_expired_objects, load, logged_versions, now_unix_ms, paths,
-    publish_changed, replace, version, with_branch_on_current_snapshot,
+    Fixture, HOUR_MS, PREVIOUS_VERSIONS_MAX_PROPERTY, append, avro_objects, create_table, entry,
+    expire_at, is_non_linear_history_error, list_expired_objects, load, logged_versions,
+    now_unix_ms, paths, pause_between_commits, publish_changed, replace, version,
+    with_branch_on_current_snapshot, with_previous_versions_kept,
     with_retention_of_one_millisecond, with_staged_snapshot, with_tag_on_current_snapshot,
 };
 
 const WINDOW_MS: i64 = DEFAULT_SNAPSHOT_RETENTION.as_millis() as i64;
 const SECOND_MS: i64 = 1000;
+
+/// The properties of a table that keeps `count` previous metadata files
+/// whatever their age.
+fn build_previous_versions_property(count: &str) -> HashMap<String, String> {
+    HashMap::from([(
+        PREVIOUS_VERSIONS_MAX_PROPERTY.to_string(),
+        count.to_string(),
+    )])
+}
 
 #[test]
 fn a_commit_drops_no_snapshot_however_far_past_the_window() {
@@ -159,17 +171,91 @@ fn expired_metadata_versions(fixture: &Fixture, expiry: &SnapshotExpiry) -> Vec<
 }
 
 #[test]
-fn an_expiry_with_only_metadata_files_past_the_window_commits_and_drops_them() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+fn an_expiry_with_only_metadata_files_past_the_window_and_the_count_commits_and_drops_them() {
+    let (fixture, _created) = create_table(&[]);
+    let table = with_previous_versions_kept(&fixture, "1");
+    let table = append(&table, vec![entry("a", 1, 1, 1)]);
 
     let expiry = expire_at(&table, now_unix_ms() + 100 * HOUR_MS);
 
     assert_eq!(expiry.expired.snapshot_count(), 0);
-    assert_eq!(expired_metadata_versions(&fixture, &expiry), [1]);
-    assert_eq!(logged_versions(&fixture, &expiry.table), [2]);
-    assert_eq!(version(&fixture, &expiry.table), 3);
+    assert_eq!(expired_metadata_versions(&fixture, &expiry), [1, 2]);
+    assert_eq!(logged_versions(&fixture, &expiry.table), [3]);
+    assert_eq!(version(&fixture, &expiry.table), 4);
     assert_eq!(paths(&expiry.table), ["a.parquet"]);
+}
+
+#[test]
+fn an_expiry_keeps_the_metadata_files_within_the_default_count_however_old() {
+    let (fixture, created) = create_table(&[]);
+    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+
+    let expiry = expire_at(&table, now_unix_ms() + 100 * HOUR_MS);
+
+    assert_eq!(expiry.expired.snapshot_count(), 1);
+    assert!(expired_metadata_versions(&fixture, &expiry).is_empty());
+    assert_eq!(logged_versions(&fixture, &expiry.table), [1, 2, 3]);
+}
+
+#[test]
+fn a_lone_metadata_file_past_the_window_and_the_count_commits_nothing() {
+    let (fixture, _created) = create_table(&[]);
+    let table = with_previous_versions_kept(&fixture, "1");
+    let far_past_the_window = now_unix_ms() + 100 * HOUR_MS;
+
+    let expired_files = table.expired_metadata_files(far_past_the_window).unwrap();
+    let expiry = table.expire_snapshots(far_past_the_window).unwrap();
+
+    assert_eq!(expired_files.len(), 1);
+    assert!(matches!(expiry, ExpiryOutcome::NothingExpired));
+    assert_eq!(fixture.metadata_store.count_versions(), 2);
+}
+
+#[test]
+fn a_metadata_file_alone_past_the_window_is_dropped_with_the_one_after_it() {
+    let (fixture, _created) = create_table(&[]);
+    let table = with_previous_versions_kept(&fixture, "1");
+    let window_start = pause_between_commits();
+    let table = append(&table, vec![entry("a", 1, 1, 1)]);
+
+    let alone = table.expire_snapshots(window_start + WINDOW_MS).unwrap();
+    let together = expire_at(&table, now_unix_ms() + 100 * HOUR_MS);
+
+    // Version 2 replaced version 1 before the window and version 3
+    // replaced version 2 inside it.
+    assert!(matches!(alone, ExpiryOutcome::NothingExpired));
+    assert_eq!(expired_metadata_versions(&fixture, &together), [1, 2]);
+}
+
+#[test]
+fn an_idle_table_commits_nothing_once_its_log_is_down_to_the_count() {
+    let (fixture, _created) = create_table(&[]);
+    let table = with_previous_versions_kept(&fixture, "1");
+    let table = append(&table, vec![entry("a", 1, 1, 1)]);
+    let expired = expire_at(&table, now_unix_ms() + 100 * HOUR_MS).table;
+
+    let next_round = expired
+        .expire_snapshots(now_unix_ms() + 200 * HOUR_MS)
+        .unwrap();
+
+    assert!(matches!(next_round, ExpiryOutcome::NothingExpired));
+    assert_eq!(fixture.metadata_store.count_versions(), 4);
+    assert_eq!(logged_versions(&fixture, &load(&fixture)), [3]);
+}
+
+#[test]
+fn an_expiry_of_a_snapshot_leaves_the_metadata_log_as_long_as_the_count() {
+    let (fixture, _created) = create_table(&[]);
+    let table = with_previous_versions_kept(&fixture, "3");
+    let table = append(&table, vec![entry("a", 1, 1, 1)]);
+    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+
+    let expiry = expire_at(&table, now_unix_ms() + 100 * HOUR_MS);
+
+    assert_eq!(expiry.expired.snapshot_count(), 1);
+    assert_eq!(expired_metadata_versions(&fixture, &expiry), [1]);
+    assert_eq!(logged_versions(&fixture, &expiry.table), [2, 3, 4]);
 }
 
 #[test]
@@ -189,17 +275,14 @@ fn an_expiry_with_nothing_past_the_window_commits_nothing() {
 
 #[test]
 fn a_table_with_gc_disabled_drops_no_metadata_file() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    append(&table, vec![entry("b", 1, 2, 2)]);
+    let (fixture, _created) = create_table(&[]);
     let table = publish_changed(&fixture, |builder| {
-        builder
-            .set_properties(HashMap::from([(
-                "gc.enabled".to_string(),
-                "false".to_string(),
-            )]))
-            .unwrap()
+        let mut properties = build_previous_versions_property("1");
+        properties.insert("gc.enabled".to_string(), "false".to_string());
+        builder.set_properties(properties).unwrap()
     });
+    let table = append(&table, vec![entry("a", 1, 1, 1)]);
+    let table = append(&table, vec![entry("b", 1, 2, 2)]);
 
     let expiry = table
         .expire_snapshots(now_unix_ms() + 100 * HOUR_MS)
@@ -457,10 +540,12 @@ fn no_number_of_newer_snapshots_expires_one_inside_the_window() {
 }
 
 #[test]
-fn a_metadata_file_expires_once_its_successor_is_older_than_the_window() {
+fn a_metadata_file_past_the_count_expires_once_its_successor_is_older_than_the_window() {
     let history = HandMadeHistory::new();
-    let table = history
-        .build_table_with_metadata_files(&[0, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS], HashMap::new());
+    let table = history.build_table_with_metadata_files(
+        &[0, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS],
+        build_previous_versions_property("1"),
+    );
 
     // `v2` replaced `v1` one hour in and the window is four hours, so
     // `v1` expires five hours in; `v4` is current and never expires.
@@ -481,7 +566,7 @@ fn a_metadata_file_inside_the_window_keeps_every_file_after_it() {
     // The writer of `v3` dated it thirty seconds before `v2`.
     let table = history.build_table_with_metadata_files(
         &[0, HOUR_MS, HOUR_MS - 30 * SECOND_MS, 2 * HOUR_MS],
-        HashMap::new(),
+        build_previous_versions_property("1"),
     );
 
     let expired = table
@@ -510,12 +595,68 @@ fn no_number_of_newer_metadata_files_expires_one_inside_the_window() {
 #[test]
 fn a_table_with_gc_disabled_expires_no_metadata_file() {
     let history = HandMadeHistory::new();
-    let table = history.build_table_with_metadata_files(
-        &[0, HOUR_MS, 2 * HOUR_MS],
-        HashMap::from([("gc.enabled".to_string(), "false".to_string())]),
-    );
+    let mut properties = build_previous_versions_property("1");
+    properties.insert("gc.enabled".to_string(), "false".to_string());
+    let table = history.build_table_with_metadata_files(&[0, HOUR_MS, 2 * HOUR_MS], properties);
 
     let expired = table.expired_metadata_files(100 * HOUR_MS).unwrap();
 
     assert!(expired.is_empty());
+}
+
+#[test]
+fn a_metadata_file_past_the_window_is_kept_while_it_is_within_the_count() {
+    let history = HandMadeHistory::new();
+    let table = history.build_table_with_metadata_files(
+        &[0, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS],
+        build_previous_versions_property("3"),
+    );
+
+    let expired = table.expired_metadata_files(100 * HOUR_MS).unwrap();
+
+    // The version an expiry commits names `v5` too: with `v3` and `v4` that
+    // is the three files the table keeps.
+    assert_eq!(expired, ["v1", "v2"]);
+}
+
+#[test]
+fn a_table_that_sets_no_count_keeps_a_hundred_previous_metadata_files() {
+    let history = HandMadeHistory::new();
+    let timestamps: Vec<i64> = (0..105).collect();
+    let table = history.build_table_with_metadata_files(&timestamps, HashMap::new());
+
+    let expired = table.expired_metadata_files(100 * HOUR_MS).unwrap();
+
+    assert_eq!(table.metadata().metadata_log().len(), 104);
+    assert_eq!(expired, ["v1", "v2", "v3", "v4", "v5"]);
+}
+
+#[test]
+fn a_count_below_one_keeps_one_previous_metadata_file() {
+    let history = HandMadeHistory::new();
+    let timestamps = [0, HOUR_MS, 2 * HOUR_MS];
+    let list_expired_keeping = |count: &str| {
+        let table = history
+            .build_table_with_metadata_files(&timestamps, build_previous_versions_property(count));
+        table.expired_metadata_files(100 * HOUR_MS).unwrap()
+    };
+
+    let keeping_one = list_expired_keeping("1");
+    let keeping_zero = list_expired_keeping("0");
+    let keeping_minus_three = list_expired_keeping("-3");
+
+    assert_eq!(keeping_one, ["v1", "v2"]);
+    assert_eq!(keeping_zero, keeping_one);
+    assert_eq!(keeping_minus_three, keeping_one);
+}
+
+#[test]
+fn a_malformed_count_is_an_error() {
+    let history = HandMadeHistory::new();
+    let table = history
+        .build_table_with_metadata_files(&[0, HOUR_MS], build_previous_versions_property("plenty"));
+
+    let error = table.expired_metadata_files(100 * HOUR_MS).unwrap_err();
+
+    assert!(matches!(error, Error::MalformedProperty { .. }), "{error}");
 }

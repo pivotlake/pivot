@@ -319,10 +319,14 @@ impl Table {
 
     /// Drop every snapshot that has outlived the table's retention window as
     /// of `now_ms`, and from the metadata log every previous metadata file
-    /// that has, as one metadata-only commit with no change to the current
-    /// snapshot. Nothing has expired
-    /// ([`ExpiryOutcome::NothingExpired`]) when no snapshot and no previous
-    /// metadata file has outlived the window, which is read from the
+    /// that has outlived the window and the count of files the table keeps
+    /// ([`expired_metadata_files`](Self::expired_metadata_files)), as one
+    /// metadata-only commit with no change to the current snapshot. The
+    /// commit adds this version's own file to the log, so the log alone is
+    /// a reason for it only when it drops two files or more and so leaves
+    /// the log shorter. Nothing has expired
+    /// ([`ExpiryOutcome::NothingExpired`]) when no snapshot has outlived the
+    /// window and the log would come out no shorter, which is read from the
     /// metadata held, with nothing read from the store and nothing
     /// committed. When another writer committed the next version first
     /// ([`ExpiryOutcome::OutOfDate`]) the caller refreshes and looks again.
@@ -338,7 +342,10 @@ impl Table {
     pub fn expire_snapshots(&self, now_ms: i64) -> Result<ExpiryOutcome> {
         let expired_snapshot_ids = self.expired_snapshot_ids(now_ms)?;
         let expired_metadata_files = self.expired_metadata_files(now_ms)?;
-        if expired_snapshot_ids.is_empty() && expired_metadata_files.is_empty() {
+        // The version committed names this one's file in its log: dropping
+        // one entry for it leaves the log as long as it is.
+        let shortens_metadata_log = expired_metadata_files.len() > 1;
+        if expired_snapshot_ids.is_empty() && !shortens_metadata_log {
             return Ok(ExpiryOutcome::NothingExpired);
         }
         let committed = self.commit_transaction(expired_metadata_files, |transaction| {
@@ -526,7 +533,8 @@ impl RemovedEntry<'_> {
 
 /// What an attempt to expire a table's history came to.
 pub enum ExpiryOutcome {
-    /// Nothing has outlived the retention window.
+    /// No snapshot has outlived the retention window, and no two previous
+    /// metadata files have outlived what keeps them.
     NothingExpired,
     /// The expiry committed: the version it wrote and what it dropped.
     Expired(Box<SnapshotExpiry>),

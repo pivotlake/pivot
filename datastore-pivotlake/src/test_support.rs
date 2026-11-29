@@ -506,10 +506,24 @@ pub fn set_table_property(
     key: &str,
     value: &str,
 ) -> Result<()> {
+    set_table_properties(root_uri, table_directory, &[(key, value)])
+}
+
+/// Set each of `properties`, a key and its value, on the Iceberg table at
+/// `table_directory`, all in one version.
+pub fn set_table_properties(
+    root_uri: &str,
+    table_directory: &str,
+    properties: &[(&str, &str)],
+) -> Result<()> {
     publish_metadata_change(root_uri, table_directory, |_metadata, builder| {
+        let properties = properties
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
         builder
-            .set_properties([(key.to_string(), value.to_string())].into())
-            .expect("the property is not a reserved one")
+            .set_properties(properties)
+            .expect("no property is a reserved one")
     })
 }
 

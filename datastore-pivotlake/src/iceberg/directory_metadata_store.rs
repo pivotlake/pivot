@@ -14,12 +14,18 @@
 //! the hint only shortens the listing and is never taken for the current
 //! version.
 //!
-//! The metadata log of a version names every earlier metadata file except
-//! the ones an expiry's commit was told had expired
-//! ([`Table::expired_metadata_files`](iceberg_tables::Table::expired_metadata_files)):
-//! `write.metadata.previous-versions-max` does not bound it, so a file leaves
-//! the log, and is deleted, only once the file after it is older than the
-//! retention window.
+//! The metadata log of a version names every earlier metadata file still in
+//! the directory. Cleanup finds what to delete from the table's metadata,
+//! with no listing of the directory, so a file whose entry left the log in a
+//! commit that deleted nothing would never be deleted. An entry therefore
+//! leaves the log only in an expiry's commit, which is told the files that
+//! have expired
+//! ([`Table::expired_metadata_files`](iceberg_tables::Table::expired_metadata_files))
+//! and hands them back to be deleted. No commit caps the log at
+//! `write.metadata.previous-versions-max` as it builds a version: the
+//! property counts the previous files an expiry keeps whatever their age,
+//! and a file leaves the log, and is deleted, only once it is past that
+//! count and the file after it is older than the retention window.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

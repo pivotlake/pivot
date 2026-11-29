@@ -34,6 +34,9 @@ use planner::types::Type;
 use uuid::Uuid;
 
 pub const HOUR_MS: i64 = 60 * 60 * 1000;
+/// The table property counting the previous metadata files a table keeps
+/// whatever their age.
+pub const PREVIOUS_VERSIONS_MAX_PROPERTY: &str = "write.metadata.previous-versions-max";
 
 /// One worker pool shared by every test in the binary, for the reads a
 /// load makes over it.
@@ -372,6 +375,19 @@ pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Table {
             .set_properties(HashMap::from([(
                 SNAPSHOT_RETENTION_PROPERTY.to_string(),
                 "1".to_string(),
+            )]))
+            .unwrap()
+    })
+}
+
+/// The fixture's table set to keep `count` previous metadata files whatever
+/// their age.
+pub fn with_previous_versions_kept(fixture: &Fixture, count: &str) -> Table {
+    publish_changed(fixture, |builder| {
+        builder
+            .set_properties(HashMap::from([(
+                PREVIOUS_VERSIONS_MAX_PROPERTY.to_string(),
+                count.to_string(),
             )]))
             .unwrap()
     })

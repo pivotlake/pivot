@@ -539,8 +539,9 @@ impl Table for IcebergTable {
         Ok(self.table.snapshot_retention()?)
     }
 
-    /// Expire every snapshot and every previous metadata file that has
-    /// outlived the retention window, as one metadata-only commit, and hand
+    /// Expire every snapshot that has outlived the retention window, and
+    /// every previous metadata file that has outlived it and the count of
+    /// previous files the table keeps, as one metadata-only commit, and hand
     /// back the version that wrote with what it dropped. A version nothing
     /// has expired in is left with nothing read. A lost race reloads and
     /// looks again: whatever the winner expired is the winner's to delete,
@@ -635,8 +636,8 @@ impl Table for IcebergTable {
 
     /// An Iceberg table retires a file by committing a snapshot without it,
     /// and what a snapshot retired is deleted once every snapshot before it
-    /// has expired, as a metadata file is when the one that replaced it has
-    /// aged past the window
+    /// has expired, as a metadata file is once an expiry has dropped it from
+    /// the metadata log
     /// ([`delete_snapshot_objects`](Self::delete_snapshot_objects)): nothing
     /// else is deleted.
     fn delete_expired_objects(

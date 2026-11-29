@@ -27,7 +27,7 @@ use support::{
     Fixture, HOUR_MS, append, choose_next_snapshot_id, commit_manifests, create_table, entry,
     expire_at, is_non_linear_history_error, list_expired_objects, load, load_over_faulty_store,
     lower_manifest_merge_threshold, now_unix_ms, paths, pause_between_commits, replace,
-    with_tag_on_current_snapshot,
+    with_previous_versions_kept, with_tag_on_current_snapshot,
 };
 
 const WINDOW_MS: i64 = DEFAULT_SNAPSHOT_RETENTION.as_millis() as i64;
@@ -277,8 +277,9 @@ fn an_expiry_leaves_what_a_retained_snapshot_shares_with_an_expired_one() {
 
 #[test]
 fn an_expiry_of_appends_leaves_their_manifest_lists_and_metadata_files_and_no_data_file() {
-    let (fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 1, 1, 1)]);
+    let (fixture, _created) = create_table(&[]);
+    let keeping_one_previous_version = with_previous_versions_kept(&fixture, "1");
+    let first = append(&keeping_one_previous_version, vec![entry("a", 1, 1, 1)]);
     let second = append(&first, vec![entry("b", 1, 2, 2)]);
     let table = append(&second, vec![entry("c", 1, 3, 3)]);
 
@@ -295,7 +296,7 @@ fn an_expiry_of_appends_leaves_their_manifest_lists_and_metadata_files_and_no_da
     expected.sort_unstable();
     assert_eq!(snapshot_objects, expected);
     assert_eq!(snapshot_objects, unreachable);
-    assert_eq!(metadata_files.len(), 3);
+    assert_eq!(metadata_files.len(), 4);
     assert_eq!(paths(&reloaded), ["a.parquet", "b.parquet", "c.parquet"]);
 }
 

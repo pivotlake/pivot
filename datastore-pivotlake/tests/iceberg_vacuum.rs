@@ -1,12 +1,14 @@
-//! Routine cleanup expires a managed table's snapshots and previous metadata
-//! files once they are past the retention window and deletes exactly those
-//! files and what only those snapshots used, with no listing of the table's
+//! Routine cleanup expires a managed table's snapshots once they are past
+//! the retention window, and its previous metadata files once they are past
+//! it and the count of them the table keeps, and deletes exactly those files
+//! and what only those snapshots used, with no listing of the table's
 //! directory: it never touches a live file, a file some retained snapshot
-//! still names, a metadata file replaced inside the window, or a file no
-//! metadata names. A table whose history is not linear, as one with a tag,
-//! is refused: its round fails, and nothing of it expires or is deleted,
-//! while inserts and compaction go on. Age is judged against a `now_ms`
-//! threaded in, so the window is not waited out on the wall clock.
+//! still names, a metadata file replaced inside the window or within the
+//! count, or a file no metadata names. A table whose history is not linear,
+//! as one with a tag, is refused: its round fails, and nothing of it expires
+//! or is deleted, while inserts and compaction go on. Age is judged against
+//! a `now_ms` threaded in, so the window is not waited out on the wall
+//! clock.
 
 mod iceberg_support;
 
@@ -66,6 +68,13 @@ fn pause_between_commits() -> u64 {
 fn create_empty_table(db: &mut Database) -> String {
     db.execute("CREATE TABLE t (value BIGINT)");
     db.table_directory("t")
+}
+
+/// Set the table at `directory` to keep one previous metadata file whatever
+/// its age, so that every other one expires by the window alone.
+fn keep_one_previous_version(db: &Database, directory: &str) {
+    let count_property = "write.metadata.previous-versions-max";
+    set_table_property(&db.root_uri(), directory, count_property, "1").unwrap();
 }
 
 /// A table whose first file `a` was retired by a rewrite into `b`; returns
@@ -152,11 +161,11 @@ fn routine_cleanup_deletes_a_retired_file_and_its_snapshots_objects_once_the_sna
     assert!(!db.table_path("t").join(&retired).exists());
     assert!(db.table_path("t").join(&live).exists());
     assert_eq!(retained_snapshots(&db.root_uri(), &directory).unwrap(), 1);
-    // The expiry was committed as a version of its own, and the two
-    // versions replaced before the window went with the snapshot.
+    // The expiry was committed as a version of its own, and the versions
+    // before it are within the count of previous files the table keeps.
     assert_eq!(
         metadata_versions(&db.root_uri(), &directory).unwrap(),
-        [3, 4]
+        [1, 2, 3, 4]
     );
     let objects_after = names_in(&metadata_dir);
     let swept: Vec<_> = objects_before
@@ -493,6 +502,7 @@ fn old_metadata_versions_are_kept_while_the_metadata_log_names_them() {
 fn routine_cleanup_deletes_the_metadata_files_replaced_before_the_window_and_no_other() {
     let mut db = Database::new();
     let directory = create_empty_table(&mut db);
+    keep_one_previous_version(&db, &directory);
     append_version(&db, &directory, "a.parquet");
     append_version(&db, &directory, "b.parquet");
     let window_start = pause_between_commits();
@@ -500,19 +510,59 @@ fn routine_cleanup_deletes_the_metadata_files_replaced_before_the_window_and_no_
 
     vacuum(&db, window_start + WINDOW_MS);
 
-    // Versions 2 and 3 replaced 1 and 2 before the window; 4 replaced 3
-    // inside it, and 5 is the expiry itself.
+    // Versions 2, 3 and 4 replaced 1, 2 and 3 before the window; 5
+    // replaced 4 inside it, and 6 is the expiry itself.
     assert_eq!(
         metadata_versions(&db.root_uri(), &directory).unwrap(),
-        [3, 4, 5]
+        [4, 5, 6]
     );
     assert_eq!(
         logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
-        [3, 4]
+        [4, 5]
     );
     assert_eq!(
         live_data_file_names(&db.root_uri(), &directory).unwrap(),
         ["a.parquet", "b.parquet", "c.parquet"]
+    );
+}
+
+#[test]
+fn routine_cleanup_keeps_the_metadata_files_within_the_count_however_old() {
+    let mut db = Database::new();
+    let directory = create_empty_table(&mut db);
+    append_version(&db, &directory, "a.parquet");
+    append_version(&db, &directory, "b.parquet");
+
+    vacuum(&db, now_ms() + FIVE_HOURS_MS);
+
+    // The first snapshot expired, which version 4 committed.
+    assert_eq!(retained_snapshots(&db.root_uri(), &directory).unwrap(), 1);
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [1, 2, 3]
+    );
+}
+
+#[test]
+fn routine_cleanup_of_an_idle_table_commits_one_version_and_then_none() {
+    let mut db = Database::new();
+    let directory = create_empty_table(&mut db);
+    keep_one_previous_version(&db, &directory);
+    append_version(&db, &directory, "a.parquet");
+
+    vacuum(&db, now_ms() + FIVE_HOURS_MS);
+    let versions_after_one_round = metadata_versions(&db.root_uri(), &directory).unwrap();
+    vacuum(&db, now_ms() + 2 * FIVE_HOURS_MS);
+    vacuum(&db, now_ms() + 3 * FIVE_HOURS_MS);
+
+    assert_eq!(versions_after_one_round, [3, 4]);
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        versions_after_one_round
     );
 }
 
@@ -534,6 +584,7 @@ fn routine_cleanup_with_nothing_past_the_window_commits_nothing_and_deletes_noth
 fn a_reopened_datastore_deletes_the_metadata_files_its_log_names() {
     let mut db = Database::new();
     let directory = create_empty_table(&mut db);
+    keep_one_previous_version(&db, &directory);
     append_version(&db, &directory, "a.parquet");
     append_version(&db, &directory, "b.parquet");
     let reopened = Database::reopen(db.close());
@@ -542,10 +593,10 @@ fn a_reopened_datastore_deletes_the_metadata_files_its_log_names() {
 
     assert_eq!(
         metadata_versions(&reopened.root_uri(), &directory).unwrap(),
-        [3, 4]
+        [4, 5]
     );
     assert_eq!(
         logged_metadata_versions(&reopened.root_uri(), &directory).unwrap(),
-        [3]
+        [4]
     );
 }

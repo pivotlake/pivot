@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use datastore_pivotlake::test_support::{
     commit_external_append, hinted_version, live_data_file_names, logged_metadata_versions,
-    metadata_versions, set_table_property,
+    metadata_versions, set_table_properties, set_table_property,
 };
 use datastore_pivotlake::{
     CatalogTable, DEFAULT_VACUUM_POLL, Error, PivotlakeDatastore, TableFormat, Vacuumer,
@@ -590,19 +590,24 @@ fn a_table_that_caps_its_previous_versions_at_100_keeps_every_log_entry_across_c
 fn an_expiry_whose_outcome_is_unknown_hands_back_no_metadata_file_to_delete() {
     let (_directory, faults, mut db) = open_faulty_database();
     db.execute("CREATE TABLE t (value BIGINT)");
+    let table_directory = db.table_directory("t");
+    let count_property = "write.metadata.previous-versions-max";
+    set_table_property(&db.root_uri(), &table_directory, count_property, "1").unwrap();
+    db.datastore.refresh_from_store().unwrap();
     db.execute("INSERT INTO t VALUES (1)");
     db.execute("INSERT INTO t VALUES (2)");
-    let table_directory = db.table_directory("t");
     faults.fail_metadata_puts.store(true, Ordering::SeqCst);
 
     let error = Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())
         .vacuum_all(now_ms() + FIVE_HOURS_MS)
         .expect_err("the expiry's outcome is unknown");
 
+    // The expiry drops versions 1 to 3 from the log, each past the window
+    // and the count.
     assert!(error.may_have_committed());
     assert_eq!(
         metadata_versions(&db.root_uri(), &table_directory).unwrap(),
-        [1, 2, 3]
+        [1, 2, 3, 4]
     );
 }
 
@@ -612,7 +617,9 @@ fn a_writer_whose_base_outlived_the_window_loses_after_its_successor_is_deleted(
     db.execute("CREATE TABLE t (value BIGINT)");
     let (root, directory) = (db.root_uri(), db.table_directory("t"));
     let window_property = "history.expire.max-snapshot-age-ms";
-    set_table_property(&root, &directory, window_property, "1").unwrap();
+    let count_property = "write.metadata.previous-versions-max";
+    let expiring_by_the_window_alone = [(window_property, "1"), (count_property, "1")];
+    set_table_properties(&root, &directory, &expiring_by_the_window_alone).unwrap();
     // The datastore holds version 2 from here on: a stale writer's base.
     db.datastore.refresh_from_store().unwrap();
     append_version(&db, &directory, "a.parquet");
