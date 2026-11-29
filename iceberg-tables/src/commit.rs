@@ -375,7 +375,10 @@ impl Table {
     /// list, once by a commit that only adds files and not at all by one
     /// that removes files, which is handed the list this version holds, the
     /// data manifests such a commit names as listing the files it removes,
-    /// and the manifests a merge joins. A commit that
+    /// and the manifests a merge joins, each only when the spec crate does
+    /// not hold its entries: it holds those of the manifests this process
+    /// wrote or read in a commit, up to a budget of its own, and copies the
+    /// entries it carries over without decoding them. A commit that
     /// succeeded is loaded at its version, its manifest list read from the
     /// table's store ([`load_committed`](Self::load_committed)). When that
     /// load fails the commit stands all the same: the error says so

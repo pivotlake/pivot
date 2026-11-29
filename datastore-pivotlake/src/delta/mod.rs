@@ -258,6 +258,11 @@ impl TableFactory for DeltaTableFactory {
     /// Nothing: a Delta table's files and footers are held by its versions,
     /// which go with the table, and by no cache.
     fn forget_cached_table(&self, _id: Uuid) {}
+
+    /// Nothing: nothing is held by where a Delta table's files are.
+    fn forget_table_directory(&self, _directory: &ObjectPath) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The record of each of `files`, files of a table of `shape`, in the order

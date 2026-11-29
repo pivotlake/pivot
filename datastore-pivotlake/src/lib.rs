@@ -930,6 +930,7 @@ impl PivotlakeDatastore {
             // file that is open keeps its blocks: a query that bound the
             // table before its drop may have cached one since.
             self.table_factory.forget_cached_table(entry.id);
+            self.table_factory.forget_table_directory(&entry.location)?;
             self.delete_table_storage(&entry.location)?;
             tracing::info!(
                 table_id = %entry.id,
