@@ -1,9 +1,11 @@
-//! Which snapshots and previous metadata files a table expires, and what an
-//! expiry commits: only what has outlived the retention window, the oldest
-//! snapshots of the table's linear history, nothing when garbage
-//! collection is off, nothing of a table whose history is not linear (it
-//! has a tag, a second branch or a snapshot that is no ancestor of the
-//! current one), and never as a side effect of a commit of files.
+//! Which snapshots a table expires and what an expiry commits, and which
+//! previous metadata files it leaves to delete: only what has outlived the
+//! retention window, the oldest snapshots of the table's linear history
+//! and the oldest metadata files still in its store, whatever its metadata
+//! log names, nothing when garbage collection is off, nothing of a table
+//! whose history is not linear (it has a tag, a second branch or a
+//! snapshot that is no ancestor of the current one), and never as a side
+//! effect of a commit of files.
 
 mod support;
 
@@ -15,16 +17,17 @@ use iceberg::spec::{
     SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
     Type, UnboundPartitionSpec,
 };
-use iceberg_tables::commit::{ExpiryOutcome, SnapshotExpiry};
+use iceberg_tables::commit::ExpiryOutcome;
 use iceberg_tables::maintenance::retention::{
     DEFAULT_SNAPSHOT_RETENTION, SNAPSHOT_RETENTION_PROPERTY,
 };
 use iceberg_tables::{Error, Table};
+use object_storage::ObjectPath;
 use support::{
     Fixture, HOUR_MS, append, avro_objects, create_table, entry, expire_at,
-    is_non_linear_history_error, list_expired_objects, load, logged_versions, now_unix_ms, paths,
-    publish_changed, replace, version, with_branch_on_current_snapshot,
-    with_retention_of_one_millisecond, with_staged_snapshot, with_tag_on_current_snapshot,
+    is_non_linear_history_error, load, logged_versions, now_unix_ms, paths, publish_changed,
+    replace, version, with_branch_on_current_snapshot, with_retention_of_one_millisecond,
+    with_staged_snapshot, with_tag_on_current_snapshot,
 };
 
 const WINDOW_MS: i64 = DEFAULT_SNAPSHOT_RETENTION.as_millis() as i64;
@@ -150,26 +153,17 @@ fn expiry_alone_commits_a_metadata_only_version() {
     assert_eq!(paths(&expired), paths(&table));
 }
 
-/// The versions of the metadata files `expiry` leaves to delete.
-fn expired_metadata_versions(fixture: &Fixture, expiry: &SnapshotExpiry) -> Vec<u64> {
-    list_expired_objects(expiry)
-        .iter()
-        .filter_map(|object| fixture.metadata_store.find_version_number(object))
-        .collect()
-}
-
 #[test]
-fn an_expiry_with_only_metadata_files_past_the_window_commits_and_drops_them() {
+fn metadata_files_past_the_window_are_no_reason_to_commit() {
     let (fixture, created) = create_table(&[]);
     let table = append(&created, vec![entry("a", 1, 1, 1)]);
 
-    let expiry = expire_at(&table, now_unix_ms() + 100 * HOUR_MS);
+    let expiry = table
+        .expire_snapshots(now_unix_ms() + 100 * HOUR_MS)
+        .unwrap();
 
-    assert_eq!(expiry.expired.snapshot_count(), 0);
-    assert_eq!(expired_metadata_versions(&fixture, &expiry), [1]);
-    assert_eq!(logged_versions(&fixture, &expiry.table), [2]);
-    assert_eq!(version(&fixture, &expiry.table), 3);
-    assert_eq!(paths(&expiry.table), ["a.parquet"]);
+    assert!(matches!(expiry, ExpiryOutcome::NothingExpired));
+    assert_eq!(fixture.metadata_store.count_versions(), 2);
 }
 
 #[test]
@@ -280,27 +274,44 @@ impl HandMadeHistory {
     }
 
     /// The metadata of a table whose metadata file `v{n}` was written at the
-    /// `n`th entry of `timestamps_ms`, the last of them its current one and
-    /// the rest named by its metadata log.
+    /// `n`th entry of `timestamps_ms`, the last of them its current one.
+    /// Every file before it is in the table's store, with the metadata log
+    /// a commit on the file before it leaves.
     fn build_metadata_with_metadata_files(
         &self,
         timestamps_ms: &[i64],
         properties: HashMap<String, String>,
     ) -> TableMetadata {
+        let location = &self.fixture.location;
         let mut metadata = self.build_metadata_with_snapshots(&timestamps_ms[..1], properties);
         for (index, timestamp_ms) in timestamps_ms.iter().enumerate().skip(1) {
+            let name = metadata_file_name(index as u64);
+            let bytes = serde_json::to_vec(&metadata).unwrap();
+            location
+                .store()
+                .put(&location.metadata_key(&name), &bytes)
+                .unwrap();
             let snapshot_id = index as i64 + 1;
             let snapshot = self.build_snapshot(snapshot_id, Some(snapshot_id - 1), *timestamp_ms);
             metadata = metadata
-                .into_builder(Some(format!("v{index}")))
+                .into_builder(Some(location.build_metadata_uri(&name)))
                 .set_branch_snapshot(snapshot, MAIN_BRANCH)
                 .unwrap()
-                .retain_metadata_log_except([])
                 .build()
                 .unwrap()
                 .metadata;
         }
         metadata
+    }
+
+    /// Delete the metadata files `versions` from the table's store, as a
+    /// vacuum round that stopped after them leaves it.
+    fn delete_metadata_files(&self, versions: std::ops::RangeInclusive<u64>) {
+        let location = &self.fixture.location;
+        for version in versions {
+            let key = location.metadata_key(&metadata_file_name(version));
+            location.store().delete(&key).unwrap();
+        }
     }
 
     /// The table `metadata` describes.
@@ -325,6 +336,38 @@ impl HandMadeHistory {
     ) -> Table {
         self.build_table_at(self.build_metadata_with_metadata_files(timestamps_ms, properties))
     }
+}
+
+/// The name of the hand-made metadata file `v{version}`.
+fn metadata_file_name(version: u64) -> String {
+    format!("v{version}.metadata.json")
+}
+
+/// The versions of the metadata files `table` leaves to delete as of
+/// `now_ms`, in the order it gives them.
+fn expired_metadata_versions(table: &Table, now_ms: i64) -> Vec<u64> {
+    let expired = table.collect_expired_metadata_files(now_ms).unwrap();
+    let parse_version = |path: &ObjectPath| {
+        let name = path.as_str().strip_prefix("metadata/v").unwrap();
+        name.strip_suffix(".metadata.json")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    expired.iter().map(parse_version).collect()
+}
+
+/// A property capping a table's metadata log at `count` entries.
+fn cap_metadata_log_at(count: usize) -> HashMap<String, String> {
+    HashMap::from([(
+        "write.metadata.previous-versions-max".to_string(),
+        count.to_string(),
+    )])
+}
+
+/// The times of metadata files written an hour apart, the first at zero.
+fn hourly(count: i64) -> Vec<i64> {
+    (0..count).map(|hour| hour * HOUR_MS).collect()
 }
 
 #[test]
@@ -416,7 +459,9 @@ fn a_table_with_a_tag_expires_no_snapshot_and_no_metadata_file() {
     let table = history.build_table_at(metadata);
 
     let snapshots_refusal = table.expired_snapshot_ids(100 * HOUR_MS).unwrap_err();
-    let metadata_files_refusal = table.expired_metadata_files(100 * HOUR_MS).unwrap_err();
+    let metadata_files_refusal = table
+        .collect_expired_metadata_files(100 * HOUR_MS)
+        .unwrap_err();
 
     assert!(
         is_non_linear_history_error(&snapshots_refusal),
@@ -459,20 +504,13 @@ fn no_number_of_newer_snapshots_expires_one_inside_the_window() {
 #[test]
 fn a_metadata_file_expires_once_its_successor_is_older_than_the_window() {
     let history = HandMadeHistory::new();
-    let table = history
-        .build_table_with_metadata_files(&[0, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS], HashMap::new());
+    let table = history.build_table_with_metadata_files(&hourly(4), HashMap::new());
 
     // `v2` replaced `v1` one hour in and the window is four hours, so
     // `v1` expires five hours in; `v4` is current and never expires.
-    assert_eq!(
-        table.expired_metadata_files(5 * HOUR_MS - 1).unwrap(),
-        Vec::<String>::new()
-    );
-    assert_eq!(table.expired_metadata_files(5 * HOUR_MS).unwrap(), ["v1"]);
-    assert_eq!(
-        table.expired_metadata_files(100 * HOUR_MS).unwrap(),
-        ["v1", "v2", "v3"]
-    );
+    assert!(expired_metadata_versions(&table, 5 * HOUR_MS - 1).is_empty());
+    assert_eq!(expired_metadata_versions(&table, 5 * HOUR_MS), [1]);
+    assert_eq!(expired_metadata_versions(&table, 100 * HOUR_MS), [1, 2, 3]);
 }
 
 #[test]
@@ -484,27 +522,57 @@ fn a_metadata_file_inside_the_window_keeps_every_file_after_it() {
         HashMap::new(),
     );
 
-    let expired = table
-        .expired_metadata_files(5 * HOUR_MS - 10 * SECOND_MS)
-        .unwrap();
+    let expired = expired_metadata_versions(&table, 5 * HOUR_MS - 10 * SECOND_MS);
 
     // `v2`'s successor is past the window by its own date, but `v1`'s is
-    // not, and the log gives up its oldest entry first.
+    // not, and files are given up from the oldest only.
     assert!(expired.is_empty(), "{expired:?}");
 }
 
 #[test]
-fn no_number_of_newer_metadata_files_expires_one_inside_the_window() {
+fn a_metadata_file_the_log_gave_up_is_kept_inside_the_window() {
     let history = HandMadeHistory::new();
     let timestamps: Vec<i64> = (0..500).collect();
     let table = history.build_table_with_metadata_files(&timestamps, HashMap::new());
 
-    let expired = table
-        .expired_metadata_files(timestamps.len() as i64)
-        .unwrap();
+    let expired = expired_metadata_versions(&table, timestamps.len() as i64);
 
-    assert!(expired.is_empty());
-    assert_eq!(table.metadata().metadata_log().len(), 499);
+    assert!(expired.is_empty(), "{expired:?}");
+    assert_eq!(table.metadata().metadata_log().len(), 100);
+}
+
+#[test]
+fn metadata_files_past_the_window_are_found_through_the_logs_of_the_files_before() {
+    let history = HandMadeHistory::new();
+    let table = history.build_table_with_metadata_files(&hourly(10), cap_metadata_log_at(2));
+
+    let expired = expired_metadata_versions(&table, 9 * HOUR_MS);
+
+    // `v6` was written five hours in, so it and the files after it are
+    // inside the window, and the current log names `v8` and `v9` alone.
+    assert_eq!(expired, [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn metadata_files_an_earlier_round_deleted_are_not_given_again() {
+    let history = HandMadeHistory::new();
+    let table = history.build_table_with_metadata_files(&hourly(10), cap_metadata_log_at(2));
+    history.delete_metadata_files(1..=2);
+
+    let expired = expired_metadata_versions(&table, 9 * HOUR_MS);
+
+    assert_eq!(expired, [3, 4, 5]);
+}
+
+#[test]
+fn a_table_whose_logged_metadata_files_are_all_deleted_gives_none() {
+    let history = HandMadeHistory::new();
+    let table = history.build_table_with_metadata_files(&hourly(10), HashMap::new());
+    history.delete_metadata_files(1..=9);
+
+    let expired = expired_metadata_versions(&table, 100 * HOUR_MS);
+
+    assert!(expired.is_empty(), "{expired:?}");
 }
 
 #[test]
@@ -515,7 +583,7 @@ fn a_table_with_gc_disabled_expires_no_metadata_file() {
         HashMap::from([("gc.enabled".to_string(), "false".to_string())]),
     );
 
-    let expired = table.expired_metadata_files(100 * HOUR_MS).unwrap();
+    let expired = expired_metadata_versions(&table, 100 * HOUR_MS);
 
-    assert!(expired.is_empty());
+    assert!(expired.is_empty(), "{expired:?}");
 }

@@ -38,12 +38,9 @@ fn expire_all_but_current(table: &Table) -> SnapshotExpiry {
 }
 
 /// The table's names for the objects `expiry` leaves to delete for the
-/// snapshots it dropped, sorted: the metadata files it dropped are left
-/// out.
+/// snapshots it dropped, sorted.
 fn list_expired_snapshot_objects(expiry: &SnapshotExpiry) -> Vec<String> {
-    let mut objects = list_expired_objects(expiry);
-    objects.retain(|object| !object.ends_with(".metadata.json"));
-    objects
+    list_expired_objects(expiry)
 }
 
 /// The data files among `objects`.
@@ -276,7 +273,7 @@ fn an_expiry_leaves_what_a_retained_snapshot_shares_with_an_expired_one() {
 }
 
 #[test]
-fn an_expiry_of_appends_leaves_their_manifest_lists_and_metadata_files_and_no_data_file() {
+fn an_expiry_of_appends_leaves_their_manifest_lists_and_no_metadata_file_or_data_file() {
     let (fixture, created) = create_table(&[]);
     let first = append(&created, vec![entry("a", 1, 1, 1)]);
     let second = append(&first, vec![entry("b", 1, 2, 2)]);
@@ -287,15 +284,11 @@ fn an_expiry_of_appends_leaves_their_manifest_lists_and_metadata_files_and_no_da
     let objects = list_expired_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
 
-    let (metadata_files, snapshot_objects): (Vec<String>, Vec<String>) = objects
-        .into_iter()
-        .partition(|object| object.ends_with(".metadata.json"));
     let name_manifest_list = |table: &Table| current_snapshot_objects(table).swap_remove(0);
     let mut expected = vec![name_manifest_list(&first), name_manifest_list(&second)];
     expected.sort_unstable();
-    assert_eq!(snapshot_objects, expected);
-    assert_eq!(snapshot_objects, unreachable);
-    assert_eq!(metadata_files.len(), 3);
+    assert_eq!(objects, expected);
+    assert_eq!(objects, unreachable);
     assert_eq!(paths(&reloaded), ["a.parquet", "b.parquet", "c.parquet"]);
 }
 

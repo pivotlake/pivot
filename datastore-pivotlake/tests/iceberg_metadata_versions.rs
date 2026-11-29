@@ -551,7 +551,7 @@ fn a_store_whose_latest_seen_version_was_deleted_finds_the_current_one() {
 }
 
 #[test]
-fn a_commit_drops_no_metadata_log_entry_however_many_there_are() {
+fn a_commit_caps_the_metadata_log_at_100_entries_and_deletes_no_file() {
     let mut db = Database::new();
     db.execute("CREATE TABLE t (value BIGINT)");
     let directory = db.table_directory("t");
@@ -560,29 +560,32 @@ fn a_commit_drops_no_metadata_log_entry_however_many_there_are() {
         db.insert_rows("t", vec![int_batch(&[value])]);
     }
 
-    let every_earlier_version: Vec<u64> = (1..=120).collect();
     assert_eq!(
         logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
-        every_earlier_version
+        (21..=120).collect::<Vec<u64>>()
+    );
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        (1..=121).collect::<Vec<u64>>()
     );
 }
 
 #[test]
-fn a_table_that_caps_its_previous_versions_at_100_keeps_every_log_entry_across_commits() {
+fn a_commit_caps_the_metadata_log_at_the_tables_previous_versions_max() {
     let mut db = Database::new();
     db.execute("CREATE TABLE t (value BIGINT)");
     let directory = db.table_directory("t");
     let cap_property = "write.metadata.previous-versions-max";
-    set_table_property(&db.root_uri(), &directory, cap_property, "100").unwrap();
+    set_table_property(&db.root_uri(), &directory, cap_property, "3").unwrap();
     db.datastore.refresh_from_store().unwrap();
 
-    for value in 0..105 {
+    for value in 0..5 {
         db.insert_rows("t", vec![int_batch(&[value])]);
     }
 
     assert_eq!(
         logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
-        (1..=106).collect::<Vec<u64>>()
+        [4, 5, 6]
     );
 }
 

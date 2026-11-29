@@ -400,8 +400,9 @@ pub(crate) trait Table: Send + Sync {
     /// it once it has released the table's commit lock.
     fn delete_snapshot_objects(&self, storage: &TableStorage, expired: &ExpiredSnapshots);
     /// Delete, through `storage`, what this version retired longer ago than
-    /// the retention window as of `now_ms`, for a format whose retirements
-    /// are not snapshots an expiry drops.
+    /// the retention window as of `now_ms` that is not a snapshot's to
+    /// retire: everything, for a format that expires no snapshot, and the
+    /// previous metadata files of one that does. Nothing is committed.
     fn delete_expired_objects(
         &self,
         name: &SchemaQualifiedTableName,

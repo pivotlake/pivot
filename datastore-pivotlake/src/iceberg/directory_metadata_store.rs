@@ -14,12 +14,13 @@
 //! the hint only shortens the listing and is never taken for the current
 //! version.
 //!
-//! The metadata log of a version names every earlier metadata file except
-//! the ones an expiry's commit was told had expired
-//! ([`Table::expired_metadata_files`](iceberg_tables::Table::expired_metadata_files)):
-//! `write.metadata.previous-versions-max` does not bound it, so a file leaves
-//! the log, and is deleted, only once the file after it is older than the
-//! retention window.
+//! The metadata log of a version names the newest earlier metadata files,
+//! as many as the table's `write.metadata.previous-versions-max` property
+//! counts, 100 when unset. A commit deletes no file for an entry the log
+//! gives up: a metadata file is deleted by a vacuum round, once the file
+//! after it is older than the retention window, whether or not the log
+//! still names it
+//! ([`Table::collect_expired_metadata_files`](iceberg_tables::Table::collect_expired_metadata_files)).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -410,34 +411,18 @@ impl MetadataStore for DirectoryMetadataStore {
         }
     }
 
-    /// The successor's metadata log loses `expired_metadata_files` and
-    /// nothing else: it keeps every other entry of the base's log, however
-    /// many it holds, and adds the base's file.
-    async fn commit(
-        &self,
-        base: &SpecTable,
-        commit: TableCommit,
-        expired_metadata_files: &[String],
-    ) -> iceberg::Result<SpecTable> {
-        self.commit_dropping_log_entries(base, commit, expired_metadata_files)
-            .await
-    }
-}
-
-impl DirectoryMetadataStore {
     /// Apply the commit to the base's metadata and publish the result as the
     /// base's successor with the one conditional write that settles whether
     /// the base is still current, or as the table's first version when the
     /// base was never published (a table being created). The successor's
-    /// metadata log loses `expired_metadata_files` and nothing else, however
-    /// many entries it holds: it keeps every other entry of the base's log
-    /// and adds the base's file. A commit conflict means another writer
-    /// published that version first.
-    async fn commit_dropping_log_entries(
+    /// metadata log adds the base's file and keeps the newest entries the
+    /// table's `write.metadata.previous-versions-max` property counts, with
+    /// no file deleted for an entry it gives up. A commit conflict means
+    /// another writer published that version first.
+    async fn commit(
         &self,
         base: &SpecTable,
         mut commit: TableCommit,
-        expired_metadata_files: &[String],
     ) -> iceberg::Result<SpecTable> {
         let base_metadata = base.metadata_ref();
         let published_base = base.metadata_location().map(|location| MetadataFile {
@@ -455,12 +440,7 @@ impl DirectoryMetadataStore {
         for update in commit.take_updates() {
             builder = update.apply(builder)?;
         }
-        let metadata = Arc::new(
-            builder
-                .retain_metadata_log_except(expired_metadata_files.iter().cloned())
-                .build()?
-                .metadata,
-        );
+        let metadata = Arc::new(builder.build()?.metadata);
         let metadata_store = self.clone();
         // The store's calls block on the network, and the runtime's workers
         // must not.

@@ -1,7 +1,8 @@
 //! What an expiry leaves to delete: the files the snapshots it dropped
-//! retired, the manifests and manifest lists only those snapshots name, the
-//! statistics files dropped with them, and the previous metadata files it
-//! dropped from the metadata log.
+//! retired, the manifests and manifest lists only those snapshots name, and
+//! the statistics files dropped with them. The previous metadata files are
+//! not an expiry's to delete: they are found by their age, whatever the
+//! metadata log names ([`Table::collect_expired_metadata_files`]).
 //!
 //! # Linear history
 //!
@@ -51,8 +52,8 @@
 //!   live: the Puffin file is left in place, and no later expiry deletes
 //!   it.
 //! - The **manifest list** of each dropped snapshot.
-//! - The **statistics files** and the **previous metadata files** the
-//!   expiry dropped from the metadata document.
+//! - The **statistics files** the expiry dropped from the metadata
+//!   document.
 //!
 //! An object the metadata document of the committed version itself names is
 //! in use whatever the expiry dropped, and is never deleted.
@@ -74,9 +75,8 @@ use crate::table::{MANIFESTS_PER_READ, Table};
 use crate::{Error, Result};
 
 /// The snapshots one committed expiry dropped, with the statistics files
-/// and the previous metadata files it dropped beside them, by what the
-/// metadata before it named for them and the metadata after it no longer
-/// does. Only the commit that dropped them hands one out, so only the
+/// it dropped beside them, by what the metadata before it named for them
+/// and the metadata after it no longer does. Only the commit that dropped them hands one out, so only the
 /// process that committed an expiry deletes for it.
 pub struct ExpiredSnapshots {
     /// The dropped snapshots, in no order.
@@ -84,9 +84,6 @@ pub struct ExpiredSnapshots {
     /// The statistics and partition statistics files the expiry dropped
     /// from the metadata, by URI.
     statistics_files: Vec<String>,
-    /// The previous metadata files the expiry dropped from the metadata
-    /// log, by URI.
-    metadata_files: Vec<String>,
 }
 
 /// What is kept of a snapshot an expiry dropped: its id and its manifest
@@ -99,8 +96,8 @@ struct ExpiredSnapshot {
 
 impl ExpiredSnapshots {
     /// What the metadata `before` an expiry names that the metadata `after`
-    /// it does not: the snapshots dropped, the statistics files dropped
-    /// with them, and the previous metadata files dropped from the log.
+    /// it does not: the snapshots dropped and the statistics files dropped
+    /// with them.
     pub(crate) fn between(before: &TableMetadata, after: &TableMetadata) -> Self {
         let snapshots = before
             .snapshots()
@@ -115,26 +112,15 @@ impl ExpiredSnapshots {
             .filter(|uri| !retained_statistics.contains(uri))
             .map(str::to_string)
             .collect();
-        let retained_metadata_files: HashSet<&str> = list_logged_metadata_files(after).collect();
-        let metadata_files = list_logged_metadata_files(before)
-            .filter(|uri| !retained_metadata_files.contains(uri))
-            .map(str::to_string)
-            .collect();
         Self {
             snapshots,
             statistics_files,
-            metadata_files,
         }
     }
 
     /// How many snapshots the expiry dropped.
     pub fn snapshot_count(&self) -> usize {
         self.snapshots.len()
-    }
-
-    /// How many previous metadata files the expiry dropped from the log.
-    pub fn metadata_file_count(&self) -> usize {
-        self.metadata_files.len()
     }
 }
 
@@ -184,8 +170,7 @@ impl Table {
     /// The objects `expired`, the expiry that committed this version, leaves
     /// to delete, by the rules of this module: the data and delete files its
     /// snapshots retired first, then the manifests and the manifest lists
-    /// only they name, then the statistics files and the metadata files it
-    /// dropped. Each is named as the table names a file: relative to the
+    /// only they name, then the statistics files it dropped. Each is named as the table names a file: relative to the
     /// table's directory when it lives under it, else by its
     /// store-root-absolute key.
     ///
@@ -285,15 +270,10 @@ impl Table {
             .statistics_files
             .iter()
             .filter(|uri| !named_by_metadata.contains(object_name(uri)));
-        let unused_metadata_files = expired
-            .metadata_files
-            .iter()
-            .filter(|uri| !named_by_metadata.contains(object_name(uri)));
         for uri in unused_manifests
             .keys()
             .chain(unused_manifest_lists)
             .chain(unused_statistics_files)
-            .chain(unused_metadata_files)
         {
             objects.push(location.find_path_for_uri(uri)?);
         }

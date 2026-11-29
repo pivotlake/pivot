@@ -69,13 +69,8 @@ impl MetadataStore for RestMetadataStore {
     /// outcome from a failure. The commit names the table and carries the
     /// requirements built from the base, so the base is not read. The
     /// catalog writes the table's metadata files and keeps their log
-    /// itself, so the expired entries are not read either.
-    async fn commit(
-        &self,
-        _base: &SpecTable,
-        commit: TableCommit,
-        _expired_metadata_files: &[String],
-    ) -> iceberg::Result<SpecTable> {
+    /// itself.
+    async fn commit(&self, _base: &SpecTable, commit: TableCommit) -> iceberg::Result<SpecTable> {
         let error = match self.catalog.update_table(commit).await {
             Ok(committed) => return Ok(committed),
             Err(error) => error,

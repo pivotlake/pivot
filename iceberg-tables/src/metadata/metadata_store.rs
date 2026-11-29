@@ -78,18 +78,11 @@ pub trait MetadataStore: Send + Sync {
     /// [`Error::CommitOutcomeUnknown`]
     /// tells that the commit may have been applied.
     ///
-    /// `expired_metadata_files` names the entries the successor's metadata
-    /// log drops, and no other: it is empty for a commit that drops none,
-    /// which is every commit but an expiry. A store that writes the table's
-    /// metadata files drops exactly these from the successor's log and
-    /// keeps every other entry. One over a catalog service, which writes
-    /// the files and keeps their log itself, takes no notice of it.
-    async fn commit(
-        &self,
-        base: &SpecTable,
-        commit: TableCommit,
-        expired_metadata_files: &[String],
-    ) -> iceberg::Result<SpecTable>;
+    /// A store that writes the table's metadata files adds the base's file
+    /// to the successor's metadata log and keeps the newest entries the
+    /// table's `write.metadata.previous-versions-max` property counts, 100
+    /// when unset. It deletes no file for an entry the log gives up.
+    async fn commit(&self, base: &SpecTable, commit: TableCommit) -> iceberg::Result<SpecTable>;
 }
 
 /// One commit through a table's metadata store, as the spec crate's
@@ -100,9 +93,6 @@ pub(crate) struct CommitCatalog {
     pub(crate) metadata_store: Arc<dyn MetadataStore>,
     /// The version the commit is built on.
     pub(crate) base: SpecTable,
-    /// The entries the successor's metadata log drops: none for every
-    /// commit but an expiry.
-    pub(crate) expired_metadata_files: Vec<String>,
 }
 
 const NOT_A_COMMIT: &str = "a commit to a table asks its catalog for the commit only";
@@ -125,9 +115,7 @@ impl Catalog for CommitCatalog {
     }
 
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<SpecTable> {
-        self.metadata_store
-            .commit(&self.base, commit, &self.expired_metadata_files)
-            .await
+        self.metadata_store.commit(&self.base, commit).await
     }
 
     async fn list_namespaces(

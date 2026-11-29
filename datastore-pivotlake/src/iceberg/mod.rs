@@ -539,9 +539,9 @@ impl Table for IcebergTable {
         Ok(self.table.snapshot_retention()?)
     }
 
-    /// Expire every snapshot and every previous metadata file that has
-    /// outlived the retention window, as one metadata-only commit, and hand
-    /// back the version that wrote with what it dropped. A version nothing
+    /// Expire every snapshot that has outlived the retention window, as one
+    /// metadata-only commit, and hand back the version that wrote with what
+    /// it dropped. A version nothing
     /// has expired in is left with nothing read. A lost race reloads and
     /// looks again: whatever the winner expired is the winner's to delete,
     /// and only what this commit itself dropped is handed back. A commit
@@ -576,14 +576,12 @@ impl Table for IcebergTable {
     /// Delete, through `storage`, what `expired`, the expiry that committed
     /// this version, left to delete: the files its snapshots retired, the
     /// manifests and manifest lists only they name, and the statistics
-    /// files and previous metadata files it dropped
+    /// files it dropped
     /// ([`collect_expired_objects`](iceberg_tables::Table::collect_expired_objects)).
     /// They are found from the dropped snapshots and the oldest snapshot
     /// kept, the table's history being linear. An object
     /// outside the table's own directory (a file the table adopted where it
-    /// lay) is not the table's to delete and is left. The version hint may
-    /// name a metadata file deleted here: a store lists on from the name
-    /// to the versions after it. Nothing here fails the maintenance step:
+    /// lay) is not the table's to delete and is left. Nothing here fails the maintenance step:
     /// what is not deleted stays in the table's directory, named by no
     /// metadata.
     fn delete_snapshot_objects(&self, storage: &TableStorage, expired: &ExpiredSnapshots) {
@@ -627,24 +625,48 @@ impl Table for IcebergTable {
         info!(
             table = %self.name,
             snapshots = expired.snapshot_count(),
-            metadata_files = expired.metadata_file_count(),
             objects = deleted,
-            "expired snapshots and previous metadata files and deleted what they left unused"
+            "expired snapshots and deleted what they left unused"
         );
     }
 
-    /// An Iceberg table retires a file by committing a snapshot without it,
-    /// and what a snapshot retired is deleted once every snapshot before it
-    /// has expired, as a metadata file is when the one that replaced it has
-    /// aged past the window
-    /// ([`delete_snapshot_objects`](Self::delete_snapshot_objects)): nothing
-    /// else is deleted.
+    /// Delete the previous metadata files whose successor has aged past
+    /// the retention window as of `now_ms`, found by following the metadata
+    /// logs back from this version's, with nothing committed
+    /// ([`collect_expired_metadata_files`](iceberg_tables::Table::collect_expired_metadata_files)).
+    /// They are deleted oldest first and the round stops at the first one
+    /// that fails, so the files left in place stay one unbroken run up to
+    /// the current one, which the next round finds the oldest of. The
+    /// version hint may name a metadata file deleted here: a store lists on
+    /// from the name to the versions after it.
+    ///
+    /// Nothing else is deleted: an Iceberg table retires a file by
+    /// committing a snapshot without it, and what a snapshot retired is
+    /// deleted once every snapshot before it has expired
+    /// ([`delete_snapshot_objects`](Self::delete_snapshot_objects)).
     fn delete_expired_objects(
         &self,
         _name: &SchemaQualifiedTableName,
-        _storage: &TableStorage,
-        _now_ms: u64,
+        storage: &TableStorage,
+        now_ms: u64,
     ) -> crate::Result<()> {
+        let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let expired_metadata_files = self.table.collect_expired_metadata_files(now_ms)?;
+        let own_metadata_files = expired_metadata_files
+            .iter()
+            .filter(|path| is_under_table_directory(path));
+        let mut deleted = 0u64;
+        for path in own_metadata_files {
+            storage.delete_data_file(path)?;
+            deleted += 1;
+        }
+        if deleted > 0 {
+            info!(
+                table = %self.name,
+                metadata_files = deleted,
+                "deleted the previous metadata files past the retention window"
+            );
+        }
         Ok(())
     }
 }

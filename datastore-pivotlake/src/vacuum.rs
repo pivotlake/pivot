@@ -9,14 +9,17 @@
 //!
 //! One round ([`Vacuumer::vacuum_all`]) is what the datastore's timer runs
 //! and what the SQL `VACUUM` command runs. What it deletes is the format's
-//! to say: an Iceberg table expires the snapshots and the previous metadata
-//! files its retention allows and deletes exactly those metadata files and
-//! what the expired snapshots retired, found from the table's own metadata
-//! with no listing of its directory
+//! to say: an Iceberg table expires the snapshots its retention allows and
+//! deletes what they retired
 //! ([`Table::expire_snapshots`](crate::table_format::Table::expire_snapshots),
 //! then
 //! [`Table::delete_snapshot_objects`](crate::table_format::Table::delete_snapshot_objects)),
-//! so a file no metadata ever named is not reclaimed, and an Iceberg table
+//! then deletes the previous metadata files past that retention, oldest
+//! first and with no version committed for them, which it finds by
+//! following each metadata file's log to the files before it
+//! ([`Table::delete_expired_objects`](crate::table_format::Table::delete_expired_objects)).
+//! All of it is found from the table's own metadata with no listing of its
+//! directory, so a file no metadata ever named is not reclaimed, and an Iceberg table
 //! whose history is not linear (it has a branch or a tag besides `main`)
 //! is refused: its round fails with nothing expired and nothing deleted; a
 //! Delta table lists

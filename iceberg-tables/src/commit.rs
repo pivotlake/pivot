@@ -9,12 +9,15 @@
 //! succeeds; the rest learn they lost, the transaction deleting the objects
 //! each of them wrote, reload, and try again on top of the winner.
 //!
-//! A commit of files drops no snapshot and no entry of the metadata log.
-//! Snapshots and previous metadata files are expired by a commit of its own
-//! ([`Table::expire_snapshots`]), which hands back what it dropped so the
-//! files those snapshots retired, the manifests and manifest lists only
-//! they name, and the metadata files can be deleted: finding them reads
-//! manifests, which no INSERT should wait for.
+//! A commit of files drops no snapshot. Snapshots are expired by a commit
+//! of its own ([`Table::expire_snapshots`]), which hands back what it
+//! dropped so the files those snapshots retired and the manifests and
+//! manifest lists only they name can be deleted: finding them reads
+//! manifests, which no INSERT should wait for. Every commit caps the
+//! metadata log at the table's `write.metadata.previous-versions-max`
+//! property and deletes no metadata file: the previous metadata files are
+//! deleted by their age, with no commit
+//! ([`Table::collect_expired_metadata_files`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -155,7 +158,7 @@ impl Table {
             None,
         )?;
         let created = if creation.adopted.is_empty() {
-            unpublished.commit_transaction(Vec::new(), |transaction| {
+            unpublished.commit_transaction(|transaction| {
                 // A transaction with no action commits nothing, so the one
                 // that publishes a table without files states the
                 // document's properties again, which changes none.
@@ -241,7 +244,7 @@ impl Table {
             .iter()
             .map(|entry| entry.create_data_file(self.metadata(), self.location()))
             .collect::<Result<Vec<DataFile>>>()?;
-        self.commit_transaction(Vec::new(), move |transaction| {
+        self.commit_transaction(move |transaction| {
             // The files were just written under fresh names, so none is in
             // the table already; the check for one would read every manifest.
             // Small manifests are merged as they pile up, so the table's
@@ -318,13 +321,14 @@ impl Table {
     }
 
     /// Drop every snapshot that has outlived the table's retention window as
-    /// of `now_ms`, and from the metadata log every previous metadata file
-    /// that has, as one metadata-only commit with no change to the current
-    /// snapshot. Nothing has expired
-    /// ([`ExpiryOutcome::NothingExpired`]) when no snapshot and no previous
-    /// metadata file has outlived the window, which is read from the
-    /// metadata held, with nothing read from the store and nothing
-    /// committed. When another writer committed the next version first
+    /// of `now_ms`, as one metadata-only commit with no change to the
+    /// current snapshot. Nothing has expired
+    /// ([`ExpiryOutcome::NothingExpired`]) when no snapshot has outlived the
+    /// window, which is read from the metadata held, with nothing read from
+    /// the store and nothing committed. The previous metadata files are no
+    /// reason to commit: they are found and deleted with no commit
+    /// ([`collect_expired_metadata_files`](Self::collect_expired_metadata_files)).
+    /// When another writer committed the next version first
     /// ([`ExpiryOutcome::OutOfDate`]) the caller refreshes and looks again.
     ///
     /// A table whose history is not linear is refused
@@ -337,16 +341,14 @@ impl Table {
     /// and hands back nothing to delete by.
     pub fn expire_snapshots(&self, now_ms: i64) -> Result<ExpiryOutcome> {
         let expired_snapshot_ids = self.expired_snapshot_ids(now_ms)?;
-        let expired_metadata_files = self.expired_metadata_files(now_ms)?;
-        if expired_snapshot_ids.is_empty() && expired_metadata_files.is_empty() {
+        if expired_snapshot_ids.is_empty() {
             return Ok(ExpiryOutcome::NothingExpired);
         }
-        let committed = self.commit_transaction(expired_metadata_files, |transaction| {
-            // With no snapshot to remove this still commits a version, the
-            // one that drops expired metadata files from the log. Which
-            // snapshots expire is decided by `Table::expired_snapshot_ids`,
-            // so the spec crate's own selection by age is switched off with
-            // a cutoff nothing is older than.
+        let committed = self.commit_transaction(|transaction| {
+            // Which snapshots expire is decided by
+            // `Table::expired_snapshot_ids`, so the spec crate's own
+            // selection by age is switched off with a cutoff nothing is
+            // older than.
             transaction
                 .expire_snapshots()
                 .expire_snapshot_ids(expired_snapshot_ids)
@@ -362,10 +364,7 @@ impl Table {
     }
 
     /// Commit the transaction `build_transaction` builds on this version
-    /// through the table's metadata store, which is told the entries the
-    /// new version's metadata log drops: `expired_metadata_files`, the
-    /// files an expiry names, and empty for any other commit, which keeps
-    /// the log whole.
+    /// through the table's metadata store.
     /// `Ok(None)` when another writer committed first. What the transaction reads of this version is read
     /// whole from the table's store, as often as it asks: the manifest
     /// list, twice by a commit that removes files, the data manifests such
@@ -391,7 +390,6 @@ impl Table {
     /// in the table's directory, named by no metadata.
     fn commit_transaction(
         &self,
-        expired_metadata_files: Vec<String>,
         build_transaction: impl FnOnce(Transaction) -> iceberg::Result<Transaction>,
     ) -> Result<Option<Table>> {
         let file_io = self.location().build_file_io();
@@ -415,7 +413,6 @@ impl Table {
             let catalog = CommitCatalog {
                 metadata_store: Arc::clone(self.metadata_store()),
                 base,
-                expired_metadata_files,
             };
             transaction
                 .commit(&catalog)
@@ -536,7 +533,7 @@ pub enum ExpiryOutcome {
 }
 
 /// An expiry this process committed: the version it produced and the snapshots
-/// and previous metadata files it dropped, which
+/// it dropped, which
 /// [`Table::collect_expired_objects`] of that version turns into the objects
 /// to delete.
 pub struct SnapshotExpiry {

@@ -233,13 +233,26 @@ impl TableLocation {
     /// The bytes of the object at `uri`, which must be in the table's
     /// store.
     pub fn read_object_at_uri(&self, uri: &str) -> Result<Vec<u8>> {
-        let path = self.find_path_for_uri(uri)?;
-        self.store
-            .get(&self.resolve_table_path(&path))?
+        self.find_object_at_uri(uri)?
             .ok_or_else(|| Error::MissingObject {
                 table: self.table.to_string(),
                 path: uri.to_string(),
             })
+    }
+
+    /// The bytes of the object at `uri`, which must be in the table's
+    /// store, or `None` when the store holds no such object.
+    pub fn find_object_at_uri(&self, uri: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.find_path_for_uri(uri)?;
+        Ok(self.store.get(&self.resolve_table_path(&path))?)
+    }
+
+    /// Whether the table's store holds an object at `uri`, told with
+    /// nothing of the object read.
+    pub fn has_object_at_uri(&self, uri: &str) -> Result<bool> {
+        let path = self.find_path_for_uri(uri)?;
+        let size = self.store.object_size(&self.resolve_table_path(&path))?;
+        Ok(size.is_some())
     }
 
     /// The table's own URI, recorded as the metadata's `location`.

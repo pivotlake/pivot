@@ -152,12 +152,9 @@ fn routine_cleanup_deletes_a_retired_file_and_its_snapshots_objects_once_the_sna
     assert!(!db.table_path("t").join(&retired).exists());
     assert!(db.table_path("t").join(&live).exists());
     assert_eq!(retained_snapshots(&db.root_uri(), &directory).unwrap(), 1);
-    // The expiry was committed as a version of its own, and the two
-    // versions replaced before the window went with the snapshot.
-    assert_eq!(
-        metadata_versions(&db.root_uri(), &directory).unwrap(),
-        [3, 4]
-    );
+    // The expiry was committed as a version of its own, and every
+    // version before it was replaced before the window.
+    assert_eq!(metadata_versions(&db.root_uri(), &directory).unwrap(), [4]);
     let objects_after = names_in(&metadata_dir);
     let swept: Vec<_> = objects_before
         .iter()
@@ -339,7 +336,7 @@ fn routine_cleanup_after_several_compactions_leaves_exactly_the_live_files() {
 }
 
 #[test]
-fn routine_cleanup_deletes_nothing_when_an_expired_manifest_list_cannot_be_read() {
+fn routine_cleanup_deletes_nothing_of_a_snapshot_when_an_expired_manifest_list_cannot_be_read() {
     let mut db = Database::new();
     db.execute("CREATE TABLE t (value BIGINT)");
     db.execute("INSERT INTO t VALUES (1)");
@@ -354,7 +351,8 @@ fn routine_cleanup_deletes_nothing_when_an_expired_manifest_list_cannot_be_read(
     let (root, replaced) = (db.root_uri(), [retired.as_str()]);
     commit_external_replace(&root, &directory, &replaced, "b.parquet", &bytes, 1).unwrap();
     std::fs::remove_file(metadata_dir.join(&first_manifest_list)).unwrap();
-    let objects_before = names_in(&metadata_dir);
+    let mut snapshot_objects_before = names_in(&metadata_dir);
+    snapshot_objects_before.retain(|name| name.ends_with(".avro"));
 
     vacuum(&db, now_ms() + FIVE_HOURS_MS);
 
@@ -366,10 +364,10 @@ fn routine_cleanup_deletes_nothing_when_an_expired_manifest_list_cannot_be_read(
     assert!(db.table_path("t").join(&retired).exists());
     let objects_after = names_in(&metadata_dir);
     assert!(
-        objects_before
+        snapshot_objects_before
             .iter()
             .all(|name| objects_after.contains(name)),
-        "{objects_before:?} {objects_after:?}"
+        "{snapshot_objects_before:?} {objects_after:?}"
     );
 }
 
@@ -457,7 +455,7 @@ fn a_reopened_datastore_expires_by_the_history_it_loads() {
 }
 
 #[test]
-fn old_metadata_versions_are_kept_while_the_metadata_log_names_them() {
+fn metadata_versions_inside_the_window_are_kept_however_old_the_store_dates_their_files() {
     let mut db = Database::new();
     db.execute("CREATE TABLE t (value BIGINT)");
     let directory = db.table_directory("t");
@@ -485,7 +483,7 @@ fn old_metadata_versions_are_kept_while_the_metadata_log_names_them() {
     assert_eq!(
         metadata_versions(&db.root_uri(), &directory).unwrap(),
         [1, 2, 3, 4, 5],
-        "every version the metadata log names is kept, however old its file"
+        "a version is aged by the date its successor's writer gave it"
     );
 }
 
@@ -501,14 +499,10 @@ fn routine_cleanup_deletes_the_metadata_files_replaced_before_the_window_and_no_
     vacuum(&db, window_start + WINDOW_MS);
 
     // Versions 2 and 3 replaced 1 and 2 before the window; 4 replaced 3
-    // inside it, and 5 is the expiry itself.
+    // inside it, and 5 is the expiry of the first snapshot.
     assert_eq!(
         metadata_versions(&db.root_uri(), &directory).unwrap(),
         [3, 4, 5]
-    );
-    assert_eq!(
-        logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
-        [3, 4]
     );
     assert_eq!(
         live_data_file_names(&db.root_uri(), &directory).unwrap(),
@@ -540,12 +534,87 @@ fn a_reopened_datastore_deletes_the_metadata_files_its_log_names() {
 
     vacuum(&reopened, now_ms() + FIVE_HOURS_MS);
 
+    // Version 4 is the expiry of the first snapshot.
     assert_eq!(
         metadata_versions(&reopened.root_uri(), &directory).unwrap(),
-        [3, 4]
+        [4]
+    );
+}
+
+#[test]
+fn routine_cleanup_of_a_table_nobody_writes_to_commits_no_version() {
+    let mut db = Database::new();
+    let directory = create_empty_table(&mut db);
+    append_version(&db, &directory, "a.parquet");
+    append_version(&db, &directory, "b.parquet");
+    vacuum(&db, now_ms() + FIVE_HOURS_MS);
+
+    vacuum(&db, now_ms() + 2 * FIVE_HOURS_MS);
+    vacuum(&db, now_ms() + 3 * FIVE_HOURS_MS);
+
+    // Version 4 is the first round's expiry of the first snapshot.
+    assert_eq!(metadata_versions(&db.root_uri(), &directory).unwrap(), [4]);
+}
+
+/// A table whose metadata log names two files, with versions 1 to 5
+/// written before the moment returned and versions 6 to 8 after it.
+fn table_with_a_short_log_across_the_window(db: &mut Database) -> (String, u64) {
+    let directory = create_empty_table(db);
+    let cap_property = "write.metadata.previous-versions-max";
+    set_table_property(&db.root_uri(), &directory, cap_property, "2").unwrap();
+    for name in ["a.parquet", "b.parquet", "c.parquet"] {
+        append_version(db, &directory, name);
+    }
+    let window_start = pause_between_commits();
+    for name in ["d.parquet", "e.parquet", "f.parquet"] {
+        append_version(db, &directory, name);
+    }
+    (directory, window_start)
+}
+
+#[test]
+fn routine_cleanup_keeps_a_metadata_file_inside_the_window_that_the_log_gave_up() {
+    let mut db = Database::new();
+    let (directory, _window_start) = table_with_a_short_log_across_the_window(&mut db);
+
+    vacuum(&db, now_ms());
+
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [1, 2, 3, 4, 5, 6, 7, 8]
     );
     assert_eq!(
-        logged_metadata_versions(&reopened.root_uri(), &directory).unwrap(),
-        [3]
+        logged_metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [6, 7]
+    );
+}
+
+#[test]
+fn routine_cleanup_deletes_the_metadata_files_past_the_window_that_the_log_gave_up() {
+    let mut db = Database::new();
+    let (directory, window_start) = table_with_a_short_log_across_the_window(&mut db);
+
+    vacuum(&db, window_start + WINDOW_MS);
+
+    // Version 6 replaced 5 inside the window, and 9 is the expiry of the
+    // first two snapshots, whose log names versions 7 and 8.
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [5, 6, 7, 8, 9]
+    );
+}
+
+#[test]
+fn routine_cleanup_deletes_the_metadata_files_an_earlier_round_left_behind() {
+    let mut db = Database::new();
+    let (directory, window_start) = table_with_a_short_log_across_the_window(&mut db);
+    let first_version = "metadata/v00000000000000000001.metadata.json";
+    std::fs::remove_file(db.table_path("t").join(first_version)).unwrap();
+
+    vacuum(&db, window_start + WINDOW_MS);
+
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &directory).unwrap(),
+        [5, 6, 7, 8, 9]
     );
 }

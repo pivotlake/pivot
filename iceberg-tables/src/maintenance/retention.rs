@@ -24,20 +24,35 @@
 //! not an ancestor of the current one, is refused on every round, and
 //! nothing of it expires: what its expired snapshots retired could not be
 //! told from what the rest of it still reads. It keeps its previous
-//! metadata files and every entry of its metadata log for as long as it is
-//! refused. Reading it and committing to it are not affected. Branches and
+//! metadata files for as long as it is refused. Reading it and committing
+//! to it are not affected. Branches and
 //! tags are tracked in <https://github.com/pivotlake/pivot/issues/101>.
 //!
-//! A previous metadata file follows the same rule: the metadata log names
-//! it until the file that replaced it is older than the window, and no
-//! count of newer files drops it sooner. A writer that loaded a version
-//! inside the window therefore finds the file after it still in place, which
-//! is how it learns that it lost.
+//! A previous metadata file is kept by the same window: it stays in the
+//! table's store until the file that replaced it is older than the window,
+//! and no count of newer files deletes it sooner. A writer that loaded a
+//! version inside the window therefore finds the file after it still in
+//! place, which is how it learns that it lost.
+//!
+//! The metadata log does not decide what is kept. A commit caps it at the
+//! table's `write.metadata.previous-versions-max` property, 100 when unset,
+//! and deletes nothing for an entry it gives up, so a table committed to
+//! more often than that in a window has files in place that its current
+//! log does not name, and a table left alone names files that are gone.
+//! The files are found by following the logs back
+//! ([`Table::collect_expired_metadata_files`]): each metadata file names
+//! the ones before it, so the oldest entry of one log leads to the log
+//! before it. They are deleted oldest first, which leaves the files in
+//! place one unbroken run up to the current one whenever a round stops,
+//! and the next round finds the oldest of them the same way. No version is
+//! committed for it.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
-use iceberg::spec::{MAIN_BRANCH, SnapshotRef, TableMetadata, TableProperties};
+use iceberg::spec::{MAIN_BRANCH, MetadataLog, SnapshotRef, TableMetadata, TableProperties};
+use object_storage::ObjectPath;
+use serde::Deserialize;
 
 use crate::table::Table;
 use crate::{Error, Result};
@@ -89,19 +104,32 @@ impl Table {
         Ok(expired)
     }
 
-    /// The previous metadata files that have expired as of `now_ms`, as the
-    /// metadata log names them. An entry expires when its successor, the
-    /// file of the next entry or, for the newest entry, this version's own
-    /// metadata file, was written longer ago than the retention window.
-    /// Successors are taken in the log's order, whatever clocks dated them,
-    /// and the log gives up entries from its oldest only: the first entry
-    /// still inside the window keeps every entry after it. Nothing expires
-    /// in a table that turned `gc.enabled` off.
+    /// The previous metadata files to delete as of `now_ms`, oldest first:
+    /// every one still in the table's store whose successor was written
+    /// longer ago than the retention window, whether or not this version's
+    /// metadata log names it. Each is named as the table names a file.
     ///
-    /// A table whose history is not linear is refused as its snapshots
-    /// are ([`expired_snapshot_ids`](Self::expired_snapshot_ids)): nothing
-    /// of such a table is deleted, so its log gives up no file either.
-    pub fn expired_metadata_files(&self, now_ms: i64) -> Result<Vec<String>> {
+    /// They are found by following the metadata logs back from this
+    /// version's. The successor of a log's entry is the file of the next
+    /// entry or, for the newest entry, the file that holds the log.
+    /// Successors are taken in the logs' order, whatever clocks dated them,
+    /// and files are given up from the oldest only: the first file still
+    /// inside the window keeps every file after it. The oldest entry of a
+    /// log is read for the log before it, until a file has no log or is not
+    /// in the store, which is where an earlier round stopped deleting: the
+    /// files in place are taken to be one unbroken run up to the current
+    /// one, so the oldest of them is searched for among the entries of the
+    /// last log read, with nothing of them read.
+    ///
+    /// Deleting them in the order given keeps that run unbroken, so a round
+    /// that stops part way leaves nothing a later one does not find.
+    /// Nothing is deleted here, and nothing is committed.
+    ///
+    /// Nothing expires in a table that turned `gc.enabled` off. A table
+    /// whose history is not linear is refused as its snapshots are
+    /// ([`expired_snapshot_ids`](Self::expired_snapshot_ids)): nothing of
+    /// such a table is deleted.
+    pub fn collect_expired_metadata_files(&self, now_ms: i64) -> Result<Vec<ObjectPath>> {
         let metadata = self.metadata();
         if !self.is_gc_enabled()? {
             return Ok(Vec::new());
@@ -109,21 +137,53 @@ impl Table {
         list_sorted_snapshots(&self.name().to_string(), metadata)?;
         let retention_ms =
             i64::try_from(snapshot_retention(metadata)?.as_millis()).unwrap_or(i64::MAX);
-        let log = metadata.metadata_log();
-        let successor_timestamps_ms = log
-            .iter()
-            .skip(1)
-            .map(|entry| entry.timestamp_ms)
-            .chain(std::iter::once(metadata.last_updated_ms()));
-        let mut expired = Vec::new();
-        for (entry, successor_timestamp_ms) in log.iter().zip(successor_timestamps_ms) {
-            let past_window = successor_timestamp_ms.saturating_add(retention_ms) <= now_ms;
-            if !past_window {
-                break;
+        let location = self.location();
+
+        // Newest first, as the logs are followed back.
+        let mut expired: Vec<String> = Vec::new();
+        let mut log = metadata.metadata_log().to_vec();
+        let mut log_written_ms = metadata.last_updated_ms();
+        while let Some(oldest) = log.first() {
+            // How many of this log's entries end `expired`: its oldest ones.
+            let mut expired_in_log = 0;
+            let mut successor_timestamp_ms = log_written_ms;
+            for entry in log.iter().rev() {
+                let past_window = successor_timestamp_ms.saturating_add(retention_ms) <= now_ms;
+                successor_timestamp_ms = entry.timestamp_ms;
+                if past_window {
+                    expired.push(entry.metadata_file.clone());
+                    expired_in_log += 1;
+                } else {
+                    expired.clear();
+                    expired_in_log = 0;
+                }
             }
-            expired.push(entry.metadata_file.clone());
+            let Some(bytes) = location.find_object_at_uri(&oldest.metadata_file)? else {
+                // The oldest file in place is one of this log's expired
+                // entries or a file after them: the entries before it are
+                // gone, and the ones from it on are in place.
+                let mut missing = usize::from(expired_in_log > 0);
+                let mut in_place = expired_in_log;
+                while missing < in_place {
+                    let middle = missing + (in_place - missing) / 2;
+                    if location.has_object_at_uri(&log[middle].metadata_file)? {
+                        in_place = middle;
+                    } else {
+                        missing = middle + 1;
+                    }
+                }
+                expired.truncate(expired.len() - missing);
+                break;
+            };
+            let older: LoggedMetadataFiles = serde_json::from_slice(&bytes)?;
+            log_written_ms = oldest.timestamp_ms;
+            log = older.metadata_log;
         }
-        Ok(expired)
+        expired
+            .iter()
+            .rev()
+            .map(|uri| location.find_path_for_uri(uri))
+            .collect()
     }
 
     /// Whether the table lets its snapshots expire and its unused files be
@@ -141,6 +201,14 @@ impl Table {
             }),
         }
     }
+}
+
+/// What a walk back through a table's metadata files reads of one: its
+/// metadata log, oldest entry first.
+#[derive(Deserialize)]
+struct LoggedMetadataFiles {
+    #[serde(rename = "metadata-log", default)]
+    metadata_log: Vec<MetadataLog>,
 }
 
 /// The retention window of the table `metadata` describes: its own property,

@@ -116,28 +116,14 @@ impl MetadataStore for MemoryMetadataStore {
             })
     }
 
-    /// The store names the metadata files, so it drops the expired ones
-    /// from the successor's metadata log itself.
+    /// Apply the commit to the base's metadata and make the result current
+    /// when the base still is, or the table's first version when the base
+    /// was never published. The successor's metadata log is capped by the
+    /// table's `write.metadata.previous-versions-max` property.
     async fn commit(
         &self,
         base: &SpecTable,
-        commit: TableCommit,
-        expired_metadata_files: &[String],
-    ) -> iceberg::Result<SpecTable> {
-        self.commit_dropping_log_entries(base, commit, expired_metadata_files)
-    }
-}
-
-impl MemoryMetadataStore {
-    /// Apply the commit to the base's metadata and make the result current
-    /// when the base still is, or the table's first version when the base
-    /// was never published. The successor's metadata log drops
-    /// `expired_metadata_files` and no other entry.
-    fn commit_dropping_log_entries(
-        &self,
-        base: &SpecTable,
         mut commit: TableCommit,
-        expired_metadata_files: &[String],
     ) -> iceberg::Result<SpecTable> {
         let base_metadata = base.metadata_ref();
         let base_location = base.metadata_location();
@@ -151,10 +137,7 @@ impl MemoryMetadataStore {
         for update in commit.take_updates() {
             builder = update.apply(builder)?;
         }
-        let metadata = builder
-            .retain_metadata_log_except(expired_metadata_files.iter().cloned())
-            .build()?
-            .metadata;
+        let metadata = builder.build()?.metadata;
         let Some(published) = self.publish_successor(base_location, metadata) else {
             return Err(iceberg::Error::new(
                 ErrorKind::CatalogCommitConflicts,
