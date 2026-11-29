@@ -26,7 +26,7 @@ pub(crate) mod decoding;
 pub use decoding::{ColumnDecoderError, DecoderFactory, ScanEqualityPredicate, WorkerAllocator};
 
 mod range_cutter;
-pub(crate) use range_cutter::RangeCutter;
+pub(crate) use range_cutter::collected_pages::CollectedPages;
 pub use range_cutter::{DecodeRange, RangeCutterFactory};
 
 mod materializer;

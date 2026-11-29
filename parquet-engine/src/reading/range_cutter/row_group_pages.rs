@@ -205,6 +205,8 @@ pub(crate) struct RowGroupPages {
     columns: Vec<ColumnPages>,
     /// The decode ranges, in decoded-row terms (see [`DecodeRange::rows`]).
     ranges: Vec<Range<u32>>,
+    /// How many of those ranges, from the first, were cut.
+    cut_ranges: usize,
     /// Per range, how many row group rows every column must have contiguous
     /// pages for before the range can be decoded.
     rows_needed: Vec<u32>,
@@ -257,6 +259,7 @@ impl RowGroupPages {
             columns,
             rows_left: Arc::new(AtomicUsize::new(ranges.iter().map(Range::len).sum())),
             ranges,
+            cut_ranges: 0,
             rows_needed,
             outstanding_row_groups,
         }
@@ -276,6 +279,12 @@ impl RowGroupPages {
 
     pub(crate) fn range_count(&self) -> usize {
         self.ranges.len()
+    }
+
+    /// How many of the row group's ranges, from the first, were cut with
+    /// [`cut_range`](Self::cut_range).
+    pub(crate) fn count_cut_ranges(&self) -> usize {
+        self.cut_ranges
     }
 
     /// Keeps the built dictionary of `column`, whose page's bytes the
@@ -358,6 +367,7 @@ impl RowGroupPages {
     /// Cuts range `index`, which must be ready (see
     /// [`cut_rows`](Self::cut_rows)).
     pub(crate) fn cut_range(&mut self, index: usize) -> DecodeRange {
+        self.cut_ranges = index + 1;
         self.cut_rows(self.ranges[index].clone(), None)
     }
 

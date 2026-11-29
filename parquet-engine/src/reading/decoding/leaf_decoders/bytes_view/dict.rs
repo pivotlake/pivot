@@ -174,7 +174,7 @@ impl<V: ByteViewType> ViewDict<V> {
     fn as_arrow_array(&self) -> GenericByteViewArray<V> {
         GenericByteViewArray::<V>::new(
             self.views.clone(),
-            self.list_blocks().cloned().collect(),
+            self.list_blocks().cloned().collect::<Vec<Buffer>>(),
             None,
         )
     }

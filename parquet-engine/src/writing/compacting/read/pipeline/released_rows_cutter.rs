@@ -38,17 +38,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 
 use dispatch::memory::memory_ctx;
-use dispatch::{BuildContext, Built, BuiltUnary, Projection, Sender, Unary, UnaryFactory};
+use dispatch::{BuildContext, Built, BuiltUnary, Sender, Unary, UnaryFactory};
 use dispatch::{OperatorIO, SharedWorkQueueSender, UnaryResult, WorkStatus};
 
 use super::gated_reads::GatedReads;
 use super::page_memory_counter::CountedPageBytes;
-use crate::reading::RangeCutter;
+use crate::reading::CollectedPages;
 use crate::types::metadata::{QueryRowGroupMetadata, ReadKey, RowSelection};
 use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::{DecodeRange, DecompressedPage, ParquetTable, WorkerAllocator};
@@ -113,16 +112,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
             memory_budget: self.memory_budget,
             page_request_sender: self.page_request_sender,
             worker: self.worker,
-            // Every read names its own column and nothing prunes a row
-            // group, so the columns, the predicates and the count of
-            // claimed row groups that a scan gives its cutter are never
-            // used.
-            collected_pages: RangeCutter::new(
-                Projection::columns([]),
-                Arc::new(Vec::new()),
-                Arc::new(AtomicUsize::new(0)),
-                self.allocator,
-            ),
+            collected_pages: CollectedPages::for_column_reads(self.allocator),
             open_column_reads: HashMap::new(),
         })
     }
@@ -142,10 +132,8 @@ pub(crate) struct ReleasedRowsCutter {
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
-    /// Keeps the pages of each read as they arrive and builds the reads'
-    /// dictionaries. The ranges it would cut itself, of a fixed number of
-    /// rows, are not used.
-    collected_pages: RangeCutter,
+    /// The pages of each read as they arrive, and the reads' dictionaries.
+    collected_pages: CollectedPages,
     /// The reads that have rows still to cut, by the number of the read.
     open_column_reads: HashMap<usize, OpenColumnRead>,
 }
