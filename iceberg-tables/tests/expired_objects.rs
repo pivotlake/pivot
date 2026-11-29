@@ -401,6 +401,23 @@ fn build_deletion_vector(fixture: &Fixture, puffin: &str, data_file: &str) -> Da
         .unwrap()
 }
 
+/// A Parquet position-delete file at `path`, named as the fixture's table
+/// names a file.
+fn build_position_delete_file(fixture: &Fixture, path: &str) -> DataFile {
+    let uri = fixture
+        .location
+        .build_uri_for_path(&ObjectPath::new(path))
+        .unwrap();
+    DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path(uri)
+        .file_format(DataFileFormat::Parquet)
+        .file_size_in_bytes(100)
+        .record_count(1)
+        .build()
+        .unwrap()
+}
+
 /// The delete manifest of the snapshot a test writes by hand on top of
 /// `table`, holding deletion vectors that are blobs of the Puffin file
 /// `puffin`: the vector of `replaced_for` as removed by the snapshot, and,
@@ -413,6 +430,23 @@ fn write_deletion_vector_manifest(
     puffin: &str,
     replaced_for: &str,
     kept_for: Option<&str>,
+) -> ManifestFile {
+    write_delete_manifest(
+        fixture,
+        table,
+        build_deletion_vector(fixture, puffin, replaced_for),
+        kept_for.map(|kept_for| build_deletion_vector(fixture, puffin, kept_for)),
+    )
+}
+
+/// The delete manifest of the snapshot a test writes by hand on top of
+/// `table`: the delete file `removed` as removed by the snapshot, and
+/// `added`, when there is one, as added by it.
+fn write_delete_manifest(
+    fixture: &Fixture,
+    table: &Table,
+    removed: DataFile,
+    added: Option<DataFile>,
 ) -> ManifestFile {
     let metadata = table.metadata();
     let parent = metadata.current_snapshot().unwrap();
@@ -431,17 +465,14 @@ fn write_deletion_vector_manifest(
         .build_v3_deletes();
         writer
             .add_delete_file(
-                build_deletion_vector(fixture, puffin, replaced_for),
+                removed,
                 parent.sequence_number(),
                 Some(parent.sequence_number()),
             )
             .unwrap();
-        if let Some(kept_for) = kept_for {
+        if let Some(added) = added {
             writer
-                .add_file(
-                    build_deletion_vector(fixture, puffin, kept_for),
-                    metadata.last_sequence_number() + 1,
-                )
+                .add_file(added, metadata.last_sequence_number() + 1)
                 .unwrap();
         }
         writer.write_manifest_file().await.unwrap()
@@ -488,6 +519,29 @@ fn an_expiry_leaves_the_puffin_file_of_a_removed_deletion_vector_in_place() {
         [current_snapshot_objects(&appended).swap_remove(0)]
     );
     assert_eq!(objects, unreachable);
+}
+
+#[test]
+fn an_expiry_leaves_to_delete_a_removed_position_delete_file() {
+    let (fixture, created) = create_table(&[]);
+    let appended = append(&created, vec![entry("a", 1, 1, 1)]);
+    let delete_manifest = write_delete_manifest(
+        &fixture,
+        &appended,
+        build_position_delete_file(&fixture, "deletes.parquet"),
+        None,
+    );
+    let carried = appended.manifest_list().data_manifests().cloned();
+    let table = commit_manifests(
+        &fixture,
+        &appended,
+        carried.chain([delete_manifest]).collect(),
+    );
+
+    let expiry = expire_all_but_current(&table);
+    let objects = list_expired_snapshot_objects(&expiry);
+
+    assert_eq!(list_data_files(&objects), ["deletes.parquet"]);
 }
 
 #[test]

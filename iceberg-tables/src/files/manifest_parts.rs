@@ -551,19 +551,20 @@ impl CachedColumnBounds {
     }
 }
 
-/// The data sequence number of the live `entry` of the manifest `manifest`:
-/// its own, or the manifest's for an ADDED entry, which leaves it implicit.
-fn read_sequence_number(
+/// The data sequence number of the live `entry` of the manifest `manifest`,
+/// of a table of `format_version`: its own, or the manifest's for an ADDED
+/// entry, which leaves it implicit.
+pub(crate) fn read_sequence_number(
     entry: &ManifestEntry,
     manifest: &ManifestFile,
-    metadata: &TableMetadata,
+    format_version: FormatVersion,
 ) -> Result<i64> {
     match entry.sequence_number() {
         Some(number) => Ok(number),
         None if entry.status() == ManifestStatus::Added => Ok(manifest.sequence_number),
         // A version 1 table has no sequence numbers: every entry reads as
         // the spec's inherited 0.
-        None if metadata.format_version() == FormatVersion::V1 => Ok(0),
+        None if format_version == FormatVersion::V1 => Ok(0),
         None => Err(Error::InvalidDataFile {
             file: entry.data_file().file_path().to_string(),
             message: "an existing entry carries no sequence number".to_string(),
@@ -855,7 +856,7 @@ impl PartitionEntries {
         let mut stats_field_ids = Vec::new();
         for entry in entries {
             let data = entry.data_file();
-            let sequence_number = read_sequence_number(entry, file, metadata)?;
+            let sequence_number = read_sequence_number(entry, file, metadata.format_version())?;
             paths.push(location.find_path_for_uri(data.file_path())?);
             sizes.push(data.file_size_in_bytes());
             record_counts.push(data.record_count());
