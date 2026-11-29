@@ -547,6 +547,27 @@ impl Harness {
         })
     }
 
+    /// The live delete files the delete manifests of `table`'s current
+    /// snapshot name.
+    fn list_delete_files(&self, namespace: &NamespaceIdent, table: &str) -> Vec<DataFile> {
+        let file_io = self.load(namespace, table).file_io().clone();
+        let manifest_list = self.manifest_list(namespace, table);
+        let delete_manifests = manifest_list
+            .entries()
+            .iter()
+            .filter(|manifest| manifest.content == ManifestContentType::Deletes);
+        self.block_on(async {
+            let mut delete_files = Vec::new();
+            for manifest in delete_manifests {
+                let input = file_io.new_input(&manifest.manifest_path).unwrap();
+                let manifest = Manifest::parse_avro(&input.read().await.unwrap()).unwrap();
+                let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+                delete_files.extend(live.map(|entry| entry.data_file().clone()));
+            }
+            delete_files
+        })
+    }
+
     /// Run `sql` against the catalog with Spark, the reference Iceberg
     /// writer, in a container of its own: what an engine writing the table
     /// does, for the operations the iceberg crate's writer lacks. The catalog
@@ -1477,6 +1498,51 @@ fn rows_appended_after_a_position_delete_are_read() {
 
     assert_eq!(int64_column(&scanned, 0), [1, 2, 3, 4].map(Some));
     assert_eq!(int64_column(&counted, 0), [Some(4)]);
+}
+
+/// Spark writes one position-delete file per data file it deletes from, and
+/// bounds the file's path column by that data file alone. A scan whose
+/// filter rules a data file out applies the delete file of each file it
+/// does read.
+#[test]
+fn a_filtered_scan_applies_the_position_delete_file_bounded_to_each_file_it_reads() {
+    /// The field id the spec reserves for a position-delete file's path
+    /// column.
+    const FILE_PATH_FIELD_ID: i32 = 2147483546;
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("bounded", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.append(&namespace, "orders", orders_with_ids(&[4, 5, 6]));
+    harness.spark_sql(
+        "ALTER TABLE bounded.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM bounded.orders WHERE id IN (2, 5);",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let low = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id <= 3 ORDER BY id",
+    );
+    let high = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id > 3 ORDER BY id",
+    );
+
+    let mut named_data_files: Vec<_> = delete_files
+        .iter()
+        .map(|file| {
+            let lowest = &file.lower_bounds()[&FILE_PATH_FIELD_ID];
+            assert_eq!(lowest, &file.upper_bounds()[&FILE_PATH_FIELD_ID]);
+            lowest.to_string()
+        })
+        .collect();
+    named_data_files.dedup();
+    assert_eq!(named_data_files.len(), 2);
+    assert_eq!(int64_column(&low, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&high, 0), [4, 6].map(Some));
 }
 
 #[test]
