@@ -4,19 +4,18 @@
 //! `Authorization: Bearer` header rather than a presigned URL (a presigned URL
 //! expires after an hour, stranding files cached across queries).
 //!
-//! The token is minted (and cached until shortly before expiry) following the
-//! standard Application Default Credentials chain, in order: the file
+//! The token is minted by the `object_store` crate, from the first of the
+//! Application Default Credentials sources that is there: the file
 //! [`GcsStore::with_credentials_file`] was opened with, else the file at
 //! `GOOGLE_APPLICATION_CREDENTIALS`, else the well-known file that
 //! `gcloud auth application-default login` writes (so a developer with gcloud
 //! needs no extra config), else the **GCE metadata server** (workload identity
 //! on Google compute). A credentials file is either a **service-account** key
-//! (a self-signed RS256 JWT exchanged for an access token) or an
-//! **authorized_user** file (refresh-token grant). Minting is a blocking `ureq`
-//! call kept off the ring: it happens on the control thread (every query primes
-//! the token via [`source`](GcsStore::source)), so a worker only ever *reads* a
-//! current token. RS256 signing uses `ring`; everything is synchronous, no async
-//! runtime.
+//! or an **authorized_user** file. The token is kept current in the
+//! background ([`RefreshedCredentials`]), one per credentials file whatever
+//! the number of stores, so neither the control thread nor a worker ever
+//! mints: opening the first store with given credentials waits for their
+//! first token, and everything after reads the one held.
 //!
 //! A store opened with a token handed to it ([`GcsStore::with_token`]) mints
 //! none: it authenticates with that token until its owner hands it another
@@ -35,20 +34,15 @@ use super::{
     ObjectVersion, Result, StoreConnection, StoreCredentials, StoreError, absolute_object_key,
     encode_child_key, object_key, parse_iso8601_millis, percent_encode,
 };
-use base64::Engine;
+use crate::refreshed_credentials::{
+    Asked, CredentialSource, REFRESH_INTERVAL, RefreshedCredentials, ask_provider, retry_briefly,
+};
 use dispatch::io::RequestAuth;
+use object_store::gcp::{GcpCredentialProvider, GoogleCloudStorageBuilder};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
-/// Re-mint a token once it's within this many seconds of expiry. Generous so a
-/// token primed at query start stays valid for the whole query's worker reads.
-const TOKEN_REFRESH_MARGIN: u64 = 300;
-
-const TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
-const OAUTH_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-const METADATA_TOKEN_URI: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 /// The real GCS API origin. Tests point at an emulator instead via
 /// `STORAGE_EMULATOR_HOST` (the convention `fake-gcs-server` and the Google
 /// client libraries share).
@@ -72,41 +66,45 @@ pub struct GcsStore {
 
 /// Shared OAuth2 token state. The token outlives any one query and is identical
 /// for every file and worker, so a single cell is shared store-wide. Reads (the
-/// worker hot path) take the `RwLock` for read and never block each other; only
-/// a rare re-mint takes it for write — and the blocking mint itself runs
-/// *outside* the lock, so workers never stall behind a network round-trip.
+/// worker hot path) take a lock for read, never block each other and never wait
+/// on a mint.
 #[derive(Debug)]
 struct GcsAuth {
     agent: ureq::Agent,
-    token: RwLock<Option<CachedToken>>,
+    token: TokenHolder,
     /// An explicitly configured credentials file, which takes precedence over
     /// the rest of the Application Default Credentials chain.
     credentials_file: Option<String>,
-    /// Whether the endpoint is an emulator: it ignores credentials, so we never
-    /// mint a token and reads need no `Authorization` header.
+    /// Whether the endpoint is an emulator: it ignores credentials, so reads
+    /// need no `Authorization` header.
     emulated: bool,
-    /// Whether the token was handed to the store rather than minted by it.
-    /// Such a store holds a token from the moment it is opened and never
-    /// mints one.
-    token_is_handed: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedToken {
-    /// The full header value (`Bearer <token>`), ready to send as-is.
-    header: Arc<str>,
-    /// Unix seconds after which the token must be re-minted. `None` for a
-    /// handed token, which the store never re-mints.
-    expires_at: Option<u64>,
+/// Where a store's `Authorization` header value (`Bearer <token>`) is held, by
+/// who replaces it.
+enum TokenHolder {
+    /// A token handed to the store, which holds one from the moment it is
+    /// opened, never mints one, and takes the next from its owner. An
+    /// emulator ignores credentials, so a store on one that was handed no
+    /// token holds a placeholder for one.
+    Handed(RwLock<Arc<str>>),
+    /// A token the store's own identity mints, kept current in the background.
+    Minted(RefreshedCredentials<Arc<str>>),
 }
 
-impl CachedToken {
-    fn of_handed_token(token: &GcsToken) -> Self {
-        Self {
-            header: Arc::from(format!("Bearer {}", token.token)),
-            expires_at: None,
-        }
+/// Without the token held.
+impl std::fmt::Debug for TokenHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Handed(_) => "Handed(redacted)",
+            Self::Minted(_) => "Minted(redacted)",
+        })
     }
+}
+
+/// The header value that sends `token`.
+fn format_bearer_header(token: &str) -> Arc<str> {
+    Arc::from(format!("Bearer {token}"))
 }
 
 /// An OAuth2 access token handed to a store, as a catalog vends one for a
@@ -178,8 +176,15 @@ impl GcsStore {
             endpoint,
             auth: Arc::new(GcsAuth {
                 agent: ureq::AgentBuilder::new().build(),
-                token_is_handed: handed_token.is_some(),
-                token: RwLock::new(handed_token.as_ref().map(CachedToken::of_handed_token)),
+                token: match handed_token {
+                    Some(handed) => {
+                        TokenHolder::Handed(RwLock::new(format_bearer_header(&handed.token)))
+                    }
+                    None if emulated => {
+                        TokenHolder::Handed(RwLock::new(Arc::from("Bearer emulator")))
+                    }
+                    None => TokenHolder::Minted(get_shared_token(credentials_file.clone())),
+                },
                 credentials_file,
                 emulated,
             }),
@@ -216,154 +221,97 @@ impl GcsStore {
 }
 
 impl GcsAuth {
-    /// A current `Authorization` header, minting and caching a fresh token when
-    /// the cached one is missing or near expiry. Blocking (`ureq`); call only on
-    /// the control thread — workers use [`current`](Self::current) instead.
-    ///
-    /// A handed token is returned as it is and never replaced here.
+    /// The `Authorization` header to send now. Only reads the token held: it
+    /// never mints and never waits on a mint. An error when the store's own
+    /// token could not be minted, or expired without being renewed.
     fn header(&self) -> Result<Arc<str>> {
-        // An emulator ignores `Authorization`; never mint (no credentials exist).
-        if self.emulated {
-            return Ok(Arc::from("Bearer emulator"));
-        }
-        let now = unix_now();
-        let cached = self.token.read().unwrap().clone();
-        if self.token_is_handed {
-            let token = cached.expect("a store handed its token holds one from when it is opened");
-            return Ok(token.header);
-        }
-        if let Some(token) = cached
-            && token
-                .expires_at
-                .is_some_and(|expires_at| expires_at > now + TOKEN_REFRESH_MARGIN)
-        {
-            return Ok(token.header);
-        }
-        // Mint without holding the lock — a concurrent mint is harmless (last
-        // writer wins) and this way a worker's `current` read never waits on the
-        // network round-trip.
-        let (value, expires_in) = self.mint_token()?;
-        let header: Arc<str> = Arc::from(format!("Bearer {value}"));
-        *self.token.write().unwrap() = Some(CachedToken {
-            header: header.clone(),
-            expires_at: Some(now + expires_in),
-        });
-        Ok(header)
-    }
-
-    /// The currently cached header, or `None` if none is cached yet. Lock-free
-    /// read-only fast path for workers — never mints, never blocks.
-    fn current(&self) -> Option<Arc<str>> {
-        self.token
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|token| token.header.clone())
-    }
-
-    /// Mint a fresh access token, returning `(token, lifetime_seconds)`, walking
-    /// the Application Default Credentials chain: the configured credentials
-    /// file, else an explicit `GOOGLE_APPLICATION_CREDENTIALS` file, else the
-    /// gcloud-written well-known file, else the metadata server.
-    fn mint_token(&self) -> Result<(String, u64)> {
-        if let Some(path) = &self.credentials_file {
-            return self.token_from_credentials_file(path);
-        }
-        if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-            return self.token_from_credentials_file(&path);
-        }
-        if let Some(path) = well_known_credentials_path()
-            && path.is_file()
-        {
-            return self.token_from_credentials_file(&path.to_string_lossy());
-        }
-        self.metadata_token()
-    }
-
-    /// Mint a token from a credentials file (a service-account key or an
-    /// authorized-user file), dispatching on its `type`.
-    fn token_from_credentials_file(&self, path: &str) -> Result<(String, u64)> {
-        let bytes = std::fs::read(path).map_err(|source| StoreError::Io {
-            key: path.to_string(),
-            source,
-        })?;
-        let credentials: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::Config(format!("parsing {path}: {e}")))?;
-        match credentials.get("type").and_then(|t| t.as_str()) {
-            Some("service_account") => self.service_account_token(&credentials),
-            Some("authorized_user") => self.authorized_user_token(&credentials),
-            other => Err(StoreError::Config(format!(
-                "unsupported credential type {other:?} in {path}"
-            ))),
+        match &self.token {
+            TokenHolder::Handed(header) => Ok(Arc::clone(&header.read().unwrap())),
+            TokenHolder::Minted(token) => token
+                .read()
+                .map_err(StoreError::Config)?
+                .ok_or_else(|| StoreError::Config("no GCS token has been minted".to_string())),
         }
     }
+}
 
-    /// Service-account flow: build and RS256-sign a JWT asserting our identity,
-    /// then exchange it for an access token.
-    fn service_account_token(&self, credentials: &serde_json::Value) -> Result<(String, u64)> {
-        let client_email = field(credentials, "client_email")?;
-        let private_key_pem = field(credentials, "private_key")?;
-        let token_uri = credentials
-            .get("token_uri")
-            .and_then(|v| v.as_str())
-            .unwrap_or(OAUTH_TOKEN_URI);
+/// The token minted from `credentials_file`, or from the rest of the
+/// Application Default Credentials chain without one: a single token and a
+/// single refresher for every store opened with the same credentials. The
+/// first call for them blocks until the mint has answered, holding up only
+/// the other stores being opened with those same credentials.
+fn get_shared_token(credentials_file: Option<String>) -> RefreshedCredentials<Arc<str>> {
+    type SharedToken = Arc<OnceLock<RefreshedCredentials<Arc<str>>>>;
+    static SHARED_TOKENS: LazyLock<Mutex<HashMap<Option<String>, SharedToken>>> =
+        LazyLock::new(Mutex::default);
 
-        let now = unix_now();
-        let header = base64url(br#"{"alg":"RS256","typ":"JWT"}"#);
-        let claims = format!(
-            r#"{{"iss":"{client_email}","scope":"{TOKEN_SCOPE}","aud":"{token_uri}","iat":{now},"exp":{}}}"#,
-            now + 3600
-        );
-        let claims = base64url(claims.as_bytes());
-        let signing_input = format!("{header}.{claims}");
-        let signature = rs256_sign(&private_key_pem, signing_input.as_bytes())?;
-        let jwt = format!("{signing_input}.{}", base64url(&signature));
+    let mut shared_tokens = SHARED_TOKENS.lock().unwrap();
+    let token = Arc::clone(shared_tokens.entry(credentials_file.clone()).or_default());
+    drop(shared_tokens);
+    token
+        .get_or_init(|| {
+            let source = TokenSource {
+                credentials_file,
+                found: None,
+            };
+            RefreshedCredentials::start(source, REFRESH_INTERVAL)
+        })
+        .clone()
+}
 
-        let response = self
-            .agent
-            .post(token_uri)
-            .send_form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                ("assertion", &jwt),
-            ])
-            .map_err(|e| StoreError::Http(format!("gcs token exchange: {e}")))?;
-        parse_token_response(response)
+/// The Application Default Credentials source that mints a token, and its
+/// description, found when it is first asked.
+struct TokenSource {
+    credentials_file: Option<String>,
+    found: Option<(GcpCredentialProvider, String)>,
+}
+
+impl CredentialSource for TokenSource {
+    type Credentials = Arc<str>;
+
+    async fn ask(&mut self) -> Asked<Arc<str>> {
+        let (provider, source) = match &mut self.found {
+            Some(found) => found,
+            unfound => match find_token_provider(self.credentials_file.as_deref()) {
+                Ok(found) => unfound.insert(found),
+                Err(reason) => return Asked::Failed(reason),
+            },
+        };
+        match ask_provider(provider.as_ref()).await {
+            Ok(credential) => Asked::Credentials(format_bearer_header(&credential.bearer)),
+            Err(reason) => Asked::Failed(format!("minting a GCS token from {source}: {reason}")),
+        }
     }
+}
 
-    /// Authorized-user flow (`gcloud auth application-default login`): exchange a
-    /// refresh token for an access token.
-    fn authorized_user_token(&self, credentials: &serde_json::Value) -> Result<(String, u64)> {
-        let client_id = field(credentials, "client_id")?;
-        let client_secret = field(credentials, "client_secret")?;
-        let refresh_token = field(credentials, "refresh_token")?;
-        let response = self
-            .agent
-            .post(OAUTH_TOKEN_URI)
-            .send_form(&[
-                ("client_id", &client_id),
-                ("client_secret", &client_secret),
-                ("refresh_token", &refresh_token),
-                ("grant_type", "refresh_token"),
-            ])
-            .map_err(|e| StoreError::Http(format!("gcs token refresh: {e}")))?;
-        parse_token_response(response)
-    }
-
-    /// GCE/GKE/Cloud Run metadata server (workload identity).
-    fn metadata_token(&self) -> Result<(String, u64)> {
-        let response = self
-            .agent
-            .get(METADATA_TOKEN_URI)
-            .set("Metadata-Flavor", "Google")
-            .call()
-            .map_err(|e| {
-                StoreError::Config(format!(
-                    "no configured credentials file, no GOOGLE_APPLICATION_CREDENTIALS, no \
-                     gcloud application-default credentials, and metadata server unavailable: {e}"
-                ))
-            })?;
-        parse_token_response(response)
-    }
+/// The provider of the first Application Default Credentials source that is
+/// there, and that source's description: the configured credentials file, else
+/// the one `GOOGLE_APPLICATION_CREDENTIALS` names, else the file
+/// `gcloud auth application-default login` writes, else the metadata server.
+fn find_token_provider(
+    credentials_file: Option<&str>,
+) -> std::result::Result<(GcpCredentialProvider, String), String> {
+    let credentials_file = credentials_file
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").map(PathBuf::from))
+        .or_else(|| well_known_credentials_path().filter(|path| path.is_file()));
+    // Only the provider is used, so the bucket is never addressed.
+    let mut builder = GoogleCloudStorageBuilder::new()
+        .with_bucket_name("unaddressed")
+        .with_retry(retry_briefly());
+    let source = match &credentials_file {
+        Some(path) => {
+            builder = builder.with_application_credentials(path.to_string_lossy());
+            format!("the credentials file {}", path.display())
+        }
+        None => "the metadata server, as there is no configured credentials file, no \
+                 GOOGLE_APPLICATION_CREDENTIALS and no gcloud application-default credentials"
+            .to_string(),
+    };
+    let store = builder
+        .build()
+        .map_err(|error| format!("reading {source}: {error}"))?;
+    Ok((Arc::clone(store.credentials()), source))
 }
 
 impl ObjectStore for GcsStore {
@@ -556,11 +504,13 @@ impl ObjectStore for GcsStore {
         let StoreCredentials::Gcs(token) = credentials else {
             return false;
         };
-        if !self.auth.token_is_handed {
-            return false;
+        match &self.auth.token {
+            TokenHolder::Handed(header) => {
+                *header.write().unwrap() = format_bearer_header(&token.token);
+                true
+            }
+            TokenHolder::Minted(_) => false,
         }
-        *self.auth.token.write().unwrap() = Some(CachedToken::of_handed_token(token));
-        true
     }
 }
 
@@ -664,8 +614,8 @@ impl GcsStore {
     }
 
     /// Pair a stable object URL with the token closure workers read per request.
-    /// Primes the token here on the control thread (a blocking mint is fine off
-    /// the ring) so the query's worker reads find a fresh one and never mint.
+    /// A store whose token could not be minted, or expired unrenewed, refuses
+    /// the location here, before a worker is handed it.
     fn remote_location(&self, url: String) -> Result<DataFileLocation> {
         let url = url::Url::parse(&url)
             .map_err(|e| StoreError::Config(format!("building gcs url: {e}")))?;
@@ -681,9 +631,9 @@ impl GcsStore {
     }
 }
 
-/// The token the store last minted, as each request's `Authorization` header.
-/// Never mints: the store primes the cell before it hands a location out, and
-/// a request before any mint is an error rather than an unauthenticated one.
+/// The token the store holds, as each request's `Authorization` header. Never
+/// mints, and a request without a token is an error rather than an
+/// unauthenticated one.
 struct BearerToken(Arc<GcsAuth>);
 
 impl RequestAuth for BearerToken {
@@ -692,10 +642,7 @@ impl RequestAuth for BearerToken {
         _method: &str,
         _request_target: &str,
     ) -> std::io::Result<Vec<(String, String)>> {
-        let header = self
-            .0
-            .current()
-            .ok_or_else(|| std::io::Error::other("no GCS token has been minted for this store"))?;
+        let header = self.0.header().map_err(std::io::Error::other)?;
         Ok(vec![("Authorization".to_string(), header.to_string())])
     }
 }
@@ -722,13 +669,6 @@ struct ObjectItem {
     updated: String,
 }
 
-#[derive(serde::Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default = "default_expiry")]
-    expires_in: u64,
-}
-
 /// The path `gcloud auth application-default login` writes its credentials to:
 /// `$CLOUDSDK_CONFIG/application_default_credentials.json` when that env var is
 /// set, else the per-user gcloud config dir (`%APPDATA%\gcloud` on Windows,
@@ -752,67 +692,6 @@ fn well_known_credentials_path() -> Option<PathBuf> {
                 .join(FILE)
         })
     }
-}
-
-fn default_expiry() -> u64 {
-    3600
-}
-
-fn parse_token_response(response: ureq::Response) -> Result<(String, u64)> {
-    let token: TokenResponse = response
-        .into_json()
-        .map_err(|e| StoreError::Config(format!("parsing token response: {e}")))?;
-    Ok((token.access_token, token.expires_in))
-}
-
-fn field(credentials: &serde_json::Value, name: &str) -> Result<String> {
-    credentials
-        .get(name)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| StoreError::Config(format!("credential file missing `{name}`")))
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs()
-}
-
-fn base64url(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// RS256-sign `message` with a PEM-encoded PKCS#8 RSA private key (the
-/// `private_key` field of a GCS service-account JSON).
-fn rs256_sign(private_key_pem: &str, message: &[u8]) -> Result<Vec<u8>> {
-    let der = pem_to_der(private_key_pem)?;
-    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
-        .map_err(|e| StoreError::Config(format!("invalid service-account private key: {e}")))?;
-    let mut signature = vec![0u8; key_pair.public().modulus_len()];
-    let rng = ring::rand::SystemRandom::new();
-    key_pair
-        .sign(
-            &ring::signature::RSA_PKCS1_SHA256,
-            &rng,
-            message,
-            &mut signature,
-        )
-        .map_err(|e| StoreError::Config(format!("signing service-account JWT: {e}")))?;
-    Ok(signature)
-}
-
-/// Strip the PEM armor and base64-decode to DER.
-fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
-    let body: String = pem
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<Vec<_>>()
-        .join("");
-    base64::engine::general_purpose::STANDARD
-        .decode(body.trim())
-        .map_err(|e| StoreError::Config(format!("decoding PEM private key: {e}")))
 }
 
 #[cfg(test)]
@@ -847,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_store_that_mints_its_own_token_takes_none() {
-        let store = GcsStore::with_default_credentials("gs://lake/root").unwrap();
+        let store = GcsStore::with_credentials_file("gs://lake/root", "no-such-key.json").unwrap();
 
         let renewed = store.renew_credentials(&StoreCredentials::Gcs(handed_token("second")));
 
@@ -887,50 +766,18 @@ mod tests {
         assert_eq!(parsed.prefixes, ["db/events/2026/"]);
     }
 
-    fn auth(emulated: bool, token: Option<CachedToken>) -> GcsAuth {
-        GcsAuth {
-            agent: ureq::AgentBuilder::new().build(),
-            token: RwLock::new(token),
-            credentials_file: None,
-            token_is_handed: false,
-            emulated,
-        }
-    }
-
     #[test]
-    fn emulated_auth_never_mints() {
-        let auth = auth(true, None);
+    fn a_token_that_cannot_be_minted_is_an_error_naming_its_source() {
+        let store = GcsStore::with_credentials_file("gs://lake/root", "no-such-key.json").unwrap();
 
-        let header = auth.header().unwrap();
+        let error = store.prepare_write().unwrap_err();
 
-        // No credentials in a test env; an emulator ignores `Authorization`.
-        assert_eq!(&*header, "Bearer emulator");
-    }
-
-    #[test]
-    fn current_reads_cached_header_without_minting() {
-        let cached = CachedToken {
-            header: Arc::from("Bearer abc"),
-            expires_at: Some(u64::MAX),
-        };
-        let auth = auth(false, Some(cached));
-
-        // Worker hot path: a plain read of the cell, no network.
-        assert_eq!(auth.current().as_deref(), Some("Bearer abc"));
-        // A still-valid token short-circuits the (blocking) mint too.
-        assert_eq!(&*auth.header().unwrap(), "Bearer abc");
-    }
-
-    #[test]
-    fn current_is_none_before_any_token_is_minted() {
-        let auth = auth(false, None);
-
-        assert!(auth.current().is_none());
+        assert!(error.to_string().contains("no-such-key.json"), "{error}");
     }
 
     #[test]
     fn read_and_write_urls_address_the_same_object() {
-        let store = GcsStore::with_default_credentials("gs://bucket/db").unwrap();
+        let store = GcsStore::with_token("gs://bucket/db", handed_token("token")).unwrap();
         let key = ObjectPath::new("events/a b.parquet");
 
         let media = store.media_url(&key);
