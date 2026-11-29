@@ -327,9 +327,12 @@ impl DataFlowBuilder {
         #[cfg(feature = "perf")]
         let data_flow = data_flow.with_profiling(self.profiled);
         Ok(match self.live_stats {
-            Some((subscription, operators_sent)) => {
-                data_flow.with_live_stats(subscription, &operators_sent, &side_inputs)
-            }
+            Some((subscription, operators_sent)) => data_flow.with_live_stats(
+                subscription,
+                &operators_sent,
+                &side_inputs,
+                context.take_rows_sent_counters(),
+            ),
             None => data_flow,
         })
     }

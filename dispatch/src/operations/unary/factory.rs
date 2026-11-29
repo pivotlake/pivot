@@ -91,6 +91,7 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: O
         let (tx, rx) = self.channel_factory.build();
         let chain = Box::new(self.head).build(Box::new(tx), context);
         let operator_context = context.create_next_operator_context();
+        let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let Built {
             inner: unary,
             evictor,
@@ -135,6 +136,7 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: RootChannelFactory<I>> O
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
         let operator_context = context.create_next_operator_context();
+        let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let rx = self.channel_factory.build(&operator_context);
         let Built {
             inner: unary,

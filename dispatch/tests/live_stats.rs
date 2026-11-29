@@ -153,7 +153,7 @@ fn every_worker_ends_with_a_message_holding_each_operators_counters() {
     assert_eq!(workers, vec![0, 1]);
     let map_cpu: Duration = last_messages
         .iter()
-        .map(|worker| worker.operators[1].cpu)
+        .map(|worker| worker.operators[1].cpu_and_io.cpu)
         .sum();
     assert!(map_cpu > Duration::ZERO);
 }

@@ -19,6 +19,8 @@
 use crate::Identifier;
 use crate::io::{DataFlowRequest, FsRequest, ReadyBytesLen, RemoteReadTime, RemoteSplit};
 use crate::worker::WORKER_IDX;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Once, mpsc};
 use std::time::{Duration, Instant};
 
@@ -203,9 +205,20 @@ pub struct WorkerDataFlowStats {
     /// Time the worker spent in this dataflow that belongs to no single
     /// operator, such as asking operators that had nothing to do.
     pub unattributed_cpu: Duration,
-    /// The CPU time and IO of each operator on this worker, in the order
+    /// What each operator did on this worker, in the order
     /// [`LiveStatsMessage::OperatorsDescription`] lists the operators.
-    pub operators: Vec<CpuAndIoCounters>,
+    pub operators: Vec<OperatorStats>,
+}
+
+/// One operator's part of a [`WorkerDataFlowStats`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperatorStats {
+    /// CPU time and IO of this operator alone, on this worker.
+    pub cpu_and_io: CpuAndIoCounters,
+    /// How many rows this operator sent on this worker, in the record
+    /// batches it sent through its output. `None` for an operator whose
+    /// output is something other than record batches.
+    pub rows_sent: Option<u64>,
 }
 
 impl LiveStatsMessage {
@@ -240,9 +253,11 @@ impl LiveStatsMessage {
                     .operators
                     .iter()
                     .enumerate()
-                    .map(|(operator_idx, counters)| {
+                    .map(|(operator_idx, operator)| {
+                        let counters = &operator.cpu_and_io;
                         serde_json::json!({
                             "operator": operator_idx,
+                            "rows_sent": operator.rows_sent,
                             "cpu_us": counters.cpu.as_micros() as u64,
                             "disk_requests": counters.disk_requests,
                             "disk_bytes": counters.disk_bytes,
@@ -364,6 +379,10 @@ pub struct StatsCollector {
     /// Whether any operator's counters changed since the worker last sent
     /// them. A worker with nothing new sends nothing.
     has_unpublished_changes: bool,
+    /// For each operator that sends record batches, its index and the count
+    /// of rows it sent, which the operator's sender keeps up to date. Empty
+    /// without live stats.
+    rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
 }
 
 impl StatsCollector {
@@ -387,6 +406,7 @@ impl StatsCollector {
             cpu_lap_started: None,
             last_published: None,
             has_unpublished_changes: false,
+            rows_sent_counters: Vec::new(),
         }
     }
 
@@ -405,13 +425,18 @@ impl StatsCollector {
     /// [`LiveStatsMessage::OperatorsDescription`], and `operators_sent`,
     /// which the dataflow's workers share, holds the others back until it
     /// has, so that message comes before any worker's statistics.
+    ///
+    /// `rows_sent_counters` holds, for each operator that sends record
+    /// batches, its index and the count of rows it sent.
     pub(crate) fn enable_live_stats(
         &mut self,
         subscription: LiveStatsSubscription,
         operators_sent: &Once,
         operators: Vec<OperatorDescription>,
+        rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
     ) {
         self.per_operator = vec![CpuAndIoCounters::default(); operators.len()];
+        self.rows_sent_counters = rows_sent_counters;
         operators_sent.call_once(|| {
             let operators = operators
                 .into_iter()
@@ -618,11 +643,22 @@ impl StatsCollector {
         if !finished && !self.has_unpublished_changes {
             return;
         }
+        let mut operators: Vec<OperatorStats> = self
+            .per_operator
+            .iter()
+            .map(|cpu_and_io| OperatorStats {
+                cpu_and_io: *cpu_and_io,
+                rows_sent: None,
+            })
+            .collect();
+        for (operator_idx, rows_sent) in &self.rows_sent_counters {
+            operators[*operator_idx].rows_sent = Some(rows_sent.get());
+        }
         (subscription.sender)(LiveStatsMessage::Statistics(WorkerDataFlowStats {
             worker_idx: WORKER_IDX.get(),
             finished,
             unattributed_cpu: self.unattributed_cpu,
-            operators: self.per_operator.clone(),
+            operators,
         }));
         self.has_unpublished_changes = false;
     }

@@ -170,6 +170,7 @@ impl<O: 'static, NF: NullaryFactory<O>> OperatorFactory<O> for NullaryOperatorFa
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
         let operator_context = context.create_next_operator_context();
+        let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let Built {
             inner: nullary,
             evictor,

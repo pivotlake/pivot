@@ -54,6 +54,8 @@ pub use return_to_worker::{
 pub(crate) use to_single_worker::SingleWorkerMpscFactory;
 pub use to_single_worker::to_single_worker_mpsc;
 
+pub(crate) mod row_counting;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{0}")]
