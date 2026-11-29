@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,11 +22,24 @@ const LISTEN_DEADLINE: Duration = Duration::from_secs(300);
 /// How long a clean shutdown may take before the process is killed.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
 
+/// The data a benchmark server serves.
+#[derive(Debug, Clone)]
+pub enum BenchmarkData {
+    /// Files under a local directory. The server starts over an empty scratch
+    /// datastore beside it, and the suite's `setup.sql` declares the tables.
+    Source(PathBuf),
+    /// The location of a datastore that already holds the suite's tables
+    /// (`s3://bucket/prefix/`). It is served as it is: nothing is created in
+    /// it and nothing is written to it.
+    Datastore(String),
+}
+
 pub struct ServerHandle {
     port: u16,
     child: Child,
-    /// Scratch directory holding the generated config, the empty datastore
-    /// and the server's log; deleted when the handle drops.
+    /// Scratch directory holding the generated config, the server's log and,
+    /// over [`BenchmarkData::Source`], the empty datastore; deleted when the
+    /// handle drops.
     scratch: tempfile::TempDir,
 }
 
@@ -130,24 +143,38 @@ fn scratch_dir(source: &Path) -> std::io::Result<tempfile::TempDir> {
     }
 }
 
-/// Start `server_bin` on a free port over an empty scratch datastore,
-/// returning once its listener accepts connections. The catalog starts empty;
-/// the runner sends `CREATE TABLE` over the wire to populate it.
+/// Start `server_bin` on a free port serving `data`, returning once its
+/// listener accepts connections. Over [`BenchmarkData::Source`] the catalog
+/// starts empty and the runner sends `CREATE TABLE` over the wire to populate
+/// it; the scratch datastore is placed beside the source (see
+/// [`scratch_dir`]).
 ///
 /// `memory` is the buffer-pool budget in the config file's `memory` syntax
 /// (`30%`, `16g`); `None` leaves the server on its default share of the
-/// machine. `source` is the benchmark's data directory; the scratch datastore
-/// is placed beside it (see [`scratch_dir`]).
+/// machine.
 pub fn start(
     server_bin: &Path,
     workers: Option<usize>,
     memory: Option<&str>,
-    source: &Path,
+    data: &BenchmarkData,
 ) -> std::io::Result<ServerHandle> {
     let port = pick_free_port()?;
-    let scratch = scratch_dir(source)?;
-    let data_dir = scratch.path().join("data");
-    fs::create_dir(&data_dir)?;
+    let (scratch, datastore_lines) = match data {
+        BenchmarkData::Source(source) => {
+            let scratch = scratch_dir(source)?;
+            let data_dir = scratch.path().join("data");
+            fs::create_dir(&data_dir)?;
+            let datastore_lines = format!(
+                "    table_format: delta\n    location: {}\n",
+                data_dir.display()
+            );
+            (scratch, datastore_lines)
+        }
+        BenchmarkData::Datastore(location) => {
+            eprintln!("benchmark datastore: {location}");
+            (tempfile::tempdir()?, format!("    location: {location}\n"))
+        }
+    };
 
     let workers_line = match workers {
         Some(count) => format!("workers: {count}\n"),
@@ -157,12 +184,13 @@ pub fn start(
         Some(budget) => format!("memory: {budget}\n"),
         None => String::new(),
     };
-    // Background maintenance is off: the benchmark datastore adopts
-    // pre-existing parquet, and the compacter would otherwise wake mid-run
-    // (its poll fires seconds after CREATE) and rewrite the tables while
-    // queries are being timed, spending disk reads and cache space the
-    // measurements then absorb. Vacuum only ever follows compaction, but its
-    // poll loop is just as pointless during a measurement, so it is off too.
+    // Background maintenance is off. A scratch datastore adopts pre-existing
+    // parquet, and the compacter would otherwise wake mid-run (its poll fires
+    // seconds after CREATE) and rewrite the tables while queries are being
+    // timed, spending disk reads and cache space the measurements then
+    // absorb. Vacuum only ever follows compaction, but its poll loop is just
+    // as pointless during a measurement, so it is off too. An existing
+    // datastore is its owner's to maintain, and may not be writable at all.
     let config = format!(
         "\
 server:
@@ -170,9 +198,7 @@ server:
 {workers_line}{memory_line}datastores:
   default:
     kind: pivotlake
-    table_format: delta
-    location: {data_dir}
-    default: true
+{datastore_lines}    default: true
     compact: false
     vacuum: false
 users:
@@ -180,7 +206,6 @@ users:
     auth:
       method: trust
 ",
-        data_dir = data_dir.display(),
     );
     let config_path = scratch.path().join("config.yaml");
     fs::write(&config_path, config)?;

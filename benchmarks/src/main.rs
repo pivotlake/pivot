@@ -40,6 +40,7 @@ mod server_handle;
 
 use baseline::{Comparison, SaveVerdict};
 use runner::RunOptions;
+use server_handle::BenchmarkData;
 
 /// Default regression threshold (%). Runs slower than the baseline by more
 /// than this are flagged as REGRESSIONs. Picked to be outside our typical
@@ -59,9 +60,22 @@ struct Cli {
     suite_dir: Option<PathBuf>,
 
     /// Source data directory passed to the suite's `setup.sql` as `{source}`.
-    /// Required unless `--show` is given (which only reads the baseline).
-    #[arg(long, env = "SOURCE_DIRECTORY", required_unless_present = "show")]
+    /// Required unless `--datastore` or `--show` (which only reads the
+    /// baseline) is given.
+    #[arg(
+        long,
+        env = "SOURCE_DIRECTORY",
+        required_unless_present_any = ["show", "datastore"],
+        conflicts_with = "datastore"
+    )]
     source: Option<PathBuf>,
+
+    /// Location of a datastore that already holds the suite's tables, such as
+    /// `s3://bucket/prefix/`, to query in place of building tables from
+    /// `--source`. `setup.sql` is not run and nothing is written to the
+    /// datastore, so a read-only location works.
+    #[arg(long)]
+    datastore: Option<String>,
 
     /// Path to the pivot binary to launch (as `pivot server`) and measure. The benchmark
     /// is a client of this process; the binary named here is the one whose
@@ -210,11 +224,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let source = cli
-        .source
-        .clone()
-        .expect("clap enforces --source unless --show");
+    let data = match (&cli.datastore, &cli.source) {
+        (Some(location), _) => BenchmarkData::Datastore(location.clone()),
+        (None, Some(source)) => BenchmarkData::Source(source.clone()),
+        (None, None) => unreachable!("clap enforces --source or --datastore unless --show"),
+    };
     let suite = runner::discover_suite(&cli.suite, &suite_dir)?;
+    if matches!(data, BenchmarkData::Datastore(_)) && (suite.load.is_some() || suite.inserts) {
+        return Err(format!(
+            "the {} suite writes its tables, so it cannot run over --datastore",
+            cli.suite
+        )
+        .into());
+    }
 
     let server_bin = cli
         .server_bin
@@ -223,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // No worker count or memory budget here means none in the generated
     // config, and the server applies its own defaults (the machine's core
     // count, its default share of the machine's memory).
-    let server = server_handle::start(&server_bin, cli.workers, cli.memory.as_deref(), &source)?;
+    let server = server_handle::start(&server_bin, cli.workers, cli.memory.as_deref(), &data)?;
 
     let query_filter = if cli.query.is_empty() {
         None
@@ -232,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let opts = RunOptions {
-        source,
+        data,
         // Zero iterations would leave a query with no cold sample; clamp so a
         // stray `--iterations 0` (or `QUERY_TEST_COUNT=0`) still does one run.
         iterations: cli.iterations.max(1),

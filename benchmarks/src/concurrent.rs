@@ -277,11 +277,7 @@ pub async fn run(
     opts: &Options,
 ) -> Result<()> {
     let setup_client = runner::connect(server.port()).await?;
-    let setup_template = runner::read_to_string(&suite.setup_sql_path)?;
-    let setup_sql = setup_template.replace("{source}", &run_opts.source.display().to_string());
-    for statement in runner::setup_statements(&setup_sql) {
-        setup_client.simple_query(&statement).await?;
-    }
+    runner::create_tables(&setup_client, suite, &run_opts.data).await?;
 
     let mut queries = Vec::new();
     for query in &suite.queries {

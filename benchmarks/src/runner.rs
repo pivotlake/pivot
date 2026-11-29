@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use crate::insert;
-use crate::server_handle::ServerHandle;
+use crate::server_handle::{BenchmarkData, ServerHandle};
 
 /// How many `INSERT`s the load keeps in flight, each on its own connection.
 fn in_flight_inserts() -> usize {
@@ -221,7 +221,7 @@ pub struct SuiteRun {
 /// Knobs that apply to every suite.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    pub source: PathBuf,
+    pub data: BenchmarkData,
     pub iterations: u32,
     pub sleep_ms: Option<u64>,
     pub update_results: bool,
@@ -535,14 +535,30 @@ async fn insert_documents(client: &Client, table: &str, documents: &[String]) ->
     Ok(documents.len())
 }
 
-/// Run every query in `suite` (filtered by `opts.query_filter`).
-///
-/// `setup_template` reads the suite's `setup.sql`, substitutes `{source}`
-/// with the data path, and ships each statement as its own `simple_query` (the
-/// server plans one statement at a time; a multi-table suite's setup holds one
-/// CREATE TABLE per table). Tables persist on
-/// the server's `PivotlakeDatastore` for the lifetime of the process, fine,
-/// since we tear the server down at the end of `main`.
+/// Declare the suite's tables over a local source: read the suite's
+/// `setup.sql`, substitute `{source}` with the data path, and ship each
+/// statement as its own `simple_query` (the server plans one statement at a
+/// time; a multi-table suite's setup holds one CREATE TABLE per table). The
+/// tables live in the server's scratch datastore, which goes away with the
+/// server. An existing datastore already holds its tables, so nothing is sent.
+pub(crate) async fn create_tables(
+    client: &Client,
+    suite: &Suite,
+    data: &BenchmarkData,
+) -> Result<()> {
+    let BenchmarkData::Source(source) = data else {
+        return Ok(());
+    };
+    let setup_template = read_to_string(&suite.setup_sql_path)?;
+    let setup_sql = setup_template.replace("{source}", &source.display().to_string());
+    for statement in setup_statements(&setup_sql) {
+        client.simple_query(&statement).await?;
+    }
+    Ok(())
+}
+
+/// Run every query in `suite` (filtered by `opts.query_filter`), after
+/// [`create_tables`] has declared what they read.
 pub async fn run_suite(
     server: &ServerHandle,
     suite: &Suite,
@@ -557,18 +573,14 @@ pub async fn run_suite(
         .await?;
     let conn_handle = tokio::spawn(connection);
 
-    let setup_template = read_to_string(&suite.setup_sql_path)?;
-    let setup_sql = setup_template.replace("{source}", &opts.source.display().to_string());
-    for statement in setup_statements(&setup_sql) {
-        client.simple_query(&statement).await?;
-    }
+    create_tables(&client, suite, &opts.data).await?;
 
     // A suite with a `load.conf` populates its table by INSERT instead of
     // reading Parquet in place: send the documents in batches, then compact the
     // many small files each batch left into target-sized ones before querying.
-    if let Some(spec) = &suite.load {
+    if let (Some(spec), BenchmarkData::Source(source)) = (&suite.load, &opts.data) {
         let load_start = Instant::now();
-        load_documents(server.port(), &opts.source, spec).await?;
+        load_documents(server.port(), source, spec).await?;
         client
             .simple_query(&format!("COMPACT {} FINAL", spec.table))
             .await?;

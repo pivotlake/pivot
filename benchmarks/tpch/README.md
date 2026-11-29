@@ -23,6 +23,30 @@ Layout: one directory per table (`<root>/lineitem/lineitem.N.parquet`, ...).
 Types are tpchgen's parquet output: BIGINT keys, DECIMAL(15,2) money columns,
 real DATEs.
 
+### Reading the tables from S3
+
+The same tables also exist as pivotlake Iceberg datastores in a public bucket,
+written by pivot's own `INSERT` and compacted, one datastore per scale:
+
+| Scale | Datastore | Size |
+|---|---|---|
+| SF1 | `s3://pivotlake-tpch-iceberg/sf1/` | ~0.3 GB |
+| SF100 | `s3://pivotlake-tpch-iceberg/sf100/` | ~27.7 GB |
+| SF1000 | `s3://pivotlake-tpch-iceberg/sf1000/` | ~284 GB |
+
+`--datastore` serves one in place of building tables from `--source`: no
+`setup.sql`, no credentials, nothing written. Every read crosses the network,
+so run it from a machine in the bucket's region (eu-central-1). The expected
+`.tsv` files are SF100's answers; any other scale needs `--skip-check`:
+
+```sh
+cd .. && cargo run --release -- --suite tpch \
+    --datastore s3://pivotlake-tpch-iceberg/sf100/ --iterations 3
+```
+
+`bench-tpch-s3-ab.sh` (the `TPC-H S3 A/B` workflow) compares two commits this
+way, as `bench-tpch-ab.sh` does over local disk.
+
 ## Queries
 
 Official TPC-H query texts (default substitution parameters), added one by one
