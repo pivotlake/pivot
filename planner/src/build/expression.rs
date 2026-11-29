@@ -24,9 +24,10 @@ use crate::expression::{
     AggregateFunc, Arithmetic, ArithmeticOp, Between, BucketGrid, ByteLength, Case, CaseCheck,
     Cast, Compare, Concat, Conjunction, ConjunctionOp, Contains, CountStar, DatePart, DatePartKind,
     DateTrunc, Divide, Error, Expression, FormatBytes, Function, InList, IntervalArithmetic,
-    IsNull, Length, Like, MaybeError, NormalizedInterval, Not, NumericAggregate, Prefix, Ref,
-    RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round, Rounding, StructExtract, StructPack,
-    Substring, Suffix, TemporalConvert, TimeBucket, VariantGet, count_epoch_months,
+    IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
+    NumericAggregate, Prefix, Ref, RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round,
+    Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
+    VariantGet, count_epoch_months,
 };
 use crate::types::{
     MICROS_PER_DAY, StructField, Type, build_scalar_value, physical_arrow_type, type_from_logical,
@@ -403,6 +404,10 @@ impl Function {
             "/" => Ok(Function::Divide(Divide::from_handle(func)?)),
             "floor" => Ok(Function::Round(Round::from_floor_call(func)?)),
             "round" => Ok(Function::Round(Round::from_round_call(func)?)),
+            "log2" => Ok(Function::Logarithm(Logarithm::from_handle(
+                func,
+                LogarithmBase::Two,
+            )?)),
             "date_trunc" => Ok(Function::DateTrunc(DateTrunc::from_handle(func)?)),
             "time_bucket" => Ok(Function::TimeBucket(TimeBucket::from_handle(func)?)),
             "make_date" => Ok(Function::TemporalConvert(TemporalConvert::make_date(func)?)),
@@ -632,6 +637,19 @@ impl Round {
             // DuckDB types the call: a decimal's result keeps only the scale
             // the digits leave it.
             return_type: type_from_logical(func.return_type()?)?,
+        })
+    }
+}
+
+impl Logarithm {
+    pub(crate) fn from_handle(
+        func: FunctionHandle<'_>,
+        base: LogarithmBase,
+    ) -> Result<Logarithm, Error> {
+        let params = function_args(func, 1)?;
+        Ok(Logarithm {
+            base,
+            input: Box::new(Expression::from_handle(params[0])?),
         })
     }
 }

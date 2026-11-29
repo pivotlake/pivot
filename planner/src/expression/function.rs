@@ -3,7 +3,7 @@
 
 use super::{
     Arithmetic, ByteLength, Concat, Contains, DatePart, DateTrunc, Divide, FormatBytes,
-    IntervalArithmetic, Length, Like, NormalizedInterval, Prefix, RegexpFullMatch,
+    IntervalArithmetic, Length, Like, Logarithm, NormalizedInterval, Prefix, RegexpFullMatch,
     RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring, Suffix,
     TemporalConvert, TimeBucket, VariantGet,
 };
@@ -79,6 +79,8 @@ pub enum Function {
     Divide(Divide),
     /// `floor(value)` and `round(value[, digits])`.
     Round(Round),
+    /// `log2(value)`.
+    Logarithm(Logarithm),
     /// `left || right` string concatenation.
     Concat(Concat),
     /// `substring(string, start[, length])` with constant positions.
@@ -151,6 +153,7 @@ impl Function {
                 visit(&c.right);
             }
             Function::Round(r) => visit(&r.input),
+            Function::Logarithm(l) => visit(&l.input),
             Function::Substring(s) => visit(&s.input),
             Function::DateTrunc(d) => visit(&d.source),
             Function::TimeBucket(t) => visit(&t.source),
@@ -202,6 +205,7 @@ impl Function {
                 visit(&mut c.right);
             }
             Function::Round(r) => visit(&mut r.input),
+            Function::Logarithm(l) => visit(&mut l.input),
             Function::Substring(s) => visit(&mut s.input),
             Function::DateTrunc(d) => visit(&mut d.source),
             Function::TimeBucket(t) => visit(&mut t.source),
@@ -233,6 +237,7 @@ impl Display for Function {
             Function::RegexpJitReplace(r) => write!(f, "{r}"),
             Function::Divide(d) => write!(f, "{d}"),
             Function::Round(r) => write!(f, "{r}"),
+            Function::Logarithm(l) => write!(f, "{l}"),
             Function::Concat(c) => write!(f, "{c}"),
             Function::Substring(s) => write!(f, "{s}"),
             Function::DateTrunc(dt) => write!(f, "{dt}"),
@@ -302,6 +307,7 @@ impl Function {
             // Rounding keeps a float or an integer's type, and narrows a
             // decimal's scale to the digits it leaves, as DuckDB bound it.
             Function::Round(r) => r.return_type.clone(),
+            Function::Logarithm(_) => Type::Float64,
             // `date_trunc` keeps its source's timestamp type (with or without
             // a zone), as DuckDB bound it.
             Function::DateTrunc(d) => d.result.clone(),
@@ -339,6 +345,7 @@ impl Function {
             Function::RegexpJitReplace(r) => r.compile(),
             Function::Divide(d) => d.compile(),
             Function::Round(r) => r.compile(),
+            Function::Logarithm(l) => l.compile(),
             Function::Concat(c) => c.compile(),
             Function::Substring(s) => s.compile(),
             Function::DateTrunc(dt) => dt.compile(),

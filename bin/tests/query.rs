@@ -2184,3 +2184,143 @@ async fn query_returns_no_rows_for_an_empty_binary_result(#[future] conn: Conn) 
 
     assert!(rows.is_empty());
 }
+
+/// Decode every value of `rows` as a DOUBLE, keeping NULLs.
+fn parse_double_rows(rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<f64>>> {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|value| value.map(|text| text.parse::<f64>().unwrap()))
+                .collect()
+        })
+        .collect()
+}
+
+/// Create `table` as (id BIGINT, whole BIGINT, fraction DOUBLE) with three
+/// rows of powers of two and one row of NULLs.
+async fn create_powers_of_two_table(client: &Client, table: &str) {
+    client
+        .simple_query(&format!(
+            "CREATE TABLE {table} (id BIGINT, whole BIGINT, fraction DOUBLE)"
+        ))
+        .await
+        .unwrap();
+    client
+        .simple_query(&format!(
+            "INSERT INTO {table} VALUES (1, 8, 0.5), (2, 1024, 4.0), (3, NULL, NULL), (4, 2, 16.0)"
+        ))
+        .await
+        .unwrap();
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn log2_projects_integer_and_double_columns(#[future] conn: Conn) {
+    create_powers_of_two_table(&conn, "log2_projection").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT log2(whole), log2(fraction) FROM log2_projection ORDER BY id",
+    )
+    .await;
+
+    assert_eq!(
+        parse_double_rows(rows),
+        vec![
+            vec![Some(3.0), Some(-1.0)],
+            vec![Some(10.0), Some(2.0)],
+            vec![None, None],
+            vec![Some(1.0), Some(4.0)],
+        ]
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn log2_filters_rows_in_a_where_clause(#[future] conn: Conn) {
+    create_powers_of_two_table(&conn, "log2_filter").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT id FROM log2_filter WHERE log2(whole) > 2 AND log2(fraction) < 2 ORDER BY id",
+    )
+    .await;
+
+    assert_eq!(rows, vec![vec![Some("1".to_string())]]);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn log2_sums_as_an_aggregate_argument(#[future] conn: Conn) {
+    create_powers_of_two_table(&conn, "log2_aggregate").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT sum(log2(whole)), sum(log2(fraction)) FROM log2_aggregate",
+    )
+    .await;
+
+    assert_eq!(parse_double_rows(rows), vec![vec![Some(14.0), Some(5.0)]]);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn log2_buckets_rows_as_a_group_by_key(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE log2_buckets (size BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO log2_buckets VALUES (2), (3), (4), (5), (8)")
+        .await
+        .unwrap();
+
+    let rows = select_rows(
+        &conn,
+        "SELECT CAST(floor(log2(size)) AS BIGINT) AS bucket, count(*), sum(size) \
+         FROM log2_buckets GROUP BY bucket ORDER BY bucket",
+    )
+    .await;
+
+    assert_eq!(
+        parse_double_rows(rows),
+        vec![
+            vec![Some(1.0), Some(2.0), Some(5.0)],
+            vec![Some(2.0), Some(2.0), Some(9.0)],
+            vec![Some(3.0), Some(1.0), Some(8.0)],
+        ]
+    );
+}
+
+/// A value without a logarithm fails only its own query: the client gets
+/// the message and the connection keeps serving.
+#[rstest]
+#[case::zero("log2_of_zero", 0, "cannot take logarithm of zero")]
+#[case::negative("log2_of_negative", -4, "cannot take logarithm of a negative number")]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn log2_fails_the_query_on_a_value_without_a_logarithm(
+    #[future] conn: Conn,
+    #[case] table: &str,
+    #[case] value: i64,
+    #[case] expected_message: &str,
+) {
+    conn.simple_query(&format!("CREATE TABLE {table} (size BIGINT)"))
+        .await
+        .unwrap();
+    conn.simple_query(&format!("INSERT INTO {table} VALUES (8), ({value})"))
+        .await
+        .unwrap();
+
+    let error = conn
+        .simple_query(&format!("SELECT log2(size) FROM {table}"))
+        .await
+        .unwrap_err();
+    let row_count = single_value(&conn, &format!("SELECT count(*) FROM {table}")).await;
+
+    let message = extract_db_error_message(&error);
+    assert!(message.contains(expected_message), "{message}");
+    assert_eq!(row_count, "2");
+}

@@ -1,12 +1,12 @@
 ---
 title: "Arithmetic"
-description: Add, subtract, multiply, divide, round, and adjust dates and timestamps.
+description: Add, subtract, multiply, divide, round, take logarithms, and adjust dates and timestamps.
 sidebar:
   order: 4
 ---
 
-Pivot supports binary arithmetic and rounding on numeric expressions, and
-limited interval arithmetic on dates and timestamps.
+Pivot supports binary arithmetic, rounding, and logarithms on numeric
+expressions, and limited interval arithmetic on dates and timestamps.
 
 | Operator | Result |
 | --- | --- |
@@ -18,6 +18,7 @@ limited interval arithmetic on dates and timestamps.
 | Function | Result |
 | --- | --- |
 | [floor](#floor) | Largest whole number at or below a value. |
+| [log2](#log2) | Base-two logarithm of a value. |
 | [round](#round) | Nearest value with a given number of decimal digits. |
 
 ## Addition
@@ -86,6 +87,21 @@ value. A `REAL` or `DOUBLE` keeps its type, and a `DECIMAL(p, s)` returns
 ```sql
 SELECT floor(x) AS result FROM (VALUES (-2.5::DOUBLE)) AS input(x);
 -- result: -3.0
+```
+
+## log2
+
+```sql
+log2(value)
+```
+
+Returns the base-two logarithm of a `DOUBLE` value as a `DOUBLE`. Any other
+numeric argument is converted to `DOUBLE`. A zero or negative value fails the
+query.
+
+```sql
+SELECT log2(x) AS result FROM (VALUES (8::DOUBLE)) AS input(x);
+-- result: 3.0
 ```
 
 ## round
