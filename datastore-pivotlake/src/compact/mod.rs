@@ -166,7 +166,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use object_storage::{FileRef, ObjectPath};
 use parquet_engine::file_entry::FileEntry;
@@ -268,6 +268,12 @@ const INPUT_BYTES_PER_MERGED_BYTE: f64 = 1.3;
 /// Default cadence for re-checking the tables' metadata. Candidates only
 /// change when a commit produces a new version, so seconds-scale is plenty.
 pub const DEFAULT_COMPACT_POLL: Duration = Duration::from_secs(30);
+
+/// How often a routine round looks for small-file merges in every partition
+/// of a table, and not only in those a commit added a file to. A partition
+/// that gains no file still has merges coming: the balance a run of small
+/// files is asked for falls as its files wait.
+pub const SMALL_FILE_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Default number of merges a datastore runs at once. A merge holds a few
 /// decoded row groups of each of its input files on the memory ring, plus the
@@ -378,6 +384,10 @@ pub struct CompacterActor {
     /// How often to re-check the tables' metadata, or `None` when only
     /// explicit commands drive this actor.
     poll_interval: Option<Duration>,
+    /// How long after a round looked for small-file merges in every
+    /// partition of a table the next one does; see
+    /// [`SMALL_FILE_SWEEP_INTERVAL`].
+    small_file_sweep_interval: Duration,
     datastore: Arc<PivotlakeDatastore>,
     commands: mpsc::UnboundedReceiver<CompactionCommand>,
     /// What the rounds remember of each table from one to the next.
@@ -396,6 +406,10 @@ struct TableCompactionState {
     /// commit up to there added has a merge waiting. `None` until a round
     /// has ended so.
     examined_through_commit: Option<u64>,
+    /// When the last round that looked for small-file merges in every
+    /// partition of the table began. `None` until one has ended with
+    /// nothing left to merge.
+    small_files_swept_at: Option<Instant>,
 }
 
 /// What a round over one table came to.
@@ -431,6 +445,7 @@ impl CompacterHandle {
                 max_concurrent_merges: max_concurrent_merges.max(1),
                 layout_clique_size: layout_clique_size.max(2),
                 poll_interval,
+                small_file_sweep_interval: SMALL_FILE_SWEEP_INTERVAL,
                 datastore,
                 commands: receiver,
                 table_states: HashMap::new(),
@@ -552,6 +567,10 @@ impl CompacterActor {
     /// since the table was last examined, every partition when it never
     /// was; a final one examines them all. A round that lists every
     /// partition of the table forgets what is remembered of any other.
+    /// Once every [`SMALL_FILE_SWEEP_INTERVAL`] a routine round also looks
+    /// for small-file merges, and for those alone, in the partitions no
+    /// commit added a file to: their files have waited since they were last
+    /// examined, and a run that has waited merges with less balance.
     ///
     /// The round keeps no copy of the table. Each pass selects from the copy
     /// the datastore has published by then, which holds every merge the
@@ -584,12 +603,21 @@ impl CompacterActor {
             .table_states
             .get(&id)
             .and_then(|state| state.examined_through_commit);
+        let round_began_at = Instant::now();
+        let sweeps_small_files = self
+            .table_states
+            .get(&id)
+            .and_then(|state| state.small_files_swept_at)
+            .is_none_or(|swept_at| swept_at.elapsed() >= self.small_file_sweep_interval);
         let table = self.refresh_published_table(id)?;
-        let listed = list_round_partitions(&table, pass, examined_through_commit).await?;
+        let listed =
+            list_round_partitions(&table, pass, examined_through_commit, sweeps_small_files)
+                .await?;
         self.forget_partitions_not_among(id, &listed);
         let mut listed_at = listed.commit_position;
         let mut progress = RoundProgress {
             partitions: listed.partitions,
+            small_file_partitions: listed.small_file_partitions,
             ..RoundProgress::default()
         };
         loop {
@@ -622,10 +650,11 @@ impl CompacterActor {
             }
 
             if in_flight.is_empty() {
-                self.table_states
-                    .entry(id)
-                    .or_default()
-                    .examined_through_commit = Some(listed_at);
+                let state = self.table_states.entry(id).or_default();
+                state.examined_through_commit = Some(listed_at);
+                if sweeps_small_files {
+                    state.small_files_swept_at = Some(round_began_at);
+                }
                 return Ok(RoundOutcome {
                     passes,
                     examined: progress.partitions,
@@ -700,17 +729,24 @@ impl CompacterActor {
                     // The refreshed table may hold work in a partition the
                     // round was done with, or had no reason to examine.
                     progress.finished.clear();
-                    let listed =
-                        match list_round_partitions(&table, pass, examined_through_commit).await {
-                            Ok(listed) => listed,
-                            Err(error) => {
-                                drain_merges(&mut in_flight).await;
-                                return Err(error);
-                            }
-                        };
+                    let listed = match list_round_partitions(
+                        &table,
+                        pass,
+                        examined_through_commit,
+                        sweeps_small_files,
+                    )
+                    .await
+                    {
+                        Ok(listed) => listed,
+                        Err(error) => {
+                            drain_merges(&mut in_flight).await;
+                            return Err(error);
+                        }
+                    };
                     self.forget_partitions_not_among(id, &listed);
                     listed_at = listed.commit_position;
                     progress.partitions = listed.partitions;
+                    progress.small_file_partitions = listed.small_file_partitions;
                 }
                 Err(error) => {
                     drain_merges(&mut in_flight).await;
@@ -804,6 +840,10 @@ struct RoundPartitions {
     /// The partitions, as a walk names them, in the order the round
     /// examines them.
     partitions: Vec<Vec<u8>>,
+    /// The partitions the round examines for small-file merges alone, after
+    /// the others: those no commit added a file to, when the round looks
+    /// for small-file merges in every partition.
+    small_file_partitions: Vec<Vec<u8>>,
     /// Whether the round listed every partition of the table whose files a
     /// rewrite may replace, and not only those a commit added a file to.
     lists_every_partition: bool,
@@ -817,13 +857,16 @@ struct RoundPartitions {
 /// published of the version just refreshed from storage, in the order the
 /// round examines them: those a commit added a file to since the one
 /// standing at `examined_through_commit`, for a routine round over a table
-/// examined before; else every partition. A partition whose files the
-/// table's format does not rewrite is in neither. Listing them may read
-/// the table's metadata, so it runs on the blocking pool.
+/// examined before; else every partition. With `sweeps_small_files`, the
+/// partitions left out of those are listed beside them, to be examined for
+/// small-file merges alone. A partition whose files the table's format does
+/// not rewrite is in neither. Listing them may read the table's metadata,
+/// so it runs on the blocking pool.
 async fn list_round_partitions(
     table: &CatalogTable,
     pass: CompactionPass,
     examined_through_commit: Option<u64>,
+    sweeps_small_files: bool,
 ) -> Result<RoundPartitions> {
     let table = table.clone();
     let listed = tokio::task::spawn_blocking(move || {
@@ -835,8 +878,18 @@ async fn list_round_partitions(
             Some(commit_position) => table.list_partitions_added_after(commit_position),
             None => table.list_partitions(),
         }?;
+        let partitions = table.select_rewritable_partitions(partitions)?;
+        let small_file_partitions = match added_after {
+            Some(_) if sweeps_small_files => table
+                .select_rewritable_partitions(table.list_partitions()?)?
+                .into_iter()
+                .filter(|partition| !partitions.contains(partition))
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok::<_, Error>(RoundPartitions {
-            partitions: table.select_rewritable_partitions(partitions)?,
+            partitions,
+            small_file_partitions,
             lists_every_partition: added_after.is_none(),
             commit_position: table.commit_position(),
         })
@@ -854,6 +907,9 @@ const PARTITIONS_PER_INDEXING: usize = 64;
 struct RoundProgress {
     /// The partitions the round examines, in the order it does.
     partitions: Vec<Vec<u8>>,
+    /// The partitions the round examines after those, for small-file merges
+    /// alone.
+    small_file_partitions: Vec<Vec<u8>>,
     /// The partitions the round found nothing left to do in.
     finished: HashSet<Vec<u8>>,
     /// The partition of each merge in flight.
@@ -1022,7 +1078,9 @@ impl MergeSelection {
     /// second merge may claim.
     ///
     /// A pass looks at the partitions `progress` lists for the round, one
-    /// at a time and never at one it records as finished. A partition with
+    /// at a time and never at one it records as finished. In a partition
+    /// listed for small-file merges alone it looks for no layout group, and
+    /// leaves what `overlaps` keeps of it as it is. A partition with
     /// nothing to start and no merge in flight is finished, and `overlaps`
     /// keeps of it what the rounds remember between them: nothing, when it
     /// holds no file a layout merge may rewrite. The partitions are indexed
@@ -1039,6 +1097,7 @@ impl MergeSelection {
         let unfinished: Vec<Vec<u8>> = progress
             .partitions
             .iter()
+            .chain(&progress.small_file_partitions)
             .filter(|partition| !progress.finished.contains(*partition))
             .cloned()
             .collect();
@@ -1057,8 +1116,13 @@ impl MergeSelection {
                         small_files,
                     }));
                 }
-                let group =
-                    self.next_layout_optimization(overlaps, table, &partition, reserved, pass)?;
+                let examines_layout = !progress.small_file_partitions.contains(&partition);
+                let group = match examines_layout {
+                    true => {
+                        self.next_layout_optimization(overlaps, table, &partition, reserved, pass)?
+                    }
+                    false => None,
+                };
                 if let Some(inputs) = group {
                     return Ok(Some(MergeBatch {
                         partition,
@@ -1072,7 +1136,7 @@ impl MergeSelection {
                 if progress.merging.contains(&partition) {
                     continue;
                 }
-                if let Some(cache) = overlaps.get_mut(&partition) {
+                if let Some(cache) = overlaps.get_mut(&partition).filter(|_| examines_layout) {
                     cache.forget_pairs_below_bar();
                     if cache.is_empty() {
                         overlaps.remove(&partition);
@@ -3543,6 +3607,89 @@ mod tests {
             .table_states
             .get(&id)
             .is_some_and(|state| !state.overlaps.is_empty())
+    }
+
+    /// A datastore of the Iceberg format, which keeps the partitions a
+    /// commit added a file to, holding the table `events` with five small
+    /// files in one partition, and a compaction actor nothing drives but the
+    /// test. The actor asks a merge for more files than the partition has,
+    /// and has run one routine round, which merged nothing.
+    fn examined_partition_of_five_small_files(
+        dispatch: &Dispatch,
+    ) -> (tempfile::TempDir, Arc<PivotlakeDatastore>, CompacterActor) {
+        let db = tempfile::tempdir().unwrap();
+        let encoded = tempfile::tempdir().unwrap();
+        let datastore = PivotlakeDatastore::open_with_format(
+            db.path().to_str().unwrap(),
+            dispatch.dispatcher(),
+            Some(crate::TableFormat::Iceberg),
+        )
+        .unwrap();
+        create_partitioned_table(&datastore, dispatch.dispatcher(), "events");
+        let name = SchemaQualifiedTableName::in_default_schema("events");
+        let mut table = datastore.table_handle(&name).unwrap();
+        for file in ["a", "b", "c", "d", "e"] {
+            let file = format!("{file}.parquet");
+            write_partitioned_parquet_file(encoded.path(), &file, vec![1], 1);
+            table
+                .append_data_file(
+                    ObjectPath::new(&file),
+                    &std::fs::read(encoded.path().join(&file)).unwrap(),
+                    Some(partition_value(1)),
+                )
+                .unwrap();
+        }
+        datastore.refresh_from_store().unwrap();
+        let (_, mut actor) = CompacterHandle::new(
+            u64::MAX,
+            u64::MAX,
+            6,
+            DEFAULT_COMPACT_PARALLELISM,
+            2,
+            None,
+            datastore.clone(),
+        );
+        run_round(&mut actor, &name, CompactionPass::Routine);
+        (db, datastore, actor)
+    }
+
+    /// How many files the table `events` of `datastore` holds.
+    fn count_event_files(datastore: &PivotlakeDatastore) -> usize {
+        let name = SchemaQualifiedTableName::in_default_schema("events");
+        datastore
+            .table_handle(&name)
+            .unwrap()
+            .file_refs()
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn a_sweep_merges_small_files_of_a_partition_no_commit_added_a_file_to() {
+        let dispatch = Dispatch::spin_up(2, 4 * RING_BUFFERS, None);
+        let (_db, datastore, mut actor) = examined_partition_of_five_small_files(&dispatch);
+        let name = SchemaQualifiedTableName::in_default_schema("events");
+        actor.min_files = 2;
+        actor.small_file_sweep_interval = Duration::ZERO;
+
+        run_round(&mut actor, &name, CompactionPass::Routine);
+
+        assert_eq!(count_event_files(&datastore), 1);
+        dispatch.exit();
+    }
+
+    #[test]
+    fn a_round_between_sweeps_leaves_a_partition_no_commit_added_a_file_to() {
+        let dispatch = Dispatch::spin_up(2, 4 * RING_BUFFERS, None);
+        let (_db, datastore, mut actor) = examined_partition_of_five_small_files(&dispatch);
+        let name = SchemaQualifiedTableName::in_default_schema("events");
+        actor.min_files = 2;
+        actor.small_file_sweep_interval = Duration::from_secs(3600);
+
+        run_round(&mut actor, &name, CompactionPass::Routine);
+
+        assert_eq!(count_event_files(&datastore), 5);
+        dispatch.exit();
     }
 
     #[test]
