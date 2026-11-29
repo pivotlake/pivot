@@ -19,9 +19,11 @@
 //! it reads, so a view stays valid however long it is held.
 //!
 //! A reader that knows it will not ask for an entry again can drop it (see
-//! [`Cache::drop_entry`]). The entry's slots then go back to the free pool
-//! as soon as no entry is left in them and nothing reads them, instead of
-//! lying at rest until the clock takes them.
+//! [`Cache::drop_entry`]). A slot goes back to the free pool as soon as no
+//! entry is left in it and nothing reads it, instead of lying at rest until
+//! the clock takes it: the clock counts each slot's entries, and the cache
+//! changes that count under the lock of the table it lists the entry in or
+//! takes it out of.
 
 use crate::env::get_env_var_with_default;
 use crate::io::OpenFile;
@@ -34,9 +36,8 @@ use crate::memory::cache::slot_tenants::SlotTenants;
 use crate::memory::context::memory_ctx;
 use crate::memory::slab::{FrozenSlab, Slab, SlabBacking};
 use crate::memory::write_buffer::ProbedSlot;
-use crossbeam_queue::SegQueue;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Identity of a cache entry: the file bytes it was derived from. The map key
 /// is `(file, offset)`; `span` is checked on lookup so an entry derived from a
@@ -98,16 +99,6 @@ impl<V: Cached> Entry<V> {
     }
 }
 
-/// What a look at a slot that held a dropped entry found.
-#[derive(PartialEq, Eq)]
-pub(crate) enum SlotProbe {
-    /// Something reads the slot: it is to be looked at again.
-    StillRead,
-    /// The slot was given back, still holds an entry, or is no longer
-    /// the cache's: there is nothing more to do about it.
-    Settled,
-}
-
 /// One file's entries, by source offset.
 type EntryMap<V> = BTreeMap<usize, Entry<V>>;
 
@@ -117,15 +108,6 @@ pub struct Cache<V: Cached> {
     tenants: SlotTenants<CacheKey>,
     /// Entries across every file; the cold fast path of `get_range`.
     entries: AtomicUsize,
-    /// For each slot, how many entries are counted as lying in it: one more
-    /// with each entry published, one fewer with each removed. It only
-    /// says which slots a drop on request may have emptied. Whether a slot
-    /// is empty is decided under its exclusive hold, from its tenants.
-    entries_per_slot: Box<[AtomicU32]>,
-    /// The slots a drop on request left with no entry counted in them,
-    /// which were still read when last looked at. Each is looked at again
-    /// with the next drop.
-    slots_to_recycle: SegQueue<usize>,
     /// When off, `insert` builds into working memory and `get` always misses.
     enabled: bool,
 }
@@ -143,8 +125,6 @@ impl<V: Cached> Cache<V> {
             files: FileMap::new(),
             tenants: SlotTenants::new(slot_count),
             entries: AtomicUsize::new(0),
-            entries_per_slot: (0..slot_count).map(|_| AtomicU32::new(0)).collect(),
-            slots_to_recycle: SegQueue::new(),
             enabled,
         }
     }
@@ -193,7 +173,7 @@ impl<V: Cached> Cache<V> {
                 return false;
             }
             for extent in &extents {
-                self.entries_per_slot[extent.slot as usize].fetch_add(1, Ordering::Relaxed);
+                memory_ctx().clock().count_entry_added(extent.slot as usize);
             }
             table.insert(
                 key.offset,
@@ -255,112 +235,63 @@ impl<V: Cached> Cache<V> {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
-    /// Count one entry fewer as lying in `slot`. Returns whether none is
-    /// counted in it from here on.
-    fn count_entry_removed_from(&self, slot: usize) -> bool {
-        let count_one_fewer = |count: u32| count.checked_sub(1);
-        let entries = &self.entries_per_slot[slot];
-        entries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, count_one_fewer) == Ok(1)
-    }
-
-    /// Count `entry` as lying in none of its slots any more.
-    fn count_entry_removed(&self, entry: &Entry<V>) {
+    /// Count `entry`, which is being taken out of its file's table, as lying
+    /// in none of its slots any more, and add to `emptied_slots` each slot
+    /// it was the last entry of. Called under the lock the entry is taken
+    /// out under, as the clock asks of every change to a slot's count.
+    fn count_entry_removed(entry: &Entry<V>, emptied_slots: &mut Vec<usize>) {
         for extent in &entry.extents {
-            self.count_entry_removed_from(extent.slot as usize);
+            if memory_ctx()
+                .clock()
+                .count_entry_removed(extent.slot as usize)
+            {
+                emptied_slots.push(extent.slot as usize);
+            }
         }
     }
 
-    /// Drop the entry for `key`, which its reader will not ask for again,
-    /// and give the slots it lay in back to the free pool if they hold no
-    /// other entry. Does nothing if the cache holds no such entry.
+    /// Drop the entry for `key`, which its reader will not ask for again.
+    /// Does nothing if the cache holds no such entry.
     ///
-    /// A slot is only looked at once no entry is counted in it: looking
-    /// takes it exclusively for a moment, which a reader of another entry
-    /// in it would see as a miss. And it can only be given back while
-    /// nothing reads it, where the reader that drops an entry often still
-    /// holds its bytes. Such a slot is looked at again with every later
-    /// drop (see [`recycle_emptied_slots`](Self::recycle_emptied_slots)).
+    /// A slot the entry was the last one of goes back to the free pool: at
+    /// once if nothing reads it, and otherwise when its last reader lets go,
+    /// which is often the caller itself, still holding the entry's bytes.
     pub fn drop_entry(&self, key: &CacheKey) {
         if !self.enabled {
             return;
         }
-        let removed = self.files.with_table_mut(&key.file, |table| {
+        let mut emptied_slots = Vec::new();
+        let has_emptied_file = self.files.with_table_mut(&key.file, |table| {
             let is_cached = table
                 .get(&key.offset)
                 .is_some_and(|entry| entry.span == key.span);
-            let entry = is_cached.then(|| table.remove(&key.offset)).flatten()?;
-            Some((entry, table.is_empty()))
+            if !is_cached {
+                return false;
+            }
+            let entry = table.remove(&key.offset).expect("checked present");
+            Self::count_entry_removed(&entry, &mut emptied_slots);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+            table.is_empty()
         });
-        let Some(Some((entry, has_emptied_file))) = removed else {
-            return;
-        };
-        self.entries.fetch_sub(1, Ordering::Relaxed);
-        if has_emptied_file {
+        if has_emptied_file == Some(true) {
             self.files.prune_if_empty(&key.file, BTreeMap::is_empty);
         }
-        for extent in &entry.extents {
-            if self.count_entry_removed_from(extent.slot as usize) {
-                self.slots_to_recycle.push(extent.slot as usize);
-            }
+        for slot in emptied_slots {
+            self.release_slot_if_emptied(slot);
         }
-        self.recycle_emptied_slots();
-    }
-
-    /// Give back to the free pool every slot that a drop on request left
-    /// with no entry counted in it, that holds none, and that nothing
-    /// reads. A slot that is still read is kept to be looked at again.
-    pub fn recycle_emptied_slots(&self) {
-        for _ in 0..self.slots_to_recycle.len() {
-            let Some(slot) = self.slots_to_recycle.pop() else {
-                return;
-            };
-            if self.recycle_slot_if_emptied(slot) == SlotProbe::StillRead {
-                self.slots_to_recycle.push(slot);
-            }
-        }
-    }
-
-    /// Take `slot` exclusively and, if it is this cache's and no entry
-    /// lies in it, release it to the free pool.
-    fn recycle_slot_if_emptied(&self, slot: usize) -> SlotProbe {
-        // A slot the clock took since is working memory or another cache's
-        // by now, and would never stop being held.
-        if memory_ctx().clock().owner(slot) != Some(self.id) {
-            return SlotProbe::Settled;
-        }
-        let Some(buffer) = memory_ctx().ring().try_write(slot) else {
-            return SlotProbe::StillRead;
-        };
-        // Dropped without being taken, the probe leaves the slot cached.
-        let probe = ProbedSlot::new(buffer);
-        if memory_ctx().clock().owner(slot) != Some(self.id) {
-            return SlotProbe::Settled;
-        }
-        let holds_entry = self.tenants.list(slot).iter().any(|key| {
-            let lives_here = self.files.with_table(&key.file, |table| {
-                table
-                    .get(&key.offset)
-                    .is_some_and(|entry| entry.lives_in(slot))
-            });
-            lives_here == Some(true)
-        });
-        if holds_entry {
-            return SlotProbe::Settled;
-        }
-        self.tenants.clear(slot);
-        self.entries_per_slot[slot].store(0, Ordering::Relaxed);
-        memory_ctx().clock().release(slot);
-        drop(probe.take_for_reuse()); // back to the free pool
-        SlotProbe::Settled
     }
 
     /// Drop every entry of `slot` still placed there, returning their source
     /// ranges. Stale tenants (dropped another way, lost races, failed builds,
     /// re-inserted elsewhere) are filtered by the placement check. Sound only
     /// while `slot` is held exclusively.
+    ///
+    /// An entry that straddled into another slot may have been that slot's
+    /// last, so the other slot is released too if nothing reads it.
     fn purge_slot(&self, slot: usize) -> Vec<SourceRange> {
         let mut dropped = Vec::new();
         let mut emptied_files = Vec::new();
+        let mut emptied_slots = Vec::new();
         for key in self.tenants.take(slot) {
             let removed = self.files.with_table_mut(&key.file, |table| {
                 let still_here = table
@@ -370,12 +301,12 @@ impl<V: Cached> Cache<V> {
                     return None;
                 }
                 let entry = table.remove(&key.offset).expect("checked present");
-                Some((entry, table.is_empty()))
+                Self::count_entry_removed(&entry, &mut emptied_slots);
+                Some((entry.span, table.is_empty()))
             });
-            if let Some(Some((entry, emptied))) = removed {
+            if let Some(Some((span, emptied))) = removed {
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                self.count_entry_removed(&entry);
-                dropped.push(SourceRange::new(key.file.clone(), key.offset, entry.span));
+                dropped.push(SourceRange::new(key.file.clone(), key.offset, span));
                 if emptied {
                     emptied_files.push(key.file);
                 }
@@ -384,8 +315,25 @@ impl<V: Cached> Cache<V> {
         for file in emptied_files {
             self.files.prune_if_empty(&file, BTreeMap::is_empty);
         }
-        self.entries_per_slot[slot].store(0, Ordering::Relaxed);
+        for emptied_slot in emptied_slots {
+            if emptied_slot != slot {
+                self.release_slot_if_emptied(emptied_slot);
+            }
+        }
         dropped
+    }
+
+    /// Whether the index lists an entry with bytes in `slot`. Reads the
+    /// slot's tenants, so only while `slot` is held exclusively.
+    fn has_entry_listed_in(&self, slot: usize) -> bool {
+        self.tenants.list(slot).iter().any(|key| {
+            let lives_here = self.files.with_table(&key.file, |table| {
+                table
+                    .get(&key.offset)
+                    .is_some_and(|entry| entry.lives_in(slot))
+            });
+            lives_here == Some(true)
+        })
     }
 
     /// Take `slot` exclusively if it is still ours, purge it, release it.
@@ -414,6 +362,25 @@ impl<V: Cached> RingCache for Cache<V> {
         self.take_slot(slot)
     }
 
+    fn release_slot_if_emptied(&self, slot: usize) {
+        let Some(buffer) = memory_ctx().ring().try_write(slot) else {
+            return;
+        };
+        // Dropped without being taken, the probe leaves the slot as it was.
+        let probe = ProbedSlot::new(buffer);
+        let clock = memory_ctx().clock();
+        if clock.owner(slot) != Some(self.id) || clock.count_entries(slot) != 0 {
+            return;
+        }
+        debug_assert!(
+            !self.has_entry_listed_in(slot),
+            "slot {slot} counts no entry while the index lists one in it"
+        );
+        self.tenants.clear(slot);
+        clock.release(slot);
+        drop(probe.take_for_reuse()); // back to the free pool
+    }
+
     fn reinforce_range(&self, range: &SourceRange) {
         if !self.enabled || range.len == 0 {
             return;
@@ -436,11 +403,16 @@ impl<V: Cached> RingCache for Cache<V> {
     }
 
     fn invalidate(&self, file: &OpenFile) {
-        if let Some(table) = self.files.remove(file) {
+        let mut emptied_slots = Vec::new();
+        self.files.with_table_mut(file, |table| {
             self.entries.fetch_sub(table.len(), Ordering::Relaxed);
-            for entry in table.values() {
-                self.count_entry_removed(entry);
+            for entry in std::mem::take(table).into_values() {
+                Self::count_entry_removed(&entry, &mut emptied_slots);
             }
+        });
+        self.files.prune_if_empty(file, BTreeMap::is_empty);
+        for slot in emptied_slots {
+            self.release_slot_if_emptied(slot);
         }
     }
 
@@ -449,23 +421,19 @@ impl<V: Cached> RingCache for Cache<V> {
         // recycled below rather than skipped as pinned.
         memory_ctx().fill_cursor(self.id).release();
         let mut dropped = 0;
-        let mut slots = std::collections::HashSet::new();
-        for (_, table) in self.files.drain() {
-            for (_, entry) in table {
+        let mut emptied_slots = Vec::new();
+        self.files.drain(|_, table| {
+            for entry in table.into_values() {
                 dropped += 1;
-                self.count_entry_removed(&entry);
-                slots.extend(entry.extents.iter().map(|extent| extent.slot as usize));
+                Self::count_entry_removed(&entry, &mut emptied_slots);
             }
-        }
+        });
         self.entries.fetch_sub(dropped, Ordering::Relaxed);
-        // A slot a peer still pins (its fill cursor, a reader) stays bound and
-        // recycles lazily; one re-packed by a peer since the drain keeps
-        // whatever its current entries say, which the purge's placement check
-        // honours.
-        for slot in slots {
-            if let Some(reclaimed) = self.take_slot(slot) {
-                drop(reclaimed.buffer); // back to the free pool
-            }
+        // A slot a peer still pins (its fill cursor, a reader) goes back when
+        // that peer lets go of it; one a peer has packed an entry into since
+        // the drain is no longer empty and stays.
+        for slot in emptied_slots {
+            self.release_slot_if_emptied(slot);
         }
         dropped
     }

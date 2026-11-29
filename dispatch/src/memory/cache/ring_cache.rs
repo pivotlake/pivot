@@ -54,8 +54,17 @@ pub trait RingCache: Send + Sync {
     /// than ordinary entries under the same pressure.
     fn reinforce_range(&self, range: &SourceRange);
 
+    /// `slot` may have lost its last entry or its last reader. Give it back
+    /// to the free pool if it is this cache's, no entry is counted in it
+    /// (see [`Clock::count_entry_added`](crate::memory::Clock::count_entry_added))
+    /// and nothing reads it; leave it as it is otherwise. Takes none of the
+    /// cache's locks, because a reader lets go of a slot wherever its bytes
+    /// happen to be dropped.
+    fn release_slot_if_emptied(&self, slot: usize);
+
     /// Drop every entry of `file`, because a reopened descriptor may now name
-    /// different bytes. Slots stay bound and recycle lazily through the clock.
+    /// different bytes. A slot that still holds another file's entry stays
+    /// bound.
     fn invalidate(&self, file: &OpenFile);
 
     /// Drop every entry and recycle every slot that can be taken exclusively,

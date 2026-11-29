@@ -568,7 +568,8 @@ impl WaitingWorkers {
         if waiting_workers.is_empty() {
             return;
         }
-        waiting_workers.rotate_left(first_place % waiting_workers.len());
+        let first_idx = first_place % waiting_workers.len();
+        waiting_workers.rotate_left(first_idx);
         for worker in waiting_workers {
             wakers.notify_worker(worker);
         }

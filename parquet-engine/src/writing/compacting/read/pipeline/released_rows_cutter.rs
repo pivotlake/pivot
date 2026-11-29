@@ -356,12 +356,9 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
         })
     }
 
-    /// The slots of the dropped pages and row groups that were still read
-    /// when they were last looked at are looked at once more.
+    /// The cutter is finished once every read it collected pages of is
+    /// closed.
     fn finish(&mut self, _sender: &mut dyn Sender<DecodeRange>) -> UnaryResult<bool> {
-        let page_caches = memory_ctx().page_caches();
-        page_caches.decompressed.recycle_emptied_slots();
-        page_caches.compressed.recycle_emptied_slots();
         Ok(!self.collected_pages.has_open_reads())
     }
 

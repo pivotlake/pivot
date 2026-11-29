@@ -193,6 +193,32 @@ impl MemoryContextFactory {
 }
 
 pub struct MemoryContext {
+    // The first four fields can hold ring slots. They are declared first so
+    // that they are dropped first: a slot is let go of through the ring, the
+    // clock and the caches below, which must still be there when the context
+    // is dropped with its thread.
+    /// This worker's bump cursors for packing entries into shared fill slots,
+    /// one per cache, indexed by [`CacheId`]. Per-thread, so interior-mutable
+    /// without a lock - the `&'static MemoryContext` is really thread-local, so
+    /// there is never a second accessor. Mirrors the `UnsafeCell` discipline
+    /// the caches use for their per-slot metadata.
+    fill_cursors: Box<[UnsafeCell<FillCursor>]>,
+    /// Each dataflow's operators that keep ring slots outside the caches and can
+    /// give them back, keyed by dataflow id. Consulted only after the caches
+    /// have swept their whole region without finding a slot nobody holds. A
+    /// `RefCell` because the context is reached through a shared reference; it
+    /// is per worker thread, so the borrow never contends.
+    evictors: RefCell<HashMap<Identifier, DataflowEvict>>,
+    /// The worker's IO requester, attached once the worker has built it, so
+    /// that eviction can wait for spill writes to land when nothing else can
+    /// be reclaimed. Shared with the worker, which drives it.
+    io_requester: OnceCell<Rc<RefCell<IORequester>>>,
+    /// Every spill write in flight on this worker, pointing at the in-flight
+    /// count of each spilled buffer it carries rows of. A count that reaches
+    /// zero tells the buffer's evictor the whole buffer is on disk. Keyed by
+    /// the issuing dataflow as well as the write id, because write ids are
+    /// drawn per dataflow and two dataflows spilling on one worker repeat them.
+    spill_writes_in_flight: RefCell<HashMap<(Identifier, WriteRequestId), BuffersWritesInFlight>>,
     ring: Arc<Ring>,
     /// Every cache, as the evictor sees them.
     caches: Arc<Caches>,
@@ -202,20 +228,8 @@ pub struct MemoryContext {
     clock: Arc<Clock>,
     dirty_pool: FreePool,
     zeroed_pool: FreePool,
-    /// This worker's bump cursors for packing entries into shared fill slots,
-    /// one per cache, indexed by [`CacheId`]. Per-thread, so interior-mutable
-    /// without a lock - the `&'static MemoryContext` is really thread-local, so
-    /// there is never a second accessor. Mirrors the `UnsafeCell` discipline
-    /// the caches use for their per-slot metadata.
-    fill_cursors: Box<[UnsafeCell<FillCursor>]>,
     /// How ring slots map to nodes and home workers (shared by all contexts).
     layout: RingLayout,
-    /// Each dataflow's operators that keep ring slots outside the caches and can
-    /// give them back, keyed by dataflow id. Consulted only after the caches
-    /// have swept their whole region without finding a slot nobody holds. A
-    /// `RefCell` because the context is reached through a shared reference; it
-    /// is per worker thread, so the borrow never contends.
-    evictors: RefCell<HashMap<Identifier, DataflowEvict>>,
     /// Per node, the slots its operators have handed over for spilling and
     /// still hold, whether the write is in flight or has landed. Shared by the
     /// node's workers, so a slot one worker is already spilling is not asked
@@ -229,16 +243,6 @@ pub struct MemoryContext {
     /// slots found it short of them. A worker that took no buffer reads only
     /// this to learn that its siblings have run the node short.
     spill_pressure: Arc<[NodeSpillPressure]>,
-    /// The worker's IO requester, attached once the worker has built it, so
-    /// that eviction can wait for spill writes to land when nothing else can
-    /// be reclaimed. Shared with the worker, which drives it.
-    io_requester: OnceCell<Rc<RefCell<IORequester>>>,
-    /// Every spill write in flight on this worker, pointing at the in-flight
-    /// count of each spilled buffer it carries rows of. A count that reaches
-    /// zero tells the buffer's evictor the whole buffer is on disk. Keyed by
-    /// the issuing dataflow as well as the write id, because write ids are
-    /// drawn per dataflow and two dataflows spilling on one worker repeat them.
-    spill_writes_in_flight: RefCell<HashMap<(Identifier, WriteRequestId), BuffersWritesInFlight>>,
     /// This worker's NUMA node, i.e. the ring region it allocates and evicts from.
     node: usize,
     /// Whether this worker took a buffer since it last counted the node's
@@ -937,6 +941,7 @@ mod tests {
         let cached_slot = cached.slot_idx;
         let decompressed = memory_ctx().page_caches().decompressed.id();
         memory_ctx().clock().bind(cached_slot, decompressed);
+        memory_ctx().clock().count_entry_added(cached_slot);
         let first_reader = ReadBuffer::from(cached);
         let second_reader = memory_ctx().ring().try_read(cached_slot).unwrap();
 

@@ -49,24 +49,37 @@ impl Deref for ReadBuffer {
 /// Decrements the slot's reader count. When the last `ReadBuffer` for a slot is dropped,
 /// the count reaches 0 and the slot becomes reclaimable.
 ///
-/// The decrement is `Release` (not `Relaxed`): the compressed cache packs many tenants into a
-/// shared slot, and the filler writes that slot's tenant list while holding a read pin. The
-/// evictor reads the list only after `try_write` succeeds (`used == 0`, AcqRel). Releasing
-/// here is what lets that Acquire observe the filler's tenant writes - the publication edge
-/// for shared state written by a reader and read by the next writer. See `MemoryContext::evict`.
+/// The decrement is `SeqCst`, for two reasons. It publishes what this reader wrote: the
+/// compressed cache packs many tenants into a shared slot, and the filler writes that slot's
+/// tenant list while holding a read pin. The evictor reads the list only after `try_write`
+/// succeeds (`used == 0`), which then observes the filler's tenant writes - the publication
+/// edge for shared state written by a reader and read by the next writer. See
+/// `MemoryContext::evict`. And it is ordered with the count of the slot's entries, as the
+/// clock's module doc describes.
 ///
 /// The last reader also has the clock stop counting the slot as pinned. The
 /// slot's owner is read before letting go, because once the count is zero
 /// eviction may take the slot and release it from its cache at any moment.
+///
+/// The last reader of a cache's slot that no entry lies in has the cache give
+/// the slot back to the free pool: nothing can ask for its bytes again, so
+/// it would only lie there until the clock took it.
 impl Drop for ReadBuffer {
     fn drop(&mut self) {
         let context = memory_ctx();
         let owner = context.clock().owner(self.slot_idx);
         let readers_before = context.ring().slots[self.slot_idx]
             .used
-            .fetch_sub(1, Ordering::Release);
-        if readers_before == 1 {
-            context.clock().count_unpinned(self.slot_idx, owner);
+            .fetch_sub(1, Ordering::SeqCst);
+        if readers_before != 1 {
+            return;
+        }
+        context.clock().count_unpinned(self.slot_idx, owner);
+        if let Some(cache) = owner
+            && context.clock().count_entries(self.slot_idx) == 0
+        {
+            let cache = context.caches().cache(cache);
+            cache.release_slot_if_emptied(self.slot_idx);
         }
     }
 }

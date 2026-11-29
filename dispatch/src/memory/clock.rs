@@ -49,15 +49,33 @@
 //! eviction pressure drains it, so the last copy of hot bytes effectively
 //! stops being a victim; once cold, it drains like anything else.
 //!
-//! Everything is lock-free; a little racing between the atomics is fine
-//! because eviction only needs to be approximate.
+//! ## Emptied slots
+//!
+//! Next to its owner, each slot counts how many of that cache's entries lie
+//! in it. The cache changes the count under the same lock of its index that
+//! lists or unlists the entry, so the count is always the number of entries
+//! its index lists in the slot. A slot with none that nothing reads holds
+//! nothing anybody can ask for, and goes back to the free pool without
+//! waiting for a hand. It gets there with whichever comes last: the cache
+//! taking the slot's last entry out, or the slot's last reader letting go.
+//! Each of the two then asks the cache to release the slot (see
+//! [`RingCache::release_slot_if_emptied`](crate::memory::RingCache::release_slot_if_emptied)).
+//!
+//! Everything is lock-free. Lives and hands are approximate: a little racing
+//! between their atomics is fine, because eviction only needs to pick
+//! roughly the right victim. The entry count is exact, and it is read and
+//! written in one order with the ring's reader counts (`SeqCst`): the cache
+//! lowers the entry count before it looks at the readers, and a reader
+//! lowers the reader count before it looks at the entries, so at least one
+//! of them sees both at zero.
 
 use crate::env::get_env_var_with_default;
 use crate::memory::cache::{CacheId, CachePolicy};
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 /// Hard ceiling on any slot's accumulated lives (env `PIVOT_MAX_LIVES`,
 /// default 16).
@@ -100,6 +118,9 @@ struct Slot {
     /// Lives gained per touch: the owner's `lives_per_touch`, or its
     /// `lives_at_reinforce` once a sibling copy has died.
     bump: AtomicU8,
+    /// How many of the owner's entries lie in the slot (see
+    /// [`Clock::count_entry_added`]).
+    entries: AtomicU32,
 }
 
 pub struct Clock {
@@ -145,6 +166,7 @@ impl Clock {
                     owner: AtomicU8::new(NO_OWNER),
                     lives: AtomicU8::new(0),
                     bump: AtomicU8::new(1),
+                    entries: AtomicU32::new(0),
                 })
                 .collect(),
             hands: policies
@@ -178,6 +200,11 @@ impl Clock {
     /// Give a free slot to `cache`, with its policy's starting lives and
     /// ordinary bump.
     pub fn bind(&self, slot: usize, cache: CacheId) {
+        debug_assert_eq!(
+            self.count_entries(slot),
+            0,
+            "slot {slot} is bound while entries are counted in it"
+        );
         let lives = self.lives[cache.index()];
         self.slots[slot].lives.store(lives.at_insert, Relaxed);
         self.slots[slot].bump.store(lives.per_touch, Relaxed);
@@ -214,6 +241,11 @@ impl Clock {
 
     /// Return a slot to no owner: never a victim.
     pub fn release(&self, slot: usize) {
+        debug_assert_eq!(
+            self.count_entries(slot),
+            0,
+            "slot {slot} is released while entries are counted in it"
+        );
         if let Some(cache) = self.owner(slot) {
             self.owned[cache.index()][self.region_of(slot)].fetch_sub(1, Relaxed);
         }
@@ -222,6 +254,30 @@ impl Clock {
 
     pub fn owner(&self, slot: usize) -> Option<CacheId> {
         CacheId::from_owner_byte(self.slots[slot].owner.load(Relaxed))
+    }
+
+    /// Count one more of its owner's entries as lying in `slot`. For the
+    /// owning cache to call as it lists the entry in its index, under the
+    /// lock of the index that taking the entry out again also holds.
+    pub fn count_entry_added(&self, slot: usize) {
+        self.slots[slot].entries.fetch_add(1, SeqCst);
+    }
+
+    /// Count one of its owner's entries fewer as lying in `slot`, and return
+    /// whether it was the slot's last. For the owning cache to call as it
+    /// takes the entry out of its index, under the same lock of the index.
+    pub fn count_entry_removed(&self, slot: usize) -> bool {
+        let entries_before = self.slots[slot].entries.fetch_sub(1, SeqCst);
+        debug_assert!(
+            entries_before > 0,
+            "slot {slot} lost an entry that was never counted in it"
+        );
+        entries_before == 1
+    }
+
+    /// How many of its owner's entries lie in `slot`.
+    pub fn count_entries(&self, slot: usize) -> u32 {
+        self.slots[slot].entries.load(SeqCst)
     }
 
     /// Slots `cache` owns over the whole ring.

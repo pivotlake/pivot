@@ -211,7 +211,7 @@ fn a_slot_keeps_the_entries_that_were_not_dropped() {
 }
 
 #[test]
-fn a_slot_whose_dropped_entry_is_still_read_is_freed_with_a_later_drop() {
+fn a_slot_whose_dropped_entry_is_still_read_is_freed_when_its_last_reader_lets_go() {
     init_test_free_pool(4);
     insert_page(decompressed(), key(0), 100, 0xAA);
     release_cursor(decompressed());
@@ -220,7 +220,6 @@ fn a_slot_whose_dropped_entry_is_still_read_is_freed_with_a_later_drop() {
     let owned_while_read = clock().count_owned(decompressed().id());
 
     drop(held);
-    decompressed().recycle_emptied_slots();
 
     assert_eq!(owned_while_read, 1);
     assert_eq!(clock().count_owned(decompressed().id()), 0);
@@ -284,19 +283,18 @@ fn a_lost_dup_race_returns_readable_bytes_and_keeps_the_incumbent() {
 }
 
 #[test]
-fn a_failed_build_caches_nothing_and_leaves_the_slot_recyclable() {
+fn a_failed_build_caches_nothing_and_its_slot_is_free_once_the_filler_lets_go() {
     init_test_free_pool(4);
     let failed = decompressed().insert(key(0), |fill| {
         fill.get_bytes(64);
         Err::<DecompressedPageMeta, &str>("decompress failed")
     });
     let slot = cursor_slot(decompressed());
+
     release_cursor(decompressed());
 
-    let reclaimed = decompressed().reclaim(slot);
-
     assert!(matches!(failed, Err("decompress failed")));
-    assert!(reclaimed.is_some(), "only a stale tenant, freely recycled");
+    assert_eq!(clock().owner(slot), None);
     assert!(decompressed().is_empty());
 }
 
@@ -366,20 +364,36 @@ fn a_stale_partner_slot_recycles_cleanly() {
 }
 
 #[test]
-fn reclaiming_a_stale_orphan_spares_the_reinserted_entry() {
+fn reclaiming_a_slot_with_a_stale_tenant_spares_the_reinserted_entry() {
     init_test_free_pool(4);
+    let other_file = new_file();
     insert_page(decompressed(), key(0), 64, 0xAA);
-    let orphan_slot = cursor_slot(decompressed());
-    decompressed().invalidate(&shared_file()); // the entry is gone; its tenant is now stale
+    insert_page(decompressed(), key_in(&other_file, 0, 64), 64, 0xCC);
+    let stale_slot = cursor_slot(decompressed());
+    decompressed().invalidate(&shared_file()); // key(0) is gone; its tenant is now stale
     release_cursor(decompressed()); // force the re-insert into a fresh slot
     insert_page(decompressed(), key(0), 64, 0xBB);
     release_cursor(decompressed());
 
-    let reclaimed = decompressed().reclaim(orphan_slot).unwrap();
+    let reclaimed = decompressed().reclaim(stale_slot).unwrap();
 
-    assert_eq!(reclaimed.buffer.slot_idx, orphan_slot);
-    assert_eq!(clock().owner(orphan_slot), None);
+    assert_eq!(reclaimed.buffer.slot_idx, stale_slot);
+    assert_eq!(clock().owner(stale_slot), None);
     assert!(decompressed().get(&key(0)).is_some());
+}
+
+#[test]
+fn a_slot_emptied_by_an_invalidation_is_free_once_the_filler_lets_go() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), 64, 0xAA);
+    let slot = cursor_slot(decompressed());
+    decompressed().invalidate(&shared_file());
+    let owner_while_filled = clock().owner(slot);
+
+    release_cursor(decompressed());
+
+    assert_eq!(owner_while_filled, Some(decompressed().id()));
+    assert_eq!(clock().owner(slot), None);
 }
 
 #[test]

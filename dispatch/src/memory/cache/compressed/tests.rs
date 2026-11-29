@@ -141,7 +141,7 @@ fn an_extent_that_reaches_out_of_a_dropped_range_stays() {
 }
 
 #[test]
-fn a_slot_whose_dropped_extent_is_still_read_is_freed_with_a_later_drop() {
+fn a_slot_whose_dropped_extent_is_still_read_is_freed_when_its_last_reader_lets_go() {
     init_test_free_pool(8);
     let file = new_file();
     fill_pattern(&cache().get(&file, 0, BLOCK_SIZE));
@@ -151,7 +151,6 @@ fn a_slot_whose_dropped_extent_is_still_read_is_freed_with_a_later_drop() {
     let owned_while_read = memory_ctx().clock().count_owned(cache().id());
 
     drop(held);
-    cache().recycle_emptied_slots();
 
     assert_eq!(owned_while_read, 1);
     assert_eq!(memory_ctx().clock().count_owned(cache().id()), 0);

@@ -92,17 +92,6 @@ impl<Table: Default> FileMap<Table> {
         write(table.get_mut().unwrap())
     }
 
-    /// Take `file`'s table out entirely, so later lookups miss until
-    /// something is cached again. Serializes with every concurrent writer, so
-    /// a racing insert either lands in a fresh table or is dropped here.
-    pub fn remove(&self, file: &OpenFile) -> Option<Table> {
-        self.files
-            .write()
-            .unwrap()
-            .remove(file)
-            .map(|table| table.into_inner().unwrap())
-    }
-
     /// Drop `file`'s entry if its table is empty, re-checking under the outer
     /// write lock so a concurrent insert that just refilled it is kept.
     pub fn prune_if_empty(&self, file: &OpenFile, is_empty: impl Fn(&Table) -> bool) {
@@ -114,12 +103,14 @@ impl<Table: Default> FileMap<Table> {
         }
     }
 
-    /// Take every table out, leaving the map empty.
-    pub fn drain(&self) -> Vec<(OpenFile, Table)> {
-        std::mem::take(&mut *self.files.write().unwrap())
-            .into_iter()
-            .map(|(file, table)| (file, table.into_inner().unwrap()))
-            .collect()
+    /// Take every table out, leaving the map empty, and hand each to
+    /// `visit` while the map is still locked: to every other reader and
+    /// writer of the map, a table leaves it and is visited in one step.
+    pub fn drain(&self, mut visit: impl FnMut(OpenFile, Table)) {
+        let mut files = self.files.write().unwrap();
+        for (file, table) in files.drain() {
+            visit(file, table.into_inner().unwrap());
+        }
     }
 
     /// Visit every file's table for writing, one at a time, holding the outer

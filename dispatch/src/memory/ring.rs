@@ -186,11 +186,16 @@ impl Ring {
     /// Succeeds only if the slot is completely free (`used == 0`). On success,
     /// atomically sets the `WRITING` bit and returns a [`WriteBuffer`].
     /// Returns `None` if the slot is already held by a reader or writer.
+    ///
+    /// The exchange is `SeqCst` so that a cache which has just taken a
+    /// slot's last entry out and a reader which has just let go of the slot
+    /// cannot both miss that it is now empty and unread (see the clock's
+    /// module doc).
     pub fn try_write(&self, idx: usize) -> Option<WriteBuffer> {
         let slot = &self.slots[idx];
         if slot
             .used
-            .compare_exchange(0, WRITING, Ordering::AcqRel, Ordering::Relaxed)
+            .compare_exchange(0, WRITING, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
             return Some(WriteBuffer {
