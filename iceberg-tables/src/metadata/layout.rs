@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use iceberg::spec::EncodedManifest;
 use object_storage::{DataFile, FileRef, ObjectPath, ObjectStore, StoreScheme, local_path};
 use planner::catalog::SchemaQualifiedTableName;
 
@@ -186,6 +187,18 @@ impl TableLocation {
             root_uri,
             absolute_directory,
         })
+    }
+
+    /// Let go of the manifests of the table at `directory` of a datastore's
+    /// own `store` that the spec crate holds for the commits to come
+    /// ([`EncodedManifest`]), as when the table's storage is deleted:
+    /// nothing else lets go of them before the bytes the crate holds
+    /// manifests up to do.
+    pub fn forget_held_manifests(store: &dyn ObjectStore, directory: &ObjectPath) -> Result<()> {
+        let root_uri = store_root_uri(store)?;
+        let absolute_directory = find_absolute_directory(store, directory)?;
+        EncodedManifest::forget_under(&format_table_uri(&root_uri, &absolute_directory));
+        Ok(())
     }
 
     /// The store itself, for writing under the table's root with the same

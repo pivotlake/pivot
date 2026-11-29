@@ -20,7 +20,7 @@ use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_tables::commit::RemovedFile;
 use iceberg_tables::test_support::Faults;
 use iceberg_tables::types::schema::build_schema;
-use iceberg_tables::{Error, MetadataFile, Table, block_on};
+use iceberg_tables::{Error, MetadataFile, Table, TableLocation, block_on};
 use object_storage::ObjectPath;
 use parquet_engine::{PartitionValues, scalar_equal};
 use planner::catalog::Column;
@@ -352,7 +352,7 @@ fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it(
 }
 
 #[test]
-fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
+fn commits_merging_manifests_this_process_wrote_read_none_of_them_from_the_store() {
     let (fixture, _created) = create_table(&[]);
     let faults = Arc::new(Faults::default());
     let mut table = load_over_faulty_store(&fixture, &faults);
@@ -371,10 +371,10 @@ fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
     assert_eq!(count_manifests(&table), 1);
     assert_eq!(paths(&table).len(), appends as usize);
     // Each commit reads the manifest list it wrote and, but for the first,
-    // the one it is built on; the one that merged every manifest into one
-    // reads them all, the 99 it carried and the one it wrote for its own
-    // file.
-    assert_eq!(requests.object_reads, 3 * appends as usize - 1);
+    // the one it is built on. The one that merged every manifest into one
+    // reads none of them: the appends of this process wrote them all, and
+    // their entries are held since.
+    assert_eq!(requests.object_reads, 2 * appends as usize - 1);
     assert_eq!(requests.listings, 0);
 }
 
@@ -395,6 +395,10 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
         partition: &partition,
         path: &ObjectPath::new("f00.parquet"),
     };
+    // The manifests the appends wrote are held for the commits to come;
+    // a process that did not write them holds none.
+    TableLocation::forget_held_manifests(fixture.location.store().as_ref(), &ObjectPath::new("t1"))
+        .unwrap();
     faults.take_requests();
 
     let rewritten = table.commit(&[replaced], vec![entry("merged", 10, 0, 0)]);
@@ -406,6 +410,35 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
     // manifest list the rewrite wrote. The manifest list it is built on is
     // the one the table holds, and is not read again.
     assert_eq!(requests.object_reads, 2);
+    assert_eq!(requests.listings, 0);
+}
+
+#[test]
+fn a_rewrite_reads_no_data_manifest_this_process_wrote() {
+    let (fixture, _created) = create_table(&[]);
+    let faults = Arc::new(Faults::default());
+    let mut table = load_over_faulty_store(&fixture, &faults);
+    for number in 0..20 {
+        table = append(
+            &table,
+            vec![entry(&format!("f{number:02}"), 10, number, number)],
+        );
+    }
+    let partition = find_partition_holding(&table, "f00.parquet");
+    let replaced = RemovedFile {
+        partition: &partition,
+        path: &ObjectPath::new("f00.parquet"),
+    };
+    faults.take_requests();
+
+    let rewritten = table.commit(&[replaced], vec![entry("merged", 10, 0, 0)]);
+    let requests = faults.take_requests();
+
+    assert!(rewritten.unwrap().is_some());
+    // The manifest list the rewrite wrote, and nothing else: the manifest
+    // that holds the file replaced was written by an append of this
+    // process, which holds its entries since.
+    assert_eq!(requests.object_reads, 1);
     assert_eq!(requests.listings, 0);
 }
 

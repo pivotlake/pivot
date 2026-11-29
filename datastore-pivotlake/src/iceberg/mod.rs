@@ -190,6 +190,14 @@ impl TableFactory for IcebergTableFactory {
     fn forget_cached_table(&self, id: Uuid) {
         self.table_metadata_cache.remove_table(id);
     }
+
+    /// The manifests the spec crate holds for the commits to come are held
+    /// by path, whichever table wrote or read them, so those under the
+    /// directory are let go of here.
+    fn forget_table_directory(&self, directory: &ObjectPath) -> crate::Result<()> {
+        TableLocation::forget_held_manifests(self.store.as_ref(), directory)?;
+        Ok(())
+    }
 }
 
 /// The entry a new table adopts `file` under: its statistics (from the entry,
