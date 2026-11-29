@@ -571,15 +571,6 @@ pub trait BoundTable: Debug + Send + Sync {
     }
 }
 
-/// Convert Pivot columns into the DuckDB-typed columns the binder consumes.
-/// Shared by base-table and table-function binding.
-fn duckdb_columns(columns: &[Column]) -> Vec<DuckDBColumn> {
-    columns
-        .iter()
-        .map(|column| logical_from_type(&column.col_type).to_duckdb_column(column.name.clone()))
-        .collect()
-}
-
 /// Adapts a Pivot [`BoundTable`] to DuckDB's [`DuckDBTable`] trait,
 /// converting our column types into DuckDB logical types. Required because
 /// Rust's orphan rule prevents implementing a foreign trait for a foreign type.
@@ -596,7 +587,11 @@ impl DuckDBTable for DuckDBTableAdapter {
     }
 
     fn duckdb_typed_columns(&self) -> Vec<DuckDBColumn> {
-        duckdb_columns(&self.table.columns())
+        self.table
+            .columns()
+            .into_iter()
+            .map(|column| logical_from_type(&column.col_type).to_duckdb_column(column.name))
+            .collect()
     }
 
     fn supports_late_materialization(&self) -> bool {

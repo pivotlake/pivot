@@ -108,7 +108,25 @@ impl Round {
             self.compile_kernel::<T>(move |values| {
                 values.unary(|value| {
                     let value = widen(value);
-                    let rounded = (value * scale).round() / scale;
+                    let scaled = value * scale;
+                    // The product can land exactly on a tie the value itself
+                    // is not on: 2.675 is stored slightly below itself, yet
+                    // times 100 it becomes 267.5. The part of the exact
+                    // product the multiplication rounded away then decides
+                    // the direction. Powers of ten up to 10^22 are exact.
+                    let lost_by_scaling = if digits <= 22 && scaled.fract().abs() == 0.5 {
+                        value.mul_add(scale, -scaled)
+                    } else {
+                        0.0
+                    };
+                    let nearest = if lost_by_scaling < 0.0 {
+                        scaled.floor()
+                    } else if lost_by_scaling > 0.0 {
+                        scaled.ceil()
+                    } else {
+                        scaled.round()
+                    };
+                    let rounded = nearest / scale;
                     // A value too large to scale has no digits that far right
                     // of the decimal point, and an infinity or a NaN has no
                     // digits at all: each stays itself.
@@ -118,13 +136,18 @@ impl Round {
         } else {
             self.compile_kernel::<T>(move |values| {
                 values.unary(|value| {
-                    let rounded = (widen(value) / scale).round() * scale;
-                    // A step beyond what a float holds is further than any
-                    // value reaches halfway to, so it rounds to zero. Every
-                    // other result that is not finite is zero as well: an
-                    // infinite or NaN value, and one rounded past the
-                    // largest float.
-                    narrow(if rounded.is_finite() { rounded } else { 0.0 })
+                    let value = widen(value);
+                    if scale.is_infinite() {
+                        // A step beyond what a float holds is further than any
+                        // finite value reaches halfway to, so it rounds to
+                        // zero. An infinity or a NaN stays itself.
+                        return narrow(if value.is_finite() { 0.0 } else { value });
+                    }
+                    let rounded = (value / scale).round() * scale;
+                    // An infinity or a NaN has no digits to round, and a value
+                    // that rounds past the largest float has no nearer step:
+                    // each stays itself.
+                    narrow(if rounded.is_finite() { rounded } else { value })
                 })
             })
         }
@@ -151,12 +174,38 @@ impl Round {
         }
         // How many digits left of the decimal point become zeros.
         let zeroed_digits = kept_digits.min(0).unsigned_abs();
-        if zeroed_digits >= u32::from(whole_digits) {
-            // Every whole digit the type has is rounded away, which leaves
-            // zero. A value past half of such a step is zero too, not the
-            // step, which is how DuckDB rounds it: it folds a call over
-            // constants before the plan gets here, so a column has to agree.
-            return self.compile_kernel::<T>(|values| values.unary(|_| T::Native::ZERO));
+        // The cases below follow DuckDB's own `round`: it folds a call over
+        // constants before the plan gets here, so a column has to agree.
+        if let Type::Decimal { .. } = self.input.result_type()? {
+            // A decimal that loses every whole digit still rounds to the
+            // nearest step, which is one digit longer than its whole digits:
+            // 95 rounds to 100. Past that step every value rounds to zero.
+            if zeroed_digits > u32::from(whole_digits) {
+                return self.compile_kernel::<T>(|values| values.unary(|_| T::Native::ZERO));
+            }
+        } else if zeroed_digits >= u32::from(whole_digits) {
+            // The step is longer than any value of the integer type. A value
+            // below half of it rounds to zero, and one at or above half rounds
+            // to the step itself, which the type cannot hold.
+            const LARGEST_STEP_DIGITS: u32 = 38;
+            if zeroed_digits > LARGEST_STEP_DIGITS {
+                return self.compile_kernel::<T>(|values| values.unary(|_| T::Native::ZERO));
+            }
+            let half_step = 10i128.pow(zeroed_digits) / 2;
+            return self.compile_kernel::<T>(move |values| {
+                values
+                    .try_unary(|value| {
+                        let value = value
+                            .to_i64()
+                            .expect("an integer type whose digits a step outruns fits 64 bits");
+                        if i128::from(value).abs() >= half_step {
+                            Err(ROUNDED_VALUE_OUT_OF_RANGE)
+                        } else {
+                            Ok(T::Native::ZERO)
+                        }
+                    })
+                    .unwrap_or_else(|message: &str| panic!("{message}"))
+            });
         }
         let ten = T::Native::usize_as(10);
         // Rounding drops the low digits by dividing by this step, which the
@@ -306,6 +355,8 @@ mod tests {
     #[case::tie_away_from_zero_below_zero("round(x)", -2.5, -3.0)]
     #[case::digits_after_the_point("round(x, 2)", 1.23456, 1.23)]
     #[case::digits_before_the_point("round(x, -2)", 1250.0, 1300.0)]
+    #[case::a_value_just_below_a_tie("round(x, 2)", 2.675, 2.67)]
+    #[case::a_value_exactly_on_a_tie("round(x, 2)", 0.125, 0.13)]
     #[case::more_digits_than_a_double_has("round(x, 400)", 1.5, 1.5)]
     #[case::a_step_beyond_every_double("round(x, -400)", 1.5, 0.0)]
     fn rounds_a_double(
@@ -324,8 +375,9 @@ mod tests {
     #[rstest]
     #[case::whole_number("round(x)", f64::INFINITY, f64::INFINITY)]
     #[case::digits_after_the_point("round(x, 2)", f64::NEG_INFINITY, f64::NEG_INFINITY)]
-    #[case::digits_before_the_point("round(x, -1)", f64::INFINITY, 0.0)]
-    #[case::not_a_number_before_the_point("round(x, -1)", f64::NAN, 0.0)]
+    #[case::digits_before_the_point("round(x, -1)", f64::INFINITY, f64::INFINITY)]
+    #[case::not_a_number_before_the_point("round(x, -1)", f64::NAN, f64::NAN)]
+    #[case::a_step_beyond_every_double("round(x, -400)", f64::INFINITY, f64::INFINITY)]
     fn rounds_a_double_that_is_not_finite(
         mut testing_planner: TestingPlanner,
         #[case] call: &str,
@@ -444,8 +496,10 @@ mod tests {
 
         let batches = run_batches(&mut testing_planner, "SELECT round(x, -2) FROM numbers");
 
+        // The result has one digit more than the column, for a value that
+        // rounds up to a longer one.
         let expected = Decimal64Array::from(vec![12_400i64])
-            .with_precision_and_scale(5, 0)
+            .with_precision_and_scale(6, 0)
             .unwrap();
         assert_eq!(batches[0].column(0), &(Arc::new(expected) as ArrayRef));
     }
@@ -454,7 +508,14 @@ mod tests {
     fn fails_the_query_when_a_rounded_decimal_outgrows_its_precision(
         mut testing_planner: TestingPlanner,
     ) {
-        add_whole_decimal(&testing_planner, 99_999);
+        let column = Decimal128Array::from(vec![10i128.pow(38) - 1])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let column_type = Type::Decimal {
+            precision: 38,
+            scale: 0,
+        };
+        testing_planner.add_table("numbers", &[("x", column_type, Arc::new(column))]);
 
         let error = run_expecting_error(&mut testing_planner, "SELECT round(x, -1) FROM numbers");
 
@@ -551,6 +612,30 @@ mod tests {
         testing_planner.add_table("numbers", &[("x", Type::Int8, column)]);
 
         let error = run_expecting_error(&mut testing_planner, "SELECT round(x, -1) FROM numbers");
+
+        assert!(error.contains("out of range"), "{error}");
+    }
+
+    #[rstest]
+    fn rounds_an_integer_to_zero_by_a_step_longer_than_its_type(
+        mut testing_planner: TestingPlanner,
+    ) {
+        let column = Arc::new(Int64Array::from(vec![4_000_000_000_000_000_000i64])) as ArrayRef;
+        testing_planner.add_table("numbers", &[("x", Type::Int64, column)]);
+
+        let rows = run(&mut testing_planner, "SELECT round(x, -19) FROM numbers");
+
+        assert_eq!(only_column(&rows[0]).as_i64().unwrap(), 0);
+    }
+
+    #[rstest]
+    fn fails_the_query_when_an_integer_rounds_up_to_a_step_longer_than_its_type(
+        mut testing_planner: TestingPlanner,
+    ) {
+        let column = Arc::new(Int64Array::from(vec![9_000_000_000_000_000_000i64])) as ArrayRef;
+        testing_planner.add_table("numbers", &[("x", Type::Int64, column)]);
+
+        let error = run_expecting_error(&mut testing_planner, "SELECT round(x, -19) FROM numbers");
 
         assert!(error.contains("out of range"), "{error}");
     }

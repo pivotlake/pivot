@@ -1294,3 +1294,126 @@ fn left_join_pads_null_keyed_probe_rows(mut testing_planner: TestingPlanner) {
             .clone()
     );
 }
+
+/// The second join has two conditions, and only its later one compares a
+/// column of `stops`. The values of `routes.r_city` must not narrow the scan
+/// of `stops.s_fare`, whose values lie far from every city key.
+#[rstest]
+fn a_join_filter_narrows_the_scan_column_its_own_condition_compares(
+    mut testing_planner: TestingPlanner,
+) {
+    let stop_count = 1000;
+    testing_planner.add_table(
+        "cities",
+        &[("c_key", Type::Int64, int64_col(vec![1, 2, 3]))],
+    );
+    testing_planner.add_table(
+        "stops",
+        &[
+            ("s_city", Type::Int64, int64_col((1..=stop_count).collect())),
+            (
+                "s_fare",
+                Type::Int64,
+                int64_col((1..=stop_count).map(|city| city * 100).collect()),
+            ),
+        ],
+    );
+    testing_planner.add_table(
+        "routes",
+        &[
+            ("r_city", Type::Int64, int64_col(vec![1, 2, 3])),
+            ("r_fare", Type::Int64, int64_col(vec![100, 200, 999])),
+        ],
+    );
+
+    let mut rows = run(
+        &mut testing_planner,
+        "SELECT s_fare FROM cities \
+         JOIN stops ON c_key = s_city \
+         JOIN routes ON c_key = r_city AND s_fare = r_fare",
+    );
+    rows.sort_by_key(|r| r["s_fare"].as_i64().unwrap());
+
+    assert_eq!(
+        rows,
+        serde_json::json!([{"s_fare": 100}, {"s_fare": 200}])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+}
+
+/// The probe key is a 32-bit column compared as 64-bit, so the build side's
+/// keys include values no 32-bit column holds.
+#[rstest]
+fn a_join_on_a_widened_key_matches_the_keys_the_narrow_column_holds(
+    mut testing_planner: TestingPlanner,
+) {
+    let readings: ArrayRef = Arc::new(arrow_array::Int32Array::from_iter_values(0..1000));
+    testing_planner.add_table("readings", &[("r_sensor", Type::Int32, readings)]);
+    testing_planner.add_table(
+        "sensors",
+        &[("s_key", Type::Int64, int64_col(vec![5, 7, 5_000_000_000]))],
+    );
+
+    let mut rows = run(
+        &mut testing_planner,
+        "SELECT r_sensor FROM readings JOIN sensors ON r_sensor = s_key",
+    );
+    rows.sort_by_key(|r| r["r_sensor"].as_i64().unwrap());
+
+    assert_eq!(
+        rows,
+        serde_json::json!([{"r_sensor": 5}, {"r_sensor": 7}])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+}
+
+/// The outer SUM is the SUM the IN subquery already computed per order.
+#[rstest]
+fn a_sum_repeating_the_sum_of_the_subquery_that_filters_it(mut testing_planner: TestingPlanner) {
+    testing_planner.add_table(
+        "buyers",
+        &[("b_key", Type::Int64, int64_col((0..50).collect()))],
+    );
+    testing_planner.add_table(
+        "placed_orders",
+        &[
+            ("o_key", Type::Int64, int64_col((0..1000).collect())),
+            (
+                "o_buyer",
+                Type::Int64,
+                int64_col((0..1000).map(|order| order % 50).collect()),
+            ),
+        ],
+    );
+    testing_planner.add_table(
+        "order_lines",
+        &[
+            (
+                "l_order",
+                Type::Int64,
+                int64_col((0..10_000).map(|line| line % 1000).collect()),
+            ),
+            ("l_quantity", Type::Int64, int64_col((0..10_000).collect())),
+        ],
+    );
+
+    let rows = run(
+        &mut testing_planner,
+        "SELECT b_key, o_key, sum(l_quantity) AS total FROM buyers, placed_orders, order_lines \
+         WHERE o_key IN (SELECT l_order FROM order_lines GROUP BY l_order HAVING sum(l_quantity) > 54980) \
+         AND b_key = o_buyer AND o_key = l_order \
+         GROUP BY b_key, o_key ORDER BY total DESC, o_key LIMIT 100",
+    );
+
+    assert_eq!(
+        rows,
+        serde_json::json!([{"b_key": 49, "o_key": 999, "total": 54990}])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+}

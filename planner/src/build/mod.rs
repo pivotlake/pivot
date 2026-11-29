@@ -300,6 +300,12 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         node = absorb_scan_pushdown_filter(node);
     }
 
+    // DuckDB leaves a filter with no conditions where a rewrite moved every
+    // condition elsewhere. It keeps every row, so its child takes its place.
+    if matches!(&node.operator, Operator::Filter(filter) if filter.conditions.is_empty()) {
+        node = node.inputs.pop().expect("a filter reads a child's rows");
+    }
+
     // Reattach the scan's static pushed-down filters as a Filter above it, so the
     // Rust side keeps seeing `Filter -> Input` exactly as with filter_pushdown off.
     // Only Pivot-backed scans populate `pushed_conditions`.

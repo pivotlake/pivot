@@ -549,7 +549,18 @@ pub mod ffi {
             target: usize,
             index: usize,
         ) -> Result<usize>;
-        fn lo_join_pushdown_condition_index(op: &LogicalOperator, index: usize) -> Result<usize>;
+        fn lo_join_pushdown_condition_index(
+            op: &LogicalOperator,
+            target: usize,
+            index: usize,
+        ) -> Result<usize>;
+        /// Whether the join key is the scan column itself, rather than a cast
+        /// of it or a field extracted from it.
+        fn lo_join_pushdown_compares_scan_column_directly(
+            op: &LogicalOperator,
+            target: usize,
+            index: usize,
+        ) -> Result<bool>;
         /// The join's projection maps: which of each child's output columns
         /// survive in the join's output (empty = all of them).
         fn lo_join_left_projection_map_count(op: &LogicalOperator) -> Result<usize>;

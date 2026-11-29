@@ -1255,15 +1255,19 @@ impl<'plan> ComparisonJoin<'plan> {
     pub fn pushdown_targets(self) -> Result<Vec<JoinPushdownTarget>> {
         (0..ffi::lo_join_pushdown_target_count(self.raw)?)
             .map(|t| {
-                let columns = (0..ffi::lo_join_pushdown_column_count(self.raw, t)?)
-                    .map(|i| {
-                        Ok(JoinPushdownColumn {
-                            probe_table_index: ffi::lo_join_pushdown_probe_table(self.raw, t, i)?,
-                            probe_column: ffi::lo_join_pushdown_probe_column(self.raw, t, i)?,
-                            condition_index: ffi::lo_join_pushdown_condition_index(self.raw, i)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut columns = Vec::new();
+                for i in 0..ffi::lo_join_pushdown_column_count(self.raw, t)? {
+                    // The build side's key values only bound the scan column
+                    // when the join key is that column unchanged.
+                    if !ffi::lo_join_pushdown_compares_scan_column_directly(self.raw, t, i)? {
+                        continue;
+                    }
+                    columns.push(JoinPushdownColumn {
+                        probe_table_index: ffi::lo_join_pushdown_probe_table(self.raw, t, i)?,
+                        probe_column: ffi::lo_join_pushdown_probe_column(self.raw, t, i)?,
+                        condition_index: ffi::lo_join_pushdown_condition_index(self.raw, t, i)?,
+                    });
+                }
                 Ok(JoinPushdownTarget {
                     filter_set_id: ffi::lo_join_pushdown_set_id(self.raw, t)?,
                     columns,
