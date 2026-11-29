@@ -17,9 +17,17 @@ serde_json = { workspace = true }
 ureq = { workspace = true, features = ["json"] }
 aws-sigv4 = "1"
 aws-credential-types = "1"
+# The process's own AWS identity, found by the SDK's default credential chain.
+# `test-util` is what lets the chain be handed an explicit set of environment
+# variables instead of the process's own.
+aws-config = { version = "1.10", features = ["test-util"] }
+aws-types = "1"
+# The current-thread runtime of the thread that keeps credentials current.
+tokio = { workspace = true, features = ["rt", "time"] }
+# The process's own Google identity: service-account, gcloud and metadata-server
+# token minting.
+gcp_auth = "0.13"
 quick-xml = { version = "0.37", features = ["serialize"] }
-ring = "0.17"
-base64 = { workspace = true }
 url = { workspace = true }
 
 testcontainers = { version = "0.24", features = ["blocking"], optional = true }
@@ -32,3 +40,7 @@ test-support = ["dep:testcontainers", "dep:testcontainers-modules", "dep:tempfil
 [dev-dependencies]
 dispatch = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
+chrono = "0.4"
+# The throwaway service-account key a token test signs with.
+aws-lc-rs = "1"
+base64 = { workspace = true }

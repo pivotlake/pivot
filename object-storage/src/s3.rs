@@ -1,38 +1,49 @@
 //! S3 (and S3-compatible) backend: blocking HTTP via [`ureq`], with
 //! authenticated requests signed through `aws_sigv4::http_request::sign` (a
-//! pure function — no runtime). When no credentials are configured, requests
-//! are sent anonymously instead, which supports public buckets and S3-compatible
-//! endpoints that do not require authentication.
+//! pure function — no runtime).
 //!
-//! Credentials come from one of two places. [`S3Store::with_env_credentials`]
-//! reads them from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-//! and `AWS_SESSION_TOKEN` when the keys are an STS session's; optional region
-//! from `AWS_REGION`/`AWS_DEFAULT_REGION`; an optional `AWS_ENDPOINT_URL`
-//! selects a path-style S3-compatible endpoint like MinIO).
-//! [`S3Store::with_credentials`] takes them explicitly, so a metastore can supply
-//! a datastore's own key/secret/region/endpoint rather than relying on whatever
-//! the process was started with.
+//! What a store signs with is its [`S3Auth`]: keys handed over directly (a
+//! metastore's secret, the keys a catalog vended), the keys an
+//! [`AwsCredentialChain`] finds for the identity the process runs as, or
+//! nothing at all. A chain that finds no keys leaves the store unsigned as
+//! well, which is what reads a public bucket on a machine without an AWS
+//! identity; a request S3 then denies says that no keys were found.
 //!
-//! If neither key is present in the environment, the store uses anonymous
-//! access; setting only one key is rejected as an incomplete configuration.
+//! Every request is signed as it is sent, with the keys the store holds at
+//! that moment ([`S3SigningKeys`]): the control-plane requests issued here,
+//! and the ring's range reads and uploads, through the [`RequestAuth`] a
+//! [`DataFileLocation`] carries. A session's keys expire, and are replaced
+//! under the store in one of two ways. Keys handed over live in a cell the
+//! store's owner renews ([`ObjectStore::renew_credentials`]). A chain's keys
+//! the chain's own thread replaces before they expire, whatever the store is
+//! doing, so the control thread ([`S3SigningKeys::refresh`]) and a worker on
+//! the ring ([`S3SigningKeys::current`]) both only read the keys held; the
+//! control thread waits once, for the chain's first answer. Either way a file
+//! opened before its keys were replaced is read on with the new ones, and
+//! nothing is signed ahead of time that a long query could hold past its
+//! expiry.
+//!
+//! [`S3Store::with_default_credentials`] opens a store the way a command-line
+//! tool does: authenticated by the process's own chain, with the region from
+//! `AWS_REGION`/`AWS_DEFAULT_REGION` and an optional `AWS_ENDPOINT_URL`
+//! selecting a path-style S3-compatible endpoint like MinIO.
+//! [`S3Store::with_access`] takes all three explicitly, so a metastore can
+//! supply what its secret for a location says, and
+//! [`S3Store::with_credentials`] takes keys handed over, as a catalog vends
+//! them.
+//!
 //! When no region is supplied, the store sends an unsigned `HeadBucket` request
 //! and takes the region from S3's `x-amz-bucket-region` response header.
 //! Either way the resolved parameters are kept on the store and exposed through
 //! [`ObjectStore::connection`] so another client can address the same bucket
-//! without resolving credentials again.
-//!
-//! The ring's range reads and uploads are signed per request, from the keys
-//! the store holds at that moment: the keys live in a cell the store's owner
-//! renews ([`ObjectStore::renew_credentials`]) when a session's keys near
-//! their expiry, and a file opened before the renewal is read on with the new
-//! keys. Nothing is signed ahead of time, so nothing a long query holds can
-//! expire.
+//! and sign with the same keys.
 
 use super::{
     DataFileLocation, DirectoryListing, FileRef, ListedObject, ObjectPath, ObjectStore,
     ObjectVersion, Result, StoreConnection, StoreCredentials, StoreError, absolute_object_key,
     encode_child_key, object_key, parse_iso8601_millis, percent_encode,
 };
+use crate::aws_credentials::{AwsCredentialChain, KEY_SOURCES};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
     PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
@@ -51,10 +62,13 @@ pub struct S3Store {
     /// In-bucket prefix under which this datastore's keys live.
     prefix: String,
     region: String,
-    /// What requests are signed with; `None` for anonymous access. Shared with
-    /// the signers of the files opened through this store, so a renewal
-    /// reaches their next request.
-    keys: Option<Arc<SigningKeys>>,
+    /// What requests are signed with; `None` for a store that sends them
+    /// unsigned. Shared with the signers of the files opened through this
+    /// store, so keys renewed or read again reach their next request.
+    keys: Option<S3SigningKeys>,
+    /// Whether the store sends its requests unsigned because the credential
+    /// chain it was opened with found no keys, rather than by choice.
+    chain_found_no_keys: bool,
     /// The path-style endpoint override this store was opened with, if any.
     endpoint: Option<String>,
     /// What every object's URL begins with, e.g.
@@ -73,19 +87,10 @@ pub struct S3Store {
     agent: ureq::Agent,
 }
 
-/// The keys a store signs with, renewable in place. Every request reads them
-/// (reads never block each other); only a renewal takes the lock for write.
-#[derive(Debug)]
-struct SigningKeys(RwLock<S3Keys>);
-
-impl SigningKeys {
-    fn current(&self) -> S3Keys {
-        self.0.read().unwrap().clone()
-    }
-}
-
-/// Explicit S3 credentials and connection parameters for
-/// [`S3Store::with_credentials`], as a metastore holds them per datastore.
+/// Explicit S3 keys and connection parameters: what
+/// [`S3Store::with_credentials`] opens a store with, as a catalog vends them
+/// for a table, and what [`ObjectStore::renew_credentials`] replaces its keys
+/// with.
 #[derive(Clone)]
 pub struct S3Credentials {
     /// Optional signing region. When not set, it is discovered with an
@@ -95,6 +100,32 @@ pub struct S3Credentials {
     /// A path-style S3-compatible endpoint (e.g. MinIO). `None` uses AWS
     /// virtual-hosted style.
     pub endpoint: Option<String>,
+}
+
+/// Where an S3 location is and how requests to it are authenticated, for
+/// [`S3Store::with_access`], as a metastore holds them per location.
+#[derive(Clone, Debug)]
+pub struct S3Access {
+    /// Optional signing region. When not set, it is discovered with an
+    /// unsigned `HeadBucket` request before the store is opened.
+    pub region: Option<String>,
+    pub auth: S3Auth,
+    /// A path-style S3-compatible endpoint (e.g. MinIO). `None` uses AWS
+    /// virtual-hosted style.
+    pub endpoint: Option<String>,
+}
+
+/// How a store's requests are authenticated.
+#[derive(Clone, Debug)]
+pub enum S3Auth {
+    /// Signed with keys handed over directly.
+    Keys(S3Keys),
+    /// Signed with the keys the chain finds, replaced before they expire.
+    /// Unsigned when the chain finds none.
+    Chain(Arc<AwsCredentialChain>),
+    /// Unsigned: a public bucket, or an endpoint that requires no
+    /// authentication.
+    Anonymous,
 }
 
 /// The keys a store signs with: a long-lived pair, or an STS session's pair
@@ -132,31 +163,77 @@ impl S3Keys {
     }
 }
 
-impl S3Store {
-    /// Open `s3://bucket/prefix` with the credentials, region, and endpoint the
-    /// environment carries. If neither key is set, use anonymous access. A
-    /// partial key pair is rejected rather than silently changing auth modes.
-    pub fn with_env_credentials(uri: &str) -> Result<Self> {
-        let (bucket, prefix) = parse_s3_uri(uri)?;
+/// The keys a store signs with at any moment. A clone shares them, so every
+/// holder signs with the keys the store last took or read.
+#[derive(Clone, Debug)]
+pub struct S3SigningKeys(Arc<KeySource>);
 
-        let region = env_any(&["AWS_REGION", "AWS_DEFAULT_REGION"]);
-        Self::build(
-            uri,
-            bucket,
-            prefix,
-            region,
-            env_credentials()?,
-            std::env::var("AWS_ENDPOINT_URL").ok(),
-        )
+/// Where a store's keys are held, by who replaces them.
+#[derive(Debug)]
+enum KeySource {
+    /// Keys handed over, renewable in place. Every request reads them (reads
+    /// never block each other); only a renewal takes the lock for write.
+    Handed(RwLock<Arc<S3Keys>>),
+    /// The keys a credential chain finds, which the chain holds and replaces
+    /// before they expire.
+    Chain(Arc<AwsCredentialChain>),
+}
+
+impl S3SigningKeys {
+    /// The keys to sign with now. A chain's are kept current by the chain's
+    /// own thread, and the first call for them blocks until its sources have
+    /// answered, so this is for the control thread; a worker on the ring
+    /// calls [`current`](Self::current).
+    pub fn refresh(&self) -> Result<Arc<S3Keys>> {
+        match self.0.as_ref() {
+            KeySource::Handed(keys) => Ok(Arc::clone(&keys.read().unwrap())),
+            KeySource::Chain(chain) => chain.wait_for_keys()?.ok_or_else(report_missing_chain_keys),
+        }
     }
 
-    /// Open `s3://bucket/prefix` anonymously against AWS's standard endpoint.
-    /// This deliberately does not consult the environment, so a metastore can
-    /// preserve its scoped-secret policy while allowing an uncovered public
-    /// location to be read.
-    pub fn anonymous(uri: &str) -> Result<Self> {
-        let (bucket, prefix) = parse_s3_uri(uri)?;
-        Self::build(uri, bucket, prefix, None, None, None)
+    /// The keys held. Never asks their source and never blocks on one.
+    pub fn current(&self) -> Result<Arc<S3Keys>> {
+        match self.0.as_ref() {
+            KeySource::Handed(keys) => Ok(Arc::clone(&keys.read().unwrap())),
+            KeySource::Chain(chain) => chain.current_keys()?.ok_or_else(report_missing_chain_keys),
+        }
+    }
+
+    /// Sign with `keys` from now on, and say whether they were taken. Keys a
+    /// chain finds are the chain's to replace, so none are taken in their
+    /// place.
+    fn renew(&self, keys: S3Keys) -> bool {
+        match self.0.as_ref() {
+            KeySource::Handed(held) => {
+                *held.write().unwrap() = Arc::new(keys);
+                true
+            }
+            KeySource::Chain(_) => false,
+        }
+    }
+}
+
+/// The error for a store that signs with a chain's keys and finds the chain
+/// holding none.
+fn report_missing_chain_keys() -> StoreError {
+    StoreError::Config(format!(
+        "no AWS credentials are held for this store: none were found in {KEY_SOURCES}"
+    ))
+}
+
+impl S3Store {
+    /// Open `s3://bucket/prefix` as the identity the process runs as: signed
+    /// with the keys the ambient credential chain finds, unsigned when it finds
+    /// none. The region and endpoint are the ones the environment names.
+    pub fn with_default_credentials(uri: &str) -> Result<Self> {
+        Self::with_access(
+            uri,
+            S3Access {
+                region: env_any(&["AWS_REGION", "AWS_DEFAULT_REGION"]),
+                auth: S3Auth::Chain(AwsCredentialChain::ambient()),
+                endpoint: std::env::var("AWS_ENDPOINT_URL").ok(),
+            },
+        )
     }
 
     /// Open anonymously with explicit connection parameters. Useful for an
@@ -166,8 +243,14 @@ impl S3Store {
         region: impl Into<String>,
         endpoint: Option<String>,
     ) -> Result<Self> {
-        let (bucket, prefix) = parse_s3_uri(uri)?;
-        Self::build(uri, bucket, prefix, Some(region.into()), None, endpoint)
+        Self::with_access(
+            uri,
+            S3Access {
+                region: Some(region.into()),
+                auth: S3Auth::Anonymous,
+                endpoint,
+            },
+        )
     }
 
     /// Whether this store sends S3 requests without SigV4 authentication.
@@ -175,18 +258,34 @@ impl S3Store {
         self.keys.is_none()
     }
 
-    /// Parse `s3://bucket/prefix` but take credentials/region/endpoint from
-    /// `credentials` instead of the environment, the path a metastore uses to
-    /// open a datastore with its own configured keys.
+    /// Open `s3://bucket/prefix` signing with the keys in `credentials`, at
+    /// the region and endpoint they name, the path a catalog's vended keys
+    /// take. The store's owner renews them through
+    /// [`ObjectStore::renew_credentials`].
     pub fn with_credentials(uri: &str, credentials: S3Credentials) -> Result<Self> {
+        Self::with_access(
+            uri,
+            S3Access {
+                region: credentials.region,
+                auth: S3Auth::Keys(credentials.keys),
+                endpoint: credentials.endpoint,
+            },
+        )
+    }
+
+    /// Parse `s3://bucket/prefix` but take the region, the endpoint and how
+    /// requests are authenticated from `access` instead of the environment,
+    /// the path a metastore uses to open a location with what its secret
+    /// says.
+    pub fn with_access(uri: &str, access: S3Access) -> Result<Self> {
         let (bucket, prefix) = parse_s3_uri(uri)?;
         Self::build(
             uri,
             bucket,
             prefix,
-            credentials.region,
-            Some(credentials.keys),
-            credentials.endpoint,
+            access.region,
+            access.auth,
+            access.endpoint,
         )
     }
 
@@ -198,9 +297,23 @@ impl S3Store {
         bucket: &str,
         prefix: &str,
         region: Option<String>,
-        keys: Option<S3Keys>,
+        auth: S3Auth,
         endpoint: Option<String>,
     ) -> Result<Self> {
+        let (keys, chain_found_no_keys) = match auth {
+            S3Auth::Keys(keys) => {
+                let handed = KeySource::Handed(RwLock::new(Arc::new(keys)));
+                (Some(S3SigningKeys(Arc::new(handed))), false)
+            }
+            S3Auth::Chain(chain) => match chain.wait_for_keys()? {
+                Some(_) => (
+                    Some(S3SigningKeys(Arc::new(KeySource::Chain(chain)))),
+                    false,
+                ),
+                None => (None, true),
+            },
+            S3Auth::Anonymous => (None, false),
+        };
         let agent = ureq::AgentBuilder::new().build();
         let region = match region.filter(|region| !region.trim().is_empty()) {
             Some(region) => region,
@@ -232,7 +345,8 @@ impl S3Store {
             uri: uri.to_string(),
             prefix: prefix.to_string(),
             region,
-            keys: keys.map(|keys| Arc::new(SigningKeys(RwLock::new(keys)))),
+            keys,
+            chain_found_no_keys,
             endpoint,
             base,
             origin,
@@ -247,7 +361,8 @@ impl S3Store {
     }
 
     /// The SigV4 headers for a blocking request with `body`, signed with the
-    /// keys held now; none for an anonymous store.
+    /// store's keys, read again first when they are close to expiring; none
+    /// for a store that sends its requests unsigned.
     fn sign(
         &self,
         method: &str,
@@ -258,8 +373,9 @@ impl S3Store {
         let Some(keys) = &self.keys else {
             return Ok(Vec::new());
         };
+        let keys = keys.refresh()?;
         sign_request(
-            &keys.current(),
+            &keys,
             &self.region,
             &self.host,
             method,
@@ -270,27 +386,80 @@ impl S3Store {
     }
 
     /// The object at `key` as the ring addresses it: its URL, with a signer
-    /// for each request's headers when this store signs, bare when it is
-    /// anonymous. Reads and uploads differ only in method, which the signer
-    /// is told per request.
+    /// for each request's headers when this store signs, bare when it does
+    /// not. Reads and uploads differ only in method, which the signer is told
+    /// per request. A store that has lost its keys (they expired and could not
+    /// be renewed) says so here, on the control thread, before a worker finds
+    /// out mid-read.
     fn remote_location(&self, key: &ObjectPath) -> Result<DataFileLocation> {
         let object = object_key(&self.prefix, key);
         let url = url::Url::parse(&self.url_for(&object))
             .map_err(|e| StoreError::Http(format!("parsing S3 url: {e}")))?;
-        let auth = self.keys.as_ref().map(|keys| {
-            Arc::new(RequestSigner {
-                keys: Arc::clone(keys),
+        let Some(keys) = &self.keys else {
+            return Ok(DataFileLocation::Remote { url, auth: None });
+        };
+        keys.refresh()?;
+        Ok(DataFileLocation::Remote {
+            url,
+            auth: Some(Arc::new(RequestSigner {
+                keys: keys.clone(),
                 region: self.region.clone(),
                 host: self.host.clone(),
                 origin: self.origin.clone(),
-            }) as Arc<dyn RequestAuth>
-        });
-        Ok(DataFileLocation::Remote { url, auth })
+            })),
+        })
     }
 
     /// Apply signed + extra headers to a ureq request builder.
     fn apply(req: ureq::Request, headers: &[(String, String)]) -> ureq::Request {
         headers.iter().fold(req, |r, (k, v)| r.set(k, v))
+    }
+
+    /// The error for a `verb` request about `target` that failed. A refusal is
+    /// reported with the code and message of S3's error document. One that
+    /// turns on who is asking also says what the request was signed with,
+    /// since S3 words a denial the same whether the keys were wrong or never
+    /// sent.
+    fn explain_failure(&self, verb: &str, target: &str, error: ureq::Error) -> StoreError {
+        let ureq::Error::Status(status, response) = error else {
+            return StoreError::Http(format!("{verb} {target}: {error}"));
+        };
+        let mut explanation = format!(
+            "{verb} {target}: {}: status code {status}",
+            response.get_url()
+        );
+        let refusal = response
+            .into_string()
+            .ok()
+            .and_then(|body| quick_xml::de::from_str::<ErrorDocument>(&body).ok());
+        if let Some(refusal) = &refusal {
+            explanation.push_str(&format!(" ({}: {})", refusal.code, refusal.message));
+        }
+        let turns_on_identity = matches!(status, 401 | 403)
+            || refusal.is_some_and(|refusal| REFUSED_TOKEN_CODES.contains(&refusal.code.as_str()));
+        if turns_on_identity {
+            explanation.push_str("; ");
+            explanation.push_str(&self.describe_signature());
+        }
+        StoreError::Http(explanation)
+    }
+
+    /// What this store's requests are signed with, or why they are not.
+    fn describe_signature(&self) -> String {
+        match &self.keys {
+            Some(keys) => match keys.current() {
+                Ok(keys) => format!(
+                    "the request was signed with the access key `{}`",
+                    keys.access_key
+                ),
+                Err(error) => error.to_string(),
+            },
+            None if self.chain_found_no_keys => format!(
+                "the request was sent unsigned because no AWS credentials were found in {KEY_SOURCES}"
+            ),
+            None => "the request was sent unsigned, as the store is opened for anonymous access"
+                .to_string(),
+        }
     }
 
     /// The error for a redirect `ureq` handed back as a success it did not
@@ -343,19 +512,17 @@ impl ObjectStore for S3Store {
         StoreConnection::S3 {
             uri: self.uri.clone(),
             region: self.region.clone(),
-            credentials: self.keys.as_ref().map(|keys| S3Credentials {
-                region: Some(self.region.clone()),
-                keys: keys.current(),
-                endpoint: self.endpoint.clone(),
-            }),
+            signing_keys: self.keys.clone(),
             endpoint: self.endpoint.clone(),
         }
     }
 
     /// Takes S3 keys for the endpoint and region this store signs for. An
     /// anonymous store has no keys to renew and takes none, rather than
-    /// silently turning into a signing one. Credentials that name no region
-    /// are for the region the store found its bucket in when it was opened.
+    /// silently turning into a signing one, and neither does one that signs
+    /// as the identity the process runs as, whose keys its credential chain
+    /// replaces. Credentials that name no region are for the region the store
+    /// found its bucket in when it was opened.
     fn renew_credentials(&self, credentials: &StoreCredentials) -> bool {
         let StoreCredentials::S3(credentials) = credentials else {
             return false;
@@ -371,8 +538,7 @@ impl ObjectStore for S3Store {
         if credentials.endpoint != self.endpoint || !is_for_this_region {
             return false;
         }
-        *keys.0.write().unwrap() = credentials.keys.clone();
-        true
+        keys.renew(credentials.keys.clone())
     }
 
     fn get(&self, key: &ObjectPath) -> Result<Option<Vec<u8>>> {
@@ -408,7 +574,7 @@ impl ObjectStore for S3Store {
         match req.send_bytes(data) {
             Ok(response) if is_redirect(&response) => Err(self.explain_redirect("PUT", &response)),
             Ok(_) => Ok(()),
-            Err(e) => Err(StoreError::Http(format!("PUT {object}: {e}"))),
+            Err(e) => Err(self.explain_failure("PUT", &object, e)),
         }
     }
 
@@ -435,7 +601,7 @@ impl ObjectStore for S3Store {
             }
             // DELETE is idempotent; a missing key is the goal state.
             Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(e) => Err(StoreError::Http(format!("DELETE {object}: {e}"))),
+            Err(e) => Err(self.explain_failure("DELETE", &object, e)),
         }
     }
 
@@ -474,9 +640,7 @@ impl ObjectStore for S3Store {
                 Ok(response) => response
                     .into_string()
                     .map_err(|error| StoreError::Http(format!("LIST body: {error}")))?,
-                Err(error) => {
-                    return Err(StoreError::Http(format!("LIST {object_prefix}: {error}")));
-                }
+                Err(error) => return Err(self.explain_failure("LIST", &object_prefix, error)),
             };
             let parsed: ListBucketResult = quick_xml::de::from_str(&body)
                 .map_err(|error| StoreError::Http(format!("LIST parse: {error}")))?;
@@ -532,11 +696,12 @@ impl ObjectStore for S3Store {
 }
 
 /// Signs the ring's requests to one store's objects, each with the keys the
-/// store holds at that moment. The signature covers `host` alone and declares
-/// the payload unsigned, so the ring's `Range` header and an upload's body
-/// take no part in it.
+/// store holds at that moment. It never reads the keys again itself: the store
+/// does before it hands a file out. The signature covers `host` alone and
+/// declares the payload unsigned, so the ring's `Range` header and an upload's
+/// body take no part in it.
 struct RequestSigner {
-    keys: Arc<SigningKeys>,
+    keys: S3SigningKeys,
     region: String,
     host: String,
     origin: String,
@@ -549,8 +714,9 @@ impl RequestAuth for RequestSigner {
         request_target: &str,
     ) -> std::io::Result<Vec<(String, String)>> {
         let url = format!("{}{request_target}", self.origin);
+        let keys = self.keys.current().map_err(std::io::Error::other)?;
         sign_request(
-            &self.keys.current(),
+            &keys,
             &self.region,
             &self.host,
             method,
@@ -628,7 +794,7 @@ impl S3Store {
                 Ok(Some((buf, etag)))
             }
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(e) => Err(StoreError::Http(format!("GET {object}: {e}"))),
+            Err(e) => Err(self.explain_failure("GET", &object, e)),
         }
     }
 
@@ -670,9 +836,22 @@ impl S3Store {
             Err(ureq::Error::Status(412 | 409, _)) => Err(StoreError::VersionConflict {
                 key: key.to_string(),
             }),
-            Err(e) => Err(StoreError::Http(format!("PUT {object}: {e}"))),
+            Err(e) => Err(self.explain_failure("PUT", &object, e)),
         }
     }
+}
+
+/// The error codes S3 refuses a session's token with, lapsed or malformed,
+/// which it answers as a bad request rather than a denial.
+const REFUSED_TOKEN_CODES: [&str; 3] = ["ExpiredToken", "InvalidToken", "TokenRefreshRequired"];
+
+/// The document S3 answers a request it refuses with.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ErrorDocument {
+    code: String,
+    #[serde(default)]
+    message: String,
 }
 
 /// The object keys and immediate child prefixes from ListObjectsV2.
@@ -752,25 +931,6 @@ fn discover_bucket_region(
 
 fn env_any(keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| std::env::var(k).ok())
-}
-
-/// The keys the environment carries, or `None` for anonymous access. A
-/// session token without keys is meaningless and is ignored with them absent.
-fn env_credentials() -> Result<Option<S3Keys>> {
-    match (
-        std::env::var("AWS_ACCESS_KEY_ID").ok(),
-        std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
-    ) {
-        (Some(access_key), Some(secret_key)) => Ok(Some(S3Keys {
-            access_key,
-            secret_key,
-            session_token: std::env::var("AWS_SESSION_TOKEN").ok(),
-        })),
-        (None, None) => Ok(None),
-        _ => Err(StoreError::Config(
-            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together".to_string(),
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -904,7 +1064,7 @@ mod tests {
         assert!(matches!(
             store.connection(),
             StoreConnection::S3 {
-                credentials: None,
+                signing_keys: None,
                 ..
             }
         ));
@@ -1001,7 +1161,7 @@ mod tests {
         assert!(matches!(
             store.connection(),
             StoreConnection::S3 {
-                credentials: Some(_),
+                signing_keys: Some(_),
                 ..
             }
         ));
@@ -1112,8 +1272,8 @@ mod tests {
         assert_eq!(header(&signed, "x-amz-security-token"), "second-token");
         assert!(matches!(
             store.connection(),
-            StoreConnection::S3 { credentials: Some(credentials), .. }
-                if credentials.keys.access_key == "second"
+            StoreConnection::S3 { signing_keys: Some(keys), .. }
+                if keys.current().unwrap().access_key == "second"
         ));
     }
 
@@ -1145,8 +1305,8 @@ mod tests {
         assert!(!renewed_for_another_region);
         assert!(matches!(
             store.connection(),
-            StoreConnection::S3 { credentials: Some(held), .. }
-                if held.keys.access_key == "us-east-1-http://objects.example"
+            StoreConnection::S3 { signing_keys: Some(keys), .. }
+                if keys.current().unwrap().access_key == "us-east-1-http://objects.example"
         ));
     }
 
@@ -1212,6 +1372,68 @@ mod tests {
             header(&ring_headers, "x-amz-security-token"),
             "session-token"
         );
+    }
+
+    /// The response S3 denies a request with.
+    fn access_denied() -> String {
+        let body = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code>\
+                    <Message>Access Denied</Message></Error>";
+        format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn a_denied_request_of_an_anonymous_store_says_it_was_sent_unsigned() {
+        let (endpoint, request) = serve_once(access_denied());
+        let store = S3Store::anonymous_with_options(
+            "s3://private-bucket/root",
+            "us-east-1",
+            Some(endpoint),
+        )
+        .unwrap();
+
+        let error = store.get(&ObjectPath::new("manifest.json")).unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("status code 403 (AccessDenied: Access Denied)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("sent unsigned, as the store is opened for anonymous access"),
+            "{message}"
+        );
+        request.join().unwrap();
+    }
+
+    #[test]
+    fn a_denied_signed_request_names_the_access_key_it_was_signed_with() {
+        let (endpoint, request) = serve_once(access_denied());
+        let store = S3Store::with_credentials(
+            "s3://private-bucket/root",
+            S3Credentials {
+                region: Some("us-east-1".to_string()),
+                keys: S3Keys {
+                    access_key: "AKIAEXAMPLE".to_string(),
+                    secret_key: "secret".to_string(),
+                    session_token: None,
+                },
+                endpoint: Some(endpoint),
+            },
+        )
+        .unwrap();
+
+        let error = store.get(&ObjectPath::new("manifest.json")).unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("signed with the access key `AKIAEXAMPLE`"),
+            "{message}"
+        );
+        assert!(!message.contains("secret"), "{message}");
+        request.join().unwrap();
     }
 
     #[test]
