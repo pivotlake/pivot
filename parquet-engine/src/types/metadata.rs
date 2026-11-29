@@ -303,6 +303,10 @@ pub enum RowSelection {
     /// The sorted row indices that survived predicate evaluation, shared
     /// by every page and range of the row group.
     Indices(Arc<[u32]>),
+    /// Every row of a stretch of pages, which a reader that let go of
+    /// those pages asks for again. The pages join the read they were let
+    /// go of, and are decoded as the rows of a read of every row are.
+    PageStretch(Arc<PageStretch>),
 }
 
 /// Which read of a row group a page, a range of rows or a decoder belongs
@@ -318,10 +322,10 @@ pub struct ReadKey {
     pub column: Option<usize>,
 }
 
-/// A stretch of whole data pages of one leaf's chunk. A reader that let go
-/// of pages it had read asks for them again by their stretch, instead of
-/// for the whole chunk.
-#[derive(Debug)]
+/// A stretch of whole pages of one leaf's chunk: data pages, or the
+/// chunk's dictionary page. A reader that let go of pages it had read asks
+/// for them again by their stretch, instead of for the whole chunk.
+#[derive(Debug, PartialEq, Eq)]
 pub struct PageStretch {
     /// Which of the read's leaves the pages are of, in the order the
     /// leaves' chunks are fetched.
@@ -360,9 +364,6 @@ pub struct QueryRowGroupMetadata {
     /// The one table column this read takes, when it names it itself.
     /// `None` for a read of the scan's projection.
     column: Option<usize>,
-    /// The pages this asks for again, of a read whose other pages are
-    /// read already. `None` for a read of whole chunks.
-    page_stretch: Option<Arc<PageStretch>>,
 }
 
 impl QueryRowGroupMetadata {
@@ -374,30 +375,21 @@ impl QueryRowGroupMetadata {
             row_group_index: index,
             pruned: Arc::new(AtomicBool::new(false)),
             column: None,
-            page_stretch: None,
         }
     }
 
-    /// Metadata for reading every row of row group `index`, in the table
-    /// column `column` alone rather than the scan's projection.
-    pub fn new_of_column(table: &ParquetTable, index: usize, column: usize) -> Self {
+    /// Metadata for reading the `selection` of row group `index`, in the
+    /// table column `column` alone rather than the scan's projection.
+    pub fn new_of_column(
+        table: &ParquetTable,
+        index: usize,
+        column: usize,
+        selection: RowSelection,
+    ) -> Self {
         Self {
             column: Some(column),
-            ..Self::new(table, index, RowSelection::All)
+            ..Self::new(table, index, selection)
         }
-    }
-
-    /// The same read, asking only for the pages of `page_stretch` again.
-    pub fn ask_for_page_stretch(&self, page_stretch: PageStretch) -> Self {
-        Self {
-            page_stretch: Some(Arc::new(page_stretch)),
-            ..self.clone()
-        }
-    }
-
-    /// The pages this asks for again, if it does not read whole chunks.
-    pub fn page_stretch(&self) -> Option<&PageStretch> {
-        self.page_stretch.as_deref()
     }
 
     /// Which read of its row group this is.

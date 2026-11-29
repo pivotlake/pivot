@@ -98,6 +98,12 @@ impl GatedReads {
         row_group * self.column_count + column
     }
 
+    /// The row group, by its place in the table's list of row groups, and
+    /// the table column that `read` is of.
+    pub(crate) fn find_row_group_and_column(&self, read: usize) -> (usize, usize) {
+        (read / self.column_count, read % self.column_count)
+    }
+
     /// The number of the read that `metadata` is carried by.
     pub(crate) fn find_read_index(&self, metadata: &QueryRowGroupMetadata) -> usize {
         let read_key = metadata.read_key();

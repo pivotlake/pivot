@@ -202,7 +202,8 @@ impl RangeCutter {
                         return Ok(None);
                     }
                     BuiltDictionary::Built(dictionary) => {
-                        open.pages.insert_dictionary(column, dictionary)
+                        open.pages
+                            .insert_dictionary(column, dictionary, page.cache_key)
                     }
                 }
             }

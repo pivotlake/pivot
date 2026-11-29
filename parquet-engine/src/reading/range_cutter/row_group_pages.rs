@@ -64,7 +64,7 @@ pub struct StoredPage {
 
 /// A data page whose bytes the collection let go of: what the page is, and
 /// the key that finds its bytes in the decompressed cache again.
-struct LetGoPage {
+struct UnpinnedPage {
     idx: usize,
     first_row: u32,
     rows: u32,
@@ -162,8 +162,25 @@ impl WorkerIdOutput for DecodeRange {
     }
 }
 
+/// A dictionary whose page's bytes the collection unpinned: its entries,
+/// which nothing reads through until the bytes are back.
+struct UnpinnedDictionary {
+    dictionary: SharedDictionary,
+    /// Whether the dictionary's page was asked for again, after the
+    /// decompressed cache was found to hold its bytes no more, or to hold
+    /// them cut at other places.
+    is_asked_for_again: bool,
+}
+
 struct ColumnPages {
+    /// The column's dictionary, for the ranges cut to read through.
     dictionary: Option<SharedDictionary>,
+    /// The key under which the decompressed cache holds the dictionary's
+    /// page, until a reader is told that the page is finished with (see
+    /// [`RowGroupPages::cut_rows`]).
+    dictionary_page_key: Option<CacheKey>,
+    /// The column's dictionary while the bytes of its page are unpinned.
+    unpinned_dictionary: Option<UnpinnedDictionary>,
     /// Whether a data page of the column is dictionary encoded. Such a
     /// column's ranges are not ready until its dictionary has arrived,
     /// whatever the footer says about a dictionary page.
@@ -174,7 +191,7 @@ struct ColumnPages {
     pages: Vec<Option<Arc<StoredPage>>>,
     /// The pages that arrived, still have rows to cut, and whose bytes
     /// were let go of.
-    let_go_pages: Vec<LetGoPage>,
+    unpinned_pages: Vec<UnpinnedPage>,
     /// How many pages, from the first, have arrived without a gap, and the
     /// rows they span.
     contiguous_pages: usize,
@@ -205,7 +222,7 @@ impl RowGroupPages {
     ) -> Self {
         let row_group_rows = metadata.num_rows().max(0) as u32;
         let (ranges, rows_needed) = match metadata.selection() {
-            RowSelection::All => {
+            RowSelection::All | RowSelection::PageStretch(_) => {
                 let ranges: Vec<Range<u32>> = (0..row_group_rows)
                     .step_by(DECODE_RANGE_ROWS as usize)
                     .map(|start| start..(start + DECODE_RANGE_ROWS).min(row_group_rows))
@@ -225,9 +242,11 @@ impl RowGroupPages {
         let columns = (0..plan.leaf_count())
             .map(|_| ColumnPages {
                 dictionary: None,
+                dictionary_page_key: None,
+                unpinned_dictionary: None,
                 needs_dictionary: false,
                 pages: Vec::new(),
-                let_go_pages: Vec::new(),
+                unpinned_pages: Vec::new(),
                 contiguous_pages: 0,
                 contiguous_rows: 0,
             })
@@ -259,9 +278,20 @@ impl RowGroupPages {
         self.ranges.len()
     }
 
-    /// Keeps the built dictionary of `column`.
-    pub(crate) fn insert_dictionary(&mut self, column: usize, dictionary: SharedDictionary) {
-        self.columns[column].dictionary = Some(dictionary);
+    /// Keeps the built dictionary of `column`, whose page's bytes the
+    /// decompressed cache holds under `cache_key` if it holds them. A
+    /// dictionary built of a page that was asked for again takes the place
+    /// of the unpinned one.
+    pub(crate) fn insert_dictionary(
+        &mut self,
+        column: usize,
+        dictionary: SharedDictionary,
+        cache_key: Option<CacheKey>,
+    ) {
+        let column = &mut self.columns[column];
+        column.dictionary = Some(dictionary);
+        column.dictionary_page_key = cache_key;
+        column.unpinned_dictionary = None;
     }
 
     /// Keeps a data page of `column`, whose bytes the decompressed cache
@@ -281,7 +311,7 @@ impl RowGroupPages {
         }
         assert!(pages.pages[idx].is_none(), "a page arrives once");
         // A page that was let go of and asked for again is held again.
-        pages.let_go_pages.retain(|page| page.idx != idx);
+        pages.unpinned_pages.retain(|page| page.idx != idx);
         if content.is_dictionary_encoded() {
             pages.needs_dictionary = true;
         }
@@ -304,7 +334,9 @@ impl RowGroupPages {
         self.columns
             .iter()
             .map(|pages| {
-                if pages.needs_dictionary && pages.dictionary.is_none() {
+                let has_dictionary =
+                    pages.dictionary.is_some() || pages.unpinned_dictionary.is_some();
+                if pages.needs_dictionary && !has_dictionary {
                     0
                 } else {
                     pages.contiguous_rows
@@ -337,7 +369,9 @@ impl RowGroupPages {
     /// The pages that are forgotten are added to `finished_pages`, each as
     /// the column it is of and the key under which the decompressed cache
     /// holds it, for a reader that drops them from the caches: no range
-    /// will be cut of them again.
+    /// will be cut of them again. A dictionary's page is added with the
+    /// last range, or with the first if the dictionary copied its entries
+    /// out of the page.
     pub(crate) fn cut_rows(
         &mut self,
         rows: Range<u32>,
@@ -366,6 +400,20 @@ impl RowGroupPages {
                         *slot = None;
                     }
                 }
+                assert!(
+                    column.unpinned_dictionary.is_none(),
+                    "a range is cut once its dictionary is pinned"
+                );
+                let reads_through_dictionary_page = column
+                    .dictionary
+                    .as_ref()
+                    .is_some_and(|dictionary| dictionary.holds_page_bytes());
+                if (last_range || !reads_through_dictionary_page)
+                    && let Some(finished_pages) = finished_pages.as_deref_mut()
+                    && let Some(cache_key) = column.dictionary_page_key.take()
+                {
+                    finished_pages.push((column_idx, cache_key));
+                }
                 RangeColumn {
                     dictionary: column.dictionary.clone(),
                     pages,
@@ -389,14 +437,29 @@ impl RowGroupPages {
     /// [`take_back_page_bytes`](Self::take_back_page_bytes) has brought the
     /// pages back, no range is cut.
     ///
+    /// A dictionary that reads through the bytes of its page, which the
+    /// cache holds too, is kept without them: its entries are places in
+    /// those bytes, and stay right for as long as the bytes come back cut
+    /// into buffers at the same places.
+    ///
     /// A reader does this when the rows it cuts next are long in being
     /// asked for: the cache may then give the pages' memory to something
     /// else, and keeps them for as long as nothing else needs it.
     pub(crate) fn let_go_of_page_bytes(&mut self) {
         for column in &mut self.columns {
+            if let Some(dictionary) = &column.dictionary
+                && column.dictionary_page_key.is_some()
+                && dictionary.holds_page_bytes()
+            {
+                column.unpinned_dictionary = Some(UnpinnedDictionary {
+                    dictionary: dictionary.unpin_page_bytes(),
+                    is_asked_for_again: false,
+                });
+                column.dictionary = None;
+            }
             let ColumnPages {
                 pages,
-                let_go_pages,
+                unpinned_pages,
                 ..
             } = column;
             for slot in pages {
@@ -413,7 +476,7 @@ impl RowGroupPages {
                 if data_page.filter_mask.is_some() {
                     continue;
                 }
-                let_go_pages.push(LetGoPage {
+                unpinned_pages.push(UnpinnedPage {
                     idx: page.idx,
                     first_row: page.first_row,
                     rows: page.rows,
@@ -434,18 +497,38 @@ impl RowGroupPages {
     /// and arrives like any page. Once it is asked for, it is not looked
     /// for in the cache again: its bytes are on their way, and the cache
     /// may hold them before they have arrived.
+    ///
+    /// An unpinned dictionary reads through the bytes of its page again.
+    /// One whose bytes were not found, or were found cut into buffers at
+    /// other places, stays unpinned until its page is asked for again and
+    /// the dictionary is built of it anew.
     pub(crate) fn take_back_page_bytes(
         &mut self,
         mut find_bytes: impl FnMut(&CacheKey) -> Option<Vec<Bytes>>,
     ) -> bool {
         let mut is_every_page_back = true;
         for column in &mut self.columns {
+            if let Some(unpinned) = &column.unpinned_dictionary {
+                let cache_key = column.dictionary_page_key.as_ref();
+                let cache_key = cache_key.expect("an unpinned dictionary keeps its page's key");
+                let pinned = (!unpinned.is_asked_for_again)
+                    .then(|| find_bytes(cache_key))
+                    .flatten()
+                    .and_then(|data| unpinned.dictionary.pin_page_bytes(data));
+                match pinned {
+                    Some(dictionary) => {
+                        column.dictionary = Some(dictionary);
+                        column.unpinned_dictionary = None;
+                    }
+                    None => is_every_page_back = false,
+                }
+            }
             let ColumnPages {
                 pages,
-                let_go_pages,
+                unpinned_pages,
                 ..
             } = column;
-            let_go_pages.retain(|page| {
+            unpinned_pages.retain(|page| {
                 if page.is_asked_for_again {
                     is_every_page_back = false;
                     return true;
@@ -471,7 +554,8 @@ impl RowGroupPages {
         is_every_page_back
     }
 
-    /// The pages let go of that were not asked for again, each as the
+    /// The pages let go of that were not asked for again, and the pages of
+    /// the dictionaries that are unpinned still, each as the
     /// stretch of its chunk to ask for, with `worker` as the worker its
     /// bytes are sent to. They count as asked for from here on. The caller
     /// asks for them when [`take_back_page_bytes`](Self::take_back_page_bytes)
@@ -479,7 +563,24 @@ impl RowGroupPages {
     pub(crate) fn list_stretches_to_ask_for(&mut self, worker: usize) -> Vec<PageStretch> {
         let mut page_stretches = Vec::new();
         for (leaf, column) in self.columns.iter_mut().enumerate() {
-            let pages_to_ask_for = column.let_go_pages.iter_mut();
+            if let Some(unpinned) = &mut column.unpinned_dictionary
+                && !unpinned.is_asked_for_again
+            {
+                let cache_key = column.dictionary_page_key.as_ref();
+                let cache_key = cache_key.expect("an unpinned dictionary keeps its page's key");
+                unpinned.is_asked_for_again = true;
+                // A dictionary page comes before the chunk's data pages and
+                // holds no row.
+                page_stretches.push(PageStretch {
+                    leaf,
+                    file_offset: cache_key.offset,
+                    len: cache_key.span,
+                    first_page_idx: 0,
+                    first_row: 0,
+                    worker,
+                });
+            }
+            let pages_to_ask_for = column.unpinned_pages.iter_mut();
             for page in pages_to_ask_for.filter(|page| !page.is_asked_for_again) {
                 page.is_asked_for_again = true;
                 page_stretches.push(PageStretch {
@@ -505,6 +606,7 @@ impl RowGroupPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reading::decoding::leaf_decoders::LeafDictionary;
     use crate::reading::decoding::tests::{i32_schema, make_test_table};
     use crate::thrift::general::Encoding;
     use crate::thrift::headers::PageHeader;
@@ -529,6 +631,98 @@ mod tests {
             data: Vec::new(),
             filter_mask: None,
         })
+    }
+
+    /// A dictionary whose entries are places in a page held in one buffer.
+    struct PageBackedDictionary;
+
+    impl LeafDictionary for PageBackedDictionary {
+        fn holds_page_bytes(&self) -> bool {
+            true
+        }
+
+        fn unpin_page_bytes(&self) -> SharedDictionary {
+            Arc::new(PageBackedDictionary)
+        }
+
+        fn pin_page_bytes(&self, data: Vec<Bytes>) -> Option<SharedDictionary> {
+            (data.len() == 1).then(|| Arc::new(PageBackedDictionary) as SharedDictionary)
+        }
+    }
+
+    /// A dictionary whose entries are copies.
+    struct CopiedDictionary;
+
+    impl LeafDictionary for CopiedDictionary {
+        fn holds_page_bytes(&self) -> bool {
+            false
+        }
+
+        fn unpin_page_bytes(&self) -> SharedDictionary {
+            unreachable!("only a dictionary that holds its page's bytes is unpinned")
+        }
+
+        fn pin_page_bytes(&self, _data: Vec<Bytes>) -> Option<SharedDictionary> {
+            unreachable!("only a dictionary that was unpinned is pinned again")
+        }
+    }
+
+    /// A dictionary encoded page of 1,000 rows of the one column of a
+    /// table, and its dictionary. The decompressed cache holds both: the
+    /// dictionary's page at byte 4 of the file, the data page at byte 7.
+    fn pages_of_one_cached_page_and_its_dictionary() -> RowGroupPages {
+        let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 1_000));
+        let file = pages.metadata().get_metadata().open_file.clone();
+        let dictionary_page_key = CacheKey::new(file.clone(), 4, 3);
+        pages.insert_dictionary(0, Arc::new(PageBackedDictionary), Some(dictionary_page_key));
+        let page = encoded_page(1_000, Encoding::RLE_DICTIONARY);
+        pages.insert_page(0, 0, 0, 1_000, page, Some(CacheKey::new(file, 7, 9)));
+        pages
+    }
+
+    #[test]
+    fn a_dictionary_unpinned_with_its_pages_is_read_through_again_once_its_bytes_are_back() {
+        let mut pages = pages_of_one_cached_page_and_its_dictionary();
+
+        pages.let_go_of_page_bytes();
+        let is_every_page_back = pages.take_back_page_bytes(|_| Some(vec![Bytes::new()]));
+        let range = pages.cut_range(0);
+
+        assert!(is_every_page_back);
+        assert!(range.column(0).dictionary.is_some());
+    }
+
+    #[test]
+    fn a_dictionary_whose_page_comes_back_cut_otherwise_is_asked_for_again() {
+        let mut pages = pages_of_one_cached_page_and_its_dictionary();
+
+        pages.let_go_of_page_bytes();
+        let cut_in_two = || Some(vec![Bytes::new(), Bytes::new()]);
+        let is_every_page_back = pages.take_back_page_bytes(|_| cut_in_two());
+        let stretches = pages.list_stretches_to_ask_for(3);
+
+        let asked_for_at: Vec<usize> = stretches.iter().map(|page| page.file_offset).collect();
+        assert!(!is_every_page_back);
+        assert_eq!(asked_for_at, [4]);
+    }
+
+    #[test]
+    fn the_page_of_a_dictionary_that_copied_its_entries_is_finished_with_the_first_range() {
+        let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 40_000));
+        let file = pages.metadata().get_metadata().open_file.clone();
+        let dictionary_page_key = CacheKey::new(file, 4, 3);
+        pages.insert_dictionary(
+            0,
+            Arc::new(CopiedDictionary),
+            Some(dictionary_page_key.clone()),
+        );
+        let page = encoded_page(40_000, Encoding::RLE_DICTIONARY);
+        pages.insert_page(0, 0, 0, 40_000, page, None);
+        let mut finished_pages = Vec::new();
+
+        pages.cut_rows(0..1_000, Some(&mut finished_pages));
+
+        assert_eq!(finished_pages, [(0, dictionary_page_key)]);
     }
 
     /// A page of 40,000 rows of the one column of a table, which the
@@ -644,7 +838,7 @@ mod tests {
         pages.insert_page(1, 0, 0, 1_000, data_page(1_000), None);
 
         let before = pages.ready_ranges();
-        pages.insert_dictionary(0, Arc::new(0u8));
+        pages.insert_dictionary(0, Arc::new(CopiedDictionary), None);
         let after = pages.ready_ranges();
 
         assert_eq!((before, after), (0, 1));

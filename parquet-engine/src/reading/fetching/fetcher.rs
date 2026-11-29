@@ -40,7 +40,7 @@
 //! the fetcher, still counted against the budget, and is sent on once no
 //! in-memory row group is left, so what is in memory is worked on first.
 
-use crate::types::metadata::QueryRowGroupMetadata;
+use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use dispatch::Receiver;
@@ -105,7 +105,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
     /// projected size, or the size of the stretch of pages it asks for
     /// again.
     fn compute_projected_bytes(&self, row_group: &QueryRowGroupMetadata) -> usize {
-        if let Some(page_stretch) = row_group.page_stretch() {
+        if let RowSelection::PageStretch(page_stretch) = row_group.selection() {
             return page_stretch.len;
         }
         let projected_bytes: i64 = row_group

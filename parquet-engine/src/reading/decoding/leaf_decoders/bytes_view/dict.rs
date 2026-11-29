@@ -3,8 +3,14 @@
 //!
 //! The dictionary page contains plain-encoded (length-prefixed) strings.
 //! [`DictFactory`] walks those strings — handling cross-buffer boundaries —
-//! and builds a `Vec<u128>` of Arrow views so that each RLE index can be
+//! and builds a list of Arrow views so that each RLE index can be
 //! resolved to a view in O(1).
+//!
+//! A view of an entry longer than a view can hold is a buffer of the page
+//! and a place in it, so the dictionary holds the page's bytes. A holder
+//! that keeps the dictionary long between two uses can keep the views
+//! without the bytes (see [`Dict::unpin_page_bytes`]): they stay right for
+//! as long as the bytes come back cut into buffers at the same places.
 
 use crate::reading::decoding::leaf_decoders::bytes_view::plain_page_decoder::{
     WALK_PREFETCH_BYTES, prefetch_line, read_u32_le_at, view_at,
@@ -115,9 +121,12 @@ impl DictFactory {
             }
         }
 
+        let straddling_entries = self.buffers.split_off(self.data.len());
         ViewDict {
-            data: self.buffers,
-            views: self.views,
+            page_buffer_lengths: self.data.iter().map(Bytes::len).collect(),
+            page_buffers: self.buffers,
+            straddling_entries,
+            views: ScalarBuffer::from(self.views),
             phantom: PhantomData,
         }
     }
@@ -125,14 +134,21 @@ impl DictFactory {
 
 /// Pre-parsed byte-array dictionary for O(1) view lookups by RLE index.
 ///
-/// `views[i]` is the 128-bit Arrow view for dictionary entry `i`. `data`
-/// holds the backing blocks referenced by non-inline views. `V` names the
+/// `views[i]` is the 128-bit Arrow view for dictionary entry `i`. A view
+/// that is not inline names one of the dictionary's blocks by its place:
+/// the page's buffers first, then the straddling entries. `V` names the
 /// flavour of [`ViewBuilder`] the entries feed into (string or binary).
 pub struct ViewDict<V: ByteViewType> {
-    /// Backing data blocks (original page buffers + any cross-boundary copies).
-    data: Vec<Buffer>,
+    /// The buffers of the dictionary's page. None while the dictionary is
+    /// unpinned.
+    page_buffers: Vec<Buffer>,
+    /// How long each buffer of the page was when the views were built.
+    page_buffer_lengths: Vec<usize>,
+    /// A copy of each entry that lay across two of the page's buffers, in
+    /// a buffer of its own.
+    straddling_entries: Vec<Buffer>,
     /// One 128-bit view per dictionary entry.
-    views: Vec<u128>,
+    views: ScalarBuffer<u128>,
     phantom: PhantomData<fn() -> V>,
 }
 
@@ -142,12 +158,23 @@ impl<V: ByteViewType> ViewDict<V> {
         self.views[idx]
     }
 
+    /// The blocks the views name, in the order of the places they name
+    /// them by.
+    fn list_blocks(&self) -> impl Iterator<Item = &Buffer> {
+        assert_eq!(
+            self.page_buffers.len(),
+            self.page_buffer_lengths.len(),
+            "an unpinned dictionary is not read through"
+        );
+        self.page_buffers.iter().chain(&self.straddling_entries)
+    }
+
     /// The dictionary's entries as an Arrow array, so entry bytes can be
     /// read through Arrow's own view decoding.
     fn as_arrow_array(&self) -> GenericByteViewArray<V> {
         GenericByteViewArray::<V>::new(
-            ScalarBuffer::from(self.views.clone()),
-            self.data.clone(),
+            self.views.clone(),
+            self.list_blocks().cloned().collect(),
             None,
         )
     }
@@ -163,7 +190,8 @@ impl<V: ByteViewType> ViewDict<V> {
         } else {
             let block_id = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
             let offset = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-            String::from_utf8(self.data[block_id][offset..offset + len].to_vec()).unwrap()
+            let block = self.list_blocks().nth(block_id).unwrap();
+            String::from_utf8(block[offset..offset + len].to_vec()).unwrap()
         }
     }
 }
@@ -196,11 +224,39 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
     }
 
     fn register_onto(&self, builder: &mut Self::Builder) {
-        for (i, buffer) in self.data.iter().enumerate() {
+        for (i, buffer) in self.list_blocks().enumerate() {
             if builder.append_block(buffer.clone()) != i as u32 {
                 panic!("Unexpected id");
             }
         }
+    }
+
+    fn holds_page_bytes(&self) -> bool {
+        true
+    }
+
+    fn unpin_page_bytes(&self) -> Self {
+        Self {
+            page_buffers: Vec::new(),
+            page_buffer_lengths: self.page_buffer_lengths.clone(),
+            straddling_entries: self.straddling_entries.clone(),
+            views: self.views.clone(),
+            phantom: PhantomData,
+        }
+    }
+
+    fn pin_page_bytes(&self, data: Vec<Bytes>) -> Option<Self> {
+        let is_cut_alike = data
+            .iter()
+            .map(Bytes::len)
+            .eq(self.page_buffer_lengths.iter().copied());
+        is_cut_alike.then(|| Self {
+            page_buffers: data.into_iter().map(Buffer::from).collect(),
+            page_buffer_lengths: self.page_buffer_lengths.clone(),
+            straddling_entries: self.straddling_entries.clone(),
+            views: self.views.clone(),
+            phantom: PhantomData,
+        })
     }
 
     fn filter_record_batch_by_const(
@@ -249,7 +305,7 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
     }
 }
 
-// Views are `Vec<u128>`-backed either way (unlike a fixed-width dictionary,
+// The views are one list either way (unlike a fixed-width dictionary,
 // the view count doesn't shrink with the page's byte size, so one contiguous
 // buffer doesn't bound them); the split only decides what `DictFactory` has
 // to handle. A single buffer can't straddle, so entries parse on the fast
@@ -279,6 +335,31 @@ mod tests {
             data.extend_from_slice(s.as_bytes());
         }
         data
+    }
+
+    #[test]
+    fn an_unpinned_dictionary_reads_the_same_entries_once_its_bytes_are_back() {
+        let strings = ["an entry too long for a view", "another entry of that kind"];
+        let data = vec![Bytes::from(encode_plain(&strings))];
+        let dict = decode_entries(data.clone(), 2);
+
+        let pinned_again = dict.unpin_page_bytes().pin_page_bytes(data).unwrap();
+
+        assert_eq!(pinned_again.get_str(1), "another entry of that kind");
+    }
+
+    #[test]
+    fn an_unpinned_dictionary_is_not_pinned_over_bytes_cut_at_another_place() {
+        let bytes = encode_plain(&["an entry too long for a view", "another entry of that kind"]);
+        let dict = decode_entries(vec![Bytes::from(bytes.clone())], 2);
+        let cut_in_two = vec![
+            Bytes::copy_from_slice(&bytes[..10]),
+            Bytes::copy_from_slice(&bytes[10..]),
+        ];
+
+        let pinned_again = dict.unpin_page_bytes().pin_page_bytes(cut_in_two);
+
+        assert!(pinned_again.is_none());
     }
 
     fn decode_entries(data: Vec<Bytes>, num_entries: usize) -> ViewDict<StringViewType> {

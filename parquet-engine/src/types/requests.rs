@@ -2,7 +2,7 @@ use crate::thrift::general::CompressionCodec;
 use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
 use crate::types::leaves::projected_leaves;
-use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
+use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use bytes::Bytes;
 use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadResponse};
@@ -87,7 +87,6 @@ impl RowGroupRequest {
         let fields = metadata_handle.get_metadata().schema.fields();
         let leaves = projected_leaves(fields, &metadata_handle, &projection);
 
-        let page_stretch = metadata_handle.page_stretch();
         let planned = leaves
             .iter()
             .enumerate()
@@ -96,10 +95,12 @@ impl RowGroupRequest {
                 if meta.absent {
                     return ColumnReference::Absent;
                 }
-                let (offset, len) = match page_stretch {
-                    Some(stretch) if stretch.leaf == position => (stretch.file_offset, stretch.len),
-                    Some(_) => return ColumnReference::NotAskedFor,
-                    None => (
+                let (offset, len) = match metadata_handle.selection() {
+                    RowSelection::PageStretch(stretch) if stretch.leaf == position => {
+                        (stretch.file_offset, stretch.len)
+                    }
+                    RowSelection::PageStretch(_) => return ColumnReference::NotAskedFor,
+                    RowSelection::All | RowSelection::Indices(_) => (
                         meta.dictionary_page_offset.unwrap_or(meta.data_page_offset) as usize,
                         meta.total_compressed_size as usize,
                     ),
@@ -200,9 +201,9 @@ impl RowGroupRequest {
         response: Option<ReadResponse>,
         read_ahead_charge: Option<ReadAheadCharge>,
     ) -> RowGroupBuffer {
-        let worker_id = match self.metadata.page_stretch() {
-            Some(page_stretch) => page_stretch.worker,
-            None => dispatch::worker::WORKER_IDX.get(),
+        let worker_id = match self.metadata.selection() {
+            RowSelection::PageStretch(page_stretch) => page_stretch.worker,
+            RowSelection::All | RowSelection::Indices(_) => dispatch::worker::WORKER_IDX.get(),
         };
         let mut resolved = response
             .map(|response| response.into_locations())

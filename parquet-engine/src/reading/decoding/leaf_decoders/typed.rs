@@ -13,7 +13,7 @@
 //! Concrete column decoders (e.g. `PrimitiveLeafDecoder`, `BytesViewDecoder`)
 //! are type aliases over `TypedLeafDecoder` with the appropriate leaf type.
 
-use super::{BuiltDictionary, SharedDictionary};
+use super::{BuiltDictionary, LeafDictionary, SharedDictionary};
 use crate::reading::decoding::leaf_decoders::levels::decode_def_levels;
 use crate::reading::decoding::leaf_decoders::rle::RleDecoder;
 use crate::reading::decoding::leaf_decoders::{
@@ -257,6 +257,36 @@ impl<DC: DictFromBytes, DS: DictFromVecBytes> DictStorage<DC, DS> {
     }
 }
 
+impl<DC: DictFromBytes, DS: DictFromVecBytes> LeafDictionary for DictStorage<DC, DS> {
+    fn holds_page_bytes(&self) -> bool {
+        match self {
+            Self::Contiguous(dictionary) => dictionary.holds_page_bytes(),
+            Self::Scattered(dictionary) => dictionary.holds_page_bytes(),
+        }
+    }
+
+    fn unpin_page_bytes(&self) -> SharedDictionary {
+        match self {
+            Self::Contiguous(dictionary) => {
+                Arc::new(Self::Contiguous(dictionary.unpin_page_bytes()))
+            }
+            Self::Scattered(dictionary) => Arc::new(Self::Scattered(dictionary.unpin_page_bytes())),
+        }
+    }
+
+    fn pin_page_bytes(&self, data: Vec<Bytes>) -> Option<SharedDictionary> {
+        let pinned: SharedDictionary = match self {
+            Self::Contiguous(dictionary) => {
+                Arc::new(Self::Contiguous(dictionary.pin_page_bytes(data)?))
+            }
+            Self::Scattered(dictionary) => {
+                Arc::new(Self::Scattered(dictionary.pin_page_bytes(data)?))
+            }
+        };
+        Some(pinned)
+    }
+}
+
 /// Generic column decoder over a [`LeafType`].
 ///
 /// Accumulates [`DecompressedPage`]s and decodes them into Arrow arrays on
@@ -472,6 +502,7 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
     /// Every reader of a leaf decodes it with the same decoder type, so the
     /// dictionary downcasts to this one's storage.
     fn adopt_dictionary(&mut self, dictionary: SharedDictionary) {
+        let dictionary: Arc<dyn std::any::Any + Send + Sync> = dictionary;
         let dictionary = dictionary
             .downcast::<DictStorage<L::ContiguousDict, L::ScatteredDict>>()
             .unwrap_or_else(|_| panic!("a shared dictionary is adopted by its own decoder type"));
@@ -487,11 +518,13 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
     /// The page being read is the only one that holds bytes once the rows
     /// asked for are read: every page handed over held some of them. Its
     /// definition levels were decoded when it was opened, so only its
-    /// values' decoder reads the bytes.
+    /// values' decoder reads the bytes. The dictionary may hold the bytes
+    /// of its page, and comes again with the next rows.
     fn let_go_of_page_bytes(&mut self) {
         if let Some(read_page) = &mut self.read_page {
             read_page.decoder.let_go_of_page_bytes();
         }
+        self.dict = None;
     }
 
     fn take_back_page_bytes(&mut self, data: Vec<Bytes>) {

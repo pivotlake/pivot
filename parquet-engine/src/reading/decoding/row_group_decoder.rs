@@ -254,7 +254,13 @@ impl RowGroupDecoder {
         self.next_row = rows.start as usize;
         self.end_row = rows.end as usize;
         for leaf in 0..self.leaf_decoders.len() {
-            let pages = &range.column(leaf).pages;
+            let column = range.column(leaf);
+            let pages = &column.pages;
+            if self.has_let_go_of_pages
+                && let Some(dictionary) = &column.dictionary
+            {
+                self.leaf_decoders[leaf].adopt_dictionary(dictionary.clone());
+            }
             if !continues {
                 let first = pages
                     .first()
@@ -286,9 +292,10 @@ impl RowGroupDecoder {
         Ok(())
     }
 
-    /// Lets go of the bytes of the pages the leaf decoders are in, between
-    /// two ranges. Each keeps its place, and the next range that continues
-    /// this one brings the pages back.
+    /// Lets go of the bytes of the pages the leaf decoders are in, and of
+    /// their dictionaries, between two ranges. Each keeps its place, and
+    /// the next range brings the dictionaries, and the pages if it
+    /// continues this one.
     pub fn let_go_of_page_bytes(&mut self) {
         assert!(self.range.is_none(), "pages are let go of between ranges");
         for leaf_decoder in &mut self.leaf_decoders {
@@ -320,7 +327,9 @@ impl RowGroupDecoder {
         let data = match &page.content {
             PageContent::Data(data) => {
                 let filter_mask = match self.metadata.selection() {
-                    RowSelection::All if page.first_row < rows.start => {
+                    RowSelection::All | RowSelection::PageStretch(_)
+                        if page.first_row < rows.start =>
+                    {
                         let span = page.row_span();
                         Some(FilterMask::for_row_range(
                             span.start,
@@ -328,7 +337,7 @@ impl RowGroupDecoder {
                             &(rows.start..span.end),
                         ))
                     }
-                    RowSelection::All => None,
+                    RowSelection::All | RowSelection::PageStretch(_) => None,
                     RowSelection::Indices(_) => data.filter_mask.clone(),
                 };
                 DecompressedPageType::Data(DataPage {
@@ -359,7 +368,7 @@ impl RowGroupDecoder {
     fn live_rows_of(&self, rows: &Range<u32>) -> Option<BooleanBuffer> {
         let metadata = self.metadata.get_metadata();
         if metadata.deleted_rows.is_none()
-            || !matches!(self.metadata.selection(), RowSelection::All)
+            || matches!(self.metadata.selection(), RowSelection::Indices(_))
             || metadata.count_deleted_in(rows.clone()) == 0
         {
             return None;

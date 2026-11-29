@@ -86,7 +86,33 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Every decoder of a leaf decodes it with the same decoder type, so the
 /// decoder that adopts a dictionary downcasts it to its own dictionary
 /// type; a mismatch is a bug, not a runtime condition.
-pub type SharedDictionary = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+pub type SharedDictionary = std::sync::Arc<dyn LeafDictionary>;
+
+/// What a holder of a built dictionary can do with it without knowing its
+/// type.
+///
+/// A dictionary of strings does not copy its entries: each is a place in
+/// the bytes of the dictionary's page, so the dictionary holds those bytes
+/// for as long as it lives. A holder that keeps a dictionary long between
+/// two uses, and whose page the decompressed cache holds too, can keep the
+/// entries without the bytes meanwhile and leave the bytes to the cache.
+pub trait LeafDictionary: std::any::Any + Send + Sync {
+    /// Whether the dictionary's entries are places in the bytes of its
+    /// page. A dictionary whose entries are copies holds none of them.
+    fn holds_page_bytes(&self) -> bool;
+
+    /// The same entries, holding none of the bytes of the page. Nothing
+    /// reads through the dictionary this returns. Only asked of a
+    /// dictionary that holds its page's bytes.
+    fn unpin_page_bytes(&self) -> SharedDictionary;
+
+    /// The dictionary this unpinned one was, reading through `data`: the
+    /// bytes of its page as they are held now. `None` when `data` is cut
+    /// into buffers at other places than the bytes the entries were built
+    /// over. An entry is a buffer and a place in it, so the dictionary
+    /// then has to be built from its page again.
+    fn pin_page_bytes(&self, data: Vec<Bytes>) -> Option<SharedDictionary>;
+}
 
 /// What building a leaf's dictionary from its page found.
 pub enum BuiltDictionary {
@@ -132,10 +158,11 @@ pub trait LeafDecoder {
     fn restart_at_page(&mut self, page_idx: usize);
 
     /// Lets go of the bytes of the page being read and keeps the place in
-    /// them, so that the decoder holds no page while it waits for its
-    /// next rows. It reads again once
+    /// them, and lets go of the dictionary, so that the decoder holds no
+    /// page while it waits for its next rows. It reads again once
     /// [`take_back_page_bytes`](Self::take_back_page_bytes) has given the
-    /// bytes back.
+    /// bytes back and [`adopt_dictionary`](Self::adopt_dictionary) the
+    /// dictionary.
     fn let_go_of_page_bytes(&mut self);
 
     /// Takes back, as `data`, the bytes of the page being read: the bytes
@@ -323,6 +350,28 @@ pub trait Dict: Send + Sync + 'static {
     /// Registers dictionary buffers onto the builder (e.g. for StringView
     /// block tracking). No-op by default.
     fn register_onto(&self, _builder: &mut Self::Builder) {}
+
+    /// See [`LeafDictionary::holds_page_bytes`]. A dictionary copies its
+    /// entries unless it says otherwise.
+    fn holds_page_bytes(&self) -> bool {
+        false
+    }
+
+    /// See [`LeafDictionary::unpin_page_bytes`].
+    fn unpin_page_bytes(&self) -> Self
+    where
+        Self: Sized,
+    {
+        unreachable!("only a dictionary that holds its page's bytes is unpinned")
+    }
+
+    /// See [`LeafDictionary::pin_page_bytes`].
+    fn pin_page_bytes(&self, _data: Vec<Bytes>) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        unreachable!("only a dictionary that was unpinned is pinned again")
+    }
 
     /// Drops rows of `batch` whose value in `column` cannot equal `needle`,
     /// or returns the batch untouched when the dictionary cannot decide that

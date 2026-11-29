@@ -23,17 +23,15 @@ use dispatch::{BuildContext, Built, BuiltUnary, Sender, Unary, UnaryFactory, Una
 use dispatch::{OperatorIO, SharedWorkQueueSender, WorkStatus};
 
 use super::gated_reads::GatedReads;
-use crate::CompressedPage;
-use crate::types::metadata::{PageStretch, QueryRowGroupMetadata};
+use crate::types::metadata::{PageStretch, QueryRowGroupMetadata, RowSelection};
 use crate::writing::compacting::memory_budget::MemoryBudget;
+use crate::{CompressedPage, ParquetTable};
 
 /// A page whose rows are not released, and whose bytes the gate let go of:
 /// what asks for it again. Pages are ordered so that the one whose first
 /// row comes first in its row group is the greatest: it is the next one to
 /// be released.
 struct WaitingPage {
-    /// The read the page is of.
-    row_group: QueryRowGroupMetadata,
     /// The stretch of its chunk the page is.
     page_stretch: PageStretch,
 }
@@ -67,6 +65,8 @@ impl Ord for WaitingPage {
 /// Every worker has one, which takes the pages that reached that worker and
 /// passes them on to that worker's queue of pages to decompress.
 pub(crate) struct DecompressGate {
+    /// The table whose files are read.
+    table: Arc<ParquetTable>,
     gated_reads: Arc<GatedReads>,
     memory_budget: Arc<MemoryBudget>,
     /// Puts a request for a page to read again into the queue every
@@ -83,6 +83,7 @@ impl DecompressGate {
     /// One gate per worker, each with its sender of `page_request_senders`
     /// into the queue the fetchers take their requests from.
     pub(crate) fn create_for_workers(
+        table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         page_request_senders: Vec<SharedWorkQueueSender<QueryRowGroupMetadata>>,
@@ -91,6 +92,7 @@ impl DecompressGate {
             .into_iter()
             .enumerate()
             .map(|(worker, page_request_sender)| Self {
+                table: table.clone(),
                 gated_reads: gated_reads.clone(),
                 memory_budget: memory_budget.clone(),
                 page_request_sender,
@@ -115,7 +117,7 @@ impl DecompressGate {
         self.memory_budget
             .add(page.header.uncompressed_page_size as usize);
         self.memory_budget.subtract(page.span);
-        if page.row_group.page_stretch().is_none() {
+        if !matches!(page.row_group.selection(), RowSelection::PageStretch(_)) {
             self.gated_reads.record_page_let_through(page.span);
         }
         sender.send(page)?;
@@ -138,21 +140,24 @@ impl DecompressGate {
         self.waiting_pages
             .entry(read)
             .or_default()
-            .push(WaitingPage {
-                row_group: page.row_group,
-                page_stretch,
-            });
+            .push(WaitingPage { page_stretch });
     }
 
-    /// Ask the fetchers for `page` again, now that a row of it is released.
-    /// Its compressed size is counted as held again, as a chunk's is when
-    /// it is requested, and the compacter is told that the page no longer
-    /// waits.
-    fn ask_for_page_again(&mut self, page: WaitingPage) -> UnaryResult<()> {
+    /// Ask the fetchers for `page`, a page of `read`, again, now that a row
+    /// of it is released. Its compressed size is counted as held again, as
+    /// a chunk's is when it is requested, and the compacter is told that
+    /// the page no longer waits.
+    fn ask_for_page_again(&mut self, read: usize, page: WaitingPage) -> UnaryResult<()> {
         self.memory_budget.add(page.page_stretch.len);
         self.gated_reads
             .record_page_let_through(page.page_stretch.len);
-        let page_request = page.row_group.ask_for_page_stretch(page.page_stretch);
+        let (row_group, column) = self.gated_reads.find_row_group_and_column(read);
+        let page_request = QueryRowGroupMetadata::new_of_column(
+            &self.table,
+            row_group,
+            column,
+            RowSelection::PageStretch(Arc::new(page.page_stretch)),
+        );
         self.page_request_sender.send(page_request)?;
         Ok(())
     }
@@ -175,7 +180,7 @@ impl DecompressGate {
         }
         let has_released_pages = !released_pages.is_empty();
         for page in released_pages {
-            self.ask_for_page_again(page)?;
+            self.ask_for_page_again(read, page)?;
         }
         Ok(has_released_pages)
     }

@@ -255,6 +255,7 @@ pub(super) fn read_in_merge_order_spec(
         .chain(
             stealable::<CompressedPage>(topology).into_iter().collect(),
             DecompressGate::create_for_workers(
+                &table,
                 &gated_reads,
                 &memory_budget,
                 gate_page_request_senders,
@@ -277,6 +278,7 @@ pub(super) fn read_in_merge_order_spec(
                 .into_iter()
                 .collect(),
             ReleasedRowsCutterFactory::create_for_workers(
+                &table,
                 &gated_reads,
                 &memory_budget,
                 create_worker_allocators(),

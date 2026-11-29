@@ -19,6 +19,14 @@
 //! cache evicted is asked for again from the fetchers, by the stretch of
 //! its chunk it lies in, and arrives here like any page.
 //!
+//! A dictionary of strings is places in the bytes of its page, and a read
+//! needs it for as long as it has rows to cut. The cutter keeps those
+//! places and not the bytes: it takes the page back from the cache with
+//! the read's data pages. The places stay right while the page comes back
+//! cut into buffers as it was. A page that comes back cut otherwise, or
+//! that the cache evicted, is asked for again, and the dictionary is built
+//! of it anew.
+//!
 //! What the compaction is finished with does not stay in the caches
 //! either: its input files are deleted when it is done, and bytes left at
 //! rest would take the place of bytes some query still wants. When the
@@ -41,13 +49,13 @@ use dispatch::{OperatorIO, SharedWorkQueueSender, UnaryResult, WorkStatus};
 use super::gated_reads::GatedReads;
 use super::page_memory_counter::CountedPageBytes;
 use crate::reading::RangeCutter;
-use crate::types::metadata::{QueryRowGroupMetadata, ReadKey};
-use crate::types::page::DecompressedPageType;
+use crate::types::metadata::{QueryRowGroupMetadata, ReadKey, RowSelection};
 use crate::writing::compacting::memory_budget::MemoryBudget;
-use crate::{DecodeRange, DecompressedPage, WorkerAllocator};
+use crate::{DecodeRange, DecompressedPage, ParquetTable, WorkerAllocator};
 
-/// A read that has rows still to cut.
-struct UncutRead {
+/// A column read whose pages have started to arrive and that has rows
+/// still to cut.
+struct OpenColumnRead {
     read_key: ReadKey,
     /// Every row of the read's row group before this one was cut.
     cut_rows_end: u32,
@@ -55,13 +63,16 @@ struct UncutRead {
 
 /// Builds the [`ReleasedRowsCutter`] of one worker.
 pub(crate) struct ReleasedRowsCutterFactory {
+    /// The table whose files are read.
+    table: Arc<ParquetTable>,
     gated_reads: Arc<GatedReads>,
     memory_budget: Arc<MemoryBudget>,
     /// Puts a request into the queue every worker's fetcher takes from.
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
-    /// The worker's allocator for the dictionaries built of its reads.
+    /// The worker's allocator for the dictionaries built of its reads,
+    /// those that copy their entries.
     allocator: Arc<WorkerAllocator>,
 }
 
@@ -70,6 +81,7 @@ impl ReleasedRowsCutterFactory {
     /// `allocators` and its sender of `page_request_senders` into the
     /// queue the fetchers take their requests from.
     pub(crate) fn create_for_workers(
+        table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         allocators: Vec<Arc<WorkerAllocator>>,
@@ -80,6 +92,7 @@ impl ReleasedRowsCutterFactory {
             .zip(page_request_senders)
             .enumerate()
             .map(|(worker, (allocator, page_request_sender))| Self {
+                table: table.clone(),
                 gated_reads: gated_reads.clone(),
                 memory_budget: memory_budget.clone(),
                 page_request_sender,
@@ -95,6 +108,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
 
     fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(ReleasedRowsCutter {
+            table: self.table,
             gated_reads: self.gated_reads,
             memory_budget: self.memory_budget,
             page_request_sender: self.page_request_sender,
@@ -107,10 +121,9 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
                 Projection::columns([]),
                 Arc::new(Vec::new()),
                 Arc::new(AtomicUsize::new(0)),
-                self.allocator.clone(),
+                self.allocator,
             ),
-            dictionary_allocator: self.allocator,
-            uncut_reads: HashMap::new(),
+            open_column_reads: HashMap::new(),
         })
     }
 }
@@ -120,6 +133,8 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
 ///
 /// Every worker has one, for the reads that worker fetched.
 pub(crate) struct ReleasedRowsCutter {
+    /// The table whose files are read.
+    table: Arc<ParquetTable>,
     gated_reads: Arc<GatedReads>,
     memory_budget: Arc<MemoryBudget>,
     /// Puts a request for pages to read again into the queue every
@@ -131,34 +146,11 @@ pub(crate) struct ReleasedRowsCutter {
     /// dictionaries. The ranges it would cut itself, of a fixed number of
     /// rows, are not used.
     collected_pages: RangeCutter,
-    /// The worker's allocator for dictionaries, which the dictionary pages
-    /// are copied into.
-    dictionary_allocator: Arc<WorkerAllocator>,
     /// The reads that have rows still to cut, by the number of the read.
-    uncut_reads: HashMap<usize, UncutRead>,
+    open_column_reads: HashMap<usize, OpenColumnRead>,
 }
 
 impl ReleasedRowsCutter {
-    /// Copy the bytes of a dictionary page, `buffers`, out of the
-    /// decompressed cache into the worker's memory for dictionaries, and
-    /// count the copy in the memory budget for as long as it is held.
-    ///
-    /// A string dictionary is built as views into its page, and lives as
-    /// long as its read. In the cache, the page lies in a block with the
-    /// pages of other reads, and would keep the whole block from being
-    /// evicted long after those pages were let go of. The caller drops
-    /// the page from the cache: nothing reads it there again.
-    fn copy_dictionary_page_out_of_cache(&self, buffers: &mut [Bytes]) {
-        for buffer in buffers.iter_mut().filter(|buffer| !buffer.is_empty()) {
-            let mut slab = self
-                .dictionary_allocator
-                .with(|allocator| allocator.get_slab_of_size(buffer.len(), false));
-            slab.as_mut_slice().copy_from_slice(buffer);
-            let memory = self.memory_budget.reserve(buffer.len());
-            *buffer = CountedPageBytes::wrap(Bytes::from_owner(slab.freeze()), memory);
-        }
-    }
-
     /// Drop from the compressed cache the bytes of the file of the row
     /// group of `metadata` up to the row group's end. Every column of the
     /// row group is cut through, and so is every row group before it:
@@ -210,18 +202,18 @@ impl ReleasedRowsCutter {
         read: usize,
         sender: &mut dyn Sender<DecodeRange>,
     ) -> UnaryResult<bool> {
-        let uncut = self
-            .uncut_reads
+        let open_read = self
+            .open_column_reads
             .get_mut(&read)
             .expect("rows are cut of a read that has rows still to cut");
         let released_rows_end = self.gated_reads.find_released_rows_end(read);
-        if released_rows_end <= uncut.cut_rows_end {
+        if released_rows_end <= open_read.cut_rows_end {
             return Ok(false);
         }
-        let pages = self.collected_pages.pages_of(uncut.read_key);
+        let pages = self.collected_pages.pages_of(open_read.read_key);
         let ready_rows_end = pages.count_ready_rows();
         let range_rows = self.gated_reads.find_range_rows(read);
-        let first_range_end = released_rows_end.min(uncut.cut_rows_end + range_rows);
+        let first_range_end = released_rows_end.min(open_read.cut_rows_end + range_rows);
         if ready_rows_end < first_range_end {
             return Ok(false);
         }
@@ -237,21 +229,27 @@ impl ReleasedRowsCutter {
         if !is_every_page_back {
             for page_stretch in pages.list_stretches_to_ask_for(self.worker) {
                 self.memory_budget.add(page_stretch.len);
-                let page_request = pages.metadata().ask_for_page_stretch(page_stretch);
+                let (row_group, column) = self.gated_reads.find_row_group_and_column(read);
+                let page_request = QueryRowGroupMetadata::new_of_column(
+                    &self.table,
+                    row_group,
+                    column,
+                    RowSelection::PageStretch(Arc::new(page_stretch)),
+                );
                 self.page_request_sender.send(page_request)?;
             }
             return Ok(false);
         }
         let mut has_cut = false;
         let mut finished_pages = Vec::new();
-        while uncut.cut_rows_end < released_rows_end {
-            let rows_end = released_rows_end.min(uncut.cut_rows_end + range_rows);
+        while open_read.cut_rows_end < released_rows_end {
+            let rows_end = released_rows_end.min(open_read.cut_rows_end + range_rows);
             if ready_rows_end < rows_end {
                 break;
             }
-            let rows = uncut.cut_rows_end..rows_end;
+            let rows = open_read.cut_rows_end..rows_end;
             sender.send(pages.cut_rows(rows, Some(&mut finished_pages)))?;
-            uncut.cut_rows_end = rows_end;
+            open_read.cut_rows_end = rows_end;
             has_cut = true;
         }
         let page_caches = memory_ctx().page_caches();
@@ -263,15 +261,15 @@ impl ReleasedRowsCutter {
                 cache_key.offset + cache_key.span,
             );
         }
-        if uncut.cut_rows_end == pages.metadata().num_rows() as u32 {
-            let read_key = uncut.read_key;
+        if open_read.cut_rows_end == pages.metadata().num_rows() as u32 {
+            let read_key = open_read.read_key;
             let metadata = pages.metadata().clone();
             self.collected_pages.close(read_key);
-            self.uncut_reads.remove(&read);
+            self.open_column_reads.remove(&read);
             if self.gated_reads.record_read_cut(read) {
                 Self::drop_row_group_from_compressed_cache(&metadata);
             }
-        } else if uncut.cut_rows_end == released_rows_end {
+        } else if open_read.cut_rows_end == released_rows_end {
             pages.let_go_of_page_bytes();
         }
         Ok(has_cut)
@@ -291,11 +289,11 @@ impl ReleasedRowsCutter {
         sender: &mut dyn Sender<DecodeRange>,
     ) -> UnaryResult<bool> {
         let waiting_cutters = &self.gated_reads.waiting_cutters;
-        if self.uncut_reads.is_empty() || waiting_cutters.is_registered(self.worker) {
+        if self.open_column_reads.is_empty() || waiting_cutters.is_registered(self.worker) {
             return Ok(false);
         }
         waiting_cutters.register(self.worker);
-        let reads: Vec<usize> = self.uncut_reads.keys().copied().collect();
+        let reads: Vec<usize> = self.open_column_reads.keys().copied().collect();
         let mut has_cut = false;
         for read in reads {
             has_cut |= self.cut_released_rows(read, sender)?;
@@ -314,27 +312,22 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
     /// at every read: the compacter may have released rows of any of them.
     fn consume(
         &mut self,
-        mut page: DecompressedPage,
+        page: DecompressedPage,
         sender: &mut dyn Sender<DecodeRange>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let read = self
             .gated_reads
             .find_read_index(&page.query_row_group_metadata);
-        if let DecompressedPageType::Dict { data, .. } = &mut page.data {
-            self.copy_dictionary_page_out_of_cache(data);
-            if let Some(cache_key) = &page.cache_key {
-                let decompressed_cache = &memory_ctx().page_caches().decompressed;
-                decompressed_cache.drop_entry(cache_key);
-            }
-        }
         let Some(read_key) = self.collected_pages.collect_page(page)? else {
             return Ok(());
         };
-        self.uncut_reads.entry(read).or_insert(UncutRead {
-            read_key,
-            cut_rows_end: 0,
-        });
+        self.open_column_reads
+            .entry(read)
+            .or_insert(OpenColumnRead {
+                read_key,
+                cut_rows_end: 0,
+            });
         if self.gated_reads.waiting_cutters.is_registered(self.worker) {
             self.cut_released_rows(read, sender)?;
         } else {
@@ -364,6 +357,6 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
 
     /// Rows that are not cut are still to go on.
     fn has_pending_work(&self) -> bool {
-        !self.uncut_reads.is_empty()
+        !self.open_column_reads.is_empty()
     }
 }

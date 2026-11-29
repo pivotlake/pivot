@@ -11,7 +11,7 @@ use std::sync::Arc;
 use dispatch::ChannelInputSender;
 
 use crate::ParquetTable;
-use crate::types::metadata::QueryRowGroupMetadata;
+use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::writing::compacting::read::pipeline::gated_reads::GatedReads;
 
@@ -69,7 +69,8 @@ impl ReadRequests {
     ) {
         self.requested_compressed_bytes += compressed_bytes;
         self.memory_budget.add(compressed_bytes);
-        let request = QueryRowGroupMetadata::new_of_column(&self.table, row_group, column);
+        let request =
+            QueryRowGroupMetadata::new_of_column(&self.table, row_group, column, RowSelection::All);
         self.request_sender
             .try_send(request)
             .unwrap_or_else(|_| panic!("the request queue has room for every read"));

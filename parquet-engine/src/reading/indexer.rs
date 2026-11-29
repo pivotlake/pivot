@@ -102,7 +102,7 @@ impl ColumnPageBuilder {
             .then(|| {
                 let page_end = row_offset + header.data_page_num_values() as u32;
                 match self.query_row_group_metadata.selection() {
-                    RowSelection::All => None,
+                    RowSelection::All | RowSelection::PageStretch(_) => None,
                     RowSelection::Indices(indices) => {
                         Some(FilterMask::new(row_offset, page_end, indices))
                     }
@@ -225,12 +225,12 @@ fn build_column_pages(
             )]);
         }
     };
-    let cursor = match query_row_group_metadata.page_stretch() {
-        Some(page_stretch) => PageCursor {
+    let cursor = match query_row_group_metadata.selection() {
+        RowSelection::PageStretch(page_stretch) => PageCursor {
             data_page_idx: page_stretch.first_page_idx,
             row_offset: page_stretch.first_row,
         },
-        None => PageCursor::default(),
+        RowSelection::All | RowSelection::Indices(_) => PageCursor::default(),
     };
     let mut builder = ColumnPageBuilder {
         col_idx,
