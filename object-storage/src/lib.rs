@@ -3,16 +3,17 @@
 //! turn a key into a ring-readable [`DataFile`]; the table manifest,
 //! table log, and catalog build on it one layer up.
 //!
-//! Everything here is **synchronous** and pulls in no async runtime: local
-//! access is plain `std::fs`; S3 and GCS go over [`ureq`] (blocking HTTP +
-//! rustls). S3 requests are signed with `aws_sigv4::http_request::sign` — a pure
-//! function we call inline (the tokio it transitively links is never driven);
-//! GCS requests carry an OAuth2 bearer token. Credentials come from whoever
+//! Every store operation here is **synchronous**: local access is plain
+//! `std::fs`; S3 and GCS go over [`ureq`] (blocking HTTP + rustls). S3 requests
+//! are signed with `aws_sigv4::http_request::sign`, a pure function we call
+//! inline; GCS requests carry an OAuth2 bearer token. The one async runtime is
+//! the background thread's that keeps the process's own credentials current. Credentials come from whoever
 //! opened the store: a metastore hands them in per datastore, and [`open_store`]
-//! falls back to the environment. [`StoreConnection`] exposes those resolved
-//! settings to format-specific adapters without making this crate depend on
-//! them. S3 falls back to unsigned anonymous requests when no credentials are
-//! available. This runs off the io_uring ring on purpose: a
+//! falls back to the identity the process runs as (the AWS credential chain,
+//! Google's Application Default Credentials). [`StoreConnection`]
+//! exposes those resolved settings to format-specific adapters without making
+//! this crate depend on them. S3 falls back to unsigned anonymous requests when
+//! no credentials are available. This runs off the io_uring ring on purpose: a
 //! LIST isn't a range-GET the ring can serve, and it's rare and tiny (a few KB
 //! per query) next to the hot column-chunk reads, which stay on the ring.
 
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod aws_credentials;
 pub mod file_injector;
 mod file_slice_injector;
 mod gcs;
@@ -29,9 +31,11 @@ mod instance_bandwidth;
 mod local;
 mod object_fetcher;
 mod object_path;
+mod refreshed_credentials;
 mod s3;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub use aws_credentials::AwsCredentialChain;
 pub use gcs::{GcsStore, GcsToken};
 pub use instance_bandwidth::{
     INSTANCE_METADATA_ENDPOINT, InstanceBandwidth, InstanceBandwidthError,
@@ -40,7 +44,7 @@ pub use instance_bandwidth::{
 pub use local::LocalStore;
 pub use object_fetcher::{FileSlice, LoadedObject, load_file_slices, load_objects};
 pub use object_path::ObjectPath;
-pub use s3::{S3Credentials, S3Keys, S3Store};
+pub use s3::{S3Access, S3Auth, S3Credentials, S3Keys, S3SigningKeys, S3Store};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -373,7 +377,10 @@ pub enum StoreConnection {
     S3 {
         uri: String,
         region: String,
-        credentials: Option<S3Credentials>,
+        /// The keys the store signs with at any moment, which another client
+        /// reads for each of its own requests; `None` for a store that sends
+        /// its requests unsigned.
+        signing_keys: Option<S3SigningKeys>,
         endpoint: Option<String>,
     },
     Gcs {
@@ -516,12 +523,12 @@ pub(crate) fn update_by_version_swap(
 
 /// Open the object store for a catalog root URI: `s3://bucket/prefix`,
 /// `gs://bucket/prefix`, or a local path (optionally `file://`). Credentials are
-/// whatever the process itself can resolve. S3 uses anonymous access when both
-/// key variables are absent; a caller holding its own opens the backend directly
-/// (`S3Store::with_credentials`, `GcsStore::with_credentials_file`).
+/// whatever the process itself can resolve. S3 uses anonymous access when its
+/// credential chain finds no keys; a caller holding its own opens the backend
+/// directly (`S3Store::with_credentials`, `GcsStore::with_credentials_file`).
 pub fn open_store(uri: &str) -> Result<Box<dyn ObjectStore>> {
     match StoreScheme::from_uri(uri)? {
-        StoreScheme::S3 => Ok(Box::new(S3Store::with_env_credentials(uri)?)),
+        StoreScheme::S3 => Ok(Box::new(S3Store::with_default_credentials(uri)?)),
         StoreScheme::Gcs => Ok(Box::new(GcsStore::with_default_credentials(uri)?)),
         StoreScheme::Local => Ok(Box::new(LocalStore::new(local_path(uri))?)),
     }

@@ -215,9 +215,9 @@ mod tests {
     fn access_key_of(store: &dyn ObjectStore) -> String {
         match store.connection() {
             StoreConnection::S3 {
-                credentials: Some(credentials),
+                signing_keys: Some(signing_keys),
                 ..
-            } => credentials.keys.access_key,
+            } => signing_keys.current().unwrap().unwrap().access_key.clone(),
             _ => panic!("not a signing S3 store"),
         }
     }
