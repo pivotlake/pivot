@@ -241,6 +241,7 @@ impl Table {
             .iter()
             .map(|entry| entry.create_data_file(self.metadata(), self.location()))
             .collect::<Result<Vec<DataFile>>>()?;
+        let manifest_list = self.manifest_list();
         self.commit_transaction(Vec::new(), move |transaction| {
             // The files were just written under fresh names, so none is in
             // the table already; the check for one would read every manifest.
@@ -254,8 +255,11 @@ impl Table {
                     .add_data_files(added)
                     .apply(transaction);
             }
+            // The transaction is built on this version, whose manifest list
+            // is held: handed over, it is not read from the store again.
             let mut rewrite = transaction
                 .rewrite_files()
+                .with_starting_manifest_list(manifest_list.list_carried_manifests())
                 .with_check_duplicate(false)
                 .with_manifest_merge(true);
             // Each file is removed with the manifest that lists it named,
@@ -368,9 +372,10 @@ impl Table {
     /// the log whole.
     /// `Ok(None)` when another writer committed first. What the transaction reads of this version is read
     /// whole from the table's store, as often as it asks: the manifest
-    /// list, twice by a commit that removes files, the data manifests such
-    /// a commit names as listing the files it removes, and the manifests a
-    /// merge joins. A commit that
+    /// list, once by a commit that only adds files and not at all by one
+    /// that removes files, which is handed the list this version holds, the
+    /// data manifests such a commit names as listing the files it removes,
+    /// and the manifests a merge joins. A commit that
     /// succeeded is loaded at its version, its manifest list read from the
     /// table's store ([`load_committed`](Self::load_committed)). When that
     /// load fails the commit stands all the same: the error says so
