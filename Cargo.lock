@@ -2937,7 +2937,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-vector#9a6a05af7519609519b6d9487fd42742377bc519"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-by-feature#1349d835dd2ea0cf794aa1af7cd4b7db1542b4e1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2996,7 +2996,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-vector#9a6a05af7519609519b6d9487fd42742377bc519"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-by-feature#1349d835dd2ea0cf794aa1af7cd4b7db1542b4e1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3016,7 +3016,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-vector#9a6a05af7519609519b6d9487fd42742377bc519"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-by-feature#1349d835dd2ea0cf794aa1af7cd4b7db1542b4e1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3026,7 +3026,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-vector#9a6a05af7519609519b6d9487fd42742377bc519"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-by-feature#1349d835dd2ea0cf794aa1af7cd4b7db1542b4e1"
 dependencies = [
  "anyhow",
  "async-trait",
