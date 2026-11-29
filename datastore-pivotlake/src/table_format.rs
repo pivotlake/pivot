@@ -284,6 +284,12 @@ pub(crate) trait TableFactory: Send + Sync {
     /// tombstone ages out: a cached footer holds its file open, and a
     /// deleted local file keeps its blocks for as long as it is open.
     fn forget_cached_table(&self, id: Uuid);
+
+    /// Let go of what this process holds of the files under `directory`,
+    /// the directory of a dropped table whose storage is about to be
+    /// deleted, that is kept by where a file is and not by the table it
+    /// belongs to.
+    fn forget_table_directory(&self, directory: &ObjectPath) -> Result<()>;
 }
 
 /// One table at one committed version, as its format holds it. Immutable: a
