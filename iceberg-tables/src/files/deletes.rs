@@ -1,19 +1,57 @@
-//! The snapshot's deletion vectors: reading the bitmaps of the data files a
-//! scan reads, and counting the rows they delete, from the delete manifests
-//! the pruning kept. Only deletion vectors are applied: any other delete file
-//! fails the table rather than being skipped.
+//! The snapshot's delete files: reading the positions they delete from the
+//! data files a scan reads, and counting the rows they delete, from the
+//! delete manifests the pruning kept. Deletion vectors and Parquet
+//! position-delete files are applied; any other delete file fails the table
+//! rather than being skipped.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use dispatch::DataFlowDispatcher;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use dispatch::io::FileRange;
+use dispatch::{DataFlowDispatcher, Projection};
 use iceberg::delete_vector::DeleteVector;
-use iceberg::spec::{DataContentType, DataFileFormat, Manifest};
+use iceberg::spec::{
+    DataContentType, DataFileFormat, Datum, FormatVersion, Manifest, ManifestFile, PrimitiveLiteral,
+};
 use object_storage::{DataFile, FileSlice, load_file_slices};
+use parquet_engine::{ParquetTable, TableColumns, load_file_row_groups, table_input};
+use planner::catalog::Column;
+use planner::types::Type;
 use roaring::RoaringTreemap;
 
+use crate::files::manifest_parts::read_sequence_number;
 use crate::metadata::layout::TableLocation;
 use crate::{Error, Result};
+
+/// The field ids the spec reserves for a position-delete file's columns: the
+/// path of the data file a row deletes from, and the row's position in it.
+const FILE_PATH_FIELD_ID: i32 = 2147483546;
+const POSITION_FIELD_ID: i32 = 2147483545;
+
+/// A parsed delete manifest with the entry of the manifest list that names
+/// it, which holds the sequence number its added files inherit.
+pub(crate) struct DeleteManifest<'a> {
+    pub(crate) listed: &'a ManifestFile,
+    pub(crate) manifest: Manifest,
+}
+
+/// A data file a scan reads, as its deletes are found: located for reading
+/// under the URI the table's manifests and delete files name it by, with the
+/// data sequence number that decides which position-delete files apply to
+/// it.
+#[derive(Clone, Copy)]
+pub(crate) struct ScannedFile<'a> {
+    pub(crate) file: &'a DataFile,
+    pub(crate) sequence_number: u64,
+}
+
+impl ScannedFile<'_> {
+    fn uri(&self) -> &str {
+        self.file.file.path.as_str()
+    }
+}
 
 /// What a delete manifest entry records of a deletion vector: where its blob
 /// lies in its Puffin file, and how many rows it deletes.
@@ -27,21 +65,84 @@ struct DeletionVectorMetadata {
     deleted_row_count: u64,
 }
 
-/// The deletion vector of each of `files`, decoded to the positions it
-/// deletes, among the ones the delete manifests `manifests` declare: one per
-/// file, in order, `None` for a file without one. The blobs of the files a
+/// What a delete manifest entry records of a Parquet position-delete file,
+/// which lists (data file URI, position) rows for any number of data files.
+#[derive(Debug)]
+struct PositionDeleteFile {
+    path: String,
+    size: u64,
+    /// The file applies to data files of this sequence number or older.
+    sequence_number: u64,
+    /// The one data file every row names, when the entry records it.
+    referenced_data_file: Option<String>,
+    /// The bounds of the file-path column, when the entry records them.
+    path_bounds: Option<(String, String)>,
+}
+
+impl PositionDeleteFile {
+    /// Whether a row of this file may delete from the data file at `uri`, of
+    /// data sequence number `sequence_number`: the data file is not newer
+    /// than the deletes, and its URI is one this file may name.
+    fn may_delete_from(&self, uri: &str, sequence_number: u64) -> bool {
+        self.sequence_number >= sequence_number
+            && self
+                .referenced_data_file
+                .as_ref()
+                .is_none_or(|referenced| referenced == uri)
+            && self
+                .path_bounds
+                .as_ref()
+                .is_none_or(|(lower, upper)| lower.as_str() <= uri && uri <= upper.as_str())
+    }
+}
+
+/// The delete files the delete manifests declare, by kind.
+#[derive(Debug)]
+struct DeleteFiles {
+    /// A snapshot keeps one deletion vector per data file.
+    deletion_vectors: HashMap<String, DeletionVectorMetadata>,
+    position_deletes: Vec<PositionDeleteFile>,
+}
+
+/// The positions the delete manifests `manifests`, of a table of
+/// `format_version`, delete from each of `files`: one bitmap per file, in
+/// order, `None` for a file nothing deletes from. The blobs of the files a
 /// commit touched share one Puffin file; only the blobs of `files` are read
-/// from it.
-pub(crate) fn read_deletion_vectors(
-    manifests: Vec<Manifest>,
-    files: &[DataFile],
+/// from it. A position-delete file is read when its sequence number and the
+/// URIs it may name admit one of `files`, and only its rows naming such a
+/// file count.
+pub(crate) fn read_deleted_positions(
+    manifests: &[DeleteManifest],
+    format_version: FormatVersion,
+    files: &[ScannedFile],
     location: &TableLocation,
     dispatcher: &DataFlowDispatcher,
 ) -> Result<Vec<Option<RoaringTreemap>>> {
-    let by_data_file = locate_deletion_vectors(manifests)?;
+    let delete_files = locate_delete_files(manifests, format_version)?;
+    let mut deleted =
+        read_deletion_vectors(&delete_files.deletion_vectors, files, location, dispatcher)?;
+    read_position_deletes(
+        &delete_files.position_deletes,
+        files,
+        location,
+        dispatcher,
+        &mut deleted,
+    )?;
+    Ok(deleted)
+}
+
+/// The deletion vector of each of `files`, decoded to the positions it
+/// deletes, among `deletion_vectors`: one per file, in order, `None` for a
+/// file without one.
+fn read_deletion_vectors(
+    deletion_vectors: &HashMap<String, DeletionVectorMetadata>,
+    files: &[ScannedFile],
+    location: &TableLocation,
+    dispatcher: &DataFlowDispatcher,
+) -> Result<Vec<Option<RoaringTreemap>>> {
     let metadata: Vec<Option<&DeletionVectorMetadata>> = files
         .iter()
-        .map(|file| by_data_file.get(file.file.path.as_str()))
+        .map(|file| deletion_vectors.get(file.uri()))
         .collect();
     let mut blobs = Vec::new();
     for (metadata, file) in metadata.iter().zip(files) {
@@ -51,7 +152,7 @@ pub(crate) fn read_deletion_vectors(
         let end = metadata.offset.checked_add(metadata.length);
         if end.is_none_or(|end| end > metadata.puffin_size) {
             return Err(Error::DeletionVector {
-                file: file.file.path.to_string(),
+                file: file.uri().to_string(),
                 message: format!(
                     "its blob at offset {} of {} bytes is past the end of `{}`",
                     metadata.offset, metadata.length, metadata.puffin_path
@@ -75,7 +176,7 @@ pub(crate) fn read_deletion_vectors(
             let blob = loaded.next().expect("one read per deletion vector").bytes;
             let deleted =
                 DeleteVector::deserialize(&blob).map_err(|source| Error::DeletionVector {
-                    file: file.file.path.to_string(),
+                    file: file.uri().to_string(),
                     message: source.to_string(),
                 })?;
             Ok(Some(deleted.into_treemap()))
@@ -83,11 +184,105 @@ pub(crate) fn read_deletion_vectors(
         .collect()
 }
 
-/// How many rows the deletion vectors the delete manifests `manifests`
-/// declare delete in all, each one's count as its entry records it, with no
-/// bitmap read.
-pub(crate) fn count_deleted_rows(manifests: Vec<Manifest>) -> Result<u64> {
-    sum_deleted_rows(&locate_deletion_vectors(manifests)?)
+/// Add to `deleted`, one bitmap per file of `files`, the positions
+/// `position_deletes` delete from the files. Each delete file that may name
+/// one of `files` is decoded whole; a row naming a file it may not delete
+/// from is passed over.
+fn read_position_deletes(
+    position_deletes: &[PositionDeleteFile],
+    files: &[ScannedFile],
+    location: &TableLocation,
+    dispatcher: &DataFlowDispatcher,
+    deleted: &mut [Option<RoaringTreemap>],
+) -> Result<()> {
+    let reads: Vec<(&PositionDeleteFile, HashMap<&str, usize>)> = position_deletes
+        .iter()
+        .map(|delete_file| {
+            let targets: HashMap<&str, usize> = files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| delete_file.may_delete_from(file.uri(), file.sequence_number))
+                .map(|(index, file)| (file.uri(), index))
+                .collect();
+            (delete_file, targets)
+        })
+        .filter(|(_, targets)| !targets.is_empty())
+        .collect();
+    let located = reads
+        .iter()
+        .map(|(delete_file, _)| location.locate_file_at_uri(&delete_file.path, delete_file.size))
+        .collect::<Result<Vec<_>>>()?;
+    let footers = load_file_row_groups(dispatcher, &located, build_position_delete_columns())?;
+    for ((delete_file, targets), footer) in reads.into_iter().zip(footers) {
+        let invalid = |message: &str| Error::PositionDeleteFile {
+            file: delete_file.path.clone(),
+            message: message.to_string(),
+        };
+        if footer.row_groups.is_empty() {
+            continue;
+        }
+        let table = Arc::new(ParquetTable::new(footer.row_groups));
+        let batches = table_input(dispatcher, &table, Projection::all(2), false).collect()?;
+        for batch in batches {
+            let uris = batch
+                .column(0)
+                .as_string_view_opt()
+                .ok_or_else(|| invalid("its file-path column is not a string column"))?;
+            let positions = batch
+                .column(1)
+                .as_primitive_opt::<Int64Type>()
+                .ok_or_else(|| invalid("its position column is not a long column"))?;
+            for (uri, position) in uris.iter().zip(positions.iter()) {
+                let (Some(uri), Some(position)) = (uri, position) else {
+                    return Err(invalid("a row has no file path or no position"));
+                };
+                let Some(&index) = targets.get(uri) else {
+                    continue;
+                };
+                let position = u64::try_from(position)
+                    .map_err(|_| invalid("a row has a negative position"))?;
+                deleted[index]
+                    .get_or_insert_with(RoaringTreemap::new)
+                    .insert(position);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns a position-delete file is read by, matched by the field ids
+/// the spec reserves for them; the deleted row's values, when kept, are not
+/// read.
+fn build_position_delete_columns() -> TableColumns {
+    TableColumns::by_field_id(
+        vec![
+            Column {
+                name: "file_path".to_string(),
+                col_type: Type::Utf8,
+            },
+            Column {
+                name: "pos".to_string(),
+                col_type: Type::Int64,
+            },
+        ],
+        vec![FILE_PATH_FIELD_ID, POSITION_FIELD_ID],
+    )
+}
+
+/// How many rows the delete files the delete manifests `manifests`, of a
+/// table of `format_version`, delete in all, from their entries alone: the
+/// sum of the deletion vectors' counts, each exact, or `None` when a
+/// position-delete file is among them, since its rows may repeat another's
+/// or name a file no longer in the snapshot.
+pub(crate) fn count_deleted_rows(
+    manifests: &[DeleteManifest],
+    format_version: FormatVersion,
+) -> Result<Option<u64>> {
+    let delete_files = locate_delete_files(manifests, format_version)?;
+    if !delete_files.position_deletes.is_empty() {
+        return Ok(None);
+    }
+    sum_deleted_rows(&delete_files.deletion_vectors).map(Some)
 }
 
 fn sum_deleted_rows(by_data_file: &HashMap<String, DeletionVectorMetadata>) -> Result<u64> {
@@ -111,66 +306,127 @@ pub(crate) fn is_deletion_vector(file: &iceberg::spec::DataFile) -> bool {
         && file.file_format() == DataFileFormat::Puffin
 }
 
-/// Where the deletion vector each live entry of `manifests` declares lies,
-/// by the data file it applies to. A snapshot keeps one per data file: a
-/// second one is corrupt, not a second set of deletes.
-fn locate_deletion_vectors(
-    manifests: Vec<Manifest>,
-) -> Result<HashMap<String, DeletionVectorMetadata>> {
-    let mut by_data_file = HashMap::new();
-    for manifest in manifests {
+/// The delete files each live entry of `manifests` declares: the deletion
+/// vectors by the data file they apply to, and the position-delete files. A
+/// snapshot keeps one vector per data file: a second one is corrupt, not a
+/// second set of deletes.
+fn locate_delete_files(
+    manifests: &[DeleteManifest],
+    format_version: FormatVersion,
+) -> Result<DeleteFiles> {
+    let mut deletion_vectors = HashMap::new();
+    let mut position_deletes = Vec::new();
+    for DeleteManifest { listed, manifest } in manifests {
         for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
             let file = entry.data_file();
-            if !is_deletion_vector(file) {
-                return Err(Error::DeleteFile {
-                    file: file.file_path().to_string(),
-                });
-            }
-            let invalid = |message: &str| Error::DeletionVector {
-                file: file.file_path().to_string(),
-                message: message.to_string(),
-            };
-            let data_file = file
-                .referenced_data_file()
-                .ok_or_else(|| invalid("it names no referenced data file"))?;
-            let offset = file
-                .content_offset()
-                .ok_or_else(|| invalid("it has no content offset"))?;
-            let length = file
-                .content_size_in_bytes()
-                .ok_or_else(|| invalid("it has no content size"))?;
-            let (Ok(offset), Ok(length)) = (u64::try_from(offset), u64::try_from(length)) else {
-                return Err(invalid("its content offset or size is negative"));
-            };
-            let metadata = DeletionVectorMetadata {
-                puffin_path: file.file_path().to_string(),
-                puffin_size: file.file_size_in_bytes(),
-                offset,
-                length,
-                deleted_row_count: file.record_count(),
-            };
-            if by_data_file.insert(data_file.clone(), metadata).is_some() {
-                return Err(Error::DeletionVector {
-                    file: data_file,
-                    message: "two live deletion vectors reference it".to_string(),
-                });
+            match (file.content_type(), file.file_format()) {
+                (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
+                    let (data_file, metadata) = describe_deletion_vector(file)?;
+                    if deletion_vectors
+                        .insert(data_file.clone(), metadata)
+                        .is_some()
+                    {
+                        return Err(Error::DeletionVector {
+                            file: data_file,
+                            message: "two live deletion vectors reference it".to_string(),
+                        });
+                    }
+                }
+                (DataContentType::PositionDeletes, DataFileFormat::Parquet) => {
+                    let sequence_number = read_sequence_number(entry, listed, format_version)?;
+                    position_deletes.push(describe_position_delete_file(file, sequence_number)?);
+                }
+                _ => {
+                    return Err(Error::DeleteFile {
+                        file: file.file_path().to_string(),
+                    });
+                }
             }
         }
     }
-    Ok(by_data_file)
+    Ok(DeleteFiles {
+        deletion_vectors,
+        position_deletes,
+    })
+}
+
+/// The data file the deletion vector `file` applies to, and where its blob
+/// lies.
+fn describe_deletion_vector(
+    file: &iceberg::spec::DataFile,
+) -> Result<(String, DeletionVectorMetadata)> {
+    let invalid = |message: &str| Error::DeletionVector {
+        file: file.file_path().to_string(),
+        message: message.to_string(),
+    };
+    let data_file = file
+        .referenced_data_file()
+        .ok_or_else(|| invalid("it names no referenced data file"))?;
+    let offset = file
+        .content_offset()
+        .ok_or_else(|| invalid("it has no content offset"))?;
+    let length = file
+        .content_size_in_bytes()
+        .ok_or_else(|| invalid("it has no content size"))?;
+    let (Ok(offset), Ok(length)) = (u64::try_from(offset), u64::try_from(length)) else {
+        return Err(invalid("its content offset or size is negative"));
+    };
+    let metadata = DeletionVectorMetadata {
+        puffin_path: file.file_path().to_string(),
+        puffin_size: file.file_size_in_bytes(),
+        offset,
+        length,
+        deleted_row_count: file.record_count(),
+    };
+    Ok((data_file, metadata))
+}
+
+/// The position-delete file `file`, of data sequence number
+/// `sequence_number`, with what its entry says about the files it names.
+fn describe_position_delete_file(
+    file: &iceberg::spec::DataFile,
+    sequence_number: i64,
+) -> Result<PositionDeleteFile> {
+    let invalid = |message: &str| Error::PositionDeleteFile {
+        file: file.file_path().to_string(),
+        message: message.to_string(),
+    };
+    let read_path_bound = |bounds: &HashMap<i32, Datum>| {
+        bounds
+            .get(&FILE_PATH_FIELD_ID)
+            .map(|bound| match bound.literal() {
+                PrimitiveLiteral::String(path) => Ok(path.clone()),
+                _ => Err(invalid("its file-path bound is not a string")),
+            })
+            .transpose()
+    };
+    let path_bounds = match (
+        read_path_bound(file.lower_bounds())?,
+        read_path_bound(file.upper_bounds())?,
+    ) {
+        (Some(lower), Some(upper)) => Some((lower, upper)),
+        _ => None,
+    };
+    Ok(PositionDeleteFile {
+        path: file.file_path().to_string(),
+        size: file.file_size_in_bytes(),
+        sequence_number: u64::try_from(sequence_number)
+            .map_err(|_| invalid("its sequence number is negative"))?,
+        referenced_data_file: file.referenced_data_file(),
+        path_bounds,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use iceberg::spec::{
-        DataFile, DataFileBuilder, FormatVersion, ManifestContentType, ManifestEntry,
-        ManifestMetadata, ManifestStatus, NestedField, PartitionSpec, PrimitiveType, Schema, Type,
+        DataFile, DataFileBuilder, ManifestContentType, ManifestEntry, ManifestMetadata,
+        ManifestStatus, NestedField, PartitionSpec, PrimitiveType, Schema, Type,
     };
 
-    fn deletes_manifest(files: Vec<DataFile>) -> Manifest {
+    /// A delete manifest of `files`, each added by it.
+    fn build_manifest(files: Vec<DataFile>) -> Manifest {
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![Arc::new(NestedField::optional(
@@ -201,6 +457,50 @@ mod tests {
         )
     }
 
+    /// The manifest-list entry of a delete manifest committed at
+    /// `sequence_number`.
+    fn list_manifest(sequence_number: i64) -> ManifestFile {
+        ManifestFile {
+            manifest_path: "deletes.avro".to_string(),
+            manifest_length: 100,
+            partition_spec_id: 0,
+            content: ManifestContentType::Deletes,
+            sequence_number,
+            min_sequence_number: sequence_number,
+            added_snapshot_id: 1,
+            added_files_count: None,
+            existing_files_count: None,
+            deleted_files_count: None,
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        }
+    }
+
+    /// The delete files of one delete manifest adding `files` at
+    /// `sequence_number`.
+    fn locate(files: Vec<DataFile>, sequence_number: i64) -> Result<DeleteFiles> {
+        let listed = list_manifest(sequence_number);
+        let manifest = DeleteManifest {
+            listed: &listed,
+            manifest: build_manifest(files),
+        };
+        locate_delete_files(&[manifest], FormatVersion::V3)
+    }
+
+    /// The deleted row count of one delete manifest adding `files`.
+    fn count(files: Vec<DataFile>) -> Option<u64> {
+        let listed = list_manifest(2);
+        let manifest = DeleteManifest {
+            listed: &listed,
+            manifest: build_manifest(files),
+        };
+        count_deleted_rows(&[manifest], FormatVersion::V3).unwrap()
+    }
+
     /// A deletion vector of `deleted_rows` rows of `data_file`, in `puffin`.
     fn deletion_vector(puffin: &str, data_file: &str, deleted_rows: u64) -> DataFileBuilder {
         let mut builder = DataFileBuilder::default();
@@ -216,36 +516,48 @@ mod tests {
         builder
     }
 
+    /// A Parquet position-delete file of `deleted_rows` rows.
+    fn position_delete_file(path: &str, deleted_rows: u64) -> DataFileBuilder {
+        let mut builder = DataFileBuilder::default();
+        builder
+            .content(DataContentType::PositionDeletes)
+            .file_path(path.into())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(deleted_rows);
+        builder
+    }
+
     #[test]
     fn each_data_file_has_its_deletion_vector_and_the_counts_add_up() {
-        let manifest = deletes_manifest(vec![
+        let files = vec![
             deletion_vector("dv-1.puffin", "a.parquet", 3)
                 .build()
                 .unwrap(),
             deletion_vector("dv-1.puffin", "b.parquet", 4)
                 .build()
                 .unwrap(),
-        ]);
+        ];
 
-        let metadata = locate_deletion_vectors(vec![manifest]).unwrap();
+        let located = locate(files, 2).unwrap();
 
-        assert_eq!(sum_deleted_rows(&metadata).unwrap(), 7);
-        assert_eq!(metadata["b.parquet"].deleted_row_count, 4);
-        assert!(!metadata.contains_key("c.parquet"));
+        assert_eq!(sum_deleted_rows(&located.deletion_vectors).unwrap(), 7);
+        assert_eq!(located.deletion_vectors["b.parquet"].deleted_row_count, 4);
+        assert!(!located.deletion_vectors.contains_key("c.parquet"));
     }
 
     #[test]
     fn a_second_deletion_vector_for_a_data_file_is_refused() {
-        let manifest = deletes_manifest(vec![
+        let files = vec![
             deletion_vector("dv-1.puffin", "a.parquet", 3)
                 .build()
                 .unwrap(),
             deletion_vector("dv-2.puffin", "a.parquet", 5)
                 .build()
                 .unwrap(),
-        ]);
+        ];
 
-        let error = locate_deletion_vectors(vec![manifest]).unwrap_err();
+        let error = locate(files, 2).unwrap_err();
 
         assert!(
             error.to_string().contains("two live deletion vectors"),
@@ -254,36 +566,95 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_file_that_is_not_a_deletion_vector_is_refused() {
-        let position_deletes = deletion_vector("deletes.parquet", "a.parquet", 3)
-            .file_format(DataFileFormat::Parquet)
-            .build()
-            .unwrap();
-        let equality_deletes = deletion_vector("deletes.parquet", "a.parquet", 3)
+    fn a_delete_file_that_is_neither_a_deletion_vector_nor_parquet_position_deletes_is_refused() {
+        let equality_deletes = position_delete_file("deletes.parquet", 3)
             .content(DataContentType::EqualityDeletes)
-            .file_format(DataFileFormat::Parquet)
             .equality_ids(Some(vec![1]))
             .build()
             .unwrap();
+        let avro_position_deletes = position_delete_file("deletes.avro", 3)
+            .file_format(DataFileFormat::Avro)
+            .build()
+            .unwrap();
 
-        for file in [position_deletes, equality_deletes] {
-            let manifest = deletes_manifest(vec![file]);
-            let error = locate_deletion_vectors(vec![manifest]).unwrap_err();
+        let errors = [equality_deletes, avro_position_deletes]
+            .map(|file| locate(vec![file], 2).unwrap_err());
+
+        for error in errors {
             assert!(matches!(error, Error::DeleteFile { .. }), "{error}");
         }
     }
 
     #[test]
     fn a_deletion_vector_without_its_blob_location_is_refused() {
-        let manifest = deletes_manifest(vec![
+        let files = vec![
             deletion_vector("dv.puffin", "a.parquet", 3)
                 .content_offset(None)
                 .build()
                 .unwrap(),
-        ]);
+        ];
 
-        let error = locate_deletion_vectors(vec![manifest]).unwrap_err();
+        let error = locate(files, 2).unwrap_err();
 
         assert!(error.to_string().contains("no content offset"), "{error}");
+    }
+
+    #[test]
+    fn a_position_delete_file_inherits_its_commits_sequence_number_and_applies_to_older_files() {
+        let files = vec![position_delete_file("deletes.parquet", 3).build().unwrap()];
+
+        let located = locate(files, 5).unwrap();
+        let delete_file = &located.position_deletes[0];
+
+        assert_eq!(delete_file.sequence_number, 5);
+        assert!(delete_file.may_delete_from("a.parquet", 5));
+        assert!(delete_file.may_delete_from("a.parquet", 1));
+        assert!(!delete_file.may_delete_from("a.parquet", 6));
+    }
+
+    #[test]
+    fn a_position_delete_file_applies_only_to_the_files_its_entry_may_name() {
+        let referencing = position_delete_file("deletes.parquet", 3)
+            .referenced_data_file(Some("a.parquet".into()))
+            .build()
+            .unwrap();
+        let bounded = position_delete_file("deletes.parquet", 3)
+            .lower_bounds(HashMap::from([(
+                FILE_PATH_FIELD_ID,
+                Datum::string("s3://bucket/data/b"),
+            )]))
+            .upper_bounds(HashMap::from([(
+                FILE_PATH_FIELD_ID,
+                Datum::string("s3://bucket/data/d"),
+            )]))
+            .build()
+            .unwrap();
+
+        let located = locate(vec![referencing, bounded], 2).unwrap();
+        let [referencing, bounded] = located.position_deletes.as_slice() else {
+            panic!("two position-delete files");
+        };
+
+        assert!(referencing.may_delete_from("a.parquet", 1));
+        assert!(!referencing.may_delete_from("b.parquet", 1));
+        assert!(bounded.may_delete_from("s3://bucket/data/c.parquet", 1));
+        assert!(!bounded.may_delete_from("s3://bucket/data/a.parquet", 1));
+        assert!(!bounded.may_delete_from("s3://bucket/data/e.parquet", 1));
+    }
+
+    #[test]
+    fn the_deleted_row_count_is_known_only_without_position_delete_files() {
+        let deletion_vector = || {
+            deletion_vector("dv.puffin", "a.parquet", 3)
+                .build()
+                .unwrap()
+        };
+        let position_deletes = position_delete_file("deletes.parquet", 2).build().unwrap();
+
+        let vectors_only = count(vec![deletion_vector()]);
+        let with_position_deletes = count(vec![deletion_vector(), position_deletes]);
+
+        assert_eq!(vectors_only, Some(3));
+        assert_eq!(with_position_deletes, None);
     }
 }

@@ -126,6 +126,7 @@ impl Table {
         let partition_slices = reader.load_slices(&partitions)?;
 
         let mut files = Vec::new();
+        let mut sequence_numbers = Vec::new();
         let mut nulls = SelectedNulls::new(self);
         for slice in partition_slices.iter().flatten() {
             let is_selected = selector.select_files(slice);
@@ -135,6 +136,7 @@ impl Table {
                     &ObjectPath::new(slice.files.path(position)),
                     slice.files.size(position),
                 )?);
+                sequence_numbers.push(slice.files.commit_sequence(position));
             }
         }
         tracing::debug!(
@@ -145,6 +147,7 @@ impl Table {
         );
         Ok(SelectedFiles {
             files,
+            sequence_numbers,
             read_parts: reader.read_parts,
             nullability: nulls.into_nullability(),
         })

@@ -92,7 +92,9 @@ use planner::expression::Expression;
 use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
-use crate::files::deletes::{count_deleted_rows, read_deletion_vectors};
+use crate::files::deletes::{
+    DeleteManifest, ScannedFile, count_deleted_rows, read_deleted_positions,
+};
 use crate::files::manifest_list::ManifestList;
 use crate::maintenance::compaction_input::SortColumns;
 use crate::metadata::layout::TableLocation;
@@ -149,6 +151,9 @@ pub struct Table {
 pub(crate) struct SelectedFiles {
     /// The files, each located for reading, in the order they are scanned.
     pub(crate) files: Vec<DataFile>,
+    /// The data sequence number of each of `files`, which decides the
+    /// position-delete files applying to it.
+    pub(crate) sequence_numbers: Vec<u64>,
     /// Where the parts of the table's manifests the files were selected
     /// through are.
     read_parts: Vec<CachedPartKey>,
@@ -325,7 +330,8 @@ impl Table {
     /// What a scan over `filters` reads: the row groups of the files
     /// `select_scan_files` selects, in its
     /// order, with the rows their
-    /// deletion vectors delete marked on them, and whether each column may
+    /// deletion vectors and position-delete files delete marked on them, and
+    /// whether each column may
     /// hold a NULL in those files. The order is fixed by the version, and
     /// with file-local row-group order makes the same filters yield the
     /// same row-group positions for scanning and materialization. Of the
@@ -351,18 +357,33 @@ impl Table {
             .map_err(invalid_partition_metadata)?;
         let SelectedFiles {
             files,
+            sequence_numbers,
             read_parts,
             nullability,
         } = self.select_scan_files(&selector)?;
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
             selector.select_manifests(self.manifest_list.list_delete_manifests());
-        let deletion_vectors = if selected_deletes.is_empty() {
+        let deleted_positions = if selected_deletes.is_empty() {
             Vec::new()
         } else {
             let selected_deletes = selected_deletes.iter().map(|manifest| manifest.file());
-            let delete_manifests = self.read_manifests(selected_deletes)?;
-            read_deletion_vectors(delete_manifests, &files, &self.location, &self.dispatcher)?
+            let delete_manifests = self.read_delete_manifests(selected_deletes)?;
+            let scanned: Vec<ScannedFile> = files
+                .iter()
+                .zip(sequence_numbers)
+                .map(|(file, sequence_number)| ScannedFile {
+                    file,
+                    sequence_number,
+                })
+                .collect();
+            read_deleted_positions(
+                &delete_manifests,
+                self.format_version(),
+                &scanned,
+                &self.location,
+                &self.dispatcher,
+            )?
         };
         let mut footers = self.open_footers(&files, true, &read_parts)?;
         self.cache_slot.cache.mark_manifest_parts_used(
@@ -370,7 +391,7 @@ impl Table {
             self.format_version(),
             &read_parts,
         );
-        for (footer, deleted) in footers.iter_mut().zip(deletion_vectors) {
+        for (footer, deleted) in footers.iter_mut().zip(deleted_positions) {
             if let Some(deleted) = deleted {
                 footer.mark_deleted_rows(deleted);
             }
@@ -580,6 +601,21 @@ impl Table {
         Ok(parsed)
     }
 
+    /// Read and parse the delete manifests `manifests` of the table, in the
+    /// order given, each kept with its entry of the manifest list.
+    fn read_delete_manifests<'a>(
+        &self,
+        manifests: impl IntoIterator<Item = &'a ManifestFile>,
+    ) -> Result<Vec<DeleteManifest<'a>>> {
+        let listed: Vec<&ManifestFile> = manifests.into_iter().collect();
+        let parsed = self.read_manifests(listed.iter().copied())?;
+        Ok(listed
+            .into_iter()
+            .zip(parsed)
+            .map(|(listed, manifest)| DeleteManifest { listed, manifest })
+            .collect())
+    }
+
     /// Parse `bytes`, the manifest of the table at `path`.
     fn parse_manifest(&self, path: &str, bytes: &[u8]) -> Result<Manifest> {
         Manifest::parse_avro(bytes).map_err(|source| Error::MalformedMetadataObject {
@@ -591,16 +627,17 @@ impl Table {
 
     /// The live rows, deleted ones excluded: the rows of the data files less
     /// the rows their deletion vectors delete, read from the manifests
-    /// alone. Older writers may omit counts, and a delete manifest may fail
-    /// to read or hold a delete file that is not applied; planning then has
-    /// no statistic and COUNT uses the ordinary scan, which reports what is
-    /// wrong.
+    /// alone. Older writers may omit counts, a position-delete file's rows
+    /// are not countable without reading them, and a delete manifest may
+    /// fail to read or hold a delete file that is not applied; planning then
+    /// has no statistic and COUNT uses the ordinary scan, which applies the
+    /// deletes or reports what is wrong.
     pub fn count_live_rows(&self) -> Option<i64> {
         let rows = self.manifest_list.count_rows()?;
         let delete_manifests = self
-            .read_manifests(self.manifest_list.delete_manifests())
+            .read_delete_manifests(self.manifest_list.delete_manifests())
             .ok()?;
-        let deleted = count_deleted_rows(delete_manifests).ok()?;
+        let deleted = count_deleted_rows(&delete_manifests, self.format_version()).ok()??;
         rows.checked_sub(i64::try_from(deleted).ok()?)
     }
 
