@@ -4,18 +4,19 @@
 //! `Authorization: Bearer` header rather than a presigned URL (a presigned URL
 //! expires after an hour, stranding files cached across queries).
 //!
-//! The token is minted by the `object_store` crate, from the first of the
-//! Application Default Credentials sources that is there: the file
-//! [`GcsStore::with_credentials_file`] was opened with, else the file at
-//! `GOOGLE_APPLICATION_CREDENTIALS`, else the well-known file that
-//! `gcloud auth application-default login` writes (so a developer with gcloud
-//! needs no extra config), else the **GCE metadata server** (workload identity
-//! on Google compute). A credentials file is either a **service-account** key
-//! or an **authorized_user** file. The token is kept current in the
-//! background ([`RefreshedCredentials`]), one per credentials file whatever
-//! the number of stores, so neither the control thread nor a worker ever
-//! mints: opening the first file of a store waits for the first token, and
-//! everything after reads the one held.
+//! The token is minted from the first of the Application Default Credentials
+//! sources that is there: the file [`GcsStore::with_credentials_file`] was
+//! opened with, else the file at `GOOGLE_APPLICATION_CREDENTIALS`, else the
+//! well-known file that `gcloud auth application-default login` writes (so a
+//! developer with gcloud needs no extra config), else the **GCE metadata
+//! server** (workload identity on Google compute). A credentials file is
+//! either a **service-account** key (a self-signed RS256 JWT exchanged for an
+//! access token) or an **authorized_user** file (refresh-token grant). The
+//! token is kept current in the background ([`RefreshedCredentials`]), one per
+//! credentials file whatever the number of stores, and minted again once it
+//! is within [`TOKEN_RENEWAL_MARGIN`] seconds of expiring, so neither the
+//! control thread nor a worker ever mints: opening the first file of a store
+//! waits for the first token, and everything after reads the one held.
 //!
 //! A store opened with a token handed to it ([`GcsStore::with_token`]) mints
 //! none: it authenticates with that token until its owner hands it another
@@ -35,13 +36,26 @@ use super::{
     encode_child_key, object_key, parse_iso8601_millis, percent_encode,
 };
 use crate::refreshed_credentials::{
-    Asked, REFRESH_INTERVAL, RefreshedCredentials, ask_provider, retry_briefly,
+    Asked, Fetched, REFRESH_INTERVAL, RefreshedCredentials, fetch_when_due, unix_now,
 };
+use base64::Engine;
 use dispatch::io::RequestAuth;
-use object_store::gcp::{GcpCredentialProvider, GoogleCloudStorageBuilder};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
+
+/// Mint a token again once the one held is within this many seconds of
+/// expiry.
+const TOKEN_RENEWAL_MARGIN: u64 = 240;
+
+/// How long one request of a mint gets to be answered.
+const MINT_TIMEOUT: Duration = Duration::from_secs(30);
+
+const TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
+const OAUTH_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+const METADATA_TOKEN_URI: &str =
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 
 /// The real GCS API origin. Tests point at an emulator instead via
 /// `STORAGE_EMULATOR_HOST` (the convention `fake-gcs-server` and the Google
@@ -258,59 +272,128 @@ fn get_shared_token(credentials_file: Option<String>) -> Arc<RefreshedCredential
     let token = shared_tokens
         .entry(credentials_file.clone())
         .or_insert_with(|| {
-            let mut provider = None;
-            let mint_token = move |runtime: &tokio::runtime::Runtime| {
-                if provider.is_none() {
-                    match find_token_provider(credentials_file.as_deref()) {
-                        Ok(found) => provider = Some(found),
-                        Err(reason) => return Asked::Failed(reason),
-                    }
-                }
-                let (provider, source) = provider.as_ref().expect("the provider was just found");
-                match ask_provider(runtime, provider.as_ref()) {
-                    Ok(credential) => Asked::Credentials(format_bearer_header(&credential.bearer)),
-                    Err(reason) => {
-                        Asked::Failed(format!("minting a GCS token from {source}: {reason}"))
-                    }
-                }
+            let agent = ureq::AgentBuilder::new().timeout(MINT_TIMEOUT).build();
+            let mint = move || match mint_token(&agent, credentials_file.as_deref()) {
+                Ok((token, lifetime)) => Asked::Credentials(Fetched {
+                    credentials: format_bearer_header(&token),
+                    expires_at: Some(unix_now() + lifetime),
+                }),
+                Err(error) => Asked::Failed(error.to_string()),
             };
             Arc::new(RefreshedCredentials::new(
                 "gcs-token",
                 REFRESH_INTERVAL,
-                Box::new(mint_token),
+                fetch_when_due(TOKEN_RENEWAL_MARGIN, mint),
             ))
         });
     Arc::clone(token)
 }
 
-/// The provider of the first Application Default Credentials source that is
-/// there, and that source's description: the configured credentials file, else
-/// the one `GOOGLE_APPLICATION_CREDENTIALS` names, else the file
-/// `gcloud auth application-default login` writes, else the metadata server.
-fn find_token_provider(
-    credentials_file: Option<&str>,
-) -> std::result::Result<(GcpCredentialProvider, String), String> {
-    let credentials_file = credentials_file
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").map(PathBuf::from))
-        .or_else(|| well_known_credentials_path().filter(|path| path.is_file()));
-    // Only the provider is used, so the bucket is never addressed.
-    let mut builder = GoogleCloudStorageBuilder::new()
-        .with_bucket_name("unaddressed")
-        .with_retry(retry_briefly());
-    let source = match &credentials_file {
-        Some(path) => {
-            builder = builder.with_application_credentials(path.to_string_lossy());
-            format!("the credentials file {}", path.display())
-        }
-        None => "the metadata server, as there is no configured credentials file, no \
-                 GOOGLE_APPLICATION_CREDENTIALS and no gcloud application-default credentials"
-            .to_string(),
-    };
-    let store = builder
-        .build()
-        .map_err(|error| format!("reading {source}: {error}"))?;
-    Ok((Arc::clone(store.credentials()), source))
+/// Mint a fresh access token, returning `(token, lifetime_seconds)`, walking
+/// the Application Default Credentials chain: the configured credentials
+/// file, else an explicit `GOOGLE_APPLICATION_CREDENTIALS` file, else the
+/// gcloud-written well-known file, else the metadata server.
+fn mint_token(agent: &ureq::Agent, credentials_file: Option<&str>) -> Result<(String, u64)> {
+    if let Some(path) = credentials_file {
+        return token_from_credentials_file(agent, path);
+    }
+    if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        return token_from_credentials_file(agent, &path);
+    }
+    if let Some(path) = well_known_credentials_path()
+        && path.is_file()
+    {
+        return token_from_credentials_file(agent, &path.to_string_lossy());
+    }
+    metadata_token(agent)
+}
+
+/// Mint a token from a credentials file (a service-account key or an
+/// authorized-user file), dispatching on its `type`.
+fn token_from_credentials_file(agent: &ureq::Agent, path: &str) -> Result<(String, u64)> {
+    let bytes = std::fs::read(path).map_err(|source| StoreError::Io {
+        key: path.to_string(),
+        source,
+    })?;
+    let credentials: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| StoreError::Config(format!("parsing {path}: {e}")))?;
+    match credentials.get("type").and_then(|t| t.as_str()) {
+        Some("service_account") => service_account_token(agent, &credentials),
+        Some("authorized_user") => authorized_user_token(agent, &credentials),
+        other => Err(StoreError::Config(format!(
+            "unsupported credential type {other:?} in {path}"
+        ))),
+    }
+}
+
+/// Service-account flow: build and RS256-sign a JWT asserting our identity,
+/// then exchange it for an access token.
+fn service_account_token(
+    agent: &ureq::Agent,
+    credentials: &serde_json::Value,
+) -> Result<(String, u64)> {
+    let client_email = field(credentials, "client_email")?;
+    let private_key_pem = field(credentials, "private_key")?;
+    let token_uri = credentials
+        .get("token_uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or(OAUTH_TOKEN_URI);
+
+    let now = unix_now();
+    let header = base64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = format!(
+        r#"{{"iss":"{client_email}","scope":"{TOKEN_SCOPE}","aud":"{token_uri}","iat":{now},"exp":{}}}"#,
+        now + 3600
+    );
+    let claims = base64url(claims.as_bytes());
+    let signing_input = format!("{header}.{claims}");
+    let signature = rs256_sign(&private_key_pem, signing_input.as_bytes())?;
+    let jwt = format!("{signing_input}.{}", base64url(&signature));
+
+    let response = agent
+        .post(token_uri)
+        .send_form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", &jwt),
+        ])
+        .map_err(|e| StoreError::Http(format!("gcs token exchange: {e}")))?;
+    parse_token_response(response)
+}
+
+/// Authorized-user flow (`gcloud auth application-default login`): exchange a
+/// refresh token for an access token.
+fn authorized_user_token(
+    agent: &ureq::Agent,
+    credentials: &serde_json::Value,
+) -> Result<(String, u64)> {
+    let client_id = field(credentials, "client_id")?;
+    let client_secret = field(credentials, "client_secret")?;
+    let refresh_token = field(credentials, "refresh_token")?;
+    let response = agent
+        .post(OAUTH_TOKEN_URI)
+        .send_form(&[
+            ("client_id", &client_id),
+            ("client_secret", &client_secret),
+            ("refresh_token", &refresh_token),
+            ("grant_type", "refresh_token"),
+        ])
+        .map_err(|e| StoreError::Http(format!("gcs token refresh: {e}")))?;
+    parse_token_response(response)
+}
+
+/// GCE/GKE/Cloud Run metadata server (workload identity).
+fn metadata_token(agent: &ureq::Agent) -> Result<(String, u64)> {
+    let response = agent
+        .get(METADATA_TOKEN_URI)
+        .set("Metadata-Flavor", "Google")
+        .call()
+        .map_err(|e| {
+            StoreError::Config(format!(
+                "no configured credentials file, no GOOGLE_APPLICATION_CREDENTIALS, no \
+                 gcloud application-default credentials, and metadata server unavailable: {e}"
+            ))
+        })?;
+    parse_token_response(response)
 }
 
 impl ObjectStore for GcsStore {
@@ -673,6 +756,13 @@ struct ObjectItem {
     updated: String,
 }
 
+#[derive(serde::Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default = "default_expiry")]
+    expires_in: u64,
+}
+
 /// The path `gcloud auth application-default login` writes its credentials to:
 /// `$CLOUDSDK_CONFIG/application_default_credentials.json` when that env var is
 /// set, else the per-user gcloud config dir (`%APPDATA%\gcloud` on Windows,
@@ -696,6 +786,60 @@ fn well_known_credentials_path() -> Option<PathBuf> {
                 .join(FILE)
         })
     }
+}
+
+fn default_expiry() -> u64 {
+    3600
+}
+
+fn parse_token_response(response: ureq::Response) -> Result<(String, u64)> {
+    let token: TokenResponse = response
+        .into_json()
+        .map_err(|e| StoreError::Config(format!("parsing token response: {e}")))?;
+    Ok((token.access_token, token.expires_in))
+}
+
+fn field(credentials: &serde_json::Value, name: &str) -> Result<String> {
+    credentials
+        .get(name)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| StoreError::Config(format!("credential file missing `{name}`")))
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// RS256-sign `message` with a PEM-encoded PKCS#8 RSA private key (the
+/// `private_key` field of a GCS service-account JSON).
+fn rs256_sign(private_key_pem: &str, message: &[u8]) -> Result<Vec<u8>> {
+    let der = pem_to_der(private_key_pem)?;
+    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
+        .map_err(|e| StoreError::Config(format!("invalid service-account private key: {e}")))?;
+    let mut signature = vec![0u8; key_pair.public().modulus_len()];
+    let rng = ring::rand::SystemRandom::new();
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &rng,
+            message,
+            &mut signature,
+        )
+        .map_err(|e| StoreError::Config(format!("signing service-account JWT: {e}")))?;
+    Ok(signature)
+}
+
+/// Strip the PEM armor and base64-decode to DER.
+fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("");
+    base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .map_err(|e| StoreError::Config(format!("decoding PEM private key: {e}")))
 }
 
 #[cfg(test)]

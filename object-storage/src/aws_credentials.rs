@@ -1,27 +1,30 @@
 //! The AWS identity a process runs as: where an S3 store's signing keys come
 //! from when nobody handed it any.
 //!
-//! An [`AwsCredentialChain`] signs with the keys of the one source its
-//! environment configures, as the `object_store` crate picks and reads it:
+//! An [`AwsCredentialChain`] looks where the AWS SDKs look, and signs with the
+//! keys of the first source its environment configures:
 //!
 //! 1. the environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for a
 //!    session's keys, `AWS_SESSION_TOKEN`;
-//! 2. a web identity token: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`,
-//!    as an EKS service account's IAM role sets them;
-//! 3. the container credentials endpoint: `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`
-//!    as an ECS task sets it, or `AWS_CONTAINER_CREDENTIALS_FULL_URI` with
-//!    `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` as EKS Pod Identity sets them;
-//! 4. with none of those, the EC2 instance metadata service: the keys of the
-//!    IAM role attached to the instance.
+//! 2. the container credentials endpoint:
+//!    `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or
+//!    `AWS_CONTAINER_CREDENTIALS_FULL_URI`, as an ECS task or EKS Pod Identity
+//!    sets them;
+//! 3. with neither, the EC2 instance metadata service: the keys of the IAM
+//!    role attached to the instance.
 //!
-//! A configured source that fails is an error. The instance metadata service
-//! is nothing anyone configured, so when it gives no keys the process has no
-//! AWS identity and its requests go unsigned, with what the service answered
-//! kept for the error of a request S3 then denies.
+//! A configured source that fails is an error rather than a reason to try the
+//! next one, which would sign as someone else. The instance metadata service
+//! is nothing anyone configured, so when it does not answer or names no role
+//! the process has no AWS identity and its requests go unsigned, with the
+//! reason kept for the error of a request S3 then denies.
 //!
-//! The keys are kept current in the background ([`RefreshedCredentials`]), so
-//! neither the control thread nor a worker on the ring ever asks a source
-//! itself. Opening the first store waits for the source's first answer.
+//! The keys of the last two sources are a session's and expire within hours.
+//! They are kept current in the background ([`RefreshedCredentials`]) and
+//! fetched again once they are within [`KEYS_RENEWAL_MARGIN`] seconds of
+//! expiring, so neither the control thread nor a worker on the ring ever asks
+//! a source itself. Opening the first store waits for the source's first
+//! answer.
 //!
 //! [`AwsCredentialChain::ambient`] is the chain over the process's own
 //! environment, shared so that every store signs with the same keys and the
@@ -31,32 +34,35 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use object_store::aws::{AmazonS3Builder, AwsCredentialProvider};
-
+use crate::instance_bandwidth::{
+    INSTANCE_METADATA_ENDPOINT, METADATA_CONNECT_TIMEOUT, METADATA_TIMEOUT,
+};
 use crate::refreshed_credentials::{
-    Asked, REFRESH_INTERVAL, RefreshedCredentials, ask_provider, retry_briefly,
+    Asked, Fetched, REFRESH_INTERVAL, RefreshedCredentials, fetch_when_due,
 };
 use crate::s3::S3Keys;
-use crate::{Result, StoreError};
+use crate::{Result, StoreError, parse_iso8601_millis};
 
-/// The variables that configure a source, each under the name `object_store`
-/// takes it by once lowercased.
-const SOURCE_VARIABLES: [&str; 10] = [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_ROLE_ARN",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-];
+/// Fetch a session's keys again once they are within this many seconds of
+/// expiry. The instance metadata service publishes the next keys at least
+/// this long before the current ones expire.
+const KEYS_RENEWAL_MARGIN: u64 = 300;
+
+/// How long a container's credentials endpoint gets to answer.
+const CONTAINER_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Where the ECS agent answers from inside a task.
+const ECS_AGENT_ENDPOINT: &str = "http://169.254.170.2";
+
+/// Where the instance metadata service lists the role attached to the
+/// instance, and under which it serves that role's keys.
+const INSTANCE_ROLE_KEYS_PATH: &str = "/latest/meta-data/iam/security-credentials/";
 
 /// Where a chain looks for keys, as an error about finding none names them.
 pub(crate) const KEY_SOURCES: &str = "the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY variables, \
-     a web identity token, a container credentials endpoint, and the role of the EC2 instance";
+     a container credentials endpoint, and the role of the EC2 instance";
+
+type FetchedKeys = Fetched<Arc<S3Keys>>;
 
 /// The keys of the identity one environment gives a process. One cell is
 /// shared by every store opened with the chain, so keys replaced before they
@@ -96,34 +102,9 @@ impl AwsCredentialChain {
         variables: HashMap<String, String>,
         interval: Duration,
     ) -> Arc<Self> {
-        let mut source = None;
-        let ask_source = move |runtime: &tokio::runtime::Runtime| {
-            if source.is_none() {
-                match find_source(&variables) {
-                    Ok(found) => source = Some(found),
-                    Err(reason) => return Asked::Failed(reason),
-                }
-            }
-            let (provider, is_named) = match source.as_ref().expect("the source was just found") {
-                KeySource::None(reason) => return Asked::NoIdentity(reason.to_string()),
-                KeySource::Provider { provider, is_named } => (provider, *is_named),
-            };
-            match ask_provider(runtime, provider.as_ref()) {
-                Ok(credential) => Asked::Credentials(Arc::new(S3Keys {
-                    access_key: credential.key_id.clone(),
-                    secret_key: credential.secret_key.clone(),
-                    session_token: credential.token.clone(),
-                })),
-                Err(reason) if is_named => {
-                    Asked::Failed(format!("reading AWS credentials: {reason}"))
-                }
-                Err(reason) => Asked::NoIdentity(format!(
-                    "the EC2 instance metadata service gave no role's keys: {reason}"
-                )),
-            }
-        };
+        let ask_source = fetch_when_due(KEYS_RENEWAL_MARGIN, move || find_keys(&variables));
         Arc::new(Self {
-            keys: RefreshedCredentials::new("aws-credentials", interval, Box::new(ask_source)),
+            keys: RefreshedCredentials::new("aws-credentials", interval, ask_source),
         })
     }
 
@@ -147,61 +128,203 @@ impl AwsCredentialChain {
     }
 }
 
-/// Where one environment's keys come from.
-enum KeySource {
-    /// Nowhere, and why.
-    None(&'static str),
-    Provider {
-        provider: AwsCredentialProvider,
-        /// Whether the environment names this source. The instance metadata
-        /// service is the one nothing names.
-        is_named: bool,
-    },
+/// Look for keys where the AWS SDKs look, in their order: the environment, a
+/// container's credentials endpoint, then the role of the EC2 instance.
+fn find_keys(variables: &HashMap<String, String>) -> Asked<FetchedKeys> {
+    let configured = read_environment_keys(variables)
+        .transpose()
+        .or_else(|| fetch_container_keys(variables).transpose());
+    match configured {
+        Some(Ok(fetched)) => Asked::Credentials(fetched),
+        Some(Err(reason)) => Asked::Failed(reason),
+        None => fetch_instance_role_keys(variables),
+    }
 }
 
-/// The source the environment `variables` configure. A variable set to
-/// nothing counts as not set, as it does to the AWS SDKs.
-fn find_source(variables: &HashMap<String, String>) -> std::result::Result<KeySource, String> {
-    let read_variable = |name: &str| variables.get(name).filter(|value| !value.trim().is_empty());
-    let is_set = |name: &str| read_variable(name).is_some();
-    if is_set("AWS_ACCESS_KEY_ID") != is_set("AWS_SECRET_ACCESS_KEY") {
-        return Err("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together".to_string());
-    }
-    let names_a_source = is_set("AWS_ACCESS_KEY_ID")
-        || is_set("AWS_SECRET_ACCESS_KEY")
-        || (is_set("AWS_WEB_IDENTITY_TOKEN_FILE") && is_set("AWS_ROLE_ARN"))
-        || is_set("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
-        || (is_set("AWS_CONTAINER_CREDENTIALS_FULL_URI")
-            && is_set("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"));
-    let is_metadata_disabled = read_variable("AWS_EC2_METADATA_DISABLED")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if !names_a_source && is_metadata_disabled {
-        return Ok(KeySource::None(
-            "AWS_EC2_METADATA_DISABLED turns the EC2 instance metadata service off",
-        ));
-    }
+/// The value of the environment variable `name`. One set to nothing counts as
+/// not set, as it does to the AWS SDKs.
+fn read_variable<'a>(variables: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    variables
+        .get(name)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
 
-    // Only the provider is used, so the bucket is never addressed.
-    let mut builder = AmazonS3Builder::new()
-        .with_bucket_name("unaddressed")
-        .with_retry(retry_briefly());
-    for name in SOURCE_VARIABLES {
-        if let Some(value) = read_variable(name) {
-            let key = name
-                .to_ascii_lowercase()
-                .parse()
-                .expect("a source variable is an object_store configuration key");
-            builder = builder.with_config(key, value);
+/// The keys handed over in the environment, which never expire here: a
+/// session's keys set this way last until the session does. A key without its
+/// pair is an error rather than no keys at all, which would quietly sign as
+/// whoever the next source names.
+fn read_environment_keys(
+    variables: &HashMap<String, String>,
+) -> std::result::Result<Option<FetchedKeys>, String> {
+    let access_key = read_variable(variables, "AWS_ACCESS_KEY_ID");
+    let secret_key = read_variable(variables, "AWS_SECRET_ACCESS_KEY");
+    match (access_key, secret_key) {
+        (Some(access_key), Some(secret_key)) => Ok(Some(Fetched {
+            credentials: Arc::new(S3Keys {
+                access_key: access_key.to_string(),
+                secret_key: secret_key.to_string(),
+                session_token: read_variable(variables, "AWS_SESSION_TOKEN").map(str::to_string),
+            }),
+            expires_at: None,
+        })),
+        (None, None) => Ok(None),
+        _ => Err("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together".to_string()),
+    }
+}
+
+/// The keys of the role a container platform gives its workload: an ECS
+/// task's, or the one EKS Pod Identity associates with a pod. The platform
+/// names the endpoint as `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, a path on
+/// the ECS agent's address, or as `AWS_CONTAINER_CREDENTIALS_FULL_URI`. A
+/// request presents the token in the file
+/// `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` names, read every time because the
+/// platform rotates it, else the one in `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
+fn fetch_container_keys(
+    variables: &HashMap<String, String>,
+) -> std::result::Result<Option<FetchedKeys>, String> {
+    let relative_uri = read_variable(variables, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+    let full_uri = read_variable(variables, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    let url = match (relative_uri, full_uri) {
+        (Some(relative_uri), _) => format!("{ECS_AGENT_ENDPOINT}{relative_uri}"),
+        (None, Some(full_uri)) => full_uri.to_string(),
+        (None, None) => return Ok(None),
+    };
+    let issuer = format!("the container credentials endpoint {url}");
+
+    let mut request = ureq::get(&url).timeout(CONTAINER_ENDPOINT_TIMEOUT);
+    if let Some(path) = read_variable(variables, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
+        let token = std::fs::read_to_string(path).map_err(|error| {
+            format!("reading the container authorization token {path}: {error}")
+        })?;
+        request = request.set("Authorization", token.trim());
+    } else if let Some(token) = read_variable(variables, "AWS_CONTAINER_AUTHORIZATION_TOKEN") {
+        request = request.set("Authorization", token);
+    }
+    let document: SessionKeysDocument = request
+        .call()
+        .map_err(|error| format!("asking {issuer} for keys: {error}"))?
+        .into_json()
+        .map_err(|error| format!("{issuer} answered with no keys: {error}"))?;
+    document.into_fetched_keys(&issuer).map(Some)
+}
+
+/// The keys of the IAM role attached to the EC2 instance the process runs on,
+/// which the instance metadata service hands out and rotates.
+/// `AWS_EC2_METADATA_SERVICE_ENDPOINT` names another endpoint than the
+/// link-local default, and `AWS_EC2_METADATA_DISABLED=true` skips the service
+/// altogether.
+///
+/// A service that hands out no session token is no identity rather than an
+/// error: off EC2 nothing is there to answer, or something else is. An
+/// instance without a role has no identity either. Once the service names a
+/// role, failing to read its keys is an error.
+fn fetch_instance_role_keys(variables: &HashMap<String, String>) -> Asked<FetchedKeys> {
+    let is_disabled = read_variable(variables, "AWS_EC2_METADATA_DISABLED")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if is_disabled {
+        return Asked::NoIdentity(
+            "AWS_EC2_METADATA_DISABLED turns the EC2 instance metadata service off".to_string(),
+        );
+    }
+    let endpoint = read_variable(variables, "AWS_EC2_METADATA_SERVICE_ENDPOINT")
+        .unwrap_or(INSTANCE_METADATA_ENDPOINT)
+        .trim_end_matches('/');
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(METADATA_CONNECT_TIMEOUT)
+        .timeout(METADATA_TIMEOUT)
+        .build();
+
+    // The service hands out a session token first and answers only requests
+    // that carry it.
+    let session_token = agent
+        .put(&format!("{endpoint}/latest/api/token"))
+        .set("X-aws-ec2-metadata-token-ttl-seconds", "60")
+        .call()
+        .map_err(|error| error.to_string())
+        .and_then(|response| response.into_string().map_err(|error| error.to_string()));
+    let session_token = match session_token {
+        Ok(session_token) => session_token,
+        Err(reason) => {
+            return Asked::NoIdentity(format!(
+                "the EC2 instance metadata service at {endpoint} did not answer: {reason}"
+            ));
         }
+    };
+    let roles_url = format!("{endpoint}{INSTANCE_ROLE_KEYS_PATH}");
+    let roles = agent
+        .get(&roles_url)
+        .set("X-aws-ec2-metadata-token", &session_token)
+        .call();
+    let roles = match roles.map(ureq::Response::into_string) {
+        Ok(Ok(roles)) => roles,
+        Err(ureq::Error::Status(404, _)) => String::new(),
+        Ok(Err(error)) => {
+            return Asked::Failed(format!(
+                "reading the instance's role from {roles_url}: {error}"
+            ));
+        }
+        Err(error) => {
+            return Asked::Failed(format!(
+                "asking the instance metadata service for the instance's role: {error}"
+            ));
+        }
+    };
+    let Some(role) = roles.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Asked::NoIdentity("the EC2 instance has no IAM role attached".to_string());
+    };
+
+    let issuer = format!("the instance role `{role}`");
+    let fetched = agent
+        .get(&format!("{roles_url}{role}"))
+        .set("X-aws-ec2-metadata-token", &session_token)
+        .call()
+        .map_err(|error| {
+            format!("asking the instance metadata service for the keys of {issuer}: {error}")
+        })
+        .and_then(|response| {
+            response
+                .into_json::<SessionKeysDocument>()
+                .map_err(|error| {
+                    format!(
+                        "the instance metadata service answered for {issuer} with no keys: {error}"
+                    )
+                })
+        })
+        .and_then(|document| document.into_fetched_keys(&issuer));
+    match fetched {
+        Ok(fetched) => Asked::Credentials(fetched),
+        Err(reason) => Asked::Failed(reason),
     }
-    if let Some(endpoint) = read_variable("AWS_EC2_METADATA_SERVICE_ENDPOINT") {
-        builder = builder.with_metadata_endpoint(endpoint.trim_end_matches('/'));
+}
+
+/// A session's keys as the container endpoint and the instance metadata
+/// service both spell them.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SessionKeysDocument {
+    access_key_id: String,
+    secret_access_key: String,
+    token: String,
+    expiration: String,
+}
+
+impl SessionKeysDocument {
+    /// The keys of this document, which `issuer` issued.
+    fn into_fetched_keys(self, issuer: &str) -> std::result::Result<FetchedKeys, String> {
+        let expires_at_millis = parse_iso8601_millis(&self.expiration).ok_or_else(|| {
+            format!(
+                "{issuer} issued keys with an unparseable expiration `{}`",
+                self.expiration
+            )
+        })?;
+        Ok(Fetched {
+            credentials: Arc::new(S3Keys {
+                access_key: self.access_key_id,
+                secret_key: self.secret_access_key,
+                session_token: Some(self.token),
+            }),
+            expires_at: Some(expires_at_millis / 1000),
+        })
     }
-    let store = builder
-        .build()
-        .map_err(|error| format!("reading the AWS credentials the environment names: {error}"))?;
-    Ok(KeySource::Provider {
-        provider: Arc::clone(store.credentials()),
-        is_named: names_a_source,
-    })
 }

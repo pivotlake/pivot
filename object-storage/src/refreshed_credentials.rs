@@ -2,28 +2,22 @@
 //! authenticates as on its own: the keys of the process's AWS identity, the
 //! token of its Google one.
 //!
-//! The `object_store` crate finds and renews the credentials: each of its
-//! providers caches what it fetched and fetches again shortly before that
-//! expires. Its providers are async, so one thread per identity owns a
-//! current-thread tokio runtime and asks the provider every
-//! [`REFRESH_INTERVAL`], writing the answer into a cell. Nothing else is
-//! async: the first [`wait`](RefreshedCredentials::wait) starts the thread and
-//! blocks until it has answered, and every later reader, on the control thread
-//! or a worker on the ring, only reads the cell.
+//! One thread per identity asks the identity's source every
+//! [`REFRESH_INTERVAL`] and writes the answer into a cell. A source answers
+//! with the credentials it already fetched until they are minutes from
+//! expiring, and only then makes its blocking round trip. The first
+//! [`wait`](RefreshedCredentials::wait) starts the thread and blocks until it
+//! has answered, and every later reader, on the control thread or a worker on
+//! the ring, only reads the cell.
 
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use object_store::{CredentialProvider, RetryConfig};
-
-/// How often a provider is asked. It answers from its cache until the
+/// How often a source is asked. It answers from what it holds until the
 /// credentials are minutes from expiring, so most asks cost nothing.
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long a provider gets to answer one ask before it counts as failed.
-const ASK_DEADLINE: Duration = Duration::from_secs(30);
-
-/// How long credentials stay in use while their renewal fails. A provider
+/// How long credentials stay in use while their renewal fails. A source
 /// renews credentials asked for within four minutes of their expiry, so the
 /// first ask that fails comes at least three and a half minutes before it:
 /// within this they are still valid; past it they may not be, and reading
@@ -38,8 +32,8 @@ pub(crate) enum Asked<C> {
     Failed(String),
 }
 
-/// Asks an identity's source, on the refresher thread and inside its runtime.
-pub(crate) type AskSource<C> = Box<dyn FnMut(&tokio::runtime::Runtime) -> Asked<C> + Send>;
+/// Asks an identity's source, on the refresher thread.
+pub(crate) type AskSource<C> = Box<dyn FnMut() -> Asked<C> + Send>;
 
 /// What the cell holds: the last answer that stands.
 enum Held<C> {
@@ -124,15 +118,10 @@ fn refresh_until_dropped<C>(
     interval: Duration,
     announce_first_answer: mpsc::Sender<()>,
 ) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a current-thread tokio runtime");
-    let _runtime_context = runtime.enter();
     let mut held_before = false;
     let mut failing_since = None;
     loop {
-        let asked = ask_source(&runtime);
+        let asked = ask_source();
         {
             let Some(held) = held.upgrade() else {
                 return;
@@ -160,26 +149,41 @@ fn refresh_until_dropped<C>(
     }
 }
 
-/// The credential `provider` holds now, fetched or renewed by it when due.
-pub(crate) fn ask_provider<P>(
-    runtime: &tokio::runtime::Runtime,
-    provider: &dyn CredentialProvider<Credential = P>,
-) -> Result<Arc<P>, String> {
-    runtime.block_on(async {
-        match tokio::time::timeout(ASK_DEADLINE, provider.get_credential()).await {
-            Ok(Ok(credential)) => Ok(credential),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err(format!("no answer within {ASK_DEADLINE:?}")),
+/// Credentials a source fetched, and the Unix second they expire at; `None`
+/// for ones that never do.
+pub(crate) struct Fetched<C> {
+    pub(crate) credentials: C,
+    pub(crate) expires_at: Option<u64>,
+}
+
+/// A source that answers with what `fetch` last fetched until that is within
+/// `margin` seconds of expiring, and only then fetches again. Credentials that
+/// never expire are fetched once.
+pub(crate) fn fetch_when_due<C: Clone + Send + 'static>(
+    margin: u64,
+    mut fetch: impl FnMut() -> Asked<Fetched<C>> + Send + 'static,
+) -> AskSource<C> {
+    let mut held: Option<Fetched<C>> = None;
+    Box::new(move || {
+        let is_due = held.as_ref().is_none_or(|held| {
+            held.expires_at
+                .is_some_and(|expires_at| expires_at <= unix_now() + margin)
+        });
+        if is_due {
+            match fetch() {
+                Asked::Credentials(fetched) => held = Some(fetched),
+                Asked::NoIdentity(reason) => return Asked::NoIdentity(reason),
+                Asked::Failed(reason) => return Asked::Failed(reason),
+            }
         }
+        let held = held.as_ref().expect("credentials were just fetched");
+        Asked::Credentials(held.credentials.clone())
     })
 }
 
-/// How a provider retries one ask. The refresher asks again on its own
-/// schedule, so a single ask gives up quickly.
-pub(crate) fn retry_briefly() -> RetryConfig {
-    RetryConfig {
-        max_retries: 1,
-        retry_timeout: Duration::from_secs(10),
-        ..RetryConfig::default()
-    }
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
 }

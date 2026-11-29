@@ -6,9 +6,9 @@
 //! Every store operation here is **synchronous**: local access is plain
 //! `std::fs`; S3 and GCS go over [`ureq`] (blocking HTTP + rustls). S3 requests
 //! are signed with `aws_sigv4::http_request::sign`, a pure function we call
-//! inline; GCS requests carry an OAuth2 bearer token. The one async runtime is
-//! the background thread's that keeps the process's own credentials current. Credentials come from whoever
-//! opened the store: a metastore hands them in per datastore, and [`open_store`]
+//! inline; GCS requests carry an OAuth2 bearer token. No async runtime is
+//! involved anywhere. Credentials come from whoever opened the store: a
+//! metastore hands them in per datastore, and [`open_store`]
 //! falls back to the identity the process runs as (the AWS credential chain,
 //! Google's Application Default Credentials). [`StoreConnection`]
 //! exposes those resolved settings to format-specific adapters without making
