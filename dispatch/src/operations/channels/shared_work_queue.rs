@@ -46,7 +46,7 @@ impl<T: Send> SharedWorkQueueChannelFactory<T> {
 impl<T: Send + 'static> RootChannelFactory<T> for SharedWorkQueueChannelFactory<T> {
     type Receiver = SharedWorkQueueReceiver<T>;
 
-    fn build(self) -> Self::Receiver {
+    fn build(self, _context: &crate::OperatorBuildContext) -> Self::Receiver {
         SharedWorkQueueReceiver { queue: self.queue }
     }
 }

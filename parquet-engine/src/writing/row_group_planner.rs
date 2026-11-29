@@ -4,7 +4,7 @@
 //! zero-copy, and each column job is routed to the NUMA node that contributes
 //! the most rows to its row group.
 
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ pub(super) fn factories(topology: Topology) -> Vec<RowGroupPlannerFactory> {
 impl UnaryFactory<ReadyFile, ColumnChunkJob> for RowGroupPlannerFactory {
     type Unary = RowGroupPlanner;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RowGroupPlanner {
             node_count: self.node_count,
         })

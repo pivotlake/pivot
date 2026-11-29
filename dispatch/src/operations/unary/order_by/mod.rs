@@ -16,7 +16,7 @@ mod keys;
 
 pub use k_way_merge::{KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput};
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::{Built, BuiltUnary};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -318,7 +318,7 @@ where
 {
     type Unary = PipelineBreaker<RecordBatch, Out, OrderBySorter<O>>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(OrderBySorter {
             order_by: self.order_by,
             node_id: self.node_id,
@@ -520,12 +520,15 @@ mod tests {
     fn consumers(order_by: Vec<OrderBy>, worker_count: usize) -> Vec<OrderBySorter> {
         OrderByFactory::create_for_workers(order_by, Topology::single_node(worker_count))
             .into_iter()
-            .map(
-                |factory| match factory.build_unary(&mut BuildContext::new(0)).inner {
+            .map(|factory| {
+                match factory
+                    .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+                    .inner
+                {
                     PipelineBreaker::Consuming(sorter) => sorter,
                     _ => unreachable!("factories build consuming breakers"),
-                },
-            )
+                }
+            })
             .collect()
     }
 
@@ -583,12 +586,17 @@ mod tests {
         let mut consumers: Vec<_> =
             OrderByFactory::create_for_workers(ascending_by_key(), topology)
                 .into_iter()
-                .map(
-                    |factory| match factory.build_unary(&mut BuildContext::new(0)).inner {
+                .map(|factory| {
+                    match factory
+                        .build_unary(
+                            &crate::api::BuildContext::new(0).create_next_operator_context(),
+                        )
+                        .inner
+                    {
                         PipelineBreaker::Consuming(sorter) => sorter,
                         _ => unreachable!("factories build consuming breakers"),
-                    },
-                )
+                    }
+                })
                 .collect();
         let mut ignored = CollectSender::new();
         consumers[0]

@@ -14,7 +14,7 @@
 //! Ordered files are emitted as one local-merge request per participating node.
 //! Unordered files proceed directly to row-group planning without copying.
 
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -129,7 +129,7 @@ pub(super) fn factories(
 impl UnaryFactory<SortedPartitionRun, FileOrderInput> for FileCollectorFactory {
     type Unary = FileCollector;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<FileCollector> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<FileCollector> {
         Built::new(FileCollector {
             partition_column_names: self.partition_column_names,
             unwritten_trailing_columns: self.unwritten_trailing_columns,

@@ -106,6 +106,11 @@ impl BoundTable for ExternalParquetTable {
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         let equality_predicates = crate::equality_predicates(&self.predicates);
         let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));
+        // Only a query with live stats is told which row groups that removed.
+        if dispatcher.live_stats_enabled() {
+            self.parquet
+                .report_row_groups_pruned_by_statistics(&self.predicates, dispatcher);
+        }
         Ok(table_input_with_filter_and_eq_predicates(
             dispatcher,
             &parquet,

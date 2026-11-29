@@ -58,7 +58,13 @@ fn reclaiming_a_stale_orphan_spares_the_page_published_elsewhere() {
         .dispatcher()
         .run_on_worker(|| {
             let cache = &memory_ctx().page_caches().decompressed;
-            let open_file = OpenFile::Local(LocalFile::new(tempfile::tempfile().unwrap()).unwrap());
+            let open_file = OpenFile::Local(
+                LocalFile::new(
+                    tempfile::tempfile().unwrap(),
+                    std::path::Path::new("unnamed temporary file"),
+                )
+                .unwrap(),
+            );
             let key = page_key(&open_file, 0);
             abandon_page(cache, key.clone(), 64); // never published: its tenant is stale
             let orphan_slot = find_decompressed_slot();

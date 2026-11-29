@@ -22,7 +22,7 @@
 //! `AVG(x)` to `sum(x) / count(x)`, so an average arrives as a `Sum` slot and a
 //! `Count` slot.
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::cpu_features::multitarget_kernel;
 use crate::operations::channels::Sender;
 use crate::operations::unary::group::{
@@ -512,7 +512,7 @@ impl<A: IntCell + F64Cell + WideCell> UnaryFactory<RecordBatch, RecordBatch>
 {
     type Unary = PipelineBreaker<RecordBatch, RecordBatch, Aggregate<A>>;
 
-    fn build_unary(mut self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(mut self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(Aggregate::new(
             self.specs,
             self.sender,

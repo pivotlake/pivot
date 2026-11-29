@@ -3,11 +3,11 @@ use crate::api::BuildContext;
 use crate::data_flow::DataFlow;
 use crate::memory::Evict;
 use crate::operations::Operator;
-use crate::stats::DataFlowStats;
+use crate::stats::{CpuAndIoCounters, LiveStatsSubscription};
 use ahash::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, Once, mpsc};
 use thiserror::Error;
 
 static ID: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
@@ -30,7 +30,13 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 /// side graphs can be merged without changing that output, allowing one dataflow to
 /// contain multiple roots while preserving the fluent pipeline's primary result path.
 pub struct OperatorGraphBuilder {
+    /// The operators, which edges, roots and gates name by the index the
+    /// [`BuildContext`] allocated for each. They are added in the order
+    /// their indices were allocated, so they hold consecutive indices from
+    /// `first_operator_idx` on, and in the finished graph, which starts at
+    /// index 0, each one sits at its index.
     operators: Vec<Box<dyn Operator>>,
+    first_operator_idx: Identifier,
     /// One entry per operator: the evictor it registered while being built,
     /// or `None` for an operator that keeps no ring slots of its own.
     evictors: Vec<Option<Box<dyn Evict>>>,
@@ -43,33 +49,56 @@ pub struct OperatorGraphBuilder {
     /// [`with_producer_side_graph`](Self::with_producer_side_graph) wires them
     /// up once it does.
     awaiting_input: HashMap<usize, Vec<Identifier>>,
+    /// Pairs of an operator and the operator that uses its result without
+    /// reading it as input (see
+    /// [`with_side_input_graph`](Self::with_side_input_graph)). The dataflow
+    /// does not schedule by them; they only describe the graph to a query's
+    /// live stats.
+    side_inputs: Vec<(Identifier, Identifier)>,
     output: Identifier,
 }
 
 impl OperatorGraphBuilder {
     /// Start a graph with one root, which is also its designated output.
-    /// `evictor` is what the operator's build returned alongside it, if anything
-    /// (see [`Built`](crate::operations::Built)).
-    pub fn root(operator: Box<dyn Operator>, evictor: Option<Box<dyn Evict>>) -> Self {
+    /// `operator_idx` is the index the [`BuildContext`] allocated for the
+    /// operator, and `evictor` is what the operator's build returned
+    /// alongside it, if anything (see [`Built`](crate::operations::Built)).
+    pub fn root(
+        operator_idx: Identifier,
+        operator: Box<dyn Operator>,
+        evictor: Option<Box<dyn Evict>>,
+    ) -> Self {
         Self {
             operators: vec![operator],
+            first_operator_idx: operator_idx,
             evictors: vec![evictor],
             edges: Vec::new(),
-            roots: vec![0],
+            roots: vec![operator_idx],
             gates: HashMap::default(),
             awaiting_input: HashMap::default(),
-            output: 0,
+            side_inputs: Vec::new(),
+            output: operator_idx,
         }
     }
 
-    /// Append an operator to the graph's designated output path, with the
-    /// evictor its build returned alongside it, if any.
-    pub fn with(mut self, operator: Box<dyn Operator>, evictor: Option<Box<dyn Evict>>) -> Self {
-        let next = self.operators.len();
-        self.edges.push((self.output, next));
+    /// Append an operator to the graph's designated output path, under the
+    /// index the [`BuildContext`] allocated for it and with the evictor its
+    /// build returned alongside it, if any.
+    pub fn with(
+        mut self,
+        operator_idx: Identifier,
+        operator: Box<dyn Operator>,
+        evictor: Option<Box<dyn Evict>>,
+    ) -> Self {
+        assert_eq!(
+            operator_idx,
+            self.first_operator_idx + self.operators.len(),
+            "an operator is added right after the ones built before it"
+        );
+        self.edges.push((self.output, operator_idx));
         self.operators.push(operator);
         self.evictors.push(evictor);
-        self.output = next;
+        self.output = operator_idx;
         self
     }
 
@@ -94,30 +123,38 @@ impl OperatorGraphBuilder {
         self
     }
 
-    /// Merge a disconnected side graph while preserving this graph's output path.
+    /// Merge a disconnected side graph while preserving this graph's output
+    /// path. Both graphs name their operators by indices one [`BuildContext`]
+    /// allocated, so nothing is renumbered.
     pub fn with_side_graph(mut self, mut side: Self) -> Self {
-        let offset = self.operators.len();
+        assert_eq!(
+            side.first_operator_idx,
+            self.first_operator_idx + self.operators.len(),
+            "a side graph is built right after the graph it is merged into"
+        );
         self.operators.append(&mut side.operators);
         self.evictors.append(&mut side.evictors);
-        self.edges.extend(
-            side.edges
-                .into_iter()
-                .map(|(publisher, subscriber)| (publisher + offset, subscriber + offset)),
-        );
-        self.roots
-            .extend(side.roots.into_iter().map(|root| root + offset));
-        self.gates.extend(
-            side.gates
-                .into_iter()
-                .map(|(root, gates)| (root + offset, gates)),
-        );
+        self.edges.extend(side.edges);
+        self.roots.extend(side.roots);
+        self.gates.extend(side.gates);
         for (tag, nodes) in side.awaiting_input {
-            self.awaiting_input
-                .entry(tag)
-                .or_default()
-                .extend(nodes.into_iter().map(|node| node + offset));
+            self.awaiting_input.entry(tag).or_default().extend(nodes);
         }
+        self.side_inputs.append(&mut side.side_inputs);
         self
+    }
+
+    /// Merge a side graph whose result operator `user_idx` of this graph
+    /// uses without reading it as input, as a join's probe uses its build
+    /// side. The dataflow runs the two as disconnected graphs, exactly as
+    /// after [`with_side_graph`](Self::with_side_graph); that `user_idx`
+    /// uses the side graph's output is kept only to describe the graph to a
+    /// query's live stats.
+    pub fn with_side_input_graph(self, side: Self, user_idx: Identifier) -> Self {
+        let side_output = side.output;
+        let mut merged = self.with_side_graph(side);
+        merged.side_inputs.push((side_output, user_idx));
+        merged
     }
 
     /// Merge a side graph whose output feeds every node registered under `tag`
@@ -128,7 +165,7 @@ impl OperatorGraphBuilder {
     /// nodes: it runs them before making more of its output, and holds their
     /// finish until it has finished.
     pub fn with_producer_side_graph(self, side: Self, tag: usize) -> Self {
-        let producer = self.operators.len() + side.output;
+        let producer = side.output;
         let mut merged = self.with_side_graph(side);
         let subscribers = merged.awaiting_input.remove(&tag).unwrap_or_default();
         merged
@@ -144,7 +181,7 @@ impl OperatorGraphBuilder {
         id: Identifier,
         cancelled: Arc<AtomicBool>,
         err_tx: mpsc::Sender<crate::data_flow::Error>,
-        stats_tx: mpsc::Sender<DataFlowStats>,
+        stats_tx: mpsc::Sender<CpuAndIoCounters>,
         collect_stats: bool,
     ) -> DataFlow {
         DataFlow::new(
@@ -172,7 +209,7 @@ pub struct DataFlowBuilder {
     /// A sender for errors that may occur during running
     err_tx: mpsc::Sender<crate::data_flow::Error>,
     /// Where this worker's stats tally is shipped (used only when `collect_stats`)
-    stats_tx: mpsc::Sender<DataFlowStats>,
+    stats_tx: mpsc::Sender<CpuAndIoCounters>,
     /// Whether the query opted into per-dataflow stats collection
     collect_stats: bool,
     /// Whether this dataflow is profiled: it runs exclusively (the worker pauses
@@ -180,6 +217,10 @@ pub struct DataFlowBuilder {
     /// launching dispatcher was marked (see [`with_profiling`](Self::with_profiling)).
     #[cfg(feature = "perf")]
     profiled: bool,
+    /// Who receives this dataflow's live stats, and the flag every worker's
+    /// builder of this dataflow shares so that exactly one of them sends the
+    /// description of its operators. `None` when the query did not subscribe.
+    live_stats: Option<(LiveStatsSubscription, Arc<Once>)>,
     /// Builds the per-worker operator graph.
     build: Box<dyn FnOnce(&mut BuildContext) -> OperatorGraphBuilder + Send>,
 }
@@ -189,7 +230,7 @@ impl DataFlowBuilder {
         build: Box<dyn FnOnce(&mut BuildContext) -> OperatorGraphBuilder + Send>,
         cancelled: Arc<AtomicBool>,
         err_tx: mpsc::Sender<crate::data_flow::Error>,
-        stats_tx: mpsc::Sender<DataFlowStats>,
+        stats_tx: mpsc::Sender<CpuAndIoCounters>,
         collect_stats: bool,
     ) -> Self {
         Self {
@@ -199,8 +240,22 @@ impl DataFlowBuilder {
             collect_stats,
             #[cfg(feature = "perf")]
             profiled: false,
+            live_stats: None,
             build,
         }
+    }
+
+    /// Have the dataflow this builds send its live stats to `subscription`.
+    /// Every worker's builder of one launched dataflow is given the same
+    /// `operators_sent`, so the first of them to build sends the description
+    /// of the dataflow's operators and the others send only their stats.
+    pub fn with_live_stats(
+        mut self,
+        subscription: LiveStatsSubscription,
+        operators_sent: Arc<Once>,
+    ) -> Self {
+        self.live_stats = Some((subscription, operators_sent));
+        self
     }
 
     /// Mark this builder's dataflow profiled, so it runs exclusively while a
@@ -217,9 +272,26 @@ impl DataFlowBuilder {
         // The id is chosen before any operator exists, so operators can learn it
         // from the context while they are being built.
         let dataflow_id = next_dataflow_id();
-        let mut context = BuildContext::new(dataflow_id);
-        let graph = match catch_unwind(AssertUnwindSafe(|| (self.build)(&mut context))) {
-            Ok(graph) => graph,
+        let context = BuildContext::new(dataflow_id);
+        let mut context = match &self.live_stats {
+            Some((subscription, _)) => context.with_live_stats_sender(subscription.sender.clone()),
+            None => context,
+        };
+        let (graph, side_inputs) = match catch_unwind(AssertUnwindSafe(|| {
+            let graph = (self.build)(&mut context);
+            // The dataflow finds an operator by its position, and everything
+            // built names it by its allocated index.
+            assert_eq!(
+                (graph.first_operator_idx, graph.operators.len()),
+                (0, context.count_allocated_operators()),
+                "the graph holds every operator an index was allocated for"
+            );
+            graph
+        })) {
+            Ok(mut graph) => {
+                let side_inputs = std::mem::take(&mut graph.side_inputs);
+                (graph, side_inputs)
+            }
             Err(e) => {
                 let msg = e
                     .downcast_ref::<String>()
@@ -253,7 +325,12 @@ impl DataFlowBuilder {
         );
         #[cfg(feature = "perf")]
         let data_flow = data_flow.with_profiling(self.profiled);
-        Ok(data_flow)
+        Ok(match self.live_stats {
+            Some((subscription, operators_sent)) => {
+                data_flow.with_live_stats(subscription, &operators_sent, &side_inputs)
+            }
+            None => data_flow,
+        })
     }
 }
 
@@ -283,8 +360,8 @@ mod tests {
         }
     }
 
-    fn root() -> OperatorGraphBuilder {
-        OperatorGraphBuilder::root(Box::new(InertOperator), None)
+    fn root(operator_idx: Identifier) -> OperatorGraphBuilder {
+        OperatorGraphBuilder::root(operator_idx, Box::new(InertOperator), None)
     }
 
     #[test]
@@ -292,14 +369,14 @@ mod tests {
         let inner_gate = Arc::new(AtomicBool::new(false));
         let outer_gate = Arc::new(AtomicBool::new(false));
 
-        let inner_join = root()
+        let inner_join = root(0)
             .gated_by(inner_gate.clone())
-            .with(Box::new(InertOperator), None)
-            .with_side_graph(root());
+            .with(1, Box::new(InertOperator), None)
+            .with_side_graph(root(2));
         let graph = inner_join
             .gated_by(outer_gate.clone())
-            .with(Box::new(InertOperator), None)
-            .with_side_graph(root());
+            .with(3, Box::new(InertOperator), None)
+            .with_side_graph(root(4));
 
         assert_eq!(graph.roots, vec![0, 2, 4]);
         let probe_gates = &graph.gates[&0];

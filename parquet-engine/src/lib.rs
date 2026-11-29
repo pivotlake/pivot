@@ -49,6 +49,7 @@ pub mod file_entry;
 pub use external::bind_read_parquet;
 
 pub(crate) mod reading;
+pub use reading::scan_live_stats;
 pub use reading::{
     ColumnDecoderError, DecodeRange, DecoderFactory, DecompressorError, DecompressorFactory,
     IndexerFactory, MaterializerFactory, RangeCutterFactory, RowGroupFetcherFactory,
@@ -117,7 +118,11 @@ pub(crate) mod test_utils {
     pub fn dummy_row_group() -> Arc<RowGroupMetadata> {
         Arc::new(RowGroupMetadata {
             open_file: OpenFile::Local(
-                LocalFile::new(std::fs::File::open("/dev/null").unwrap()).unwrap(),
+                LocalFile::new(
+                    std::fs::File::open("/dev/null").unwrap(),
+                    std::path::Path::new("/dev/null"),
+                )
+                .unwrap(),
             ),
             schema: Arc::new(Schema::empty()),
             columns: vec![],

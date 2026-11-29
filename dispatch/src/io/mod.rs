@@ -101,19 +101,31 @@ impl LocalFileIdentity {
 /// submission path.
 #[derive(Clone)]
 pub struct LocalFile {
-    file: Arc<File>,
+    opened: Arc<OpenedLocalFile>,
     identity: LocalFileIdentity,
     device_idx: hardware_queues::DeviceIndex,
 }
 
+/// What every clone of a [`LocalFile`] shares.
+struct OpenedLocalFile {
+    file: File,
+    /// The path the file was opened at, kept to tell a person which file
+    /// this is. Nothing is read or written through it.
+    path: Box<Path>,
+}
+
 impl LocalFile {
-    /// Wrap a newly opened file, reading its attributes once: they identify
-    /// it to the caches and name the block device its requests queue on.
-    pub fn new(file: File) -> std::io::Result<Self> {
+    /// Wrap a newly opened file, which was opened at `path`, reading its
+    /// attributes once: they identify it to the caches and name the block
+    /// device its requests queue on.
+    pub fn new(file: File, path: &Path) -> std::io::Result<Self> {
         let metadata = file.metadata()?;
         let device_idx = hardware_queues::register_file_device(&metadata)?;
         Ok(Self {
-            file: Arc::new(file),
+            opened: Arc::new(OpenedLocalFile {
+                file,
+                path: Box::from(path),
+            }),
             identity: LocalFileIdentity::of(&metadata),
             device_idx,
         })
@@ -127,30 +139,30 @@ impl LocalFile {
     /// requester consults to tell a read that stopped at end-of-file from one
     /// that genuinely came up short.
     pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
-        self.file.metadata()
+        self.opened.file.metadata()
     }
 
     /// Write all of `bytes` at `offset`, returning once they are written. For
     /// a write made off the workers, which have a ring to issue theirs on.
     pub(crate) fn write_all_at(&self, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-        std::os::unix::fs::FileExt::write_all_at(self.file.as_ref(), bytes, offset)
+        std::os::unix::fs::FileExt::write_all_at(&self.opened.file, bytes, offset)
     }
 
     /// Fill `bytes` from `offset`, returning once they are read. For a read
     /// made off the workers, which have a ring to issue theirs on.
     pub(crate) fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(self.file.as_ref(), bytes, offset)
+        std::os::unix::fs::FileExt::read_exact_at(&self.opened.file, bytes, offset)
     }
 
     #[cfg(test)]
     pub(crate) fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.file)
+        Arc::strong_count(&self.opened)
     }
 }
 
 impl AsRawFd for LocalFile {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.file.as_raw_fd()
+        self.opened.file.as_raw_fd()
     }
 }
 
@@ -173,6 +185,20 @@ pub enum OpenFile {
     Remote(Arc<RemoteFile>),
 }
 
+impl OpenFile {
+    /// Where the file is, for telling a person which file this is: the path
+    /// a local file was opened at, or a remote object's host and path. A
+    /// remote object's query string is left out, as it can hold a signature.
+    pub fn location(&self) -> String {
+        match self {
+            OpenFile::Local(file) => file.opened.path.display().to_string(),
+            // The cache identity is the host and the path with a NUL between
+            // them.
+            OpenFile::Remote(remote) => remote.cache_identity().replacen('\0', "", 1),
+        }
+    }
+}
+
 impl PartialEq for LocalFile {
     fn eq(&self, other: &Self) -> bool {
         self.identity == other.identity
@@ -189,12 +215,14 @@ impl Debug for LocalFile {
 
 impl OpenFile {
     /// An estimate of the memory the open holds, shared by every clone of
-    /// it: a local file's descriptor record, or a remote file's record with
-    /// the strings parsed from its URL.
+    /// it: a local file's descriptor record with the path it was opened at,
+    /// or a remote file's record with the strings parsed from its URL.
     pub fn heap_bytes(&self) -> usize {
         let counts_bytes = size_of::<[usize; 2]>();
         match self {
-            OpenFile::Local(_) => counts_bytes + size_of::<File>(),
+            OpenFile::Local(file) => {
+                counts_bytes + size_of::<OpenedLocalFile>() + file.opened.path.as_os_str().len()
+            }
             OpenFile::Remote(remote) => {
                 counts_bytes
                     + size_of::<RemoteFile>()
@@ -690,7 +718,7 @@ fn open_direct(options: &mut OpenOptions, path: &Path) -> std::io::Result<LocalF
     {
         use std::os::unix::fs::OpenOptionsExt;
         let file = options.custom_flags(libc::O_DIRECT).open(path)?;
-        LocalFile::new(file)
+        LocalFile::new(file, path)
     }
 
     #[cfg(target_os = "macos")]
@@ -701,12 +729,12 @@ fn open_direct(options: &mut OpenOptions, path: &Path) -> std::io::Result<LocalF
         if rc == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        LocalFile::new(file)
+        LocalFile::new(file, path)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let file = options.open(path)?;
-        LocalFile::new(file)
+        LocalFile::new(file, path)
     }
 }

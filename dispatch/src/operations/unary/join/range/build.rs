@@ -12,7 +12,7 @@
 //!
 //! [`to_single_worker_mpsc`]: crate::operations::channels::to_single_worker_mpsc
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::{Built, BuiltUnary};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +45,7 @@ where
 {
     type Unary = RangeBuild<T>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RangeBuild {
             spec: self.spec,
             publisher: self.publisher,
@@ -69,7 +69,7 @@ where
 {
     type Unary = RangeProbe<T>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RangeProbe::new(self.table, self.spec))
     }
 }

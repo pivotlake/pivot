@@ -6,7 +6,7 @@
 //! to produce the actual [`Group`] operator.
 
 use crate::GatherBarrier;
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::memory::{PartitionEvictor, SharedPartitionEvictor};
 use crate::numa::Topology;
 use crate::operations::UnaryFactory;
@@ -116,7 +116,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> UnaryFactory<RecordBatch, Re
 
     fn build_unary(
         self,
-        _context: &mut BuildContext,
+        _context: &OperatorBuildContext,
     ) -> BuiltUnary<PipelineBreaker<RecordBatch, RecordBatch, Group<K, V>>> {
         // The group-by and the memory context share the evictor: the group-by
         // pushes spilled scatter buffers into it, the memory context frees

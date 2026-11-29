@@ -116,6 +116,12 @@ pub enum PipelineBreaker<I, O, C: Consumer<I, O>> {
 }
 
 impl<I, O, C: Consumer<I, O>> Unary<I, O> for PipelineBreaker<I, O, C> {
+    /// The consumer's name: it is what tells one pipeline breaker, such as
+    /// an aggregate, from another, such as a sort.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<C>()
+    }
+
     fn consume(
         &mut self,
         object: I,

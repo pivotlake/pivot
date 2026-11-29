@@ -441,7 +441,7 @@ impl IORequester {
         let mut http_queue = http_requests.into_iter();
         while let Some(request) = http_queue.next() {
             match self.submit_http_request_to_backend(request) {
-                Ok(split) => stats.record_issued_remote(split),
+                Ok(split) => stats.record_issued_remote(operator_idx, split),
                 Err(error) => {
                     self.withdraw_unsubmitted_reads(std::iter::empty(), http_queue);
                     return Err(error);
@@ -451,10 +451,13 @@ impl IORequester {
         // Issued once the whole logical read is registered, so its ranges that
         // lie close together in the object share a request.
         let http_requests = self.http.issue_registered_fetches(&mut self.backend)?;
-        stats.record_issued_remote(RemoteSplit {
-            http_requests,
-            ..RemoteSplit::default()
-        });
+        stats.record_issued_remote(
+            operator_idx,
+            RemoteSplit {
+                http_requests,
+                ..RemoteSplit::default()
+            },
+        );
 
         Ok(())
     }
@@ -539,7 +542,7 @@ impl IORequester {
                 );
                 stats.stamp_issued(std::slice::from_mut(&mut request));
                 let split = self.submit_http_request_to_backend(request)?;
-                stats.record_issued_remote(split);
+                stats.record_issued_remote(operator_idx, split);
                 Ok(())
             }
         }
@@ -1621,8 +1624,7 @@ mod tests {
     }
 
     fn disabled_stats() -> StatsCollector {
-        let (tx, _rx) = mpsc::channel();
-        StatsCollector::new(tx, false)
+        StatsCollector::disabled()
     }
 
     #[test]
@@ -1635,7 +1637,7 @@ mod tests {
         let content: Vec<u8> = (0..blocks).flat_map(|b| vec![b as u8; 4096]).collect();
         std::fs::write(&path, &content).unwrap();
         let open_file =
-            OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap()).unwrap());
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap());
         let mut requester = IORequester::default();
         requester.force_fs_queue(HardwareQueue::with_capacity(capacity));
 
@@ -1696,7 +1698,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         std::fs::write(&path, (0..5500).map(pattern).collect::<Vec<_>>()).unwrap();
-        let file = LocalFile::new(std::fs::File::open(path).unwrap()).unwrap();
+        let file = LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap();
         let ranges = [FileRange::new(100, 3000), FileRange::new(4000, 1500)];
         let mut requester = IORequester::default();
 
@@ -1742,7 +1744,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         std::fs::write(&path, (0..1000).map(pattern).collect::<Vec<_>>()).unwrap();
-        let file = LocalFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let file = LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap();
         let mut requester = IORequester::default();
         requester
             .request_read_direct(
@@ -1789,7 +1791,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         std::fs::write(&path, vec![1u8; 1000]).unwrap();
-        let file = LocalFile::new(std::fs::File::open(path).unwrap()).unwrap();
+        let file = LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap();
         let mut requester = IORequester::default();
 
         requester
@@ -1827,7 +1829,7 @@ mod tests {
         let path = dir.path().join("data");
         std::fs::write(&path, [vec![1u8; 4096], vec![2u8; 4096]].concat()).unwrap();
         let open_file =
-            OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap()).unwrap());
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap());
         let shared_queue = HardwareQueue::with_capacity(1);
         let mut first = IORequester::default();
         let mut second = IORequester::default();
@@ -1892,7 +1894,7 @@ mod tests {
         let path = dir.path().join("data");
         std::fs::write(&path, vec![7; 4096]).unwrap();
         let open_file =
-            OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap()).unwrap());
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap());
         let mut owner = IORequester::default();
         let mut follower = IORequester::default();
 
@@ -1927,8 +1929,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         std::fs::write(&path, vec![0; 4096]).unwrap();
-        let write_only = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        let open_file = OpenFile::Local(LocalFile::new(write_only).unwrap());
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let open_file = OpenFile::Local(LocalFile::new(write_only, &path).unwrap());
         let mut owner = IORequester::default();
         let mut follower = IORequester::default();
         let mut retry = IORequester::default();
@@ -1974,8 +1976,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         std::fs::write(&path, vec![0; 4096]).unwrap();
-        let readable = std::fs::File::open(path).unwrap();
-        let open_file = OpenFile::Local(LocalFile::new(readable).unwrap());
+        let readable = std::fs::File::open(&path).unwrap();
+        let open_file = OpenFile::Local(LocalFile::new(readable, &path).unwrap());
         let mut owner = IORequester::default();
         let mut retry = IORequester::default();
         owner.backend.reject_reads();
@@ -3506,7 +3508,7 @@ mod tests {
         let path = dir.path().join("data");
         std::fs::write(&path, vec![0u8; 1 << 20]).unwrap();
         let open_file =
-            OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap()).unwrap());
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap());
         (open_file, dir)
     }
 

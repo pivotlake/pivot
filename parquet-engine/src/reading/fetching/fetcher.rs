@@ -40,6 +40,7 @@
 //! the fetcher, still counted against the budget, and is sent on once no
 //! in-memory row group is left, so what is in memory is worked on first.
 
+use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
@@ -77,6 +78,9 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     /// The row groups whose reads are back, oldest first, waiting to be sent
     /// on until no in-memory row group is left.
     fetched_row_groups: VecDeque<RowGroupBuffer>,
+    /// What this fetcher reports each row group it reads or finds in memory
+    /// through. It sends nothing for a query without live stats.
+    custom_stat_sender: dispatch::CustomStatSender,
 }
 
 impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
@@ -87,6 +91,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         io_row_groups_receiver: I,
         uncached_row_groups_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
         uncached_row_groups_receiver: SharedWorkQueueReceiver<QueryRowGroupMetadata>,
+        custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
             projection,
@@ -97,6 +102,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             uncached_row_groups_receiver,
             in_flight: HashMap::new(),
             fetched_row_groups: VecDeque::new(),
+            custom_stat_sender,
         }
     }
 
@@ -120,11 +126,26 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         let read_ahead_charge = io.charge_read_ahead(self.read_medium, projected_bytes);
         let request = RowGroupRequest::from(row_group, &self.projection);
         if request.reads_nothing() {
+            self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
+                request
+                    .metadata
+                    .row_group_metadata
+                    .describe_for_live_stats()
+            });
             // In memory after all. It still waits its turn behind the row
             // groups that were expected to be.
             self.fetched_row_groups
                 .push_back(request.into_row_group_buffer(None, Some(read_ahead_charge)));
         } else {
+            self.custom_stat_sender.report(ROW_GROUP_READ, || {
+                let mut row_group = request
+                    .metadata
+                    .row_group_metadata
+                    .describe_for_live_stats();
+                let bytes: usize = request.file_ranges().map(|range| range.len).sum();
+                row_group["bytes"] = bytes.into();
+                row_group
+            });
             let id = io.read(
                 &memory_ctx().page_caches().compressed,
                 request.open_file().clone(),
@@ -151,6 +172,12 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
     ) -> dispatch::UnaryResult<()> {
         let request = RowGroupRequest::from(row_group, &self.projection);
         if request.reads_nothing() {
+            self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
+                request
+                    .metadata
+                    .row_group_metadata
+                    .describe_for_live_stats()
+            });
             sender.send(request.into_row_group_buffer(None, None))?;
             return Ok(());
         }

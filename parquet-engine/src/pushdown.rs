@@ -20,6 +20,8 @@ use super::types::leaves::{
 use super::types::metadata::RowGroupMetadata;
 use super::types::table::ParquetTable;
 use crate::ScanEqualityPredicate;
+use crate::scan_live_stats::ROW_GROUP_PRUNED_BY_STATISTICS;
+use dispatch::DataFlowDispatcher;
 
 /// A single-column constant comparison offered by DuckDB during filter
 /// pushdown. Parquet-backed bindings record it and apply it when they compile,
@@ -170,23 +172,46 @@ impl ParquetTable {
     /// when every row group is removed.
     pub fn prune_row_groups(&self, predicates: &[PushedPredicate]) -> ParquetTable {
         let mut pruned = self.clone();
-        pruned.row_groups_mut().retain(|rg| {
-            !predicates.iter().any(|predicate| {
-                predicate
-                    .leaf_for_row_group(rg.as_ref())
-                    .is_some_and(|leaf| {
-                        row_group_eliminated(
-                            rg.as_ref(),
-                            leaf,
-                            predicate.compare_type,
-                            &predicate.value,
-                        )
-                        .unwrap_or(false)
-                    })
-            })
-        });
+        pruned
+            .row_groups_mut()
+            .retain(|rg| !is_eliminated_by_statistics(rg, predicates));
         pruned
     }
+
+    /// Report each row group that [`prune_row_groups`](Self::prune_row_groups)
+    /// removes for `predicates` to the live stats of the query `dispatcher`
+    /// runs, as a planning stat named
+    /// [`ROW_GROUP_PRUNED_BY_STATISTICS`].
+    /// It tests every row group again, so the compile of a scan calls it
+    /// only when the query has live stats.
+    pub fn report_row_groups_pruned_by_statistics(
+        &self,
+        predicates: &[PushedPredicate],
+        dispatcher: &DataFlowDispatcher,
+    ) {
+        for row_group in self.row_groups() {
+            if is_eliminated_by_statistics(row_group, predicates) {
+                dispatcher.report_planning_stat(ROW_GROUP_PRUNED_BY_STATISTICS, || {
+                    row_group.describe_for_live_stats()
+                });
+            }
+        }
+    }
+}
+
+/// Whether the statistics of `row_group` prove that none of its rows can
+/// match one of `predicates`. A statistics comparison that fails proves
+/// nothing.
+fn is_eliminated_by_statistics(
+    row_group: &RowGroupMetadata,
+    predicates: &[PushedPredicate],
+) -> bool {
+    predicates.iter().any(|predicate| {
+        predicate.leaf_for_row_group(row_group).is_some_and(|leaf| {
+            row_group_eliminated(row_group, leaf, predicate.compare_type, &predicate.value)
+                .unwrap_or(false)
+        })
+    })
 }
 
 /// A top-level column and the optional variant path whose statistics can prune.

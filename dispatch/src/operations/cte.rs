@@ -70,6 +70,7 @@ impl OperatorFactory<RecordBatch> for CteScanFactory {
         let (tx, rx) = self.channel_factory.build();
         context.deposit_cte_sender(self.cte_index, tx);
         OperatorGraphBuilder::root(
+            context.create_next_operator_context().operator_idx,
             Box::new(UnaryOperator::new(
                 Forward::default(),
                 rx,

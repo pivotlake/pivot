@@ -193,6 +193,17 @@ pub struct RowGroupMetadata {
 }
 
 impl RowGroupMetadata {
+    /// How a scan's custom stats name this row group in a query's live
+    /// stats: where its file is (see
+    /// [`OpenFile::location`](dispatch::io::OpenFile::location)) and its
+    /// index within that file.
+    pub fn describe_for_live_stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "file": self.open_file.location(),
+            "row_group": self.file_row_group_idx,
+        })
+    }
+
     /// How many of this row group's rows a scan returns: those not deleted.
     pub fn live_rows(&self) -> i64 {
         self.num_rows - self.count_deleted_in(0..self.num_rows as u32) as i64

@@ -690,7 +690,7 @@ pub fn selected(table: &Table, filters: &[Expression]) -> Vec<String> {
             let DataFileLocation::Local(path) = store.source(&key).unwrap() else {
                 panic!("a local store reads from a path");
             };
-            let file = LocalFile::new(std::fs::File::open(path).unwrap()).unwrap();
+            let file = LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap();
             (name, OpenFile::Local(file))
         })
         .collect();
