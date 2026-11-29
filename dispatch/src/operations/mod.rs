@@ -133,6 +133,13 @@ pub enum FinishStatus {
 /// CPU work and IO are intentionally separate: the worker can saturate the IO queue
 /// while running CPU work from a different operator, hiding disk latency.
 pub trait Operator {
+    /// The full type name of what this operator runs, which live stats
+    /// shorten and send in the description of the dataflow's operators. An
+    /// operator that wraps the type doing the work names that type instead.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Try to consume one item from the input and produce output.
     /// Returns [`WorkStatus::Ran`] if work was done, [`Pending`](WorkStatus::Pending) otherwise.
     fn run_cpu_work(&mut self, io: &mut OperatorIO) -> Result<WorkStatus>;

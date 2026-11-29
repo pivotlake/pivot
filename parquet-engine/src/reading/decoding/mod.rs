@@ -12,7 +12,7 @@ use crate::reading::range_cutter::DecodeRange;
 use crate::reading::record_batch_metadata::with_row_group;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::Sender;
 use dispatch::WorkStatus;
 use dispatch::arrays::accumulator::BatchAccumulator;
@@ -89,7 +89,7 @@ pub struct DecoderFactory {
 impl UnaryFactory<DecodeRange, RecordBatch> for DecoderFactory {
     type Unary = Decoder;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(Decoder::new(
             self.batch_size,
             self.add_row_group_metadata,
@@ -351,7 +351,11 @@ pub(crate) mod tests {
 
     pub(crate) fn make_test_table(schema: SchemaRef, num_rows: i64) -> Arc<ParquetTable> {
         let num_cols = schema.fields().len();
-        let file = dispatch::io::LocalFile::new(std::fs::File::open("/dev/null").unwrap()).unwrap();
+        let file = dispatch::io::LocalFile::new(
+            std::fs::File::open("/dev/null").unwrap(),
+            std::path::Path::new("/dev/null"),
+        )
+        .unwrap();
         Arc::new(ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             open_file: dispatch::io::OpenFile::Local(file),
             schema,
@@ -447,7 +451,11 @@ pub(crate) mod tests {
             Field::new("s", DataType::Utf8View, false),
             Field::new("v", DataType::Int32, false),
         ]));
-        let file = dispatch::io::LocalFile::new(std::fs::File::open("/dev/null").unwrap()).unwrap();
+        let file = dispatch::io::LocalFile::new(
+            std::fs::File::open("/dev/null").unwrap(),
+            std::path::Path::new("/dev/null"),
+        )
+        .unwrap();
         let column = |dictionary: bool, all_dictionary: bool| ColumnChunkMeta {
             codec: crate::thrift::general::CompressionCodec::SNAPPY,
             dictionary_page_offset: dictionary.then_some(0),
@@ -555,6 +563,7 @@ pub(crate) mod tests {
             Arc::new(eq_predicates),
             Arc::new(AtomicUsize::new(usize::MAX / 2)),
             Arc::new(WorkerAllocator::new()),
+            dispatch::CustomStatSender::default(),
         )
     }
 

@@ -36,6 +36,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER;
 use crate::{RowGroupFilter, ScanOrder};
 
 /// The NUMA node a row group is assigned to, by a hash of its stable identity
@@ -288,14 +289,16 @@ impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupInjectorFactory {
     type Receiver = RowGroupInjector;
 
     /// Runs on the worker thread, so the receiver can snapshot which node's
-    /// queue is local to it.
-    fn build(self) -> Self::Receiver {
+    /// queue is local to it. `context` is the fetcher's, which the receiver
+    /// feeds and reports as.
+    fn build(self, context: &dispatch::OperatorBuildContext) -> Self::Receiver {
         RowGroupInjector {
             numa_node_idx: dispatch::worker::current_node(),
             row_group_queues: self.row_group_queues,
             queues_claimed_first: self.queues_claimed_first,
             filter: self.filter,
             speculation: self.speculation,
+            custom_stat_sender: context.create_custom_stat_sender(),
         }
     }
 }
@@ -314,6 +317,10 @@ pub struct RowGroupInjector {
     numa_node_idx: usize,
     filter: Option<RowGroupFilter>,
     speculation: Option<Arc<SpeculationGate>>,
+    /// What each row group `filter` eliminates is reported through: the
+    /// sender of the fetcher this injector feeds. It sends nothing for a
+    /// query without live stats.
+    custom_stat_sender: dispatch::CustomStatSender,
 }
 
 impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
@@ -437,6 +444,10 @@ impl RowGroupInjector {
         if let Some(filter) = &self.filter
             && !filter(row_group.get_metadata())
         {
+            self.custom_stat_sender
+                .report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
+                    row_group.row_group_metadata.describe_for_live_stats()
+                });
             return None;
         }
         if let SpeculationTicket::Reserved(gate) = &ticket {

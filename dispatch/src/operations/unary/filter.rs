@@ -16,7 +16,7 @@
 //! input batch's survivors are gathered out of that batch and sent at once.
 
 use crate::RECORD_BATCH_SIZE;
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::arrays::accumulator::BatchAccumulator;
 use crate::arrays::{collect_set_positions, take};
 use crate::memory::SlabAllocator;
@@ -106,7 +106,7 @@ where
 {
     type Unary = Filter<F>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(Filter {
             func: self.0,
             delivery: self.1,
@@ -342,7 +342,7 @@ mod tests {
             + 'static,
     {
         FilterFactory(func, RowDelivery::Coalesced)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner
     }
 
@@ -470,7 +470,7 @@ mod tests {
                 select_by_mask(scratch, b.num_rows(), |row| row != 0)
             };
         let filter = FilterFactory(keep_but_the_first, RowDelivery::Immediate)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner;
 
         let out = run_unary_to_completion(filter, vec![batch(&[1, 2, 3]), batch(&[4, 5, 6])]);
@@ -586,7 +586,7 @@ mod tests {
     fn immediate_delivery_emits_per_input_batch() {
         init_test_free_pool(4);
         let filter = FilterFactory(keep_first_row, RowDelivery::Immediate)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner;
 
         let out = run_unary_to_completion(filter, vec![batch(&[1, 2, 3]), batch(&[4, 5, 6])]);
@@ -615,7 +615,7 @@ mod tests {
         let input = RecordBatch::try_new(schema, vec![col]).unwrap();
         let source_buffer = input.column(0).as_string_view().data_buffers()[0].as_ptr();
         let filter = FilterFactory(keep_first_row, RowDelivery::Immediate)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner;
 
         let out = run_unary_to_completion(filter, vec![input]);
@@ -636,7 +636,7 @@ mod tests {
             Field::new("b", DataType::Int32, true),
         ]);
         let filter = FilterFactory(keep_first_row, RowDelivery::Immediate)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner;
 
         let out = run_unary_to_completion(filter, vec![one, two]);
@@ -651,7 +651,7 @@ mod tests {
     fn coalesced_delivery_emits_one_batch() {
         init_test_free_pool(4);
         let filter = FilterFactory(keep_first_row, RowDelivery::Coalesced)
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
             .inner;
 
         let out = run_unary_to_completion(filter, vec![batch(&[1, 2, 3]), batch(&[4, 5, 6])]);

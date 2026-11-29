@@ -16,7 +16,7 @@
 //! The output rows of one input row are not adjacent, which SQL allows: an
 //! unnest promises no row order.
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::channels::Sender;
 use crate::operations::unary::{self, Unary, UnaryFactory};
 use crate::operations::{Built, BuiltUnary};
@@ -49,7 +49,7 @@ where
 {
     type Unary = Unnest<F>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(Unnest {
             compute_element_columns: self.compute_element_columns,
             element_count: self.element_count,

@@ -18,8 +18,8 @@ use dispatch::io::{
     FsWriteRequest, HttpUploadRequest, LocalFile, OpenFile, OperatorIO, RemoteFile,
 };
 use dispatch::{
-    BuildContext, Built, BuiltUnary, OperatorFactory, OperatorSpec, RecordBatchOperatorSpec,
-    Sender, Unary, UnaryFactory, stealable,
+    Built, BuiltUnary, OperatorBuildContext, OperatorFactory, OperatorSpec,
+    RecordBatchOperatorSpec, Sender, Unary, UnaryFactory, stealable,
 };
 use object_storage::{DataFileLocation, FileRef, ObjectPath, ObjectStore};
 use planner::catalog::Column;
@@ -183,7 +183,7 @@ impl UnaryFactory<AssembledFile, RecordBatch> for UploadFactory {
 
     /// Building the operator is the dataflow starting, so `on_start` runs
     /// here: before any file can land.
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         if let Some(on_start) = self.on_start {
             on_start();
         }
@@ -298,9 +298,9 @@ impl Unary<AssembledFile, RecordBatch> for Upload {
                 let file_handle = OpenOptions::new()
                     .create_new(true)
                     .write(true)
-                    .open(path)
+                    .open(&path)
                     .map_err(crate::op_err)?;
-                OpenFile::Local(LocalFile::new(file_handle).map_err(crate::op_err)?)
+                OpenFile::Local(LocalFile::new(file_handle, &path).map_err(crate::op_err)?)
             }
             DataFileLocation::Remote { url, auth } => {
                 let remote = RemoteFile::open(url, auth, data.len() as u64)

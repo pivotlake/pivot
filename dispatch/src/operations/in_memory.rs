@@ -57,7 +57,7 @@ impl<T: Send> InjectorSourceFactory<T> {
 impl<T: Send + 'static> RootChannelFactory<T> for InjectorSourceFactory<T> {
     type Receiver = InjectorSource<T>;
 
-    fn build(self) -> Self::Receiver {
+    fn build(self, _context: &crate::OperatorBuildContext) -> Self::Receiver {
         InjectorSource {
             items: self.items,
             remaining: self.remaining,

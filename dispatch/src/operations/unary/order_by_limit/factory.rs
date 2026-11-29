@@ -1,5 +1,5 @@
 use crate::GatherBarrier;
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::boundary_slot::BoundarySlot;
 use crate::operations::unary::factory::UnaryFactory;
 use crate::operations::unary::order_by_limit::{OrderBy, OrderByLimit};
@@ -48,7 +48,7 @@ impl OrderByLimitFactory {
 impl UnaryFactory<RecordBatch, RecordBatch> for OrderByLimitFactory {
     type Unary = OrderByLimit;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<OrderByLimit> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<OrderByLimit> {
         Built::new(OrderByLimit::new(
             self.order_by,
             self.limit,

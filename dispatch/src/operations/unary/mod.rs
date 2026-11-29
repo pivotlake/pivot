@@ -142,6 +142,14 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// (written to the downstream channel). Most implementations are `RecordBatch -> RecordBatch`,
 /// but the parquet pipeline uses other types (e.g. `CompressedPage -> DecompressedPage`).
 pub trait Unary<I, O> {
+    /// The full type name of this transform, which live stats shorten and
+    /// send as the name of the operator running it (see
+    /// [`Operator::name`]). A transform that only wraps the type doing the
+    /// work names that type instead.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Process one input item, sending zero or more output items to `sender`.
     fn consume(&mut self, object: I, sender: &mut dyn Sender<O>, io: &mut OperatorIO)
     -> Result<()>;
@@ -300,6 +308,10 @@ impl<I, O, U: Unary<I, O>, R: Receiver<I>> UnaryOperator<I, O, U, R> {
 }
 
 impl<I, O, U: Unary<I, O>, IN: Receiver<I>> Operator for UnaryOperator<I, O, U, IN> {
+    fn name(&self) -> &'static str {
+        self.unary.name()
+    }
+
     fn run_cpu_work(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
         // A transform that is not taking input may still have work of its own
         // to advance, e.g. a job it steps through one batch per turn.

@@ -204,10 +204,6 @@ impl<'a> Spiller<'a> {
         crate::io::create_direct_read_write(&path)
     }
 
-    pub(crate) fn set_operator_idx(&mut self, operator_idx: crate::Identifier) {
-        self.io.set_operator_idx(operator_idx);
-    }
-
     /// Issue the writes of `buffers` sealed buffers spilled together, one
     /// write per partition with rows in them. Each write counts off the
     /// buffers it carries rows of as it lands.

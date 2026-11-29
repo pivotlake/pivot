@@ -102,6 +102,10 @@ impl<O, N: Nullary<O>> NullaryOperator<O, N> {
 }
 
 impl<O, N: Nullary<O>> Operator for NullaryOperator<O, N> {
+    fn name(&self) -> &'static str {
+        std::any::type_name::<N>()
+    }
+
     fn run_cpu_work(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
         Ok(self.nullary.run(&mut *self.sender, io)?)
     }
@@ -163,13 +167,18 @@ impl<O: 'static, NF: NullaryFactory<O>> OperatorFactory<O> for NullaryOperatorFa
     fn build(
         self: Box<Self>,
         sender: Box<dyn Sender<O>>,
-        _context: &mut BuildContext,
+        context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
+        let operator_context = context.create_next_operator_context();
         let Built {
             inner: nullary,
             evictor,
         } = self.nullary_factory.build_nullary();
-        OperatorGraphBuilder::root(Box::new(NullaryOperator::new(nullary, sender)), evictor)
+        OperatorGraphBuilder::root(
+            operator_context.operator_idx,
+            Box::new(NullaryOperator::new(nullary, sender)),
+            evictor,
+        )
     }
 }
 

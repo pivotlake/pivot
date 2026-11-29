@@ -10,7 +10,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{
     ChannelInputSender, DataFlowDispatcher, RecordBatchOperatorSpec, Unary, UnaryError,
@@ -364,7 +364,7 @@ impl Unary<Box<dyn CopyChunk>, RecordBatch> for ConformCopyChunk {
 impl UnaryFactory<Box<dyn CopyChunk>, RecordBatch> for ConformCopyChunk {
     type Unary = Self;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self> {
         Built::new(self)
     }
 }

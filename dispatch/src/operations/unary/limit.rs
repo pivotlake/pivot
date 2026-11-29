@@ -27,7 +27,7 @@
 //! receiver worker is guaranteed to hold at least `fetch` rows by the time
 //! `reached` latches, so it never has to block waiting on a straggler.
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::channels::Sender;
 use crate::operations::unary;
 use crate::operations::unary::factory::UnaryFactory;
@@ -262,7 +262,7 @@ impl LimitFactory {
 impl UnaryFactory<RecordBatch, RecordBatch> for LimitFactory {
     type Unary = PipelineBreaker<RecordBatch, RecordBatch, Limit>;
 
-    fn build_unary(mut self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(mut self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(Limit::new(
             self.limit,
             self.offset,
