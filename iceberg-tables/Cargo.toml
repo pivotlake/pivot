@@ -50,7 +50,7 @@ uuid = { version = "1", features = ["v4"] }
 # asked, keeping a branch's retention and a snapshot's place in time across
 # commits, and letting a catalog name the metadata log entries a commit
 # drops, until a release carries them.
-iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-delete-vector" }
+iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-starting-manifest-list" }
 # The table metadata cache looks every footer a scan takes up by its file's
 # path, and finds a held key by a borrowed view of it.
 ahash = { workspace = true }
