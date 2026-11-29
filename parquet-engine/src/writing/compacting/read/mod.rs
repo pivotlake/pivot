@@ -207,10 +207,11 @@ pub(super) fn read_in_merge_order_spec(
     let shared_no_columns = Arc::new(Projection::columns([]));
     // One allocator per worker for the dictionaries its cutter
     // builds, and one for the batches its decoder emits: a dictionary lives
-    // as long as its read, a batch until its rows are sent on.
+    // as long as its read, a batch until its rows are sent on. The budget
+    // counts every block they take.
     let create_worker_allocators = || -> Vec<Arc<WorkerAllocator>> {
         (0..worker_count)
-            .map(|_| Arc::new(WorkerAllocator::new()))
+            .map(|_| Arc::new(WorkerAllocator::new_charged_to(&memory_budget.blocks)))
             .collect()
     };
     // The queue of requests that need a read, which every worker's fetcher

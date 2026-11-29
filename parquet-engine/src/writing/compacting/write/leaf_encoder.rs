@@ -7,7 +7,7 @@ use dispatch::memory::SlabAllocator;
 use dispatch::{BuildContext, Built, BuiltUnary, OperatorIO, Sender, Unary, UnaryFactory};
 
 use super::leaf_collector::RowGroupLeaf;
-use crate::writing::compacting::memory_budget::{MemoryBudget, MemoryReservation};
+use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::writing::encoder;
 use crate::writing::error::WriteError;
 use crate::writing::leaves::Leaf;
@@ -22,8 +22,6 @@ pub(crate) struct EncodedRowGroupLeaf {
     pub(crate) leaf: EncodedLeaf,
     /// How many bytes the pages take.
     pub(crate) page_bytes: usize,
-    /// What the memory budget counts for the pages.
-    pub(crate) memory: MemoryReservation,
 }
 
 /// Encodes each [`RowGroupLeaf`] with the encoder every write uses
@@ -82,13 +80,13 @@ impl Unary<RowGroupLeaf, EncodedRowGroupLeaf> for RowGroupLeafEncoder {
         sender: &mut dyn Sender<EncodedRowGroupLeaf>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
+        let blocks = &self.memory_budget.blocks;
         let value_allocator = self
             .value_allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
+            .get_or_insert_with(|| SlabAllocator::new_charged_to(false, blocks));
         let page_allocator = self
             .page_allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
-        let copy_memory = self.memory_budget.reserve(leaf.count_bytes());
+            .get_or_insert_with(|| SlabAllocator::new_charged_to(false, blocks));
         let values =
             concat_chunks(value_allocator, &leaf.value_chunks).map_err(WriteError::from)?;
         let def_levels: Option<Arc<[i16]>> = (leaf.max_def_level > 0).then(|| {
@@ -102,9 +100,8 @@ impl Unary<RowGroupLeaf, EncodedRowGroupLeaf> for RowGroupLeafEncoder {
             max_def_level,
             value_chunks,
             def_level_chunks,
-            memory: chunks_memory,
         } = leaf;
-        drop((value_chunks, def_level_chunks, chunks_memory));
+        drop((value_chunks, def_level_chunks));
 
         let single_array_leaf = Leaf {
             path,
@@ -115,14 +112,11 @@ impl Unary<RowGroupLeaf, EncodedRowGroupLeaf> for RowGroupLeafEncoder {
         let encoded = encoder::encode_leaf(single_array_leaf, page_allocator)?;
         let pages = encoded.dictionary_page.iter().chain(&encoded.data_pages);
         let page_bytes: usize = pages.map(|page| page.bytes.size()).sum();
-        let memory = self.memory_budget.reserve(page_bytes);
-        drop(copy_memory);
         sender.send(EncodedRowGroupLeaf {
             row_group,
             leaf_index,
             leaf: encoded,
             page_bytes,
-            memory,
         })?;
         Ok(())
     }

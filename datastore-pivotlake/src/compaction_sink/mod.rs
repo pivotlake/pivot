@@ -19,9 +19,10 @@
 //! remote store is uploaded in one request, so its column chunks collect,
 //! copied into buffers of their own, until the file is closed.
 //!
-//! The compaction counts the bytes of every batch in its memory budget
-//! and reads further rows only while the budget has room. The count arrives
-//! with the batch ([`MemoryReservation`]), and the writer drops it when
+//! The compaction counts the memory its batches lie in, and goes ahead
+//! without room in its budget only while no output row group is on its way
+//! to a store. A row group's last batch arrives with what says that the
+//! row group is ([`RowGroupInFlight`]), and the writer drops it when
 //! the batch's bytes are stored: when its write lands, or for a part,
 //! when the part's upload lands. That is what slows the compaction down to
 //! a slow store.
@@ -52,7 +53,7 @@ use dispatch::{
 use object_storage::{DataFileLocation, FileRef, ObjectPath, ObjectStore, S3Store};
 use parquet_engine::thrift::footer::FileMetaData;
 use parquet_engine::writing::{
-    EncodedColumnChunks, FileCompaction, MemoryReservation, ParquetFileBuilder,
+    EncodedColumnChunks, FileCompaction, ParquetFileBuilder, RowGroupInFlight,
 };
 use planner::catalog::Column;
 
@@ -190,11 +191,11 @@ enum WriteKind {
 /// One request that has been issued and has not been answered.
 struct InFlightWrite {
     file_number: usize,
-    /// What the compaction counts for the row groups this write stores,
-    /// given back when it lands. Empty for a request that stores no row
-    /// group of its own: a footer, a whole object, or the start or the
-    /// completion of an upload.
-    memory: Vec<MemoryReservation>,
+    /// The row groups whose last column chunks this write stores, in
+    /// flight until it lands. Empty for a request that stores none: a
+    /// footer, a whole object, or the start or the completion of an
+    /// upload.
+    row_groups_in_flight: Vec<RowGroupInFlight>,
     kind: WriteKind,
 }
 
@@ -296,15 +297,15 @@ impl OutputFileWriter {
 
     /// Put `bytes` at the end of an output file: written now to a local
     /// file, collected for the next part of an S3 object, kept for the
-    /// upload of any other remote one. `memory` is what the compaction
-    /// counts for the column chunks they hold.
+    /// upload of any other remote one. `row_groups_in_flight` are the row
+    /// groups whose last column chunks `bytes` hold.
     fn append_to_file(
         &mut self,
         io: &mut OperatorIO,
         file_number: usize,
         destination: &mut Destination,
         bytes: FileBytes,
-        memory: Vec<MemoryReservation>,
+        row_groups_in_flight: Vec<RowGroupInFlight>,
     ) -> UnaryResult<()> {
         match destination {
             Destination::Local { file, end } => {
@@ -314,7 +315,7 @@ impl OutputFileWriter {
                 io.write_at(file.clone(), offset, data.clone())?;
                 let write = InFlightWrite {
                     file_number,
-                    memory,
+                    row_groups_in_flight,
                     kind: WriteKind::Bytes,
                 };
                 self.record_issued_write(data, write);
@@ -322,14 +323,16 @@ impl OutputFileWriter {
             Destination::Multipart => {
                 let upload = self.find_multipart_upload(file_number);
                 upload.buffered.append(bytes);
-                upload.buffered_memory.extend(memory);
+                upload
+                    .buffered_row_groups_in_flight
+                    .extend(row_groups_in_flight);
                 let has_issued_part = self.issue_next_upload_step(io, file_number)?;
                 // Bytes that wait for more to fill a part, with nothing of
                 // the compaction on its way to a store, are given up by
                 // nothing but more rows, so their count is given back now.
                 if !has_issued_part && self.in_flight_writes.is_empty() {
                     self.find_multipart_upload(file_number)
-                        .buffered_memory
+                        .buffered_row_groups_in_flight
                         .clear();
                 }
             }
@@ -351,7 +354,7 @@ impl OutputFileWriter {
                 }
                 // The row group waits only for more rows to end its file, so
                 // its count is given back now (see the module).
-                drop(memory);
+                drop(row_groups_in_flight);
             }
         }
         Ok(())
@@ -412,7 +415,7 @@ impl OutputFileWriter {
                 io.write(OpenFile::Remote(remote), data.clone())?;
                 let write = InFlightWrite {
                     file_number: number,
-                    memory: Vec::new(),
+                    row_groups_in_flight: Vec::new(),
                     kind: WriteKind::Bytes,
                 };
                 self.record_issued_write(data, write);
@@ -448,11 +451,11 @@ impl OutputFileWriter {
             .in_flight_writes
             .remove(&data_address)
             .expect("completion for a write not in flight");
-        drop(write.memory);
+        drop(write.row_groups_in_flight);
         if self.in_flight_writes.is_empty() {
             let uploads = self.unstored_files.values_mut();
             for upload in uploads.filter_map(|unstored| unstored.multipart.as_mut()) {
-                upload.buffered_memory.clear();
+                upload.buffered_row_groups_in_flight.clear();
             }
         }
         self.unstored_files
@@ -523,7 +526,7 @@ impl Unary<EncodedColumnChunks, RecordBatch> for OutputFileWriter {
         let EncodedColumnChunks {
             chunks,
             ends_row_group,
-            memory,
+            row_group_in_flight,
         } = column_chunks;
         let rows = chunks.count_rows();
         self.appended_bytes += chunks.count_bytes();
@@ -535,7 +538,14 @@ impl Unary<EncodedColumnChunks, RecordBatch> for OutputFileWriter {
             .allocator
             .get_or_insert_with(|| SlabAllocator::new(false));
         let bytes = file.builder.append_column_chunks(chunks, allocator);
-        self.append_to_file(io, file.number, &mut file.destination, bytes, vec![memory])?;
+        let row_groups_in_flight = Vec::from_iter(row_group_in_flight);
+        self.append_to_file(
+            io,
+            file.number,
+            &mut file.destination,
+            bytes,
+            row_groups_in_flight,
+        )?;
         if !ends_row_group {
             self.open_file = Some(file);
             return Ok(());

@@ -1,43 +1,31 @@
 //! The memory a compaction holds, counted against one limit.
 //!
-//! Every byte of its columns that the compaction holds is counted from the
-//! moment the compacter lets it come into existence until it is stored in
-//! an output file:
+//! The pool hands out memory in blocks, and a block is held whole for as
+//! long as anything in it is. So what the compaction keeps from being
+//! reused is counted in whole blocks (see [`BlockBudget`]), and by its size
+//! only while it is not a block of the compaction's yet:
 //!
-//! | held as | size | counted from | until |
+//! | held as | counted as | from | until |
 //! |---|---|---|---|
-//! | a fetched column chunk, compressed | the footer's | the request for it | each page leaves the [`DecompressGate`](crate::writing::compacting::read::pipeline::decompress_gate::DecompressGate) |
-//! | a decompressed page or dictionary page | the page header's | the page leaves the `DecompressGate` | nothing holds the page's bytes any more |
-//! | decoded values | the most their type lets them own, then what the array owns | their rows are released to be decoded | the array is dropped by everything that holds it |
-//! | the leaves of one column of a merged batch, in output order | measured | they are gathered | every leaf of the column is copied to be encoded |
-//! | one leaf of an output row group, copied into one array to be encoded | what its batches hold | before the copy | the leaf is encoded |
-//! | the encoded pages of a leaf | measured | the leaf is encoded | the pages are stored |
+//! | a column chunk asked of its file, compressed | the footer's size | the request for it | each page leaves the [`DecompressGate`](crate::writing::compacting::read::pipeline::decompress_gate::DecompressGate) |
+//! | a page on its way to be decompressed | the page header's decompressed size | the page leaves the `DecompressGate` | the [`PageMemoryCounter`](crate::writing::compacting::read::pipeline::page_memory_counter::PageMemoryCounter) pins it |
+//! | a decompressed page or dictionary page that something holds | the cache blocks it lies in, whole | the `PageMemoryCounter` or the cutter pins it | nothing holds the page's bytes any more |
+//! | decoded values that are on their way | the most their type lets them own | their rows are released to be decoded | they arrive at the compacter |
+//! | decoded values, dictionaries that copy their entries, rows in output order, a leaf copied to be encoded, encoded pages | the blocks their allocators took, whole | the allocator takes the block | the last thing in the block is dropped |
 //!
 //! The row order of the output row groups being read is not counted: it is
 //! a few megabytes at most.
 //!
 //! Only the read waits for room. What the write half holds is counted when
-//! it exists, whatever the limit says: its rows are already decoded, and
-//! encoding them is what gives their memory back. The read sees those
-//! bytes as held, so it slows down to the encoding and to the storage.
+//! its allocators take the blocks, whatever the limit says: its rows are
+//! already decoded, and encoding them is what gives their memory back. The
+//! read sees those blocks as held, so it slows down to the encoding and to
+//! the storage.
 //!
-//! What can outlive the compacter is counted by a [`MemoryReservation`]
-//! that travels with it and gives its bytes back when it is dropped:
-//!
-//! - A decompressed page's bytes carry one (see
-//!   [`PageMemoryCounter`](crate::writing::compacting::read::pipeline::page_memory_counter::PageMemoryCounter)).
-//!   The decoded values of a string column point into its pages, so the
-//!   page stays counted until the last array of them is dropped. The
-//!   decoded values of a fixed-width column are copies, so the page is
-//!   given back when its rows are decoded.
-//! - Decoded values carry one for the bytes they own (see
-//!   [`InputValues`](super::read::output::InputValues)), which is given back when the
-//!   last holder of the array, the compacter or whatever it was sent to,
-//!   drops it.
-//! - Everything the write half passes on carries one: gathered leaves, a
-//!   leaf being encoded, and encoded pages. The reservation of the encoded
-//!   column chunks that are written together is handed to whoever stores
-//!   them, and is dropped when their bytes are stored.
+//! A decompressed page's bytes carry the pins of the blocks they lie in
+//! (see `PageMemoryCounter`). The decoded values of a string column point
+//! into its pages and its dictionary, so those blocks stay counted until
+//! the last array of them is dropped.
 //!
 //! # What goes ahead when there is no room
 //!
@@ -51,23 +39,27 @@
 //! storage that has stopped taking bytes would be fed row groups without
 //! end.
 //!
-//! Reservations are dropped on any thread, so the count is shared between
-//! threads. Dropping one wakes the compaction worker, where the compacter
-//! may be waiting for room.
+//! Pins are dropped on any thread, so the count is shared between
+//! threads. Giving memory back wakes the compaction worker, where the
+//! compacter may be waiting for room.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use dispatch::memory::{BlockBudget, BlockPin};
 use dispatch::waker::WakerSet;
 
-/// How many bytes a compaction may hold, and how many it holds now.
+/// How much memory a compaction may hold, and how much it holds now.
 pub(super) struct MemoryBudget {
-    held_bytes: AtomicUsize,
+    /// The count of what is held, in whole blocks of the pool. The
+    /// compaction's allocators are charged to it.
+    pub(super) blocks: Arc<BlockBudget>,
     limit_bytes: usize,
     /// How many output row groups the read has sent on in every column
     /// and whose last column chunks are not stored yet.
     output_row_groups_in_flight: AtomicUsize,
-    /// The worker the compacter runs on, woken when bytes are given back.
+    /// The worker the compacter runs on, woken when a row group is in
+    /// flight no more.
     compaction_worker: usize,
     waker_set: WakerSet,
 }
@@ -81,7 +73,7 @@ impl MemoryBudget {
         compaction_worker: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
-            held_bytes: AtomicUsize::new(0),
+            blocks: BlockBudget::new(limit_bytes, waker_set.clone(), compaction_worker),
             limit_bytes,
             output_row_groups_in_flight: AtomicUsize::new(0),
             compaction_worker,
@@ -89,37 +81,28 @@ impl MemoryBudget {
         })
     }
 
-    /// Count `bytes` more as held.
+    /// Count `bytes` more as held, by their size.
     pub(super) fn add(&self, bytes: usize) {
-        self.held_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.blocks.add_bytes(bytes);
     }
 
     /// Count `bytes` fewer as held.
     pub(super) fn subtract(&self, bytes: usize) {
-        let held_bytes = self.held_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        debug_assert!(bytes <= held_bytes, "more bytes given back than are held");
+        self.blocks.subtract_bytes(bytes);
     }
 
-    /// Count `bytes` more as held until the returned reservation is
+    /// Pin the block of the pool that `bytes` lie in, whatever the limit
+    /// says. The block is counted as held, whole, until its last pin is
     /// dropped.
-    pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> MemoryReservation {
-        self.add(bytes);
-        self.reserve_counted_bytes(bytes)
-    }
-
-    /// A reservation for `bytes` that are counted as held already. They
-    /// stay counted until it is dropped.
-    pub(super) fn reserve_counted_bytes(self: &Arc<Self>, bytes: usize) -> MemoryReservation {
-        MemoryReservation {
-            budget: self.clone(),
-            bytes,
-            ends_row_group_in_flight: false,
-        }
+    pub(super) fn pin_block_of(&self, bytes: &[u8]) -> BlockPin {
+        let block = BlockBudget::find_block_of(bytes);
+        self.blocks
+            .pin_block(block.expect("what a compaction holds of a page lies in the pool"))
     }
 
     /// Whether `bytes` more can be held without passing the limit.
     pub(super) fn has_room_for(&self, bytes: usize) -> bool {
-        self.held_bytes.load(Ordering::Relaxed) + bytes <= self.limit_bytes
+        self.blocks.has_room_within(bytes, self.limit_bytes)
     }
 
     /// Whether `bytes` more can be held without passing half the limit.
@@ -128,12 +111,12 @@ impl MemoryBudget {
     /// need to stay busy. The other half of the limit is left for the
     /// columns of the rows whose order is decided.
     pub(super) fn has_room_ahead_for(&self, bytes: usize) -> bool {
-        self.held_bytes.load(Ordering::Relaxed) + bytes <= self.limit_bytes / 2
+        self.blocks.has_room_within(bytes, self.limit_bytes / 2)
     }
 
     /// Record that the read has sent an output row group on in every
-    /// column. The row group is in flight until the reservation of its
-    /// last encoded column chunks is dropped.
+    /// column. The row group is in flight until the
+    /// [`RowGroupInFlight`] of its last encoded column chunks is dropped.
     pub(super) fn record_output_row_group_sent(&self) {
         self.output_row_groups_in_flight
             .fetch_add(1, Ordering::Relaxed);
@@ -145,48 +128,29 @@ impl MemoryBudget {
         self.output_row_groups_in_flight.load(Ordering::Relaxed) > 0
     }
 
-    /// One reservation for the encoded column chunks of an output row
-    /// group that are written together, in place of `leaf_reservations`,
-    /// the reservations of their encoded leaves. The bytes stay counted
-    /// throughout. If the column chunks are the row group's last
-    /// (`ends_row_group`), dropping it also ends the row group being in
-    /// flight.
-    pub(super) fn reserve_encoded_column_chunks(
-        self: &Arc<Self>,
-        leaf_reservations: Vec<MemoryReservation>,
-        ends_row_group: bool,
-    ) -> MemoryReservation {
-        let mut bytes = 0;
-        for mut leaf_reservation in leaf_reservations {
-            bytes += std::mem::take(&mut leaf_reservation.bytes);
-        }
-        MemoryReservation {
+    /// What ends an output row group being in flight when it is dropped,
+    /// for whoever stores the row group's last encoded column chunks to
+    /// hold until they are stored.
+    pub(super) fn end_row_group_in_flight_on_drop(self: &Arc<Self>) -> RowGroupInFlight {
+        RowGroupInFlight {
             budget: self.clone(),
-            bytes,
-            ends_row_group_in_flight: ends_row_group,
         }
     }
 }
 
-/// Bytes counted against a [`MemoryBudget`], given back when this is
-/// dropped.
-pub struct MemoryReservation {
+/// Held with the last encoded column chunks of an output row group until
+/// they are stored. Dropping it ends the row group being in flight, which
+/// lets the compaction's read go ahead without room in its budget again
+/// (see the module).
+pub struct RowGroupInFlight {
     budget: Arc<MemoryBudget>,
-    bytes: usize,
-    /// Whether this is the reservation of an output row group's last
-    /// encoded column chunks, whose end is the end of that row group being
-    /// in flight.
-    ends_row_group_in_flight: bool,
 }
 
-impl Drop for MemoryReservation {
+impl Drop for RowGroupInFlight {
     fn drop(&mut self) {
-        self.budget.subtract(self.bytes);
-        if self.ends_row_group_in_flight {
-            self.budget
-                .output_row_groups_in_flight
-                .fetch_sub(1, Ordering::Relaxed);
-        }
+        self.budget
+            .output_row_groups_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
         self.budget
             .waker_set
             .notify_worker(self.budget.compaction_worker);

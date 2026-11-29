@@ -52,6 +52,9 @@ mod free_pool;
 mod write_buffer;
 pub use write_buffer::WriteBuffer;
 
+mod block_budget;
+pub use block_budget::{BlockBudget, BlockPin};
+
 mod read_buffer;
 pub use read_buffer::ReadBuffer;
 

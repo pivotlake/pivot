@@ -8,7 +8,6 @@ use arrow_array::ArrayRef;
 use dispatch::{BuildContext, Built, BuiltUnary, OperatorIO, Sender, Unary, UnaryFactory};
 
 use super::leaf_gatherer::GatheredLeaves;
-use crate::writing::compacting::memory_budget::MemoryReservation;
 use crate::writing::leaves::{self, Leaf};
 use crate::writing::shredding::FileShredding;
 
@@ -28,23 +27,6 @@ pub(crate) struct RowGroupLeaf {
     pub(crate) def_level_chunks: Vec<Arc<[i16]>>,
     /// The level that means a row holds a value.
     pub(crate) max_def_level: i16,
-    /// What the memory budget counts for the merged batches the chunks are
-    /// from. The leaves of one column share it, so the bytes are given back
-    /// when the last of them lets go.
-    pub(crate) memory: Vec<Arc<MemoryReservation>>,
-}
-
-impl RowGroupLeaf {
-    /// How many bytes the leaf's values and levels hold.
-    pub(crate) fn count_bytes(&self) -> usize {
-        let values = self.value_chunks.iter();
-        let value_bytes: usize = values
-            .map(|chunk| GatheredLeaves::count_array_bytes(&chunk.to_data()))
-            .sum();
-        let levels = self.def_level_chunks.iter();
-        let level_bytes: usize = levels.map(|chunk| std::mem::size_of_val(&chunk[..])).sum();
-        value_bytes + level_bytes
-    }
 }
 
 /// Collects the [`GatheredLeaves`] of each column of each output row group,
@@ -113,8 +95,6 @@ impl Unary<GatheredLeaves, RowGroupLeaf> for LeafCollector {
             .expect("the column's batches were just counted");
         batches.sort_by_key(|batch| batch.batch);
 
-        let memory: Vec<Arc<MemoryReservation>> =
-            batches.iter().map(|batch| batch.memory.clone()).collect();
         let first_leaf = self.first_leaf_per_column[column];
         let mut column_leaves: Vec<RowGroupLeaf> = Vec::new();
         for batch in batches {
@@ -133,7 +113,6 @@ impl Unary<GatheredLeaves, RowGroupLeaf> for LeafCollector {
                         value_chunks: Vec::with_capacity(batch_count),
                         def_level_chunks: Vec::new(),
                         max_def_level,
-                        memory: memory.clone(),
                     });
                 }
                 let column_leaf = &mut column_leaves[leaf_of_column];

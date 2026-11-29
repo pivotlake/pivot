@@ -19,7 +19,6 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_schema::{DataType, Field};
@@ -245,7 +244,6 @@ impl ColumnRead {
                     (first_row - values_first_row) as usize,
                     (taken_rows_end - first_row) as usize,
                 ),
-                memory: unsent.memory.clone(),
             });
             if taken_rows_end == values_rows_end {
                 self.unsent_values.remove(&values_first_row);
@@ -378,11 +376,12 @@ impl FileRowGroup {
         };
         read.awaited_row_count -= row_count;
         read.awaited_rows_counted_bytes -= counted_bytes;
-        let memory = Arc::new(requests.memory_budget.reserve(decoded.count_owned_bytes()));
+        // The values lie in blocks of their decoder's allocator, which the
+        // budget counts from here on in place of the size they were
+        // released at.
         requests.memory_budget.subtract(counted_bytes);
         let values = InputValues {
             values: decoded.values,
-            memory,
         };
         read.store_values(decoded.first_row, values);
         Ok(())

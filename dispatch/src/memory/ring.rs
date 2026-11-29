@@ -16,11 +16,12 @@
 //! Dropping a `WriteBuffer` or all `ReadBuffer`s releases the slot back (see their
 //! respective modules for details).
 
+use crate::memory::block_budget::BlockPin;
 use crate::memory::context::memory_ctx;
 use crate::memory::read_buffer::ReadBuffer;
 use crate::memory::write_buffer::WriteBuffer;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::{io, ptr};
 
 /// Size of each slot in the ring (2 MB).
@@ -44,6 +45,10 @@ pub struct BufferSlot {
     pub zeroed: AtomicBool,
     /// Combined writer flag + reader count (see struct docs).
     pub used: AtomicU32,
+    /// The pin that counts the slot in a [`BlockBudget`](super::BlockBudget)
+    /// while it is working memory taken by an allocator charged to that
+    /// budget. Null for every other slot.
+    pub(crate) working_pin: AtomicPtr<BlockPin>,
 }
 
 unsafe impl Send for BufferSlot {}
@@ -131,6 +136,7 @@ impl Ring {
                     buffer: ptr,
                     zeroed: AtomicBool::new(true),
                     used: AtomicU32::new(0),
+                    working_pin: AtomicPtr::new(ptr::null_mut()),
                 }
             })
             .collect();

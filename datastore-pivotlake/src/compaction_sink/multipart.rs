@@ -14,7 +14,7 @@ use dispatch::UnaryResult;
 use dispatch::io::{OperatorIO, RemoteFile};
 use dispatch::memory::{FileBytes, SlabAllocator};
 use object_storage::{ObjectPath, S3Store};
-use parquet_engine::writing::MemoryReservation;
+use parquet_engine::writing::RowGroupInFlight;
 
 use super::{InFlightWrite, OutputFileWriter, StartedUpload, UnstoredFile, WriteKind};
 
@@ -32,8 +32,8 @@ pub(super) struct MultipartUpload {
     upload_id: Option<String>,
     /// The bytes that will be the next part.
     pub(super) buffered: FileBytes,
-    /// What the compaction counts for the column chunks in `buffered`.
-    pub(super) buffered_memory: Vec<MemoryReservation>,
+    /// The row groups whose last column chunks are in `buffered`.
+    pub(super) buffered_row_groups_in_flight: Vec<RowGroupInFlight>,
     parts_issued: usize,
     /// The bytes in the parts issued.
     pub(super) bytes_issued: u64,
@@ -60,7 +60,7 @@ impl MultipartUpload {
             key,
             upload_id: None,
             buffered: FileBytes::new(),
-            buffered_memory: Vec::new(),
+            buffered_row_groups_in_flight: Vec::new(),
             parts_issued: 0,
             bytes_issued: 0,
             part_etags: Vec::new(),
@@ -115,7 +115,7 @@ impl OutputFileWriter {
             no_body,
             InFlightWrite {
                 file_number,
-                memory: Vec::new(),
+                row_groups_in_flight: Vec::new(),
                 kind: WriteKind::UploadStart,
             },
         );
@@ -153,7 +153,8 @@ impl OutputFileWriter {
         match step {
             UploadStep::Part => {
                 let bytes = std::mem::take(&mut upload.buffered);
-                let memory = std::mem::take(&mut upload.buffered_memory);
+                let row_groups_in_flight =
+                    std::mem::take(&mut upload.buffered_row_groups_in_flight);
                 upload.parts_issued += 1;
                 upload.bytes_issued += bytes.len() as u64;
                 let part_number = upload.parts_issued;
@@ -169,7 +170,7 @@ impl OutputFileWriter {
                     data,
                     InFlightWrite {
                         file_number,
-                        memory,
+                        row_groups_in_flight,
                         kind: WriteKind::Part(part_number),
                     },
                 );
@@ -205,7 +206,7 @@ impl OutputFileWriter {
                     data,
                     InFlightWrite {
                         file_number,
-                        memory: Vec::new(),
+                        row_groups_in_flight: Vec::new(),
                         kind: WriteKind::UploadCompletion,
                     },
                 );

@@ -8,7 +8,7 @@ use dispatch::{BuildContext, Built, BuiltUnary, OperatorIO, Sender, Unary, Unary
 
 use super::leaf_encoder::EncodedRowGroupLeaf;
 use crate::writing::assembler::ColumnChunkRun;
-use crate::writing::compacting::memory_budget::{MemoryBudget, MemoryReservation};
+use crate::writing::compacting::memory_budget::{MemoryBudget, RowGroupInFlight};
 use crate::writing::leaves;
 use crate::writing::shredding::FileShredding;
 
@@ -19,10 +19,10 @@ pub struct EncodedColumnChunks {
     pub chunks: ColumnChunkRun,
     /// Whether these are the last column chunks of their row group.
     pub ends_row_group: bool,
-    /// What the compaction's memory budget counts for the column chunks'
-    /// bytes. The writer drops it when the bytes are stored, which lets the
-    /// compaction read further.
-    pub memory: MemoryReservation,
+    /// With a row group's last column chunks: what the writer drops when
+    /// their bytes are stored, which ends the row group being in flight
+    /// and lets the compaction read further.
+    pub row_group_in_flight: Option<RowGroupInFlight>,
 }
 
 /// Takes the [`EncodedRowGroupLeaf`]s, which arrive in any order, and sends
@@ -104,19 +104,14 @@ impl Unary<EncodedRowGroupLeaf, EncodedColumnChunks> for ColumnChunkBatcher {
             if !ends_row_group && bytes_in_order < self.batch_bytes {
                 continue;
             }
-            let mut leaf_reservations = Vec::with_capacity(self.batch.len());
-            let encoded_leaves = self.batch.drain(..).map(|leaf| {
-                leaf_reservations.push(leaf.memory);
-                leaf.leaf
-            });
+            let encoded_leaves = self.batch.drain(..).map(|leaf| leaf.leaf);
             let chunks = ColumnChunkRun::new(row_group as u64, encoded_leaves)?;
-            let memory = self
-                .memory_budget
-                .reserve_encoded_column_chunks(leaf_reservations, ends_row_group);
+            let memory_budget = &self.memory_budget;
             sender.send(EncodedColumnChunks {
                 chunks,
                 ends_row_group,
-                memory,
+                row_group_in_flight: ends_row_group
+                    .then(|| memory_budget.end_row_group_in_flight_on_drop()),
             })?;
         }
         Ok(())

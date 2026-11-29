@@ -182,8 +182,9 @@ impl ReleasedRowsCutter {
     }
 
     /// Pin the pages of `read` that were unpinned after its last cut: take
-    /// them back from the decompressed cache, counted in the memory budget
-    /// while something holds them. Returns whether every page is pinned.
+    /// them back from the decompressed cache, with the blocks they lie in
+    /// counted in the memory budget while something holds them. Returns
+    /// whether every page is pinned.
     ///
     /// A page the cache holds no more is asked for again, and arrives like
     /// any page: its compressed size is counted as held from here on, as a
@@ -194,9 +195,12 @@ impl ReleasedRowsCutter {
         let memory_budget = &self.memory_budget;
         let is_every_page_pinned = pages.take_back_page_bytes(|cache_key| {
             let page = memory_ctx().page_caches().decompressed.get(cache_key)?;
-            let count_buffer = |buffer: Bytes| {
-                let memory = memory_budget.reserve(buffer.len());
-                CountedPageBytes::wrap(buffer, memory)
+            let count_buffer = |buffer: Bytes| match buffer.is_empty() {
+                true => buffer,
+                false => {
+                    let pin = memory_budget.pin_block_of(&buffer);
+                    CountedPageBytes::wrap(buffer, pin)
+                }
             };
             Some(page.data.into_iter().map(count_buffer).collect())
         });

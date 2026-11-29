@@ -16,7 +16,7 @@ use dispatch::BuildContext;
 use dispatch::Sender;
 use dispatch::WorkStatus;
 use dispatch::arrays::accumulator::BatchAccumulator;
-use dispatch::memory::SlabAllocator;
+use dispatch::memory::{BlockBudget, SlabAllocator};
 use dispatch::{Built, BuiltUnary};
 use dispatch::{Unary, UnaryFactory};
 use row_group_decoder::DecodedBatch;
@@ -54,18 +54,34 @@ pub struct ScanEqualityPredicate {
 /// time.
 pub struct WorkerAllocator {
     allocator: Mutex<Option<SlabAllocator>>,
+    /// The budget that counts every block the allocator takes, for a reader
+    /// that holds to one.
+    charged_to: Option<Arc<BlockBudget>>,
 }
 
 impl WorkerAllocator {
     pub fn new() -> Self {
         Self {
             allocator: Mutex::new(None),
+            charged_to: None,
+        }
+    }
+
+    /// An allocator whose every block `budget` counts as held until the
+    /// block goes back to the pool.
+    pub fn new_charged_to(budget: &Arc<BlockBudget>) -> Self {
+        Self {
+            allocator: Mutex::new(None),
+            charged_to: Some(budget.clone()),
         }
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut SlabAllocator) -> R) -> R {
         let mut allocator = self.allocator.lock().unwrap();
-        f(allocator.get_or_insert_with(|| SlabAllocator::new(true)))
+        f(allocator.get_or_insert_with(|| match &self.charged_to {
+            Some(budget) => SlabAllocator::new_charged_to(true, budget),
+            None => SlabAllocator::new(true),
+        }))
     }
 }
 

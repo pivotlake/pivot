@@ -1,16 +1,14 @@
 //! Puts the rows of one column of a merged batch into output order and
 //! splits them into the leaves Parquet stores.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
-use arrow_data::ArrayData;
 use dispatch::arrays::{concat_chunks, take_chunked};
 use dispatch::memory::SlabAllocator;
 use dispatch::{BuildContext, Built, BuiltUnary, OperatorIO, Sender, Unary, UnaryFactory};
 
-use crate::writing::compacting::memory_budget::{MemoryBudget, MemoryReservation};
+use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::writing::compacting::read::output::MergedBatchColumn;
 use crate::writing::error::WriteResult;
 use crate::writing::leaves::{self, Leaf};
@@ -30,37 +28,6 @@ pub(crate) struct GatheredLeaves {
     /// The column's leaves, depth-first. They share nothing with the values
     /// the rows were decoded as.
     pub(crate) leaves: Vec<Leaf>,
-    /// What the memory budget counts for the leaves.
-    pub(crate) memory: Arc<MemoryReservation>,
-}
-
-impl GatheredLeaves {
-    /// How many bytes `leaves` hold: the buffers of their values, and their
-    /// definition levels. Leaves under the same required field share their
-    /// levels, which are counted once.
-    fn count_bytes(leaves: &[Leaf]) -> usize {
-        let mut counted_levels = HashSet::new();
-        let mut bytes = 0;
-        for leaf in leaves {
-            bytes += Self::count_array_bytes(&leaf.values.to_data());
-            if let Some(levels) = &leaf.def_levels
-                && counted_levels.insert(levels.as_ptr())
-            {
-                bytes += std::mem::size_of_val(&levels[..]);
-            }
-        }
-        bytes
-    }
-
-    /// How many bytes `array` holds in its buffers, its validity and its
-    /// children.
-    pub(crate) fn count_array_bytes(array: &ArrayData) -> usize {
-        let buffers = array.buffers().iter();
-        let buffer_bytes: usize = buffers.map(|buffer| buffer.capacity()).sum();
-        let validity_bytes = array.nulls().map_or(0, |nulls| nulls.buffer().capacity());
-        let child_bytes: usize = array.child_data().iter().map(Self::count_array_bytes).sum();
-        buffer_bytes + validity_bytes + child_bytes
-    }
 }
 
 /// Turns each [`MergedBatchColumn`] into the leaves of its column, with the
@@ -135,9 +102,9 @@ impl Unary<MergedBatchColumn, GatheredLeaves> for LeafGatherer {
         sender: &mut dyn Sender<GatheredLeaves>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let allocator = self
-            .allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
+        let allocator = self.allocator.get_or_insert_with(|| {
+            SlabAllocator::new_charged_to(false, &self.memory_budget.blocks)
+        });
         let field = self.shredding.schema.field(batch.column);
         let sources = batch.sources.iter().map(|source| source.values.clone());
         let is_shredded_as_output = batch
@@ -161,18 +128,12 @@ impl Unary<MergedBatchColumn, GatheredLeaves> for LeafGatherer {
         };
         let leaves = leaves::to_parquet_leaves(field, &values)?;
         drop(values);
-        // The leaves are counted before the decoded values are given back,
-        // which is when `batch` is dropped.
-        let memory = self
-            .memory_budget
-            .reserve(GatheredLeaves::count_bytes(&leaves));
         sender.send(GatheredLeaves {
             row_group: batch.row_group,
             batch: batch.batch,
             row_group_batch_count: batch.row_group_batch_count,
             column: batch.column,
             leaves,
-            memory: Arc::new(memory),
         })?;
         Ok(())
     }

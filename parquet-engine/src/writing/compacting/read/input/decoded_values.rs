@@ -2,8 +2,6 @@
 //! decoder.
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
-use arrow_data::ArrayData;
-use arrow_schema::DataType;
 
 use crate::ParquetTable;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
@@ -57,35 +55,5 @@ impl DecodedValues {
             first_row,
             values: batch.column(0).clone(),
         })
-    }
-
-    /// How many bytes the values hold in buffers of their own.
-    ///
-    /// A string or binary column is decoded as views that point into the
-    /// decompressed pages and the dictionary. Those bytes are not the
-    /// values' own: they are counted with the pages. Only the views and the
-    /// validity are counted here.
-    pub(crate) fn count_owned_bytes(&self) -> usize {
-        Self::count_owned_bytes_of(&self.values.to_data())
-    }
-
-    /// How many bytes `array` and its children hold in buffers of their
-    /// own.
-    fn count_owned_bytes_of(array: &ArrayData) -> usize {
-        let buffers = array.buffers();
-        let owned_buffers = match array.data_type() {
-            // The first buffer holds the views. The others are the pages
-            // and dictionary blocks the views point into.
-            DataType::Utf8View | DataType::BinaryView => &buffers[..1],
-            _ => buffers,
-        };
-        let owned_bytes: usize = owned_buffers.iter().map(|buffer| buffer.capacity()).sum();
-        let validity_bytes = array.nulls().map_or(0, |nulls| nulls.buffer().capacity());
-        let child_bytes: usize = array
-            .child_data()
-            .iter()
-            .map(Self::count_owned_bytes_of)
-            .sum();
-        owned_bytes + validity_bytes + child_bytes
     }
 }

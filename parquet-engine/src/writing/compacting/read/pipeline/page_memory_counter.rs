@@ -8,34 +8,33 @@
 //! that batch was sent. Nobody can tell from the outside which it is.
 //!
 //! So the [`PageMemoryCounter`] puts the count inside the bytes themselves:
-//! it wraps each buffer of a page with a [`MemoryReservation`], which is
-//! dropped, and gives the bytes back, when the last reference to the
-//! buffer is dropped.
+//! it wraps each buffer of a page with a pin of the block of the pool the
+//! buffer lies in (see [`BlockPin`]). The pin is dropped when the last
+//! reference to the buffer is, and the block is counted as held, whole,
+//! for as long as any buffer of any page pins it.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use dispatch::UnaryResult;
+use dispatch::memory::BlockPin;
 use dispatch::{BuildContext, Built, BuiltUnary, OperatorIO, Sender, Unary, UnaryFactory};
 
 use crate::DecompressedPage;
 use crate::types::page::{DataPage, DecompressedPageType};
-use crate::writing::compacting::memory_budget::{MemoryBudget, MemoryReservation};
+use crate::writing::compacting::memory_budget::MemoryBudget;
 
-/// One buffer of a decompressed page, with the reservation that counts it.
+/// One buffer of a decompressed page, with the pin that counts its block.
 pub(crate) struct CountedPageBytes {
     bytes: Bytes,
-    _memory: MemoryReservation,
+    _pin: BlockPin,
 }
 
 impl CountedPageBytes {
-    /// `bytes` as bytes that hold `memory`, the reservation that counts
-    /// them, until the last reference to them is dropped.
-    pub(crate) fn wrap(bytes: Bytes, memory: MemoryReservation) -> Bytes {
-        Bytes::from_owner(Self {
-            bytes,
-            _memory: memory,
-        })
+    /// `bytes` as bytes that hold `pin`, the pin of the block they lie in,
+    /// until the last reference to them is dropped.
+    pub(crate) fn wrap(bytes: Bytes, pin: BlockPin) -> Bytes {
+        Bytes::from_owner(Self { bytes, _pin: pin })
     }
 }
 
@@ -65,14 +64,15 @@ impl PageMemoryCounter {
             .collect()
     }
 
-    /// Wrap each of `buffers`, the bytes of one page, with a reservation
-    /// for its size. The `DecompressGate` counted the page's decompressed
-    /// size as held when it let the page through, so the reservations take
-    /// that count over and add nothing.
+    /// Wrap each of `buffers`, the bytes of one page, with a pin of the
+    /// block it lies in. The `DecompressGate` counted the page's
+    /// decompressed size as held when it let the page through. That count
+    /// is given back here: from now on the blocks are counted.
     fn count_page_buffers(&self, buffers: &mut [Bytes]) {
-        for buffer in buffers {
-            let memory = self.memory_budget.reserve_counted_bytes(buffer.len());
-            *buffer = CountedPageBytes::wrap(std::mem::take(buffer), memory);
+        for buffer in buffers.iter_mut().filter(|buffer| !buffer.is_empty()) {
+            let pin = self.memory_budget.pin_block_of(buffer);
+            self.memory_budget.subtract(buffer.len());
+            *buffer = CountedPageBytes::wrap(std::mem::take(buffer), pin);
         }
     }
 }

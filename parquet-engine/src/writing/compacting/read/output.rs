@@ -4,17 +4,10 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef};
 
-use crate::writing::compacting::memory_budget::MemoryReservation;
-
 /// The decoded values of one column in consecutive rows of one input row
 /// group.
 pub(crate) struct InputValues {
     pub(crate) values: ArrayRef,
-    /// What the compaction's memory budget counts for the array the values
-    /// were decoded as. Every `InputValues` that is a slice of that array
-    /// shares it, and the bytes are given back when the last one is
-    /// dropped.
-    pub(crate) memory: Arc<MemoryReservation>,
 }
 
 /// One input file's part of a merged batch, as the merge plans it: the next

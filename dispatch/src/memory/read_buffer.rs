@@ -104,6 +104,9 @@ impl From<WriteBuffer> for ReadBuffer {
         let ptr = value.ptr;
         let slot_idx = value.slot_idx;
         std::mem::forget(value);
+        // The slot stops being working memory here, without the drop that
+        // would have let go of the pin of a budget it was charged to.
+        crate::memory::BlockBudget::unpin_working_block(slot_idx);
         let ring = memory_ctx().ring();
         ring.set_slot_zeroed(slot_idx, false);
         ring.set_slot_used(slot_idx, 1, Ordering::Release);

@@ -1,6 +1,6 @@
 use crate::memory::slab::slab_buffer::SlabBuffer;
 use crate::memory::slab::{MultiSlabBuffer, Slab, SlabBacking};
-use crate::memory::{BUFFER_SIZE, WriteBuffer, memory_ctx};
+use crate::memory::{BUFFER_SIZE, BlockBudget, WriteBuffer, memory_ctx};
 use crossbeam_queue::SegQueue;
 use std::sync::Arc;
 
@@ -32,6 +32,10 @@ pub struct SlabAllocator {
     /// [`new_from_lent_buffers`](Self::new_from_lent_buffers)). `None` for an
     /// allocator that only takes buffers from the calling worker's own pool.
     lent_buffers: Option<Arc<SegQueue<WriteBuffer>>>,
+    /// The budget that counts every buffer this allocator takes as held,
+    /// from when it is taken until it goes back to the pool. `None` for an
+    /// allocator whose memory no budget counts.
+    charged_to: Option<Arc<BlockBudget>>,
 }
 
 impl SlabAllocator {
@@ -45,6 +49,24 @@ impl SlabAllocator {
             offset: 0,
             buffers_taken: 1,
             lent_buffers: None,
+            charged_to: None,
+        }
+    }
+
+    /// Creates an allocator whose every buffer `budget` counts as held, from
+    /// when the allocator takes it until its last slab is dropped and it
+    /// goes back to the pool. The allocator cannot wait for room, so the
+    /// buffers are counted whatever the budget's limit says.
+    pub fn new_charged_to(zeroed: bool, budget: &Arc<BlockBudget>) -> Self {
+        let working_buffer = memory_ctx().get_write_buffer(zeroed);
+        budget.pin_working_block(&working_buffer);
+        Self {
+            working_buffer_zeroed: working_buffer.zeroed,
+            working_buffer: Arc::new(working_buffer),
+            offset: 0,
+            buffers_taken: 1,
+            lent_buffers: None,
+            charged_to: Some(budget.clone()),
         }
     }
 
@@ -68,6 +90,7 @@ impl SlabAllocator {
             offset: 0,
             buffers_taken: 1,
             lent_buffers: Some(lent_buffers),
+            charged_to: None,
         }
     }
 
@@ -114,6 +137,9 @@ impl SlabAllocator {
             .as_ref()
             .and_then(|lent_buffers| lent_buffers.pop())
             .unwrap_or_else(|| memory_ctx().get_write_buffer(zeroed));
+        if let Some(budget) = &self.charged_to {
+            budget.pin_working_block(&working_buffer);
+        }
         self.working_buffer_zeroed = working_buffer.zeroed;
         self.working_buffer = Arc::new(working_buffer);
         self.buffers_taken += 1;

@@ -69,7 +69,7 @@ mod types;
 
 pub use assembler::{ColumnChunkRun, ParquetFileBuilder};
 pub use compacting::{
-    EncodedColumnChunks, FileCompaction, MemoryReservation, MergeSortSettings, compact_files_spec,
+    EncodedColumnChunks, FileCompaction, MergeSortSettings, RowGroupInFlight, compact_files_spec,
     plan_compaction_shredding,
 };
 pub use shredding::FileShredding;
