@@ -374,7 +374,9 @@ impl Table {
     /// list, once by a commit that only adds files and not at all by one
     /// that removes files, which is handed the list this version holds, the
     /// data manifests such a commit names as listing the files it removes,
-    /// and the manifests a merge joins. A commit that
+    /// and the manifests a merge joins. The entries a commit carries over
+    /// from a manifest it read are each encoded once and written to the
+    /// manifest that takes them as those bytes. A commit that
     /// succeeded is loaded at its version, its manifest list read from the
     /// table's store ([`load_committed`](Self::load_committed)). When that
     /// load fails the commit stands all the same: the error says so
