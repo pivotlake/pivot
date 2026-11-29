@@ -21,7 +21,7 @@
 mod common;
 
 use common::dispatch;
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary, OutputStatus};
 use dispatch::{
     Consumer, Outputter, PipelineBreaker, Sender, UnaryFactory, UnaryResult, stealable,
@@ -78,7 +78,7 @@ struct SilentBreakerFactory;
 impl UnaryFactory<i64, i64> for SilentBreakerFactory {
     type Unary = PipelineBreaker<i64, i64, SilentBreaker>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(SilentBreaker))
     }
 }

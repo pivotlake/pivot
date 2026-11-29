@@ -1,6 +1,7 @@
 //! Scratch state shared by the factories building one worker's operator graph.
 
 use crate::Identifier;
+use crate::stats::{CustomStatSender, LiveStatsSender};
 use ahash::HashMap;
 use arrow_array::RecordBatch;
 use crossbeam_deque::Worker;
@@ -24,9 +25,39 @@ use std::rc::Rc;
 /// any operator is constructed, so an operator that has to register itself with
 /// per-worker state (for example to be found again by dataflow) can do so while
 /// it is being built, instead of waiting for the finished `DataFlow` to tell it.
+///
+/// And it numbers the operators: each one's index in the dataflow is
+/// allocated here just before the operator is built (see
+/// [`create_next_operator_context`](Self::create_next_operator_context)), so
+/// the operator can be constructed knowing it.
 pub struct BuildContext {
     dataflow_id: Identifier,
     cte_senders: HashMap<usize, Vec<Rc<Worker<RecordBatch>>>>,
+    /// The index the next operator to be built gets.
+    next_operator_idx: Identifier,
+    /// Who receives the query's live stats; `None` when it did not subscribe.
+    live_stats_sender: Option<LiveStatsSender>,
+}
+
+/// What the factories of one operator are given to build it: the transform's
+/// factory and, for a root operator, the factory of the receiver it reads.
+pub struct OperatorBuildContext {
+    /// The id of the dataflow the operator belongs to.
+    pub dataflow_id: Identifier,
+    /// The operator's index in that dataflow, the same on every worker.
+    pub operator_idx: Identifier,
+    live_stats_sender: Option<LiveStatsSender>,
+}
+
+impl OperatorBuildContext {
+    /// The sender this operator reports its custom stats through. For a
+    /// query without live stats it sends nothing.
+    pub fn create_custom_stat_sender(&self) -> CustomStatSender {
+        match &self.live_stats_sender {
+            Some(sender) => CustomStatSender::new(sender.clone(), self.operator_idx),
+            None => CustomStatSender::default(),
+        }
+    }
 }
 
 impl BuildContext {
@@ -35,7 +66,36 @@ impl BuildContext {
         Self {
             dataflow_id,
             cte_senders: HashMap::default(),
+            next_operator_idx: 0,
+            live_stats_sender: None,
         }
+    }
+
+    /// Have the operators this build creates send their custom stats to
+    /// `sender`.
+    pub fn with_live_stats_sender(mut self, sender: LiveStatsSender) -> Self {
+        self.live_stats_sender = Some(sender);
+        self
+    }
+
+    /// Allocate the index of the operator about to be built, and return what
+    /// its factories build it with. Called once per operator, after
+    /// everything upstream of it in its chain was built and right before the
+    /// operator itself is, so indices follow the order operators are added to
+    /// the graph.
+    pub fn create_next_operator_context(&mut self) -> OperatorBuildContext {
+        let operator_idx = self.next_operator_idx;
+        self.next_operator_idx += 1;
+        OperatorBuildContext {
+            dataflow_id: self.dataflow_id,
+            operator_idx,
+            live_stats_sender: self.live_stats_sender.clone(),
+        }
+    }
+
+    /// How many operators an index was allocated for so far.
+    pub(crate) fn count_allocated_operators(&self) -> usize {
+        self.next_operator_idx
     }
 
     /// The id the `DataFlow` produced by this build will have.

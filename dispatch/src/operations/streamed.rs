@@ -113,7 +113,7 @@ impl<T: Send> ChannelSourceFactory<T> {
 impl<T: Send + 'static> RootChannelFactory<T> for ChannelSourceFactory<T> {
     type Receiver = ChannelSource<T>;
 
-    fn build(self) -> Self::Receiver {
+    fn build(self, _context: &crate::OperatorBuildContext) -> Self::Receiver {
         ChannelSource {
             shared: self.shared,
         }

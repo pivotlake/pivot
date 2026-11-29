@@ -8,7 +8,7 @@
 
 use crate::file_slice_injector::FileSliceInjectorFactory;
 use crate::{DataFile, FileRef, ObjectPath};
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::io::{FileRange, OperatorIO, ReadRequestId, ReadResponse};
 use dispatch::memory::memory_ctx;
 use dispatch::{Built, BuiltUnary};
@@ -118,7 +118,7 @@ struct ObjectFetcherFactory;
 impl UnaryFactory<FileSlice, LoadedObject> for ObjectFetcherFactory {
     type Unary = ObjectFetcher;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(ObjectFetcher {
             in_flight: HashMap::new(),
         })

@@ -16,14 +16,26 @@ fn shared_file() -> OpenFile {
     use std::sync::OnceLock;
     static FILE: OnceLock<LocalFile> = OnceLock::new();
     OpenFile::Local(
-        FILE.get_or_init(|| LocalFile::new(std::fs::File::open("/dev/null").unwrap()).unwrap())
-            .clone(),
+        FILE.get_or_init(|| {
+            LocalFile::new(
+                std::fs::File::open("/dev/null").unwrap(),
+                std::path::Path::new("/dev/null"),
+            )
+            .unwrap()
+        })
+        .clone(),
     )
 }
 
 /// A fresh, independent local file (distinct key bucket).
 fn new_file() -> OpenFile {
-    OpenFile::Local(LocalFile::new(tempfile::tempfile().unwrap()).unwrap())
+    OpenFile::Local(
+        LocalFile::new(
+            tempfile::tempfile().unwrap(),
+            std::path::Path::new("unnamed temporary file"),
+        )
+        .unwrap(),
+    )
 }
 
 fn key(offset: usize) -> CacheKey {

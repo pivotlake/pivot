@@ -19,7 +19,7 @@ fn pattern_at(offset: usize) -> u8 {
 
 /// Open `path` anew for reading.
 fn open_local(path: &Path) -> OpenFile {
-    OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap()).unwrap())
+    OpenFile::Local(LocalFile::new(std::fs::File::open(path).unwrap(), path).unwrap())
 }
 
 /// Look the first block of the file at `path` up through a new open of it.

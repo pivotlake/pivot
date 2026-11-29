@@ -81,7 +81,10 @@ pub trait ChannelFactory<T>: Send {
 /// queue), so only a receiver is produced.
 pub trait RootChannelFactory<T>: Send {
     type Receiver: Receiver<T> + 'static;
-    fn build(self) -> Self::Receiver;
+    /// Build the receiver the operator `context` describes reads from. A
+    /// receiver that reports custom stats as that operator takes its sender
+    /// from `context`; most ignore it.
+    fn build(self, context: &crate::OperatorBuildContext) -> Self::Receiver;
 }
 
 /// Writing end of a channel between operators.

@@ -210,6 +210,16 @@ impl BoundTable for ParquetTableBinding {
         // files that shred it, so each row group resolves the path itself.
         let eq_predicates = equality_predicates(&self.list_pushed_predicates());
 
+        // Only a query with live stats is told which row groups the
+        // statistics ruled out, so only it pays for selecting the scan
+        // again as it was before they were removed.
+        if dispatcher.live_stats_enabled() {
+            self.table
+                .select_scan(&self.filters)?
+                .row_groups
+                .report_row_groups_pruned_by_statistics(&self.list_pushed_predicates(), dispatcher);
+        }
+
         // Order the scan by the Top-N's key so its boundary tightens after the
         // first row group and the rest get pruned, instead of racing file order.
         let scan_order = scan_order_from(&dynamic_filters);

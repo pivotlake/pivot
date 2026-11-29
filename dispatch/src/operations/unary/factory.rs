@@ -12,7 +12,7 @@
 //!   externally, e.g. a shared injector queue).
 
 use crate::api::OperatorGraphBuilder;
-use crate::api::{BuildContext, OperatorFactory};
+use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory};
 use crate::operations::Built;
 use crate::operations::channels::ChannelFactory;
 use crate::operations::channels::{RootChannelFactory, Sender};
@@ -28,11 +28,10 @@ pub trait UnaryFactory<I, O>: Send + 'static {
     type Unary: Unary<I, O>;
 
     /// Build the transform, as [`Built::new`] or, when it keeps ring slots
-    /// outside the caches, [`Built::with_evictor`]. `context` is the state of
-    /// the graph build this transform is part of; most transforms ignore it,
-    /// but one that needs to know which dataflow it belongs to, or to leave
-    /// something for another stage of the same build, reads it here.
-    fn build_unary(self, context: &mut BuildContext) -> BuiltUnary<Self::Unary>;
+    /// outside the caches, [`Built::with_evictor`]. `context` says which
+    /// operator of which dataflow the transform is, and hands out the sender
+    /// of that operator's custom stats; most transforms ignore it.
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary>;
 }
 
 /// An [`OperatorFactory`] that chains a head factory with a unary stage.
@@ -91,11 +90,13 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: O
     ) -> OperatorGraphBuilder {
         let (tx, rx) = self.channel_factory.build();
         let chain = Box::new(self.head).build(Box::new(tx), context);
+        let operator_context = context.create_next_operator_context();
         let Built {
             inner: unary,
             evictor,
-        } = self.unary_factory.build_unary(context);
+        } = self.unary_factory.build_unary(&operator_context);
         chain.with(
+            operator_context.operator_idx,
             Box::new(UnaryOperator::new(unary, rx, sender, self.siblings_left)),
             evictor,
         )
@@ -133,12 +134,14 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: RootChannelFactory<I>> O
         sender: Box<dyn Sender<O>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
-        let rx = self.channel_factory.build();
+        let operator_context = context.create_next_operator_context();
+        let rx = self.channel_factory.build(&operator_context);
         let Built {
             inner: unary,
             evictor,
-        } = self.unary_factory.build_unary(context);
+        } = self.unary_factory.build_unary(&operator_context);
         OperatorGraphBuilder::root(
+            operator_context.operator_idx,
             Box::new(UnaryOperator::new(unary, rx, sender, self.siblings_left)),
             evictor,
         )

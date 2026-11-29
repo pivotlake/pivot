@@ -9,7 +9,7 @@ use crossbeam_deque::Injector;
 
 use crate::GatherBarrier;
 use crate::api::OperatorGraphBuilder;
-use crate::api::{BuildContext, OperatorFactory};
+use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory};
 use crate::memory::MultiSlabBuffer;
 use crate::operations::UnaryFactory;
 use crate::operations::channels::{ChannelFactory, Sender, StealableChannelFactory};
@@ -332,7 +332,7 @@ where
     type Unary =
         PipelineBreaker<RecordBatch, Out, JoinBuildConsumer<K, TRACK_MATCHED_BUILD_ROWS, O>>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(JoinBuildConsumer::new(
             self.key_columns,
             self.filter_columns,
@@ -372,7 +372,7 @@ impl<
 
     fn build_unary(
         self,
-        _context: &mut BuildContext,
+        _context: &OperatorBuildContext,
     ) -> BuiltUnary<
         Probe<
             K,
@@ -429,11 +429,13 @@ where
             .probe_head
             .build(Box::new(probe_tx), context)
             .gated_by(self.build_ready);
+        let probe_context = context.create_next_operator_context();
         let Built {
             inner: probe,
             evictor: probe_evictor,
-        } = self.probe_factory.build_unary(context);
+        } = self.probe_factory.build_unary(&probe_context);
         let probe_graph = probe_head.with(
+            probe_context.operator_idx,
             Box::new(UnaryOperator::new(
                 probe,
                 probe_rx,
@@ -445,6 +447,6 @@ where
 
         let build_graph = self.build_graph.build(Box::new(DiscardSender), context);
 
-        probe_graph.with_side_graph(build_graph)
+        probe_graph.with_side_input_graph(build_graph, probe_context.operator_idx)
     }
 }

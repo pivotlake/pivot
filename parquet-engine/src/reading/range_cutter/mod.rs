@@ -19,10 +19,11 @@ pub use row_group_pages::DecodeRange;
 
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
+use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DICTIONARY;
 use crate::types::page::{DecompressedPage, DecompressedPageType};
 use crate::types::projection::Projection;
 use ahash::{HashMap, HashSet};
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{Sender, Unary, UnaryFactory};
 use row_group_pages::{PageContent, RowGroupPages};
@@ -48,12 +49,13 @@ pub struct RangeCutterFactory {
 impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
     type Unary = RangeCutter;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RangeCutter::new(
             self.projection,
             self.eq_predicates,
             self.outstanding_row_groups,
             self.allocator,
+            context.create_custom_stat_sender(),
         ))
     }
 }
@@ -75,6 +77,9 @@ pub struct RangeCutter {
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     /// Slab allocator for the dictionaries built here, the worker's own.
     allocator: Arc<WorkerAllocator>,
+    /// What this cutter reports each row group a dictionary prunes through.
+    /// It sends nothing for a query without live stats.
+    custom_stat_sender: dispatch::CustomStatSender,
     open: HashMap<usize, OpenRowGroup>,
     /// Row groups whose ranges are all emitted or that were pruned; a page
     /// arriving late for one is dropped.
@@ -88,11 +93,13 @@ impl RangeCutter {
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
         outstanding_row_groups: Arc<AtomicUsize>,
         allocator: Arc<WorkerAllocator>,
+        custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
             projection,
             eq_predicates,
             allocator,
+            custom_stat_sender,
             open: HashMap::default(),
             closed: HashSet::default(),
             outstanding_row_groups,
@@ -184,6 +191,10 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                         // flight: the decompressor drops its remaining data
                         // pages.
                         metadata.mark_pruned();
+                        self.custom_stat_sender
+                            .report(ROW_GROUP_PRUNED_BY_DICTIONARY, || {
+                                metadata.row_group_metadata.describe_for_live_stats()
+                            });
                         self.close(row_group_index);
                         return Ok(());
                     }
@@ -240,7 +251,11 @@ mod tests {
 
     /// A table over one dictionary encoded `Int32` column.
     fn i32_dictionary_table(num_rows: i64) -> Arc<ParquetTable> {
-        let file = dispatch::io::LocalFile::new(std::fs::File::open("/dev/null").unwrap()).unwrap();
+        let file = dispatch::io::LocalFile::new(
+            std::fs::File::open("/dev/null").unwrap(),
+            std::path::Path::new("/dev/null"),
+        )
+        .unwrap();
         Arc::new(ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             open_file: dispatch::io::OpenFile::Local(file),
             schema: i32_schema(&["a"]),
@@ -365,6 +380,7 @@ mod tests {
             Arc::new(Vec::new()),
             outstanding.clone(),
             Arc::new(WorkerAllocator::new()),
+            dispatch::CustomStatSender::default(),
         );
 
         let mut ranges = run_unary_to_completion(cutter, vec![page]);
@@ -387,6 +403,7 @@ mod tests {
             Arc::new(vec![i32_eq_predicate(5)]),
             Arc::new(AtomicUsize::new(1)),
             Arc::new(WorkerAllocator::new()),
+            dispatch::CustomStatSender::default(),
         );
 
         let ranges = run_unary_to_completion(cutter, vec![dict]);

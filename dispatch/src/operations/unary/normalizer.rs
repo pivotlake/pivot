@@ -8,7 +8,7 @@
 //! a second pipeline breaker whose [`Collector`] initializes the original
 //! operation-specific outputter.
 
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::{Built, BuiltUnary};
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
@@ -284,7 +284,7 @@ where
 {
     type Unary = PipelineBreaker<G, Out, Collector<G, O>>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(Collector {
             groups: Vec::new(),
             outputter: self.outputter,

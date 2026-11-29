@@ -6,7 +6,7 @@
 //! to produce the actual [`Group`] operator.
 
 use crate::GatherBarrier;
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::memory::SharedPartitionEvictor;
 use crate::numa::Topology;
 use crate::operations::UnaryFactory;
@@ -120,7 +120,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> UnaryFactory<RecordBatch, Re
 
     fn build_unary(
         self,
-        _context: &mut BuildContext,
+        _context: &OperatorBuildContext,
     ) -> BuiltUnary<PipelineBreaker<RecordBatch, RecordBatch, Group<K, V>>> {
         let group = Group::new(
             self.key_arena,

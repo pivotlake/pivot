@@ -19,7 +19,7 @@ use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use ahash::HashMap;
 use arrow_array::{Array, RecordBatch, UInt32Array};
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::Sender;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{SharedWorkQueueChannelFactory, SharedWorkQueueSender};
@@ -58,7 +58,7 @@ impl MaterializerFactory {
 impl UnaryFactory<RecordBatch, QueryRowGroupMetadata> for MaterializerFactory {
     type Unary = Materializer;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Materializer> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Materializer> {
         Built::new(Materializer::new(
             self.table,
             self.io_row_groups_channel.build_sender(),

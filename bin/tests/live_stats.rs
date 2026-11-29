@@ -1,0 +1,241 @@
+//! End-to-end tests for live stats: after `SET live_stats_interval_ms`, the
+//! server sends notices about a statement while it runs: first its operators,
+//! then every worker's per-operator counters and each custom stat an operator
+//! reports.
+
+mod common;
+
+use common::{Conn, RawConn, conn, server_port};
+use rstest::rstest;
+
+/// What every live-stats notice's message starts with; the rest is one
+/// message as JSON.
+const LIVE_STATS_NOTICE_PREFIX: &str = "live_stats: ";
+
+/// Run `statements` in order on one fresh connection and return every message
+/// the server sent for the last of them.
+async fn run_on_one_connection(statements: &'static [&'static str]) -> Vec<(u8, Vec<u8>)> {
+    let port = server_port();
+    tokio::task::spawn_blocking(move || {
+        let mut raw = RawConn::connect(port);
+        let mut last_response = Vec::new();
+        for statement in statements {
+            raw.query(statement);
+            last_response = raw.read_until_ready();
+        }
+        last_response
+    })
+    .await
+    .unwrap()
+}
+
+/// The live-stats messages among `messages`, in the order they were sent: the
+/// JSON of each notice whose message field starts with
+/// [`LIVE_STATS_NOTICE_PREFIX`]. A notice's payload is a list of fields, each
+/// a type byte and a NUL-terminated string; `M` is the message.
+fn parse_live_stats(messages: &[(u8, Vec<u8>)]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .filter(|(kind, _)| *kind == b'N')
+        .filter_map(|(_, payload)| {
+            payload.split(|byte| *byte == 0).find_map(|field| {
+                let message = std::str::from_utf8(field.strip_prefix(b"M")?).unwrap();
+                let json = message.strip_prefix(LIVE_STATS_NOTICE_PREFIX)?;
+                Some(serde_json::from_str(json).unwrap())
+            })
+        })
+        .collect()
+}
+
+/// The custom stats among `live_stats`.
+fn custom_stats(live_stats: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    live_stats
+        .iter()
+        .filter(|message| message["type"] == "custom_stat")
+        .cloned()
+        .collect()
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_with_live_stats_on_names_the_row_group_it_fetched(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_scanned (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_scanned VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id FROM live_stats_scanned",
+    ])
+    .await;
+
+    let fetched: Vec<serde_json::Value> = custom_stats(&parse_live_stats(&response))
+        .into_iter()
+        .filter(|stat| stat["name"] == "row_group_read" || stat["name"] == "row_group_from_memory")
+        .collect();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0]["operator"], 0);
+    assert_eq!(fetched[0]["value"]["row_group"], 0);
+    assert!(
+        fetched[0]["value"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with(".parquet")
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_live_stats_notice_describes_the_operators_and_their_inputs(
+    #[future] conn: Conn,
+) {
+    conn.simple_query("CREATE TABLE live_stats_operators (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_operators VALUES (1)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id FROM live_stats_operators",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    assert_eq!(live_stats[0]["type"], "operators_description");
+    let operators = live_stats[0]["operators"].as_array().unwrap();
+    assert_eq!(operators[0]["name"], "RowGroupFetcher");
+    assert_eq!(operators[0]["inputs"], serde_json::json!([]));
+    assert_eq!(operators[1]["inputs"], serde_json::json!([0]));
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_by_is_described_by_its_own_name(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_grouped (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_grouped VALUES (1), (2)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id, count(*) FROM live_stats_grouped GROUP BY id",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let operator_names: Vec<&str> = live_stats[0]["operators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|operator| operator["name"].as_str().unwrap())
+        .collect();
+    assert!(operator_names.contains(&"Group"), "{operator_names:?}");
+    assert!(
+        !operator_names.contains(&"PipelineBreaker"),
+        "{operator_names:?}"
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joins_probe_is_described_with_its_build_side_as_a_side_input(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_joined (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_joined VALUES (1), (2)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT a.id FROM live_stats_joined a JOIN live_stats_joined b ON a.id = b.id",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let operators = live_stats[0]["operators"].as_array().unwrap();
+    let operators_with_side_inputs: Vec<&serde_json::Value> = operators
+        .iter()
+        .filter(|operator| !operator["side_inputs"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(operators_with_side_inputs.len(), 1, "{operators:?}");
+    let probe = operators_with_side_inputs[0];
+    assert_eq!(probe["name"], "Probe", "{operators:?}");
+    let side_inputs = probe["side_inputs"].as_array().unwrap();
+    assert_eq!(side_inputs.len(), 1, "{operators:?}");
+    assert!(
+        !probe["inputs"]
+            .as_array()
+            .unwrap()
+            .contains(&side_inputs[0]),
+        "{operators:?}"
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_worker_that_sent_counters_ends_with_a_last_message(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_finished (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_finished VALUES (1)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id FROM live_stats_finished",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let mut is_last_message_finished_by_worker = std::collections::BTreeMap::new();
+    for message in &live_stats {
+        if message["type"] == "statistics" {
+            is_last_message_finished_by_worker.insert(
+                message["worker"].as_u64().unwrap(),
+                message["finished"] == true,
+            );
+        }
+    }
+    assert!(!is_last_message_finished_by_worker.is_empty());
+    assert!(
+        is_last_message_finished_by_worker
+            .values()
+            .all(|is_finished| *is_finished),
+        "{is_last_message_finished_by_worker:?}"
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interval_of_zero_turns_live_stats_off(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_off (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_off VALUES (1)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SET live_stats_interval_ms = 0",
+        "SELECT id FROM live_stats_off",
+    ])
+    .await;
+
+    assert!(parse_live_stats(&response).is_empty());
+}

@@ -2,7 +2,7 @@
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_row::{OwnedRow, RowConverter, SortField};
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{Sender, Topology, Unary, UnaryFactory, UnaryResult};
 
@@ -59,7 +59,7 @@ impl PresortedRun {
 impl UnaryFactory<RecordBatch, SortedPartitionRun> for PresortedRun {
     type Unary = Self;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self> {
         Built::new(self)
     }
 }
@@ -104,7 +104,7 @@ mod tests {
         let mut wrapper = PresortedRun::create_for_workers(None, &[], Topology::single_node(1))
             .pop()
             .unwrap()
-            .build_unary(&mut BuildContext::new(0))
+            .build_unary(&dispatch::BuildContext::new(0).create_next_operator_context())
             .inner;
         let mut sender = CollectSender::new();
 

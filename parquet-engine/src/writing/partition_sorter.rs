@@ -10,7 +10,7 @@
 //! the input, a partition-clustered batch, and the independently owned output
 //! batches derived from them.
 
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use std::sync::Arc;
 
@@ -60,7 +60,7 @@ impl PartitionSorterFactory {
 impl UnaryFactory<RecordBatch, SortedPartitionRun> for PartitionSorterFactory {
     type Unary = PartitionSorter;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<PartitionSorter> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<PartitionSorter> {
         Built::new(PartitionSorter {
             partition_column_indices: self.partition_column_indices,
             order_by: self.order_by,
@@ -250,7 +250,7 @@ mod tests {
         )
         .pop()
         .unwrap()
-        .build_unary(&mut BuildContext::new(0))
+        .build_unary(&dispatch::BuildContext::new(0).create_next_operator_context())
         .inner
     }
 
@@ -333,7 +333,7 @@ mod tests {
         )
         .pop()
         .unwrap()
-        .build_unary(&mut BuildContext::new(0))
+        .build_unary(&dispatch::BuildContext::new(0).create_next_operator_context())
         .inner;
         let mut sender = CollectSender::new();
 

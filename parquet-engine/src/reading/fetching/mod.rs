@@ -64,16 +64,19 @@ where
 
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker.
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         let (uncached_row_groups_sender, uncached_row_groups_receiver) =
             dispatch::ChannelFactory::build(self.uncached_row_groups_channel);
         Built::new(RowGroupFetcher::new(
             self.projection,
             self.read_medium,
             self.reads_ahead_of_cpu_work,
-            dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory),
+            // Built for the same operator, so what it skips is reported as
+            // the fetcher's.
+            dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory, context),
             uncached_row_groups_sender,
             uncached_row_groups_receiver,
+            context.create_custom_stat_sender(),
         ))
     }
 }
@@ -82,7 +85,7 @@ mod fetcher;
 mod table_source;
 use crate::reading::fetching::fetcher::RowGroupFetcher;
 use crate::types::metadata::QueryRowGroupMetadata;
-use dispatch::BuildContext;
+use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub use table_source::RowGroupInjectorFactory;
 pub(crate) use table_source::plain_scan_order;

@@ -8,7 +8,7 @@ use super::consume::WindowConsumer;
 use super::output::SharedBuckets;
 use super::{WindowLayout, WindowSpec};
 use crate::Topology;
-use crate::api::BuildContext;
+use crate::api::OperatorBuildContext;
 use crate::operations::unary::factory::UnaryFactory;
 use crate::operations::unary::pipeline_breaker::PipelineBreaker;
 use crate::operations::{Built, BuiltUnary};
@@ -64,7 +64,7 @@ impl WindowFactory {
 impl UnaryFactory<RecordBatch, RecordBatch> for WindowFactory {
     type Unary = PipelineBreaker<RecordBatch, RecordBatch, WindowConsumer>;
 
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PipelineBreaker::Consuming(WindowConsumer::new(
             self.layout,
             self.shared,
