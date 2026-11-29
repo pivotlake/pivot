@@ -1,10 +1,14 @@
 //! Scratch state shared by the factories building one worker's operator graph.
 
 use crate::Identifier;
+use crate::operations::channels::Sender;
+use crate::operations::channels::row_counting::RowCountingSender;
 use crate::stats::{CustomStatSender, LiveStatsSender};
 use ahash::HashMap;
 use arrow_array::RecordBatch;
 use crossbeam_deque::Worker;
+use std::any::TypeId;
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// State that outlives a single factory's `build` but not the graph build as a
@@ -37,6 +41,11 @@ pub struct BuildContext {
     next_operator_idx: Identifier,
     /// Who receives the query's live stats; `None` when it did not subscribe.
     live_stats_sender: Option<LiveStatsSender>,
+    /// The count of rows sent by each operator built so far that sends
+    /// record batches, with the operator's index (see
+    /// [`count_rows_sent`](Self::count_rows_sent)). Empty for a query without
+    /// live stats.
+    rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
 }
 
 /// What the factories of one operator are given to build it: the transform's
@@ -68,6 +77,7 @@ impl BuildContext {
             cte_senders: HashMap::default(),
             next_operator_idx: 0,
             live_stats_sender: None,
+            rows_sent_counters: Vec::new(),
         }
     }
 
@@ -91,6 +101,31 @@ impl BuildContext {
             operator_idx,
             live_stats_sender: self.live_stats_sender.clone(),
         }
+    }
+
+    /// Have the rows of the record batches operator `operator_idx` sends
+    /// through `sender` counted for the query's live stats, and return the
+    /// sender to give the operator. For a query without live stats, and for
+    /// an operator that sends something other than record batches, that is
+    /// `sender` itself, so neither pays for the counting.
+    pub fn count_rows_sent<O: 'static>(
+        &mut self,
+        operator_idx: Identifier,
+        sender: Box<dyn Sender<O>>,
+    ) -> Box<dyn Sender<O>> {
+        if self.live_stats_sender.is_none() || TypeId::of::<O>() != TypeId::of::<RecordBatch>() {
+            return sender;
+        }
+        let rows_sent = Rc::new(Cell::new(0));
+        self.rows_sent_counters
+            .push((operator_idx, rows_sent.clone()));
+        Box::new(RowCountingSender { sender, rows_sent })
+    }
+
+    /// Hand over the counts [`count_rows_sent`](Self::count_rows_sent) set
+    /// up, each with its operator's index, for the dataflow's stats to read.
+    pub(crate) fn take_rows_sent_counters(&mut self) -> Vec<(Identifier, Rc<Cell<u64>>)> {
+        std::mem::take(&mut self.rows_sent_counters)
     }
 
     /// How many operators an index was allocated for so far.

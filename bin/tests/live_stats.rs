@@ -186,6 +186,42 @@ async fn a_joins_probe_is_described_with_its_build_side_as_a_side_input(#[future
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn the_workers_last_messages_count_the_rows_a_scan_decoded(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_counted (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_counted VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id FROM live_stats_counted",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let decoder_idx = live_stats[0]["operators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|operator| operator["name"] == "Decoder")
+        .unwrap();
+    let rows_sent_by_decoders: u64 = live_stats
+        .iter()
+        .filter(|message| message["finished"] == true)
+        .map(|message| {
+            message["operators"][decoder_idx]["rows_sent"]
+                .as_u64()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(rows_sent_by_decoders, 3);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_worker_that_sent_counters_ends_with_a_last_message(#[future] conn: Conn) {
     conn.simple_query("CREATE TABLE live_stats_finished (id BIGINT)")
         .await

@@ -125,7 +125,7 @@ pub use scan::{
 pub use stats::StatsCollector;
 pub use stats::{
     CpuAndIoCounters, CustomStat, CustomStatSender, LiveStatsMessage, LiveStatsSender,
-    LiveStatsSubscription, OperatorDescription, PlanningStat, WorkerDataFlowStats,
+    LiveStatsSubscription, OperatorDescription, OperatorStats, PlanningStat, WorkerDataFlowStats,
 };
 
 pub use operations::channels::{

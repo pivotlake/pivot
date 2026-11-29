@@ -430,6 +430,7 @@ where
             .build(Box::new(probe_tx), context)
             .gated_by(self.build_ready);
         let probe_context = context.create_next_operator_context();
+        let sender = context.count_rows_sent(probe_context.operator_idx, sender);
         let Built {
             inner: probe,
             evictor: probe_evictor,

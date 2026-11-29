@@ -28,10 +28,11 @@ use crate::stats::{CpuAndIoCounters, LiveStatsSubscription, OperatorDescription,
 use crate::waker::waker_set;
 use crate::worker::WORKER_IDX;
 use ahash::HashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Formatter};
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, mpsc};
 use std::{panic, result};
@@ -499,13 +500,16 @@ impl DataFlow {
     /// description of its operators; `operators_sent` is shared by those
     /// workers to see to that. `side_inputs` pairs an operator with the
     /// operator that uses its result without reading it as input, which the
-    /// graph has no edge for. Called once, right after the dataflow is
+    /// graph has no edge for. `rows_sent_counters` holds, for each operator
+    /// that sends record batches, the count of rows it sent, which its
+    /// sender keeps up to date. Called once, right after the dataflow is
     /// built, while every operator is still in the graph to be described.
     pub(crate) fn with_live_stats(
         mut self,
         subscription: LiveStatsSubscription,
         operators_sent: &Once,
         side_inputs: &[(Identifier, Identifier)],
+        rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
     ) -> Self {
         let operators = self
             .graph
@@ -527,7 +531,7 @@ impl DataFlow {
             })
             .collect();
         self.stats
-            .enable_live_stats(subscription, operators_sent, operators);
+            .enable_live_stats(subscription, operators_sent, operators, rows_sent_counters);
         self
     }
 
