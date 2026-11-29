@@ -25,8 +25,8 @@ use crate::expression::{
     Cast, Compare, Concat, Conjunction, ConjunctionOp, Contains, CountStar, DatePart, DatePartKind,
     DateTrunc, Divide, Error, Expression, FormatBytes, Function, InList, IntervalArithmetic,
     IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
-    NumericAggregate, Prefix, Ref, RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round,
-    Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
+    NumericAggregate, Prefix, Ref, RegexpExtract, RegexpFullMatch, RegexpJitReplace, RegexpReplace,
+    Round, Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
     VariantGet, count_epoch_months,
 };
 use crate::types::{
@@ -395,6 +395,7 @@ impl Function {
             // The `substring(x FROM a FOR b)` syntax binds to the same call.
             "substring" | "substr" => Ok(Function::Substring(Substring::from_handle(func)?)),
             "regexp_replace" => Ok(Function::RegexpReplace(RegexpReplace::from_handle(func)?)),
+            "regexp_extract" => Ok(Function::RegexpExtract(RegexpExtract::from_handle(func)?)),
             "regexp_full_match" => Ok(Function::RegexpFullMatch(RegexpFullMatch::from_handle(
                 func,
             )?)),
@@ -1069,6 +1070,55 @@ impl RegexpReplace {
             input,
             pattern,
             replacement,
+        })
+    }
+}
+
+impl RegexpExtract {
+    pub(crate) fn from_handle(func: FunctionHandle<'_>) -> Result<RegexpExtract, Error> {
+        let params: Vec<Expr<'_>> = func.children()?;
+        if params.len() == 4 {
+            return Err(Error::UnsupportedScalarFunction(
+                "regexp_extract with regex options is not supported".to_string(),
+            ));
+        }
+        if params.len() != 2 && params.len() != 3 {
+            return Err(Error::InvalidParameterCount {
+                function: func.name()?,
+                expected: 3,
+                actual: params.len(),
+            });
+        }
+        // A list of group names in place of the group index makes the call
+        // return a struct of every named group.
+        if type_from_logical(func.return_type()?)? != Type::Utf8 {
+            return Err(Error::UnsupportedScalarFunction(
+                "regexp_extract with a list of group names is not supported".to_string(),
+            ));
+        }
+        let group = match params.get(2) {
+            Some(&group) => {
+                let group = constant_int64(Expression::from_handle(group)?)?;
+                usize::try_from(group).map_err(|_| {
+                    Error::UnsupportedScalarFunction(format!(
+                        "regexp_extract group index must not be negative (got {group})"
+                    ))
+                })?
+            }
+            None => 0,
+        };
+        let pattern = Expression::from_handle(params[1])?;
+        if matches!(&pattern, Expression::Constant(scalar) if scalar.get().0.is_null(0)) {
+            return Err(Error::UnsupportedScalarFunction(
+                "regexp_extract with a NULL pattern is not supported".to_string(),
+            ));
+        }
+        let pattern = constant_string(pattern)?;
+        let input = Box::new(Expression::from_handle(params[0])?);
+        Ok(RegexpExtract {
+            input,
+            pattern,
+            group,
         })
     }
 }

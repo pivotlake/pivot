@@ -15,6 +15,7 @@ case-insensitive.
 | [strlen](#strlen) | Byte count. |
 | [substring](#substring) | A character slice. |
 | [regexp_full_match](#regexp_full_match) | Whether the entire string matches a pattern. |
+| [regexp_extract](#regexp_extract) | The first match of a pattern, or one of its capture groups. |
 | [regexp_replace](#regexp_replace) | Text with the first match replaced. |
 | [regexp_jit_replace](#regexp_jit_replace) | First-match replacement using PCRE2 JIT. |
 
@@ -98,6 +99,28 @@ FROM (VALUES ('pivot'), ('pivot42')) AS input(text);
 ```
 
 The optional regex settings argument is not supported.
+
+## regexp_extract
+
+```sql
+regexp_extract(string, pattern[, group])
+```
+
+Returns the first substring that matches the constant `pattern`. With `group`,
+a non-negative integer constant, it returns what that capture group of the
+first match covers; group `0`, the default, is the whole match.
+
+The result is an empty string when the string has no match, or when the group
+took no part in the match or is not in the pattern. A `NULL` string gives
+`NULL`.
+
+```sql
+SELECT regexp_extract(text, '([a-z]+)@([a-z.]+)', 2) AS domain
+FROM (VALUES ('ada@pivot.dev'), ('no address')) AS input(text);
+-- domain: pivot.dev, (empty string)
+```
+
+A regex settings argument and a list of group names are not supported.
 
 ## regexp_replace
 
