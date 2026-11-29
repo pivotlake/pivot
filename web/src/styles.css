@@ -1365,6 +1365,472 @@ body {
   font-style: italic;
 }
 
+/* An analyzed statement: its operators as a pipeline, and the timeline that
+   picks the moment of the run the pipeline shows. */
+
+/* The two views of an analyzed statement, the one that is open underlined. */
+.query-views {
+  display: flex;
+  gap: 4px;
+  margin: 0 0 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.query-views button {
+  margin-bottom: -1px;
+  padding: 5px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.query-views button[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.analysis {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.analysis-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 28px;
+}
+
+.worker-picker,
+.dataflow-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.worker-picker .section-label,
+.dataflow-picker .section-label {
+  margin-right: 6px;
+}
+
+/* A worker's button fills from the bottom with how much of a core the
+   worker is using, and is outlined in the accent while it is picked. */
+.worker-button {
+  position: relative;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.worker-button i {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
+  transition: height 120ms linear;
+}
+
+.worker-button span {
+  position: relative;
+}
+
+.worker-button.is-finished {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.worker-button[aria-pressed="true"] {
+  border-color: var(--accent);
+  border-style: solid;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--text);
+}
+
+.worker-button:focus-visible,
+.timeline button:focus-visible,
+.timeline-track:focus-visible,
+.query-views button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.analysis-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.analysis-summary b {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.analysis-pipeline {
+  position: relative;
+  min-height: 220px;
+  flex: 1;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+
+/* An operator's handles are where its edges meet it and nothing more. */
+.react-flow__node-operator .react-flow__handle {
+  opacity: 0;
+}
+
+/* One operator: a row of its figures, a second line for what it read, and
+   along the bottom edge a segment per worker. */
+.operator-row {
+  width: 416px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  /* Tinted by how much CPU the operator is using, so that the busy ones
+     stand out when the whole pipeline is in view and its text is small. */
+  background: color-mix(in srgb, var(--accent) calc(var(--operator-heat) * 42%), var(--surface));
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    border-color 200ms,
+    background-color 200ms;
+}
+
+.operator-row.is-busy {
+  border-color: var(--accent);
+}
+
+.operator-row.is-picked {
+  box-shadow: 0 0 0 2px var(--text);
+}
+
+.operator-line {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 44px 38px 58px 70px;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px 5px;
+}
+
+.operator-index {
+  color: var(--text-muted);
+}
+
+.operator-name {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* How much of the operators' CPU time this one took. */
+.operator-cpu-share {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-inset);
+}
+
+.operator-cpu-share i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.operator-share,
+.operator-cpu,
+.operator-now {
+  color: var(--text-secondary);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.operator-now {
+  color: var(--accent);
+}
+
+.operator-reading {
+  padding: 0 10px 5px 43px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One segment per worker, lit by how much of a core the worker is spending
+   in the operator. A worker that is not looked at is left out of the line. */
+.operator-workers {
+  display: flex;
+  gap: 1px;
+  height: 4px;
+  background: var(--surface-inset);
+}
+
+.operator-workers i {
+  min-width: 0;
+  flex: 1;
+}
+
+.operator-workers i.is-not-looked-at {
+  visibility: hidden;
+}
+
+.operator-workers b {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* One operator's details, over the right side of the pipeline. */
+.operator-details {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 6;
+  width: 330px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 11.5px;
+}
+
+.operator-details-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.operator-details-name {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+}
+
+.operator-details-heading button {
+  margin-left: auto;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.operator-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 10px 0 14px;
+}
+
+.operator-fact-pair {
+  display: contents;
+}
+
+.operator-facts dt {
+  color: var(--text-muted);
+}
+
+.operator-facts dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.operator-by-worker {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.operator-by-worker th {
+  padding: 3px 0;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  text-align: right;
+}
+
+.operator-by-worker td {
+  padding: 2px 0;
+  color: var(--text);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.operator-by-worker th:first-child,
+.operator-by-worker td:first-child {
+  text-align: left;
+}
+
+.operator-by-worker tr.is-not-looked-at td {
+  color: var(--text-muted);
+}
+
+.operator-by-worker-busy {
+  display: inline-block;
+  width: 48px;
+  height: 6px;
+  margin-right: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-inset);
+}
+
+.operator-by-worker-busy i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.operator-edge {
+  fill: none;
+  stroke: var(--hairline-strong);
+  stroke-width: 1.5;
+}
+
+/* A result an operator uses without reading it as input, such as a join's
+   build side reaching its probe: dotted, to tell it from a stream of rows. */
+.operator-edge.is-side-input {
+  stroke-dasharray: 1 5;
+  stroke-linecap: round;
+  stroke-width: 2;
+}
+
+.operator-edge.is-flowing {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 5 7;
+  animation: flow-to-reader 500ms linear infinite;
+}
+
+/* One dash period towards the end of the path, which is the reader. */
+@keyframes flow-to-reader {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+.timeline {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+}
+
+.timeline-buttons {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.timeline button,
+.timeline-speed {
+  height: 26px;
+  min-width: 30px;
+  padding: 0 7px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.timeline button:hover:not(:disabled) {
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+.timeline button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.timeline .timeline-play {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.timeline .timeline-live.is-following {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* The run from its start to its end: the CPU in use as an area, the part
+   already played tinted, and a line at the moment being shown. */
+.timeline-track {
+  height: 44px;
+  min-width: 0;
+  flex: 1;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.timeline-cpu {
+  fill: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.timeline-played {
+  fill: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.timeline-playhead {
+  stroke: var(--text);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.timeline-dataflow-start {
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.timeline-clock {
+  flex: none;
+  min-width: 15ch;
+  color: var(--text);
+  font-size: 12px;
+  text-align: right;
+}
+
+.timeline-clock span {
+  color: var(--text-muted);
+}
+
 /* The two panes need room side by side; below it they stack. */
 @media (max-width: 1100px) {
   .file-panes {

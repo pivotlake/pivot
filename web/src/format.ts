@@ -30,3 +30,14 @@ export function formatDuration(milliseconds: number): string {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${Math.floor(seconds % 60)}s`;
 }
+
+// A length of time the server measured in microseconds, such as an
+// operator's CPU time, in the largest unit that keeps it readable.
+export function formatMicroseconds(microseconds: number): string {
+  const milliseconds = microseconds / 1000;
+  if (milliseconds < 1) return `${milliseconds.toFixed(2)} ms`;
+  if (milliseconds < 1000) return `${milliseconds.toFixed(milliseconds < 10 ? 1 : 0)} ms`;
+  const seconds = milliseconds / 1000;
+  if (seconds < 60) return `${seconds.toFixed(2)} s`;
+  return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
+}
