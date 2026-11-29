@@ -347,6 +347,17 @@ impl ManifestList {
         self.delete_manifests.iter().map(|manifest| &manifest.file)
     }
 
+    /// The entries a commit on top of this snapshot carries into the next
+    /// one, as the manifest list wrote them: the data manifests, then the
+    /// delete manifests with a file still live, each kind in the list's
+    /// order. A delete manifest whose files were all removed is not among
+    /// them, and no commit carries one.
+    pub(crate) fn list_carried_manifests(&self) -> impl Iterator<Item = ManifestFile> + '_ {
+        self.data_manifests()
+            .chain(self.delete_manifests())
+            .cloned()
+    }
+
     /// The live data files, as the entries of the data manifests count
     /// them; `None` when an entry counts none, which a manifest list of
     /// format version 1 may leave out.

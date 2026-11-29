@@ -402,11 +402,10 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
 
     assert_eq!(count_manifests(&table), manifests as usize);
     assert!(rewritten.unwrap().is_some());
-    // The manifest list the rewrite is built on, once to look for deletes
-    // committed since and once for the manifests it lists; the one manifest
-    // that holds the file replaced, for its entry; and the manifest list it
-    // wrote.
-    assert_eq!(requests.object_reads, 4);
+    // The one manifest that holds the file replaced, for its entry, and the
+    // manifest list the rewrite wrote. The manifest list it is built on is
+    // the one the table holds, and is not read again.
+    assert_eq!(requests.object_reads, 2);
     assert_eq!(requests.listings, 0);
 }
 
