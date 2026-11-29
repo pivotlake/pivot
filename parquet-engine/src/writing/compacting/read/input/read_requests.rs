@@ -93,7 +93,7 @@ impl ReadRequests {
     /// Let every row before `rows_end` of table column `column` of the row
     /// group at `row_group` be decompressed and decoded. The rows that this
     /// newly lets through are counted as held from here on, at
-    /// `decoded_bytes`, the most their decoded values can own. The gates
+    /// `counted_bytes`, what room was asked for them. The gates
     /// and cutters that hold some of those rows learn of it when
     /// [`wake_gates_after_releases`](Self::wake_gates_after_releases) is
     /// called.
@@ -102,9 +102,9 @@ impl ReadRequests {
         row_group: usize,
         column: usize,
         rows_end: u32,
-        decoded_bytes: usize,
+        counted_bytes: usize,
     ) {
-        self.memory_budget.add(decoded_bytes);
+        self.memory_budget.add(counted_bytes);
         self.gated_reads
             .release_rows_before(self.gated_reads.index_read(row_group, column), rows_end);
         self.has_releases_to_wake_gates_for = true;
