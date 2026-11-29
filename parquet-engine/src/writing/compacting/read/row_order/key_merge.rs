@@ -30,7 +30,7 @@
 //!
 //! Each file that takes part offers a *stretch*: its next rows whose keys
 //! are decoded, up to the end of its row group and to
-//! [`STRETCH_ROWS`] rows. What follows a file's stretch is not known yet,
+//! [`MOST_KEYS_MERGED_PER_FILE`] rows. What follows a file's stretch is not known yet,
 //! only that it does not sort before the stretch's last row. So the rows
 //! that can be ordered now are those at or before the smallest of the
 //! stretches' last keys:
@@ -71,9 +71,10 @@ use dispatch::{ChunkedRowSorter, OrderBy, RECORD_BATCH_SIZE, RowComparer};
 use crate::types::metadata::RowGroupMetadata;
 use crate::writing::error::{WriteError, WriteResult};
 
-/// The most next rows of one file that are ordered in one go, so that one
-/// merge handles about a batch of rows of each file that takes part.
-const STRETCH_ROWS: u64 = RECORD_BATCH_SIZE as u64;
+/// The most rows of one file, from its next row on, whose decoded keys one
+/// merge takes: about a batch of rows of each file that takes part. It
+/// bounds the work of one merge, not what is decoded.
+const MOST_KEYS_MERGED_PER_FILE: u64 = RECORD_BATCH_SIZE as u64;
 
 /// The range of one sort column's values in one row group: every value is
 /// at or after `lower` and at or before `upper`. Each bound is an array of
@@ -623,7 +624,7 @@ impl KeyMerge {
                 let input = &self.files[file];
                 let rows_end_limit = self
                     .find_run_limit(file)
-                    .min(input.next_unmerged_row + STRETCH_ROWS);
+                    .min(input.next_unmerged_row + MOST_KEYS_MERGED_PER_FILE);
                 input.collect_key_stretch(file, rows_end_limit)
             })
             .collect::<WriteResult<_>>()?;
@@ -872,7 +873,7 @@ mod tests {
     /// rows of one file that are ordered in one go.
     #[test]
     fn files_longer_than_one_stretch_are_merged_in_key_order() {
-        let row_count = STRETCH_ROWS as i32 * 2 + 100;
+        let row_count = MOST_KEYS_MERGED_PER_FILE as i32 * 2 + 100;
         let files: Vec<TestFile> = (0..3)
             .map(|file| vec![(0..row_count).map(|row| [row * 3 + file, 0]).collect()])
             .collect();
