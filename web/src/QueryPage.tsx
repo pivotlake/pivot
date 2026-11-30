@@ -1,4 +1,7 @@
 import { useMemo, useState } from "react";
+import { AnalysisView, type AnalyzedRun } from "./analysis/AnalysisView";
+import { streamAnalyzedStatement, type StatementResult } from "./analysis/analysisStream";
+import { createRecording, recordLiveStats } from "./analysis/recording";
 import { postBackend, readBackend } from "./backend";
 import { SqlEditor, type SqlColumn } from "./components/SqlEditor";
 import { fetchTables } from "./tables";
@@ -9,25 +12,13 @@ import { usePolledReading } from "./usePolledReading";
 const STORED_STATEMENT_KEY = "pivot-web.statement";
 // Where it keeps whether statements are run with the server's stats.
 const STORED_STATS_KEY = "pivot-web.with-stats";
+// Where it keeps whether statements are analyzed while they run.
+const STORED_ANALYZE_KEY = "pivot-web.analyze";
 const FIRST_STATEMENT =
   "SELECT datastore, schema, name, total_rows, bytes\nFROM system.tables\nORDER BY bytes DESC;";
 
 // The server's own tables, which the backend's table list leaves out.
 const SYSTEM_TABLES = ["datastores", "tables", "columns", "table_files", "memory_blocks", "connections"];
-
-// What a statement run on the server produced.
-type StatementResult = {
-  // The result's column names, none for a statement that returns no rows.
-  columns: string[];
-  // The result's rows as the server renders them in text.
-  rows: (string | null)[][];
-  // Whether the result had more rows than the backend hands over.
-  isCutShort: boolean;
-  elapsedMs: number;
-  // What the server said beside the result: the statement's execution stats,
-  // when it was run with them.
-  notices: string[];
-};
 
 type Run =
   | { status: "idle" }
@@ -53,21 +44,21 @@ function storeStatement(statement: string): void {
   }
 }
 
-// Stats are off until they are asked for, and off again in a browser that
+// A switch is off until it is turned on, and off again in a browser that
 // keeps nothing.
-function readStoredStatsChoice(): boolean {
+function readStoredSwitch(key: string): boolean {
   try {
-    return window.localStorage.getItem(STORED_STATS_KEY) === "on";
+    return window.localStorage.getItem(key) === "on";
   } catch {
     return false;
   }
 }
 
-function storeStatsChoice(withStats: boolean): void {
+function storeSwitch(key: string, isOn: boolean): void {
   try {
-    window.localStorage.setItem(STORED_STATS_KEY, withStats ? "on" : "off");
+    window.localStorage.setItem(key, isOn ? "on" : "off");
   } catch {
-    // Nowhere to keep it: see `readStoredStatsChoice`.
+    // Nowhere to keep it: see `readStoredSwitch`.
   }
 }
 
@@ -88,7 +79,15 @@ export function QueryPage() {
   const [run, setRun] = useState<Run>({ status: "idle" });
   // Whether the server measures each statement and reports where its time
   // went, which it does at some cost to the statement.
-  const [withStats, setWithStats] = useState(readStoredStatsChoice);
+  const [withStats, setWithStats] = useState(() => readStoredSwitch(STORED_STATS_KEY));
+  // Whether the server reports what every worker is doing while a statement
+  // runs, which the page draws as a pipeline of the statement's operators.
+  const [isAnalyzing, setIsAnalyzing] = useState(() => readStoredSwitch(STORED_ANALYZE_KEY));
+  // The latest statement that was run analyzed, and how many such runs there
+  // have been, which tells one run's pipeline from the next's.
+  const [analyzed, setAnalyzed] = useState<{ run: AnalyzedRun; runCount: number }>();
+  // Which of an analyzed statement's two views is open.
+  const [openView, setOpenView] = useState<"pipeline" | "result">("pipeline");
   const tables = usePolledReading("tables", fetchTables);
   // The names the editor completes from. Without them it still completes
   // keywords, so a failed read is not reported here.
@@ -101,20 +100,58 @@ export function QueryPage() {
   const columnsJson = loadedColumns.status === "live" ? JSON.stringify(loadedColumns.reading.columns) : "[]";
   const columns = useMemo(() => JSON.parse(columnsJson) as SqlColumn[], [columnsJson]);
 
+  // Runs `sql` with the server's live stats on. The pipeline is drawn from
+  // the recording while reports are still being added to it.
+  const runAnalyzedStatement = async (sql: string) => {
+    const analyzedRun: AnalyzedRun = { recording: createRecording() };
+    const runCount = (analyzed?.runCount ?? 0) + 1;
+    setAnalyzed({ run: analyzedRun, runCount });
+    setOpenView("pipeline");
+    // The statement ran for as long as the backend measured, or, when it
+    // failed, for as long as the backend's reports about it go.
+    const finishRun = (ranForMs: number) => setAnalyzed({ run: { ...analyzedRun, ranForMs }, runCount });
+    await streamAnalyzedStatement(sql, withStats, (event) => {
+      if (event.event === "liveStats") {
+        recordLiveStats(analyzedRun.recording, event.atMs, event.message);
+      } else if (event.event === "clock") {
+        analyzedRun.recording.reportedUntilMs = event.atMs;
+      } else if (event.event === "result") {
+        finishRun(Math.max(event.result.elapsedMs, analyzedRun.recording.reportedUntilMs));
+        setRun({ status: "done", result: event.result });
+      } else {
+        finishRun(analyzedRun.recording.reportedUntilMs);
+        setRun({ status: "failed", reason: event.error });
+      }
+    });
+  };
+
   const runStatement = async (sql: string) => {
     setRun({ status: "running" });
     try {
-      const result = await postBackend<StatementResult>("/api/query", { sql, withStats });
-      setRun({ status: "done", result });
+      if (isAnalyzing) {
+        await runAnalyzedStatement(sql);
+      } else {
+        setAnalyzed(undefined);
+        const result = await postBackend<StatementResult>("/api/query", { sql, withStats });
+        setRun({ status: "done", result });
+      }
     } catch (error) {
+      setAnalyzed(undefined);
       setRun({ status: "failed", reason: error instanceof Error ? error.message : String(error) });
     }
   };
 
   const toggleStats = () => {
     setWithStats(!withStats);
-    storeStatsChoice(!withStats);
+    storeSwitch(STORED_STATS_KEY, !withStats);
   };
+
+  const toggleAnalyzing = () => {
+    setIsAnalyzing(!isAnalyzing);
+    storeSwitch(STORED_ANALYZE_KEY, !isAnalyzing);
+  };
+
+  const isResultOpen = !analyzed || openView === "result";
 
   const writeStatement = (sql: string) => {
     setStatement(sql);
@@ -183,7 +220,12 @@ export function QueryPage() {
             <span className="query-stats-track" aria-hidden="true" />
             Collect stats
           </label>
-          <span className={withStats ? "query-caution is-in-effect" : "query-caution"}>
+          <label className="query-stats" title="Draw the statement's operators as a pipeline while it runs">
+            <input type="checkbox" role="switch" checked={isAnalyzing} onChange={toggleAnalyzing} />
+            <span className="query-stats-track" aria-hidden="true" />
+            Analyze
+          </label>
+          <span className={withStats || isAnalyzing ? "query-caution is-in-effect" : "query-caution"}>
             Can slow queries down slightly
           </span>
           <span className="query-status">
@@ -200,7 +242,29 @@ export function QueryPage() {
             {run.reason}
           </p>
         )}
-        {run.status === "done" &&
+        {analyzed && (
+          <div className="query-views" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={openView === "pipeline"}
+              onClick={() => setOpenView("pipeline")}
+            >
+              Pipeline
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={openView === "result"}
+              onClick={() => setOpenView("result")}
+            >
+              Result
+            </button>
+          </div>
+        )}
+        {analyzed && openView === "pipeline" && <AnalysisView key={analyzed.runCount} run={analyzed.run} />}
+        {isResultOpen &&
+          run.status === "done" &&
           run.result.notices.map((notice, noticeIndex) => (
             <p key={noticeIndex} className="query-notice">
               {splitNotice(notice).map((part, partIndex) => (
@@ -208,15 +272,15 @@ export function QueryPage() {
               ))}
             </p>
           ))}
-        {run.status === "done" && run.result.isCutShort && (
+        {isResultOpen && run.status === "done" && run.result.isCutShort && (
           <p className="page-note">
             Showing the first {run.result.rows.length.toLocaleString()} rows; the result has more.
           </p>
         )}
-        {run.status === "done" && run.result.columns.length === 0 && (
+        {isResultOpen && run.status === "done" && run.result.columns.length === 0 && (
           <p className="page-note">The statement ran and returned no rows.</p>
         )}
-        {run.status === "done" && run.result.columns.length > 0 && (
+        {isResultOpen && run.status === "done" && run.result.columns.length > 0 && (
           <div className="query-result">
             <table className="file-list">
               <thead>

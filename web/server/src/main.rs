@@ -13,6 +13,10 @@
 //!   which the page's query editor completes names from.
 //! - `POST /api/query`: runs the statement in the request's body and answers
 //!   with its result, for the page's query editor.
+//! - `POST /api/query/analyze`: runs the statement the same way with the
+//!   server's live stats on, and answers as it runs: one line of JSON for
+//!   each thing the server reports about the running statement, then its
+//!   result. The answer is gzipped.
 //!
 //! A read that fails is answered with the reason rather than with stale rows,
 //! so the page never draws what the server no longer has.
@@ -22,6 +26,7 @@
 //! Every setting can also come from the environment, which is how a
 //! container is given them.
 
+mod event_lines;
 mod pivot;
 
 use std::net::SocketAddr;
@@ -29,15 +34,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
+use event_lines::EventLines;
 use pivot::{
-    ColumnsReading, CompactionSettings, ConnectionsReading, MemoryReading, PivotServer,
-    StatementResult, TableFilesReading, TablesReading,
+    AnalysisEvent, ColumnsReading, CompactionSettings, ConnectionsReading, MemoryReading,
+    PivotServer, StatementResult, TableFilesReading, TablesReading,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
@@ -161,25 +169,76 @@ struct StatementRequest {
     with_stats: bool,
 }
 
-/// A statement the pivot server refuses is answered with what the server
-/// said of it, as the user's to fix; any other failure is the read's.
+impl Failure {
+    /// The answer to a statement that failed. A statement the pivot server
+    /// refuses is answered with what the server said of it, as the user's to
+    /// fix; any other failure is the read's.
+    fn describe_statement(pivot: &PivotServer, error: pivot::Error) -> (StatusCode, Json<Self>) {
+        match error.read_statement_error() {
+            Some(refusal) => {
+                let failure = Self {
+                    error: refusal.to_string(),
+                };
+                (StatusCode::UNPROCESSABLE_ENTITY, Json(failure))
+            }
+            None => Self::describe(pivot, error),
+        }
+    }
+}
+
 async fn run_statement(
     State(pivot): State<Arc<PivotServer>>,
     Json(request): Json<StatementRequest>,
 ) -> Result<Json<StatementResult>, (StatusCode, Json<Failure>)> {
     pivot
-        .run_statement(&request.sql, request.with_stats)
+        .run_statement(&request.sql, request.with_stats, None)
         .await
         .map(Json)
-        .map_err(|error| match error.read_statement_error() {
-            Some(refusal) => {
-                let failure = Failure {
-                    error: refusal.to_string(),
-                };
-                (StatusCode::UNPROCESSABLE_ENTITY, Json(failure))
+        .map_err(|error| Failure::describe_statement(&pivot, error))
+}
+
+/// How many of an analyzed statement's events may wait for the page to read
+/// them. Past that the backend stops reading the pivot server's live stats
+/// until the page catches up.
+const ANALYSIS_EVENT_BACKLOG: usize = 1024;
+
+/// Runs the statement with the pivot server's live stats on, and answers
+/// while it runs: the body is one [`AnalysisEvent`] as JSON per line, each
+/// written the moment it happens, and the last line is the statement's result
+/// or why it failed. The body is gzipped (see [`EventLines`]), which every
+/// browser reads.
+async fn analyze_statement(
+    State(pivot): State<Arc<PivotServer>>,
+    Json(request): Json<StatementRequest>,
+) -> Response {
+    let (events, received_events) = mpsc::channel(ANALYSIS_EVENT_BACKLOG);
+    tokio::spawn(async move {
+        let outcome = pivot
+            .run_statement(&request.sql, request.with_stats, Some(&events))
+            .await;
+        let last_event = match outcome {
+            Ok(result) => AnalysisEvent::Result { result },
+            // The page is gone, so there is nobody to tell.
+            Err(pivot::Error::AnalysisAbandoned) => return,
+            Err(error) => {
+                let (_, Json(failure)) = Failure::describe_statement(&pivot, error);
+                AnalysisEvent::Failed {
+                    error: failure.error,
+                }
             }
-            None => Failure::describe(&pivot, error),
-        })
+        };
+        // Fails only when the page went away just now.
+        let _ = events.send(last_event).await;
+    });
+
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CONTENT_ENCODING, "gzip"),
+        ],
+        EventLines::new(received_events).into_body(),
+    )
+        .into_response()
 }
 
 #[tokio::main]
@@ -206,6 +265,7 @@ async fn main() -> std::io::Result<()> {
         .route("/api/tables/:table_id/files", get(read_table_files))
         .route("/api/columns", get(read_columns))
         .route("/api/query", post(run_statement))
+        .route("/api/query/analyze", post(analyze_statement))
         .with_state(pivot.clone());
     // Whatever is not one of the requests is a file of the page.
     let router = match &options.static_dir {
