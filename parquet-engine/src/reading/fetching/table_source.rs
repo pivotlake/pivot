@@ -35,9 +35,11 @@
 use crate::types::deletes::FileDeletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
+use crate::types::requests::RowGroupRequest;
 use crate::types::table::ParquetTable;
 use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
+use dispatch::memory::PageCaches;
 use dispatch::{Receiver, RootChannelFactory};
 use roaring::RoaringTreemap;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
@@ -149,8 +151,9 @@ pub struct FileAwaitingDeletes {
     deletes: Arc<FileDeletes>,
     /// The file's row groups the scan reads, in the order it claims them.
     row_groups: Vec<QueryRowGroupMetadata>,
-    /// Whether the decompressed cache held pages of any of the row groups
-    /// when the scan was planned.
+    /// Whether the decompressed cache held, when the scan was planned, every
+    /// page of the columns the scan reads of any of the row groups: reading
+    /// the file's deleted positions is then all that row group waits for.
     has_cached_row_groups: bool,
     /// The file's place in a Top-N scan's allowance of outstanding claims,
     /// held while its positions are read.
@@ -166,8 +169,8 @@ impl FileAwaitingDeletes {
         &self.row_groups
     }
 
-    /// Whether the decompressed cache held pages of any of the row groups
-    /// when the scan was planned.
+    /// Whether the decompressed cache held, when the scan was planned, every
+    /// page of the columns the scan reads of any of the row groups.
     pub fn has_cached_row_groups(&self) -> bool {
         self.has_cached_row_groups
     }
@@ -195,9 +198,10 @@ struct ScanQueues {
     /// have been read since the scan started. They are claimed before
     /// `reads`: their positions are held from the moment they are read.
     released_reads: NodeQueues<QueryRowGroupMetadata>,
-    /// The files with a row group expected to be in memory whose deleted
-    /// positions are still to be read. One small read makes those row groups
-    /// ready, so these are read before anything in `reads`.
+    /// The files whose deleted positions are still to be read that have a
+    /// row group whose every page of the columns the scan reads was in the
+    /// decompressed cache when the scan was planned. One small read makes
+    /// those row groups ready, so these are read before anything in `reads`.
     files_with_cached_row_groups: Injector<FileAwaitingDeletes>,
     /// The files whose row groups are not in a queue yet: waiting in one
     /// themselves, or with their deleted positions on their way.
@@ -460,8 +464,9 @@ pub struct FilesAwaitingDeletes {
 }
 
 impl FilesAwaitingDeletes {
-    /// Claim a file with a row group expected to be in memory, less the row
-    /// groups the row-group filter rules out, each reported through
+    /// Claim a file with a row group the decompressed cache held the scan's
+    /// columns of when the scan was planned, less the row groups the
+    /// row-group filter rules out, each reported through
     /// `custom_stat_sender`.
     pub fn take_file_with_cached_row_groups(
         &self,
@@ -550,11 +555,16 @@ pub struct ReadInjectorFactory {
 /// A row group whose file has deleted positions still to be read is in no
 /// queue: it waits with the file's other row groups, as one
 /// [`FileAwaitingDeletes`], until whoever claims the file has read them. A
-/// file with a row group expected to be in memory is claimed ahead of every
-/// read. Any other file is claimed among the reads: in a Top-N scan where its
-/// most promising row group stands in the key's order, and after every row
-/// group that waits for nothing otherwise, so a plain scan reads no deleted
-/// position before it has to.
+/// file is claimed ahead of every read when its deleted positions are all
+/// that a row group of it waits for: the decompressed cache of `page_caches`,
+/// the caches of the pool the scan runs on, holds every page of the columns
+/// the scan reads of that row group. Pages of the row group's other columns
+/// do not count, as its read would still follow. The cache is asked only
+/// about a row group it holds some page of, and asking pins nothing and
+/// leaves the order it evicts in as it was. Any other file is claimed among
+/// the reads: in a Top-N scan where its most promising row group stands in
+/// the key's order, and after every row group that waits for nothing
+/// otherwise, so a plain scan reads no deleted position before it has to.
 pub fn create_scan_source(
     table: &Arc<ParquetTable>,
     projection: Projection,
@@ -562,6 +572,7 @@ pub fn create_scan_source(
     scan_order: Option<ScanOrder>,
     outstanding_row_groups: Arc<AtomicUsize>,
     node_count: usize,
+    page_caches: &PageCaches,
 ) -> (
     RowGroupInjectorFactory,
     ReadInjectorFactory,
@@ -589,12 +600,11 @@ pub fn create_scan_source(
             claims.push(Claim::RowGroup(row_group));
             continue;
         }
-        let metadata = row_group.get_metadata();
-        let deletes = metadata
+        let deletes = row_group
+            .get_metadata()
             .deletes
             .clone()
             .expect("a row group awaits the deleted rows of its file's deletes");
-        let is_cached = metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0;
         let file_index = *file_indices
             .entry(Arc::as_ptr(&deletes))
             .or_insert_with(|| {
@@ -608,7 +618,17 @@ pub fn create_scan_source(
                 files.len() - 1
             });
         let file = files[file_index].as_mut().expect("no file is queued yet");
-        file.has_cached_row_groups |= is_cached;
+        // One row group settles it for the file, so the cache is asked about
+        // the file's row groups only until it holds one of them.
+        if !file.has_cached_row_groups {
+            let holds_pages = row_group
+                .get_metadata()
+                .live_decompressed_pages
+                .load(Ordering::Relaxed)
+                > 0;
+            file.has_cached_row_groups = holds_pages
+                && RowGroupRequest::would_read_nothing(&row_group, &projection, page_caches);
+        }
         file.row_groups.push(row_group);
     }
 
@@ -1089,6 +1109,7 @@ mod tests {
             scan_order,
             Arc::default(),
             1,
+            dispatch::memory::memory_ctx().page_caches(),
         );
         let reads = ReadInjector {
             queues: reads.queues,
@@ -1194,5 +1215,98 @@ mod tests {
 
         assert_eq!(claimed, vec![vec![2]]);
         assert!(!files.has_unreleased_files());
+    }
+
+    /// A one-worker pool, whose decompressed cache the scans run on it fill.
+    fn test_dispatcher() -> &'static dispatch::DataFlowDispatcher {
+        static DISPATCH: std::sync::OnceLock<dispatch::Dispatch> = std::sync::OnceLock::new();
+        DISPATCH
+            .get_or_init(|| dispatch::Dispatch::spin_up(1, 32, None))
+            .dispatcher()
+    }
+
+    /// A table of one file of one row group with two columns, whose deleted
+    /// positions are still to be read, after a scan of the first column alone
+    /// left that column's pages in the decompressed cache. The pages are
+    /// compressed, as the cache holds none that were stored as they are.
+    fn scan_first_column_of_file_awaiting_deletes() -> (tempfile::TempDir, Arc<ParquetTable>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("data.parquet");
+        let values: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3]));
+        let batch = arrow_array::RecordBatch::try_from_iter([
+            ("first", values.clone()),
+            ("second", values),
+        ])
+        .unwrap();
+        let compressed = parquet::file::properties::WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .build();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(compressed),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let scanned = Arc::new(ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap());
+        crate::table_input(test_dispatcher(), &scanned, Projection::columns([0]), false)
+            .collect()
+            .unwrap();
+        let row_groups = scanned
+            .row_groups
+            .iter()
+            .map(|row_group| {
+                Arc::new(RowGroupMetadata {
+                    deletes: Some(build_unread_deletes()),
+                    ..(**row_group).clone()
+                })
+            })
+            .collect();
+        (dir, Arc::new(ParquetTable::new(row_groups)))
+    }
+
+    /// The files awaiting deletes of a scan of `projection` of `table` on
+    /// the test pool.
+    fn list_files_awaiting_deletes(
+        table: &Arc<ParquetTable>,
+        projection: Projection,
+    ) -> FilesAwaitingDeletes {
+        let (_, _, files) = create_scan_source(
+            table,
+            projection,
+            None,
+            None,
+            Arc::default(),
+            1,
+            test_dispatcher().page_caches(),
+        );
+        files
+    }
+
+    #[test]
+    fn a_file_with_only_another_columns_pages_in_memory_has_no_cached_row_group() {
+        let (_dir, table) = scan_first_column_of_file_awaiting_deletes();
+
+        let files = list_files_awaiting_deletes(&table, Projection::columns([1]));
+
+        assert!(
+            files
+                .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_file_with_the_scanned_columns_pages_in_memory_has_a_cached_row_group() {
+        let (_dir, table) = scan_first_column_of_file_awaiting_deletes();
+
+        let files = list_files_awaiting_deletes(&table, Projection::columns([0]));
+
+        assert!(
+            files
+                .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
+                .is_some()
+        );
     }
 }

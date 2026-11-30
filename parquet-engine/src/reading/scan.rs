@@ -225,6 +225,7 @@ fn fetch_row_groups(
         scan_order,
         outstanding_row_groups,
         dispatcher.topology().node_count,
+        dispatcher.page_caches(),
     );
     let siblings = Arc::new(AtomicUsize::new(n));
     let shared_projection = Arc::new(projection);

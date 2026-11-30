@@ -209,6 +209,9 @@ pub struct DataFlowDispatcher {
     /// refresh and compaction loops) observe that the pool is tearing down and
     /// stop, without the pool having to hand out its `Shutdown`.
     shutdown_flag: Arc<AtomicBool>,
+    /// The page caches the pool's workers share, for a thread that is not one
+    /// of them to ask what they hold (see [`page_caches`](Self::page_caches)).
+    page_caches: memory::PageCaches,
     /// Whether every dataflow launched through this handle is marked profiled.
     /// Set only on a per-query clone (see [`with_profiling`](Self::with_profiling))
     /// so profiling (and the exclusive execution it triggers) is scoped to one
@@ -318,6 +321,15 @@ impl DataFlowDispatcher {
     /// single query poll this to know when to stop.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::Relaxed)
+    }
+
+    /// The page caches the pool's workers share. A worker reaches them
+    /// through its memory context; this is for the thread that plans a
+    /// dataflow, which has none, to ask what the caches hold. Only what
+    /// neither pins a slot nor allocates one may be asked from such a thread,
+    /// as [`covers_range`](memory::Cache::covers_range) is.
+    pub fn page_caches(&self) -> &memory::PageCaches {
+        &self.page_caches
     }
 
     /// Ship a `FnOnce() -> T` to one worker and return its result.
@@ -468,7 +480,9 @@ impl Dispatch {
 
         let barrier = Arc::new(Barrier::new(total_workers + 1));
         let should_exit = Arc::new(AtomicBool::new(false));
-        let mut memory_factories = MemoryContextFactory::create_for_layout(layout).into_iter();
+        let memory_factories = MemoryContextFactory::create_for_layout(layout);
+        let page_caches = memory_factories[0].page_caches();
+        let mut memory_factories = memory_factories.into_iter();
         let node_wakers: Vec<Arc<WorkerWaker>> = (0..topology.node_count)
             .map(|_| Arc::new(WorkerWaker::new(topology.workers_per_node)))
             .collect();
@@ -507,6 +521,7 @@ impl Dispatch {
                 buffers: layout.total_slots(),
                 next_worker: Arc::new(AtomicUsize::new(0)),
                 shutdown_flag: should_exit.clone(),
+                page_caches,
                 #[cfg(feature = "perf")]
                 profiled: false,
                 live_stats: None,

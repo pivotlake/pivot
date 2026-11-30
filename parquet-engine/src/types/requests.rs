@@ -6,7 +6,7 @@ use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
 use crate::types::projection::Projection;
 use bytes::Bytes;
 use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadData, ReadResponse};
-use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
+use dispatch::memory::{MultiBufferReader, PageCaches, ReaderPosition, Segment, memory_ctx};
 
 /// A row group's read as the fetcher issues it: for each projected leaf, the
 /// pages the decompressed cache already held when the read was planned and the
@@ -65,6 +65,15 @@ pub enum CachedColumnChunk {
     },
 }
 
+/// Where the pages of `chunk` are in its file: its dictionary page, when it
+/// has one, followed by its data pages.
+fn locate_chunk(chunk: &ColumnChunkMeta) -> FileRange {
+    let offset = chunk
+        .dictionary_page_offset
+        .unwrap_or(chunk.data_page_offset) as usize;
+    FileRange::new(offset, chunk.total_compressed_size as usize)
+}
+
 impl RowGroupRequest {
     /// Build a request for all projected columns in the given row group: each
     /// chunk is looked up in the decompressed cache, the pages it holds are
@@ -89,14 +98,13 @@ impl RowGroupRequest {
                 if meta.absent {
                     return ColumnReference::Absent;
                 }
-                let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset) as usize;
-                let len = meta.total_compressed_size as usize;
+                let chunk = locate_chunk(meta);
                 ColumnReference::InFile {
                     codec: meta.codec,
                     parts: memory_ctx()
                         .page_caches()
                         .decompressed
-                        .get_range(&open_file, offset, len)
+                        .get_range(&open_file, chunk.offset, chunk.len)
                         .into_iter()
                         .map(|segment| match segment {
                             Segment::Cached {
@@ -123,6 +131,32 @@ impl RowGroupRequest {
             open_file,
             columns: planned,
         }
+    }
+
+    /// Whether a request for the projected columns of `row_group` built now
+    /// would [read nothing](Self::reads_nothing): the decompressed cache of
+    /// `page_caches` holds every page of every projected leaf the file has a
+    /// chunk for. Unlike [`from`](Self::from) it takes no page, pins none and
+    /// leaves the order the cache evicts in as it was, so it is a forecast (a
+    /// page may be evicted before the request is built), and one any thread
+    /// may ask for, where a request is built on a worker.
+    pub fn would_read_nothing(
+        row_group: &QueryRowGroupMetadata,
+        projection: &Projection,
+        page_caches: &PageCaches,
+    ) -> bool {
+        let metadata = row_group.get_metadata();
+        let columns = row_group.columns();
+        projected_leaves(metadata.schema.fields(), row_group, projection)
+            .into_iter()
+            .map(|leaf| &columns[leaf])
+            .filter(|chunk| !chunk.absent)
+            .all(|chunk| {
+                let chunk = locate_chunk(chunk);
+                page_caches
+                    .decompressed
+                    .covers_range(&metadata.open_file, chunk.offset, chunk.len)
+            })
     }
 
     /// Parse a page's Thrift header back out of the bytes a decompressed-cache hit
