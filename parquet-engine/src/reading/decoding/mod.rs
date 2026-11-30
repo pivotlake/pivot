@@ -376,7 +376,7 @@ pub(crate) mod tests {
             statistics: Arc::default(),
             num_rows,
             file_row_offset: 0,
-            deleted_rows: None,
+            deletes: None,
             file_row_group_idx: 0,
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
@@ -475,7 +475,7 @@ pub(crate) mod tests {
             statistics: Arc::default(),
             num_rows,
             file_row_offset: 0,
-            deleted_rows: None,
+            deletes: None,
             file_row_group_idx: 0,
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
@@ -760,7 +760,7 @@ pub(crate) mod tests {
     fn with_deleted_rows(mut table: Arc<ParquetTable>, deleted: &[u32]) -> Arc<ParquetTable> {
         let row_groups = Arc::get_mut(&mut table).unwrap().row_groups_mut();
         let row_group = Arc::get_mut(&mut row_groups[0]).unwrap();
-        row_group.deleted_rows = deleted_rows(row_group.file_row_offset, deleted);
+        row_group.deletes = deleted_rows(row_group.file_row_offset, deleted);
         table
     }
 
