@@ -707,6 +707,14 @@ impl Table for DeltaTable {
         Ok(Some(Arc::new(refreshed)))
     }
 
+    fn validate_added_files(&self, added: &[TableFile]) -> Result<()> {
+        build_records(&self.shape, added.to_vec(), 0)?;
+        for file in added {
+            log::add_files_metadata(std::slice::from_ref(&file.entry), 0)?;
+        }
+        Ok(())
+    }
+
     /// The next version is this one's files less those removed, with those
     /// added, each standing after every file of this version among the
     /// table's commits, in the order given: the log is written and not

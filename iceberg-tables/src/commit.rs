@@ -259,10 +259,12 @@ impl Table {
                     .apply(transaction);
             }
             // The transaction is built on this version, whose manifest list
-            // is held: handed over, it is not read from the store again.
+            // is held: handed over, it is not read from the store again. A
+            // replace is refused in a table with a delete manifest, so the
+            // data manifests are the whole list.
             let mut rewrite = transaction
                 .rewrite_files()
-                .with_starting_manifest_list(manifest_list.list_carried_manifests())
+                .with_starting_manifest_list(manifest_list.data_manifests().cloned())
                 .with_check_duplicate(false)
                 .with_manifest_merge(true);
             // Each file is removed with the manifest that lists it named,

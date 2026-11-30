@@ -161,33 +161,33 @@ impl Vacuumer {
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
         if let Some(expired) = self.expire_table_snapshots(&mut table, now_ms)? {
             // The deletions read manifests and delete objects, which no
-            // writer should wait for: the lock is released by now, and
+            // writer should wait for: the commit turn has ended, and
             // `table` is at the version the expiry committed.
             table.delete_snapshot_objects(&expired);
         }
         table.delete_expired_objects(name, now_ms)
     }
 
-    /// Expire the snapshots of `table` under its commit lock, publish the
-    /// version that wrote, leave `table` at it, and hand back what the
+    /// Expire the snapshots of `table` in a commit turn of its own, publish
+    /// the version that wrote, leave `table` at it, and hand back what the
     /// expiry dropped; `None` when no expiry committed.
     ///
-    /// The table's commit lock, which every INSERT and merge commits
-    /// under, is taken every round. Most rounds find nothing expired, which
-    /// the metadata of the version the datastore holds says with nothing
-    /// read: such a round holds the lock for that look alone.
+    /// The turn is taken every round, in the queue's order with every INSERT
+    /// and merge. Most rounds find nothing expired, which the metadata of the
+    /// version the datastore holds says with nothing read: such a round holds
+    /// the turn for that look alone.
     ///
-    /// An expiry is a commit like any other in-process write. Under the
-    /// lock it works from the version the datastore holds then, which an
-    /// INSERT may have advanced since `table` was read; the format retries
-    /// a race lost to another process inside.
+    /// An expiry is a commit like any other in-process write. In its turn it
+    /// works from the version the datastore holds then, which an INSERT may
+    /// have advanced since `table` was read; the format retries a race lost
+    /// to another process inside.
     fn expire_table_snapshots(
         &self,
         table: &mut CatalogTable,
         now_ms: u64,
     ) -> Result<Option<ExpiredSnapshots>> {
-        let commit_lock = table.commit_lock();
-        let _committing = commit_lock.lock().unwrap();
+        let commit_queue = table.commit_queue();
+        let _committing = commit_queue.acquire_turn();
         let mut latest = self
             .datastore
             .table_handle_by_id(&table.id())

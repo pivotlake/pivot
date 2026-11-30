@@ -23,6 +23,7 @@ use parquet_engine::{FileStats, ParquetTable};
 use planner::catalog::SchemaQualifiedTableName;
 use planner::expression::Expression;
 
+use crate::commit_queue::TableCommitQueue;
 use crate::compact::sort_key::compare_file_order;
 use crate::file_entry::PartitionValues;
 use crate::iceberg::directory_metadata_store::{
@@ -111,7 +112,34 @@ impl PivotlakeDatastore {
     }
 }
 
+impl TableCommitQueue {
+    /// How many requests no turn has taken yet.
+    fn count_pending(&self) -> usize {
+        self.state.lock().unwrap().pending.len()
+    }
+}
+
 impl CatalogTable {
+    /// Hold an exclusive commit turn while `action` arranges concurrent writers.
+    pub fn with_commit_turn<T>(&self, action: impl FnOnce() -> T) -> T {
+        let queue = self.commit_queue();
+        let _turn = queue.acquire_turn();
+        action()
+    }
+
+    /// Wait for writers to queue, with a deadline to detect a stalled test.
+    pub fn wait_for_queued_commits(&self, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let queue = self.commit_queue();
+        while queue.count_pending() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writers did not queue"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// The table's current files as [`FileRef`]s, partition by partition,
     /// each partition's in the order the table's format lists them.
     pub fn file_refs(&self) -> Result<Vec<FileRef>> {
