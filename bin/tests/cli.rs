@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -392,7 +393,7 @@ fn server_command_runs_until_terminated() {
         .spawn()
         .unwrap();
 
-    wait_until_listening(&mut child, address);
+    wait_until_answering(&mut child, address);
     let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(result, 0, "failed to send SIGTERM");
 
@@ -411,18 +412,30 @@ fn server_command_runs_until_terminated() {
     }
 }
 
-fn wait_until_listening(child: &mut std::process::Child, address: SocketAddr) {
+/// Wait until the server answers on `address`. A connection that opens does
+/// not show the server is there: the listener that picked the port stays open
+/// in the fork of a child another test is spawning, until that child execs,
+/// and a connection to it opens with nobody behind it. So each attempt asks
+/// whether the server speaks TLS, and waits for its one-byte answer.
+fn wait_until_answering(child: &mut std::process::Child, address: SocketAddr) {
+    const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if TcpStream::connect(address).is_ok() {
-            return;
+        if let Ok(mut stream) = TcpStream::connect(address) {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut answer = [0u8; 1];
+            if stream.write_all(&SSL_REQUEST).is_ok() && stream.read_exact(&mut answer).is_ok() {
+                return;
+            }
         }
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("pivot server exited with {status} before listening");
+            panic!("pivot server exited with {status} before answering");
         }
         thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
     let _ = child.wait();
-    panic!("pivot server did not listen on {address}");
+    panic!("pivot server did not answer on {address}");
 }
