@@ -21,7 +21,9 @@
 //!   the mark was cut for the decoders. Only the read's cutter writes it.
 //!   The compacter releases more rows of a read only once the rows it
 //!   released before are cut, so that pages are not decompressed further
-//!   ahead than the budget lets them be used.
+//!   ahead than the budget lets them be used. It may be asleep, waiting
+//!   for just that, so the cutter wakes its worker when it has cut a
+//!   read's released rows through.
 //!
 //! A gate or cutter that holds something registers its worker as waiting
 //! before it looks at the marks (see [`WaitingWorkers`]). After it moves
@@ -69,6 +71,9 @@ pub(crate) struct GatedReads {
     /// For each read, the row of its row group before which every row was
     /// cut for the decoders. Only the read's cutter writes it.
     cut_rows_end: Vec<AtomicU32>,
+    /// The worker the compacter runs on, woken when the released rows of a
+    /// read are cut through.
+    compaction_worker: usize,
     /// Whether a `ReleasedRowsCutter` may hold released rows that the
     /// memory budget had no room for. The compacter wakes the cutters when
     /// memory was given back since.
@@ -88,12 +93,13 @@ impl GatedReads {
     /// `sort_columns` are the table columns the files are sorted by.
     /// The reads of each of `column_count` columns of each of
     /// `row_group_count` row groups, none released yet, for gates on each of
-    /// `worker_count` workers.
+    /// `worker_count` workers and a compacter on `compaction_worker`.
     pub(crate) fn new(
         row_group_count: usize,
         column_count: usize,
         worker_count: usize,
         sort_columns: &[usize],
+        compaction_worker: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             column_count,
@@ -112,6 +118,7 @@ impl GatedReads {
             cut_rows_end: (0..row_group_count * column_count)
                 .map(|_| AtomicU32::new(0))
                 .collect(),
+            compaction_worker,
             has_cutter_waiting_for_room: AtomicBool::new(false),
             waiting_decompress_gates: WaitingWorkers::new(worker_count),
             waiting_cutters: WaitingWorkers::new(worker_count),
@@ -161,9 +168,15 @@ impl GatedReads {
     }
 
     /// Record that every row of `read` before `rows_end` was cut for the
-    /// decoders.
+    /// decoders. If those are all its released rows, the compacter's
+    /// worker is woken: the compacter releases more rows only once the
+    /// rows it released before are cut, and it would otherwise learn of
+    /// the cut only when something else woke it.
     pub(crate) fn record_rows_cut(&self, read: usize, rows_end: u32) {
         self.cut_rows_end[read].store(rows_end, Ordering::SeqCst);
+        if rows_end == self.released_rows_end[read].load(Ordering::SeqCst) {
+            dispatch::waker::waker_set().notify_worker(self.compaction_worker);
+        }
     }
 
     /// The row of `read` before which every row was cut for the decoders.

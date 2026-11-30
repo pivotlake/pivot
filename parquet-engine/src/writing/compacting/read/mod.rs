@@ -136,6 +136,21 @@ use pipeline::decompress_gate::DecompressGate;
 use pipeline::gated_reads::GatedReads;
 use pipeline::released_rows_cutter::ReleasedRowsCutterFactory;
 
+/// The most compressed bytes of column chunks that may be fetched ahead of
+/// their rows and not used yet (see
+/// [`ReadRequests::has_room_to_fetch_ahead`]).
+///
+/// A file's chunks are fetched whole, and its rows are taken a few at a
+/// time, so the chunks of the row groups being read wait for most of their
+/// length. The allowance has to hold those and the chunks each file takes
+/// next, which comes to about one input row group of every file. With less,
+/// a file's next chunks are requested only as their first rows are needed,
+/// and the read waits for each download.
+///
+/// Most of these bytes have arrived and wait in the cache. How many may be
+/// on their way from the files at a time is for the fetchers to hold to.
+const MOST_BYTES_FETCHED_AHEAD: usize = 1 << 30;
+
 /// Builds the read half of the dataflow: it reads the files of `table`,
 /// each already sorted by `sort_column_names`, in merge order, for output
 /// row groups of `output_row_group_rows` rows, within `memory_budget`. The
@@ -172,7 +187,13 @@ pub(super) fn read_in_merge_order_spec(
         .map_err(|error| into_dataflow_error(error.into()))?;
     let row_group_count = table.row_groups().len();
     let column_count = table.schema().fields().len();
-    let gated_reads = GatedReads::new(row_group_count, column_count, worker_count, &sort_columns);
+    let gated_reads = GatedReads::new(
+        row_group_count,
+        column_count,
+        worker_count,
+        &sort_columns,
+        compaction_worker,
+    );
     // The queue has room for every read, one per column of every row group,
     // so a request is never refused.
     let (request_sender, requests) = channel_input::<QueryRowGroupMetadata>(
@@ -181,17 +202,12 @@ pub(super) fn read_in_merge_order_spec(
         Box::new(|| {}),
     );
     let read_medium = table.get_read_medium();
-    // Chunks are fetched ahead within a sixteenth of the budget, and within
-    // what the workers may have asked of the files' medium at a time:
-    // more than is delivered in the time one read takes would only wait.
-    let fetch_ahead_bytes =
-        (settings.memory_bytes / 16).min(read_medium.count_read_ahead_bytes(worker_count));
     let read_requests = ReadRequests::new(
         table.clone(),
         gated_reads.clone(),
         memory_budget.clone(),
         request_sender,
-        fetch_ahead_bytes,
+        MOST_BYTES_FETCHED_AHEAD,
     );
     let compaction_read = CompactionRead::new(
         &table,

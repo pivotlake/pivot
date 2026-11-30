@@ -68,9 +68,9 @@
 //!   rows are sent on.
 //!
 //! The sort keys of the next rows of each file past the merge are decoded
-//! while the budget has room. Chunks are fetched ahead within a sixteenth
-//! of the budget: the chunks of the next few output row groups, which is
-//! as far as fetching ahead was measured to help.
+//! while the budget has room. Chunks are fetched ahead within a fixed
+//! allowance of chunks fetched and not used yet, large enough for the
+//! chunks each file takes next to be there before their rows are needed.
 //!
 //! What is decoded is what the output takes. A row of a column the files
 //! are not sorted by is released to be decoded only once its place in the
