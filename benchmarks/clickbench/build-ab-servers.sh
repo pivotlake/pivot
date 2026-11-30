@@ -8,6 +8,10 @@
 # build goes through the pgo.just recipes rather than repeating their RUSTFLAGS,
 # so it cannot drift from them.
 #
+# The two sides share nothing on disk, so their builds run at the same time:
+# both instrumented builds, then the two training runs one after the other,
+# then both profile-use builds. Each side's output carries its name as a prefix.
+#
 # Prints `BEFORE_BIN=<path>` and `AFTER_BIN=<path>` on stdout, ready to be
 # sourced; all build chatter goes to stderr.
 #
@@ -61,51 +65,69 @@ command -v ld.lld >/dev/null || {
 host_target="$(rustc -vV | sed -n 's/^host: //p')"
 llvm_profdata="$(dirname "$(rustc --print target-libdir)")/bin/llvm-profdata"
 
-# Instrument the server itself, drive it through pivot-bench (a pure pgwire
-# client carrying no engine code and no instrumentation), and build the
-# optimized server from the profile the server process wrote. Profiling the artifact being measured is what makes
-# the profile's symbol names match by construction; PGO matches records to
+# Each side goes through three stages: instrument the server itself, drive it
+# through pivot-bench (a pure pgwire client carrying no engine code and no
+# instrumentation), and build the optimized server from the profile the server
+# process wrote. Profiling the artifact being measured is what makes the
+# profile's symbol names match by construction; PGO matches records to
 # functions by exact mangled name, and a mismatch silently disables it.
-build_side() {
+
+# Beside the tree, never inside it: the launcher rsyncs each tree with
+# --delete and only excludes the target dirs, so a profile directory in
+# there would be deleted out from under the build.
+print_profile_dir() {
     local tree="$1" side="$2"
-    # Beside the tree, never inside it: the launcher rsyncs each tree with
-    # --delete and only excludes the target dirs, so a profile directory in
-    # there would be deleted out from under the build.
-    local pgo="$(dirname "$tree")/pgo-$side"
-    if ! (
-        cd "$tree/benchmarks"
-        rm -rf "$pgo"
-        mkdir -p "$pgo"
-        PGO_DIR="$pgo" PGO_GEN_TARGET_DIR=target-pgogen \
-            just pgo-gen-build build --release -p bin --bin pivot --features unbounded-park
-        # The client is a plain build in its own target dir: it takes no
-        # profile flags, and sharing a flagged dir would rebuild it for
-        # nothing on every flavor switch.
-        CARGO_TARGET_DIR=target-client \
-            cargo build --release -p benchmarks --bin pivot-bench
-        # LLVM_PROFILE_FILE reaches the instrumented server through the
-        # environment pivot-bench spawns it with; the client itself is not
-        # instrumented and writes nothing.
-        # PIVOT_SPIN_LIMIT=0 parks idle workers immediately instead of
-        # spinning, so the profile records the wait-heavy control-flow mix
-        # that cold runs on the full dataset execute (where IO waits exhaust
-        # any spin budget), and records it deterministically instead of
-        # drawing a timing-dependent mix per build.
-        LLVM_PROFILE_FILE="$pgo/%m-%p.profraw" PIVOT_SPIN_LIMIT=0 \
-            "target-client/release/pivot-bench" \
-            --server-bin "target-pgogen/$host_target/release/pivot" \
-            --source "$pgo_subset" --iterations 2 --skip-check >/dev/null
-        "$llvm_profdata" merge -o "$pgo/merged.profdata" "$pgo"/*.profraw
-        PGO_USE_TARGET_DIR=target-pgouse \
-            just pgo-use-with "$pgo/merged.profdata" build --release -p bin --bin pivot --features unbounded-park
-    ) >&2; then
-        # Without this the subshell's failure is swallowed by the printf below,
-        # and the run only trips at the final existence check, which then names
-        # whichever side is checked first rather than the one that broke.
-        echo "error: building the $side server from $tree failed" >&2
-        return 1
-    fi
-    local server="$tree/benchmarks/target-pgouse/$host_target/release/pivot"
+    printf '%s' "$(dirname "$tree")/pgo-$side"
+}
+
+print_optimized_server_path() {
+    local tree="$1"
+    printf '%s' "$tree/benchmarks/target-pgouse/$host_target/release/pivot"
+}
+
+build_instrumented_server() {
+    local tree="$1" side="$2"
+    local profile_dir
+    profile_dir="$(print_profile_dir "$tree" "$side")"
+    rm -rf "$profile_dir"
+    mkdir -p "$profile_dir"
+    cd "$tree/benchmarks"
+    PGO_DIR="$profile_dir" PGO_GEN_TARGET_DIR=target-pgogen \
+        just pgo-gen-build build --release -p bin --bin pivot --features unbounded-park
+    # The client is a plain build in its own target dir: it takes no
+    # profile flags, and sharing a flagged dir would rebuild it for
+    # nothing on every flavor switch.
+    CARGO_TARGET_DIR=target-client \
+        cargo build --release -p benchmarks --bin pivot-bench
+}
+
+train_profile() {
+    local tree="$1" side="$2"
+    local profile_dir
+    profile_dir="$(print_profile_dir "$tree" "$side")"
+    cd "$tree/benchmarks"
+    # LLVM_PROFILE_FILE reaches the instrumented server through the
+    # environment pivot-bench spawns it with; the client itself is not
+    # instrumented and writes nothing.
+    # PIVOT_SPIN_LIMIT=0 parks idle workers immediately instead of
+    # spinning, so the profile records the wait-heavy control-flow mix
+    # that cold runs on the full dataset execute (where IO waits exhaust
+    # any spin budget), and records it deterministically instead of
+    # drawing a timing-dependent mix per build.
+    LLVM_PROFILE_FILE="$profile_dir/%m-%p.profraw" PIVOT_SPIN_LIMIT=0 \
+        "target-client/release/pivot-bench" \
+        --server-bin "target-pgogen/$host_target/release/pivot" \
+        --source "$pgo_subset" --iterations 2 --skip-check >/dev/null
+    "$llvm_profdata" merge -o "$profile_dir/merged.profdata" "$profile_dir"/*.profraw
+}
+
+build_optimized_server() {
+    local tree="$1" side="$2"
+    local profile_dir
+    profile_dir="$(print_profile_dir "$tree" "$side")"
+    cd "$tree/benchmarks"
+    PGO_USE_TARGET_DIR=target-pgouse \
+        just pgo-use-with "$profile_dir/merged.profdata" build --release -p bin --bin pivot --features unbounded-park
     # Tripwire for the profile applying at all: the shared pgo-verify recipe
     # (pgo.just), taken from the tree that built this side. This script is
     # shipped standalone to the box's /tmp, so it cannot address a justfile
@@ -113,18 +135,76 @@ build_side() {
     # is skipped with a note rather than failed on a recipe it never had.
     local justfile="$tree/benchmarks/justfile"
     if ! just --justfile "$justfile" --show pgo-verify >/dev/null 2>&1; then
-        echo "$side server: its tree has no pgo-verify recipe, skipping the profile-overlap check" >&2
-    elif ! just --justfile "$justfile" pgo-verify "$server" "$pgo/merged.profdata" >&2; then
-        echo "error: the $side server failed the profile-overlap check" >&2
-        return 1
+        echo "its tree has no pgo-verify recipe, skipping the profile-overlap check"
+        return 0
     fi
-    printf '%s' "$server"
+    just --justfile "$justfile" pgo-verify \
+        "$(print_optimized_server_path "$tree")" "$profile_dir/merged.profdata"
 }
 
-echo ">>> building BEFORE server" >&2
-before_bin="$(build_side "$before_dir" before)"
-echo ">>> building AFTER server" >&2
-after_bin="$(build_side "$after_dir" after)"
+# Start one stage for one side in the background, leaving its pid in
+# started_stage_pid. Everything the stage prints goes to stderr behind the
+# side's name, so two sides running at once stay tellable apart and stdout
+# stays reserved for the final paths. The stage runs in its own subshell: its
+# `cd` stays local, and its first failing command ends it. The braces make the
+# background job's status the pipeline's, where pipefail carries a stage
+# failure past the prefixing sed.
+start_stage() {
+    local stage_function="$1" tree="$2" side="$3"
+    { ( "$stage_function" "$tree" "$side" ) 2>&1 | sed -u "s/^/[$side] /" >&2; } &
+    started_stage_pid=$!
+}
+
+# Wait for both sides before judging either, so a failure on one side never
+# leaves the other side's stage running behind an exited script.
+finish_both_stages() {
+    local stage_name="$1" before_pid="$2" after_pid="$3"
+    local before_status=0 after_status=0
+    wait "$before_pid" || before_status=$?
+    wait "$after_pid" || after_status=$?
+    if (( before_status != 0 )); then
+        echo "error: the $stage_name failed for the before server" >&2
+    fi
+    if (( after_status != 0 )); then
+        echo "error: the $stage_name failed for the after server" >&2
+    fi
+    (( before_status == 0 && after_status == 0 )) || exit 1
+}
+
+run_stage_for_both_sides_in_parallel() {
+    local stage_function="$1" stage_name="$2"
+    echo ">>> $stage_name (BEFORE and AFTER in parallel)" >&2
+    start_stage "$stage_function" "$before_dir" before
+    local before_pid="$started_stage_pid"
+    start_stage "$stage_function" "$after_dir" after
+    local after_pid="$started_stage_pid"
+    finish_both_stages "$stage_name" "$before_pid" "$after_pid"
+}
+
+run_stage_for_each_side_in_turn() {
+    local stage_function="$1" stage_name="$2"
+    local side tree
+    for side in before after; do
+        echo ">>> $stage_name ($side)" >&2
+        tree="$before_dir"
+        [[ "$side" == after ]] && tree="$after_dir"
+        start_stage "$stage_function" "$tree" "$side"
+        if ! wait "$started_stage_pid"; then
+            echo "error: the $stage_name failed for the $side server" >&2
+            exit 1
+        fi
+    done
+}
+
+run_stage_for_both_sides_in_parallel build_instrumented_server "instrumented build"
+# One side at a time: a training run records how the server behaves under the
+# workload, and a second server competing for the machine would change the
+# control-flow mix the profile captures.
+run_stage_for_each_side_in_turn train_profile "training run"
+run_stage_for_both_sides_in_parallel build_optimized_server "profile-use build"
+
+before_bin="$(print_optimized_server_path "$before_dir")"
+after_bin="$(print_optimized_server_path "$after_dir")"
 
 for built in "$before_bin" "$after_bin"; do
     [[ -x "$built" ]] || { echo "error: expected a server at $built" >&2; exit 1; }
