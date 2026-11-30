@@ -214,10 +214,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_schema::ArrowError;
 
-use crate::arrays::take_chunked;
+use crate::arrays::take_rows_of_batches;
 use crate::memory::SlabAllocator;
 use crate::numa::dominant_node;
 use crate::operations::channels::NodeIdOutput;
@@ -1020,28 +1020,11 @@ impl<'batches> RunStretches<'batches> {
         ChunkedRowSorter::try_new(order_by, &self.batches)?
             .merge_sorted_runs(&mut mapping, &stretch_lengths);
 
-        let schema = self.batches[0].schema();
-        // The batches' columns regrouped per column, which is how a gather
-        // across batches reads them.
-        let batches_of_column: Vec<Vec<&ArrayRef>> = (0..schema.fields().len())
-            .map(|column_index| {
-                self.batches
-                    .iter()
-                    .map(|batch| batch.column(column_index))
-                    .collect()
-            })
-            .collect();
         let output_batch_count = mapping.len().div_ceil(MERGE_SLICE_ROWS);
-        mapping
+        let output_batch_mappings: Vec<&[(u32, u32)]> = mapping
             .chunks(mapping.len().div_ceil(output_batch_count))
-            .map(|batch_mapping| {
-                let output_columns = batches_of_column
-                    .iter()
-                    .map(|input_columns| take_chunked(allocator, input_columns, batch_mapping))
-                    .collect::<Result<Vec<ArrayRef>, _>>()?;
-                RecordBatch::try_new(schema.clone(), output_columns)
-            })
-            .collect()
+            .collect();
+        take_rows_of_batches(allocator, &self.batches, &output_batch_mappings)
     }
 }
 

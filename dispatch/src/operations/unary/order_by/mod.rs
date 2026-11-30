@@ -15,7 +15,7 @@
 //! [`KWayMergePlan::try_new_from_sorted_sample`]).
 //!
 //! Merge tasks compare only key rows to construct a gather order, then apply
-//! that order to every column through [`crate::arrays::take_chunked`].
+//! that order to every column through [`crate::arrays::take_rows_of_batches`].
 //! Tasks run only on their selected NUMA node.
 
 mod batch_sort;
@@ -30,12 +30,12 @@ use crate::operations::{Built, BuiltUnary};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::RecordBatch;
 use crossbeam_deque::{Injector, Steal};
 
 use crate::RECORD_BATCH_SIZE;
 use crate::Topology;
-use crate::arrays::take_chunked;
+use crate::arrays::take_rows_of_batches;
 use crate::gather_barrier::GatherBarrier;
 use crate::memory::SlabAllocator;
 use crate::operations::channels::{NodeIdOutput, Sender};
@@ -138,22 +138,9 @@ impl<'chunks> ChunkedRowSorter<'chunks> {
             sorter.sort(&mut positions);
         }
 
-        let schema = batches[0].schema();
-        // The batches' columns regrouped per column, which is how a gather
-        // across batches reads them.
-        let batches_of_column: Vec<Vec<&ArrayRef>> = (0..schema.fields().len())
-            .map(|column| batches.iter().map(|batch| batch.column(column)).collect())
-            .collect();
-        positions
-            .chunks(RECORD_BATCH_SIZE)
-            .map(|chunk_positions| {
-                let columns = batches_of_column
-                    .iter()
-                    .map(|column_batches| take_chunked(allocator, column_batches, chunk_positions))
-                    .collect::<Result<Vec<ArrayRef>, _>>()?;
-                RecordBatch::try_new(schema.clone(), columns)
-            })
-            .collect()
+        let positions_of_run_batches: Vec<&[(u32, u32)]> =
+            positions.chunks(RECORD_BATCH_SIZE).collect();
+        take_rows_of_batches(allocator, batches, &positions_of_run_batches)
     }
 
     /// Reorders `rows`, each a `(chunk, row)` pair naming a row of the
@@ -862,7 +849,7 @@ mod tests {
     use crate::operations::unary::test_utils::{CollectSender, run_consumers};
     use crate::waker::{WakerSet, WorkerWaker, init_waker_set, init_worker_waker};
     use crate::worker::WORKER_IDX;
-    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_array::{ArrayRef, Int64Array, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
 
     fn consumers(order_by: Vec<OrderBy>, worker_count: usize) -> Vec<OrderBySorter> {

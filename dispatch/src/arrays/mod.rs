@@ -14,8 +14,9 @@
 //!
 //! The kernels here build slab-backed arrays from selections of a column:
 //! [`take`] picks rows of one source array, [`take_chunked`] rows scattered
-//! across several chunks, and [`concat_chunks`] appends whole chunks back to
-//! back.
+//! across several chunks, [`take_rows_of_batches`] rows scattered across
+//! several record batches, and [`concat_chunks`] appends whole chunks back
+//! to back.
 
 pub mod accumulator;
 pub mod builders;
@@ -23,6 +24,7 @@ mod int_bits;
 mod slab_column;
 pub mod variant;
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use arrow::array::ArrayData;
@@ -30,7 +32,7 @@ use arrow::compute::kernels::interleave::interleave;
 use arrow::compute::take as arrow_take;
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, StructArray, UInt32Array, downcast_primitive_array, make_array,
+    Array, ArrayRef, RecordBatch, StructArray, UInt32Array, downcast_primitive_array, make_array,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType};
@@ -180,50 +182,138 @@ pub fn take_chunked<Chunk: AsRef<dyn Array>>(
     mapping: &[(u32, u32)],
 ) -> Result<ArrayRef, ArrowError> {
     let chunks: Vec<&dyn Array> = chunks.iter().map(AsRef::as_ref).collect();
-    let chunks = chunks.as_slice();
+    let mut taken = take_chunked_per_mapping(allocator, &chunks, &[mapping])?;
+    Ok(taken.swap_remove(0))
+}
+
+/// Take rows of `batches` into new record batches, one for every mapping of
+/// `mappings`: output batch `i` holds the rows that `mappings[i]` names, each
+/// a `(batch, row within that batch)` pair, in mapping order. The batches
+/// must have the same columns. Each column is taken as [`take_chunked`]
+/// takes it.
+///
+/// The rows are taken one column after the other: every output batch's array
+/// of the first column, then every output batch's array of the second, and
+/// so on. That is faster than finishing one output batch before starting the
+/// next, for two reasons:
+///
+/// * Taking a column reads that column wherever the mappings point. While
+///   one column is taken, only that column of `batches` has to stay in the
+///   CPU's cache. Batch by batch, every column of `batches` is read again
+///   for each output batch, and together they may not fit.
+/// * Before any row is read, each of `batches` is looked at to find where
+///   its values are and whether it has nulls. That happens once per column
+///   here. Batch by batch it would happen once per column for every output
+///   batch: when an output batch of a few thousand rows takes them from
+///   several hundred batches, that is one batch looked at for every few
+///   values copied.
+pub fn take_rows_of_batches<Batch: Borrow<RecordBatch>>(
+    allocator: &mut SlabAllocator,
+    batches: &[Batch],
+    mappings: &[&[(u32, u32)]],
+) -> Result<Vec<RecordBatch>, ArrowError> {
+    let schema = batches[0].borrow().schema();
+    let mut columns_of_output: Vec<Vec<ArrayRef>> =
+        vec![Vec::with_capacity(schema.fields().len()); mappings.len()];
+    for column_index in 0..schema.fields().len() {
+        let chunks: Vec<&dyn Array> = batches
+            .iter()
+            .map(|batch| batch.borrow().column(column_index).as_ref())
+            .collect();
+        let taken = take_chunked_per_mapping(allocator, &chunks, mappings)?;
+        for (output_columns, array) in columns_of_output.iter_mut().zip(taken) {
+            output_columns.push(array);
+        }
+    }
+    columns_of_output
+        .into_iter()
+        .map(|columns| RecordBatch::try_new(schema.clone(), columns))
+        .collect()
+}
+
+/// Takes rows of a column chunked across `chunks` into one new array for
+/// every mapping of `mappings`, as [`take_chunked`] describes. What has to
+/// be found in each chunk before a row can be read (where its values are,
+/// whether it has nulls) is found once for all the mappings.
+fn take_chunked_per_mapping(
+    allocator: &mut SlabAllocator,
+    chunks: &[&dyn Array],
+    mappings: &[&[(u32, u32)]],
+) -> Result<Vec<ArrayRef>, ArrowError> {
     let data_type = chunks[0].data_type();
     match data_type {
         DataType::Utf8View | DataType::BinaryView => {
-            let (views, data_buffers) = gather_chunked_views(allocator, chunks, mapping);
-            let out = ArrayData::builder(data_type.clone())
-                .len(mapping.len())
-                .add_buffer(views)
-                .add_buffers(data_buffers)
-                .nulls(taken_validity_chunked(allocator, chunks, mapping));
-            // SAFETY: each view is either inline, rebuilt over the block its
-            // value's bytes were just copied into, or the empty view of a row
-            // the bitmap marks null.
-            Ok(make_array(unsafe { out.build_unchecked() }))
+            let views_per_mapping = gather_chunked_views(allocator, chunks, mappings);
+            let nulls_per_mapping = taken_validity_chunked(allocator, chunks, mappings);
+            Ok(views_per_mapping
+                .into_iter()
+                .zip(nulls_per_mapping)
+                .zip(mappings)
+                .map(|(((views, data_buffers), nulls), mapping)| {
+                    let out = ArrayData::builder(data_type.clone())
+                        .len(mapping.len())
+                        .add_buffer(views)
+                        .add_buffers(data_buffers)
+                        .nulls(nulls);
+                    // SAFETY: each view is either inline, rebuilt over the
+                    // block its value's bytes were just copied into, or the
+                    // empty view of a row the bitmap marks null.
+                    make_array(unsafe { out.build_unchecked() })
+                })
+                .collect())
         }
         DataType::Struct(fields) => {
-            let children = struct_children(chunks, fields.len());
-            let gathered = children
+            let taken_children = struct_children(chunks, fields.len())
                 .iter()
-                .map(|child_chunks| take_chunked(allocator, child_chunks, mapping))
+                .map(|child_chunks| {
+                    let child_chunks: Vec<&dyn Array> =
+                        child_chunks.iter().map(AsRef::as_ref).collect();
+                    take_chunked_per_mapping(allocator, &child_chunks, mappings)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            let nulls = taken_validity_chunked(allocator, chunks, mapping);
-            Ok(Arc::new(StructArray::try_new(
-                fields.clone(),
-                gathered,
-                nulls,
-            )?))
+            taken_validity_chunked(allocator, chunks, mappings)
+                .into_iter()
+                .enumerate()
+                .map(|(mapping_index, nulls)| {
+                    let children = taken_children
+                        .iter()
+                        .map(|child_per_mapping| child_per_mapping[mapping_index].clone())
+                        .collect();
+                    let taken = StructArray::try_new(fields.clone(), children, nulls)?;
+                    Ok(Arc::new(taken) as ArrayRef)
+                })
+                .collect()
         }
-        dt => {
-            let values = match dt.primitive_width() {
-                Some(1) => gather_chunked::<u8>(allocator, chunks, mapping),
-                Some(2) => gather_chunked::<u16>(allocator, chunks, mapping),
-                Some(4) => gather_chunked::<u32>(allocator, chunks, mapping),
-                Some(8) => gather_chunked::<u64>(allocator, chunks, mapping),
-                Some(16) => gather_chunked::<u128>(allocator, chunks, mapping),
-                _ => return interleave_via_arrow(chunks, mapping),
+        _ => {
+            let values_per_mapping = match data_type.primitive_width() {
+                Some(1) => gather_chunked::<u8>(allocator, chunks, mappings),
+                Some(2) => gather_chunked::<u16>(allocator, chunks, mappings),
+                Some(4) => gather_chunked::<u32>(allocator, chunks, mappings),
+                Some(8) => gather_chunked::<u64>(allocator, chunks, mappings),
+                Some(16) => gather_chunked::<u128>(allocator, chunks, mappings),
+                _ => {
+                    return mappings
+                        .iter()
+                        .map(|mapping| interleave_via_arrow(chunks, mapping))
+                        .collect();
+                }
             };
-            let out = ArrayData::builder(dt.clone())
-                .len(mapping.len())
-                .add_buffer(values)
-                .nulls(taken_validity_chunked(allocator, chunks, mapping));
-            // SAFETY: a fixed-width array is a single values buffer plus its
-            // validity, and both gather verbatim per taken row.
-            Ok(make_array(unsafe { out.build_unchecked() }))
+            let nulls_per_mapping = taken_validity_chunked(allocator, chunks, mappings);
+            Ok(values_per_mapping
+                .into_iter()
+                .zip(nulls_per_mapping)
+                .zip(mappings)
+                .map(|((values, nulls), mapping)| {
+                    let out = ArrayData::builder(data_type.clone())
+                        .len(mapping.len())
+                        .add_buffer(values)
+                        .nulls(nulls);
+                    // SAFETY: a fixed-width array is a single values buffer
+                    // plus its validity, and both gather verbatim per taken
+                    // row.
+                    make_array(unsafe { out.build_unchecked() })
+                })
+                .collect())
         }
     }
 }
@@ -409,37 +499,43 @@ fn concat_via_arrow(chunks: &[ArrayRef]) -> Result<ArrayRef, ArrowError> {
     arrow::compute::concat(&sources)
 }
 
-/// The gathered rows' validity as a slab-backed bitmap, `None` when every
-/// source chunk is all-valid (so null-free columns cost nothing here).
+/// The validity of the rows gathered for each mapping, as a slab-backed
+/// bitmap per mapping: `None` for all of them when every source chunk is
+/// all-valid (so null-free columns cost nothing here).
 fn taken_validity_chunked(
     allocator: &mut SlabAllocator,
     chunks: &[&dyn Array],
-    mapping: &[(u32, u32)],
-) -> Option<NullBuffer> {
+    mappings: &[&[(u32, u32)]],
+) -> Vec<Option<NullBuffer>> {
     if chunks.iter().all(|chunk| chunk.null_count() == 0) {
-        return None;
+        return vec![None; mappings.len()];
     }
     let chunk_validity: Vec<Option<&NullBuffer>> =
         chunks.iter().map(|chunk| chunk.nulls()).collect();
-    let mut bitmap = ValidityBuilder::with_capacity(allocator, mapping.len());
-    for &(chunk, row) in mapping {
-        let valid =
-            chunk_validity[chunk as usize].is_none_or(|validity| validity.is_valid(row as usize));
-        bitmap.append_n(1, valid);
+    let mut nulls_per_mapping = Vec::with_capacity(mappings.len());
+    for &mapping in mappings {
+        let mut bitmap = ValidityBuilder::with_capacity(allocator, mapping.len());
+        for &(chunk, row) in mapping {
+            let valid = chunk_validity[chunk as usize]
+                .is_none_or(|validity| validity.is_valid(row as usize));
+            bitmap.append_n(1, valid);
+        }
+        nulls_per_mapping.push(Some(NullBuffer::new(BooleanBuffer::new(
+            bitmap.into_buffer(),
+            0,
+            mapping.len(),
+        ))));
     }
-    Some(NullBuffer::new(BooleanBuffer::new(
-        bitmap.into_buffer(),
-        0,
-        mapping.len(),
-    )))
+    nulls_per_mapping
 }
 
+/// Gathers the fixed-width values at each mapping into a slab buffer of its
+/// own.
 fn gather_chunked<T: Copy>(
     allocator: &mut SlabAllocator,
     chunks: &[&dyn Array],
-    mapping: &[(u32, u32)],
-) -> Buffer {
-    let slab = allocator.create_slab_buffer::<T>(mapping.len(), false);
+    mappings: &[&[(u32, u32)]],
+) -> Vec<Buffer> {
     // Each chunk's first value. A primitive array hands out its values
     // directly. Any other fixed-width array is read through its `ArrayData`,
     // whose buffer 0 holds `offset + len` values of `T` and shares the
@@ -457,34 +553,36 @@ fn gather_chunked<T: Copy>(
             )
         })
         .collect();
-    // SAFETY: every mapping pair names a valid row of the chunk it points at,
-    // and the slab holds `mapping.len()` slots. Unaligned reads tolerate
-    // sliced offsets.
-    unsafe {
-        let dst = slab.ptr_at_index(0);
-        for (out_idx, &(chunk, row)) in mapping.iter().enumerate() {
-            dst.add(out_idx)
-                .write(sources[chunk as usize].add(row as usize).read_unaligned());
+    let mut values_per_mapping = Vec::with_capacity(mappings.len());
+    for &mapping in mappings {
+        let slab = allocator.create_slab_buffer::<T>(mapping.len(), false);
+        // SAFETY: every mapping pair names a valid row of the chunk it points
+        // at, and the slab holds `mapping.len()` slots. Unaligned reads
+        // tolerate sliced offsets.
+        unsafe {
+            let dst = slab.ptr_at_index(0);
+            for (out_idx, &(chunk, row)) in mapping.iter().enumerate() {
+                dst.add(out_idx)
+                    .write(sources[chunk as usize].add(row as usize).read_unaligned());
+            }
         }
+        values_per_mapping.push(slab.into_buffer(mapping.len() * size_of::<T>()));
     }
-    slab.into_buffer(mapping.len() * size_of::<T>())
+    values_per_mapping
 }
 
-/// Gather the 16-byte view structs at `mapping` into a slab, copying each
+/// Gather the 16-byte view structs at each mapping into a slab, copying each
 /// out-of-line value's bytes into fresh [`DataBlock`]s (the same blocks a
 /// copying accumulator fills) and re-viewing it against the block it landed
 /// in; a view of an inline value (12 bytes or fewer) is copied as is, and a
 /// null row becomes the empty view — its bytes are dead, so its source view
-/// is never even read. Returns the views buffer and the blocks as the output
-/// array's data buffers.
+/// is never even read. Returns, for each mapping, the views buffer and the
+/// blocks as the output array's data buffers.
 fn gather_chunked_views(
     allocator: &mut SlabAllocator,
     chunks: &[&dyn Array],
-    mapping: &[(u32, u32)],
-) -> (Buffer, Vec<Buffer>) {
-    let slab = allocator.create_slab_buffer::<u128>(mapping.len(), false);
-    let mut blocks: Vec<DataBlock> = Vec::new();
-    let mut open_block_idx = None;
+    mappings: &[&[(u32, u32)]],
+) -> Vec<(Buffer, Vec<Buffer>)> {
     // Each chunk's first view, the buffers its views point into, and its
     // validity.
     let sources: Vec<(*const u128, &[Buffer], Option<&NullBuffer>)> = chunks
@@ -500,33 +598,40 @@ fn gather_chunked_views(
             }
         })
         .collect();
-    for (out_idx, &(chunk, row)) in mapping.iter().enumerate() {
-        let (views, data_buffers, validity) = sources[chunk as usize];
-        let valid = validity.is_none_or(|validity| validity.is_valid(row as usize));
-        // SAFETY: every mapping pair names a valid row of the chunk it points
-        // at. Unaligned reads tolerate sliced offsets.
-        let view = if valid {
-            unsafe { views.add(row as usize).read_unaligned() }
-        } else {
-            0
-        };
-        let length = view as u32;
-        let copied = if length <= INLINE_VIEW_LEN {
-            view
-        } else {
-            // The bytes the view names: its buffer, at its offset.
-            let buffer = (view >> 64) as u32 as usize;
-            let offset = (view >> 96) as u32 as usize;
-            let value = &data_buffers[buffer][offset..offset + length as usize];
-            copy_value(&mut blocks, &mut open_block_idx, value, allocator)
-        };
-        // SAFETY: the slab holds `mapping.len()` slots.
-        unsafe { slab.ptr_at_index(out_idx).write(copied) };
+    let mut views_per_mapping = Vec::with_capacity(mappings.len());
+    for &mapping in mappings {
+        let slab = allocator.create_slab_buffer::<u128>(mapping.len(), false);
+        let mut blocks: Vec<DataBlock> = Vec::new();
+        let mut open_block_idx = None;
+        for (out_idx, &(chunk, row)) in mapping.iter().enumerate() {
+            let (views, data_buffers, validity) = sources[chunk as usize];
+            let valid = validity.is_none_or(|validity| validity.is_valid(row as usize));
+            // SAFETY: every mapping pair names a valid row of the chunk it
+            // points at. Unaligned reads tolerate sliced offsets.
+            let view = if valid {
+                unsafe { views.add(row as usize).read_unaligned() }
+            } else {
+                0
+            };
+            let length = view as u32;
+            let copied = if length <= INLINE_VIEW_LEN {
+                view
+            } else {
+                // The bytes the view names: its buffer, at its offset.
+                let buffer = (view >> 64) as u32 as usize;
+                let offset = (view >> 96) as u32 as usize;
+                let value = &data_buffers[buffer][offset..offset + length as usize];
+                copy_value(&mut blocks, &mut open_block_idx, value, allocator)
+            };
+            // SAFETY: the slab holds `mapping.len()` slots.
+            unsafe { slab.ptr_at_index(out_idx).write(copied) };
+        }
+        views_per_mapping.push((
+            slab.into_buffer(mapping.len() * size_of::<u128>()),
+            blocks.into_iter().map(DataBlock::into_buffer).collect(),
+        ));
     }
-    (
-        slab.into_buffer(mapping.len() * size_of::<u128>()),
-        blocks.into_iter().map(DataBlock::into_buffer).collect(),
-    )
+    views_per_mapping
 }
 
 fn interleave_via_arrow(
@@ -592,6 +697,45 @@ mod tests {
 
         let expected = Int64Array::from(vec![21, 12, 20, 10, 11]);
         assert_eq!(taken.as_ref(), &expected);
+    }
+
+    #[test]
+    fn take_rows_of_batches_writes_one_batch_per_mapping() {
+        init_test_free_pool(4);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8View, false),
+        ]));
+        let batch_of = |ids: Vec<Option<i64>>, names: Vec<&str>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringViewArray::from(names)),
+                ],
+            )
+            .unwrap()
+        };
+        let batches = [
+            batch_of(
+                vec![Some(10), None],
+                vec!["ten", "a name too long to fit in a view"],
+            ),
+            batch_of(vec![Some(20)], vec!["twenty"]),
+        ];
+        let mut allocator = SlabAllocator::new(false);
+
+        let taken = take_rows_of_batches(&mut allocator, &batches, &[&[(1, 0), (0, 1)], &[(0, 0)]])
+            .unwrap();
+
+        let expected = [
+            batch_of(
+                vec![Some(20), None],
+                vec!["twenty", "a name too long to fit in a view"],
+            ),
+            batch_of(vec![Some(10)], vec!["ten"]),
+        ];
+        assert_eq!(taken, expected);
     }
 
     #[test]
