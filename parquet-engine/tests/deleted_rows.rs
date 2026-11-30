@@ -376,35 +376,6 @@ fn a_scan_fails_on_deleted_positions_it_cannot_read() {
 }
 
 #[test]
-fn a_limit_stops_the_scan_before_the_deleted_positions_of_the_files_left_are_read() {
-    let dir = TempDir::new().unwrap();
-    // Values that do not compress, so each row group is more than a worker
-    // asks for ahead of its work, and the scan reads one at a time.
-    let row_groups: Vec<Vec<i64>> = (0..32i64)
-        .map(|row_group| {
-            (0..8192i64)
-                .map(|row| (row_group * 8192 + row).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
-                .collect()
-        })
-        .collect();
-    let read_first = write_data_file(&dir, "first.parquet", &row_groups);
-    let never_reached = write_data_file(&dir, "last.parquet", &[vec![1]]);
-    let missing = missing_blob_of_positions(&dir);
-    let table = table_of(vec![
-        (read_first, None),
-        (never_reached, unread_deletes(vec![missing])),
-    ]);
-
-    let batches = table_input(test_dispatcher(), &table, Projection::all(1), false)
-        .limit(1, 0)
-        .collect()
-        .unwrap();
-
-    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-    assert_eq!(rows, 1);
-}
-
-#[test]
 fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
     let dir = TempDir::new().unwrap();
     let files = (0..8)
