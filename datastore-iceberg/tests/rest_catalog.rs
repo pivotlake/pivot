@@ -778,18 +778,29 @@ impl Harness {
             .map_err(|error| error.to_string())
     }
 
-    /// Run `sql` until it fails to plan, and return the error; panic once
-    /// [`REFRESH_TIMEOUT`] passes: how a test waits for a background refresh
-    /// to notice a table or a schema is gone.
-    fn plan_error_until(&self, catalog: &PivotCatalog, planner: &mut Planner, sql: &str) -> String {
+    /// Run `sql` until it fails to plan with an error naming `missing`, and
+    /// return the error; panic once [`REFRESH_TIMEOUT`] passes: how a test
+    /// waits for a background refresh to notice a table or a schema is gone.
+    /// A refresh can land between two drops, so an error naming something
+    /// else is not the one to stop at.
+    fn plan_error_naming_until(
+        &self,
+        catalog: &PivotCatalog,
+        planner: &mut Planner,
+        sql: &str,
+        missing: &str,
+    ) -> String {
         let deadline = Instant::now() + REFRESH_TIMEOUT;
         loop {
-            if let Err(error) = self.try_query(catalog, planner, sql) {
-                return error;
+            let result = self.try_query(catalog, planner, sql);
+            if let Err(error) = &result
+                && error.contains(missing)
+            {
+                return result.unwrap_err();
             }
             assert!(
                 Instant::now() < deadline,
-                "`{sql}` still planned after {REFRESH_TIMEOUT:?}"
+                "`{sql}` did not fail naming {missing} within {REFRESH_TIMEOUT:?}: {result:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1912,7 +1923,12 @@ fn a_dropped_table_is_gone_once_the_catalog_refreshes() {
     let before = harness.query(&catalog, &mut planner, "SELECT id FROM dropping.orders");
 
     harness.drop_table(&namespace, "orders");
-    let error = harness.plan_error_until(&catalog, &mut planner, "SELECT id FROM dropping.orders");
+    let error = harness.plan_error_naming_until(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dropping.orders",
+        "orders",
+    );
 
     assert_eq!(total_rows(&before), 1);
     assert!(error.contains("orders"), "{error}");
@@ -1931,10 +1947,11 @@ fn a_dropped_schema_is_gone_once_the_catalog_refreshes() {
 
     harness.drop_table(&namespace, "orders");
     harness.drop_namespace(&namespace);
-    let error = harness.plan_error_until(
+    let error = harness.plan_error_naming_until(
         &catalog,
         &mut planner,
         "SELECT count(*) FROM vanishing.orders",
+        "vanishing",
     );
 
     assert_eq!(int64_column(&before, 0), [Some(0)]);

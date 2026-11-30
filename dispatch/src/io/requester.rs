@@ -2990,14 +2990,37 @@ mod tests {
         requester.force_refresh_intervals(Duration::from_millis(50), Duration::from_secs(30));
         let loc = named_remote_loc("aged.store.test", spawn_server(1));
         fetch(&mut requester, &loc, 0, 4096);
-        requester.refresh_dns_address_book().unwrap();
-        let asked_while_recent = asked.try_iter().count();
+        let asked_by_the_fetch = asked.try_iter().count();
         thread::sleep(Duration::from_millis(60));
 
         requester.refresh_dns_address_book().unwrap();
 
         asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(asked_while_recent, 2);
+        assert_eq!(asked_by_the_fetch, 2);
+    }
+
+    /// A pass over the address book asks nothing about a host whose answer's
+    /// time to live has not passed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_whose_answer_is_recent_is_not_asked_about_again() {
+        init_test_free_pool(16);
+        let (name_server, asked) = spawn_name_server(
+            vec![std::net::Ipv4Addr::LOCALHOST],
+            FirstQuestions::Answered,
+        );
+        let mut requester = IORequester::with_http_config(client_config());
+        requester.force_name_servers(vec![name_server]);
+        requester.force_refresh_intervals(Duration::from_secs(30), Duration::from_secs(30));
+        let loc = named_remote_loc("recent.store.test", spawn_server(1));
+        fetch(&mut requester, &loc, 0, 4096);
+        let asked_by_the_fetch = asked.try_iter().count();
+
+        requester.refresh_dns_address_book().unwrap();
+
+        let asked_again = asked.recv_timeout(Duration::from_millis(100));
+        assert_eq!(asked_by_the_fetch, 2);
+        assert_eq!(asked_again, Err(mpsc::RecvTimeoutError::Timeout));
     }
 
     /// Hold `requester`'s remote reads to a receive allowance that, as of
