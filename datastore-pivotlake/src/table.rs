@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Error;
+use crate::commit_queue::{TableCommitQueue, share_result};
 use crate::file_entry::{FileEntry, PartitionValues};
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
+    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionScheme, RemovedFile, Table,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -53,6 +54,13 @@ impl TableFile {
     pub(crate) fn file_ref(&self) -> &FileRef {
         &self.entry.file
     }
+}
+
+/// The files one writer appends to a table, with the partition scheme of the
+/// version it cut them for.
+pub(crate) struct StagedAppend {
+    pub(crate) files: Vec<TableFile>,
+    pub(crate) partition_scheme: PartitionScheme,
 }
 
 /// A table's own storage: the directory under the database root its data and
@@ -126,12 +134,12 @@ impl TableStorage {
 }
 
 /// A table at one committed version: its durable identity and storage, the
-/// format's own view of that version, and the lock in-process writers take to
+/// format's own view of that version, and the queue in-process writers join to
 /// commit on top of it.
 ///
 /// A copy handed out for reading drifts as soon as anything commits; it is
 /// never a commit base, since writes go through the datastore, which commits
-/// on the live copy under the lock and publishes the result.
+/// on the live copy during their turn and publishes the result.
 #[derive(Clone)]
 pub struct CatalogTable {
     /// The table's durable identity from the database index, minted once at
@@ -146,11 +154,8 @@ pub struct CatalogTable {
     /// The pool a merge decodes on, so the mutators need no dispatcher passed
     /// in.
     pub(crate) dispatcher: DataFlowDispatcher,
-    /// This exists only for throughput: the format's own conditional write
-    /// already ensures correctness, but concurrent in-process writers can all
-    /// start at `V` and race for `V + 1`, forcing every loser to reload and
-    /// retry.
-    commit_lock: Arc<std::sync::Mutex<()>>,
+    /// Serializes writers and metadata operations, merging consecutive appends.
+    commit_queue: Arc<TableCommitQueue>,
 }
 
 impl CatalogTable {
@@ -165,14 +170,13 @@ impl CatalogTable {
             storage,
             table,
             dispatcher,
-            commit_lock: Arc::default(),
+            commit_queue: Arc::default(),
         }
     }
 
-    /// An owned handle to this table's
-    /// [commit lock](field@Self::commit_lock).
-    pub(super) fn commit_lock(&self) -> Arc<std::sync::Mutex<()>> {
-        self.commit_lock.clone()
+    /// The queue shared by every version of this table.
+    pub(super) fn commit_queue(&self) -> Arc<TableCommitQueue> {
+        self.commit_queue.clone()
     }
 
     /// Advance this copy to the latest committed version. Returns whether it
@@ -185,19 +189,22 @@ impl CatalogTable {
         Ok(true)
     }
 
-    /// Commit file changes against this copy's version. An attempt whose
+    /// Commit file changes against this copy's version: the removal of
+    /// `removed` and the addition of `added`, files cut for a version whose
+    /// partition scheme was `written_under`. An attempt whose
     /// version no longer holds one of the `removed` paths commits nothing
     /// and returns [`Error::CommitConflict`]: another commit removed the
-    /// file. After a
+    /// file. One whose version has another partition scheme commits nothing
+    /// either ([`Error::PartitionSchemeChanged`]). After a
     /// successful commit, the already-loaded `added` files fold directly into
-    /// this copy. A version conflict refreshes the copy and retries. A commit
+    /// this copy. A version conflict refreshes the copy and retries, the
+    /// files prepared again for the version it is then at. A commit
     /// whose version is current but could not be loaded has succeeded: the
     /// copy is refreshed onto it, or stays where it was for the next refresh.
     ///
-    /// In-process callers follow the table's
-    /// [commit-lock protocol](field@Self::commit_lock), so this retry path
-    /// normally handles contention from another process on a shared remote
-    /// store.
+    /// In-process callers hold a turn of the table's commit queue, so this
+    /// retry path normally handles contention from another process on a
+    /// shared remote store.
     ///
     /// Runs off the dispatch workers: the retry's `refresh` may drive a
     /// dataflow that reads the table's metadata, and every commit path
@@ -208,32 +215,135 @@ impl CatalogTable {
         &mut self,
         removed: &[RemovedFile<'_>],
         added: Vec<TableFile>,
+        written_under: &PartitionScheme,
         data_change: bool,
     ) -> crate::Result<()> {
+        let added: Vec<&TableFile> = added.iter().collect();
         loop {
-            match self.table.commit(removed, &added, data_change) {
-                Ok(CommitOutcome::Committed(committed)) => {
-                    self.table = committed;
-                    return Ok(());
-                }
-                Ok(CommitOutcome::OutOfDate) => {
-                    self.refresh()?;
-                }
-                Ok(CommitOutcome::MissingFile(path)) => return Err(self.conflict_at(&path)),
-                Err(Error::Iceberg(
-                    error @ iceberg_tables::Error::CommittedTableUnloaded { .. },
-                )) => {
-                    tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
-                    if let Err(refresh_error) = self.refresh() {
-                        tracing::warn!(
-                            error = %refresh_error,
-                            "refreshing onto a committed version failed; the next refresh loads it"
-                        );
-                    }
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
+            self.check_partition_scheme(written_under)?;
+            let prepared = self.table.prepare_added_files(&added)?;
+            let committed = prepared.commit(removed, data_change);
+            if self.advance_to_committed(committed)? {
+                return Ok(());
             }
+        }
+    }
+
+    /// Commit `appends`, the appends of one turn of the commit queue, as one
+    /// version, and answer each in order. An append this copy's version
+    /// cannot take, because its files were cut under another partition
+    /// scheme or because the format cannot record one of them, is refused
+    /// alone and the others commit without it. The files are prepared once
+    /// for the version they are committed on: again only after a version
+    /// conflict moved the copy to another, or after an append was refused.
+    pub(crate) fn commit_appends(&mut self, appends: Vec<StagedAppend>) -> Vec<crate::Result<()>> {
+        let mut results: Vec<_> = (0..appends.len()).map(|_| Ok(())).collect();
+        let mut pending: Vec<(usize, StagedAppend)> = appends.into_iter().enumerate().collect();
+        loop {
+            pending.retain(|(position, append)| {
+                match self.check_partition_scheme(&append.partition_scheme) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        results[*position] = Err(error);
+                        false
+                    }
+                }
+            });
+            if pending.is_empty() {
+                return results;
+            }
+            let added: Vec<&TableFile> = pending
+                .iter()
+                .flat_map(|(_, append)| &append.files)
+                .collect();
+            let attempted = self
+                .table
+                .prepare_added_files(&added)
+                .map(|prepared| prepared.commit(&[], true));
+            let outcome = match attempted {
+                Ok(committed) => match self.advance_to_committed(committed) {
+                    Ok(false) => continue,
+                    Ok(true) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Err(error) => {
+                    // Some append holds a file the version cannot record.
+                    // Each is prepared alone to find which, and those that
+                    // can be recorded go on without it.
+                    let appends_before = pending.len();
+                    pending.retain(|(position, append)| {
+                        let files: Vec<&TableFile> = append.files.iter().collect();
+                        match self.table.prepare_added_files(&files) {
+                            Ok(_) => true,
+                            Err(error) => {
+                                results[*position] = Err(error);
+                                false
+                            }
+                        }
+                    });
+                    if pending.len() < appends_before {
+                        continue;
+                    }
+                    Err(error)
+                }
+            };
+            for ((position, _), result) in pending.iter().zip(share_result(outcome, pending.len()))
+            {
+                results[*position] = result;
+            }
+            return results;
+        }
+    }
+
+    /// Refuse files cut for a version whose partition scheme was
+    /// `written_under` when this copy's version has another: the partition
+    /// values they were written with are not ones it can record.
+    fn check_partition_scheme(&self, written_under: &PartitionScheme) -> crate::Result<()> {
+        let current = self.table.partition_scheme();
+        if *written_under == current {
+            return Ok(());
+        }
+        Err(Error::PartitionSchemeChanged {
+            location: self.storage.location.as_str().to_string(),
+            written_under: written_under.to_string(),
+            current: current.to_string(),
+        })
+    }
+
+    /// What this copy's version cuts a new file into partitions by: what a
+    /// writer keeps with the files it cuts for it.
+    pub(crate) fn partition_scheme(&self) -> PartitionScheme {
+        self.table.partition_scheme()
+    }
+
+    /// Take in what one attempt to commit on this copy's version came to:
+    /// advance to the version committed, or refresh after a version conflict
+    /// and return false for the caller to try again.
+    fn advance_to_committed(
+        &mut self,
+        committed: crate::Result<CommitOutcome>,
+    ) -> crate::Result<bool> {
+        match committed {
+            Ok(CommitOutcome::Committed(committed)) => {
+                self.table = committed;
+                Ok(true)
+            }
+            Ok(CommitOutcome::OutOfDate) => {
+                self.refresh()?;
+                Ok(false)
+            }
+            Ok(CommitOutcome::MissingFile(path)) => Err(self.conflict_at(&path)),
+            Err(Error::Iceberg(error @ iceberg_tables::Error::CommittedTableUnloaded { .. })) => {
+                tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
+                if let Err(refresh_error) = self.refresh() {
+                    tracing::warn!(
+                        error = %refresh_error,
+                        "refreshing onto a committed version failed; the next refresh loads it"
+                    );
+                }
+                Ok(true)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -247,7 +357,7 @@ impl CatalogTable {
     }
 
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the commit lock the caller holds. When that committed a version, this
+    /// the exclusive commit turn the caller holds. When that committed a version, this
     /// copy advances to it and what the expiry dropped is handed back, for
     /// the caller to [delete the objects of](Self::delete_snapshot_objects)
     /// once it has released the lock.

@@ -50,6 +50,7 @@
 //! pushdown accumulates on that binding alone.
 
 mod binding;
+mod commit_queue;
 mod compact;
 mod delta;
 mod iceberg;
@@ -105,9 +106,10 @@ use planner::catalog::{
     TableRevision,
 };
 pub use table::CatalogTable;
+use table::StagedAppend;
 use table::TableFile;
 use table::TableStorage;
-use table_format::RemovedFile;
+use table_format::{PartitionScheme, RemovedFile};
 use thiserror::Error as ThisError;
 
 /// `WITH (with_pre_existing_parquets = 'dir')`: a directory of Parquet files the new
@@ -205,6 +207,23 @@ pub enum Error {
     CompactionJobPanicked(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The original failure of a commit shared by several appends.
+    #[error(transparent)]
+    SharedCommit(Arc<Error>),
+    #[error(
+        "the writer making this commit together with its own panicked; whether the commit was made is unknown"
+    )]
+    CommitterPanicked,
+    /// The table changed what it partitions its files by between a write's
+    /// files being written and their commit.
+    #[error(
+        "table at `{location}` no longer partitions its files as it did when the files of this write were written ({written_under} then, {current} now); nothing of the write was committed"
+    )]
+    PartitionSchemeChanged {
+        location: String,
+        written_under: String,
+        current: String,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -214,7 +233,12 @@ impl Error {
     /// unknown. The table may then reference the files the commit wrote, so
     /// none may be deleted.
     pub fn may_have_committed(&self) -> bool {
-        matches!(self, Self::Iceberg(error) if error.may_have_committed())
+        match self {
+            Self::Iceberg(error) => error.may_have_committed(),
+            Self::SharedCommit(error) => error.may_have_committed(),
+            Self::CommitterPanicked => true,
+            _ => false,
+        }
     }
 }
 
@@ -369,7 +393,7 @@ fn preload_small_database(tables: &[(SchemaQualifiedTableName, Arc<dyn table_for
 /// on its transaction. The transaction's blocking commit initializes the table,
 /// records it in the database index, and publishes the entry in this shared map.
 /// After that, a table evolves by log commits through
-/// `commit_to_table`: a writer (INSERT, compaction)
+/// `append_to_table` and `replace_table_files`: a writer (INSERT, compaction)
 /// hands its files to the datastore, which appends them to, or swaps them into,
 /// the live copy it holds here and publishes the result. Copies handed out for
 /// reading drift; every query resolve refreshes its copy to the latest committed
@@ -773,42 +797,64 @@ impl PivotlakeDatastore {
         }
     }
 
-    /// In one commit for table `id`, add every file in `added` and remove
-    /// every path in `removed`. `data_change` is `true` for a logical change such
-    /// as INSERT, or `false` for a compaction rearrangement that incremental log
-    /// readers can skip.
+    /// Append the files of `append` to the table `id` as a logical change,
+    /// in one version with the appends waiting to commit beside it.
     ///
-    /// This is the sole in-process write path and uses the
-    /// [commit-lock protocol](field@CatalogTable::commit_lock). A caller's
+    /// The append waits in the table's FIFO commit queue. A caller's
     /// [`CatalogTable`] copy is a read view, never a commit base.
-    pub(crate) fn commit_to_table(
+    pub(crate) fn append_to_table(&self, id: Uuid, append: StagedAppend) -> Result<()> {
+        let queue = self.find_commit_queue(&id)?;
+        queue.append(append, |appends| {
+            // Read the commit base only after acquiring the table's turn.
+            let Some(mut table) = self.table_handle_by_id(&id) else {
+                return commit_queue::share_result(
+                    Err(Error::TableNotFound(id.to_string())),
+                    appends.len(),
+                );
+            };
+            let results = table.commit_appends(appends);
+            if results.iter().any(Result::is_ok) {
+                self.publish_table(table);
+            }
+            results
+        })
+    }
+
+    /// In one commit for table `id`, remove every file in `removed` and add
+    /// every file in `added`, files cut for a version of the table whose
+    /// partition scheme was `written_under`, as a rearrangement that leaves
+    /// the table's rows as they were, which incremental log readers can
+    /// skip.
+    ///
+    /// The commit takes a turn of its own in the table's FIFO commit queue.
+    /// A caller's [`CatalogTable`] copy is a read view, never a commit base.
+    pub(crate) fn replace_table_files(
         &self,
         id: Uuid,
         removed: &[RemovedFile<'_>],
         added: Vec<TableFile>,
-        data_change: bool,
+        written_under: &PartitionScheme,
     ) -> Result<()> {
-        // Look the table up twice on purpose: this first lookup takes nothing
-        // but the lock, because a copy read before the lock would be the version
-        // the previous holder is about to supersede. The index guard is a
-        // temporary in this statement, so it is released at the semicolon,
-        // before the blocking log write; that only type-checks because
-        // `commit_lock` hands back an owned `Arc` rather than a reference.
-        let commit_lock = self
-            .tables_index
-            .read()
-            .unwrap()
-            .get_table_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?
-            .commit_lock();
-        let _committing = commit_lock.lock().unwrap();
-
+        let queue = self.find_commit_queue(&id)?;
+        let _turn = queue.acquire_turn();
+        // Read the commit base only after acquiring the table's turn.
         let mut table = self
             .table_handle_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
-        table.commit_files(removed, added, data_change)?;
+        table.commit_files(removed, added, written_under, false)?;
         self.publish_table(table);
         Ok(())
+    }
+
+    /// The commit queue of the table `id`, which every version of it shares.
+    fn find_commit_queue(&self, id: &Uuid) -> Result<Arc<commit_queue::TableCommitQueue>> {
+        Ok(self
+            .tables_index
+            .read()
+            .unwrap()
+            .get_table_by_id(id)
+            .ok_or_else(|| Error::TableNotFound(id.to_string()))?
+            .commit_queue())
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
@@ -1277,8 +1323,8 @@ impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
 }
 
 impl CommitAction<PivotlakeDatastore> for PendingInsert {
-    /// Append every file the INSERT uploaded to its table as one version,
-    /// through [`PivotlakeDatastore::commit_to_table`]. The transaction's frozen
+    /// Append every file the INSERT uploaded, sharing a version with queued appends,
+    /// through [`PivotlakeDatastore::append_to_table`]. The transaction's frozen
     /// snapshot is not the commit base -- it is a read view, and a table it
     /// froze versions ago would lose the compare-and-swap against every INSERT
     /// that committed since. A commit that did not succeed removes the files it
@@ -1304,7 +1350,11 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
                 TableFile::new(entry, uploaded.row_groups.clone())
             })
             .collect();
-        let committed = datastore.commit_to_table(self.table_id, &[], files, true);
+        let append = StagedAppend {
+            files,
+            partition_scheme: self.partition_scheme,
+        };
+        let committed = datastore.append_to_table(self.table_id, append);
         if let Err(error) = &committed
             && !error.may_have_committed()
         {
@@ -1483,6 +1533,9 @@ pub(crate) struct PendingTableCreation {
 pub(crate) struct PendingInsert {
     pub(crate) table_id: Uuid,
     pub(crate) uploaded_files: UploadedFiles,
+    /// What the version of the table the INSERT was planned on cuts a file
+    /// into partitions by: the files were cut for it.
+    pub(crate) partition_scheme: PartitionScheme,
 }
 
 /// The [`DatastoreTransaction`] a [`PivotlakeDatastore`] opens: one query's frozen

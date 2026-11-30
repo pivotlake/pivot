@@ -300,6 +300,9 @@ pub(crate) trait Table: Send + Sync {
     /// `CREATE TABLE` spells it: which of them the rows carry as columns,
     /// and how the others are computed from a row.
     fn plan_partition_keys(&self) -> Result<PartitionKeys>;
+    /// What this version cuts a new file into partitions by, as the
+    /// partition values it records a file with are laid out.
+    fn partition_scheme(&self) -> PartitionScheme;
     fn sort_by(&self) -> &[String];
 
     /// What names the manifests the live files of this version come in, in
@@ -366,26 +369,16 @@ pub(crate) trait Table: Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection>;
     /// The latest committed version, or `None` when this one is still current.
     fn refresh(&self) -> Result<Option<Arc<dyn Table>>>;
-    /// Commit, on top of this version, the removal of `removed`, each a
-    /// file of the partition it names, and the addition of `added`, whose
-    /// footers the writer holds, as one new version: the one way a
-    /// version's files change, "remove these, add those". An empty
-    /// `removed` is a commit that only adds files, an append, and the
-    /// files removed need not share a partition. `data_change` is `false`
-    /// for a rearrangement (compaction) that leaves the table's rows as
-    /// they were. Nothing is committed when this version does not hold one
-    /// of `removed` in its partition.
-    fn commit(
-        &self,
-        removed: &[RemovedFile<'_>],
-        added: &[TableFile],
-        data_change: bool,
-    ) -> Result<CommitOutcome>;
+    /// Convert `added`, files whose footers the writer holds, into what a
+    /// commit on top of this version records of them, in the order given.
+    /// A file this version cannot record is refused here, with nothing
+    /// written, and the commit of what is handed back converts none again.
+    fn prepare_added_files(&self, added: &[&TableFile]) -> Result<Box<dyn PreparedFiles + '_>>;
     /// How long a file this table no longer references is kept before it may
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the table's commit lock, and hand back the version that wrote with
+    /// the table's exclusive commit turn, and hand back the version that wrote with
     /// what it expired. `None` means nothing had expired, which is learned
     /// from the metadata the version holds, with nothing read. A race with
     /// another writer is retried inside. It lists nothing and deletes
@@ -397,7 +390,7 @@ pub(crate) trait Table: Send + Sync {
     /// in this version, the one their expiry committed, logging
     /// what it could not delete: it fails nothing. It reads manifests and
     /// deletes objects, which no writer should wait for, so a caller runs
-    /// it once it has released the table's commit lock.
+    /// it once it has released the table's exclusive commit turn.
     fn delete_snapshot_objects(&self, storage: &TableStorage, expired: &ExpiredSnapshots);
     /// Delete, through `storage`, what this version retired longer ago than
     /// the retention window as of `now_ms` that is not a snapshot's to
@@ -409,6 +402,51 @@ pub(crate) trait Table: Send + Sync {
         storage: &TableStorage,
         now_ms: u64,
     ) -> Result<()>;
+}
+
+/// The files a commit adds, converted for the version they were
+/// [prepared](Table::prepare_added_files) against: the only one they are
+/// committed on top of.
+pub(crate) trait PreparedFiles {
+    /// Commit, on top of the version the files were prepared against, the
+    /// removal of `removed`, each a file of the partition it names, and the
+    /// addition of the files, as one new version: the one way a version's
+    /// files change, "remove these, add those". An empty `removed` is a
+    /// commit that only adds files, an append, and the files removed need
+    /// not share a partition. `data_change` is `false` for a rearrangement
+    /// (compaction) that leaves the table's rows as they were. Nothing is
+    /// committed when the version does not hold one of `removed` in its
+    /// partition.
+    fn commit(
+        self: Box<Self>,
+        removed: &[RemovedFile<'_>],
+        data_change: bool,
+    ) -> Result<CommitOutcome>;
+}
+
+/// What a version of a table cuts a new file into partitions by. The
+/// partition values a file is written with are laid out for one scheme, and
+/// a version that has another cannot record them: whoever writes files
+/// keeps the scheme of the version it cut them for, and a commit refuses
+/// the files when its version's scheme is another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PartitionScheme {
+    /// The partition spec of an Iceberg table with this id in the table's
+    /// metadata.
+    IcebergSpec(i32),
+    /// The partition columns of a Delta table, in order.
+    DeltaColumns(Arc<[String]>),
+}
+
+impl fmt::Display for PartitionScheme {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IcebergSpec(spec_id) => write!(formatter, "partition spec {spec_id}"),
+            Self::DeltaColumns(columns) => {
+                write!(formatter, "partition columns [{}]", columns.join(", "))
+            }
+        }
+    }
 }
 
 /// A file a commit removes, and the partition it sits in. The partition is

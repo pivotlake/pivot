@@ -119,6 +119,23 @@ impl TableCreation<'_> {
     }
 }
 
+/// The files a commit adds, converted against the version of the table they
+/// were [prepared](Table::prepare_added_files) for, which is the only one
+/// they are committed on top of.
+pub struct PreparedFiles<'table> {
+    table: &'table Table,
+    added: Vec<DataFile>,
+}
+
+impl PreparedFiles<'_> {
+    /// Commit the files on top of the version they were prepared for, with
+    /// the removal of `removed`, as [`Table::commit`] does.
+    pub fn commit(self, removed: &[RemovedFile<'_>]) -> Result<Option<Table>> {
+        let removed = self.table.name_removed_files(removed)?;
+        self.table.commit_data_files(removed, self.added)
+    }
+}
+
 /// A live file a commit removes, and the partition it sits in.
 #[derive(Clone, Copy)]
 pub struct RemovedFile<'a> {
@@ -203,6 +220,38 @@ impl Table {
         removed: &[RemovedFile<'_>],
         added: Vec<AddedDataFile>,
     ) -> Result<Option<Table>> {
+        let removed = self.name_removed_files(removed)?;
+        let added = self.build_data_files(&added)?;
+        self.commit_data_files(removed, added)
+    }
+
+    /// Convert `added` into the data files a commit on top of this version
+    /// records, each under the table's default partition spec, for
+    /// [`PreparedFiles::commit`] to commit: what is wrong with a file is
+    /// refused here, before anything is written, and a commit of the
+    /// prepared files converts none again.
+    pub fn prepare_added_files(&self, added: &[AddedDataFile]) -> Result<PreparedFiles<'_>> {
+        Ok(PreparedFiles {
+            table: self,
+            added: self.build_data_files(added)?,
+        })
+    }
+
+    /// The data file this version records each of `added` as.
+    fn build_data_files(&self, added: &[AddedDataFile]) -> Result<Vec<DataFile>> {
+        added
+            .iter()
+            .map(|entry| entry.create_data_file(self.metadata(), self.location()))
+            .collect()
+    }
+
+    /// The live files `removed` names, each as a rewrite removes it: its
+    /// data file with the manifest that lists it. Refuses what no commit on
+    /// top of this version may do, whatever it adds: removing a file that
+    /// is not live, a replace in a table that carries delete files or of a
+    /// file written under another partition spec, and any commit to a table
+    /// of format version 1.
+    fn name_removed_files(&self, removed: &[RemovedFile<'_>]) -> Result<Vec<(DataFile, Arc<str>)>> {
         let removed_entries = self.find_removed_entries(removed)?;
         // An append lists the delete manifests as they are. A replace is
         // refused: compacting a table that carries deletion vectors is not
@@ -236,14 +285,20 @@ impl Table {
                 default_spec_id,
             });
         }
-        let removed = removed_entries
+        removed_entries
             .iter()
             .map(|entry| entry.name_for_rewrite(self.location()))
-            .collect::<Result<Vec<(DataFile, Arc<str>)>>>()?;
-        let added = added
-            .iter()
-            .map(|entry| entry.create_data_file(self.metadata(), self.location()))
-            .collect::<Result<Vec<DataFile>>>()?;
+            .collect()
+    }
+
+    /// Commit, on top of this version, the removal of `removed`, each with
+    /// the manifest that lists it, and the addition of `added`, data files
+    /// built against this version.
+    fn commit_data_files(
+        &self,
+        removed: Vec<(DataFile, Arc<str>)>,
+        added: Vec<DataFile>,
+    ) -> Result<Option<Table>> {
         let manifest_list = self.manifest_list();
         self.commit_transaction(move |transaction| {
             // The files were just written under fresh names, so none is in
@@ -259,10 +314,12 @@ impl Table {
                     .apply(transaction);
             }
             // The transaction is built on this version, whose manifest list
-            // is held: handed over, it is not read from the store again.
+            // is held: handed over, it is not read from the store again. A
+            // replace is refused in a table with a delete manifest, so the
+            // data manifests are the whole list.
             let mut rewrite = transaction
                 .rewrite_files()
-                .with_starting_manifest_list(manifest_list.list_carried_manifests())
+                .with_starting_manifest_list(manifest_list.data_manifests().cloned())
                 .with_check_duplicate(false)
                 .with_manifest_merge(true);
             // Each file is removed with the manifest that lists it named,

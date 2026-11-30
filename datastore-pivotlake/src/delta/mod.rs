@@ -77,8 +77,8 @@ use self::partition::DeltaPartition;
 use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionScheme,
+    PreparedFiles, RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
 };
 use crate::{Error, Result};
 
@@ -394,6 +394,62 @@ struct DeltaTable {
     tombstones: Arc<HashMap<ObjectPath, u64>>,
 }
 
+/// The files a commit adds to the version `table` is at, as that version
+/// records them.
+struct PreparedDeltaFiles<'table> {
+    table: &'table DeltaTable,
+    /// The record the next version holds of each file.
+    records: Vec<DeltaFile>,
+    /// The files' `Add` actions, as the batches the log's transaction takes.
+    add_actions: Vec<Box<dyn delta_kernel::EngineData>>,
+}
+
+impl PreparedFiles for PreparedDeltaFiles<'_> {
+    /// The next version is the table's files less those removed, with those
+    /// added, in the order given: the log is written and not read. It holds
+    /// the table's records of the files that stay.
+    fn commit(
+        self: Box<Self>,
+        removed: &[RemovedFile<'_>],
+        data_change: bool,
+    ) -> Result<CommitOutcome> {
+        let table = self.table;
+        let now_ms = crate::vacuum::now_unix_ms();
+        let mut removed_entries: Vec<FileEntry> = Vec::with_capacity(removed.len());
+        for file in removed {
+            let partition: &DeltaPartition = file.partition.read_as();
+            match table.files.find_in_partition(partition, file.path) {
+                Some(held) => removed_entries.push(held.entry.clone()),
+                None => return Ok(CommitOutcome::MissingFile(file.path.clone())),
+            }
+        }
+        let Some(committed) = log::commit_file_changes(
+            &table.factory.engine,
+            &table.snapshot,
+            &removed_entries,
+            self.add_actions,
+            data_change,
+        )?
+        else {
+            return Ok(CommitOutcome::OutOfDate);
+        };
+        let mut files = table.files.clone();
+        for file in removed {
+            files.remove(file.path);
+        }
+        for record in self.records {
+            files.insert(record);
+        }
+        let next = DeltaTable {
+            snapshot: committed,
+            files,
+            tombstones: table.tombstones_after(removed, now_ms),
+            ..table.clone()
+        };
+        Ok(CommitOutcome::Committed(Arc::new(next)))
+    }
+}
+
 /// Whether `schema` holds each of `columns` at the place `positions` gives
 /// for it. A column `positions` gives no place for may sit anywhere in
 /// `schema`, so only a schema that holds every column where expected is
@@ -565,6 +621,10 @@ impl Table for DeltaTable {
         Ok(PartitionKeys::by_columns(&self.shape.partition_by))
     }
 
+    fn partition_scheme(&self) -> PartitionScheme {
+        PartitionScheme::DeltaColumns(self.shape.partition_by.as_slice().into())
+    }
+
     fn sort_by(&self) -> &[String] {
         &self.shape.sort_by
     }
@@ -707,57 +767,21 @@ impl Table for DeltaTable {
         Ok(Some(Arc::new(refreshed)))
     }
 
-    /// The next version is this one's files less those removed, with those
-    /// added, each standing after every file of this version among the
-    /// table's commits, in the order given: the log is written and not
-    /// read. It holds this version's records of the files that stay.
-    fn commit(
-        &self,
-        removed: &[RemovedFile<'_>],
-        added: &[TableFile],
-        data_change: bool,
-    ) -> Result<CommitOutcome> {
+    /// The files' records and the `Add` actions the log takes for them are
+    /// built here, numbered from where the first of them stands among the
+    /// table's commits: at the clock's reading, or just after the latest
+    /// file of this version when the clock has not moved past it, so the
+    /// files of a later commit always stand after an earlier one's.
+    fn prepare_added_files(&self, added: &[&TableFile]) -> Result<Box<dyn PreparedFiles + '_>> {
         let now_ms = crate::vacuum::now_unix_ms();
-        let mut removed_entries: Vec<FileEntry> = Vec::with_capacity(removed.len());
-        for file in removed {
-            let partition: &DeltaPartition = file.partition.read_as();
-            match self.files.find_in_partition(partition, file.path) {
-                Some(held) => removed_entries.push(held.entry.clone()),
-                None => return Ok(CommitOutcome::MissingFile(file.path.clone())),
-            }
-        }
-        let added_entries: Vec<FileEntry> = added.iter().map(|file| file.entry.clone()).collect();
-        // Where the first file added stands among the table's commits: at
-        // the clock's reading, or just after the latest file when the clock
-        // has not moved past it, so the files of a later commit always stand
-        // after an earlier one's.
         let first_commit_sequence = now_ms.max(self.files.latest_commit_sequence + 1);
-        let added_records = build_records(&self.shape, added.to_vec(), first_commit_sequence)?;
-        let Some(committed) = log::commit_file_changes(
-            &self.factory.engine,
-            &self.snapshot,
-            &removed_entries,
-            &added_entries,
-            data_change,
-            first_commit_sequence,
-        )?
-        else {
-            return Ok(CommitOutcome::OutOfDate);
-        };
-        let mut files = self.files.clone();
-        for file in removed {
-            files.remove(file.path);
-        }
-        for record in added_records {
-            files.insert(record);
-        }
-        let next = Self {
-            snapshot: committed,
-            files,
-            tombstones: self.tombstones_after(removed, now_ms),
-            ..self.clone()
-        };
-        Ok(CommitOutcome::Committed(Arc::new(next)))
+        let entries: Vec<FileEntry> = added.iter().map(|file| file.entry.clone()).collect();
+        let files: Vec<TableFile> = added.iter().map(|file| (*file).clone()).collect();
+        Ok(Box::new(PreparedDeltaFiles {
+            table: self,
+            records: build_records(&self.shape, files, first_commit_sequence)?,
+            add_actions: log::build_add_files_metadata(&entries, first_commit_sequence)?,
+        }))
     }
 
     /// The table's `delta.deletedFileRetentionDuration`, or the datastore's

@@ -53,8 +53,9 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionScheme,
+    PreparedFiles, RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
+    downcast_partition,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -255,6 +256,47 @@ impl IcebergTable {
     }
 }
 
+/// The files a commit adds to the version `table` is at, as that version's
+/// manifests record them.
+struct PreparedIcebergFiles<'table> {
+    table: &'table IcebergTable,
+    added: iceberg_tables::commit::PreparedFiles<'table>,
+}
+
+impl PreparedFiles for PreparedIcebergFiles<'_> {
+    /// The manifests the commit wrote are new to whoever keeps the table's
+    /// files, who loads them through their parts.
+    fn commit(
+        self: Box<Self>,
+        removed: &[RemovedFile<'_>],
+        _data_change: bool,
+    ) -> crate::Result<CommitOutcome> {
+        // An Iceberg snapshot says what a commit did by its shape: an append
+        // when it removes nothing, else a replace, which changes no row.
+        let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
+            .iter()
+            .map(|file| {
+                let IcebergPartition(partition) = file.partition.read_as();
+                iceberg_tables::commit::RemovedFile {
+                    partition,
+                    path: file.path,
+                }
+            })
+            .collect();
+        let next = match self.added.commit(&removed) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(CommitOutcome::OutOfDate),
+            Err(iceberg_tables::Error::RemovedFileNotLive { file, .. }) => {
+                return Ok(CommitOutcome::MissingFile(ObjectPath::new(file)));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(CommitOutcome::Committed(Arc::new(
+            self.table.advanced_to(next),
+        )))
+    }
+}
+
 /// The record the Iceberg crate keeps of a file, told as the compacter
 /// reads one: each method hands on what the record's own of the same name
 /// tells.
@@ -336,6 +378,12 @@ impl Table for IcebergTable {
     /// computed from a row by the field's transform.
     fn plan_partition_keys(&self) -> crate::Result<PartitionKeys> {
         Ok(self.table.plan_partition_keys()?)
+    }
+
+    /// The table's default partition spec: the one a new file's partition
+    /// values are recorded under.
+    fn partition_scheme(&self) -> PartitionScheme {
+        PartitionScheme::IcebergSpec(self.table.metadata().default_partition_spec_id())
     }
 
     fn sort_by(&self) -> &[String] {
@@ -498,40 +546,18 @@ impl Table for IcebergTable {
         Ok(Some(Arc::new(self.advanced_to(next))))
     }
 
-    /// The manifests the commit wrote are new to whoever keeps the table's
-    /// files, who loads them through their parts.
-    fn commit(
+    fn prepare_added_files(
         &self,
-        removed: &[RemovedFile<'_>],
-        added: &[TableFile],
-        _data_change: bool,
-    ) -> crate::Result<CommitOutcome> {
-        // An Iceberg snapshot says what a commit did by its shape: an append
-        // when it removes nothing, else a replace, which changes no row.
-        let added_entries: Vec<AddedDataFile> = added
+        added: &[&TableFile],
+    ) -> crate::Result<Box<dyn PreparedFiles + '_>> {
+        let entries: Vec<AddedDataFile> = added
             .iter()
             .map(|file| self.build_uncommitted_entry(file))
             .collect();
-        let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
-            .iter()
-            .map(|file| {
-                let IcebergPartition(partition) = file.partition.read_as();
-                iceberg_tables::commit::RemovedFile {
-                    partition,
-                    path: file.path,
-                }
-            })
-            .collect();
-        let committed = self.table.commit(&removed, added_entries);
-        let next = match committed {
-            Ok(Some(next)) => next,
-            Ok(None) => return Ok(CommitOutcome::OutOfDate),
-            Err(iceberg_tables::Error::RemovedFileNotLive { file, .. }) => {
-                return Ok(CommitOutcome::MissingFile(ObjectPath::new(file)));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        Ok(CommitOutcome::Committed(Arc::new(self.advanced_to(next))))
+        Ok(Box::new(PreparedIcebergFiles {
+            table: self,
+            added: self.table.prepare_added_files(&entries)?,
+        }))
     }
 
     /// The table's own retention property, or the default.

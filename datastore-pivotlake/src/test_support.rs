@@ -23,6 +23,7 @@ use parquet_engine::{FileStats, ParquetTable};
 use planner::catalog::SchemaQualifiedTableName;
 use planner::expression::Expression;
 
+use crate::commit_queue::TableCommitQueue;
 use crate::compact::sort_key::compare_file_order;
 use crate::file_entry::PartitionValues;
 use crate::iceberg::directory_metadata_store::{
@@ -75,7 +76,7 @@ impl PivotlakeDatastore {
     /// (a compaction candidate scan, introspection) or refreshes it to the
     /// latest committed version. A copy drifts as soon as anything commits, and
     /// it is never a commit base: writes go through
-    /// `commit_to_table`. `None` if no such table
+    /// `append_to_table` or `replace_table_files`. `None` if no such table
     /// exists.
     pub fn table_handle(&self, name: &SchemaQualifiedTableName) -> Option<CatalogTable> {
         self.tables_index
@@ -111,7 +112,34 @@ impl PivotlakeDatastore {
     }
 }
 
+impl TableCommitQueue {
+    /// How many requests no turn has taken yet.
+    fn count_pending(&self) -> usize {
+        self.state.lock().unwrap().pending.len()
+    }
+}
+
 impl CatalogTable {
+    /// Hold an exclusive commit turn while `action` arranges concurrent writers.
+    pub fn with_commit_turn<T>(&self, action: impl FnOnce() -> T) -> T {
+        let queue = self.commit_queue();
+        let _turn = queue.acquire_turn();
+        action()
+    }
+
+    /// Wait for writers to queue, with a deadline to detect a stalled test.
+    pub fn wait_for_queued_commits(&self, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let queue = self.commit_queue();
+        while queue.count_pending() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writers did not queue"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// The table's current files as [`FileRef`]s, partition by partition,
     /// each partition's in the order the table's format lists them.
     pub fn file_refs(&self) -> Result<Vec<FileRef>> {
@@ -255,8 +283,9 @@ impl CatalogTable {
             .zip(footers)
             .map(|(entry, footer)| TableFile::new(entry.clone(), footer.row_groups))
             .collect();
+        let partition_scheme = self.partition_scheme();
         if removed.is_empty() {
-            return self.commit_files(&[], added, data_change);
+            return self.commit_files(&[], added, &partition_scheme, data_change);
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
         let removed: Vec<RemovedFile<'_>> = removed_partitions
@@ -264,7 +293,7 @@ impl CatalogTable {
             .zip(removed)
             .map(|(partition, path)| RemovedFile { partition, path })
             .collect();
-        self.commit_files(&removed, added, data_change)
+        self.commit_files(&removed, added, &partition_scheme, data_change)
     }
 
     /// Read the footers of `entries`, files under this table's location that

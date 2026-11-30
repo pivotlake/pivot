@@ -23,6 +23,7 @@ pub(super) fn build_insert_spec(
     let pending_insert: Box<dyn CommitAction<PivotlakeDatastore>> = Box::new(PendingInsert {
         table_id: table.id(),
         uploaded_files: target.uploaded_files.clone(),
+        partition_scheme: table.partition_scheme(),
     });
     let stage_pending_insert = Box::new(move || commit_actions.push(pending_insert));
     Ok(target.build_insert_spec(stage_pending_insert, input)?)

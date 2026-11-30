@@ -909,7 +909,7 @@ fn write_ids(dir: &Path, file_name: &str, ids: &[i32]) -> std::path::PathBuf {
 /// it writes the bytes into the table's location, CAS-commits the file on a
 /// cloned-out handle, and publishes the committed copy back so the next
 /// transaction's snapshot sees it. Recorded by its location-relative name.
-/// (Production writers instead go through `PivotlakeDatastore::commit_to_table`.)
+/// (Production writers instead go through `PivotlakeDatastore::append_to_table`.)
 fn append(datastore: &PivotlakeDatastore, name: &str, path: &Path) {
     let bytes = std::fs::read(path).unwrap();
     let relative = ObjectPath::new(path.file_name().unwrap().to_string_lossy());

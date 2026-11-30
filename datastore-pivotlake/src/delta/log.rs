@@ -135,7 +135,7 @@ pub(crate) struct LoggedFile {
     pub entry: FileEntry,
     /// Where the commit that added the file stands among the table's
     /// commits: the `modificationTime` its `Add` action carries, which a
-    /// commit made here numbers its files by ([`commit_file_changes`]).
+    /// commit made here numbers its files by ([`build_add_files_metadata`]).
     pub commit_sequence: u64,
 }
 
@@ -193,18 +193,14 @@ pub(crate) fn initialize_table(
     committed_snapshot(&committed, engine, &uri)
 }
 
-/// Atomically commit a data-file change through Kernel: `add` every entry in
-/// `added`, `remove` every entry in `removed`, in one commit. An empty `removed`
-/// is a plain append. The caller has already verified that each removed entry is
-/// live in `snapshot`. `data_change` labels the commit: `true` for a logical
-/// change (INSERT, DELETE), `false` for a rearrangement that leaves the rows
-/// identical (compaction), which lets incremental readers skip it.
-///
-/// The added files are recorded as modified at `first_commit_sequence` and the
-/// milliseconds after it, one each in the order given: the caller numbers a
-/// commit's files past every file committed before, so the order the table's
-/// files were committed in is read back from the log, and it passes the clock's
-/// reading whenever that is past them.
+/// Atomically commit a data-file change through Kernel: `add` every file of
+/// `added`, the batches [`build_add_files_metadata`] built for the files the
+/// commit adds, and `remove` every entry in `removed`, in one commit. An empty
+/// `removed` is a plain append. The caller has already verified that each
+/// removed entry is live in `snapshot`. `data_change` labels the commit: `true`
+/// for a logical change (INSERT, DELETE), `false` for a rearrangement that
+/// leaves the rows identical (compaction), which lets incremental readers skip
+/// it.
 ///
 /// The commit is written on top of `snapshot`, the caller's own version. No log
 /// is read to open it, and none to close it either: the winning transaction
@@ -216,17 +212,16 @@ pub(crate) fn commit_file_changes(
     engine: &DeltaEngine,
     snapshot: &Arc<Snapshot>,
     removed: &[FileEntry],
-    added: &[FileEntry],
+    added: Vec<Box<dyn EngineData>>,
     data_change: bool,
-    first_commit_sequence: u64,
 ) -> Result<Option<Arc<Snapshot>>, Error> {
     let mut txn = snapshot
         .clone()
         .transaction(Box::new(FileSystemCommitter::new()), engine.kernel())?
         .with_data_change(data_change);
 
-    if !added.is_empty() {
-        txn.add_files(add_files_metadata(added, first_commit_sequence)?);
+    for batch in added {
+        txn.add_files(batch);
     }
     stage_removals(&mut txn, removed)?;
 
@@ -494,6 +489,66 @@ impl RowVisitor for RemoveTombstoneVisitor {
         }
         Ok(())
     }
+}
+
+/// Build the `add_files` metadata batches Kernel expects for `entries`, the
+/// files one commit adds, in the order given. The files are recorded as
+/// modified at `first_commit_sequence` and the milliseconds after it, one each
+/// in that order: the caller numbers a commit's files past every file committed
+/// before, so the order the table's files were committed in is read back from
+/// the log, and it passes the clock's reading whenever that is past them.
+///
+/// A batch has one Arrow type for each column's bounds, so the files go into as
+/// few batches as that allows: each batch takes the files that follow one
+/// another for as long as no column is bounded in two Arrow types among them,
+/// which files written under different versions of the schema may be.
+pub(super) fn build_add_files_metadata(
+    entries: &[FileEntry],
+    first_commit_sequence: u64,
+) -> Result<Vec<Box<dyn EngineData>>, Error> {
+    let mut batches = Vec::new();
+    let mut batch_start = 0;
+    for batch_len in measure_bounds_compatible_runs(entries) {
+        let batch_end = batch_start + batch_len;
+        batches.push(add_files_metadata(
+            &entries[batch_start..batch_end],
+            first_commit_sequence + batch_start as u64,
+        )?);
+        batch_start = batch_end;
+    }
+    Ok(batches)
+}
+
+/// How many of `entries` each run of them holds, the runs in order: a run
+/// takes the entries that follow one another for as long as none bounds a
+/// column in another Arrow type than an entry before it in the run.
+fn measure_bounds_compatible_runs(entries: &[FileEntry]) -> Vec<usize> {
+    let mut run_lengths = Vec::new();
+    let mut run_len = 0;
+    let mut bound_types: HashMap<&str, &ArrowDataType> = HashMap::new();
+    for entry in entries {
+        let bounds = entry.stats.iter().flat_map(|stats| {
+            stats
+                .min_values
+                .iter()
+                .chain(&stats.max_values)
+                .map(|(name, value)| (name.as_str(), value.data_type()))
+        });
+        let fits_run = bounds
+            .clone()
+            .all(|(name, bound_type)| bound_types.get(name).is_none_or(|held| *held == bound_type));
+        if !fits_run {
+            run_lengths.push(run_len);
+            run_len = 0;
+            bound_types.clear();
+        }
+        bound_types.extend(bounds);
+        run_len += 1;
+    }
+    if run_len > 0 {
+        run_lengths.push(run_len);
+    }
+    run_lengths
 }
 
 /// Build the `add_files` metadata batch Kernel expects for a set of
@@ -1633,6 +1688,85 @@ fn parse_unsigned_tag(tag: &str) -> Option<Type> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commit the addition of `added`, the first standing at
+    /// `first_commit_sequence`, and the removal of `removed` on top of
+    /// `snapshot`.
+    fn commit_entries(
+        engine: &DeltaEngine,
+        snapshot: &Arc<Snapshot>,
+        removed: &[FileEntry],
+        added: &[FileEntry],
+        data_change: bool,
+        first_commit_sequence: u64,
+    ) -> Result<Option<Arc<Snapshot>>, Error> {
+        let added = build_add_files_metadata(added, first_commit_sequence)?;
+        commit_file_changes(engine, snapshot, removed, added, data_change)
+    }
+
+    /// A file at `path` of five rows whose `value` column is bounded by
+    /// `bound` on both sides.
+    fn entry_bounded_by(path: &str, bound: ArrayRef) -> FileEntry {
+        FileEntry {
+            file: FileRef {
+                path: ObjectPath::new(path),
+                size: 1,
+            },
+            partition: None,
+            stats: Some(Arc::new(parquet_engine::FileStats {
+                num_records: Some(5),
+                min_values: HashMap::from([("value".to_string(), Arc::clone(&bound))]),
+                max_values: HashMap::from([("value".to_string(), bound)]),
+                null_counts: HashMap::new(),
+            })),
+            sorted_by: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn files_bounded_in_different_arrow_types_commit_together_in_the_order_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = create_test_table(dir.path());
+        let entries = [
+            entry_bounded_by("a.parquet", Arc::new(Int64Array::from(vec![1]))),
+            entry_bounded_by("b.parquet", Arc::new(Int64Array::from(vec![2]))),
+            entry_bounded_by("c.parquet", Arc::new(Int32Array::from(vec![3]))),
+            entry_bounded_by("d.parquet", Arc::new(Int64Array::from(vec![4]))),
+        ];
+
+        let committed = commit_entries(&table.engine, &table.snapshot, &[], &entries, true, 7)
+            .unwrap()
+            .unwrap();
+
+        let shape = read_table_shape(&committed).unwrap();
+        let mut files = read_files(&committed, &table.engine, &shape).unwrap();
+        files.sort_by_key(|file| file.commit_sequence);
+        let read: Vec<(String, u64, i64)> = files
+            .iter()
+            .map(|file| {
+                let stats = file.entry.stats.as_ref().unwrap();
+                let bound = stats.min_values["value"]
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0);
+                (
+                    file.entry.file.path.to_string(),
+                    file.commit_sequence,
+                    bound,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("a.parquet".to_string(), 7, 1),
+                ("b.parquet".to_string(), 8, 2),
+                ("c.parquet".to_string(), 9, 3),
+                ("d.parquet".to_string(), 10, 4),
+            ]
+        );
+    }
     use arrow_array::Datum;
 
     /// Every live file of `snapshot` with its statistics, in the order a
@@ -1767,7 +1901,7 @@ mod tests {
             })),
             sorted_by: Arc::default(),
         };
-        commit_file_changes(&table.engine, &table.snapshot, &[], &[entry], true, 1).unwrap();
+        commit_entries(&table.engine, &table.snapshot, &[], &[entry], true, 1).unwrap();
 
         let entries = load_entries(&table.uri, &table.engine);
 
@@ -1887,7 +2021,7 @@ mod tests {
                 path: ObjectPath::new(format!("{name}.parquet")),
                 size: 1,
             });
-            snapshot = commit_file_changes(&table.engine, &snapshot, &[], &[entry], true, 1)
+            snapshot = commit_entries(&table.engine, &snapshot, &[], &[entry], true, 1)
                 .unwrap()
                 .expect("each add commits on the snapshot the last one handed back");
             snapshot = snapshot.checkpoint(table.engine.kernel(), None).unwrap().1;
@@ -1912,7 +2046,7 @@ mod tests {
                 path: ObjectPath::new(format!("f{version}.parquet")),
                 size: 1,
             });
-            snapshot = commit_file_changes(&table.engine, &snapshot, &[], &[entry], true, 1)
+            snapshot = commit_entries(&table.engine, &snapshot, &[], &[entry], true, 1)
                 .unwrap()
                 .expect("a commit on our own snapshot has nothing to conflict with");
             assert_eq!(snapshot.version(), version);
@@ -1943,7 +2077,7 @@ mod tests {
             path: ObjectPath::new("f.parquet"),
             size: 1,
         });
-        let added = commit_file_changes(
+        let added = commit_entries(
             &table.engine,
             &table.snapshot,
             &[],
@@ -1953,7 +2087,7 @@ mod tests {
         )
         .unwrap()
         .expect("the add commits on our own snapshot");
-        let removed = commit_file_changes(
+        let removed = commit_entries(
             &table.engine,
             &added,
             std::slice::from_ref(&entry),
@@ -2119,7 +2253,7 @@ mod tests {
             })
         };
         let commit = |snapshot: &Arc<Snapshot>, name: &str| {
-            commit_file_changes(&table.engine, snapshot, &[], &[entry(name)], true, 1)
+            commit_entries(&table.engine, snapshot, &[], &[entry(name)], true, 1)
                 .unwrap()
                 .expect("each add commits on the snapshot the last one handed back")
         };
@@ -2215,7 +2349,7 @@ mod tests {
                 size: 1,
             })
         };
-        let ours = commit_file_changes(
+        let ours = commit_entries(
             &table.engine,
             &table.snapshot,
             &[],
@@ -2226,7 +2360,7 @@ mod tests {
         .unwrap()
         .expect("our add commits on our own snapshot");
         // Another writer moves the log on past the version we committed.
-        commit_file_changes(&table.engine, &ours, &[], &[entry("theirs")], true, 1)
+        commit_entries(&table.engine, &ours, &[], &[entry("theirs")], true, 1)
             .unwrap()
             .expect("their add commits on the snapshot ours handed back");
 
@@ -2254,12 +2388,11 @@ mod tests {
             })
         };
 
-        let added =
-            commit_file_changes(&table.engine, &table.snapshot, &[], &[entry("a")], true, 1)
-                .unwrap()
-                .expect("the add commits on our own snapshot");
+        let added = commit_entries(&table.engine, &table.snapshot, &[], &[entry("a")], true, 1)
+            .unwrap()
+            .expect("the add commits on our own snapshot");
         let (_result, checkpointed) = added.checkpoint(table.engine.kernel(), None).unwrap();
-        let after = commit_file_changes(&table.engine, &checkpointed, &[], &[entry("b")], true, 1)
+        let after = commit_entries(&table.engine, &checkpointed, &[], &[entry("b")], true, 1)
             .unwrap()
             .expect("the next commit rides the checkpointed snapshot");
 
