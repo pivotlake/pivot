@@ -273,6 +273,14 @@ pub(super) trait SortKey: Copy + Ord {
     /// Sets the lowest `bits` bits to zero, which are the columns appended
     /// last.
     fn clear_lowest_bits(&mut self, bits: u32);
+
+    /// Byte `byte_index` of the value, counted from the lowest byte. The
+    /// bytes from the highest to the lowest decide a comparison in that
+    /// order.
+    fn get_byte(&self, byte_index: u32) -> u8;
+
+    /// Sets in `self` every bit in which `left` and `right` differ.
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self);
 }
 
 impl SortKey for u32 {
@@ -290,6 +298,16 @@ impl SortKey for u32 {
     #[inline(always)]
     fn clear_lowest_bits(&mut self, bits: u32) {
         *self = ((u64::from(*self) >> bits) << bits) as u32;
+    }
+
+    #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        (*self >> (8 * byte_index)) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        *self |= left ^ right;
     }
 }
 
@@ -336,6 +354,20 @@ impl<const WORDS: usize> PartialOrd for Packed<WORDS> {
 impl<const WORDS: usize> SortKey for Packed<WORDS> {
     const BITS: u32 = 64 * WORDS as u32;
     const EMPTY: Self = Self([0; WORDS]);
+
+    #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        // The last word holds the lowest bytes.
+        let word = self.0[WORDS - 1 - (byte_index / 8) as usize];
+        (word >> (8 * (byte_index % 8))) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        for word in 0..WORDS {
+            self.0[word] |= left.0[word] ^ right.0[word];
+        }
+    }
 
     #[inline(always)]
     fn append_column(&mut self, bits: u32, column_value: u64) {

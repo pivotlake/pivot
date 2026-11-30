@@ -11,6 +11,18 @@ use crate::RECORD_BATCH_SIZE;
 /// A merge output slice is capped at one normal record batch.
 pub(super) const MERGE_SLICE_ROWS: usize = RECORD_BATCH_SIZE;
 
+/// The most key bytes that [`KeyedRow::sort_by_radix`] orders rows by. Rows
+/// that agree on those bytes are then ordered by comparing them. With fewer
+/// bytes more is left to the comparisons: 4 bytes measured slower than 8 on
+/// a key of four columns, and the same on keys of one column.
+const RADIX_KEY_BYTES: usize = 8;
+
+/// The fewest rows that are ordered by a radix sort. Before a radix sort
+/// moves a row it counts, for every key byte, how many rows hold each of the
+/// byte's 256 values, and shorter lists go to the standard library's sorts
+/// instead of paying for that. The number is not tuned.
+const MIN_RADIX_ROWS: usize = 1024;
+
 /// Sorts `rows`, each a `(chunk, row)` position into the ordering's chunks,
 /// from lowest key to highest. The ordering must have those chunks as both its
 /// left and right input.
@@ -42,8 +54,10 @@ impl<Key: SortKey> KeyedRow<Key> {
     /// The rows' leading key columns are packed into `Key`s, each column in
     /// the bits `column_bits` gives it, which must be what
     /// [`PackedKeyPrefix::plan_column_bits`] returned for these `rows`. The
-    /// sort compares those keys. When they do not order the rows by
-    /// themselves, rows whose packed keys are equal are ordered by
+    /// sort orders the rows by those keys: a list of [`MIN_RADIX_ROWS`] rows
+    /// or more by a radix sort (see [`sort_by_radix`](Self::sort_by_radix)),
+    /// a shorter one by comparing the keys. When the keys do not order the
+    /// rows by themselves, rows whose packed keys are equal are ordered by
     /// `ordering`.
     ///
     /// With `sorted_run_lengths`, `rows` is a sequence of stretches of those
@@ -59,35 +73,240 @@ impl<Key: SortKey> KeyedRow<Key> {
         sorted_run_lengths: Option<&[usize]>,
     ) {
         let packed_keys_order_the_rows = packed_key_prefix.pack_rows(column_bits, rows, scratch);
+        let keyed_rows = scratch.as_mut_slice();
+        match sorted_run_lengths {
+            _ if keyed_rows.len() < MIN_RADIX_ROWS => Self::sort_by_comparing(
+                keyed_rows,
+                packed_keys_order_the_rows,
+                ordering,
+                sorted_run_lengths,
+            ),
+            None => Self::sort_by_radix(keyed_rows, packed_keys_order_the_rows, ordering, false),
+            Some(run_lengths) if packed_keys_order_the_rows => {
+                Self::merge_runs_by_radix(keyed_rows, run_lengths, ordering)
+            }
+            // Rows whose packed keys are equal still have to be compared on
+            // the key columns, and merging the stretches makes the fewest of
+            // those comparisons.
+            Some(_) => Self::sort_by_comparing(
+                keyed_rows,
+                packed_keys_order_the_rows,
+                ordering,
+                sorted_run_lengths,
+            ),
+        }
+        for (position, keyed_row) in rows.iter_mut().zip(scratch.iter()) {
+            *position = (keyed_row.chunk, keyed_row.row);
+        }
+    }
+
+    /// Compares two rows by their packed keys, and by the key columns when
+    /// those are equal.
+    fn compare_whole_keys(left: &Self, right: &Self, ordering: &KeyOrdering) -> Ordering {
+        left.key.cmp(&right.key).then_with(|| {
+            ordering.compare(
+                (left.chunk, left.row).into(),
+                (right.chunk, right.row).into(),
+            )
+        })
+    }
+
+    /// Orders `keyed_rows` from lowest key to highest by comparing them.
+    /// `packed_keys_order_the_rows` and `sorted_run_lengths` mean what they
+    /// do in [`sort_positions`](Self::sort_positions).
+    fn sort_by_comparing(
+        keyed_rows: &mut [Self],
+        packed_keys_order_the_rows: bool,
+        ordering: &KeyOrdering,
+        sorted_run_lengths: Option<&[usize]>,
+    ) {
         if packed_keys_order_the_rows {
             // Comparing two packed keys is so cheap that the standard sort,
             // whose loops have no branches to mispredict, orders even many
             // short sorted stretches faster than merging them does.
             if sorted_run_lengths.is_some() {
-                scratch.sort_by_key(|keyed_row| keyed_row.key);
+                keyed_rows.sort_by_key(|keyed_row| keyed_row.key);
             } else {
-                scratch.sort_unstable_by_key(|keyed_row| keyed_row.key);
+                keyed_rows.sort_unstable_by_key(|keyed_row| keyed_row.key);
             }
         } else {
-            let compare = |left: &Self, right: &Self| {
-                left.key.cmp(&right.key).then_with(|| {
-                    ordering.compare(
-                        (left.chunk, left.row).into(),
-                        (right.chunk, right.row).into(),
-                    )
-                })
-            };
+            let compare =
+                |left: &Self, right: &Self| Self::compare_whole_keys(left, right, ordering);
             // Here a comparison may have to read the key columns, so the
             // number of comparisons is what counts, and merging the
             // stretches makes the fewest.
             match sorted_run_lengths {
-                Some(run_lengths) => Self::merge_adjacent_runs(scratch, run_lengths, compare),
-                None => scratch.sort_unstable_by(compare),
+                Some(run_lengths) => Self::merge_adjacent_runs(keyed_rows, run_lengths, compare),
+                None => keyed_rows.sort_unstable_by(compare),
             }
         }
-        for (position, keyed_row) in rows.iter_mut().zip(scratch.iter()) {
-            *position = (keyed_row.chunk, keyed_row.row);
+    }
+
+    /// Orders `keyed_rows` from lowest key to highest by a radix sort on
+    /// their packed keys, and by comparisons for what that leaves undecided.
+    ///
+    /// The radix sort looks only at the key bytes that are not the same in
+    /// every row, and of those at the highest [`RADIX_KEY_BYTES`]. For each
+    /// of them, from the lowest to the highest, it moves every row once,
+    /// between `keyed_rows` and a second list: rows are grouped by the
+    /// byte's value, and within a group they keep the order they had. After
+    /// the highest byte the rows are in the order of all those bytes. No
+    /// step depends on what order the rows arrived in, and none branches on
+    /// a comparison of two rows.
+    ///
+    /// Rows that agree on those bytes are then next to each other. When
+    /// lower key bytes differ too, or the packed keys do not order the rows
+    /// by themselves (`packed_keys_order_the_rows` is false), each such
+    /// group is ordered by comparing its rows.
+    ///
+    /// With `keeps_equal_keys_in_order`, rows with equal keys stay in the
+    /// order they were given.
+    fn sort_by_radix(
+        keyed_rows: &mut [Self],
+        packed_keys_order_the_rows: bool,
+        ordering: &KeyOrdering,
+        keeps_equal_keys_in_order: bool,
+    ) {
+        // Rows that are already in order cost one pass, which stops at the
+        // first row that is out of order.
+        if packed_keys_order_the_rows && keyed_rows.is_sorted_by_key(|keyed_row| keyed_row.key) {
+            return;
         }
+        let first_key = keyed_rows[0].key;
+        let mut differing_bits = Key::EMPTY;
+        for keyed_row in keyed_rows.iter() {
+            differing_bits.mark_differing_bits(&keyed_row.key, &first_key);
+        }
+        // The bytes that differ between rows, highest first.
+        let differing_bytes: Vec<u32> = (0..Key::BITS / 8)
+            .rev()
+            .filter(|&byte_index| differing_bits.get_byte(byte_index) != 0)
+            .collect();
+        let radix_bytes = &differing_bytes[..differing_bytes.len().min(RADIX_KEY_BYTES)];
+
+        if !radix_bytes.is_empty() {
+            // How many rows hold each value of each radix byte.
+            let mut value_counts = vec![[0usize; 256]; radix_bytes.len()];
+            for keyed_row in keyed_rows.iter() {
+                for (counts, &byte_index) in value_counts.iter_mut().zip(radix_bytes) {
+                    counts[keyed_row.key.get_byte(byte_index) as usize] += 1;
+                }
+            }
+            let mut other_rows = keyed_rows.to_vec();
+            let mut source: &mut [Self] = keyed_rows;
+            let mut target: &mut [Self] = &mut other_rows;
+            let mut rows_are_in_other_rows = false;
+            for (counts, &byte_index) in value_counts.iter().zip(radix_bytes).rev() {
+                // Where the next row with each value goes: after all the
+                // rows with lower values.
+                let mut next_position = [0usize; 256];
+                let mut position = 0;
+                for (value_position, &count) in next_position.iter_mut().zip(counts) {
+                    *value_position = position;
+                    position += count;
+                }
+                for keyed_row in source.iter() {
+                    let value = keyed_row.key.get_byte(byte_index) as usize;
+                    target[next_position[value]] = *keyed_row;
+                    next_position[value] += 1;
+                }
+                std::mem::swap(&mut source, &mut target);
+                rows_are_in_other_rows = !rows_are_in_other_rows;
+            }
+            if rows_are_in_other_rows {
+                keyed_rows.copy_from_slice(&other_rows);
+            }
+        }
+        if packed_keys_order_the_rows && radix_bytes.len() == differing_bytes.len() {
+            return;
+        }
+
+        let compare = |left: &Self, right: &Self| {
+            if packed_keys_order_the_rows {
+                left.key.cmp(&right.key)
+            } else {
+                Self::compare_whole_keys(left, right, ordering)
+            }
+        };
+        let mut group_start = 0;
+        while group_start < keyed_rows.len() {
+            let group_key = keyed_rows[group_start].key;
+            let group_rows = keyed_rows[group_start..]
+                .iter()
+                .take_while(|keyed_row| {
+                    radix_bytes.iter().all(|&byte_index| {
+                        keyed_row.key.get_byte(byte_index) == group_key.get_byte(byte_index)
+                    })
+                })
+                .count();
+            let group = &mut keyed_rows[group_start..group_start + group_rows];
+            if keeps_equal_keys_in_order {
+                group.sort_by(compare);
+            } else {
+                group.sort_unstable_by(compare);
+            }
+            group_start += group_rows;
+        }
+    }
+
+    /// Orders `keyed_rows`, a sequence of stretches of `run_lengths` rows
+    /// that are each in the order of their packed keys, when those keys
+    /// order the rows by themselves. Rows with equal keys stay in the order
+    /// they were given.
+    ///
+    /// Short stretches whose keys interleave are ordered faster by a radix
+    /// sort than by merging them, and a few long stretches faster by
+    /// merging. So a stretch is kept as it is when it holds more than the
+    /// row count divided by its base-2 logarithm, which no more stretches
+    /// than that logarithm can. Neighbouring stretches that are in order
+    /// across their boundary count as one stretch. The shorter stretches
+    /// between two kept ones are ordered together by a radix sort. That
+    /// leaves a few pieces, each in key order, which the standard library's
+    /// stable sort finds and merges.
+    fn merge_runs_by_radix(keyed_rows: &mut [Self], run_lengths: &[usize], ordering: &KeyOrdering) {
+        let row_count = keyed_rows.len();
+        let longest_radix_stretch = row_count / row_count.ilog2() as usize;
+        let sort_short_stretches = |short_stretches: &mut [Self]| {
+            if short_stretches.len() < MIN_RADIX_ROWS {
+                short_stretches.sort_by_key(|keyed_row| keyed_row.key);
+            } else {
+                Self::sort_by_radix(short_stretches, true, ordering, true);
+            }
+        };
+        let mut kept_a_stretch = false;
+        // Where the short stretches since the last kept stretch begin.
+        let mut short_stretches_start = 0;
+        let mut stretch_start = 0;
+        let mut stretch_end = 0;
+        for &run_length in run_lengths {
+            if run_length == 0 {
+                continue;
+            }
+            stretch_end += run_length;
+            if stretch_end < row_count
+                && keyed_rows[stretch_end - 1].key <= keyed_rows[stretch_end].key
+            {
+                // In order across the boundary: the stretch goes on.
+                continue;
+            }
+            if stretch_end - stretch_start == row_count {
+                // One stretch holds every row: they are in order already.
+                return;
+            }
+            if stretch_end - stretch_start > longest_radix_stretch {
+                kept_a_stretch = true;
+                sort_short_stretches(&mut keyed_rows[short_stretches_start..stretch_start]);
+                short_stretches_start = stretch_end;
+            }
+            stretch_start = stretch_end;
+        }
+        assert_eq!(stretch_end, row_count);
+        if !kept_a_stretch {
+            Self::sort_by_radix(keyed_rows, true, ordering, true);
+            return;
+        }
+        sort_short_stretches(&mut keyed_rows[short_stretches_start..]);
+        keyed_rows.sort_by_key(|keyed_row| keyed_row.key);
     }
 
     /// Merges `keyed_rows`, a sequence of stretches of `run_lengths` rows
