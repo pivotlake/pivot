@@ -609,8 +609,6 @@ impl Worker {
         self.last_seen_wake_count = self
             .waker
             .wait_if_unchanged(self.last_seen_wake_count, self.node_local_idx);
-        self.waker
-            .finish_delegated_wake(&mut self.last_seen_broadcast);
     }
 
     fn clear_cancelled_dataflows(&mut self) {
@@ -677,6 +675,14 @@ impl Worker {
                 return Ok(());
             }
             self.did_work_last_iteration = false;
+
+            // A dispatch wakes one worker per node and leaves the rest of the
+            // node to it. That worker may have been woken out of any wait: a
+            // thread park, the IO wait below, or eviction's wait for its spill
+            // writes. Every one of them leads back here, so this is where the
+            // broadcast is finished.
+            self.waker
+                .finish_delegated_wake(&mut self.last_seen_broadcast);
 
             self.try_receiving_new_dataflow();
 
