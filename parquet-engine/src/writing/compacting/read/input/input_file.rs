@@ -133,8 +133,8 @@ pub(crate) struct ColumnRead {
     released_rows_end: u32,
     /// How many released rows have not arrived decoded yet.
     awaited_row_count: u32,
-    /// How many bytes the memory budget counts for those rows until they
-    /// arrive: what room was asked for when they were released.
+    /// How many bytes the memory budget counts for those rows: the most
+    /// their decoded values can own.
     awaited_rows_counted_bytes: usize,
     /// Every row before this one has arrived decoded.
     decoded_rows_end: u32,
@@ -321,14 +321,9 @@ impl FileRowGroup {
     /// all: the output takes them next, and more rows decoded in one go
     /// cost less per row. Without that room, rows released beyond those
     /// asked for would only stay in memory, decoded, until the output
-    /// gets to them.
-    ///
-    /// What the room was asked for is counted as held from here on, until
-    /// the rows arrive decoded: the pages of the released rows, at the
-    /// chunk's average size per row, and the most their decoded values can
-    /// own. Counted only once their pages are pinned and their values
-    /// decoded, rows released in one go would all find room, and then hold
-    /// far more than the budget has.
+    /// gets to them. The most the
+    /// decoded values of the released rows can own is counted as held
+    /// from here on.
     fn start_decoding_rows(
         &mut self,
         column: usize,
@@ -350,18 +345,18 @@ impl FileRowGroup {
             false => asked_rows_end,
         };
         let new_row_count = released_rows_end - read.released_rows_end;
-        let counted_bytes = read.estimate_bytes_of_released_rows(new_row_count);
+        let decoded_bytes = read.decoded_size.count_bytes(new_row_count as usize);
         read.released_rows_end = released_rows_end;
         read.awaited_row_count += new_row_count;
-        read.awaited_rows_counted_bytes += counted_bytes;
-        requests.release_rows_before(self.table_index, column, released_rows_end, counted_bytes);
+        read.awaited_rows_counted_bytes += decoded_bytes;
+        requests.release_rows_before(self.table_index, column, released_rows_end, decoded_bytes);
     }
 
     /// Keep the decoded values of one of the row group's columns that came
-    /// back from the pipeline, until their rows are taken. What the memory
-    /// budget counted for their rows when they were released is given
-    /// back: the blocks the values and their pages lie in are counted by
-    /// now.
+    /// back from the pipeline, until their rows are taken. The memory
+    /// budget counts the bytes they own from here on, in place of what it
+    /// counted for their rows when they were released. The two differ only
+    /// by the validity that values without a null do not hold.
     pub(crate) fn store_decoded_values(
         &mut self,
         decoded: DecodedValues,

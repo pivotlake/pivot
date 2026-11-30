@@ -10,7 +10,7 @@
 //! | a column chunk asked of its file, compressed | the footer's size | the request for it | each page leaves the [`DecompressGate`](crate::writing::compacting::read::pipeline::decompress_gate::DecompressGate) |
 //! | a page on its way to be decompressed | the page header's decompressed size | the page leaves the `DecompressGate` | the [`PageMemoryCounter`](crate::writing::compacting::read::pipeline::page_memory_counter::PageMemoryCounter) pins it |
 //! | a decompressed page or dictionary page that something holds | the cache blocks it lies in, whole | the `PageMemoryCounter` or the cutter pins it | nothing holds the page's bytes any more |
-//! | rows that are released and have not arrived decoded | their pages at the chunk's average size per row, and the most their decoded values can own | their rows are released to be decoded | they arrive at the compacter |
+//! | decoded values that are on their way | the most their type lets them own | their rows are released to be decoded | they arrive at the compacter |
 //! | decoded values, dictionaries that copy their entries, rows in output order, a leaf copied to be encoded, encoded pages | the blocks their allocators took, whole | the allocator takes the block | the last thing in the block is dropped |
 //!
 //! The row order of the output row groups being read is not counted: it is
