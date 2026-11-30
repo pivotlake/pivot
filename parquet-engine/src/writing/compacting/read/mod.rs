@@ -36,15 +36,12 @@
 //!     │           └──────────────────────────┘
 //!   │                          │ DecompressedPage
 //!     │                        ▼
-//!   │             ┌──────────────────────────┐  any worker; makes the budget
-//!     │           │    PageMemoryCounter     │  count the page until nothing
-//!   │             └──────────────────────────┘  holds its bytes
-//!     │                        │ DecompressedPage
-//!   │                          ▼
-//!     │           ┌──────────────────────────┐  the worker that fetched;
-//!   │ ├ ─ ─ ─ ─ ─▶│    ReleasedRowsCutter    │  builds the dictionary, cuts
-//!     │           └──────────────────────────┘  the rows that are released
-//!   │                          │ DecodeRange
+//!   │             ┌──────────────────────────┐  the worker that fetched;
+//!     │           │                          │  builds the dictionary, cuts
+//!   │ ├ ─ ─ ─ ─ ─▶│    ReleasedRowsCutter    │  the rows that are released
+//!     │           │                          │  once the budget has room
+//!   │             └──────────────────────────┘  for them
+//!     │                        │ DecodeRange
 //!     │                        ▼
 //!   │             ┌──────────────────────────┐
 //!     │           │         Decoder          │  the worker that fetched
@@ -62,14 +59,15 @@
 //!
 //! Every column is read on its own. A *read* is one column of one input row
 //! group. It is requested once and its chunk is fetched whole. Its pages
-//! go on from the `DecompressGate`, to be decompressed and decoded, as the
-//! compacter releases its rows, the rows of each release in one go: a
-//! release is of the rows the output takes next. A page that waits for
-//! its rows is not held: the gate and the cutter keep where it lies, the
-//! caches keep its bytes while nothing else needs their memory, and it is
-//! read again if they did not (see [`pipeline`]). How many
-//! columns are read at once is not decided up front: the compacter starts a
-//! column's rows when the memory budget has room for them.
+//! go on from the `DecompressGate`, to be decompressed, as the compacter
+//! releases its rows: a release is of the rows the output takes next. The
+//! `ReleasedRowsCutter` cuts the released rows for the decoders once the
+//! memory budget has room for what they will hold, or at once if the
+//! output cannot go on without them. A page that waits for its rows is not
+//! held: the gate and the cutter keep where it lies, the caches keep its
+//! bytes while nothing else needs their memory, and it is read again if
+//! they did not (see [`pipeline`]). How many columns are read at once is
+//! not decided up front: it is as many as the budget has room for.
 //!
 //! Inside the compacter, each decision is made in one layer, from the top
 //! down:
@@ -94,15 +92,18 @@
 //!   releases into the pipeline.
 //! - [`pipeline`]: the gate and the cutter,
 //!   and how the compacter releases rows to them.
-//! - [`memory_budget`](super::memory_budget): the count of every byte the read holds. What can
-//!   outlive the compacter carries its count with it and gives it back
-//!   when it is dropped: a decompressed page (see [`pipeline::page_memory_counter`])
-//!   and decoded values (see [`InputValues`](output::InputValues)).
+//! - [`memory_budget`](super::memory_budget): the count of what the
+//!   compaction holds, and who asks it for room. A decompressed page
+//!   carries its count with it and gives it back when the last thing that
+//!   holds it is dropped (see [`pipeline::counted_page_bytes`]).
+//! - [`decoded_size`]: how many bytes the decoded values of a column own,
+//!   which the cutter asks the budget for before rows are decoded.
 //!
 //! [`settings`](super::settings) holds the tunables, and [`output`] what the read produces.
 
 pub(crate) mod compacter;
 pub(crate) mod compaction_read;
+pub(crate) mod decoded_size;
 pub(crate) mod input;
 pub(crate) mod output;
 pub(crate) mod pipeline;
@@ -133,7 +134,6 @@ use input::read_requests::ReadRequests;
 use output::MergedBatchColumn;
 use pipeline::decompress_gate::DecompressGate;
 use pipeline::gated_reads::GatedReads;
-use pipeline::page_memory_counter::PageMemoryCounter;
 use pipeline::released_rows_cutter::ReleasedRowsCutterFactory;
 
 /// Builds the read half of the dataflow: it reads the files of `table`,
@@ -267,12 +267,6 @@ pub(super) fn read_in_merge_order_spec(
             (0..worker_count)
                 .map(|_| DecompressorFactory::new())
                 .collect(),
-        )
-        .chain(
-            stealable::<DecompressedPage>(topology)
-                .into_iter()
-                .collect(),
-            PageMemoryCounter::create_for_workers(&memory_budget, worker_count),
         )
         .chain(
             return_to_worker_mpsc::<DecompressedPage>(worker_count)

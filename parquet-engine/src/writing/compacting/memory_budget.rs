@@ -8,47 +8,61 @@
 //! | held as | counted as | from | until |
 //! |---|---|---|---|
 //! | a column chunk asked of its file, compressed | the footer's size | the request for it | each page leaves the [`DecompressGate`](crate::writing::compacting::read::pipeline::decompress_gate::DecompressGate) |
-//! | a page on its way to be decompressed | the page header's decompressed size | the page leaves the `DecompressGate` | the [`PageMemoryCounter`](crate::writing::compacting::read::pipeline::page_memory_counter::PageMemoryCounter) pins it |
-//! | a decompressed page or dictionary page that something holds | the cache blocks it lies in, whole | the `PageMemoryCounter` or the cutter pins it | nothing holds the page's bytes any more |
-//! | decoded values that are on their way | the most their type lets them own | their rows are released to be decoded | they arrive at the compacter |
+//! | a page on its way to be decompressed and to its cutter | the page header's decompressed size | the page leaves the `DecompressGate` | the page arrives at its [`ReleasedRowsCutter`](crate::writing::compacting::read::pipeline::released_rows_cutter::ReleasedRowsCutter) |
+//! | a decompressed page or dictionary page that a cut range, a decoder or decoded values hold | the cache blocks it lies in, whole | the cutter pins it to cut rows of it | nothing holds the page's bytes any more |
+//! | decoded values that are on their way | the most their type lets them own | their rows are cut for the decoders | they arrive at the compacter |
 //! | decoded values, dictionaries that copy their entries, rows in output order, a leaf copied to be encoded, encoded pages | the blocks their allocators took, whole | the allocator takes the block | the last thing in the block is dropped |
 //!
-//! The row order of the output row groups being read is not counted: it is
-//! a few megabytes at most.
-//!
-//! Only the read waits for room. What the write half holds is counted when
-//! its allocators take the blocks, whatever the limit says: its rows are
-//! already decoded, and encoding them is what gives their memory back. The
-//! read sees those blocks as held, so it slows down to the encoding and to
-//! the storage.
+//! A decompressed page that waits in the cache for its rows to be cut is
+//! not counted: nothing holds it, and the cache gives its memory to
+//! whatever needs it. The row order of the output row groups being read is
+//! not counted either: it is a few megabytes at most.
 //!
 //! A decompressed page's bytes carry the pins of the blocks they lie in
-//! (see `PageMemoryCounter`). The decoded values of a string column point
-//! into its pages and its dictionary, so those blocks stay counted until
-//! the last array of them is dropped.
+//! (see [`CountedPageBytes`](crate::writing::compacting::read::pipeline::counted_page_bytes::CountedPageBytes)).
+//! The decoded values of a string column point into its pages and its
+//! dictionary, so those blocks stay counted until the last array of them
+//! is dropped.
 //!
-//! # Who waits for room, and what goes ahead without it
+//! # Who asks for room
 //!
-//! The compacter releases rows to be decoded while the budget has room
-//! for their decoded values. Their pages are another matter: a page is
-//! decompressed whole, however few of its rows are released, so its size
-//! is only known where the page is. The `DecompressGate` lets a released
-//! page through only if the budget has room for the page's decompressed
-//! size, and lets go of it otherwise, until memory is given back.
+//! The `ReleasedRowsCutter` does, for the rows it is about to cut for the
+//! decoders: for every block their pages lie in that the compaction does
+//! not pin yet, and for the most their decoded values can own. That is
+//! where the cost is known: which block a page lies in is only decided
+//! when it is decompressed. The cutter gets all of it or none. Without
+//! room it keeps nothing pinned and the rows stay uncut until memory is
+//! given back.
 //!
-//! The read does what the output cannot go on without even when the
-//! budget has no room, since nothing else would give memory back: the
-//! compacter marks those rows as *required*, and a page that holds one
-//! goes through whatever the budget says. That holds only while no output
-//! row group is *in flight*: sent on by the read in every column, with its
-//! last column chunks not stored yet. A row group in flight is being
-//! encoded or stored, which gives its memory back without anything more
-//! from the read, so the read waits for it instead. Otherwise a storage
-//! that has stopped taking bytes would be fed row groups without end.
+//! The compacter forecasts nothing. It releases rows to be decompressed
+//! while the budget is within its limit, and more rows of a read only
+//! once the rows it released before are cut.
+//!
+//! # What goes ahead without room
+//!
+//! - Rows the compacter marked as *required*: those the output cannot go
+//!   on without (see
+//!   [`CompactionRead`](crate::writing::compacting::read::compaction_read::CompactionRead)).
+//!   Their cutter pins and counts what they take without asking, since
+//!   nothing else would give memory back.
+//! - What the write half holds. It is counted when its allocators take the
+//!   blocks, whatever the limit says: its rows are already decoded, and
+//!   encoding them is what gives their memory back. The read sees those
+//!   blocks as held, so it slows down to the encoding and to the storage.
+//! - A chunk the output cannot go on without, and a page on its way to its
+//!   cutter: both are counted without asking.
+//! - A decompressed page the cache does not hold, which could not be found
+//!   again: its cutter pins it as it arrives.
+//!
+//! An output row group is *in flight* from when the read has sent it on in
+//! every column until its last column chunks are stored. A row group in
+//! flight is being encoded or stored, which gives its memory back without
+//! anything more from the read.
 //!
 //! Pins are dropped on any thread, so the count is shared between
 //! threads. Giving memory back wakes the compaction worker, where the
-//! compacter may be waiting for room.
+//! compacter may be waiting for room, and which wakes the cutters that
+//! were refused.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,6 +125,15 @@ impl MemoryBudget {
         let block = BlockBudget::find_block_of(bytes);
         self.blocks
             .pin_block(block.expect("what a compaction holds of a page lies in the pool"))
+    }
+
+    /// Pin the block of the pool that `bytes` lie in if it is pinned
+    /// already, or if the limit has room for one more block. `None` if it
+    /// has not.
+    pub(super) fn try_pin_block_of(&self, bytes: &[u8]) -> Option<BlockPin> {
+        let block = BlockBudget::find_block_of(bytes);
+        self.blocks
+            .try_pin_block(block.expect("what a compaction holds of a page lies in the pool"))
     }
 
     /// Whether `bytes` more can be held without passing the limit.

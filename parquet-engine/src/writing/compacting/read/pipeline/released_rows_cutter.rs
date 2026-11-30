@@ -1,5 +1,5 @@
 //! Cuts the released rows of a read out of its decompressed pages, for the
-//! decoders.
+//! decoders, once the memory budget has room for them.
 //!
 //! A scan cuts each row group into ranges of a fixed number of rows as its
 //! pages arrive. A compaction knows which rows of each input row group its
@@ -8,16 +8,42 @@
 //! compacter has released (see [`GatedReads`]): from where the last range
 //! ended to where the released rows end.
 //!
-//! Between two releases of a read, the cutter does not hold the pages that
-//! still have rows to cut. When many files are merged together the next
-//! release of a read is long in coming, and the pages held for all of them
-//! would be most of what the compaction holds. The cutter keeps the key
-//! under which the decompressed cache holds each page, and takes the page
-//! back from the cache when rows of it are released. So the cache decides
-//! what happens to the pages in between: it keeps them while nothing else
-//! needs their memory, and evicts them when something does. A page the
-//! cache evicted is asked for again from the fetchers, by the stretch of
-//! its chunk it lies in, and arrives here like any page.
+//! # Asking for room
+//!
+//! A cut is where a read's memory starts to be held: its ranges carry
+//! their pages to the decoder, and the decoded values of a string column
+//! go on pointing into them. So the cutter asks the memory budget before
+//! it cuts, for exactly what the cut will hold:
+//!
+//! - every block of the pool that a page of the rows lies in and that the
+//!   compaction does not pin yet, whole: a block is held for as long as
+//!   anything in it is;
+//! - the most the rows' decoded values can own, which the compacter gives
+//!   back when they arrive: by then the budget counts the blocks they lie
+//!   in.
+//!
+//! It gets all of that or none of it. Without room nothing stays pinned or
+//! counted, the rows stay uncut, and the cutter looks again when memory
+//! was given back. Rows the compacter has marked as required are cut
+//! whatever the budget says: the output cannot go on without them.
+//!
+//! # Pages that wait
+//!
+//! Between two cuts of a read, the cutter does not hold its pages. When
+//! many files are merged together the next release of a read is long in
+//! coming, and the pages held for all of them would be most of what the
+//! compaction holds. The cutter keeps the key under which the decompressed
+//! cache holds each page, and takes the page back from the cache when rows
+//! of it are cut. So the cache decides what happens to the pages in
+//! between: it keeps them while nothing else needs their memory, and
+//! evicts them when something does. A page the cache evicted is asked for
+//! again from the fetchers, by the stretch of its chunk it lies in, and
+//! arrives here like any page.
+//!
+//! A page that arrives is treated the same: the cutter keeps its key and
+//! pins it only to cut rows of it. A page the cache does not hold could
+//! not be found again, so it is pinned as it arrives, whatever the budget
+//! says.
 //!
 //! A dictionary of strings is places in the bytes of its page, and a read
 //! needs it for as long as it has rows to cut. The cutter keeps those
@@ -46,11 +72,13 @@ use dispatch::memory::memory_ctx;
 use dispatch::{BuildContext, Built, BuiltUnary, Sender, Unary, UnaryFactory};
 use dispatch::{OperatorIO, SharedWorkQueueSender, UnaryResult, WorkStatus};
 
+use super::counted_page_bytes::CountedPageBytes;
 use super::gated_reads::GatedReads;
-use super::page_memory_counter::CountedPageBytes;
 use crate::reading::CollectedPages;
 use crate::types::metadata::{QueryRowGroupMetadata, ReadKey, RowSelection};
+use crate::types::page::{DataPage, DecompressedPageType};
 use crate::writing::compacting::memory_budget::MemoryBudget;
+use crate::writing::compacting::read::decoded_size::DecodedSize;
 use crate::{DecodeRange, DecompressedPage, ParquetTable, WorkerAllocator};
 
 /// A column read whose pages have started to arrive and that has rows
@@ -59,6 +87,19 @@ struct OpenColumnRead {
     read_key: ReadKey,
     /// Every row of the read's row group before this one was cut.
     cut_rows_end: u32,
+    /// What the decoded values of the read's column own.
+    decoded_size: DecodedSize,
+}
+
+/// What came of pinning the pages of the rows a cutter is about to cut.
+enum PagePins {
+    /// Every page is pinned, and the budget counts what the cut holds.
+    Pinned,
+    /// The budget had no room. Nothing is pinned or counted.
+    NoRoom,
+    /// The cache holds a page no more, and the page was asked for again.
+    /// Nothing is pinned or counted.
+    AskedForAgain,
 }
 
 /// Builds the [`ReleasedRowsCutter`] of one worker.
@@ -119,8 +160,8 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
     }
 }
 
-/// Cuts a range of rows for the decoders once the rows are released and
-/// their pages have arrived.
+/// Cuts a range of rows for the decoders once the rows are released, their
+/// pages have arrived, and the memory budget has room for them.
 ///
 /// Every worker has one, for the reads that worker fetched.
 pub(crate) struct ReleasedRowsCutter {
@@ -159,6 +200,30 @@ impl ReleasedRowsCutter {
         }
     }
 
+    /// Take over the count of `page`, which arrived from the decompressor:
+    /// its decompressed size was counted as on its way here, and is not
+    /// from here on. A page the decompressed cache does not hold is pinned
+    /// now, whatever the memory budget says: it could not be found again.
+    ///
+    /// Returns the page's buffers. While the caller holds them the cache
+    /// keeps the page, so the cut that follows finds it there.
+    fn count_arrived_page(&self, page: &mut DecompressedPage) -> Vec<Bytes> {
+        let is_in_cache = page.cache_key.is_some();
+        let (DecompressedPageType::Dict { data, .. }
+        | DecompressedPageType::Data(DataPage { data, .. })) = &mut page.data
+        else {
+            return Vec::new();
+        };
+        for buffer in data.iter_mut().filter(|buffer| !buffer.is_empty()) {
+            self.memory_budget.subtract(buffer.len());
+            if !is_in_cache {
+                let pin = self.memory_budget.pin_block_of(buffer);
+                *buffer = CountedPageBytes::wrap(std::mem::take(buffer), pin);
+            }
+        }
+        data.clone()
+    }
+
     /// The rows of `read` to cut now: from where its last range ended to
     /// where its released rows end. While the pages of those rows are
     /// still arriving, it is as many whole ranges of them (see
@@ -181,44 +246,79 @@ impl ReleasedRowsCutter {
         cut_rows_end..cut_rows_end + ready_ranges * range_rows
     }
 
-    /// Pin the pages of `read` that were unpinned after its last cut: take
-    /// them back from the decompressed cache, with the blocks they lie in
-    /// counted in the memory budget while something holds them. Returns
-    /// whether every page is pinned.
+    /// Pin the pages of the rows `rows` of `read`, which are cut next: take
+    /// them from the decompressed cache, with the blocks they lie in
+    /// counted in the memory budget for as long as something holds them,
+    /// and count the most the rows' decoded values can own.
     ///
-    /// A page the cache holds no more is asked for again, and arrives like
-    /// any page: its decompressed size is counted as held from here on.
-    fn pin_pages_of(&mut self, read: usize) -> UnaryResult<bool> {
-        let read_key = self.open_column_reads[&read].read_key;
-        let pages = self.collected_pages.pages_of(read_key);
+    /// Unless the rows are required, the budget is asked for all of that
+    /// first, and gives all of it or none (see the module). A page the
+    /// cache holds no more is asked for again, and arrives like any page:
+    /// its compressed size is counted as held from here on, as a chunk's
+    /// is when it is requested. Whenever a page is missing, for want of
+    /// room or of its bytes, nothing stays pinned or counted.
+    fn pin_pages_of(&mut self, read: usize, rows: &Range<u32>) -> UnaryResult<PagePins> {
+        let open_read = &self.open_column_reads[&read];
+        let decoded_bytes = open_read.decoded_size.count_bytes_of_rows(rows);
+        let is_required = self.gated_reads.is_row_required(read, rows.start);
         let memory_budget = &self.memory_budget;
-        let is_every_page_pinned = pages.take_back_page_bytes(|cache_key| {
+        if is_required {
+            memory_budget.add(decoded_bytes);
+        } else {
+            self.gated_reads.record_cutter_asking_for_room();
+            if !memory_budget.try_add(decoded_bytes) {
+                return Ok(PagePins::NoRoom);
+            }
+        }
+        let pages = self.collected_pages.pages_of(open_read.read_key);
+        // A page that has just arrived is taken from the cache like the
+        // others, so that every page is pinned in one way.
+        pages.unpin_pages_of_sent_rows();
+        let mut has_room = true;
+        let is_every_page_pinned = pages.take_back_page_bytes(rows, |cache_key| {
+            if !has_room {
+                return None;
+            }
             let page = memory_ctx().page_caches().decompressed.get(cache_key)?;
-            let count_buffer = |buffer: Bytes| match buffer.is_empty() {
-                true => buffer,
-                false => {
-                    let pin = memory_budget.pin_block_of(&buffer);
-                    CountedPageBytes::wrap(buffer, pin)
+            let mut counted_buffers = Vec::with_capacity(page.data.len());
+            for buffer in page.data {
+                if buffer.is_empty() {
+                    counted_buffers.push(buffer);
+                    continue;
                 }
-            };
-            Some(page.data.into_iter().map(count_buffer).collect())
+                let pin = match is_required {
+                    true => Some(memory_budget.pin_block_of(&buffer)),
+                    false => memory_budget.try_pin_block_of(&buffer),
+                };
+                let Some(pin) = pin else {
+                    has_room = false;
+                    return None;
+                };
+                counted_buffers.push(CountedPageBytes::wrap(buffer, pin));
+            }
+            Some(counted_buffers)
         });
         if is_every_page_pinned {
-            return Ok(true);
+            return Ok(PagePins::Pinned);
+        }
+        pages.unpin_pages_of_sent_rows();
+        memory_budget.subtract(decoded_bytes);
+        if !has_room {
+            return Ok(PagePins::NoRoom);
         }
         let (row_group, column) = self.gated_reads.find_row_group_and_column(read);
-        for page_stretch in pages.list_stretches_to_ask_for(self.worker) {
-            self.memory_budget.add(page_stretch.decompressed_bytes);
+        for page_stretch in pages.list_stretches_to_ask_for(rows, self.worker) {
+            self.memory_budget.add(page_stretch.len);
             let selection = RowSelection::PageStretch(Arc::new(page_stretch));
             let page_request =
                 QueryRowGroupMetadata::new_of_column(&self.table, row_group, column, selection);
             self.page_request_sender.send(page_request)?;
         }
-        Ok(false)
+        Ok(PagePins::AskedForAgain)
     }
 
     /// Cut `rows` of `read`, whose pages are pinned, into ranges and send
-    /// them to the decoders.
+    /// them to the decoders. The compacter is told how far the read is cut.
     ///
     /// A page whose last row is cut is dropped from the decompressed
     /// cache, and its chunk's bytes up to its end from the compressed
@@ -239,6 +339,7 @@ impl ReleasedRowsCutter {
             sender.send(pages.cut_rows(range, Some(&mut finished_pages)))?;
         }
         open_read.cut_rows_end = rows.end;
+        self.gated_reads.record_rows_cut(read, rows.end);
         let page_caches = memory_ctx().page_caches();
         for (column, cache_key) in &finished_pages {
             page_caches.decompressed.drop_entry(cache_key);
@@ -265,43 +366,46 @@ impl ReleasedRowsCutter {
     }
 
     /// Cut the rows of `read`, an open read, that are released and whose
-    /// pages have arrived, and send them to the decoders. Returns whether
-    /// any range was cut.
+    /// pages have arrived, and send them to the decoders, if the memory
+    /// budget has room for them or they are required. Returns whether any
+    /// range was cut.
     ///
-    /// The read's pages are pinned for the cut. Nothing is cut while a
-    /// page that the cache holds no more is on its way again. A read that
-    /// is cut through is closed, and one whose every released row is cut
-    /// has its pages unpinned until more rows are released.
+    /// The read's pages are pinned for the cut, and only the ranges cut of
+    /// them hold them once it is done. Nothing is cut while a page that
+    /// the cache holds no more is on its way again. A read that is cut
+    /// through is closed.
     fn cut_released_rows(
         &mut self,
         read: usize,
         sender: &mut dyn Sender<DecodeRange>,
     ) -> UnaryResult<bool> {
         let rows = self.find_rows_to_cut(read);
-        if rows.is_empty() || !self.pin_pages_of(read)? {
+        if rows.is_empty() {
             return Ok(false);
         }
+        let PagePins::Pinned = self.pin_pages_of(read, &rows)? else {
+            return Ok(false);
+        };
         self.send_ranges_of(read, rows.clone(), sender)?;
         let pages = self
             .collected_pages
             .pages_of(self.open_column_reads[&read].read_key);
         if rows.end == pages.metadata().num_rows() as u32 {
             self.close_read(read);
-        } else if rows.end == self.gated_reads.find_released_rows_end(read) {
+        } else {
             pages.unpin_pages_of_sent_rows();
         }
         Ok(true)
     }
 
-    /// If the compacter has released rows since the cutter last looked at
-    /// its reads, cut the released rows of each of them. Returns whether
-    /// any range was cut.
+    /// If the compacter has released or required rows, or memory was given
+    /// back, since the cutter last looked at its reads, cut what can be cut
+    /// of each of them. Returns whether any range was cut.
     ///
-    /// The compacter wakes the waiting workers after it releases rows,
-    /// which takes their registrations away. So a cutter whose worker is
-    /// still registered has nothing new to find. One that is not registers
-    /// again before it looks, so that a release it does not see yet wakes
-    /// it.
+    /// The compacter wakes the waiting workers then, which takes their
+    /// registrations away. So a cutter whose worker is still registered
+    /// has nothing new to find. One that is not registers again before it
+    /// looks, so that a change it does not see yet wakes it.
     fn cut_newly_released_rows(
         &mut self,
         sender: &mut dyn Sender<DecodeRange>,
@@ -322,39 +426,54 @@ impl ReleasedRowsCutter {
 
 impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
     /// Take a page that was decompressed, and cut the rows it makes ready
-    /// if they are released.
+    /// if they are released and the memory budget has room for them. A
+    /// page that is not cut of now is not held: the cache keeps it.
     ///
-    /// While the worker is registered as waiting, no row was released
+    /// While the worker is registered as waiting, nothing has changed
     /// since the cutter last looked at its reads, so only the read of this
     /// page can have rows to cut. Otherwise the cutter registers and looks
     /// at every read: the compacter may have released rows of any of them.
     fn consume(
         &mut self,
-        page: DecompressedPage,
+        mut page: DecompressedPage,
         sender: &mut dyn Sender<DecodeRange>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let read = self
             .gated_reads
             .find_read_index(&page.query_row_group_metadata);
+        let arrived_buffers = self.count_arrived_page(&mut page);
         let Some(read_key) = self.collected_pages.collect_page(page)? else {
             return Ok(());
         };
-        self.open_column_reads
-            .entry(read)
-            .or_insert(OpenColumnRead {
+        if !self.open_column_reads.contains_key(&read) {
+            let metadata = self.collected_pages.pages_of(read_key).metadata();
+            let column = read_key
+                .column
+                .expect("every read of a compaction names its column");
+            let field = &metadata.get_metadata().schema.fields()[column];
+            let open_read = OpenColumnRead {
                 read_key,
                 cut_rows_end: 0,
-            });
+                decoded_size: DecodedSize::compute_for_field(field)?,
+            };
+            self.open_column_reads.insert(read, open_read);
+        }
         if self.gated_reads.waiting_cutters.is_registered(self.worker) {
             self.cut_released_rows(read, sender)?;
         } else {
             self.cut_newly_released_rows(sender)?;
         }
+        if self.open_column_reads.contains_key(&read) {
+            self.collected_pages
+                .pages_of(read_key)
+                .unpin_pages_of_sent_rows();
+        }
+        drop(arrived_buffers);
         Ok(())
     }
 
-    /// Cut the rows that have been released since.
+    /// Cut the rows that can be cut since the cutter last looked.
     fn run(
         &mut self,
         sender: &mut dyn Sender<DecodeRange>,

@@ -9,16 +9,25 @@
 //! to cut them. Every worker has one of each, for what reached that
 //! worker.
 //!
-//! The compacter lets a read's rows through by releasing them
-//! ([`GatedReads::release_rows_before`]): every row before the released one
-//! may be decompressed and decoded. The released row of each read is one
-//! number here, which only the compacter writes and every gate and cutter
-//! reads.
+//! Each read has three marks here, each one number:
+//!
+//! - Its *released* rows ([`GatedReads::release_rows_before`]): every row
+//!   before the mark may be decompressed, and cut for the decoders once
+//!   the memory budget has room for it. Only the compacter writes it.
+//! - Its *required* rows ([`GatedReads::require_rows_before`]): the output
+//!   cannot go on without the rows before the mark, so they are cut
+//!   whatever the budget says. Only the compacter writes it.
+//! - Its *cut* rows ([`GatedReads::record_rows_cut`]): every row before
+//!   the mark was cut for the decoders. Only the read's cutter writes it.
+//!   The compacter releases more rows of a read only once the rows it
+//!   released before are cut, so that pages are not decompressed further
+//!   ahead than the budget lets them be used.
 //!
 //! A gate or cutter that holds something registers its worker as waiting
-//! before it looks at the released rows (see [`WaitingWorkers`]). After
-//! releasing rows, the compacter wakes the waiting workers, and they look
-//! again at what they hold.
+//! before it looks at the marks (see [`WaitingWorkers`]). After it moves
+//! them, the compacter wakes the waiting workers, and they look again at
+//! what they hold. A cutter that the budget refused is woken the same way
+//! once memory was given back.
 //!
 //! The `DecompressGate`s report back how many compressed bytes they have
 //! let through.
@@ -54,13 +63,16 @@ pub(crate) struct GatedReads {
     /// released. Only the compacter writes it.
     released_rows_end: Vec<AtomicU32>,
     /// For each read, the row of its row group before which the output
-    /// cannot go on without every row: their pages are decompressed
+    /// cannot go on without every row: they are cut for the decoders
     /// whatever the memory budget says. Only the compacter writes it.
     required_rows_end: Vec<AtomicU32>,
-    /// Whether a `DecompressGate` may hold a released page that the memory
-    /// budget had no room for. The compacter wakes the gates when memory
-    /// was given back since.
-    has_page_waiting_for_room: AtomicBool,
+    /// For each read, the row of its row group before which every row was
+    /// cut for the decoders. Only the read's cutter writes it.
+    cut_rows_end: Vec<AtomicU32>,
+    /// Whether a `ReleasedRowsCutter` may hold released rows that the
+    /// memory budget had no room for. The compacter wakes the cutters when
+    /// memory was given back since.
+    has_cutter_waiting_for_room: AtomicBool,
     /// The workers whose `DecompressGate` has a page waiting that is not
     /// released.
     pub(crate) waiting_decompress_gates: WaitingWorkers,
@@ -97,7 +109,10 @@ impl GatedReads {
             required_rows_end: (0..row_group_count * column_count)
                 .map(|_| AtomicU32::new(0))
                 .collect(),
-            has_page_waiting_for_room: AtomicBool::new(false),
+            cut_rows_end: (0..row_group_count * column_count)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            has_cutter_waiting_for_room: AtomicBool::new(false),
             waiting_decompress_gates: WaitingWorkers::new(worker_count),
             waiting_cutters: WaitingWorkers::new(worker_count),
             let_through_compressed_bytes: AtomicUsize::new(0),
@@ -125,17 +140,17 @@ impl GatedReads {
         self.index_read(read_key.row_group_index, column)
     }
 
-    /// Let every row of `read` before `rows_end` be decompressed and
-    /// decoded, now or once its pages have been fetched. The gates and
-    /// cutters that hold some of those rows only look again once their
-    /// workers are woken.
+    /// Let every row of `read` before `rows_end` be decompressed, now or
+    /// once its pages have been fetched, and cut for the decoders once the
+    /// memory budget has room. The gates and cutters that hold some of
+    /// those rows only look again once their workers are woken.
     pub(crate) fn release_rows_before(&self, read: usize, rows_end: u32) {
         self.released_rows_end[read].store(rows_end, Ordering::SeqCst);
     }
 
-    /// Let the pages of every row of `read` before `rows_end` be
-    /// decompressed whatever the memory budget says: the output cannot go
-    /// on without those rows. Returns whether that is news.
+    /// Have every row of `read` before `rows_end` cut for the decoders
+    /// whatever the memory budget says: the output cannot go on without
+    /// those rows. Returns whether that is news.
     pub(crate) fn require_rows_before(&self, read: usize, rows_end: u32) -> bool {
         self.required_rows_end[read].fetch_max(rows_end, Ordering::SeqCst) < rows_end
     }
@@ -145,17 +160,30 @@ impl GatedReads {
         row < self.required_rows_end[read].load(Ordering::SeqCst)
     }
 
-    /// Record that a gate is about to ask the memory budget for room for a
-    /// released page, and will hold the page if there is none. It is
-    /// recorded before the gate asks, so that memory given back right
-    /// after the budget refused is not missed.
-    pub(crate) fn record_page_asking_for_room(&self) {
-        self.has_page_waiting_for_room.store(true, Ordering::SeqCst);
+    /// Record that every row of `read` before `rows_end` was cut for the
+    /// decoders.
+    pub(crate) fn record_rows_cut(&self, read: usize, rows_end: u32) {
+        self.cut_rows_end[read].store(rows_end, Ordering::SeqCst);
     }
 
-    /// Whether a gate has asked for room since this was last called.
-    pub(crate) fn take_page_waiting_for_room(&self) -> bool {
-        self.has_page_waiting_for_room.swap(false, Ordering::SeqCst)
+    /// The row of `read` before which every row was cut for the decoders.
+    pub(crate) fn find_cut_rows_end(&self, read: usize) -> u32 {
+        self.cut_rows_end[read].load(Ordering::SeqCst)
+    }
+
+    /// Record that a cutter is about to ask the memory budget for room for
+    /// released rows, and will keep them uncut if there is none. It is
+    /// recorded before the cutter asks, so that memory given back right
+    /// after the budget refused is not missed.
+    pub(crate) fn record_cutter_asking_for_room(&self) {
+        self.has_cutter_waiting_for_room
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a cutter has asked for room since this was last called.
+    pub(crate) fn take_cutter_waiting_for_room(&self) -> bool {
+        self.has_cutter_waiting_for_room
+            .swap(false, Ordering::SeqCst)
     }
 
     /// The most rows of `read` that are cut into one range for the

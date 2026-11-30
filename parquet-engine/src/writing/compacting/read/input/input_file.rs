@@ -3,7 +3,10 @@
 //! An [`InputFile`] is what the compaction read gets a file's rows from. It
 //! is told which columns of which row groups to fetch
 //! ([`FileRowGroup::request_column`]) and which rows of a column to decode
-//! ([`InputFile::start_decoding_rows`]). It keeps the decoded values that
+//! ([`InputFile::start_decoding_rows`]), which it does for a read only
+//! once the rows it released before are cut for the decoders: pages are
+//! then not decompressed further ahead than the memory budget lets them
+//! be used. It keeps the decoded values that
 //! come back ([`FileRowGroup::store_decoded_values`]) and hands them out
 //! ([`InputFile::take_input_values`]).
 //!
@@ -21,7 +24,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use arrow_array::Array;
-use arrow_schema::{DataType, Field};
+use arrow_schema::DataType;
 use dispatch::Projection;
 
 use super::decoded_values::DecodedValues;
@@ -30,6 +33,7 @@ use crate::ParquetTable;
 use crate::reading::DECODE_RANGE_ROWS;
 use crate::types::leaves::projected_leaves;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+use crate::writing::compacting::read::decoded_size::DecodedSize;
 use crate::writing::compacting::read::output::InputValues;
 use crate::writing::compacting::read::pipeline::gated_reads::SORT_KEY_RANGE_ROWS;
 use crate::writing::compacting::read::row_order::key_merge::{RowGroupKeyBounds, SortKeyBounds};
@@ -47,76 +51,14 @@ const LEAST_ROWS_RELEASED: u32 = 1024;
 /// output of more is decided: as many as a scan decodes in one go.
 const MOST_ROWS_RELEASED_AHEAD: u32 = DECODE_RANGE_ROWS;
 
-/// What the decoded values of a column own, as its type says.
-///
-/// A string or binary value is decoded as a 16-byte view into its page or
-/// its dictionary, so its text is not the values' own: the pages are
-/// counted apart.
-#[derive(Default, Clone, Copy)]
-struct DecodedSize {
-    /// The bytes the values of one row own, bitmaps apart: the view of each
-    /// string or binary leaf, and the width of each fixed-width leaf.
-    bytes_per_row: usize,
-    /// How many bitmaps of one bit per row the values own at most: the
-    /// values of each boolean leaf and the validity of each nullable
-    /// field. The decoder leaves the validity out of values that hold no
-    /// null, which is only known once they are decoded.
-    bitmap_count: usize,
-}
-
-impl DecodedSize {
-    /// What the decoded values of `field` own. A struct owns what its
-    /// children do.
-    fn compute_for_field(field: &Field) -> WriteResult<Self> {
-        let mut size = match field.data_type() {
-            DataType::Struct(children) => {
-                let mut size = Self::default();
-                for child in children {
-                    let child_size = Self::compute_for_field(child)?;
-                    size.bytes_per_row += child_size.bytes_per_row;
-                    size.bitmap_count += child_size.bitmap_count;
-                }
-                size
-            }
-            DataType::Boolean => Self {
-                bytes_per_row: 0,
-                bitmap_count: 1,
-            },
-            DataType::Utf8View
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::BinaryView
-            | DataType::Binary
-            | DataType::LargeBinary => Self {
-                bytes_per_row: size_of::<u128>(),
-                bitmap_count: 0,
-            },
-            data_type => Self {
-                bytes_per_row: data_type
-                    .primitive_width()
-                    .ok_or_else(|| WriteError::CompactionOfUndecodedType(data_type.clone()))?,
-                bitmap_count: 0,
-            },
-        };
-        size.bitmap_count += field.is_nullable() as usize;
-        Ok(size)
-    }
-
-    /// The most bytes the decoded values of `row_count` rows own.
-    fn count_bytes(&self, row_count: usize) -> usize {
-        row_count * self.bytes_per_row + self.bitmap_count * row_count.div_ceil(8)
-    }
-}
-
 /// The read of one column of one input row group.
 pub(crate) struct ColumnRead {
     /// The size of the column's chunk in the file, from the footer. A
     /// request for the column fetches exactly this many bytes.
     pub(crate) compressed_bytes: usize,
-    /// The size of the chunk's pages once decompressed, per row, from the
-    /// footer.
-    decompressed_bytes_per_row: usize,
-    /// What the column's decoded values own.
+    /// What the column's decoded values own. The read's cutter counts
+    /// that for the rows it cuts, and it is given back as they arrive
+    /// decoded.
     decoded_size: DecodedSize,
     /// How many rows the row group holds.
     row_count: u32,
@@ -131,11 +73,6 @@ pub(crate) struct ColumnRead {
     /// Every row before this one was released to be decompressed and
     /// decoded.
     released_rows_end: u32,
-    /// How many released rows have not arrived decoded yet.
-    awaited_row_count: u32,
-    /// How many bytes the memory budget counts for those rows: the most
-    /// their decoded values can own.
-    awaited_rows_counted_bytes: usize,
     /// Every row before this one has arrived decoded.
     decoded_rows_end: u32,
     /// The decoded values that still hold rows to send on, by their first
@@ -146,7 +83,7 @@ pub(crate) struct ColumnRead {
 impl ColumnRead {
     /// The read of table column `column` of the row group at `row_group` in
     /// the list of row groups of `table`, with nothing requested yet. The
-    /// chunk's sizes are the footer's, summed over the column's leaves.
+    /// chunk's size is the footer's, summed over the column's leaves.
     /// The decoded size is that of the column's type in this row group.
     /// `is_sort_column` says whether the files are sorted by the column.
     fn new(
@@ -158,25 +95,19 @@ impl ColumnRead {
         let row_group = QueryRowGroupMetadata::new(table, row_group, RowSelection::All);
         let fields = row_group.get_metadata().schema.fields();
         let mut compressed_bytes = 0;
-        let mut decompressed_bytes = 0;
         for leaf in projected_leaves(fields, &row_group, &Projection::columns([column])) {
             let chunk = &row_group.columns()[leaf];
             if !chunk.absent {
                 compressed_bytes += chunk.total_compressed_size as usize;
-                decompressed_bytes += chunk.total_uncompressed_size as usize;
             }
         }
-        let row_count = row_group.num_rows() as usize;
         Ok(Self {
             compressed_bytes,
-            decompressed_bytes_per_row: decompressed_bytes.div_ceil(row_count.max(1)),
             decoded_size: DecodedSize::compute_for_field(&fields[column])?,
-            row_count: row_count as u32,
+            row_count: row_group.num_rows() as u32,
             is_sort_column,
             is_requested: false,
             released_rows_end: 0,
-            awaited_row_count: 0,
-            awaited_rows_counted_bytes: 0,
             decoded_rows_end: 0,
             unsent_values: BTreeMap::new(),
         })
@@ -203,14 +134,6 @@ impl ColumnRead {
         }
         let least_rows_end = (self.released_rows_end + LEAST_ROWS_RELEASED).min(ordered_rows_end);
         rows_end.max(least_rows_end)
-    }
-
-    /// Estimate how many bytes `row_count` more rows will hold once they
-    /// are released: their decompressed pages, from the chunk's average
-    /// size per row, and the most their decoded values can own.
-    fn estimate_bytes_of_released_rows(&self, row_count: u32) -> usize {
-        let row_count = row_count as usize;
-        row_count * self.decompressed_bytes_per_row + self.decoded_size.count_bytes(row_count)
     }
 
     /// Keep `values`, decoded values of the column that arrived, whose
@@ -283,35 +206,29 @@ impl FileRowGroup {
         true
     }
 
-    /// Estimate how many more bytes will be held if every row of table
-    /// column `column` before `rows_end` is decoded: the chunk if it was
-    /// not requested yet, compressed, and the rows not released yet, as
-    /// decompressed pages and as decoded values.
-    ///
-    /// Only the pages are an estimate, from the chunk's average
-    /// decompressed size per row: the sizes of its pages are not known
-    /// before it is fetched. `ordered_rows_end` is the end of the rows
-    /// whose place in the output is decided (see
-    /// [`ColumnRead::find_released_rows_end_for`]).
-    fn estimate_bytes_to_decode(
-        &self,
-        column: usize,
-        rows_end: u32,
-        ordered_rows_end: u32,
-    ) -> usize {
+    /// How many bytes a release of rows of table column `column` would
+    /// have requested of its file: the size of the column's chunk, if it
+    /// was not requested yet.
+    fn count_unrequested_bytes(&self, column: usize) -> usize {
         let read = &self.columns[column];
-        let unrequested_bytes = match read.is_requested {
+        match read.is_requested {
             true => 0,
             false => read.compressed_bytes,
-        };
-        let new_rows =
-            read.find_released_rows_end_for(rows_end, ordered_rows_end) - read.released_rows_end;
-        unrequested_bytes + read.estimate_bytes_of_released_rows(new_rows)
+        }
+    }
+
+    /// Whether every released row of table column `column` was cut for the
+    /// decoders. More rows of a read are released only then: a read whose
+    /// cutter waits for room would otherwise have page after page
+    /// decompressed behind the rows that wait.
+    fn is_cut_through(&self, column: usize, requests: &ReadRequests) -> bool {
+        let read = requests.gated_reads.index_read(self.table_index, column);
+        requests.gated_reads.find_cut_rows_end(read) >= self.columns[column].released_rows_end
     }
 
     /// Let every row of table column `column` before `rows_end` be
-    /// decompressed and decoded, requesting the column's chunk first if it
-    /// was not requested.
+    /// decompressed, and cut for the decoders once the memory budget has
+    /// room, requesting the column's chunk first if it was not requested.
     ///
     /// The rows asked for are released, and no fewer than
     /// [`LEAST_ROWS_RELEASED`] unless that reaches past `ordered_rows_end`,
@@ -321,9 +238,7 @@ impl FileRowGroup {
     /// all: the output takes them next, and more rows decoded in one go
     /// cost less per row. Without that room, rows released beyond those
     /// asked for would only stay in memory, decoded, until the output
-    /// gets to them. The most the
-    /// decoded values of the released rows can own is counted as held
-    /// from here on.
+    /// gets to them.
     fn start_decoding_rows(
         &mut self,
         column: usize,
@@ -337,53 +252,35 @@ impl FileRowGroup {
         let ahead_rows_end = (read.released_rows_end + MOST_ROWS_RELEASED_AHEAD)
             .min(ordered_rows_end)
             .max(asked_rows_end);
-        let ahead_bytes =
-            read.estimate_bytes_of_released_rows(ahead_rows_end - read.released_rows_end);
-        let has_room_ahead = requests.memory_budget.has_room_ahead_for(ahead_bytes);
-        let released_rows_end = match has_room_ahead {
+        read.released_rows_end = match requests.memory_budget.has_room_ahead_for(0) {
             true => ahead_rows_end,
             false => asked_rows_end,
         };
-        let new_row_count = released_rows_end - read.released_rows_end;
-        let decoded_bytes = read.decoded_size.count_bytes(new_row_count as usize);
-        read.released_rows_end = released_rows_end;
-        read.awaited_row_count += new_row_count;
-        read.awaited_rows_counted_bytes += decoded_bytes;
-        requests.release_rows_before(self.table_index, column, released_rows_end, decoded_bytes);
+        requests.release_rows_before(self.table_index, column, read.released_rows_end);
     }
 
     /// Keep the decoded values of one of the row group's columns that came
-    /// back from the pipeline, until their rows are taken. The memory
-    /// budget counts the bytes they own from here on, in place of what it
-    /// counted for their rows when they were released. The two differ only
-    /// by the validity that values without a null do not hold.
+    /// back from the pipeline, until their rows are taken. What their
+    /// cutter counted for them in the memory budget, the most their type
+    /// lets them own, is given back: the budget counts the blocks they lie
+    /// in by now.
     pub(crate) fn store_decoded_values(
         &mut self,
         decoded: DecodedValues,
         requests: &mut ReadRequests,
     ) -> WriteResult<()> {
         let read = &mut self.columns[decoded.column];
-        let row_count = decoded.values.len() as u32;
-        if row_count > read.awaited_row_count {
+        let rows = decoded.first_row..decoded.first_row + decoded.values.len() as u32;
+        if rows.end > read.released_rows_end {
             return Err(WriteError::CompactionRowCountMismatch);
         }
-        let counted_bytes = match row_count == read.awaited_row_count {
-            true => read.awaited_rows_counted_bytes,
-            false => {
-                read.awaited_rows_counted_bytes * row_count as usize
-                    / read.awaited_row_count as usize
-            }
-        };
-        read.awaited_row_count -= row_count;
-        read.awaited_rows_counted_bytes -= counted_bytes;
-        // The values lie in blocks of their decoder's allocator, which the
-        // budget counts from here on in place of the size they were
-        // released at.
-        requests.memory_budget.subtract(counted_bytes);
+        requests
+            .memory_budget
+            .subtract(read.decoded_size.count_bytes_of_rows(&rows));
         let values = InputValues {
             values: decoded.values,
         };
-        read.store_values(decoded.first_row, values);
+        read.store_values(rows.start, values);
         Ok(())
     }
 }
@@ -506,35 +403,45 @@ impl InputFile {
         }
     }
 
-    /// Estimate how many more bytes will be held if every file row of
-    /// table column `column` before `rows_end` is decoded (see
-    /// [`FileRowGroup::estimate_bytes_to_decode`]). `ordered_rows_end` is
-    /// the file row right after the last whose place in the output is
-    /// decided, or `rows_end` for the rows of a sort column, which are
-    /// decoded to decide it.
-    pub(crate) fn estimate_bytes_to_decode(
-        &self,
-        column: usize,
-        rows_end: u64,
-        ordered_rows_end: u64,
-    ) -> usize {
+    /// The file's row groups that hold the file rows of table column
+    /// `column` before `rows_end` that are not released yet. None if every
+    /// such row is released.
+    fn find_row_groups_to_release(&self, column: usize, rows_end: u64) -> &[FileRowGroup] {
         let released_rows_end = self.find_released_rows_end(column);
         if rows_end <= released_rows_end {
-            return 0;
+            return &[];
         }
-        self.row_groups[self.find_row_groups_of_rows(&(released_rows_end..rows_end))]
-            .iter()
-            .map(|row_group| {
-                let rows_end = row_group.find_rows_end_within(rows_end);
-                let ordered_rows_end = row_group.find_rows_end_within(ordered_rows_end);
-                row_group.estimate_bytes_to_decode(column, rows_end, ordered_rows_end)
-            })
+        &self.row_groups[self.find_row_groups_of_rows(&(released_rows_end..rows_end))]
+    }
+
+    /// How many bytes releasing every file row of table column `column`
+    /// before `rows_end` would request of the file: the chunks of the
+    /// column that hold rows not released yet and were not requested.
+    pub(crate) fn count_unrequested_bytes(&self, column: usize, rows_end: u64) -> usize {
+        let row_groups = self.find_row_groups_to_release(column, rows_end).iter();
+        row_groups
+            .map(|row_group| row_group.count_unrequested_bytes(column))
             .sum()
     }
 
+    /// Whether the file rows of table column `column` before `rows_end`
+    /// that are not released yet may be released now: every row released
+    /// of their reads before was cut for the decoders (see
+    /// [`FileRowGroup::is_cut_through`]).
+    pub(crate) fn is_ready_to_release_rows(
+        &self,
+        column: usize,
+        rows_end: u64,
+        requests: &ReadRequests,
+    ) -> bool {
+        let mut row_groups = self.find_row_groups_to_release(column, rows_end).iter();
+        row_groups.all(|row_group| row_group.is_cut_through(column, requests))
+    }
+
     /// Let every file row of table column `column` before `rows_end` be
-    /// decompressed and decoded, requesting the chunks that hold them first
-    /// if they were not requested. Does nothing for rows that were released
+    /// decompressed, and cut for the decoders once the memory budget has
+    /// room, requesting the chunks that hold them first if they were not
+    /// requested. Does nothing for rows that were released
     /// before. Returns whether any row was released. `ordered_rows_end` is
     /// the file row right after the last whose place in the output is
     /// decided, or `rows_end` for the rows of a sort column, which are
@@ -561,13 +468,12 @@ impl InputFile {
 
     /// Mark the file rows `rows` of table column `column`, which must not
     /// be empty and are released, as rows the output cannot go on
-    /// without: their pages are decompressed whatever the memory budget
+    /// without: they are cut for the decoders whatever the memory budget
     /// says.
     ///
-    /// So are the pages of the rows that were released along with them:
-    /// the rows of a read are cut for the decoders up to where its
-    /// released rows end, in whole ranges, so the rows asked for are not
-    /// decoded while a page of a later released row waits.
+    /// So are the rows that were released along with them: the rows of a
+    /// read are cut up to where its released rows end, so the rows asked
+    /// for are not cut while a later released row waits for room.
     pub(crate) fn require_rows(
         &self,
         column: usize,

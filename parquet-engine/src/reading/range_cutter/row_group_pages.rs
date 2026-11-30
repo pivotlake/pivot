@@ -69,12 +69,16 @@ struct UnpinnedPage {
     first_row: u32,
     rows: u32,
     header: DataPageHeader,
-    /// How many bytes the page's buffers held.
-    decompressed_bytes: usize,
     cache_key: CacheKey,
     /// Whether the page was asked for again, after the decompressed cache
     /// was found to hold its bytes no more.
     is_asked_for_again: bool,
+}
+
+impl UnpinnedPage {
+    fn overlaps(&self, rows: &Range<u32>) -> bool {
+        self.first_row < rows.end && rows.start < self.first_row + self.rows
+    }
 }
 
 impl StoredPage {
@@ -183,8 +187,6 @@ struct ColumnPages {
     dictionary_page_key: Option<CacheKey>,
     /// The column's dictionary while the bytes of its page are unpinned.
     unpinned_dictionary: Option<UnpinnedDictionary>,
-    /// How many bytes the dictionary's page is, decompressed.
-    dictionary_page_bytes: usize,
     /// Whether a data page of the column is dictionary encoded. Such a
     /// column's ranges are not ready until its dictionary has arrived,
     /// whatever the footer says about a dictionary page.
@@ -250,7 +252,6 @@ impl RowGroupPages {
                 dictionary: None,
                 dictionary_page_key: None,
                 unpinned_dictionary: None,
-                dictionary_page_bytes: 0,
                 needs_dictionary: false,
                 pages: Vec::new(),
                 unpinned_pages: Vec::new(),
@@ -293,20 +294,18 @@ impl RowGroupPages {
     }
 
     /// Keeps the built dictionary of `column`, whose page's bytes the
-    /// decompressed cache holds under `cache_key` if it holds them, and
-    /// which are `page_bytes` bytes. A dictionary built of a page that was
-    /// asked for again takes the place of the unpinned one.
+    /// decompressed cache holds under `cache_key` if it holds them. A
+    /// dictionary built of a page that was asked for again takes the place
+    /// of the unpinned one.
     pub(crate) fn insert_dictionary(
         &mut self,
         column: usize,
         dictionary: SharedDictionary,
         cache_key: Option<CacheKey>,
-        page_bytes: usize,
     ) {
         let column = &mut self.columns[column];
         column.dictionary = Some(dictionary);
         column.dictionary_page_key = cache_key;
-        column.dictionary_page_bytes = page_bytes;
         column.unpinned_dictionary = None;
     }
 
@@ -498,7 +497,6 @@ impl RowGroupPages {
                     first_row: page.first_row,
                     rows: page.rows,
                     header: data_page.header.clone(),
-                    decompressed_bytes: data_page.data.iter().map(Bytes::len).sum(),
                     cache_key: cache_key.clone(),
                     is_asked_for_again: false,
                 });
@@ -507,14 +505,17 @@ impl RowGroupPages {
         }
     }
 
-    /// Takes back the bytes of the pages let go of. `find_bytes` gives the
-    /// bytes the decompressed cache holds under a key, or `None` if it
-    /// holds them no more. Returns whether every page is back. A page
-    /// whose bytes were not found stays let go of, until it is asked for
-    /// again (see [`list_stretches_to_ask_for`](Self::list_stretches_to_ask_for))
-    /// and arrives like any page. Once it is asked for, it is not looked
-    /// for in the cache again: its bytes are on their way, and the cache
-    /// may hold them before they have arrived.
+    /// Takes back the bytes of the pages let go of that hold a row of
+    /// `rows`, the rows to cut next: a range is cut of nothing else. The
+    /// surviving rows of an index selection are cut of every page.
+    /// `find_bytes` gives the bytes the decompressed cache holds under a
+    /// key, or `None` if it holds them no more. Returns whether every such
+    /// page is back. A page whose bytes were not found stays let go of,
+    /// until it is asked for again (see
+    /// [`list_stretches_to_ask_for`](Self::list_stretches_to_ask_for)) and
+    /// arrives like any page. Once it is asked for, it is not looked for in
+    /// the cache again: its bytes are on their way, and the cache may hold
+    /// them before they have arrived.
     ///
     /// An unpinned dictionary reads through the bytes of its page again.
     /// One whose bytes were not found, or were found cut into buffers at
@@ -522,8 +523,10 @@ impl RowGroupPages {
     /// the dictionary is built of it anew.
     pub(crate) fn take_back_page_bytes(
         &mut self,
+        rows: &Range<u32>,
         mut find_bytes: impl FnMut(&CacheKey) -> Option<Vec<Bytes>>,
     ) -> bool {
+        let takes_every_page = matches!(self.metadata.selection(), RowSelection::Indices(_));
         let mut is_every_page_back = true;
         for column in &mut self.columns {
             if let Some(unpinned) = &column.unpinned_dictionary {
@@ -547,6 +550,9 @@ impl RowGroupPages {
                 ..
             } = column;
             unpinned_pages.retain(|page| {
+                if !takes_every_page && !page.overlaps(rows) {
+                    return true;
+                }
                 if page.is_asked_for_again {
                     is_every_page_back = false;
                     return true;
@@ -572,13 +578,19 @@ impl RowGroupPages {
         is_every_page_back
     }
 
-    /// The pages let go of that were not asked for again, and the pages of
-    /// the dictionaries that are unpinned still, each as the
-    /// stretch of its chunk to ask for, with `worker` as the worker its
-    /// bytes are sent to. They count as asked for from here on. The caller
-    /// asks for them when [`take_back_page_bytes`](Self::take_back_page_bytes)
-    /// did not find their bytes.
-    pub(crate) fn list_stretches_to_ask_for(&mut self, worker: usize) -> Vec<PageStretch> {
+    /// The pages let go of that hold a row of `rows` and were not asked
+    /// for again, and the pages of the dictionaries that are unpinned
+    /// still, each as the stretch of its chunk to ask for, with `worker`
+    /// as the worker its bytes are sent to. They count as asked for from
+    /// here on. The caller asks for them when
+    /// [`take_back_page_bytes`](Self::take_back_page_bytes) did not find
+    /// their bytes for the same rows.
+    pub(crate) fn list_stretches_to_ask_for(
+        &mut self,
+        rows: &Range<u32>,
+        worker: usize,
+    ) -> Vec<PageStretch> {
+        let takes_every_page = matches!(self.metadata.selection(), RowSelection::Indices(_));
         let mut page_stretches = Vec::new();
         for (leaf, column) in self.columns.iter_mut().enumerate() {
             if let Some(unpinned) = &mut column.unpinned_dictionary
@@ -596,11 +608,13 @@ impl RowGroupPages {
                     first_page_idx: 0,
                     first_row: 0,
                     worker,
-                    decompressed_bytes: column.dictionary_page_bytes,
                 });
             }
-            let pages_to_ask_for = column.unpinned_pages.iter_mut();
-            for page in pages_to_ask_for.filter(|page| !page.is_asked_for_again) {
+            let pages_of_rows = column
+                .unpinned_pages
+                .iter_mut()
+                .filter(|page| takes_every_page || page.overlaps(rows));
+            for page in pages_of_rows.filter(|page| !page.is_asked_for_again) {
                 page.is_asked_for_again = true;
                 page_stretches.push(PageStretch {
                     leaf,
@@ -609,7 +623,6 @@ impl RowGroupPages {
                     first_page_idx: page.idx,
                     first_row: page.first_row,
                     worker,
-                    decompressed_bytes: page.decompressed_bytes,
                 });
             }
         }
@@ -694,12 +707,7 @@ mod tests {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 1_000));
         let file = pages.metadata().get_metadata().open_file.clone();
         let dictionary_page_key = CacheKey::new(file.clone(), 4, 3);
-        pages.insert_dictionary(
-            0,
-            Arc::new(PageBackedDictionary),
-            Some(dictionary_page_key),
-            3,
-        );
+        pages.insert_dictionary(0, Arc::new(PageBackedDictionary), Some(dictionary_page_key));
         let page = encoded_page(1_000, Encoding::RLE_DICTIONARY);
         pages.insert_page(0, 0, 0, 1_000, page, Some(CacheKey::new(file, 7, 9)));
         pages
@@ -710,7 +718,8 @@ mod tests {
         let mut pages = pages_of_one_cached_page_and_its_dictionary();
 
         pages.unpin_pages_of_sent_rows();
-        let is_every_page_back = pages.take_back_page_bytes(|_| Some(vec![Bytes::new()]));
+        let is_every_page_back =
+            pages.take_back_page_bytes(&(0..1_000), |_| Some(vec![Bytes::new()]));
         let range = pages.cut_range(0);
 
         assert!(is_every_page_back);
@@ -723,8 +732,8 @@ mod tests {
 
         pages.unpin_pages_of_sent_rows();
         let cut_in_two = || Some(vec![Bytes::new(), Bytes::new()]);
-        let is_every_page_back = pages.take_back_page_bytes(|_| cut_in_two());
-        let stretches = pages.list_stretches_to_ask_for(3);
+        let is_every_page_back = pages.take_back_page_bytes(&(0..1_000), |_| cut_in_two());
+        let stretches = pages.list_stretches_to_ask_for(&(0..1_000), 3);
 
         let asked_for_at: Vec<usize> = stretches.iter().map(|page| page.file_offset).collect();
         assert!(!is_every_page_back);
@@ -740,7 +749,6 @@ mod tests {
             0,
             Arc::new(CopiedDictionary),
             Some(dictionary_page_key.clone()),
-            3,
         );
         let page = encoded_page(40_000, Encoding::RLE_DICTIONARY);
         pages.insert_page(0, 0, 0, 40_000, page, None);
@@ -768,7 +776,8 @@ mod tests {
 
         pages.unpin_pages_of_sent_rows();
         let held_while_let_go = pages.held_pages(0);
-        let is_every_page_back = pages.take_back_page_bytes(|_| Some(Vec::new()));
+        let is_every_page_back =
+            pages.take_back_page_bytes(&(16_384..32_768), |_| Some(Vec::new()));
         let second = pages.cut_range(1);
 
         assert_eq!((held_while_let_go, is_every_page_back), (0, true));
@@ -781,9 +790,9 @@ mod tests {
         let mut pages = pages_of_one_cached_page();
         pages.unpin_pages_of_sent_rows();
 
-        let is_every_page_back = pages.take_back_page_bytes(|_| None);
-        let asked_for = pages.list_stretches_to_ask_for(3);
-        let asked_for_again = pages.list_stretches_to_ask_for(3);
+        let is_every_page_back = pages.take_back_page_bytes(&(0..40_000), |_| None);
+        let asked_for = pages.list_stretches_to_ask_for(&(0..40_000), 3);
+        let asked_for_again = pages.list_stretches_to_ask_for(&(0..40_000), 3);
 
         let [page_stretch] = asked_for.as_slice() else {
             panic!("one page is asked for");
@@ -812,23 +821,51 @@ mod tests {
     fn a_page_asked_for_again_is_not_taken_from_the_cache_before_it_arrives() {
         let mut pages = pages_of_one_cached_page();
         pages.unpin_pages_of_sent_rows();
-        pages.take_back_page_bytes(|_| None);
-        pages.list_stretches_to_ask_for(3);
+        pages.take_back_page_bytes(&(0..40_000), |_| None);
+        pages.list_stretches_to_ask_for(&(0..40_000), 3);
 
-        let is_every_page_back = pages.take_back_page_bytes(|_| Some(Vec::new()));
+        let is_every_page_back = pages.take_back_page_bytes(&(0..40_000), |_| Some(Vec::new()));
 
         assert!(!is_every_page_back);
         assert_eq!(pages.held_pages(0), 0);
     }
 
     #[test]
+    fn only_the_pages_of_the_rows_to_cut_are_taken_back() {
+        let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 40_000));
+        let file = pages.metadata().get_metadata().open_file.clone();
+        let first_page_key = CacheKey::new(file.clone(), 7, 9);
+        let second_page_key = CacheKey::new(file, 16, 9);
+        pages.insert_page(0, 0, 0, 20_000, data_page(20_000), Some(first_page_key));
+        pages.insert_page(
+            0,
+            1,
+            20_000,
+            20_000,
+            data_page(20_000),
+            Some(second_page_key),
+        );
+        pages.unpin_pages_of_sent_rows();
+        let mut looked_for_at = Vec::new();
+
+        let is_every_page_back = pages.take_back_page_bytes(&(0..16_384), |cache_key| {
+            looked_for_at.push(cache_key.offset);
+            Some(Vec::new())
+        });
+
+        assert!(is_every_page_back);
+        assert_eq!(looked_for_at, [7]);
+        assert_eq!(pages.held_pages(0), 1);
+    }
+
+    #[test]
     fn a_page_asked_for_again_is_cut_once_it_arrives() {
         let mut pages = pages_of_one_cached_page();
         pages.unpin_pages_of_sent_rows();
-        pages.take_back_page_bytes(|_| None);
+        pages.take_back_page_bytes(&(0..40_000), |_| None);
 
         pages.insert_page(0, 0, 0, 40_000, data_page(40_000), None);
-        let is_every_page_back = pages.take_back_page_bytes(|_| None);
+        let is_every_page_back = pages.take_back_page_bytes(&(0..40_000), |_| None);
         let range = pages.cut_range(0);
 
         assert!(is_every_page_back);
@@ -864,7 +901,7 @@ mod tests {
         pages.insert_page(1, 0, 0, 1_000, data_page(1_000), None);
 
         let before = pages.ready_ranges();
-        pages.insert_dictionary(0, Arc::new(CopiedDictionary), None, 3);
+        pages.insert_dictionary(0, Arc::new(CopiedDictionary), None);
         let after = pages.ready_ranges();
 
         assert_eq!((before, after), (0, 1));
