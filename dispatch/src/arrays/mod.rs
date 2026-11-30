@@ -37,7 +37,10 @@ use arrow_schema::{ArrowError, DataType};
 
 use crate::arrays::accumulator::{DataBlock, INLINE_VIEW_LEN, copy_value};
 use crate::memory::SlabAllocator;
-pub use builders::{ArrayBuilder, BooleanBuilder, PrimitiveBuilder, ValidityBuilder, ViewBuilder};
+pub use builders::{
+    ArrayBuilder, BitSink, BitmapBuilder, BooleanBuilder, PrimitiveBuilder, ValidityBuilder,
+    ViewBuilder, append_bits, bit_at, count_set, expand_present, set_bit, set_run, write_bit,
+};
 pub use int_bits::IntBits;
 pub use slab_column::SlabColumn;
 

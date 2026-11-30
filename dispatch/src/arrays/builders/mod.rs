@@ -2,20 +2,28 @@
 //! array with zero copies. [`ArrayBuilder`] is the interface the parquet page
 //! decoders and the GROUP BY output write through; [`PrimitiveBuilder`] builds
 //! fixed-width primitive arrays, [`BooleanBuilder`] boolean arrays and
-//! [`ViewBuilder`] byte-view arrays, and [`ValidityBuilder`] the null bitmap
-//! that goes with any of them.
+//! [`ViewBuilder`] byte-view arrays, and [`BitmapBuilder`] a bitmap: the null
+//! bitmap that goes with any of them, under the name [`ValidityBuilder`], and
+//! the values of a boolean array. [`BitSink`] is what the decoders append
+//! bits through, whichever bitmap they are building.
 
+mod bitmap_builder;
 mod boolean_builder;
 mod primitive_builder;
-mod validity_builder;
 mod view_builder;
 
 use arrow_array::ArrayRef;
 use arrow_buffer::Buffer;
+pub use bitmap_builder::{
+    BitSink, BitmapBuilder, append_bits, bit_at, count_set, expand_present, set_bit, set_run,
+    write_bit,
+};
 pub use boolean_builder::BooleanBuilder;
 pub use primitive_builder::PrimitiveBuilder;
-pub use validity_builder::ValidityBuilder;
 pub use view_builder::ViewBuilder;
+
+/// The null bitmap of a nullable column: `1` marks a present row.
+pub type ValidityBuilder = BitmapBuilder;
 
 use crate::memory::SlabAllocator;
 
@@ -43,6 +51,13 @@ pub trait ArrayBuilder {
     /// Returns a mutable slice of `count` uninitialised slots at the end of
     /// the buffer, advancing the length. Callers must fill every slot.
     fn spare_mut(&mut self, count: usize) -> &mut [Self::Element];
+
+    /// The last `present` elements were appended densely for `rows` rows, of
+    /// which `presence` marks the present ones (row 0 at bit `first_bit`):
+    /// moves each to its row and writes `Element::default()` under the null
+    /// rows, growing the builder by the null count. That is how a nullable
+    /// page decodes: its present values in one call, then this.
+    fn expand_present(&mut self, rows: usize, present: usize, presence: &[u8], first_bit: usize);
 
     /// Consumes the builder and returns the finished Arrow array.
     fn into_array(self, null_buffer: Option<Buffer>) -> ArrayRef;

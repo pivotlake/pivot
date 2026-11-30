@@ -6,28 +6,321 @@
 //! `bit_width`-bit values: one level for a directly-nullable column, but more
 //! under nesting (e.g. a variant's shredded `typed_value` leaves), where a row
 //! can be null at several depths.
+//!
+//! The result is the page's [`Presence`], one bit per row. For a column with
+//! one level the stream is the presence bitmap itself, stored as runs the way
+//! an RLE boolean page stores its values, and it is decoded a word at a time:
+//! a repeated run shifts ones or zeros into the word, a bit-packed run shifts
+//! its bytes in, and each full word is written whole. Nested levels are
+//! extracted one at a time and compared to the maximum.
 
-use dispatch::memory::MultiBufferReader;
+use bytes::Bytes;
+use dispatch::arrays::{BitSink, append_bits, count_set, set_run};
+use dispatch::memory::{MultiBufferReader, ReaderPosition};
 
-/// Decode the RLE/bit-packed hybrid definition levels of a page.
+use super::boolean::decode_varint;
+
+/// Which rows of a page hold a value, one bit per row, `1` for present.
+pub struct Presence {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Presence {
+    fn with_capacity(rows: usize) -> Self {
+        Self {
+            bytes: vec![0; rows.div_ceil(8)],
+            len: 0,
+        }
+    }
+
+    /// The bitmap's bytes, least significant bit first.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[cfg(test)]
+    pub fn is_present(&self, row: usize) -> bool {
+        (self.bytes[row / 8] >> (row % 8)) & 1 == 1
+    }
+
+    /// How many of the `count` rows from `row` on hold a value.
+    pub fn count_present_in(&self, row: usize, count: usize) -> usize {
+        count_set(&self.bytes, row, count)
+    }
+
+    fn count_present(&self) -> usize {
+        self.bytes
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum()
+    }
+}
+
+impl BitSink for Presence {
+    #[inline]
+    fn append_bits(&mut self, src: &[u8], src_bit: usize, count: usize) {
+        append_bits(&mut self.bytes, self.len, src, src_bit, count);
+        self.len += count;
+    }
+
+    #[inline]
+    fn append_run(&mut self, value: bool, count: usize) {
+        if value {
+            set_run(&mut self.bytes, self.len, count);
+        }
+        self.len += count;
+    }
+}
+
+/// Decodes the definition levels at `position` in a page: the 4-byte length
+/// prefix and the RLE/bit-packed hybrid stream after it, `num_values` levels
+/// long. Leaves `position` at the values that follow the levels, which the
+/// length places whatever padding the stream ends with.
 ///
-/// Reads `byte_len` bytes from `reader` (the data after the 4-byte length
-/// prefix); `max_def_level` fixes the level `bit_width` and the present
-/// threshold. Returns `None` when every row is present (no nulls), so the
-/// caller takes the fast, non-null decode path without materialising a mask;
-/// otherwise `Some(present)` where `present[i]` means row `i` holds a value. The
-/// mask is allocated lazily on the first null, so a page without nulls allocates
-/// nothing.
+/// Returns `None` when every row is present, so the caller takes the fast,
+/// non-null decode path without a presence bitmap.
 pub fn decode_def_levels(
+    data: &[Bytes],
+    position: &mut ReaderPosition,
+    num_values: usize,
+    max_def_level: i16,
+) -> Option<Presence> {
+    let levels_start = *position;
+    let byte_len = MultiBufferReader::new(data, position).read_u32_le() as usize;
+    let presence = if max_def_level == 1 {
+        let presence = decode_one_bit_levels(data, position, num_values);
+        // The stream is read until it has yielded every row, so one that
+        // declares too few runs would read on into the values after it.
+        assert!(
+            bytes_between(data, levels_start, *position) <= 4 + byte_len,
+            "definition levels overrun their declared length"
+        );
+        presence
+    } else {
+        let mut presence = Presence::with_capacity(num_values);
+        let mut reader = MultiBufferReader::new(data, position);
+        decode_nested_levels(
+            &mut reader,
+            num_values,
+            byte_len,
+            max_def_level,
+            &mut presence,
+        );
+        (presence.count_present() < num_values).then_some(presence)
+    };
+    *position = levels_start;
+    MultiBufferReader::new(data, position).skip(4 + byte_len);
+    presence
+}
+
+/// Decodes `num_values` one-bit levels, the stream a column with one level
+/// carries, into a [`Presence`], or `None` when every row is present. The
+/// stream is the presence bitmap stored as runs, so the bits go through a
+/// word that is written whole each time it fills: a repeated run is a shift
+/// of ones or zeros, a bit-packed run a shift of its bytes.
+///
+/// Writers store a page without nulls as one repeated run of ones covering
+/// every row, so that is read off the first header before any bitmap is
+/// allocated; any other stream is decoded in full.
+fn decode_one_bit_levels(
+    data: &[Bytes],
+    position: &mut ReaderPosition,
+    num_values: usize,
+) -> Option<Presence> {
+    let first = read_run_header(data, position);
+    if first.0 & 1 == 0 && first.1 && (first.0 >> 1) >= num_values {
+        return None;
+    }
+    let mut presence = Presence::with_capacity(num_values);
+    let mut bits = WordBits::over(&mut presence.bytes);
+    let mut left = num_values;
+    let mut pending = Some(first);
+    while left > 0 {
+        let (header, value) = pending
+            .take()
+            .unwrap_or_else(|| read_run_header(data, position));
+        if header & 1 == 0 {
+            let count = (header >> 1).min(left);
+            bits.push_run(value, count);
+            left -= count;
+        } else {
+            // The run's groups are whole bytes at the cursor, possibly spread
+            // over buffers; the stream's last group may pad past the rows.
+            let mut bytes_left = header >> 1;
+            while bytes_left > 0 && left > 0 {
+                let buffer = &data[position.buffer_index];
+                if position.offset == buffer.len() {
+                    position.buffer_index += 1;
+                    position.offset = 0;
+                    continue;
+                }
+                let take = bytes_left.min(buffer.len() - position.offset);
+                let count = (take * 8).min(left);
+                bits.push_bytes(&buffer[position.offset..position.offset + take], count);
+                left -= count;
+                bytes_left -= take;
+                position.offset += take;
+            }
+        }
+    }
+    let present = bits.finish();
+    presence.len = num_values;
+    (present < num_values).then_some(presence)
+}
+
+/// How many bytes of `data` lie between the two positions.
+fn bytes_between(data: &[Bytes], from: ReaderPosition, to: ReaderPosition) -> usize {
+    let whole: usize = data[from.buffer_index..to.buffer_index]
+        .iter()
+        .map(|buffer| buffer.len())
+        .sum();
+    whole + to.offset - from.offset
+}
+
+/// Reads the run header at `position`: the header word and, for a repeated
+/// run, its one-byte value. A header is at most a five-byte varint and that
+/// byte; one the buffer holds whole is decoded in place, one at a buffer's
+/// end through the reader, which crosses into the next buffer.
+fn read_run_header(data: &[Bytes], position: &mut ReaderPosition) -> (usize, bool) {
+    let buffer = &data[position.buffer_index];
+    let bytes = &buffer[position.offset..];
+    if bytes.len() >= 6 {
+        let (header, used) = decode_varint(bytes);
+        if header & 1 == 0 {
+            position.offset += used + 1;
+            (header, bytes[used] & 1 == 1)
+        } else {
+            position.offset += used;
+            (header, false)
+        }
+    } else {
+        let mut reader = MultiBufferReader::new(data, position);
+        let header = reader.read_varint() as usize;
+        let value = header & 1 == 0 && reader.read_u8() & 1 == 1;
+        (header, value)
+    }
+}
+
+/// Bits appended to a byte buffer through a word: the word is written whole
+/// each time it fills, and the count of set bits is kept as it goes.
+struct WordBits<'a> {
+    bytes: &'a mut [u8],
+    /// Bits written to `bytes`, a multiple of 64 until `finish`.
+    written: usize,
+    word: u64,
+    /// Bits in `word`, below 64.
+    filled: u32,
+    present: usize,
+}
+
+impl<'a> WordBits<'a> {
+    fn over(bytes: &'a mut [u8]) -> Self {
+        Self {
+            bytes,
+            written: 0,
+            word: 0,
+            filled: 0,
+            present: 0,
+        }
+    }
+
+    /// Appends the low `count` bits of `bits`, `count` at most 64 and the
+    /// higher bits zero.
+    #[inline(always)]
+    fn push(&mut self, bits: u64, count: u32) {
+        let room = 64 - self.filled;
+        if count < room {
+            self.word |= bits << self.filled;
+            self.filled += count;
+            return;
+        }
+        self.word |= bits << self.filled;
+        self.flush();
+        // The bits that did not fit start the next word.
+        self.word = if room == 64 { 0 } else { bits >> room };
+        self.filled = count - room;
+    }
+
+    fn flush(&mut self) {
+        let at = self.written / 8;
+        self.bytes[at..at + 8].copy_from_slice(&self.word.to_le_bytes());
+        self.present += self.word.count_ones() as usize;
+        self.written += 64;
+        self.word = 0;
+        self.filled = 0;
+    }
+
+    /// Appends `count` bits of `value`.
+    fn push_run(&mut self, value: bool, mut count: usize) {
+        let pattern = if value { u64::MAX } else { 0 };
+        while count > 0 {
+            if self.filled == 0 && count >= 64 {
+                // Whole words straight to the buffer, which is zero already.
+                let words = count / 64;
+                let at = self.written / 8;
+                if value {
+                    self.bytes[at..at + words * 8].fill(0xff);
+                    self.present += words * 64;
+                }
+                self.written += words * 64;
+                count -= words * 64;
+                continue;
+            }
+            let take = count.min(64) as u32;
+            let bits = if take == 64 {
+                pattern
+            } else {
+                pattern & ((1u64 << take) - 1)
+            };
+            self.push(bits, take);
+            count -= take as usize;
+        }
+    }
+
+    /// Appends the first `count` bits of `chunk`, which holds them packed
+    /// least significant bit first.
+    fn push_bytes(&mut self, chunk: &[u8], mut count: usize) {
+        let mut at = 0;
+        while count >= 64 {
+            let word = u64::from_le_bytes(chunk[at..at + 8].try_into().unwrap());
+            self.push(word, 64);
+            at += 8;
+            count -= 64;
+        }
+        if count > 0 {
+            let mut tail = [0u8; 8];
+            let used = count.div_ceil(8);
+            tail[..used].copy_from_slice(&chunk[at..at + used]);
+            let word = u64::from_le_bytes(tail) & ((1u64 << count) - 1);
+            self.push(word, count as u32);
+        }
+    }
+
+    /// Writes the bits still in the word and returns the count of set bits.
+    fn finish(mut self) -> usize {
+        if self.filled > 0 {
+            let at = self.written / 8;
+            let used = (self.filled as usize).div_ceil(8);
+            self.bytes[at..at + used].copy_from_slice(&self.word.to_le_bytes()[..used]);
+            self.present += self.word.count_ones() as usize;
+        }
+        self.present
+    }
+}
+
+/// Decodes `num_values` levels of more than one bit each, present where a
+/// level equals `max_def_level`, into `presence`.
+fn decode_nested_levels(
     reader: &mut MultiBufferReader,
     num_values: usize,
     byte_len: usize,
     max_def_level: i16,
-) -> Option<Vec<bool>> {
+    presence: &mut Presence,
+) {
     let bit_width = bit_width_for(max_def_level);
     let max = max_def_level as u32;
     let mut bytes_read = 0usize;
-    let mut present: Option<Vec<bool>> = None;
     let mut len = 0usize;
 
     while len < num_values && bytes_read < byte_len {
@@ -37,7 +330,8 @@ pub fn decode_def_levels(
             // RLE run: `count` copies of one `bit_width`-bit level.
             let count = ((header >> 1) as usize).min(num_values - len);
             let value = read_le(reader, bit_width.div_ceil(8) as usize, &mut bytes_read);
-            append_presence_run(&mut present, &mut len, num_values, value == max, count);
+            presence.append_run(value == max, count);
+            len += count;
         } else {
             // Bit-packed run: (header >> 1) groups of 8 `bit_width`-bit levels,
             // little-endian within the run.
@@ -52,19 +346,12 @@ pub fn decode_def_levels(
                 acc >>= bit_width;
                 acc_bits -= bit_width;
                 if len < num_values {
-                    append_presence_run(&mut present, &mut len, num_values, value == max, 1);
+                    presence.append_run(value == max, 1);
+                    len += 1;
                 }
             }
         }
     }
-
-    // Ensure we consumed exactly byte_len bytes from the section.
-    while bytes_read < byte_len {
-        reader.read_u8();
-        bytes_read += 1;
-    }
-
-    present
 }
 
 /// Bits needed to encode the levels `0..=max_def_level`.
@@ -82,28 +369,6 @@ fn read_le(reader: &mut MultiBufferReader, nbytes: usize, bytes_read: &mut usize
         *bytes_read += 1;
     }
     value
-}
-
-/// Append a run of `n` rows that are all present (`true`) or all null
-/// (`false`) to the lazily-built present mask, advancing `len`. The mask stays
-/// `None` while every row seen is present; the first null materialises it and
-/// backfills the present rows so far.
-fn append_presence_run(
-    present: &mut Option<Vec<bool>>,
-    len: &mut usize,
-    num_values: usize,
-    value: bool,
-    n: usize,
-) {
-    if !value && present.is_none() {
-        let mut mask = Vec::with_capacity(num_values);
-        mask.extend(std::iter::repeat_n(true, *len));
-        *present = Some(mask);
-    }
-    if let Some(mask) = present {
-        mask.extend(std::iter::repeat_n(value, n));
-    }
-    *len += n;
 }
 
 /// Reads an unsigned LEB128 (varint) from `reader`, incrementing
@@ -125,8 +390,6 @@ fn read_varint_tracked(reader: &mut MultiBufferReader, bytes_read: &mut usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use dispatch::memory::ReaderPosition;
 
     fn varint(out: &mut Vec<u8>, mut v: u32) {
         loop {
@@ -174,11 +437,23 @@ mod tests {
         out
     }
 
-    fn decode(bytes: &[u8], num_values: usize, max_def_level: i16) -> Option<Vec<bool>> {
-        let data = vec![Bytes::copy_from_slice(bytes)];
-        let mut pos = ReaderPosition::default();
-        let mut reader = MultiBufferReader::new(&data, &mut pos);
-        decode_def_levels(&mut reader, num_values, bytes.len(), max_def_level)
+    /// Decodes a levels section made of `stream`, and checks the cursor lands
+    /// on the bytes after it.
+    fn decode(stream: &[u8], num_values: usize, max_def_level: i16) -> Option<Vec<bool>> {
+        let mut page = (stream.len() as u32).to_le_bytes().to_vec();
+        page.extend_from_slice(stream);
+        page.extend_from_slice(b"values");
+        let data = vec![Bytes::from(page)];
+        let mut position = ReaderPosition::default();
+
+        let presence = decode_def_levels(&data, &mut position, num_values, max_def_level);
+
+        assert_eq!(position.offset, 4 + stream.len());
+        presence.map(|presence| {
+            (0..num_values)
+                .map(|row| presence.is_present(row))
+                .collect()
+        })
     }
 
     #[test]
@@ -243,6 +518,31 @@ mod tests {
     }
 
     #[test]
+    fn bit_packed_levels_cross_word_boundaries() {
+        let levels: Vec<u8> = (0..150).map(|i| (i % 5 != 2) as u8).collect();
+        let bytes = bit_packed(&levels, 1);
+
+        let want: Vec<bool> = levels.iter().map(|&l| l == 1).collect();
+        assert_eq!(decode(&bytes, 150, 1), Some(want));
+    }
+
+    #[test]
+    fn runs_and_groups_mix_across_words() {
+        // Ten present, a packed group with nulls, a run of 70 nulls, three
+        // present: runs that start and end inside words and a group between.
+        let mut stream = rle(&[1; 10]);
+        stream.extend(bit_packed(&[1, 0, 1, 1, 0, 0, 1, 0], 1));
+        stream.extend(rle(&[0; 70]));
+        stream.extend(rle(&[1; 3]));
+
+        let mut want = vec![true; 10];
+        want.extend([true, false, true, true, false, false, true, false]);
+        want.extend([false; 70]);
+        want.extend([true; 3]);
+        assert_eq!(decode(&stream, 91, 1), Some(want));
+    }
+
+    #[test]
     fn bit_packed_two_level() {
         let bytes = bit_packed(&[2, 0, 2, 1], 2);
 
@@ -257,9 +557,99 @@ mod tests {
     }
 
     #[test]
-    fn first_null_backfills_earlier_present_rows() {
+    fn a_null_after_present_rows_keeps_them_present() {
         let bytes = rle(&[1, 1, 1, 0]);
 
         assert_eq!(decode(&bytes, 4, 1), Some(vec![true, true, true, false]));
+    }
+
+    #[test]
+    fn a_present_run_longer_than_the_page_is_none() {
+        let bytes = rle(&[1; 10]);
+
+        assert_eq!(decode(&bytes, 3, 1), None);
+    }
+
+    #[test]
+    fn all_present_in_bit_packed_groups_is_none() {
+        let bytes = bit_packed(&[1; 20], 1);
+
+        assert_eq!(decode(&bytes, 20, 1), None);
+    }
+
+    /// Decodes a levels section whose page is split into buffers at the given
+    /// page offsets.
+    fn decode_split(stream: &[u8], num_values: usize, cuts: &[usize]) -> Option<Vec<bool>> {
+        let mut page = (stream.len() as u32).to_le_bytes().to_vec();
+        page.extend_from_slice(stream);
+        page.extend_from_slice(b"values");
+        let mut data = Vec::new();
+        let mut start = 0;
+        for &cut in cuts.iter().chain([&page.len()]) {
+            data.push(Bytes::copy_from_slice(&page[start..cut]));
+            start = cut;
+        }
+        let mut position = ReaderPosition::default();
+
+        let presence = decode_def_levels(&data, &mut position, num_values, 1);
+
+        assert_eq!(
+            bytes_between(&data, ReaderPosition::default(), position),
+            4 + stream.len()
+        );
+        presence.map(|presence| {
+            (0..num_values)
+                .map(|row| presence.is_present(row))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn levels_split_across_buffers() {
+        // Ten present, a packed group with nulls, a run of 70 nulls, three
+        // present; the buffers cut the length prefix, the first run's value
+        // byte, the packed group and the last run's header.
+        let mut stream = rle(&[1; 10]);
+        stream.extend(bit_packed(&[1, 0, 1, 1, 0, 0, 1, 0], 1));
+        stream.extend(rle(&[0; 70]));
+        stream.extend(rle(&[1; 3]));
+        let last_header = 4 + stream.len() - 2;
+
+        let mut want = vec![true; 10];
+        want.extend([true, false, true, true, false, false, true, false]);
+        want.extend([false; 70]);
+        want.extend([true; 3]);
+        assert_eq!(
+            decode_split(&stream, 91, &[2, 5, 7, last_header]),
+            Some(want.clone())
+        );
+        assert_eq!(decode_split(&stream, 91, &[4, 6, 8]), Some(want));
+    }
+
+    #[test]
+    #[should_panic(expected = "overrun their declared length")]
+    fn a_stream_short_of_the_rows_panics() {
+        let bytes = rle(&[1, 1]);
+
+        decode(&bytes, 10, 1);
+    }
+
+    #[test]
+    fn counts_the_present_rows_of_any_range() {
+        // 70 present rows, 3 nulls, 20 present rows.
+        let mut levels = vec![1u8; 70];
+        levels.extend([0, 0, 0]);
+        levels.extend([1; 20]);
+        let mut page = (rle(&levels).len() as u32).to_le_bytes().to_vec();
+        page.extend(rle(&levels));
+        let data = vec![Bytes::from(page)];
+        let mut position = ReaderPosition::default();
+
+        let presence = decode_def_levels(&data, &mut position, 93, 1).unwrap();
+
+        assert_eq!(presence.count_present_in(0, 93), 90);
+        assert_eq!(presence.count_present_in(68, 7), 4);
+        assert_eq!(presence.count_present_in(70, 3), 0);
+        assert_eq!(presence.count_present_in(5, 10), 10);
     }
 }
