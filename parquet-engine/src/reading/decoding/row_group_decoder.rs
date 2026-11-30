@@ -214,6 +214,11 @@ impl RowGroupDecoder {
         self.metadata.row_group_index
     }
 
+    /// The row group the decoder decodes.
+    pub fn metadata(&self) -> &QueryRowGroupMetadata {
+        &self.metadata
+    }
+
     /// Whether every range of the row group is decoded, on any worker, so
     /// no further range can arrive.
     pub fn row_group_done(&self) -> bool {

@@ -11,11 +11,13 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::empty_projection_scan::{
-    FetchedRowEmitterFactory, awaits_deleted_positions, empty_projection_scan,
+    FetchedRowGroupRouterFactory, LiveRowEmitterFactory, awaits_deleted_positions,
+    empty_projection_scan,
 };
 use crate::reading::fetching::{RowGroupReadsFactory, create_scan_source};
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
+use crossbeam_deque::Injector;
 use dispatch::{
     DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
     RecordBatchOperatorSpec, RootUnaryOperatorFactory, UnaryOperatorFactory, return_to_worker_mpsc,
@@ -41,6 +43,29 @@ pub(crate) fn read_parquet<OF>(
 where
     OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
 {
+    RecordBatchOperatorSpec::from_spec(decode_row_groups(
+        input,
+        projection,
+        batch_size,
+        add_row_group_metadata,
+        eq_predicates,
+        outstanding_row_groups,
+    ))
+}
+
+/// [`read_parquet`] as the stages themselves, for one more to be chained
+/// after the decode.
+fn decode_row_groups<OF>(
+    input: OperatorSpec<RowGroupBuffer, OF>,
+    projection: Projection,
+    batch_size: usize,
+    add_row_group_metadata: bool,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    outstanding_row_groups: Arc<AtomicUsize>,
+) -> OperatorSpec<RecordBatch, impl OperatorFactory<RecordBatch> + 'static>
+where
+    OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
+{
     let n = input.dispatcher().worker_count();
     let topology = input.dispatcher().topology();
     // Two allocators per worker: one for the dictionaries its range cutter
@@ -52,7 +77,7 @@ where
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
     let batch_allocators: Vec<Arc<WorkerAllocator>> =
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    let decoded = input
+    input
         .chain(
             stealable::<RowGroupBuffer>(topology).into_iter().collect(),
             (0..n).map(|_| IndexerFactory::new()).collect(),
@@ -90,8 +115,7 @@ where
                     allocator,
                 })
                 .collect(),
-        );
-    RecordBatchOperatorSpec::from_spec(decoded)
+        )
 }
 
 /// A [`RecordBatchOperatorSpec`] that scans a Parquet table.
@@ -151,28 +175,54 @@ pub fn table_input_with_filter_and_eq_predicates(
     // a late-materialized plain `LIMIT` (metadata, for the downstream
     // `Materialize`) and any other zero-column scan (a row count). Such a scan
     // still goes through the fetcher when it has deleted positions to read
-    // first: the fetcher reads them and hands each row group on with nothing
-    // else read, for its live rows to be emitted.
+    // first. The fetcher reads them and hands each of the table's row groups
+    // on with nothing else read, for its live rows to be emitted. A Parquet
+    // file of deleted positions is decoded by the stages that decode any row
+    // group, so those follow the fetcher here too: a router sends them the
+    // file's row groups, and takes the table's past them to the emitter that
+    // ends the chain.
     if projection.indices().is_empty() {
         if !awaits_deleted_positions(table, &filter, add_row_group_metadata) {
             return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
         }
         let n = dispatcher.worker_count();
+        let topology = dispatcher.topology();
+        let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
         let fetched = fetch_row_groups(
             dispatcher,
             table,
-            projection,
+            projection.clone(),
             filter,
             None,
-            Arc::new(AtomicUsize::new(0)),
+            outstanding_row_groups.clone(),
+        );
+        // What each worker's router hands its emitter.
+        let row_groups_to_emit: Vec<Arc<Injector<QueryRowGroupMetadata>>> =
+            (0..n).map(|_| Arc::default()).collect();
+        let routed = fetched.chain(
+            stealable::<RowGroupBuffer>(topology).into_iter().collect(),
+            row_groups_to_emit
+                .iter()
+                .map(|row_groups_to_emit| FetchedRowGroupRouterFactory {
+                    row_groups_to_emit: row_groups_to_emit.clone(),
+                })
+                .collect(),
+        );
+        let decoded = decode_row_groups(
+            routed,
+            projection,
+            RECORD_BATCH_SIZE,
+            false,
+            Arc::new(Vec::new()),
+            outstanding_row_groups,
         );
         return RecordBatchOperatorSpec::from_spec(
-            fetched.chain(
-                stealable::<RowGroupBuffer>(dispatcher.topology())
+            decoded.chain(
+                stealable::<RecordBatch>(topology).into_iter().collect(),
+                row_groups_to_emit
                     .into_iter()
-                    .collect(),
-                (0..n)
-                    .map(|_| FetchedRowEmitterFactory {
+                    .map(|row_groups_to_emit| LiveRowEmitterFactory {
+                        row_groups_to_emit,
                         add_row_group_metadata,
                     })
                     .collect(),

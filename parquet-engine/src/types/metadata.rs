@@ -9,7 +9,7 @@
 //! decompressor to locate pages on disk.
 
 use crate::thrift::general::CompressionCodec;
-use crate::types::deletes::FileDeletes;
+use crate::types::deletes::{FileDeletes, ScannedDeleteFile};
 use crate::types::leaves::projected_leaves;
 use crate::types::table::ParquetTable;
 use arrow_array::cast::AsArray;
@@ -368,7 +368,14 @@ pub struct QueryRowGroupMetadata {
     deleted_rows: DeletedRows,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
+    /// A [delete file](Self::delete_file)'s row group has an index past the
+    /// table's row groups, its own among every row group of the scan: the
+    /// stages tell row groups apart by it.
     pub row_group_index: usize,
+    /// The Parquet file of deleted positions this is a row group of, when it
+    /// is not one of the table's: what is decoded from it is collected for
+    /// the data file the positions are deleted from, not returned.
+    delete_file: Option<Arc<ScannedDeleteFile>>,
     /// Shared across every page of this row group: flipped once the row group
     /// is pruned (a dictionary excludes a pushed-down equality constant), so
     /// the decompressor skips the remaining, not-yet-touched pages instead of
@@ -398,8 +405,31 @@ impl QueryRowGroupMetadata {
             selection,
             deleted_rows,
             row_group_index: index,
+            delete_file: None,
             pruned: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Metadata for reading every row of row group `index` of `file_table`,
+    /// the row groups of `delete_file`, as row group `row_group_index` of
+    /// the scan that decodes it.
+    pub fn of_delete_file(
+        file_table: &ParquetTable,
+        index: usize,
+        row_group_index: usize,
+        delete_file: Arc<ScannedDeleteFile>,
+    ) -> Self {
+        Self {
+            row_group_index,
+            delete_file: Some(delete_file),
+            ..Self::new(file_table, index, RowSelection::All)
+        }
+    }
+
+    /// The Parquet file of deleted positions this is a row group of, when it
+    /// is not one of the table's.
+    pub fn delete_file(&self) -> Option<&Arc<ScannedDeleteFile>> {
+        self.delete_file.as_ref()
     }
 
     /// Whether the positions deleted from this row group's file are still to

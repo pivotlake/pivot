@@ -7,8 +7,13 @@
 //! takes it, from the pages the range carries. A worker following its own
 //! row group range after range decodes it as one stream; a worker that
 //! took a range from a peer skips into the range's first pages.
+//!
+//! A range of a Parquet file of deleted positions (see
+//! [`ScannedDeleteFile`](crate::types::deletes::ScannedDeleteFile)) is
+//! decoded the same way, and its batches end here: each is collected for
+//! the data file the positions are deleted from, and none is emitted.
 
-use crate::reading::range_cutter::DecodeRange;
+use crate::reading::range_cutter::{DecodeRange, fail_to_decode};
 use crate::reading::record_batch_metadata::with_row_group;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
@@ -250,11 +255,20 @@ impl Decoder {
         let Some(DecodedBatch { batch, live_rows }) = self
             .allocator
             .with(|allocator| decoder.try_read(allocator))
-            .map_err(crate::op_err)?
+            .map_err(|error| fail_to_decode(decoder.metadata(), error))?
         else {
             return Ok(false);
         };
         let group = decoder.row_group_index();
+        // The positions of a batch are collected before its range counts as
+        // decoded: the last range of the file's last row group releases
+        // everything collected.
+        let delete_file = decoder.metadata().delete_file().cloned();
+        if let Some(delete_file) = &delete_file {
+            delete_file
+                .collect(&batch)
+                .map_err(dispatch::UnaryError::Operator)?;
+        }
         if decoder.exhausted() {
             let mut decoder = self.active.take().unwrap();
             decoder.finish_range().decoded();
@@ -263,6 +277,9 @@ impl Decoder {
             // on any worker; its decoders go, and with them the pages they
             // still hold.
             self.idle.retain(|idle| !idle.row_group_done());
+        }
+        if delete_file.is_some() {
+            return Ok(true);
         }
         match live_rows {
             Some(live_rows) => self.hold_live_rows(&batch, &live_rows, group, sender)?,
@@ -283,17 +300,25 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         assert!(self.active.is_none(), "a decoder takes one range at a time");
-        let row_group_index = range.metadata().row_group_index;
+        let metadata = range.metadata().clone();
         let mut decoder = match self
             .idle
             .iter()
-            .position(|idle| idle.row_group_index() == row_group_index)
+            .position(|idle| idle.row_group_index() == metadata.row_group_index)
         {
             Some(pos) => self.idle.swap_remove(pos),
-            None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
-                .map_err(crate::op_err)?,
+            None => {
+                // The rows of a file of deleted positions are no rows of the
+                // table, so they are decoded with no column naming them.
+                let add_row_group_metadata =
+                    self.add_row_group_metadata && metadata.delete_file().is_none();
+                RowGroupDecoder::new(&range, self.batch_size, add_row_group_metadata)
+                    .map_err(|error| fail_to_decode(&metadata, error))?
+            }
         };
-        decoder.attach(range).map_err(crate::op_err)?;
+        decoder
+            .attach(range)
+            .map_err(|error| fail_to_decode(&metadata, error))?;
         self.active = Some(decoder);
         self.produce_batch(output)?;
         Ok(())

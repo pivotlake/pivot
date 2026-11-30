@@ -14,7 +14,7 @@
 //!   on demand: one set for the row groups expected to be in memory, one for
 //!   those expected to need a read. The row groups of a file whose deleted
 //!   positions are still to be read are enqueued once a fetcher has read
-//!   them.
+//!   them and they are all decoded.
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or

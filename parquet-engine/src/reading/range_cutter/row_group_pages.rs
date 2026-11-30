@@ -92,7 +92,7 @@ struct RangeContents {
     /// The row group's ranges still to decode, shared by all of them.
     ranges_left: Arc<AtomicUsize>,
     /// The scan's count of row groups claimed but not yet decoded, released
-    /// with the row group's last range.
+    /// with the row group's last range when it is one of the table's.
     outstanding_row_groups: Arc<AtomicUsize>,
 }
 
@@ -123,9 +123,23 @@ impl DecodeRange {
     /// its last range.
     pub fn decoded(self) {
         if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0
-                .outstanding_row_groups
-                .fetch_sub(1, Ordering::Relaxed);
+            finish_row_group(&self.0.metadata, &self.0.outstanding_row_groups);
+        }
+    }
+}
+
+/// Records that the row group of `metadata` has no range left to decode. One
+/// of the table's stops counting among the scan's `outstanding_row_groups`.
+/// One of a file of deleted positions never counted there: its file is told
+/// instead, as the positions the row group held are all collected.
+pub(crate) fn finish_row_group(
+    metadata: &QueryRowGroupMetadata,
+    outstanding_row_groups: &AtomicUsize,
+) {
+    match metadata.delete_file() {
+        Some(delete_file) => delete_file.finish_row_group(),
+        None => {
+            outstanding_row_groups.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -160,8 +174,9 @@ pub(crate) struct RowGroupPages {
 }
 
 impl RowGroupPages {
-    /// An empty collection for `metadata`, decoded by `plan`. The row group
-    /// counts in `outstanding_row_groups` until its last range is decoded.
+    /// An empty collection for `metadata`, decoded by `plan`. One of the
+    /// table's row groups counts in `outstanding_row_groups` until its last
+    /// range is decoded.
     pub(crate) fn new(
         metadata: QueryRowGroupMetadata,
         plan: Arc<DecodePlan>,
