@@ -49,16 +49,18 @@
 //! back it queues the file's row groups, which hold them from then on, for
 //! any worker to claim. The order of the next read asked for is then:
 //!
-//! 1. the positions of a file with a row group expected to be in memory,
-//!    which that row group needs nothing else to be worked on;
+//! 1. the positions of a file with a row group whose every page of the
+//!    columns the scan reads was in the decompressed cache when the scan was
+//!    planned, which that row group needs nothing else to be worked on;
 //! 2. an uncached row group;
 //! 3. whatever the scan's order has next among the row groups expected to
-//!    need a read and the files none of whose row groups is in memory.
+//!    need a read and the other files, each of whose row groups has pages of
+//!    the scan's columns to read.
 //!
 //! A file's read counts against the read-ahead budget too, from the claim
 //! until its row groups are queued: the bytes of the positions, and for a
-//! file none of whose row groups is in memory the projected bytes of those
-//! row groups, which are asked for next. So the positions of a file are asked
+//! file of that last kind the projected bytes of its row groups, which are
+//! asked for next. So the positions of a file are asked
 //! for only when the worker has room to read the file's row groups, and a
 //! scan holds the positions of the files it is reading and of few others.
 
@@ -177,9 +179,10 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 
     /// Ask for the next read while the read-ahead budget has room: the
-    /// deleted positions of a file with a row group expected to be in memory
-    /// when there is one, otherwise an uncached row group, otherwise what is
-    /// expected to need a read, this worker's own queue first, then a peer's.
+    /// deleted positions of a file with a row group that waits for nothing
+    /// else when there is one, otherwise an uncached row group, otherwise
+    /// what is expected to need a read, this worker's own queue first, then a
+    /// peer's.
     fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
@@ -260,8 +263,9 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             .iter()
             .map(|source| source.slice().range.len)
             .sum();
-        // The row groups of a file with none in memory are asked for as soon
-        // as its positions are back, so their bytes count from here.
+        // The row groups of a file with none whose columns are all in memory
+        // are asked for as soon as its positions are back, so their bytes
+        // count from here.
         let row_group_bytes: usize = if file.has_cached_row_groups() {
             0
         } else {
