@@ -26,12 +26,87 @@ result is cut at its first thousand rows. The Collect stats switch has the serve
 measure each statement (`SET pivot_stats = true` on that session) and shows
 what it reports above the result: where the time went, and what was read
 from disk and over HTTP. Measuring can slow statements down slightly, so it
-is off until asked for. A `COPY` from `STDIN` or to
+is off until asked for. The Analyze switch draws the statement's operators
+as a pipeline while it runs (see [Analyzing a statement](#analyzing-a-statement)).
+A `COPY` from `STDIN` or to
 `STDOUT` fails, since the page has no way to send or receive its data, and
 the backend closes that session and opens a new one for the next statement.
 Whoever can open the page can run
 any statement the backend's user may, so the backend listens on localhost
 unless told otherwise.
+
+## Analyzing a statement
+
+With the Analyze switch on, the backend runs the statement with the server's
+live stats (`SET live_stats_interval_ms = 100` on the query session): the
+server describes the operators of each dataflow the statement runs, and while
+it runs every worker reports, ten times a second, the CPU time, the IO and
+the rows sent of every operator so far. The backend passes each report on to
+the page as it arrives, and the page keeps them all with the time they
+arrived.
+
+**While the statement runs** the page shows the run so far: what every
+operator has done since the start, and what it is doing right now. "So far"
+is by the backend's clock, which it sends along with the reports every
+100 ms, and not by the page's. Over a slow connection the reports arrive
+late, and the page then shows the same run later, at the pace they arrive:
+a statement that ran for two seconds is never shown as running for more.
+
+**Once it has finished** the page shows a section of the run, first all of
+it: what every operator did during that section, and how busy it was on
+average over it. The timeline picks the section.
+
+**The pipeline** is the dataflow's operators, drawn with React Flow. A
+dataflow is mostly chains, each operator reading the one before it, so each
+chain is a column of rows, the operator that reads files at the top. A row
+shows the operator's name and index, its share of the CPU time the workers
+spent in the dataflow (the "cpu" figure above the pipeline), that CPU time,
+and how many cores it is using: right now while the statement runs, and on
+average over the section afterwards. The shares add up to a little under
+100%, the rest being the time that belongs to no operator. An
+operator that reads files has a second line: the directory of the files (for
+a table scan, the table's), how much it read over HTTP, from the server's
+disk cache and from local disk, and how many row groups it read, found in
+memory or skipped. Along a row's bottom edge is one segment per worker, lit
+by how much of a core that worker spends in the operator. A row is outlined
+and tinted by how busy its operator is. Clicking a row opens the operator's
+details: the same figures in full, and every worker's own.
+
+A solid edge joins an operator to one that reads its output, and beside it
+is how many rows went along it. A join's build side is a chain of its own,
+and its probe uses the finished build without reading it as input: a dotted
+edge joins the build side's last operator to the probe, so a statement's
+joins hold its chains together as one graph. An edge is drawn in the accent
+where the operator it leaves worked, and while the statement runs it moves
+towards the reader, with the rows a second beside the count.
+
+**Workers.** The buttons above the pipeline pick the workers whose figures
+are added up: all of them, or the ones pressed. Pressing a worker while all
+are shown picks that one alone, further presses add or remove workers, and
+removing the last shows all again. A button fills with how much of a core
+its worker is using, and is dashed once the worker has finished the dataflow.
+
+**The timeline** below the pipeline is the statement's run from its start to
+its end, or to now while it runs. The filled area is the CPU the picked
+workers used. Once the statement has finished, the timeline carries the
+section the pipeline shows, with a handle at either end. Dragging a handle
+moves that end, dragging inside the section moves it whole, dragging
+anywhere else draws a new section, and a double-click goes back to the whole
+run. With a handle focused the arrow keys, Home and End move it.
+
+A statement that runs several dataflows, one after another, gets a button for
+each. Unless one is picked, the pipeline shows the dataflow that was running
+at the end of the section shown, and a dashed line on the timeline marks
+where each started.
+
+A worker's report says how much CPU time an operator had used and how many
+rows it had sent by then, not when. The page spreads what one report adds to
+the one before evenly over the stretch before it, up to 200 ms: a worker that
+keeps working reports every 100 ms, so a longer gap is a pause. And a report
+reaches the page a little after the work it reports, so "right now" is the
+300 ms that end 150 ms before the latest report: a stretch that reached up to
+now would miss the work not yet reported and show about half the cores that
+were busy.
 
 ## Small files
 
@@ -205,7 +280,12 @@ published version gets a `web-v<version>` git tag.
   `GET /api/tables` with `system.tables`, `GET /api/tables/{id}/files`
   with one table's rows of `system.table_files`, `GET /api/columns` with
   `system.columns`, and `POST /api/query` with the result of the statement it
-  is sent.
+  is sent. `POST /api/query/analyze` runs the statement with live stats and
+  answers as it runs, one JSON event per line: each of the server's
+  live-stats messages with when it arrived, then the result. The answer is
+  gzipped as it is sent (`server/src/event_lines.rs`): a statement's events
+  run to megabytes, which a slow connection would still be receiving long
+  after the statement finished.
 - `src/serverConnections.ts`, `src/serverMemory.ts`, `src/tables.ts`: the
   page's side of those requests.
 - `src/compaction.ts`: which small files a compaction round would merge.
@@ -221,5 +301,11 @@ published version gets a `web-v<version>` git tag.
 - `src/ServerPage.tsx`: turns the connections into React Flow nodes and edges.
 - `src/TablesPage.tsx`: the table list and one table's files.
 - `src/QueryPage.tsx`: the statement editor and its result.
+- `src/analysis/`: an analyzed statement. `analysisStream.ts` reads the
+  backend's events, `recording.ts` keeps them and answers what the statement
+  looked like at a moment, `pipelineLayout.ts` places the operators, and
+  `AnalysisView.tsx` draws the pipeline (`OperatorNode.tsx`,
+  `OperatorEdge.tsx`, `OperatorDetails.tsx`) with its worker buttons
+  (`WorkerPicker.tsx`) and timeline (`Timeline.tsx`).
 - `src/components/`: the server card, the client card, the connection, the
   small-file pile, the key-range map and the SQL editor.

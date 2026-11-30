@@ -30,3 +30,28 @@ export function formatDuration(milliseconds: number): string {
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${Math.floor(seconds % 60)}s`;
 }
+
+// A count that can run to billions, such as rows, to three significant
+// digits: 950, 12.3K, 4.56M, 1.20B.
+export function formatCount(count: number): string {
+  const units = ["", "K", "M", "B", "T"];
+  let scaled = Math.round(count);
+  let unitIndex = 0;
+  while (scaled >= 1000 && unitIndex < units.length - 1) {
+    scaled /= 1000;
+    unitIndex += 1;
+  }
+  const digits = unitIndex === 0 || scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+  return `${scaled.toFixed(digits)}${units[unitIndex]}`;
+}
+
+// A length of time the server measured in microseconds, such as an
+// operator's CPU time, in the largest unit that keeps it readable.
+export function formatMicroseconds(microseconds: number): string {
+  const milliseconds = microseconds / 1000;
+  if (milliseconds < 1) return `${milliseconds.toFixed(2)} ms`;
+  if (milliseconds < 1000) return `${milliseconds.toFixed(milliseconds < 10 ? 1 : 0)} ms`;
+  const seconds = milliseconds / 1000;
+  if (seconds < 60) return `${seconds.toFixed(2)} s`;
+  return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
+}

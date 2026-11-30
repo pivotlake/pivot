@@ -1,7 +1,7 @@
 //! Reading a pivot server's system tables.
 
 use std::net::IpAddr;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use futures_util::TryStreamExt;
@@ -27,6 +27,14 @@ const QUERY_APPLICATION_NAME: &str = "pivot-web query";
 /// can be any size, and the page is for looking at one, not for exporting it.
 const QUERY_ROW_LIMIT: usize = 1000;
 
+/// How often each of the pivot server's workers sends its counters while it
+/// runs an analyzed statement (`SET live_stats_interval_ms`).
+const LIVE_STATS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What the pivot server starts every live-stats notice with. The rest of the
+/// notice is one live-stats message as JSON.
+const LIVE_STATS_NOTICE_PREFIX: &str = "live_stats: ";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{}", Error::describe_postgres(.0))]
@@ -37,6 +45,10 @@ pub enum Error {
     MalformedValue { column: &'static str, value: String },
     #[error("`{0}` is not a table id")]
     NotATableId(String),
+    #[error("the server sent a live-stats notice that is not JSON: `{0}`")]
+    MalformedLiveStats(String),
+    #[error("the page stopped reading the statement's analysis")]
+    AnalysisAbandoned,
     #[error(
         "{}. The session the statement ran on was closed, and the next statement opens a new \
          one. A COPY from STDIN or to STDOUT ends this way: the page can neither send nor \
@@ -396,6 +408,69 @@ pub struct StatementResult {
     notices: Vec<String>,
 }
 
+/// One thing the run of an analyzed statement tells the page, in the order
+/// it happened. A run sends any number of `LiveStats` and `Clock` and then
+/// ends with exactly one `Result` or `Failed`.
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "event",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum AnalysisEvent {
+    /// One live-stats message the pivot server sent while the statement ran.
+    LiveStats {
+        /// Milliseconds from the moment the statement was sent to the moment
+        /// this message arrived at the backend.
+        at_ms: f64,
+        /// The message as the pivot server wrote it (see
+        /// `dispatch::LiveStatsMessage::to_json`), except that a `statistics`
+        /// message leaves out every counter that is zero.
+        message: serde_json::Value,
+    },
+    /// How long the statement has been running, sent every
+    /// [`LIVE_STATS_INTERVAL`] whether or not the server reported anything.
+    /// Every live-stats message that arrived before then has been sent ahead
+    /// of it. The page shows the statement as of the latest time it was sent
+    /// here, so on a slow connection it shows the run later, not a run that
+    /// takes longer.
+    Clock {
+        /// Milliseconds since the statement was sent.
+        at_ms: f64,
+    },
+    /// The statement finished, and this is what it produced.
+    Result { result: StatementResult },
+    /// The statement failed, or the session it ran on did.
+    Failed { error: String },
+}
+
+impl AnalysisEvent {
+    /// The event for the live-stats message in `message_json`, which arrived
+    /// `since_statement_sent` after the statement was sent.
+    fn parse_live_stats(message_json: &str, since_statement_sent: Duration) -> Result<Self, Error> {
+        let mut message: serde_json::Value = serde_json::from_str(message_json)
+            .map_err(|_| Error::MalformedLiveStats(message_json.to_string()))?;
+        // A worker's statistics list thirteen counters for every operator,
+        // and most of them are zero: an operator that reads no file has no
+        // IO. Leaving the zeros out makes the message several times smaller.
+        if message["type"] == "statistics" {
+            let operators = message["operators"]
+                .as_array_mut()
+                .ok_or_else(|| Error::MalformedLiveStats(message_json.to_string()))?;
+            for operator in operators {
+                let counters = operator
+                    .as_object_mut()
+                    .ok_or_else(|| Error::MalformedLiveStats(message_json.to_string()))?;
+                counters.retain(|name, value| name == "operator" || value.as_u64() != Some(0));
+            }
+        }
+        Ok(Self::LiveStats {
+            at_ms: since_statement_sent.as_secs_f64() * 1000.0,
+            message,
+        })
+    }
+}
+
 /// The pivot server this backend describes, and the sessions it keeps open
 /// to it.
 pub struct PivotServer {
@@ -554,10 +629,16 @@ impl PivotServer {
     /// produced, its rows up to the row limit. `with_stats` has the server
     /// measure the statement and say what it measured, which is returned
     /// among the result's notices. One statement runs at a time.
+    ///
+    /// Given `live_stats`, the server also reports what every worker is doing
+    /// while the statement runs, and each report is sent there as an
+    /// [`AnalysisEvent::LiveStats`] the moment it arrives. The statement's
+    /// result is still what this returns.
     pub async fn run_statement(
         &self,
         sql: &str,
         with_stats: bool,
+        live_stats: Option<&mpsc::Sender<AnalysisEvent>>,
     ) -> Result<StatementResult, Error> {
         let mut session = self.query_session.lock().await;
         let open = match session.as_mut() {
@@ -565,7 +646,14 @@ impl PivotServer {
             _ => session.insert(self.open_session(QUERY_APPLICATION_NAME).await?),
         };
 
-        match open.run_statement(sql, with_stats).await {
+        match open.run_statement(sql, with_stats, live_stats).await {
+            // Nobody is reading the analysis any more, so nobody wants the
+            // statement either. Dropping the session closes it, and the
+            // server cancels a statement whose client has gone.
+            Err(Error::AnalysisAbandoned) => {
+                *session = None;
+                Err(Error::AnalysisAbandoned)
+            }
             // A statement the server refused leaves the session ready for
             // the next one. Any other failure leaves it somewhere this side
             // cannot tell: after `COPY ... FROM STDIN` the server waits for
@@ -615,16 +703,18 @@ impl PivotServer {
         }
         let (client, connection) = config.connect(NoTls).await?;
         info!(pivot = %self.address(), user = %self.user, "connected to the pivot server");
-        let (notices_sender, notices) = mpsc::channel(NOTICE_BACKLOG);
+        let (notices_sender, notices) = mpsc::unbounded_channel();
         let connection = tokio::spawn(async move {
             let mut connection = connection;
             loop {
                 match poll_fn(|context| connection.poll_message(context)).await {
                     Some(Ok(AsyncMessage::Notice(notice))) => {
-                        // Only a statement run for the page's user reads
-                        // notices. One that finds the backlog full is one
-                        // nobody is reading, and is dropped.
-                        let _ = notices_sender.try_send(notice.message().to_string());
+                        // The receiver is gone only once the session is, and
+                        // nobody is left to read the notice then.
+                        let _ = notices_sender.send(Notice {
+                            arrived_at: Instant::now(),
+                            message: notice.message().to_string(),
+                        });
                     }
                     Some(Ok(_)) => {}
                     Some(Err(error)) => {
@@ -643,28 +733,36 @@ impl PivotServer {
     }
 }
 
-/// How many notices a session keeps for a statement to read.
-const NOTICE_BACKLOG: usize = 64;
+/// Something the pivot server said beside a statement's result.
+struct Notice {
+    arrived_at: Instant,
+    message: String,
+}
 
 /// A login to the pivot server: the client statements are sent through, the
 /// task that carries them over the socket, and the notices the server has
-/// sent on it that no statement has read yet.
+/// sent on it that no statement has read yet. Every statement starts by
+/// discarding the notices left from before it, so they do not pile up.
 struct Session {
     client: Client,
     connection: JoinHandle<()>,
-    notices: mpsc::Receiver<String>,
+    notices: mpsc::UnboundedReceiver<Notice>,
 }
 
 impl Session {
     /// Run `sql`, with the server's execution stats or without, and return
-    /// what it produced, its rows up to the row limit.
+    /// what it produced, its rows up to the row limit. Given `live_stats`,
+    /// the server's live-stats messages about the statement are sent there
+    /// as they arrive.
     async fn run_statement(
         &mut self,
         sql: &str,
         with_stats: bool,
+        live_stats: Option<&mpsc::Sender<AnalysisEvent>>,
     ) -> Result<StatementResult, Error> {
-        // The setting is the session's, and a statement the user wrote may
-        // have changed it, so it is set for every statement.
+        // The settings are the session's, and a statement the user wrote may
+        // have changed them, so they are set for every statement. The server
+        // takes one statement at a time.
         self.client
             .batch_execute(if with_stats {
                 "SET pivot_stats = true"
@@ -672,8 +770,17 @@ impl Session {
                 "RESET pivot_stats"
             })
             .await?;
+        let live_stats_interval_ms = match live_stats {
+            Some(_) => LIVE_STATS_INTERVAL.as_millis(),
+            None => 0,
+        };
+        self.client
+            .batch_execute(&format!(
+                "SET live_stats_interval_ms = {live_stats_interval_ms}"
+            ))
+            .await?;
         // What the server has said so far it said of earlier statements, or
-        // of the setting just made, which is measured like any statement
+        // of the settings just made, which are measured like any statement
         // while stats are on.
         while self.notices.try_recv().is_ok() {}
 
@@ -687,39 +794,99 @@ impl Session {
             elapsed_ms: 0,
             notices: Vec::new(),
         };
-        while let Some(message) = messages.try_next().await? {
-            match message {
-                SimpleQueryMessage::RowDescription(columns) => {
-                    result.columns = columns
-                        .iter()
-                        .map(|column| column.name().to_string())
-                        .collect();
-                }
-                SimpleQueryMessage::Row(row) => {
-                    // The rest of the result is left unread: the session
-                    // discards it as it arrives.
-                    if result.rows.len() == QUERY_ROW_LIMIT {
-                        result.is_cut_short = true;
-                        break;
+        let mut clock = tokio::time::interval(LIVE_STATS_INTERVAL);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                // In this order, so that the clock is sent only once every
+                // notice that has arrived has been passed on.
+                biased;
+                message = messages.try_next() => match message? {
+                    Some(SimpleQueryMessage::RowDescription(columns)) => {
+                        result.columns = columns
+                            .iter()
+                            .map(|column| column.name().to_string())
+                            .collect();
                     }
-                    result.rows.push(
-                        (0..row.len())
-                            .map(|column| {
-                                row.try_get(column).map(|value| value.map(str::to_string))
-                            })
-                            .collect::<Result<_, _>>()?,
-                    );
+                    Some(SimpleQueryMessage::Row(row)) => {
+                        // The rest of the result is left unread: the session
+                        // discards it as it arrives.
+                        if result.rows.len() == QUERY_ROW_LIMIT {
+                            result.is_cut_short = true;
+                            break;
+                        }
+                        result.rows.push(
+                            (0..row.len())
+                                .map(|column| {
+                                    row.try_get(column).map(|value| value.map(str::to_string))
+                                })
+                                .collect::<Result<_, _>>()?,
+                        );
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                // No notice comes once the session's task has ended; the
+                // statement's own messages then end with the reason.
+                Some(notice) = self.notices.recv() => {
+                    Self::pass_on_notice(notice, started, live_stats, &mut result).await?;
                 }
-                _ => {}
+                // The page went away while the statement was running.
+                () = async {
+                    match live_stats {
+                        Some(live_stats) => live_stats.closed().await,
+                        None => std::future::pending().await,
+                    }
+                } => return Err(Error::AnalysisAbandoned),
+                _ = clock.tick(), if live_stats.is_some() => {
+                    let live_stats = live_stats.expect("the branch runs only with live stats");
+                    live_stats
+                        .send(AnalysisEvent::Clock {
+                            at_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        })
+                        .await
+                        .map_err(|_| Error::AnalysisAbandoned)?;
+                }
             }
         }
         result.elapsed_ms = started.elapsed().as_millis() as u64;
-        // The server sends a statement's notices ahead of its result, so all
-        // of them have arrived by now.
+        // The server sends a statement's notices ahead of the end of its
+        // result, so all of them have arrived by now.
         while let Ok(notice) = self.notices.try_recv() {
-            result.notices.push(notice);
+            Self::pass_on_notice(notice, started, live_stats, &mut result).await?;
         }
         Ok(result)
+    }
+
+    /// Hand one notice about the statement that was sent at `statement_sent`
+    /// to whoever reads it: a live-stats message of an analyzed statement
+    /// goes to `live_stats`, and anything else the server said is kept among
+    /// `result`'s notices.
+    async fn pass_on_notice(
+        notice: Notice,
+        statement_sent: Instant,
+        live_stats: Option<&mpsc::Sender<AnalysisEvent>>,
+        result: &mut StatementResult,
+    ) -> Result<(), Error> {
+        match (
+            notice.message.strip_prefix(LIVE_STATS_NOTICE_PREFIX),
+            live_stats,
+        ) {
+            (Some(message_json), Some(live_stats)) => {
+                let event = AnalysisEvent::parse_live_stats(
+                    message_json,
+                    notice.arrived_at.duration_since(statement_sent),
+                )?;
+                live_stats
+                    .send(event)
+                    .await
+                    .map_err(|_| Error::AnalysisAbandoned)
+            }
+            _ => {
+                result.notices.push(notice.message);
+                Ok(())
+            }
+        }
     }
 }
 
