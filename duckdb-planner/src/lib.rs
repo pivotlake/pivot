@@ -66,7 +66,10 @@ mod types;
 use std::sync::Arc;
 
 use duckdb_bridge::ffi;
+// The bridge's C++ allocation operators call into this allocator, so it is
+// linked into every binary that links the bridge.
 use thiserror::Error;
+use tikv_jemalloc_sys as _;
 
 pub use catalog_provider::{DuckDBTable, DuckDBTransaction};
 pub use duckdb_bridge::duckdb_types::LogicalTypeId;

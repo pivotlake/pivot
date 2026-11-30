@@ -2238,6 +2238,7 @@ dependencies = [
  "rstest",
  "tempfile",
  "thiserror 2.0.18",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

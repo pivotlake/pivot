@@ -11,6 +11,7 @@ autocxx = "0.30.0"
 thiserror = { workspace = true }
 arrow = "58.0.0"
 dispatch = { workspace = true }
+tikv-jemalloc-sys = "0.6"
 
 [dev-dependencies]
 libc = { workspace = true }
