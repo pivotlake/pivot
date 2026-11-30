@@ -118,8 +118,15 @@ jobs:
       # and docker-load them, so a cache hit never pulls from Docker Hub — faster
       # and free of anonymous pull rate limits. On a miss (first run, or a tag
       # bump) we pull once and save for next time.
+      #
+      # The self-hosted runners share one home directory, which keeps the
+      # tarballs between runs, so the cache is left out there: restoring it
+      # rewrites the tarballs in place while another runner's job is loading
+      # them, and that load then fails on a truncated file. For the same
+      # reason a tarball is saved under another name and moved into place, so
+      # a job that finds it finds all of it.
       - name: Cache object-store test images
-        if: matrix.check == 'test' && (matrix.crate == 'datastore-pivotlake' || matrix.crate == 'datastore-iceberg' || matrix.crate == 'bin')
+        if: runner.environment == 'github-hosted' && matrix.check == 'test' && (matrix.crate == 'datastore-pivotlake' || matrix.crate == 'datastore-iceberg' || matrix.crate == 'bin')
         uses: actions/cache@v4
         with:
           path: ~/docker-images
@@ -133,7 +140,7 @@ jobs:
             if [ -f "$tar" ]; then
               echo "load $image"; docker load -i "$tar"
             else
-              echo "pull $image"; docker pull "$image" && docker save "$image" -o "$tar"
+              echo "pull $image"; docker pull "$image" && docker save "$image" -o "$tar.$$" && mv "$tar.$$" "$tar"
             fi
           done
 
