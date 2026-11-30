@@ -204,6 +204,23 @@ struct ColumnPages {
     contiguous_rows: u32,
 }
 
+impl ColumnPages {
+    /// How many rows page `idx` holds, if it has arrived and still has
+    /// rows to cut: the collection holds it, or holds its key after
+    /// letting go of its bytes.
+    fn find_rows_of_arrived_page(&self, idx: usize) -> Option<u32> {
+        match self.pages.get(idx) {
+            Some(Some(page)) => Some(page.rows),
+            _ => {
+                let mut unpinned_pages = self.unpinned_pages.iter();
+                unpinned_pages
+                    .find(|page| page.idx == idx)
+                    .map(|page| page.rows)
+            }
+        }
+    }
+}
+
 /// The pages of one row group as they arrive, and the ranges cut from them.
 pub(crate) struct RowGroupPages {
     metadata: QueryRowGroupMetadata,
@@ -337,8 +354,10 @@ impl RowGroupPages {
             cache_key,
             content,
         }));
-        while let Some(Some(next)) = pages.pages.get(pages.contiguous_pages) {
-            pages.contiguous_rows += next.rows;
+        // Pages arrive in any order, and one that arrived before the
+        // page ahead of it may have been let go of since.
+        while let Some(rows) = pages.find_rows_of_arrived_page(pages.contiguous_pages) {
+            pages.contiguous_rows += rows;
             pages.contiguous_pages += 1;
         }
     }
@@ -828,6 +847,26 @@ mod tests {
 
         assert!(!is_every_page_back);
         assert_eq!(pages.held_pages(0), 0);
+    }
+
+    #[test]
+    fn a_page_let_go_of_before_the_page_ahead_of_it_arrived_counts_as_arrived() {
+        let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 40_000));
+        let file = pages.metadata().get_metadata().open_file.clone();
+        let second_page_key = CacheKey::new(file, 16, 9);
+        pages.insert_page(
+            0,
+            1,
+            20_000,
+            20_000,
+            data_page(20_000),
+            Some(second_page_key),
+        );
+        pages.unpin_pages_of_sent_rows();
+
+        pages.insert_page(0, 0, 0, 20_000, data_page(20_000), None);
+
+        assert_eq!(pages.count_ready_rows(), 40_000);
     }
 
     #[test]
