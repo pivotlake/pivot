@@ -98,6 +98,18 @@ pub fn row_group_eliminated(
     if stats.null_count == Some(row_group.num_rows) {
         return Ok(true);
     }
+    // Fixed-width bounds are ordered against the constant where they are
+    // stored. The cases are those of `bounds_eliminate`.
+    if let Some((min, max)) = stats.order_bounds_against(constant.get().0) {
+        return Ok(match compare_type {
+            CompareType::NotEqual => min.is_eq() && max.is_eq(),
+            CompareType::Equal => min.is_gt() || max.is_lt(),
+            CompareType::Less => min.is_ge(),
+            CompareType::Greater => max.is_le(),
+            CompareType::LessEqual => min.is_gt(),
+            CompareType::GreaterEqual => max.is_lt(),
+        });
+    }
     let (Some(min), Some(max)) = (stats.min(), stats.max()) else {
         return Ok(false);
     };

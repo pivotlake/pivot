@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, Scalar, TimestampMicrosecondArray};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 
 use planner::expression::{CompareType, Expression, Function, JsonPath};
 use planner::types::{Type, UTC_TIMEZONE, physical_arrow_type};
@@ -127,10 +127,11 @@ impl PushedPredicate {
     /// The column-chunk index this predicate's statistics live on in `rg`: the
     /// column's own leaf for a plain predicate, or the shredded typed leaf for
     /// a variant path. `None` means pruning is not sound for this row group.
-    fn leaf_for_row_group(&self, rg: &RowGroupMetadata) -> Option<usize> {
+    /// `first_leaves` holds the first leaf of each column of `rg`'s schema.
+    fn leaf_for_row_group(&self, rg: &RowGroupMetadata, first_leaves: &[usize]) -> Option<usize> {
         let fields = rg.schema.fields();
         if self.path.is_empty() {
-            return Some(first_leaf(fields, self.column_idx));
+            return Some(first_leaves[self.column_idx]);
         }
         let leaves = variant_shredded_leaves(fields, self.column_idx, &self.path)?;
         let target = self
@@ -172,9 +173,8 @@ impl ParquetTable {
     /// when every row group is removed.
     pub fn prune_row_groups(&self, predicates: &[PushedPredicate]) -> ParquetTable {
         let mut pruned = self.clone();
-        pruned
-            .row_groups_mut()
-            .retain(|rg| !is_eliminated_by_statistics(rg, predicates));
+        let mut pruner = StatisticsPruner::new(predicates);
+        pruned.row_groups_mut().retain(|rg| !pruner.eliminates(rg));
         pruned
     }
 
@@ -189,8 +189,9 @@ impl ParquetTable {
         predicates: &[PushedPredicate],
         dispatcher: &DataFlowDispatcher,
     ) {
+        let mut pruner = StatisticsPruner::new(predicates);
         for row_group in self.row_groups() {
-            if is_eliminated_by_statistics(row_group, predicates) {
+            if pruner.eliminates(row_group) {
                 dispatcher.report_planning_stat(ROW_GROUP_PRUNED_BY_STATISTICS, || {
                     row_group.describe_for_live_stats()
                 });
@@ -199,19 +200,50 @@ impl ParquetTable {
     }
 }
 
-/// Whether the statistics of `row_group` prove that none of its rows can
-/// match one of `predicates`. A statistics comparison that fails proves
-/// nothing.
-fn is_eliminated_by_statistics(
-    row_group: &RowGroupMetadata,
-    predicates: &[PushedPredicate],
-) -> bool {
-    predicates.iter().any(|predicate| {
-        predicate.leaf_for_row_group(row_group).is_some_and(|leaf| {
-            row_group_eliminated(row_group, leaf, predicate.compare_type, &predicate.value)
-                .unwrap_or(false)
+/// Tests row groups against the statistics of pushed predicates.
+struct StatisticsPruner<'predicates> {
+    predicates: &'predicates [PushedPredicate],
+    /// The first leaf of each column of the schema of the row group tested
+    /// last. Row groups that share a schema share these, so they are counted
+    /// once per schema.
+    first_leaves_of_schema: Option<(SchemaRef, Vec<usize>)>,
+}
+
+impl<'predicates> StatisticsPruner<'predicates> {
+    fn new(predicates: &'predicates [PushedPredicate]) -> Self {
+        Self {
+            predicates,
+            first_leaves_of_schema: None,
+        }
+    }
+
+    /// Whether the statistics of `row_group` prove that none of its rows can
+    /// match one of the predicates. A statistics comparison that fails proves
+    /// nothing.
+    fn eliminates(&mut self, row_group: &RowGroupMetadata) -> bool {
+        let shares_schema = matches!(
+            &self.first_leaves_of_schema,
+            Some((schema, _)) if Arc::ptr_eq(schema, &row_group.schema)
+        );
+        if !shares_schema {
+            let first_leaves = (0..row_group.schema.fields().len())
+                .map(|column| first_leaf(row_group.schema.fields(), column))
+                .collect();
+            self.first_leaves_of_schema = Some((Arc::clone(&row_group.schema), first_leaves));
+        }
+        let (_, first_leaves) = self
+            .first_leaves_of_schema
+            .as_ref()
+            .expect("the schema's first leaves were just counted");
+        self.predicates.iter().any(|predicate| {
+            predicate
+                .leaf_for_row_group(row_group, first_leaves)
+                .is_some_and(|leaf| {
+                    row_group_eliminated(row_group, leaf, predicate.compare_type, &predicate.value)
+                        .unwrap_or(false)
+                })
         })
-    })
+    }
 }
 
 /// A top-level column and the optional variant path whose statistics can prune.

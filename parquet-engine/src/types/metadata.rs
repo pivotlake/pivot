@@ -11,8 +11,9 @@
 use crate::thrift::general::CompressionCodec;
 use crate::types::leaves::projected_leaves;
 use crate::types::table::ParquetTable;
-use arrow_array::{Array, ArrayRef, Scalar};
-use arrow_schema::SchemaRef;
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
+use arrow_schema::{DataType, SchemaRef};
 use dispatch::Projection;
 use dispatch::io::OpenFile;
 use roaring::RoaringTreemap;
@@ -78,6 +79,59 @@ impl<'a> ColumnStatistics<'a> {
     /// This row group's largest value, on the same terms as [`Self::exact_min`].
     pub fn exact_max(&self) -> Option<Scalar<ArrayRef>> {
         self.max().filter(|_| self.max_is_exact)
+    }
+
+    /// How this row group's lower and upper bound each order against
+    /// `constant`, a single value. The bounds are read in place from the file's
+    /// columns of bounds. `None` where a bound is missing, the constant is null,
+    /// or the bounds are not fixed-width values, strings or binary values of the
+    /// constant's type.
+    pub fn order_bounds_against(
+        &self,
+        constant: &dyn Array,
+    ) -> Option<(std::cmp::Ordering, std::cmp::Ordering)> {
+        if constant.is_null(0) {
+            return None;
+        }
+        Some((
+            self.order_bound_against(self.min?.as_ref(), constant)?,
+            self.order_bound_against(self.max?.as_ref(), constant)?,
+        ))
+    }
+
+    /// How this row group's value in a leaf's column of bounds orders against
+    /// `constant`.
+    fn order_bound_against(
+        &self,
+        bounds: &dyn Array,
+        constant: &dyn Array,
+    ) -> Option<std::cmp::Ordering> {
+        if bounds.is_null(self.row_group) || bounds.data_type() != constant.data_type() {
+            return None;
+        }
+        downcast_primitive_array!(
+            (bounds, constant) => {
+                Some(bounds.value(self.row_group).compare(constant.value(0)))
+            }
+            // Strings and binary values order by their bytes.
+            (DataType::Utf8View, DataType::Utf8View) => Some(
+                bounds.as_string_view().value(self.row_group).as_bytes()
+                    .cmp(constant.as_string_view().value(0).as_bytes()),
+            ),
+            (DataType::Utf8, DataType::Utf8) => Some(
+                bounds.as_string::<i32>().value(self.row_group).as_bytes()
+                    .cmp(constant.as_string::<i32>().value(0).as_bytes()),
+            ),
+            (DataType::BinaryView, DataType::BinaryView) => Some(
+                bounds.as_binary_view().value(self.row_group)
+                    .cmp(constant.as_binary_view().value(0)),
+            ),
+            (DataType::Binary, DataType::Binary) => Some(
+                bounds.as_binary::<i32>().value(self.row_group)
+                    .cmp(constant.as_binary::<i32>().value(0)),
+            ),
+            _ => None
+        )
     }
 
     /// Slice this row group's own value out of a leaf's column of bounds.
