@@ -87,7 +87,8 @@ pub use types::arrow_map::{
 };
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
-    CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeleteSource, FileDeletes,
+    CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeleteSource,
+    DeletedPositionsCollector, FileDeletes, ReleaseDeletedPositions, ScannedDeleteFile,
 };
 pub use types::leaves::{
     ShreddedScalarPath, first_leaf, leaf_count, leaf_fields, variant_shredded_leaves,

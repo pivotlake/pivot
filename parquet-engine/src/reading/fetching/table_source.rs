@@ -27,10 +27,10 @@
 //! A row group of a file whose deleted positions are still to be read is
 //! queued only once they are: the file is claimed first, as one
 //! [`FileAwaitingDeletes`], by the one worker that reads them, and its row
-//! groups are queued by that worker when the read is back (see
-//! [`FilesAwaitingDeletes`]). The positions are held by those row groups
-//! alone, so a scan holds the positions of the files it is reading and of no
-//! other.
+//! groups are queued once every position is gathered, by whichever worker
+//! gathers the last (see [`FilesAwaitingDeletes`]). The positions are held by
+//! those row groups alone, so a scan holds the positions of the files it is
+//! reading and of no other.
 
 use crate::types::deletes::FileDeletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
@@ -209,6 +209,10 @@ struct ScanQueues {
     /// Those of `unreleased_files` that came from
     /// `files_with_cached_row_groups`.
     unreleased_files_with_cached_row_groups: AtomicUsize,
+    /// The index the next row group of a Parquet file of deleted positions
+    /// goes through the scan's stages by: past the table's row groups, which
+    /// go by their place in the table.
+    next_delete_row_group_index: AtomicUsize,
     filter: Option<RowGroupFilter>,
     speculation: Option<Arc<SpeculationGate>>,
 }
@@ -516,6 +520,17 @@ impl FilesAwaitingDeletes {
         drop(reservation);
     }
 
+    /// Indices for `count` row groups of a Parquet file of deleted positions
+    /// to go through the scan's stages by, which tell row groups apart by
+    /// index: none is the index of another row group of the scan.
+    pub fn reserve_row_group_indices(&self, count: usize) -> std::ops::Range<usize> {
+        let first = self
+            .queues
+            .next_delete_row_group_index
+            .fetch_add(count, Ordering::Relaxed);
+        first..first + count
+    }
+
     /// Whether a file's row groups are still to be queued: no worker is done
     /// while one is, as any of them may be the one to read those.
     pub fn has_unreleased_files(&self) -> bool {
@@ -638,6 +653,7 @@ pub fn create_scan_source(
         released_reads: (0..node_count).map(|_| Injector::new()).collect(),
         files_with_cached_row_groups: Injector::new(),
         unreleased_files: AtomicUsize::new(files.len()),
+        next_delete_row_group_index: AtomicUsize::new(table.row_groups.len()),
         unreleased_files_with_cached_row_groups: AtomicUsize::new(
             files
                 .iter()

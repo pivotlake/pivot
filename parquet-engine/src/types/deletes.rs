@@ -6,13 +6,20 @@
 //! reaches the file, and holds them only while it reads the file's row
 //! groups. Positions planning did read arrive already read, and a scan takes
 //! them as they are.
+//!
+//! A scan gathers a file's positions in a [`DeletedPositionsCollector`]. A
+//! blob's are decoded as soon as its bytes are back. A Parquet file's are
+//! decoded by the stages that decode the table's own row groups: its row
+//! groups go through them marked with their [`ScannedDeleteFile`], and each
+//! batch decoded from one goes to the collector, not to the scan's output.
 
 use crate::types::columns::TableColumns;
+use crate::types::projection::Projection;
 use arrow_array::RecordBatch;
 use object_storage::{DataFile, FileSlice};
 use roaring::RoaringTreemap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What reading a file's deleted positions may fail with, as the table
 /// format words it.
@@ -47,9 +54,9 @@ pub enum DeleteSource {
         slice: FileSlice,
         decode: DecodeDeletedPositions,
     },
-    /// A Parquet file whose rows each name a deleted position. It is read
-    /// whole by `columns`, and `collect` takes the positions out of each
-    /// batch of them.
+    /// A Parquet file whose rows each name a deleted position. Its bytes are
+    /// read whole, its row groups are decoded by `columns` as a table's are,
+    /// and `collect` takes the positions out of each batch of them.
     ParquetFile {
         file: DataFile,
         columns: TableColumns,
@@ -125,5 +132,138 @@ impl FileDeletes {
     /// metadata counts them exactly.
     pub fn deleted_row_count(&self) -> Option<u64> {
         self.deleted_row_count
+    }
+}
+
+/// Takes every position deleted from a data file, once a scan has gathered
+/// them all.
+pub type ReleaseDeletedPositions = Box<dyn FnOnce(RoaringTreemap) + Send>;
+
+/// The positions deleted from one data file as a scan gathers them from the
+/// file's sources, on whichever workers decode them.
+///
+/// It starts from the positions planning read and counts the parts still to
+/// come: a source whose bytes are not back, and each row group of a Parquet
+/// source not decoded to its last row. Once none is left it hands every
+/// position gathered to what the scan releases the file's row groups with.
+pub struct DeletedPositionsCollector {
+    gathering: Mutex<Gathering>,
+}
+
+struct Gathering {
+    /// The positions gathered so far.
+    deleted: RoaringTreemap,
+    /// How many parts are still to come.
+    parts_left: usize,
+    /// What takes the positions once they are all gathered; `None` once it
+    /// has.
+    release: Option<ReleaseDeletedPositions>,
+}
+
+impl DeletedPositionsCollector {
+    /// A collector holding `deleted`, with `sources` sources still to be
+    /// read, that hands every position to `release` once they are gathered.
+    pub fn new(deleted: RoaringTreemap, sources: usize, release: ReleaseDeletedPositions) -> Self {
+        assert!(sources > 0, "positions are gathered from a source");
+        Self {
+            gathering: Mutex::new(Gathering {
+                deleted,
+                parts_left: sources,
+                release: Some(release),
+            }),
+        }
+    }
+
+    /// Add `positions` to those gathered so far.
+    pub fn add(&self, positions: RoaringTreemap) {
+        self.gathering.lock().unwrap().deleted |= positions;
+    }
+
+    /// Hand `collect` the positions gathered so far, for it to add to.
+    pub fn collect<E>(
+        &self,
+        collect: impl FnOnce(&mut RoaringTreemap) -> Result<(), E>,
+    ) -> Result<(), E> {
+        collect(&mut self.gathering.lock().unwrap().deleted)
+    }
+
+    /// Count `row_groups` more parts to come: the row groups a Parquet
+    /// source turned out to hold, before any of them is sent to be decoded.
+    pub fn expect_row_groups(&self, row_groups: usize) {
+        self.gathering.lock().unwrap().parts_left += row_groups;
+    }
+
+    /// Count one part as gathered: a source read, or a row group decoded to
+    /// its last row. The last one releases the positions.
+    pub fn finish_part(&self) {
+        let gathered = {
+            let mut gathering = self.gathering.lock().unwrap();
+            gathering.parts_left -= 1;
+            (gathering.parts_left == 0).then(|| {
+                let release = gathering
+                    .release
+                    .take()
+                    .expect("positions are released once");
+                (release, std::mem::take(&mut gathering.deleted))
+            })
+        };
+        // Released outside the lock: releasing queues row groups and wakes
+        // workers.
+        if let Some((release, deleted)) = gathered {
+            release(deleted);
+        }
+    }
+}
+
+/// A Parquet file of deleted positions a scan is decoding. Its row groups go
+/// through the scan's stages marked with it: they are decoded by the file's
+/// own columns, and what is decoded from them is collected, not returned.
+pub struct ScannedDeleteFile {
+    /// The file's path, which an error decoding it names.
+    path: String,
+    /// The columns its row groups are read by: all of the file's.
+    projection: Projection,
+    collect: CollectDeletedPositions,
+    collector: Arc<DeletedPositionsCollector>,
+}
+
+impl ScannedDeleteFile {
+    pub fn new(
+        path: String,
+        projection: Projection,
+        collect: CollectDeletedPositions,
+        collector: Arc<DeletedPositionsCollector>,
+    ) -> Self {
+        Self {
+            path,
+            projection,
+            collect,
+            collector,
+        }
+    }
+
+    /// The columns the file's row groups are read by.
+    pub fn projection(&self) -> &Projection {
+        &self.projection
+    }
+
+    /// Add the positions the rows of `batch`, decoded from the file, delete
+    /// to those gathered for the data file.
+    pub fn collect(&self, batch: &RecordBatch) -> Result<(), DeleteError> {
+        self.collector
+            .collect(|deleted| (self.collect)(batch, deleted))
+    }
+
+    /// Count one of the file's row groups as decoded to its last row.
+    pub fn finish_row_group(&self) {
+        self.collector.finish_part();
+    }
+
+    /// The error of the engine failing to decode the file with `error`.
+    pub fn fail_to_read(&self, error: DeleteError) -> DeleteSourceError {
+        DeleteSourceError {
+            file: self.path.clone(),
+            source: error,
+        }
     }
 }

@@ -45,9 +45,16 @@
 //! A table scan's fetcher also reads the positions a table format deleted
 //! from a file, for the files that came with some still to be read (see
 //! [`FilesAwaitingDeletes`]). It claims such a file as it claims a read, and
-//! is then the only one to read the file's positions; once they are all
-//! back it queues the file's row groups, which hold them from then on, for
-//! any worker to claim. The order of the next read asked for is then:
+//! is then the only one to read the file's sources of positions. A blob is
+//! decoded as soon as its bytes are back. A Parquet file's bytes are cut
+//! into its row groups, which are sent on to be decoded by the stages that
+//! decode the table's own, marked with the file they are of (see
+//! [`ScannedDeleteFile`]). Everything gathered goes to the file's
+//! [`DeletedPositionsCollector`]. Once it holds every position it queues the
+//! file's row groups, which hold them from then on, for any worker to claim:
+//! from this fetcher when the last gathered were a blob's, from the decoder
+//! of a Parquet file's last row otherwise. The order of the next read asked
+//! for is then:
 //!
 //! 1. the positions of a file with a row group whose every page of the
 //!    columns the scan reads was in the decompressed cache when the scan was
@@ -58,26 +65,31 @@
 //!    the scan's columns to read.
 //!
 //! A file's read counts against the read-ahead budget too, from the claim
-//! until its row groups are queued: the bytes of the positions, and for a
-//! file of that last kind the projected bytes of its row groups, which are
-//! asked for next. So the positions of a file are asked
-//! for only when the worker has room to read the file's row groups, and a
-//! scan holds the positions of the files it is reading and of few others.
+//! until its row groups are queued, on whichever worker queues them: the
+//! bytes of the positions, and for a file of that last kind the projected
+//! bytes of its row groups, which are asked for next. So the positions of a
+//! file are asked for only when the worker has room to read the file's row
+//! groups, and a scan holds the positions of the files it is reading and of
+//! few others.
 
+use crate::metadata::footer_len_from_tail;
 use crate::reading::fetching::table_source::{FileAwaitingDeletes, FilesAwaitingDeletes, NextRead};
-use crate::reading::in_memory_file::InMemoryFileDecoder;
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
-use crate::types::deletes::{DeleteSource, DeleteSourceError};
-use crate::types::metadata::QueryRowGroupMetadata;
+use crate::types::columns::TableColumns;
+use crate::types::deletes::{
+    DeleteSource, DeleteSourceError, DeletedPositionsCollector, ScannedDeleteFile,
+};
+use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata};
 use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
+use crate::types::table::{Error as TableError, ParquetTable, row_groups_from_footer};
 use bytes::Bytes;
 use dispatch::Receiver;
 use dispatch::Sender;
 use dispatch::Unary;
 use dispatch::WorkStatus;
 use dispatch::io::{
-    OpenFile, OperatorIO, ReadAheadCharge, ReadMedium, ReadRequestId, ReadResponse,
+    OpenFile, OperatorIO, ReadAheadCharge, ReadData, ReadMedium, ReadRequestId, ReadResponse,
 };
 use dispatch::memory::memory_ctx;
 use dispatch::{SharedWorkQueueReceiver, SharedWorkQueueSender};
@@ -90,25 +102,13 @@ enum InFlightRead {
     /// A row group's projected column chunks, with what the read counts
     /// against the worker's read-ahead budget.
     RowGroup(RowGroupRequest, ReadAheadCharge),
-    /// One source of the deleted positions of the file kept under `file` in
-    /// [`RowGroupFetcher::files_being_read`], read from `open_file`.
+    /// One source of a file's deleted positions, read from `open_file`,
+    /// whose positions go to `collector`.
     DeleteSource {
-        file: usize,
         source: DeleteSource,
         open_file: OpenFile,
+        collector: Arc<DeletedPositionsCollector>,
     },
-}
-
-/// A claimed file whose deleted positions are on their way.
-struct FileBeingRead {
-    file: FileAwaitingDeletes,
-    /// The positions read so far.
-    deleted: RoaringTreemap,
-    /// How many of the file's sources are still on their way.
-    reads_in_flight: usize,
-    /// What the file counts against the worker's read-ahead budget until
-    /// its row groups are queued.
-    _read_ahead_charge: ReadAheadCharge,
 }
 
 /// `ReadsReceiver` is the source of what is expected to need a read: a table
@@ -134,13 +134,6 @@ pub struct RowGroupFetcher<ReadsReceiver: Receiver<NextRead>> {
     files_awaiting_deletes: Option<FilesAwaitingDeletes>,
     /// The reads on their way.
     in_flight: HashMap<ReadRequestId, InFlightRead>,
-    /// The files this fetcher claimed, until the last of their positions is
-    /// back, each under the key its reads carry.
-    files_being_read: HashMap<usize, FileBeingRead>,
-    next_file_key: usize,
-    /// Decodes the Parquet files among the sources of deleted positions,
-    /// built with the first one read.
-    delete_file_decoder: Option<InMemoryFileDecoder>,
     /// The row groups whose reads are back, oldest first, waiting to be sent
     /// on until no in-memory row group is left.
     fetched_row_groups: VecDeque<RowGroupBuffer>,
@@ -170,9 +163,6 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             uncached_row_groups_receiver,
             files_awaiting_deletes,
             in_flight: HashMap::new(),
-            files_being_read: HashMap::new(),
-            next_file_key: 0,
-            delete_file_decoder: None,
             fetched_row_groups: VecDeque::new(),
             custom_stat_sender,
         }
@@ -183,7 +173,11 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     /// else when there is one, otherwise an uncached row group, otherwise
     /// what is expected to need a read, this worker's own queue first, then a
     /// peer's.
-    fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
+    fn issue_next_read(
+        &mut self,
+        sender: &mut dyn Sender<RowGroupBuffer>,
+        io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<WorkStatus> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
@@ -203,7 +197,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         match next {
             None => return Ok(WorkStatus::Pending),
             Some(NextRead::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
-            Some(NextRead::FileDeletes(file)) => self.read_file_deletes(file, io)?,
+            Some(NextRead::FileDeletes(file)) => self.read_file_deletes(file, sender, io)?,
         }
         Ok(WorkStatus::Ran)
     }
@@ -251,10 +245,13 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 
     /// Ask for every source of the deleted positions of `file` still to be
-    /// read. The file's row groups are queued once the last one is back.
+    /// read. The file's row groups are queued once the positions of the last
+    /// one are gathered, and the file counts against the read-ahead budget,
+    /// and holds its place in a Top-N scan's allowance, until then.
     fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
+        sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let deletes = file.deletes().clone();
@@ -276,17 +273,21 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         };
         let read_ahead_charge =
             io.charge_read_ahead(self.read_medium, delete_bytes + row_group_bytes);
-        let key = self.next_file_key;
-        self.next_file_key += 1;
-        let mut file_being_read = FileBeingRead {
-            file,
-            deleted: deletes
-                .read_positions()
-                .map(|read| RoaringTreemap::clone(read))
-                .unwrap_or_default(),
-            reads_in_flight: 0,
-            _read_ahead_charge: read_ahead_charge,
-        };
+        let files_awaiting_deletes = self.files_awaiting_deletes().clone();
+        let deleted = deletes
+            .read_positions()
+            .map(|read| RoaringTreemap::clone(read))
+            .unwrap_or_default();
+        // Whichever worker gathers the last position releases the file: this
+        // one when that is a blob's, a decoder's when it is a Parquet file's.
+        let collector = Arc::new(DeletedPositionsCollector::new(
+            deleted,
+            deletes.unread_sources().len(),
+            Box::new(move |deleted| {
+                files_awaiting_deletes.release(file, &Arc::new(deleted));
+                drop(read_ahead_charge);
+            }),
+        ));
         for source in deletes.unread_sources() {
             let slice = source.slice();
             let open_file = slice
@@ -297,14 +298,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
                 .map_err(|error| fail_to_read(source, Box::new(error)))?;
             if slice.range.len == 0 {
                 // The ring is never asked for an empty range.
-                collect_deleted_positions(
-                    &mut self.delete_file_decoder,
-                    source,
-                    Vec::new(),
-                    open_file,
-                    io,
-                    &mut file_being_read.deleted,
-                )?;
+                self.gather_source(source, Vec::new(), open_file, &collector, sender)?;
                 continue;
             }
             let id = io.read(
@@ -315,28 +309,91 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             self.in_flight.insert(
                 id,
                 InFlightRead::DeleteSource {
-                    file: key,
                     source: source.clone(),
                     open_file,
+                    collector: collector.clone(),
                 },
             );
-            file_being_read.reads_in_flight += 1;
-        }
-        if file_being_read.reads_in_flight == 0 {
-            self.release(file_being_read);
-        } else {
-            self.files_being_read.insert(key, file_being_read);
         }
         Ok(())
     }
 
-    /// Queue the row groups of a file whose deleted positions are all read.
-    fn release(&self, file_being_read: FileBeingRead) {
+    /// The files of the table scan this fetcher reads for.
+    fn files_awaiting_deletes(&self) -> &FilesAwaitingDeletes {
         self.files_awaiting_deletes
             .as_ref()
             .expect("only a table scan's source hands out files")
-            .release(file_being_read.file, &Arc::new(file_being_read.deleted));
     }
+
+    /// Take in `bytes`, everything `source` holds, read from `open_file`. A
+    /// blob's positions are decoded here and go to `collector`. A Parquet
+    /// file's row groups with any row are sent on to be decoded, each from
+    /// the bytes in hand and marked with the file, and `collector` counts
+    /// them as still to come before the source counts as read.
+    fn gather_source(
+        &self,
+        source: &DeleteSource,
+        bytes: Vec<u8>,
+        open_file: OpenFile,
+        collector: &Arc<DeletedPositionsCollector>,
+        sender: &mut dyn Sender<RowGroupBuffer>,
+    ) -> dispatch::UnaryResult<()> {
+        let row_groups = match source {
+            DeleteSource::Blob { decode, .. } => {
+                let positions = decode(&bytes).map_err(dispatch::UnaryError::Operator)?;
+                collector.add(positions);
+                Vec::new()
+            }
+            DeleteSource::ParquetFile {
+                columns, collect, ..
+            } => {
+                let bytes = Bytes::from(bytes);
+                let row_groups = parse_row_groups(&bytes, open_file, columns)
+                    .map_err(|error| fail_to_read(source, Box::new(error)))?;
+                let file_table = ParquetTable::new(row_groups);
+                let projection = Projection::all(file_table.schema().fields().len());
+                let delete_file = Arc::new(ScannedDeleteFile::new(
+                    locate(source),
+                    projection.clone(),
+                    collect.clone(),
+                    collector.clone(),
+                ));
+                // A row group with no row has no page for a stage to see,
+                // and no position to gather.
+                let with_rows: Vec<usize> = (0..file_table.row_groups().len())
+                    .filter(|&index| file_table.row_groups()[index].num_rows > 0)
+                    .collect();
+                let row_group_indices = self
+                    .files_awaiting_deletes()
+                    .reserve_row_group_indices(with_rows.len());
+                with_rows
+                    .into_iter()
+                    .zip(row_group_indices)
+                    .map(|(index, row_group_index)| {
+                        let row_group = QueryRowGroupMetadata::of_delete_file(
+                            &file_table,
+                            index,
+                            row_group_index,
+                            delete_file.clone(),
+                        );
+                        build_row_group_buffer(row_group, &projection, &bytes)
+                            .map_err(|error| fail_to_read(source, Box::new(error)))
+                    })
+                    .collect::<dispatch::UnaryResult<Vec<_>>>()?
+            }
+        };
+        collector.expect_row_groups(row_groups.len());
+        collector.finish_part();
+        for row_group in row_groups {
+            sender.send(row_group)?;
+        }
+        Ok(())
+    }
+}
+
+/// The path of the object `source` is read from.
+fn locate(source: &DeleteSource) -> String {
+    source.slice().file.file.path.to_string()
 }
 
 /// The error of a `source` of deleted positions the engine could not read.
@@ -345,38 +402,59 @@ fn fail_to_read(
     error: Box<dyn std::error::Error + Send + Sync>,
 ) -> dispatch::UnaryError {
     crate::op_err(DeleteSourceError {
-        file: source.slice().file.file.path.to_string(),
+        file: locate(source),
         source: error,
     })
 }
 
-/// Add to `deleted` the positions `source` holds, read whole as `bytes` from
-/// `open_file`.
-fn collect_deleted_positions(
-    delete_file_decoder: &mut Option<InMemoryFileDecoder>,
-    source: &DeleteSource,
-    bytes: Vec<u8>,
+/// The row groups of the Parquet file whose whole content is `bytes`, read by
+/// `columns` from `open_file`, which its pages are cached under.
+fn parse_row_groups(
+    bytes: &Bytes,
     open_file: OpenFile,
-    io: &mut OperatorIO,
-    deleted: &mut RoaringTreemap,
-) -> dispatch::UnaryResult<()> {
-    match source {
-        DeleteSource::Blob { decode, .. } => {
-            *deleted |= decode(&bytes).map_err(dispatch::UnaryError::Operator)?;
-        }
-        DeleteSource::ParquetFile {
-            columns, collect, ..
-        } => {
-            let batches = delete_file_decoder
-                .get_or_insert_with(InMemoryFileDecoder::new)
-                .decode(Bytes::from(bytes), open_file, columns, io)
-                .map_err(|error| fail_to_read(source, Box::new(error)))?;
-            for batch in &batches {
-                collect(batch, deleted).map_err(dispatch::UnaryError::Operator)?;
-            }
-        }
-    }
-    Ok(())
+    columns: &TableColumns,
+) -> Result<Vec<Arc<RowGroupMetadata>>, TableError> {
+    let footer_length = footer_len_from_tail(bytes)?;
+    let Some(footer_start) = bytes.len().checked_sub(8 + footer_length) else {
+        return Err(TableError::InvalidFooter(format!(
+            "footer length {footer_length} exceeds file size {}",
+            bytes.len()
+        )));
+    };
+    let footer = &bytes[footer_start..bytes.len() - 8];
+    let row_groups = row_groups_from_footer(footer, open_file, columns)?;
+    Ok(row_groups.into_iter().map(Arc::new).collect())
+}
+
+/// `row_group`, of the file whose whole content is `file_bytes`, as a
+/// fetcher sends a row group on: the pages of `projection` the decompressed
+/// cache holds, and the rest out of `file_bytes`.
+fn build_row_group_buffer(
+    row_group: QueryRowGroupMetadata,
+    projection: &Projection,
+    file_bytes: &Bytes,
+) -> Result<RowGroupBuffer, TableError> {
+    let request = RowGroupRequest::from(row_group, projection);
+    let resolved = request
+        .file_ranges()
+        .map(|range| {
+            let end = range
+                .offset
+                .checked_add(range.len)
+                .filter(|end| *end <= file_bytes.len());
+            let Some(end) = end else {
+                return Err(TableError::InvalidFooter(format!(
+                    "a column chunk at offset {} of {} bytes is past the end of the file",
+                    range.offset, range.len
+                )));
+            };
+            Ok(ReadData {
+                offset: range.offset,
+                bytes: vec![file_bytes.slice(range.offset..end)],
+            })
+        })
+        .collect::<Result<Vec<_>, TableError>>()?;
+    Ok(request.into_row_group_buffer_of(resolved, None))
 }
 
 impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for RowGroupFetcher<R> {
@@ -414,19 +492,19 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
     /// scan that asks only on the CPU turn.
     fn saturate_available_io(
         &mut self,
-        _sender: &mut dyn Sender<RowGroupBuffer>,
+        sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if !self.reads_ahead_of_cpu_work {
             return Ok(WorkStatus::Pending);
         }
-        self.issue_next_read(io)
+        self.issue_next_read(sender, io)
     }
 
     fn process_read_response(
         &mut self,
-        _sender: &mut dyn Sender<RowGroupBuffer>,
-        io: &mut OperatorIO,
+        sender: &mut dyn Sender<RowGroupBuffer>,
+        _io: &mut OperatorIO,
         response: ReadResponse,
     ) -> dispatch::UnaryResult<()> {
         let read = self
@@ -440,30 +518,17 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
                 );
             }
             InFlightRead::DeleteSource {
-                file,
                 source,
                 open_file,
+                collector,
             } => {
-                let file_being_read = self
-                    .files_being_read
-                    .get_mut(&file)
-                    .expect("a source is read for a file being read");
-                collect_deleted_positions(
-                    &mut self.delete_file_decoder,
+                self.gather_source(
                     &source,
                     response.into_bytes(),
                     open_file,
-                    io,
-                    &mut file_being_read.deleted,
+                    &collector,
+                    sender,
                 )?;
-                file_being_read.reads_in_flight -= 1;
-                if file_being_read.reads_in_flight == 0 {
-                    let file_being_read = self
-                        .files_being_read
-                        .remove(&file)
-                        .expect("the file is still being read");
-                    self.release(file_being_read);
-                }
             }
         }
         Ok(())
@@ -477,7 +542,7 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
         sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
-        if let WorkStatus::Ran = self.issue_next_read(io)? {
+        if let WorkStatus::Ran = self.issue_next_read(sender, io)? {
             return Ok(WorkStatus::Ran);
         }
         match self.fetched_row_groups.pop_front() {
@@ -496,7 +561,8 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
     /// The row groups still to be asked for or sent on keep the fetcher from
     /// finishing. Those in the shared queues do so on every worker: any of
     /// them may be the one to take the next. So does a file whose row groups
-    /// are not queued yet, whichever worker is reading its deleted positions.
+    /// are not queued yet, whichever workers are reading and decoding its
+    /// deleted positions.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
             || !self.reads_receiver.is_empty()
