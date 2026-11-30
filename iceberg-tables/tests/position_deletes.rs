@@ -1,26 +1,31 @@
 //! What a scan reads of a table carrying Parquet position-delete files: the
-//! rows a delete file names are marked deleted on the data file it names,
-//! and a delete file whose manifest entry rules out every file the scan
-//! reads is not read at all, which a test shows with a delete file the store
-//! does not hold.
+//! rows a delete file names are left out of the data file it names, a delete
+//! file whose manifest entry rules out every file the scan reads is not read
+//! at all, and one whose entry says it names a single data file is read by
+//! the scan of that file, not when the scan is selected. The tests show what
+//! is read with a delete file the store does not hold.
 
 mod support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, UInt32Type};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use dispatch::Projection;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestWriterBuilder,
 };
 use iceberg_tables::{Table, block_on};
 use object_storage::ObjectPath;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use parquet_engine::{ScanSelection, table_input};
 use planner::expression::Expression;
 use support::{
     Fixture, append, choose_next_snapshot_id, commit_manifests, create_table, entry, selected,
-    v_equals,
+    test_pool, v_equals,
 };
 
 /// The field ids the spec reserves for a position-delete file's columns.
@@ -152,22 +157,47 @@ fn commit_delete_file(fixture: &Fixture, table: &Table, delete_file: DataFile) -
     commit_manifests(fixture, table, carried.chain([delete_manifest]).collect())
 }
 
-/// The rows a scan of `table` over `filters` leaves out of each file it
-/// reads, by the file's name and the rows' positions in it, sorted by name.
-fn list_deleted_rows(table: &Table, filters: &[Expression]) -> Vec<(String, Vec<u32>)> {
-    let names = selected(table, filters);
-    let selection = table.select_scan(filters).unwrap();
+/// The rows a scan of `selection`, the files `names` in order, leaves out
+/// of each file, by the file's name and the rows' positions in it, sorted by
+/// name; the scan's error when it fails. Each file is one row group.
+fn scan_deleted_rows(
+    names: Vec<String>,
+    selection: &ScanSelection,
+) -> Result<Vec<(String, Vec<u32>)>, String> {
+    let row_positions = table_input(
+        &test_pool(),
+        &selection.row_groups,
+        Projection::columns([]),
+        true,
+    )
+    .collect()
+    .map_err(|error| error.to_string())?;
+    let mut live: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for batch in &row_positions {
+        let row_group = batch.column(0).as_run::<Int32Type>().values();
+        let row_group = row_group.as_primitive::<UInt32Type>().value(0);
+        let positions = batch.column(1).as_primitive::<UInt32Type>();
+        live[row_group as usize].extend(positions.values());
+    }
     let row_groups = selection.row_groups.row_groups().iter();
     let mut deleted: Vec<(String, Vec<u32>)> = names
         .into_iter()
         .zip(row_groups)
-        .map(|(name, row_group)| {
-            let rows = row_group.deleted_rows_in(0..row_group.num_rows as u32);
+        .zip(live)
+        .map(|((name, row_group), live)| {
+            let rows = (0..row_group.num_rows as u32).filter(|row| !live.contains(row));
             (name, rows.collect())
         })
         .collect();
     deleted.sort_unstable();
-    deleted
+    Ok(deleted)
+}
+
+/// The rows a scan of `table` over `filters` leaves out of each file it
+/// reads (see [`scan_deleted_rows`]).
+fn list_deleted_rows(table: &Table, filters: &[Expression]) -> Vec<(String, Vec<u32>)> {
+    let selection = table.select_scan(filters).unwrap();
+    scan_deleted_rows(selected(table, filters), &selection).unwrap()
 }
 
 #[test]
@@ -183,6 +213,23 @@ fn a_position_delete_file_deletes_its_rows_from_the_data_file_its_entry_referenc
         [
             ("a.parquet".to_string(), vec![0, 3]),
             ("b.parquet".to_string(), vec![])
+        ]
+    );
+}
+
+#[test]
+fn a_position_delete_file_deletes_its_rows_from_the_one_data_file_its_path_bounds_name() {
+    let (fixture, table) = create_table_of_two_files();
+    let mut entry = write_position_deletes(&fixture, "deletes.parquet", "b.parquet", &[2]);
+    let delete_file = bound_file_paths(&fixture, &mut entry, "b.parquet", "b.parquet");
+
+    let table = commit_delete_file(&fixture, &table, delete_file);
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![]),
+            ("b.parquet".to_string(), vec![2])
         ]
     );
 }
@@ -205,6 +252,20 @@ fn a_position_delete_file_deletes_its_rows_from_a_data_file_within_its_path_boun
 }
 
 #[test]
+fn a_position_delete_file_naming_one_data_file_is_read_by_the_scan_of_that_file() {
+    let (fixture, table) = create_table_of_two_files();
+    let mut entry = build_absent_position_deletes(&fixture, "deletes.parquet");
+    let delete_file = reference_data_file(&fixture, &mut entry, "a.parquet");
+    let table = commit_delete_file(&fixture, &table, delete_file);
+
+    let selection_of_every_file = table.select_scan(&[]).unwrap();
+    let scan_of_every_file = scan_deleted_rows(selected(&table, &[]), &selection_of_every_file);
+
+    let error = scan_of_every_file.unwrap_err();
+    assert!(error.contains("deletes.parquet"), "{error}");
+}
+
+#[test]
 fn a_position_delete_file_referencing_a_data_file_the_scan_does_not_read_is_not_read() {
     let (fixture, table) = create_table_of_two_files();
     let mut entry = build_absent_position_deletes(&fixture, "deletes.parquet");
@@ -212,22 +273,20 @@ fn a_position_delete_file_referencing_a_data_file_the_scan_does_not_read_is_not_
     let table = commit_delete_file(&fixture, &table, delete_file);
 
     let deleted = list_deleted_rows(&table, &v_equals(2));
-    let scan_of_every_file = table.select_scan(&[]);
 
     assert_eq!(deleted, [("b.parquet".to_string(), vec![])]);
-    assert!(scan_of_every_file.is_err());
 }
 
 #[test]
 fn a_position_delete_file_whose_path_bounds_exclude_the_scanned_files_is_not_read() {
     let (fixture, table) = create_table_of_two_files();
     let mut entry = build_absent_position_deletes(&fixture, "deletes.parquet");
-    let delete_file = bound_file_paths(&fixture, &mut entry, "a.parquet", "a.parquet");
+    let delete_file = bound_file_paths(&fixture, &mut entry, "a.parquet", "aa.parquet");
     let table = commit_delete_file(&fixture, &table, delete_file);
 
     let deleted = list_deleted_rows(&table, &v_equals(2));
-    let scan_of_every_file = table.select_scan(&[]);
+    let selection_of_every_file = table.select_scan(&[]);
 
     assert_eq!(deleted, [("b.parquet".to_string(), vec![])]);
-    assert!(scan_of_every_file.is_err());
+    assert!(selection_of_every_file.is_err());
 }

@@ -21,8 +21,9 @@
 //!   that cache ([`table`]);
 //! - reading a version: the delete manifests a scan over some filters can
 //!   skip (`ManifestList`), the deletion vectors and position-delete
-//!   files of the files it reads, and their footers, parsed once and held
-//!   in that same cache
+//!   files that apply to each file it reads, matched from the delete
+//!   manifests and left for the scan to read when it reaches the file, and
+//!   the files' footers, parsed once and held in that same cache
 //!   ([`table`]);
 //! - building the next version on top of one ([`commit`]);
 //! - which snapshots and previous metadata files have expired

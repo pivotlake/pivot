@@ -326,16 +326,15 @@ impl RowGroupDecoder {
     /// materializer's index list was drawn from rows that already passed
     /// here, so an index selection has none deleted.
     fn live_rows_of(&self, rows: &Range<u32>) -> Option<BooleanBuffer> {
-        let metadata = self.metadata.get_metadata();
-        if metadata.deleted_rows.is_none()
-            || !matches!(self.metadata.selection(), RowSelection::All)
-            || metadata.count_deleted_in(rows.clone()) == 0
+        if !matches!(self.metadata.selection(), RowSelection::All)
+            || !self.metadata.may_hold_deleted_rows()
+            || self.metadata.count_deleted_in(rows.clone()) == 0
         {
             return None;
         }
         let mut live = BooleanBufferBuilder::new(rows.len());
         live.append_n(rows.len(), true);
-        for position in metadata.deleted_rows_in(rows.clone()) {
+        for position in self.metadata.deleted_rows_in(rows.clone()) {
             live.set_bit((position - rows.start) as usize, false);
         }
         Some(live.finish())

@@ -177,10 +177,15 @@ impl ParquetTable {
 
     /// How many rows the table holds, summed over its row groups' footers less
     /// their deleted rows: the exact count with no data pages read.
+    ///
+    /// # Panics
+    ///
+    /// When some of a file's deleted positions are still to be read: the
+    /// table format that left them to the scan counts the table's rows.
     pub fn total_rows(&self) -> i64 {
         self.row_groups
             .iter()
-            .map(|row_group| row_group.live_rows())
+            .map(|row_group| row_group.num_rows - row_group.count_deleted_rows() as i64)
             .sum()
     }
 
@@ -188,10 +193,10 @@ impl ParquetTable {
     /// the row-group statistics, or `None` when any row group lacks an exact
     /// bound (or the table has none): only a complete set of bounds that are
     /// values the column really holds answers a query's MIN/MAX without a
-    /// scan. A bound held by a row group handed
-    /// deleted rows is no bound either, as the rows holding it may be the
-    /// deleted ones; a row group handed none has none. The scalars carry the
-    /// column's physical storage type.
+    /// scan. A bound held by a row group that may hold deleted rows, read
+    /// yet or not, is no bound either, as the rows holding it may be the
+    /// deleted ones; a row group handed no deletes has none. The scalars
+    /// carry the column's physical storage type.
     pub fn column_min_max(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
         if self.row_groups.is_empty() {
             return None;
@@ -214,7 +219,7 @@ impl ParquetTable {
         }
         let (min, min_row_group) = min?;
         let (max, max_row_group) = max?;
-        if min_row_group.deleted_rows.is_some() || max_row_group.deleted_rows.is_some() {
+        if min_row_group.deletes.is_some() || max_row_group.deletes.is_some() {
             return None;
         }
         Some((min, max))
@@ -380,7 +385,7 @@ pub(crate) fn row_groups_from_metadata(
                 statistics: statistics.clone(),
                 num_rows,
                 file_row_offset,
-                deleted_rows: None,
+                deletes: None,
                 file_row_group_idx: i,
                 live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
             };
@@ -1108,7 +1113,7 @@ mod tests {
         let mut table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
         for (row_group, rows) in table.row_groups_mut().iter_mut().zip(deleted) {
             let row_group = Arc::get_mut(row_group).unwrap();
-            row_group.deleted_rows = deleted_rows(row_group.file_row_offset, rows);
+            row_group.deletes = deleted_rows(row_group.file_row_offset, rows);
         }
         (dir, table)
     }

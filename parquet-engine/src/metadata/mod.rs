@@ -27,7 +27,8 @@ mod footer_heap_bytes;
 mod writer;
 
 use crate::types::columns::TableColumns;
-use crate::types::metadata::RowGroupMetadata;
+use crate::types::deletes::FileDeletes;
+use crate::types::metadata::{RowGroupMetadata, containers_covering};
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{
@@ -35,14 +36,13 @@ use dispatch::{
     UnaryFactory, fan_in,
 };
 use fetcher::FileRowGroupsFetcher;
+pub(crate) use fetcher::footer_len_from_tail;
 pub use footer_heap_bytes::{
     estimate_footer_heap_bytes, measure_allocation, measure_shared_allocation,
 };
 use object_storage::file_injector::FileInjectorFactory;
 use object_storage::{DataFile, DataFileLocation, FileRef, ObjectPath};
-use roaring::RoaringTreemap;
 use std::collections::HashMap;
-use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use writer::FileRowGroupsSinkFactory;
@@ -56,38 +56,32 @@ pub struct FileRowGroups {
 }
 
 impl FileRowGroups {
-    /// Record the rows the file's row-level deletes removed, `deleted` by
-    /// position in the file, on the row groups that may hold them, so a scan
-    /// drops them. Each shares the bitmap as decoded, so no position is
-    /// visited. A row group something else holds too, a cache of footers or
-    /// another plan, is left as it is: the deleted rows go on a copy of it,
-    /// which takes its place here.
-    pub fn mark_deleted_rows(&mut self, deleted: RoaringTreemap) {
-        let deleted = Arc::new(deleted);
+    /// Record `deletes`, the rows the file's row-level deletes removed, on
+    /// the row groups that may hold any, so a scan drops them. When every
+    /// deleted position is read, those are the row groups one may fall in,
+    /// each sharing the bitmap as decoded, so no position is visited; when
+    /// some are still to be read, those are all of them. A row group
+    /// something else holds too, a cache of footers or another plan, is left
+    /// as it is: the deletes go on a copy of it, which takes its place here.
+    pub fn mark_deletes(&mut self, mut deletes: FileDeletes) {
+        deletes.stored_row_count = self
+            .row_groups
+            .iter()
+            .map(|row_group| row_group.num_rows as u64)
+            .sum();
+        let deletes = Arc::new(deletes);
         for row_group in &mut self.row_groups {
-            if deleted.range_cardinality(containers_covering(&row_group.file_positions())) == 0 {
+            let holds_none = deletes.is_read()
+                && deletes.read_positions().is_none_or(|deleted| {
+                    let positions = containers_covering(&row_group.file_positions());
+                    deleted.range_cardinality(positions) == 0
+                });
+            if holds_none {
                 continue;
             }
-            Arc::make_mut(row_group).deleted_rows = Some(deleted.clone());
+            Arc::make_mut(row_group).deletes = Some(deletes.clone());
         }
     }
-}
-
-/// The range to count the bitmap over to learn whether any of `positions`
-/// MIGHT be deleted: a roaring bitmap keeps a container per block of
-/// `1 << 16` positions, each with its cardinality, and a count whose bounds
-/// sit on container boundaries sums those cardinalities and reads no bits,
-/// where a bound inside a container has its bits up to the bound counted.
-/// The containers at the edges are shared with the neighbouring row groups,
-/// whose deleted rows count too, so only a zero is exact; a row group handed
-/// deleted rows may have none. The range ends on the first position of the
-/// container past the last, inclusive, as the bitmap takes an exclusive end
-/// as the last position inside a container.
-fn containers_covering(positions: &Range<u64>) -> RangeInclusive<u64> {
-    const CONTAINER_POSITIONS: u64 = 1 << 16;
-    let first = positions.start / CONTAINER_POSITIONS * CONTAINER_POSITIONS;
-    let past_last = positions.end.div_ceil(CONTAINER_POSITIONS) * CONTAINER_POSITIONS;
-    first..=past_last
 }
 
 /// Builds each worker's [`FileRowGroupsFetcher`], carrying the table's
@@ -226,6 +220,8 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::dummy_row_group;
+    use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+    use crate::types::table::ParquetTable;
 
     /// A file of row groups holding `rows` rows each.
     fn file_of_row_groups(rows: &[i64]) -> FileRowGroups {
@@ -256,12 +252,13 @@ mod tests {
     /// The deleted rows of each of `file`'s row groups, by position in the
     /// row group; `None` for a row group handed none.
     fn deleted_per_row_group(file: &FileRowGroups) -> Vec<Option<Vec<u32>>> {
-        file.row_groups
-            .iter()
-            .map(|row_group| {
-                row_group.deleted_rows.as_ref().map(|_| {
+        let table = ParquetTable::new(file.row_groups.clone());
+        (0..file.row_groups.len())
+            .map(|index| {
+                let row_group = QueryRowGroupMetadata::new(&table, index, RowSelection::All);
+                row_group.may_hold_deleted_rows().then(|| {
                     row_group
-                        .deleted_rows_in(0..row_group.num_rows as u32)
+                        .deleted_rows_in(0..row_group.num_rows() as u32)
                         .collect()
                 })
             })
@@ -273,7 +270,9 @@ mod tests {
         let container = 1 << 16;
         let mut file = file_of_row_groups(&[container, container, container]);
 
-        file.mark_deleted_rows([1, 2 * container as u64 + 3].into_iter().collect());
+        file.mark_deletes(FileDeletes::from_positions(
+            [1, 2 * container as u64 + 3].into_iter().collect(),
+        ));
 
         assert_eq!(
             deleted_per_row_group(&file),
@@ -286,7 +285,9 @@ mod tests {
         let container = 1 << 16;
         let mut file = file_of_row_groups(&[container + 10, container]);
 
-        file.mark_deleted_rows([container as u64 + 5].into_iter().collect());
+        file.mark_deletes(FileDeletes::from_positions(
+            [container as u64 + 5].into_iter().collect(),
+        ));
 
         assert_eq!(
             deleted_per_row_group(&file),

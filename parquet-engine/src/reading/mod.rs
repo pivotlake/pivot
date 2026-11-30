@@ -17,6 +17,8 @@
 mod fetching;
 pub use fetching::{RowGroupFetcherFactory, RowGroupInjectorFactory};
 
+mod in_memory_file;
+
 mod indexer;
 pub use indexer::IndexerFactory;
 

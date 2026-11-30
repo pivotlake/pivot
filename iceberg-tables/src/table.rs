@@ -92,9 +92,7 @@ use planner::expression::Expression;
 use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
-use crate::files::deletes::{
-    DeleteManifest, ScannedFile, count_deleted_rows, read_deleted_positions,
-};
+use crate::files::deletes::{DeleteManifest, ScannedFile, count_deleted_rows, locate_file_deletes};
 use crate::files::manifest_list::ManifestList;
 use crate::maintenance::compaction_input::SortColumns;
 use crate::metadata::layout::TableLocation;
@@ -328,26 +326,33 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its
-    /// order, with the rows their
-    /// deletion vectors and position-delete files delete marked on them, and
-    /// whether each column may
-    /// hold a NULL in those files. The order is fixed by the version, and
-    /// with file-local row-group order makes the same filters yield the
-    /// same row-group positions for scanning and materialization. Of the
-    /// delete manifests, those the partition summaries of their
-    /// manifest-list entries cannot rule out are read. The filters are
-    /// bound once, and projected once onto each partition spec, for the
-    /// data manifests, the partitions and the delete manifests alike.
+    /// `select_scan_files` selects, in its order, with what their deletion
+    /// vectors and position-delete files delete marked on them, and whether
+    /// each column may hold a NULL in those files. The order is fixed by
+    /// the version, and with file-local row-group order makes the same
+    /// filters yield the same row-group positions for scanning and
+    /// materialization. Of the delete manifests, those the partition
+    /// summaries of their manifest-list entries cannot rule out are read.
+    /// The filters are bound once, and projected once onto each partition
+    /// spec, for the data manifests, the partitions and the delete
+    /// manifests alike.
+    ///
+    /// The delete files are matched to the files here, from those manifests
+    /// alone, and the positions they delete are read by the scan when it
+    /// reaches each file, so a scan that stops early reads the deletes of
+    /// the files it read and of no other: a file's row groups come with
+    /// where the positions are stored. Only a position-delete file that may
+    /// name several data files is read here, and its positions come already
+    /// read.
     ///
     /// The footers are taken from the cache, where those read are kept: a
-    /// file whose footer is held and which has no deleted row is read
+    /// file whose footer is held and which nothing deletes from is read
     /// through the row groups the cache holds, as they are, and a file with
-    /// deleted rows from copies of those that hold one. While the footers
-    /// read are stored, the cache lets go of none of the parts of the
-    /// manifests the files were selected through, and once the footers are
-    /// taken those parts count as used again, so the cache lets go of the
-    /// footers before them.
+    /// deletes from copies of those that may hold a deleted row. While the
+    /// footers read are stored, the cache lets go of none of the parts of
+    /// the manifests the files were selected through, and once the footers
+    /// are taken those parts count as used again, so the cache lets go of
+    /// the footers before them.
     pub fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection> {
         let invalid_partition_metadata = |source| Error::InvalidPartitionMetadata {
             table: self.name.to_string(),
@@ -364,7 +369,7 @@ impl Table {
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
             selector.select_manifests(self.manifest_list.list_delete_manifests());
-        let deleted_positions = if selected_deletes.is_empty() {
+        let file_deletes = if selected_deletes.is_empty() {
             Vec::new()
         } else {
             let selected_deletes = selected_deletes.iter().map(|manifest| manifest.file());
@@ -377,7 +382,7 @@ impl Table {
                     sequence_number,
                 })
                 .collect();
-            read_deleted_positions(
+            locate_file_deletes(
                 &delete_manifests,
                 self.format_version(),
                 &scanned,
@@ -391,9 +396,9 @@ impl Table {
             self.format_version(),
             &read_parts,
         );
-        for (footer, deleted) in footers.iter_mut().zip(deleted_positions) {
-            if let Some(deleted) = deleted {
-                footer.mark_deleted_rows(deleted);
+        for (footer, deletes) in footers.iter_mut().zip(file_deletes) {
+            if let Some(deletes) = deletes {
+                footer.mark_deletes(deletes);
             }
         }
         let row_groups: Vec<_> = footers
@@ -413,8 +418,8 @@ impl Table {
 
     /// The row groups of each of `files`, distinct files of the table each
     /// under the path the table names it by, in the order given, with no
-    /// row deleted. The footers are taken from the cache, where those read
-    /// are kept.
+    /// deletes marked on them. The footers are taken from the cache, where
+    /// those read are kept.
     pub fn load_footers(&self, files: &[FileRef]) -> Result<Vec<FileRowGroups>> {
         self.open_footers(&self.locate_files(files)?, true, &[])
     }
@@ -440,16 +445,17 @@ impl Table {
     }
 
     /// The row groups of each of `files`, distinct files of the table, in
-    /// the order given, with no row deleted, shared with the cache and with
-    /// whatever else took them. A file whose footer the cache holds is
-    /// neither opened nor read; the others' footers are read and parsed in
-    /// one pass over the pool, which is not run when the cache holds them
-    /// all. With `updates_cache`, every footer the cache holds is counted as
-    /// used now and those read are cached, which costs the cache none of
-    /// `selected_through`: the parts of the table's manifests a scan
-    /// selected the files through, none for files no scan selected. Without
-    /// it the cache is left as it was: a footer it holds stays where it
-    /// stood in the order of last use, and none read is stored.
+    /// the order given, with no deletes marked on them, shared with the
+    /// cache and with whatever else took them. A file whose footer the
+    /// cache holds is neither opened nor read; the others' footers are read
+    /// and parsed in one pass over the pool, which is not run when the
+    /// cache holds them all. With `updates_cache`, every footer the cache
+    /// holds is counted as used now and those read are cached, which costs
+    /// the cache none of `selected_through`: the parts of the table's
+    /// manifests a scan selected the files through, none for files no scan
+    /// selected. Without it the cache is left as it was: a footer it holds
+    /// stays where it stood in the order of last use, and none read is
+    /// stored.
     fn open_footers(
         &self,
         files: &[DataFile],

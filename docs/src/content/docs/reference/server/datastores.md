@@ -144,7 +144,11 @@ format version 1 table is refused; a `NULL` in a column the table declares
 Row-level deletes are applied when they are format version 3 deletion vectors
 or Parquet position-delete files. A table carrying an equality-delete file, or
 a position-delete file in another format, is refused rather than read with the
-deleted rows present.
+deleted rows present. A query reads the deletes of a data file when it reaches
+that file, so one that stops early, such as a `LIMIT`, reads the deletes of
+the files it read and no others; a delete file that cannot be read fails the
+query at that point. The exception is a position-delete file that covers
+several data files, which is read in full while the query is planned.
 
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).
