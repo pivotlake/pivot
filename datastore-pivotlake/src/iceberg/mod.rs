@@ -506,6 +506,14 @@ impl Table for IcebergTable {
         Ok(Some(Arc::new(self.advanced_to(next))))
     }
 
+    fn validate_added_files(&self, added: &[TableFile]) -> crate::Result<()> {
+        for file in added {
+            self.build_uncommitted_entry(file)
+                .create_data_file(self.table.metadata(), self.table.location())?;
+        }
+        Ok(())
+    }
+
     /// The manifests the commit wrote are new to whoever keeps the table's
     /// files, who loads them through their parts.
     fn commit(

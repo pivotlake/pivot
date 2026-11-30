@@ -223,7 +223,7 @@ impl MergeKind {
 /// rearrangement, which publishes the version it wrote.
 ///
 /// The merges themselves (decode, re-encode, upload) run off a plain read
-/// copy of the table with no commit lock held, so they never block a
+/// copy of the table outside a commit turn, so they never block a
 /// concurrent INSERT's commit; only the swap that follows takes it. When a
 /// merge fails, the merges written beside it are swapped in all the same,
 /// its own inputs stay in the table, and its failure is returned once the
@@ -266,7 +266,7 @@ fn write_and_commit_merges(
         })
         .collect();
     // The swap goes through the datastore's one in-process write path, under
-    // the table's commit lock.
+    // the table's commit queue.
     let committed = datastore.commit_to_table(id, &removed, outputs.clone(), false);
     if let Err(error) = &committed
         && !error.may_have_committed()

@@ -50,6 +50,7 @@
 //! pushdown accumulates on that binding alone.
 
 mod binding;
+mod commit_queue;
 mod compact;
 mod delta;
 mod iceberg;
@@ -205,6 +206,13 @@ pub enum Error {
     CompactionJobPanicked(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The original failure of a commit shared by several appends.
+    #[error(transparent)]
+    SharedCommit(Arc<Error>),
+    #[error(
+        "the writer making this commit together with its own panicked; whether the commit was made is unknown"
+    )]
+    CommitterPanicked,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -214,7 +222,12 @@ impl Error {
     /// unknown. The table may then reference the files the commit wrote, so
     /// none may be deleted.
     pub fn may_have_committed(&self) -> bool {
-        matches!(self, Self::Iceberg(error) if error.may_have_committed())
+        match self {
+            Self::Iceberg(error) => error.may_have_committed(),
+            Self::SharedCommit(error) => error.may_have_committed(),
+            Self::CommitterPanicked => true,
+            _ => false,
+        }
     }
 }
 
@@ -778,8 +791,7 @@ impl PivotlakeDatastore {
     /// as INSERT, or `false` for a compaction rearrangement that incremental log
     /// readers can skip.
     ///
-    /// This is the sole in-process write path and uses the
-    /// [commit-lock protocol](field@CatalogTable::commit_lock). A caller's
+    /// File changes use the table's FIFO commit queue. A caller's
     /// [`CatalogTable`] copy is a read view, never a commit base.
     pub(crate) fn commit_to_table(
         &self,
@@ -788,27 +800,30 @@ impl PivotlakeDatastore {
         added: Vec<TableFile>,
         data_change: bool,
     ) -> Result<()> {
-        // Look the table up twice on purpose: this first lookup takes nothing
-        // but the lock, because a copy read before the lock would be the version
-        // the previous holder is about to supersede. The index guard is a
-        // temporary in this statement, so it is released at the semicolon,
-        // before the blocking log write; that only type-checks because
-        // `commit_lock` hands back an owned `Arc` rather than a reference.
-        let commit_lock = self
+        let queue = self
             .tables_index
             .read()
             .unwrap()
             .get_table_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?
-            .commit_lock();
-        let _committing = commit_lock.lock().unwrap();
-
-        let mut table = self
-            .table_handle_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
-        table.commit_files(removed, added, data_change)?;
-        self.publish_table(table);
-        Ok(())
+            .commit_queue();
+        queue.commit(
+            commit_queue::FileChanges::new(removed, added, data_change),
+            |requests| {
+                // Read the commit base only after acquiring the table's turn.
+                let Some(mut table) = self.table_handle_by_id(&id) else {
+                    return commit_queue::share_result(
+                        Err(Error::TableNotFound(id.to_string())),
+                        requests.len(),
+                    );
+                };
+                let results = table.commit_group(requests);
+                if results.iter().any(Result::is_ok) {
+                    self.publish_table(table);
+                }
+                results
+            },
+        )
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
@@ -1278,7 +1293,7 @@ impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
 }
 
 impl CommitAction<PivotlakeDatastore> for PendingInsert {
-    /// Append every file the INSERT uploaded to its table as one version,
+    /// Append every file the INSERT uploaded, sharing a version with queued appends,
     /// through [`PivotlakeDatastore::commit_to_table`]. The transaction's frozen
     /// snapshot is not the commit base -- it is a read view, and a table it
     /// froze versions ago would lose the compare-and-swap against every INSERT

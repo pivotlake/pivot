@@ -1,5 +1,5 @@
 //! Several INSERT statements committing to one managed table at once, each
-//! through a transaction of its own: every one commits, as its own version,
+//! through a transaction of its own: every one commits, sharing versions,
 //! and none is lost to another's commit.
 
 mod iceberg_support;
@@ -30,11 +30,8 @@ fn parallel_inserts_into_one_table_all_land() {
     let rows = db.execute("SELECT value FROM events ORDER BY value");
     assert_eq!(single_i64(&count), 8);
     assert_eq!(collect_i64s(&rows, 0), (1..=8).collect::<Vec<_>>());
-    assert_eq!(
-        metadata_versions(&db.root_uri(), &db.table_directory("events")).unwrap(),
-        (1..=9).collect::<Vec<_>>(),
-        "the create and one version per insert"
-    );
+    let versions = metadata_versions(&db.root_uri(), &db.table_directory("events")).unwrap();
+    assert!((2..=9).contains(&versions.len()));
 }
 
 #[test]
