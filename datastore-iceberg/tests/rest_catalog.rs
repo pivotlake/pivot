@@ -4099,6 +4099,50 @@ fn an_insert_into_a_catalog_table_lands_as_an_append_snapshot() {
 }
 
 #[test]
+fn a_table_at_its_buckets_root_is_read_and_inserted_into() {
+    let Some(harness) = harness() else { return };
+    let (bucket_root, _) = WAREHOUSE.rsplit_once('/').unwrap();
+    let creation = TableCreation::builder()
+        .name("orders".to_string())
+        .schema(orders_schema())
+        .location(bucket_root.to_string())
+        .build();
+    let namespace = harness.namespace_for("bucket_root", creation);
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    let (catalog, mut planner) = harness.pivot();
+
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO bucket_root.orders VALUES (2, 'bob', 2.0)",
+        )
+        .unwrap();
+    let read_back = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bucket_root.orders ORDER BY id",
+    );
+
+    assert_eq!(int64_column(&read_back, 0), [Some(1), Some(2)]);
+    assert_eq!(
+        harness.load(&namespace, "orders").metadata().location(),
+        bucket_root
+    );
+    let files = harness.live_data_files(&namespace, "orders");
+    assert!(
+        files.iter().all(|file| file
+            .file_path()
+            .starts_with(&format!("{bucket_root}/data/"))),
+        "{files:?}"
+    );
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [1, 2]
+    );
+}
+
+#[test]
 fn an_insert_into_a_v3_table_assigns_row_ids() {
     let Some(harness) = harness() else { return };
     let namespace = harness.v3_namespace("lineage", "orders", orders_schema());
