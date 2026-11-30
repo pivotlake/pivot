@@ -49,16 +49,28 @@
 //! one that is gives its memory back when it is stored, and the read waits
 //! for that instead.
 //!
-//! Nothing but memory limits how far ahead the read works. The next rows
-//! are ordered as soon as the decoding of every ordered row was started,
-//! and the sort keys of the next rows of each file past the merge are
-//! decoded, while the budget has room: the workers that decode and
-//! encode would otherwise run out of rows. Rows are ordered further ahead
-//! than that while what is held is within half the budget, which leaves
-//! the other half to the columns of the rows whose order is decided. Chunks
-//! are fetched ahead within a sixteenth of the budget: the chunks of the next
-//! few output row groups, which is as far as fetching ahead was measured to
-//! help.
+//! What the read releases is what the output takes next, and how far
+//! ahead of that the workers decode is what the budget granted their
+//! cutters. Three limits keep it so:
+//!
+//! - The merged batches are released in output order, and the next only
+//!   once the rows of the one released before it were cut for the
+//!   decoders in every file. So no more than one merged batch of a column
+//!   is ever released without its cutters having asked the budget.
+//!   Released per read with nothing to hold the total, every column of
+//!   every file would be decompressed at once.
+//! - No row is released past the rows its output row group takes from the
+//!   file. It would stay in memory, decoded, while every other column of
+//!   that row group is written.
+//! - The rows of the next output row group are ordered only once the
+//!   decoding of every ordered row was started, while the budget is
+//!   within its limit: the sort keys of ordered rows are held until the
+//!   rows are sent on.
+//!
+//! The sort keys of the next rows of each file past the merge are decoded
+//! while the budget has room. Chunks are fetched ahead within a sixteenth
+//! of the budget: the chunks of the next few output row groups, which is
+//! as far as fetching ahead was measured to help.
 //!
 //! What is decoded is what the output takes. A row of a column the files
 //! are not sorted by is released to be decoded only once its place in the
@@ -86,6 +98,13 @@ use crate::writing::compacting::read::row_order::output_row_group::OutputRowGrou
 use crate::writing::compacting::settings::MergeSortSettings;
 use crate::writing::error::WriteResult;
 
+/// A merged batch of a column whose rows the read released to be decoded.
+struct ReleasedBatch {
+    column: usize,
+    /// The files the batch takes rows from.
+    files: Vec<usize>,
+}
+
 /// A compaction's read of its input files in merge order.
 pub(crate) struct CompactionRead {
     /// The table columns the files are sorted by, in sort order.
@@ -111,10 +130,11 @@ pub(crate) struct CompactionRead {
     /// row group was ordered, since its merged batches were last checked
     /// for sending.
     has_rows_to_check: Vec<bool>,
-    /// For each input file, the file row right after the last row that an
-    /// ordered output row group takes: the place in the output of every
-    /// row before it is decided.
-    ordered_rows_end_per_file: Vec<u64>,
+    /// The merged batch whose rows
+    /// [`start_decoding_other_columns`](Self::start_decoding_other_columns)
+    /// released last. The rows of the next are released only once these
+    /// were cut for the decoders in every file.
+    last_released_batch: Option<ReleasedBatch>,
 }
 
 impl CompactionRead {
@@ -152,7 +172,7 @@ impl CompactionRead {
             ),
             output_row_groups: VecDeque::new(),
             has_rows_to_check: vec![false; column_count],
-            ordered_rows_end_per_file: vec![0; files.len()],
+            last_released_batch: None,
             files,
             requests,
             sort_columns,
@@ -354,10 +374,10 @@ impl CompactionRead {
     /// - While the decoding of every ordered row was started, the workers
     ///   that decode and encode are about to run out of rows: the next
     ///   rows are ordered, and the keys that takes released, as long as
-    ///   the budget has room at all.
-    /// - Ordering more than that is work ahead. It goes on only while the
-    ///   budget has room for work ahead, and a key it needs is released
-    ///   only if the budget has that room.
+    ///   the budget is within its limit.
+    ///
+    /// No row is ordered further ahead than that: the sort keys of ordered
+    /// rows are held until the rows are sent on.
     ///
     /// A key that is not required is released only once the rows released
     /// of its read before were cut (see
@@ -370,9 +390,8 @@ impl CompactionRead {
         let mut output_row_groups = self.output_row_groups.iter();
         let is_every_ordered_row_decoding =
             output_row_groups.all(|row_group| row_group.find_next_to_decode().is_none());
-        let is_wanted = is_required
-            || (is_every_ordered_row_decoding && memory_budget.has_room_for(0))
-            || memory_budget.has_room_ahead_for(0);
+        let is_wanted =
+            is_required || (is_every_ordered_row_decoding && memory_budget.has_room_for(0));
         if is_every_row_ordered || !is_wanted {
             return Ok(false);
         }
@@ -398,11 +417,7 @@ impl CompactionRead {
                         let column = self.sort_columns[needed_key.sort_column];
                         let rows_end = needed_key.row + 1;
                         let unrequested_bytes = file.count_unrequested_bytes(column, rows_end);
-                        let memory_budget = &self.requests.memory_budget;
-                        let has_room = match is_every_ordered_row_decoding {
-                            true => memory_budget.has_room_for(unrequested_bytes),
-                            false => memory_budget.has_room_ahead_for(unrequested_bytes),
-                        };
+                        let has_room = self.requests.memory_budget.has_room_for(unrequested_bytes);
                         let is_ready =
                             file.is_ready_to_release_rows(column, rows_end, &self.requests);
                         if is_required || (has_room && is_ready) {
@@ -438,12 +453,6 @@ impl CompactionRead {
     fn keep_ordered_row_group(&mut self) {
         let next_row_group = self.row_group_being_ordered.start_next();
         let row_group = std::mem::replace(&mut self.row_group_being_ordered, next_row_group);
-        for batch in &row_group.merged_batches {
-            let rows_per_file = batch.rows_per_file.iter().enumerate();
-            for (file, rows) in rows_per_file.filter(|(_, rows)| !rows.is_empty()) {
-                self.ordered_rows_end_per_file[file] = rows.end;
-            }
-        }
         self.output_row_groups.push_back(row_group);
         self.has_rows_to_check.fill(true);
     }
@@ -453,16 +462,26 @@ impl CompactionRead {
     /// requested. Returns whether the decoding of any merged batch was
     /// started.
     ///
-    /// An output row group is gone through a column at a time, in schema
-    /// order, and a column a merged batch at a time. The rows of a merged
-    /// batch that are not released yet are released, in every file at
-    /// once, only while the memory budget is within its limit and has
-    /// room for the chunks that asks of the files, and only once the rows
-    /// released of each of their reads before were cut for the decoders:
-    /// pages are then not decompressed further ahead than the budget lets
-    /// them be used. The one exception is released regardless, while no
-    /// output row group is being encoded or stored: the next merged batch
-    /// to send of the first unsent column of the oldest output row group.
+    /// The output row groups are gone through in output order: a row group
+    /// a column at a time, in schema order, and a column a merged batch at
+    /// a time. The rows of a merged batch that are not released yet are
+    /// released, in every file at once, only while all of these hold:
+    ///
+    /// - The memory budget is within its limit and has room for the chunks
+    ///   the release asks of the files.
+    /// - The rows of the merged batch that was released before this one
+    ///   were cut for the decoders in every file, and so were the rows
+    ///   released of this batch's own reads before. So no more than one
+    ///   merged batch is released without its cutters having asked the
+    ///   budget, and how far ahead the workers decode is what the budget
+    ///   granted them.
+    ///
+    /// The one exception is released regardless, while no output row group
+    /// is being encoded or stored: the next merged batch to send of the
+    /// first unsent column of the oldest output row group.
+    ///
+    /// A release reaches no further than the rows its output row group
+    /// takes from the file.
     ///
     /// The sort columns are columns like the others here. Their rows were
     /// mostly released already, for the merge to compare. The rows whose
@@ -492,6 +511,7 @@ impl CompactionRead {
                     && row_group.find_first_unsent() == Some(next)
                     && !self.requests.memory_budget.has_output_row_group_in_flight();
                 let may_release = self.requests.memory_budget.has_room_for(unrequested_bytes)
+                    && self.is_last_released_batch_cut()
                     && rows_end_per_file.clone().all(|(file, rows_end)| {
                         self.files[file].is_ready_to_release_rows(
                             next.column,
@@ -502,19 +522,37 @@ impl CompactionRead {
                 if !is_every_row_released && !is_required && !may_release {
                     return has_started;
                 }
-                for (file, rows_end) in rows_end_per_file {
+                for (file, rows_end) in rows_end_per_file.clone() {
+                    let rows_end_limit = row_group
+                        .find_rows_end_of_file(file)
+                        .expect("a row group takes rows from the files its merged batches do");
                     self.files[file].start_decoding_rows(
                         next.column,
                         rows_end,
-                        self.ordered_rows_end_per_file[file],
+                        rows_end_limit,
                         &mut self.requests,
                     );
+                }
+                if !is_every_row_released {
+                    self.last_released_batch = Some(ReleasedBatch {
+                        column: next.column,
+                        files: rows_end_per_file.map(|(file, _)| file).collect(),
+                    });
                 }
                 self.output_row_groups[position].record_decoding_started();
                 has_started = true;
             }
         }
         has_started
+    }
+
+    /// Whether the rows of the merged batch that was released last were
+    /// cut for the decoders, in every file it takes rows from.
+    fn is_last_released_batch_cut(&self) -> bool {
+        self.last_released_batch.as_ref().is_none_or(|batch| {
+            let mut files = batch.files.iter();
+            files.all(|&file| self.files[file].is_cut_through(batch.column, &self.requests))
+        })
     }
 
     /// Mark as required the rows the output cannot go on without, so that

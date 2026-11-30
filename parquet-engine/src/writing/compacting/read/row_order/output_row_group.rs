@@ -154,6 +154,16 @@ impl OutputRowGroup {
         }
     }
 
+    /// The file row right after the last row the row group takes from
+    /// `file`, or `None` if it takes none.
+    pub(crate) fn find_rows_end_of_file(&self, file: usize) -> Option<u64> {
+        let rows_per_batch = self.merged_batches.iter().rev();
+        let mut rows_per_batch = rows_per_batch.map(|batch| &batch.rows_per_file[file]);
+        rows_per_batch
+            .find(|rows| !rows.is_empty())
+            .map(|rows| rows.end)
+    }
+
     /// The first merged batch of a column whose rows' decoding was not
     /// started yet, or `None` when the decoding of every merged batch of
     /// every column was started.
@@ -203,5 +213,24 @@ impl OutputRowGroup {
             column,
             batch: self.sent_batches[column],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rows_a_row_group_takes_of_a_file_end_with_its_last_run_of_the_file() {
+        let mut row_group = OutputRowGroup::new(1, 3, 8, 4);
+        row_group.append_run(0, 10, 3);
+        row_group.append_run(1, 0, 1);
+        row_group.append_run(0, 13, 2);
+
+        let rows_end_per_file: Vec<Option<u64>> = (0..3)
+            .map(|file| row_group.find_rows_end_of_file(file))
+            .collect();
+
+        assert_eq!(rows_end_per_file, [Some(15), Some(1), None]);
     }
 }

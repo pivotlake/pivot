@@ -35,8 +35,10 @@
 //! given back.
 //!
 //! The compacter forecasts nothing. It releases rows to be decompressed
-//! while the budget is within its limit, and more rows of a read only
-//! once the rows it released before are cut.
+//! while the budget is within its limit, in output order, and the next
+//! merged batch only once the one it released before is cut: no more is
+//! ever released than one merged batch that its cutters have not asked
+//! the budget for.
 //!
 //! # What goes ahead without room
 //!
@@ -143,9 +145,8 @@ impl MemoryBudget {
 
     /// Whether `bytes` more can be held without passing half the limit.
     ///
-    /// This is the test for ordering rows further ahead than the workers
-    /// need to stay busy. The other half of the limit is left for the
-    /// columns of the rows whose order is decided.
+    /// This is the test for releasing more rows of a read in one go than
+    /// were asked for: they are decoded before the output gets to them.
     pub(super) fn has_room_ahead_for(&self, bytes: usize) -> bool {
         self.blocks.has_room_within(bytes, self.limit_bytes / 2)
     }

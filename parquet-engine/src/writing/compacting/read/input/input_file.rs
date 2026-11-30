@@ -116,14 +116,14 @@ impl ColumnRead {
     /// The end of the released rows if every row before `rows_end` were
     /// released: `rows_end`, or [`LEAST_ROWS_RELEASED`] rows past the rows
     /// already released if that is further, but not past
-    /// `ordered_rows_end`. That is the end of the rows whose place in the
-    /// output is decided: no row is decoded before that, since it would
-    /// stay in memory, decoded, for nobody knows how long. For a sort
-    /// column, whose rows are decoded to decide just that,
-    /// `rows_end` rounded up to the end of the range of
+    /// `rows_end_limit`. That is the end of the rows that the output row
+    /// group being decoded takes: a row past it would stay in memory,
+    /// decoded, until every other column of that row group is written.
+    /// For a sort column, whose rows are decoded to decide the order of
+    /// the output, `rows_end` rounded up to the end of the range of
     /// [`SORT_KEY_RANGE_ROWS`] rows it falls in. Where the rows already
     /// released end, if those include `rows_end`.
-    fn find_released_rows_end_for(&self, rows_end: u32, ordered_rows_end: u32) -> u32 {
+    fn find_released_rows_end_for(&self, rows_end: u32, rows_end_limit: u32) -> u32 {
         if rows_end <= self.released_rows_end {
             return self.released_rows_end;
         }
@@ -132,7 +132,7 @@ impl ColumnRead {
                 .next_multiple_of(SORT_KEY_RANGE_ROWS)
                 .min(self.row_count);
         }
-        let least_rows_end = (self.released_rows_end + LEAST_ROWS_RELEASED).min(ordered_rows_end);
+        let least_rows_end = (self.released_rows_end + LEAST_ROWS_RELEASED).min(rows_end_limit);
         rows_end.max(least_rows_end)
     }
 
@@ -231,8 +231,8 @@ impl FileRowGroup {
     /// room, requesting the column's chunk first if it was not requested.
     ///
     /// The rows asked for are released, and no fewer than
-    /// [`LEAST_ROWS_RELEASED`] unless that reaches past `ordered_rows_end`,
-    /// the end of the rows whose place in the output is decided. While
+    /// [`LEAST_ROWS_RELEASED`] unless that reaches past `rows_end_limit`,
+    /// the end of the rows the output row group being decoded takes. While
     /// the memory budget has room for work ahead, the rows after them up
     /// to there are released too, [`MOST_ROWS_RELEASED_AHEAD`] rows in
     /// all: the output takes them next, and more rows decoded in one go
@@ -243,14 +243,14 @@ impl FileRowGroup {
         &mut self,
         column: usize,
         rows_end: u32,
-        ordered_rows_end: u32,
+        rows_end_limit: u32,
         requests: &mut ReadRequests,
     ) {
         self.request_column(column, requests);
         let read = &mut self.columns[column];
-        let asked_rows_end = read.find_released_rows_end_for(rows_end, ordered_rows_end);
+        let asked_rows_end = read.find_released_rows_end_for(rows_end, rows_end_limit);
         let ahead_rows_end = (read.released_rows_end + MOST_ROWS_RELEASED_AHEAD)
-            .min(ordered_rows_end)
+            .min(rows_end_limit)
             .max(asked_rows_end);
         read.released_rows_end = match requests.memory_budget.has_room_ahead_for(0) {
             true => ahead_rows_end,
@@ -438,19 +438,27 @@ impl InputFile {
         row_groups.all(|row_group| row_group.is_cut_through(column, requests))
     }
 
+    /// Whether every released row of table column `column` was cut for the
+    /// decoders, in every row group of the file.
+    pub(crate) fn is_cut_through(&self, column: usize, requests: &ReadRequests) -> bool {
+        let mut row_groups = self.row_groups.iter();
+        row_groups.all(|row_group| row_group.is_cut_through(column, requests))
+    }
+
     /// Let every file row of table column `column` before `rows_end` be
     /// decompressed, and cut for the decoders once the memory budget has
     /// room, requesting the chunks that hold them first if they were not
     /// requested. Does nothing for rows that were released
-    /// before. Returns whether any row was released. `ordered_rows_end` is
-    /// the file row right after the last whose place in the output is
-    /// decided, or `rows_end` for the rows of a sort column, which are
-    /// decoded to decide it: no other row past it is released.
+    /// before. Returns whether any row was released. `rows_end_limit` is
+    /// the file row right after the last that the output row group being
+    /// decoded takes from the file, or `rows_end` for the rows of a sort
+    /// column that are decoded to decide the order of the output: no
+    /// other row past it is released.
     pub(crate) fn start_decoding_rows(
         &mut self,
         column: usize,
         rows_end: u64,
-        ordered_rows_end: u64,
+        rows_end_limit: u64,
         requests: &mut ReadRequests,
     ) -> bool {
         let released_rows_end = self.find_released_rows_end(column);
@@ -460,8 +468,8 @@ impl InputFile {
         let row_groups = self.find_row_groups_of_rows(&(released_rows_end..rows_end));
         for row_group in &mut self.row_groups[row_groups] {
             let rows_end = row_group.find_rows_end_within(rows_end);
-            let ordered_rows_end = row_group.find_rows_end_within(ordered_rows_end);
-            row_group.start_decoding_rows(column, rows_end, ordered_rows_end, requests);
+            let rows_end_limit = row_group.find_rows_end_within(rows_end_limit);
+            row_group.start_decoding_rows(column, rows_end, rows_end_limit, requests);
         }
         true
     }
