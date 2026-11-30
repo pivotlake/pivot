@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Error;
+use crate::commit_queue::{FileChanges, TableCommitQueue, share_result};
 use crate::file_entry::{FileEntry, PartitionValues};
 use crate::table_format::{
     CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
@@ -126,12 +127,12 @@ impl TableStorage {
 }
 
 /// A table at one committed version: its durable identity and storage, the
-/// format's own view of that version, and the lock in-process writers take to
+/// format's own view of that version, and the queue in-process writers join to
 /// commit on top of it.
 ///
 /// A copy handed out for reading drifts as soon as anything commits; it is
 /// never a commit base, since writes go through the datastore, which commits
-/// on the live copy under the lock and publishes the result.
+/// on the live copy during their turn and publishes the result.
 #[derive(Clone)]
 pub struct CatalogTable {
     /// The table's durable identity from the database index, minted once at
@@ -146,11 +147,8 @@ pub struct CatalogTable {
     /// The pool a merge decodes on, so the mutators need no dispatcher passed
     /// in.
     pub(crate) dispatcher: DataFlowDispatcher,
-    /// This exists only for throughput: the format's own conditional write
-    /// already ensures correctness, but concurrent in-process writers can all
-    /// start at `V` and race for `V + 1`, forcing every loser to reload and
-    /// retry.
-    commit_lock: Arc<std::sync::Mutex<()>>,
+    /// Serializes writers and metadata operations, merging consecutive appends.
+    commit_queue: Arc<TableCommitQueue>,
 }
 
 impl CatalogTable {
@@ -165,14 +163,13 @@ impl CatalogTable {
             storage,
             table,
             dispatcher,
-            commit_lock: Arc::default(),
+            commit_queue: Arc::default(),
         }
     }
 
-    /// An owned handle to this table's
-    /// [commit lock](field@Self::commit_lock).
-    pub(super) fn commit_lock(&self) -> Arc<std::sync::Mutex<()>> {
-        self.commit_lock.clone()
+    /// The queue shared by every version of this table.
+    pub(super) fn commit_queue(&self) -> Arc<TableCommitQueue> {
+        self.commit_queue.clone()
     }
 
     /// Advance this copy to the latest committed version. Returns whether it
@@ -195,7 +192,7 @@ impl CatalogTable {
     /// copy is refreshed onto it, or stays where it was for the next refresh.
     ///
     /// In-process callers follow the table's
-    /// [commit-lock protocol](field@Self::commit_lock), so this retry path
+    /// commit queue, so this retry path
     /// normally handles contention from another process on a shared remote
     /// store.
     ///
@@ -210,30 +207,84 @@ impl CatalogTable {
         added: Vec<TableFile>,
         data_change: bool,
     ) -> crate::Result<()> {
+        while !self.try_commit_files(removed, &added, data_change)? {}
+        Ok(())
+    }
+
+    /// Commit one queue turn, isolating invalid append members on each version.
+    pub(crate) fn commit_group(
+        &mut self,
+        mut requests: Vec<FileChanges>,
+    ) -> Vec<crate::Result<()>> {
+        if requests.len() == 1 {
+            let request = requests.pop().unwrap();
+            let removed: Vec<_> = request
+                .removed
+                .iter()
+                .map(|(partition, path)| RemovedFile { partition, path })
+                .collect();
+            return vec![self.commit_files(&removed, request.added, request.data_change)];
+        }
+        let mut results: Vec<_> = (0..requests.len()).map(|_| Ok(())).collect();
+        let mut pending: Vec<_> = requests.into_iter().enumerate().collect();
         loop {
-            match self.table.commit(removed, &added, data_change) {
-                Ok(CommitOutcome::Committed(committed)) => {
-                    self.table = committed;
-                    return Ok(());
-                }
-                Ok(CommitOutcome::OutOfDate) => {
-                    self.refresh()?;
-                }
-                Ok(CommitOutcome::MissingFile(path)) => return Err(self.conflict_at(&path)),
-                Err(Error::Iceberg(
-                    error @ iceberg_tables::Error::CommittedTableUnloaded { .. },
-                )) => {
-                    tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
-                    if let Err(refresh_error) = self.refresh() {
-                        tracing::warn!(
-                            error = %refresh_error,
-                            "refreshing onto a committed version failed; the next refresh loads it"
-                        );
+            pending.retain(|(position, request)| {
+                match self.table.validate_added_files(&request.added) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        results[*position] = Err(error);
+                        false
                     }
-                    return Ok(());
                 }
-                Err(error) => return Err(error),
+            });
+            if pending.is_empty() {
+                return results;
             }
+            let added: Vec<_> = pending
+                .iter()
+                .flat_map(|(_, request)| request.added.iter().cloned())
+                .collect();
+            let outcome = match self.try_commit_files(&[], &added, true) {
+                Ok(false) => continue,
+                Ok(true) => Ok(()),
+                Err(error) => Err(error),
+            };
+            for ((position, _), result) in pending.iter().zip(share_result(outcome, pending.len()))
+            {
+                results[*position] = result;
+            }
+            return results;
+        }
+    }
+
+    /// Attempt one commit, refreshing on a version conflict before returning false.
+    fn try_commit_files(
+        &mut self,
+        removed: &[RemovedFile<'_>],
+        added: &[TableFile],
+        data_change: bool,
+    ) -> crate::Result<bool> {
+        match self.table.commit(removed, added, data_change) {
+            Ok(CommitOutcome::Committed(committed)) => {
+                self.table = committed;
+                Ok(true)
+            }
+            Ok(CommitOutcome::OutOfDate) => {
+                self.refresh()?;
+                Ok(false)
+            }
+            Ok(CommitOutcome::MissingFile(path)) => Err(self.conflict_at(&path)),
+            Err(Error::Iceberg(error @ iceberg_tables::Error::CommittedTableUnloaded { .. })) => {
+                tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
+                if let Err(refresh_error) = self.refresh() {
+                    tracing::warn!(
+                        error = %refresh_error,
+                        "refreshing onto a committed version failed; the next refresh loads it"
+                    );
+                }
+                Ok(true)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -247,7 +298,7 @@ impl CatalogTable {
     }
 
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the commit lock the caller holds. When that committed a version, this
+    /// the exclusive commit turn the caller holds. When that committed a version, this
     /// copy advances to it and what the expiry dropped is handed back, for
     /// the caller to [delete the objects of](Self::delete_snapshot_objects)
     /// once it has released the lock.

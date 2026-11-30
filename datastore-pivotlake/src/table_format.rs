@@ -372,6 +372,8 @@ pub(crate) trait Table: Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection>;
     /// The latest committed version, or `None` when this one is still current.
     fn refresh(&self) -> Result<Option<Arc<dyn Table>>>;
+    /// Check the format's file conversions against this version before merging appends.
+    fn validate_added_files(&self, added: &[TableFile]) -> Result<()>;
     /// Commit, on top of this version, the removal of `removed`, each a
     /// file of the partition it names, and the addition of `added`, whose
     /// footers the writer holds, as one new version: the one way a
@@ -391,7 +393,7 @@ pub(crate) trait Table: Send + Sync {
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the table's commit lock, and hand back the version that wrote with
+    /// the table's exclusive commit turn, and hand back the version that wrote with
     /// what it expired. `None` means nothing had expired, which is learned
     /// from the metadata the version holds, with nothing read. A race with
     /// another writer is retried inside. It lists nothing and deletes
@@ -403,7 +405,7 @@ pub(crate) trait Table: Send + Sync {
     /// in this version, the one their expiry committed, logging
     /// what it could not delete: it fails nothing. It reads manifests and
     /// deletes objects, which no writer should wait for, so a caller runs
-    /// it once it has released the table's commit lock.
+    /// it once it has released the table's exclusive commit turn.
     fn delete_snapshot_objects(&self, storage: &TableStorage, expired: &ExpiredSnapshots);
     /// Delete, through `storage`, what this version retired longer ago than
     /// the retention window as of `now_ms` that is not a snapshot's to

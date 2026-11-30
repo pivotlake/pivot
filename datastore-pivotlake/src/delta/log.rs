@@ -225,8 +225,13 @@ pub(crate) fn commit_file_changes(
         .transaction(Box::new(FileSystemCommitter::new()), engine.kernel())?
         .with_data_change(data_change);
 
-    if !added.is_empty() {
-        txn.add_files(add_files_metadata(added, first_commit_sequence)?);
+    // Files from different schema versions can carry bounds of different Arrow
+    // types. Separate batches preserve each file's statistics in one transaction.
+    for (position, entry) in added.iter().enumerate() {
+        txn.add_files(add_files_metadata(
+            std::slice::from_ref(entry),
+            first_commit_sequence + position as u64,
+        )?);
     }
     stage_removals(&mut txn, removed)?;
 
@@ -503,7 +508,7 @@ impl RowVisitor for RemoveTombstoneVisitor {
 /// these to the full `Add` action and stamps `dataChange` from the transaction.
 /// The entries are recorded as modified at `first_modification_time` and the
 /// milliseconds after it, one each in the order given.
-fn add_files_metadata(
+pub(super) fn add_files_metadata(
     entries: &[FileEntry],
     first_modification_time: u64,
 ) -> Result<Box<dyn delta_kernel::EngineData>, Error> {
