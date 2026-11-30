@@ -1,5 +1,6 @@
 //! Lets a fetched page through to be decompressed once the compacter
-//! releases its rows, and lets go of it until then.
+//! releases its rows and the memory budget has room for it, and lets go
+//! of it until then.
 //!
 //! A column chunk is fetched whole, but the merge only needs the next rows
 //! of each input row group. A page whose rows are not released does not go
@@ -14,6 +15,14 @@
 //! asks the fetchers for the page again, by the stretch of its chunk it
 //! lies in. The page then arrives here released, from the cache or from the
 //! file, and goes on.
+//!
+//! A page is decompressed whole, however few of its rows are released, so
+//! a released page goes on only if the memory budget has room for its
+//! decompressed size, which the gate counts as held from then on. A page
+//! the budget has no room for waits like one that is not released, until
+//! memory is given back. The exception is a page with a row the output
+//! cannot go on without: the compacter marks those rows as required, and
+//! their pages go on whatever the budget says.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -102,29 +111,30 @@ impl DecompressGate {
             .collect()
     }
 
-    /// Send `page` on to be decompressed. The memory budget counts it as
-    /// decompressed from here on, in place of its compressed size: the
-    /// [`PageMemoryCounter`](super::page_memory_counter::PageMemoryCounter)
-    /// takes that count over, and keeps it for as long as the page's bytes
-    /// are held. The compacter is told that the page no longer waits, which
-    /// makes room for another chunk to be fetched ahead, unless it was told
-    /// when the page was asked for again.
-    fn pass_page_on(
-        &self,
-        page: CompressedPage,
-        sender: &mut dyn Sender<CompressedPage>,
-    ) -> UnaryResult<()> {
-        self.memory_budget
-            .add(page.header.uncompressed_page_size as usize);
-        self.memory_budget.subtract(page.span);
-        if !matches!(page.row_group.selection(), RowSelection::PageStretch(_)) {
-            self.gated_reads.record_page_let_through(page.span);
+    /// Count `decompressed_bytes`, the decompressed size of a page of
+    /// `read` whose first row is row `first_row`, as held, if the page may
+    /// go on: whatever the budget says if the output cannot go on without
+    /// one of its rows, and while the budget has room for it if a row of it
+    /// is released. Returns whether the page may go on.
+    fn count_page_that_may_go_on(
+        gated_reads: &GatedReads,
+        memory_budget: &MemoryBudget,
+        read: usize,
+        first_row: u32,
+        decompressed_bytes: usize,
+    ) -> bool {
+        if gated_reads.is_row_required(read, first_row) {
+            memory_budget.add(decompressed_bytes);
+            return true;
         }
-        sender.send(page)?;
-        Ok(())
+        if !gated_reads.is_row_released(read, first_row) {
+            return false;
+        }
+        gated_reads.record_page_asking_for_room();
+        memory_budget.try_add(decompressed_bytes)
     }
 
-    /// Let go of the bytes of `page`, whose rows are not released, and keep
+    /// Let go of the bytes of `page`, which may not go on yet, and keep
     /// what asks for the page again. Its compressed size is no longer
     /// counted as held.
     fn let_go_of_page(&mut self, read: usize, page: CompressedPage) {
@@ -136,6 +146,7 @@ impl DecompressGate {
             first_page_idx: page.page_idx,
             first_row: page.first_row,
             worker: page.worker_id,
+            decompressed_bytes: page.header.uncompressed_page_size as usize,
         };
         self.waiting_pages
             .entry(read)
@@ -143,12 +154,10 @@ impl DecompressGate {
             .push(WaitingPage { page_stretch });
     }
 
-    /// Ask the fetchers for `page`, a page of `read`, again, now that a row
-    /// of it is released. Its compressed size is counted as held again, as
-    /// a chunk's is when it is requested, and the compacter is told that
-    /// the page no longer waits.
+    /// Ask the fetchers for `page`, a page of `read` that may go on, again.
+    /// Its decompressed size is counted as held already. The compacter is
+    /// told that the page no longer waits.
     fn ask_for_page_again(&mut self, read: usize, page: WaitingPage) -> UnaryResult<()> {
-        self.memory_budget.add(page.page_stretch.len);
         self.gated_reads
             .record_page_let_through(page.page_stretch.len);
         let (row_group, column) = self.gated_reads.find_row_group_and_column(read);
@@ -162,17 +171,28 @@ impl DecompressGate {
         Ok(())
     }
 
-    /// Ask again for the waiting pages of `read` whose first row is
-    /// released. Returns whether any page was asked for.
+    /// Ask again for the waiting pages of `read` that may go on now, in
+    /// the order of their rows: a page is not asked for before the one
+    /// that holds the rows before its own. Returns whether any page was
+    /// asked for.
     fn ask_for_released_pages_of(&mut self, read: usize) -> UnaryResult<bool> {
         let Some(pages) = self.waiting_pages.get_mut(&read) else {
             return Ok(false);
         };
-        let gated_reads = &self.gated_reads;
-        let is_released =
-            |page: &WaitingPage| gated_reads.is_row_released(read, page.page_stretch.first_row);
+        let (gated_reads, memory_budget) = (&self.gated_reads, &self.memory_budget);
+        let may_go_on = |page: &WaitingPage| {
+            let first_row = page.page_stretch.first_row;
+            let decompressed_bytes = page.page_stretch.decompressed_bytes;
+            Self::count_page_that_may_go_on(
+                gated_reads,
+                memory_budget,
+                read,
+                first_row,
+                decompressed_bytes,
+            )
+        };
         let mut released_pages = Vec::new();
-        while pages.peek().is_some_and(is_released) {
+        while pages.peek().is_some_and(may_go_on) {
             released_pages.extend(pages.pop());
         }
         if pages.is_empty() {
@@ -217,11 +237,17 @@ impl UnaryFactory<CompressedPage, CompressedPage> for DecompressGate {
 }
 
 impl Unary<CompressedPage, CompressedPage> for DecompressGate {
-    /// Take a page that was fetched. A page whose first row is released
-    /// goes straight on, and one that is not is let go of. A dictionary
-    /// page counts as starting at row 0, so it goes on with the first rows
-    /// of its read. A page the decompressed cache held arrives
-    /// decompressed, and is treated the same.
+    /// Take a page that was fetched. A page that may go on (see the
+    /// module) goes straight on, and one that may not is let go of. A page
+    /// that was asked for again goes on: its size was counted when it was
+    /// asked for. A dictionary page counts as starting at row 0, so it
+    /// goes on with the first rows of its read. A page the decompressed
+    /// cache held arrives decompressed, and is treated the same.
+    ///
+    /// The [`PageMemoryCounter`](super::page_memory_counter::PageMemoryCounter)
+    /// takes the count of a page that goes on over, and the compacter is
+    /// told that the page no longer waits, which makes room for another
+    /// chunk to be fetched ahead.
     ///
     /// The row of a page that is let go of may be released just then. While
     /// the worker is registered as waiting, no row was released since the
@@ -236,8 +262,22 @@ impl Unary<CompressedPage, CompressedPage> for DecompressGate {
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let read = self.gated_reads.find_read_index(&page.row_group);
-        if self.gated_reads.is_row_released(read, page.first_row) {
-            return self.pass_page_on(page, sender);
+        if matches!(page.row_group.selection(), RowSelection::PageStretch(_)) {
+            sender.send(page)?;
+            return Ok(());
+        }
+        let may_go_on = Self::count_page_that_may_go_on(
+            &self.gated_reads,
+            &self.memory_budget,
+            read,
+            page.first_row,
+            page.header.uncompressed_page_size as usize,
+        );
+        if may_go_on {
+            self.memory_budget.subtract(page.span);
+            self.gated_reads.record_page_let_through(page.span);
+            sender.send(page)?;
+            return Ok(());
         }
         self.let_go_of_page(read, page);
         let waiting_gates = &self.gated_reads.waiting_decompress_gates;

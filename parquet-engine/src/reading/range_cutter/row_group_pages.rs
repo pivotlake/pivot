@@ -69,6 +69,8 @@ struct UnpinnedPage {
     first_row: u32,
     rows: u32,
     header: DataPageHeader,
+    /// How many bytes the page's buffers held.
+    decompressed_bytes: usize,
     cache_key: CacheKey,
     /// Whether the page was asked for again, after the decompressed cache
     /// was found to hold its bytes no more.
@@ -181,6 +183,8 @@ struct ColumnPages {
     dictionary_page_key: Option<CacheKey>,
     /// The column's dictionary while the bytes of its page are unpinned.
     unpinned_dictionary: Option<UnpinnedDictionary>,
+    /// How many bytes the dictionary's page is, decompressed.
+    dictionary_page_bytes: usize,
     /// Whether a data page of the column is dictionary encoded. Such a
     /// column's ranges are not ready until its dictionary has arrived,
     /// whatever the footer says about a dictionary page.
@@ -246,6 +250,7 @@ impl RowGroupPages {
                 dictionary: None,
                 dictionary_page_key: None,
                 unpinned_dictionary: None,
+                dictionary_page_bytes: 0,
                 needs_dictionary: false,
                 pages: Vec::new(),
                 unpinned_pages: Vec::new(),
@@ -288,18 +293,20 @@ impl RowGroupPages {
     }
 
     /// Keeps the built dictionary of `column`, whose page's bytes the
-    /// decompressed cache holds under `cache_key` if it holds them. A
-    /// dictionary built of a page that was asked for again takes the place
-    /// of the unpinned one.
+    /// decompressed cache holds under `cache_key` if it holds them, and
+    /// which are `page_bytes` bytes. A dictionary built of a page that was
+    /// asked for again takes the place of the unpinned one.
     pub(crate) fn insert_dictionary(
         &mut self,
         column: usize,
         dictionary: SharedDictionary,
         cache_key: Option<CacheKey>,
+        page_bytes: usize,
     ) {
         let column = &mut self.columns[column];
         column.dictionary = Some(dictionary);
         column.dictionary_page_key = cache_key;
+        column.dictionary_page_bytes = page_bytes;
         column.unpinned_dictionary = None;
     }
 
@@ -491,6 +498,7 @@ impl RowGroupPages {
                     first_row: page.first_row,
                     rows: page.rows,
                     header: data_page.header.clone(),
+                    decompressed_bytes: data_page.data.iter().map(Bytes::len).sum(),
                     cache_key: cache_key.clone(),
                     is_asked_for_again: false,
                 });
@@ -588,6 +596,7 @@ impl RowGroupPages {
                     first_page_idx: 0,
                     first_row: 0,
                     worker,
+                    decompressed_bytes: column.dictionary_page_bytes,
                 });
             }
             let pages_to_ask_for = column.unpinned_pages.iter_mut();
@@ -600,6 +609,7 @@ impl RowGroupPages {
                     first_page_idx: page.idx,
                     first_row: page.first_row,
                     worker,
+                    decompressed_bytes: page.decompressed_bytes,
                 });
             }
         }
@@ -684,7 +694,12 @@ mod tests {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 1_000));
         let file = pages.metadata().get_metadata().open_file.clone();
         let dictionary_page_key = CacheKey::new(file.clone(), 4, 3);
-        pages.insert_dictionary(0, Arc::new(PageBackedDictionary), Some(dictionary_page_key));
+        pages.insert_dictionary(
+            0,
+            Arc::new(PageBackedDictionary),
+            Some(dictionary_page_key),
+            3,
+        );
         let page = encoded_page(1_000, Encoding::RLE_DICTIONARY);
         pages.insert_page(0, 0, 0, 1_000, page, Some(CacheKey::new(file, 7, 9)));
         pages
@@ -725,6 +740,7 @@ mod tests {
             0,
             Arc::new(CopiedDictionary),
             Some(dictionary_page_key.clone()),
+            3,
         );
         let page = encoded_page(40_000, Encoding::RLE_DICTIONARY);
         pages.insert_page(0, 0, 0, 40_000, page, None);
@@ -848,7 +864,7 @@ mod tests {
         pages.insert_page(1, 0, 0, 1_000, data_page(1_000), None);
 
         let before = pages.ready_ranges();
-        pages.insert_dictionary(0, Arc::new(CopiedDictionary), None);
+        pages.insert_dictionary(0, Arc::new(CopiedDictionary), None, 3);
         let after = pages.ready_ranges();
 
         assert_eq!((before, after), (0, 1));

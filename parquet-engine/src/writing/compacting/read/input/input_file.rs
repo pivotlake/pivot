@@ -559,6 +559,27 @@ impl InputFile {
         true
     }
 
+    /// Mark the file rows `rows` of table column `column`, which must not
+    /// be empty and are released, as rows the output cannot go on
+    /// without: their pages are decompressed whatever the memory budget
+    /// says.
+    ///
+    /// So are the pages of the rows that were released along with them:
+    /// the rows of a read are cut for the decoders up to where its
+    /// released rows end, in whole ranges, so the rows asked for are not
+    /// decoded while a page of a later released row waits.
+    pub(crate) fn require_rows(
+        &self,
+        column: usize,
+        rows: &Range<u64>,
+        requests: &mut ReadRequests,
+    ) {
+        for row_group in &self.row_groups[self.find_row_groups_of_rows(rows)] {
+            let released_rows_end = row_group.columns[column].released_rows_end;
+            requests.require_rows_before(row_group.table_index, column, released_rows_end);
+        }
+    }
+
     /// Whether the file rows `rows` of table column `column`, which must
     /// not be empty, have all arrived decoded.
     pub(crate) fn is_decoded(&self, column: usize, rows: &Range<u64>) -> bool {
