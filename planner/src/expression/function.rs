@@ -3,9 +3,9 @@
 
 use super::{
     Arithmetic, ByteLength, Concat, Contains, DatePart, DateTrunc, Divide, FormatBytes,
-    IntervalArithmetic, Length, Like, Logarithm, NormalizedInterval, Prefix, RegexpFullMatch,
-    RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring, Suffix,
-    TemporalConvert, TimeBucket, VariantGet,
+    IntervalArithmetic, Length, Like, Logarithm, NormalizedInterval, Prefix, RegexpExtract,
+    RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring,
+    Suffix, TemporalConvert, TimeBucket, VariantGet,
 };
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
 use crate::expression::Expression;
@@ -72,6 +72,9 @@ pub enum Function {
     /// `format_bytes(bytes)` — a byte count rendered in binary units.
     FormatBytes(FormatBytes),
     RegexpReplace(RegexpReplace),
+    /// `regexp_extract(string, pattern[, group])` — one capture group of the
+    /// first match.
+    RegexpExtract(RegexpExtract),
     /// `regexp_full_match` — also the `~` / `!~` operators and `SIMILAR TO`.
     RegexpFullMatch(RegexpFullMatch),
     /// `regexp_jit_replace` — like `RegexpReplace` but always PCRE2 JIT-compiled.
@@ -141,6 +144,7 @@ impl Function {
             Function::ByteLength(b) => visit(&b.input),
             Function::FormatBytes(b) => visit(&b.input),
             Function::RegexpReplace(r) => visit(&r.input),
+            Function::RegexpExtract(r) => visit(&r.input),
             // The pattern is a plan-time constant, not a child expression.
             Function::RegexpFullMatch(r) => visit(&r.input),
             Function::RegexpJitReplace(r) => visit(&r.input),
@@ -193,6 +197,7 @@ impl Function {
             Function::ByteLength(b) => visit(&mut b.input),
             Function::FormatBytes(b) => visit(&mut b.input),
             Function::RegexpReplace(r) => visit(&mut r.input),
+            Function::RegexpExtract(r) => visit(&mut r.input),
             // The pattern is a plan-time constant, not a child expression.
             Function::RegexpFullMatch(r) => visit(&mut r.input),
             Function::RegexpJitReplace(r) => visit(&mut r.input),
@@ -233,6 +238,7 @@ impl Display for Function {
             Function::ByteLength(b) => write!(f, "{b}"),
             Function::FormatBytes(b) => write!(f, "{b}"),
             Function::RegexpReplace(r) => write!(f, "{r}"),
+            Function::RegexpExtract(r) => write!(f, "{r}"),
             Function::RegexpFullMatch(r) => write!(f, "{r}"),
             Function::RegexpJitReplace(r) => write!(f, "{r}"),
             Function::Divide(d) => write!(f, "{d}"),
@@ -295,9 +301,10 @@ impl Function {
             Function::Length(l) => l.return_type.clone(),
             Function::ByteLength(b) => b.return_type.clone(),
             Function::DatePart(d) => d.return_type.clone(),
-            // The regex replacers, substring and concatenation rewrite
+            // The regex replacers and extractor, substring and concatenation rewrite
             // strings, and a formatted byte count is one.
             Function::RegexpReplace(_)
+            | Function::RegexpExtract(_)
             | Function::RegexpJitReplace(_)
             | Function::Substring(_)
             | Function::Concat(_)
@@ -341,6 +348,7 @@ impl Function {
             Function::ByteLength(b) => b.compile(),
             Function::FormatBytes(b) => b.compile(),
             Function::RegexpReplace(r) => r.compile(),
+            Function::RegexpExtract(r) => r.compile(),
             Function::RegexpFullMatch(r) => r.compile(),
             Function::RegexpJitReplace(r) => r.compile(),
             Function::Divide(d) => d.compile(),

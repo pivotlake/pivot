@@ -2373,3 +2373,156 @@ async fn qualify_on_row_number_keeps_the_lowest_scores_of_each_team(#[future] co
         ]]
     );
 }
+
+/// (id BIGINT, url VARCHAR) table: two example.com URLs, one foo.org URL, a
+/// string that is not a URL and a NULL.
+async fn create_urls_table(client: &Client, table: &str) {
+    client
+        .simple_query(&format!("CREATE TABLE {table} (id BIGINT, url VARCHAR)"))
+        .await
+        .unwrap();
+    client
+        .simple_query(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'https://www.example.com/a'), \
+             (2, 'http://example.com/b'), \
+             (3, 'http://foo.org/x'), \
+             (4, 'not a url'), \
+             (5, NULL)"
+        ))
+        .await
+        .unwrap();
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_returns_the_whole_first_match(#[future] conn: Conn) {
+    create_urls_table(&conn, "urls_whole_match").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT regexp_extract(url, '[a-z]+\\.(com|org)') FROM urls_whole_match ORDER BY id",
+    )
+    .await;
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("example.com".into())],
+            vec![Some("example.com".into())],
+            vec![Some("foo.org".into())],
+            vec![Some("".into())],
+            vec![None],
+        ]
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_returns_a_capture_group(#[future] conn: Conn) {
+    create_urls_table(&conn, "urls_capture_group").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT regexp_extract(url, '^(https?)://[^/]+/(.*)$', 2) FROM urls_capture_group ORDER BY id",
+    )
+    .await;
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("a".into())],
+            vec![Some("b".into())],
+            vec![Some("x".into())],
+            vec![Some("".into())],
+            vec![None],
+        ]
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_captures_a_whole_multi_byte_character(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE greetings (word VARCHAR)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO greetings VALUES ('héllo')")
+        .await
+        .unwrap();
+
+    let letter = single_value(
+        &conn,
+        "SELECT regexp_extract(word, 'h(.)', 1) FROM greetings",
+    )
+    .await;
+
+    assert_eq!(letter, "é");
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_filters_rows(#[future] conn: Conn) {
+    create_urls_table(&conn, "urls_filter").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT id FROM urls_filter \
+         WHERE regexp_extract(url, '^https?://(?:www\\.)?([^/]+)', 1) = 'example.com' ORDER BY id",
+    )
+    .await;
+
+    assert_eq!(rows, vec![vec![Some("1".into())], vec![Some("2".into())]]);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_is_a_group_by_key(#[future] conn: Conn) {
+    create_urls_table(&conn, "urls_group_by").await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT regexp_extract(url, '^https?://(?:www\\.)?([^/]+)', 1) AS host, COUNT(*) \
+         FROM urls_group_by WHERE url IS NOT NULL GROUP BY host ORDER BY host",
+    )
+    .await;
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("".into()), Some("1".into())],
+            vec![Some("example.com".into()), Some("2".into())],
+            vec![Some("foo.org".into()), Some("1".into())],
+        ]
+    );
+}
+
+#[rstest]
+#[case::non_constant_pattern(
+    "SELECT regexp_extract(url, url) FROM urls_rejected",
+    "expected a string constant"
+)]
+#[case::regex_options(
+    "SELECT regexp_extract(url, 'A', 0, 'i') FROM urls_rejected",
+    "regexp_extract with regex options is not supported"
+)]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn regexp_extract_rejects_an_unsupported_form(
+    #[future] conn: Conn,
+    #[case] sql: &str,
+    #[case] expected_message: &str,
+) {
+    conn.simple_query("CREATE TABLE IF NOT EXISTS urls_rejected (id BIGINT, url VARCHAR)")
+        .await
+        .unwrap();
+
+    let error = conn.simple_query(sql).await.unwrap_err();
+
+    let message = extract_db_error_message(&error);
+    assert!(message.contains(expected_message), "got: {message}");
+}
