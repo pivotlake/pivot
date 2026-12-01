@@ -260,6 +260,16 @@ fi
 # timed reads.
 wait
 
+# Environment for the servers alone (AB_MEASURE_ENV, space-separated
+# KEY=VALUE), applied only now: the cache restores and uploads above need the
+# instance's own environment.
+if [[ -n "${AB_MEASURE_ENV:-}" ]]; then
+    for kv in $AB_MEASURE_ENV; do
+        export "${kv?}"
+    done
+    echo ">>> measurement env: $AB_MEASURE_ENV"
+fi
+
 # ---------------------------------------------------------------------------
 # Phase 2: correctness. One untimed full pass per side writes each side's
 # result tsvs, which are then compared with a float tolerance (summation order
@@ -293,15 +303,28 @@ rows="/tmp/ab-rows.tsv"
 : >"$rows"
 stream="/tmp/ab-stream.txt"
 echo ">>> measuring (power passes=$passes, ${power_sleep}ms between queries, mode=$mode)"
+# Odd passes run before first, even passes after first, so neither side always
+# follows the other.
+measure_side() {
+    local pass="$1" side="$2" server dir
+    if [[ "$side" == "before" ]]; then
+        server="$before_server"; dir="$before_dir"
+    else
+        server="$after_server"; dir="$after_dir"
+    fi
+    drop_caches; sleep 3
+    run_power "$server" "$dir" >"$stream"
+    awk -v side="$side" -v pass="$pass" 'NF == 2 {print $1 "\t" side "\t" $2 "\t" pass}' "$stream" >>"$rows"
+    echo "    pass $pass $side: $(wc -l <"$stream") queries timed"
+}
 for pass in $(seq "$passes"); do
-    drop_caches; sleep 3
-    run_power "$before_server" "$before_dir" >"$stream"
-    awk -v side=before 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
-    echo "    pass $pass before: $(wc -l <"$stream") queries timed"
-    drop_caches; sleep 3
-    run_power "$after_server" "$after_dir" >"$stream"
-    awk -v side=after 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
-    echo "    pass $pass after: $(wc -l <"$stream") queries timed"
+    if (( pass % 2 == 1 )); then
+        measure_side "$pass" before
+        measure_side "$pass" after
+    else
+        measure_side "$pass" after
+        measure_side "$pass" before
+    fi
 done
 
 # ---------------------------------------------------------------------------
@@ -353,6 +376,9 @@ END {
     echo "=== failures: cold regressions (>= ${regression_pct}%) or missing timings ==="
     if [[ "$correctness" != "ok" ]]; then echo "output mismatch between sides"; fi
     if [[ -n "$failures" ]]; then echo "$failures"; else echo "none"; fi
+    echo
+    echo "=== per-pass cold times (query, side, ms, pass) ==="
+    cat "$rows"
 } >>"$report"
 
 cat "$report"
