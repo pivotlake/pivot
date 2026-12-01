@@ -114,6 +114,14 @@ pivot open --kind iceberg https://catalog.example.com/api \
   --warehouse s3://lake/warehouse
 ```
 
+Open the tables of an Amazon S3 Tables table bucket, as the AWS identity of
+the environment:
+
+```sh
+pivot open --kind iceberg https://s3tables.us-east-1.amazonaws.com/iceberg \
+  --warehouse arn:aws:s3tables:us-east-1:111122223333:bucket/example-table-bucket
+```
+
 Limit the shell to 2 GiB of buffer pool and 4 worker threads:
 
 ```sh
@@ -308,6 +316,12 @@ variables, or without authentication when none is set.
 
 Set at most one of `PIVOT_ICEBERG_TOKEN` and `PIVOT_ICEBERG_CREDENTIAL`. A
 variable that is set but empty is an error.
+
+A catalog served by Amazon S3 Tables (`s3tables.<region>.amazonaws.com`) or
+AWS Glue (`glue.<region>.amazonaws.com`) needs neither: when none of these
+variables is set, its requests are signed with the
+[S3 credentials](#object-store-credentials) of the environment, and the shell
+does not open when there are none, or when its URI is not `https://`.
 
 ## Exit status
 

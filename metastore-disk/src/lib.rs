@@ -32,7 +32,10 @@
 //! catalog serves several), names the `iceberg` secret it authenticates to
 //! the catalog with by `secret`, and reads the tables' files from wherever
 //! the catalog says they are; it asks the catalog what it holds on the same
-//! refresh interval a `pivotlake` datastore rereads its store on. A datastore
+//! refresh interval a `pivotlake` datastore rereads its store on. A catalog
+//! AWS serves (Amazon S3 Tables, AWS Glue) names no secret: its host says so,
+//! and its requests are signed with the keys of the `s3` secret written
+//! without a `scope`, or as the identity the server runs as. A datastore
 //! carries no credentials of its own; they come from the `secrets` section
 //! below, storage secrets matched to the files' locations and catalog secrets
 //! named by the datastore.
@@ -736,16 +739,23 @@ pub struct IcebergDatastoreConfig {
 
 impl IcebergDatastoreConfig {
     /// What the catalog is authenticated to with: the secret `secret` names,
-    /// resolved for the datastore `datastore`.
+    /// resolved for the datastore `datastore`. With none named, a catalog AWS
+    /// serves is signed for with the keys of the `s3` secret written without
+    /// a `scope`, else as the identity the server runs as: a catalog is in no
+    /// bucket, so no scope names it.
     fn catalog_auth(
         &self,
         datastore: &str,
         secrets: &Secrets,
     ) -> Result<Option<IcebergCatalogAuth>> {
-        self.secret
-            .as_deref()
-            .map(|secret| secrets.find_iceberg_secret(datastore, secret))
-            .transpose()
+        let Some(secret) = &self.secret else {
+            let unscoped = secrets.resolve_s3(StoreScheme::S3.uri_prefix());
+            return Ok(IcebergCatalogAuth::detect_aws_signing(
+                &self.uri,
+                unscoped.auth,
+            ));
+        };
+        secrets.find_iceberg_secret(datastore, secret).map(Some)
     }
 
     /// The REST catalog configuration of this entry.
@@ -1284,6 +1294,99 @@ secrets:
             matches!(&error, Error::IcebergSecretCredential { name } if name == "lake-catalog"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_catalog_aws_serves_is_signed_for_with_the_keys_of_the_unscoped_s3_secret() {
+        let yaml = r#"
+datastores:
+  lake:
+    kind: iceberg
+    uri: https://s3tables.us-east-1.amazonaws.com/iceberg
+    warehouse: arn:aws:s3tables:us-east-1:111122223333:bucket/lake
+    default: true
+secrets:
+  one-bucket:
+    type: s3
+    scope: s3://one-bucket/
+    access_key_id: AKIDSCOPED
+    secret_access_key: scoped-secret
+  every-bucket:
+    type: s3
+    access_key_id: AKIDEXAMPLE
+    secret_access_key: example-secret
+"#;
+
+        let store = from_yaml(yaml).unwrap();
+
+        let DatastoreConfig::Iceberg(lake) = datastore_config(&store, "lake") else {
+            panic!("lake is an iceberg datastore");
+        };
+        let catalog = lake.catalog_config("lake", &store.secrets).unwrap();
+        assert!(matches!(
+            catalog.auth,
+            Some(IcebergCatalogAuth::SigV4 { auth: S3Auth::Keys(ref keys), .. })
+                if keys.access_key == "AKIDEXAMPLE"
+        ));
+    }
+
+    #[test]
+    fn a_catalog_aws_serves_is_signed_for_as_the_server_when_no_s3_secret_is_unscoped() {
+        let yaml = r#"
+datastores:
+  lake:
+    kind: iceberg
+    uri: https://glue.us-east-1.amazonaws.com/iceberg
+    default: true
+secrets:
+  one-bucket:
+    type: s3
+    scope: s3://one-bucket/
+    access_key_id: AKIDSCOPED
+    secret_access_key: scoped-secret
+"#;
+
+        let store = from_yaml(yaml).unwrap();
+
+        let DatastoreConfig::Iceberg(lake) = datastore_config(&store, "lake") else {
+            panic!("lake is an iceberg datastore");
+        };
+        let catalog = lake.catalog_config("lake", &store.secrets).unwrap();
+        assert!(matches!(
+            catalog.auth,
+            Some(IcebergCatalogAuth::SigV4 {
+                auth: S3Auth::Chain(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_catalog_aws_serves_is_authenticated_with_the_token_its_secret_names() {
+        let yaml = r#"
+datastores:
+  lake:
+    kind: iceberg
+    uri: https://s3tables.us-east-1.amazonaws.com/iceberg
+    secret: lake-catalog
+    default: true
+secrets:
+  lake-catalog:
+    type: iceberg
+    token: bearer-token
+  every-bucket:
+    type: s3
+    access_key_id: AKIDEXAMPLE
+    secret_access_key: example-secret
+"#;
+
+        let store = from_yaml(yaml).unwrap();
+
+        let DatastoreConfig::Iceberg(lake) = datastore_config(&store, "lake") else {
+            panic!("lake is an iceberg datastore");
+        };
+        let catalog = lake.catalog_config("lake", &store.secrets).unwrap();
+        assert!(matches!(catalog.auth, Some(IcebergCatalogAuth::Token(_))));
     }
 
     #[test]

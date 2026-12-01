@@ -1,6 +1,8 @@
 //! What reaches the REST catalog: its configuration, the one client built
 //! from it for the life of the datastore, and the OAuth2 session that keeps
-//! that client's token current.
+//! that client's token current. A catalog AWS serves takes AWS signatures
+//! instead: [`crate::aws`] tells such a catalog by its host and signs its
+//! requests.
 //!
 //! The Iceberg REST client is async. Every caller of this datastore runs on a
 //! blocking thread (a query is planned on the blocking pool), so each catalog
@@ -19,12 +21,14 @@ use iceberg_catalog_rest::{
     AuthManager, AuthSession, HttpClient, HttpRequest, RestCatalog, RestCatalogBuilder,
 };
 use iceberg_tables::block_on;
+use object_storage::S3Auth;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::Result;
+use crate::aws::{AwsSigningScope, SigV4Signer, build_signed_request_client};
 
 /// The name the client registers the catalog under: it requires one and
 /// never uses it, so every catalog gets this one.
@@ -59,10 +63,17 @@ pub enum IcebergCatalogAuth {
         server_uri: Option<String>,
         scope: Option<String>,
     },
+    /// A catalog AWS serves: every request signed for the service and region
+    /// its host names, with the keys `auth` gives.
+    SigV4 {
+        scope: AwsSigningScope,
+        auth: S3Auth,
+    },
 }
 
 /// By hand with the secret redacted: a token or credential must not leak
-/// into a log through a `{:?}` of the config that holds it.
+/// into a log through a `{:?}` of the config that holds it. AWS keys redact
+/// their own.
 impl std::fmt::Debug for IcebergCatalogAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -75,6 +86,11 @@ impl std::fmt::Debug for IcebergCatalogAuth {
                 .field("server_uri", server_uri)
                 .field("scope", scope)
                 .finish(),
+            Self::SigV4 { scope, auth } => f
+                .debug_struct("SigV4")
+                .field("scope", scope)
+                .field("auth", auth)
+                .finish(),
         }
     }
 }
@@ -83,9 +99,13 @@ impl IcebergCatalogConfig {
     /// The client for the catalog this config describes, built once per
     /// datastore: an OAuth2 credential is exchanged for a token by
     /// [`RenewingOAuth2`], which exchanges it again before the token expires,
-    /// so the client never has to be rebuilt. Nothing is sent yet: the client
-    /// fetches the catalog's own configuration, and obtains its first token,
-    /// on its first call, so an unreachable catalog fails there, not here.
+    /// so the client never has to be rebuilt, and AWS signatures are made per
+    /// request by [`SigV4Signer`]. Nothing is sent to the catalog yet: the
+    /// client fetches the catalog's own configuration, and obtains its first
+    /// token, on its first call, so an unreachable catalog fails there, not
+    /// here. A catalog that takes AWS signatures does fail here when its URI
+    /// is not https, or when there are no AWS keys to sign with: it takes no
+    /// unsigned request, and a signed one goes out over https alone.
     /// `storage_factory` builds the file IO of every table the client loads,
     /// which a commit writes its manifests through; a query never uses it,
     /// every file it reads going through Pivot's ring.
@@ -120,6 +140,11 @@ impl IcebergCatalogConfig {
                     server_uri.clone(),
                     scope.clone(),
                 ));
+            }
+            Some(IcebergCatalogAuth::SigV4 { scope, auth }) => {
+                builder = builder
+                    .with_client(build_signed_request_client(&self.uri)?)
+                    .with_auth_manager(SigV4Signer::open(&self.uri, scope, auth)?);
             }
             None => {}
         }
@@ -379,6 +404,8 @@ impl IssuedToken {
 
 #[cfg(test)]
 mod tests {
+    use object_storage::S3Keys;
+
     use super::*;
 
     #[test]
@@ -397,6 +424,24 @@ mod tests {
 
         assert!(token.is_current_at(issued_at + Duration::from_secs(50 * 60)));
         assert!(!token.is_current_at(issued_at + Duration::from_secs(55 * 60)));
+    }
+
+    #[test]
+    fn an_aws_signing_auth_shows_no_key_in_its_debug_output() {
+        let keys = S3Keys {
+            access_key: "AKIDEXAMPLE".to_string(),
+            secret_key: "example-secret".to_string(),
+            session_token: Some("example-token".to_string()),
+        };
+        let uri = "https://s3tables.us-east-1.amazonaws.com/iceberg";
+
+        let auth = IcebergCatalogAuth::detect_aws_signing(uri, S3Auth::Keys(keys)).unwrap();
+
+        let shown = format!("{auth:?}");
+        assert!(shown.contains("s3tables"), "{shown}");
+        for secret in ["AKIDEXAMPLE", "example-secret", "example-token"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
     }
 
     #[test]
