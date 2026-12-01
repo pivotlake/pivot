@@ -414,6 +414,22 @@ fn a_container_credentials_endpoint_signs_requests() {
 }
 
 #[test]
+fn a_request_without_credentials_refused_as_malformed_says_none_were_found() {
+    let s3 = FakeService::spawn(|_| ("400 Bad Request", String::new()));
+    let store = open_store(chain(&[]), &s3.endpoint).unwrap();
+
+    let error = store
+        .get(&ObjectPath::new("_pivot_manifest.json"))
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.contains("sent unsigned because no AWS credentials were found"),
+        "{message}"
+    );
+}
+
+#[test]
 fn a_denied_request_without_credentials_says_none_were_found() {
     let s3 = FakeService::spawn(|_| {
         (

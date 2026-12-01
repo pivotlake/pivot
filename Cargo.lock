@@ -1888,6 +1888,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "aws-sigv4",
  "bytes",
  "catalog",
  "datastore-iceberg",

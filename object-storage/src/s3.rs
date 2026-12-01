@@ -151,7 +151,7 @@ impl S3Keys {
     /// The credentials the SigV4 signer signs as. `Static` is the SDK's own name
     /// for keys handed over directly rather than resolved by a credentials
     /// provider; a session token rides along as `x-amz-security-token`.
-    fn credentials(&self) -> Credentials {
+    pub fn credentials(&self) -> Credentials {
         Credentials::new(
             &self.access_key,
             &self.secret_key,
@@ -180,6 +180,36 @@ enum KeySource {
 }
 
 impl S3SigningKeys {
+    /// The keys `auth` signs with, for a signer that has no store to open:
+    /// handed over, or found and kept current by a chain, whose source is
+    /// asked here and waited on when nothing asked it before. `None` for
+    /// anonymous access. A chain whose source is configured and broken is an
+    /// error.
+    pub fn open(auth: S3Auth) -> Result<Option<Self>> {
+        match auth {
+            S3Auth::Keys(keys) => {
+                let handed = KeySource::Handed(RwLock::new(Arc::new(keys)));
+                Ok(Some(Self(Arc::new(handed))))
+            }
+            S3Auth::Chain(chain) => {
+                let keys = Self(Arc::new(KeySource::Chain(chain.keep_keys_current())));
+                keys.current()?;
+                Ok(Some(keys))
+            }
+            S3Auth::Anonymous => Ok(None),
+        }
+    }
+
+    /// Why no keys are held: where a chain looked for them, and why the
+    /// process is taken to have no AWS identity when the chain says.
+    pub fn explain_missing_keys(&self) -> String {
+        let mut explanation = format!("no AWS credentials were found in {KEY_SOURCES}");
+        if let Some(reason) = self.explain_no_identity() {
+            explanation.push_str(&format!(" ({reason})"));
+        }
+        explanation
+    }
+
     /// The keys held; `None` when a chain found none. Never asks their source
     /// and never blocks on one. An error when a chain's keys expired without
     /// their source renewing them.
@@ -301,21 +331,10 @@ impl S3Store {
         auth: S3Auth,
         endpoint: Option<String>,
     ) -> Result<Self> {
-        let keys = match auth {
-            S3Auth::Keys(keys) => {
-                let handed = KeySource::Handed(RwLock::new(Arc::new(keys)));
-                Some(S3SigningKeys(Arc::new(handed)))
-            }
-            // The first store opened with a chain waits for its source's
-            // answer. A chain whose source is configured and broken refuses
-            // the store here.
-            S3Auth::Chain(chain) => {
-                let keys = S3SigningKeys(Arc::new(KeySource::Chain(chain.keep_keys_current())));
-                keys.current()?;
-                Some(keys)
-            }
-            S3Auth::Anonymous => None,
-        };
+        // The first store opened with a chain waits for its source's answer.
+        // A chain whose source is configured and broken refuses the store
+        // here.
+        let keys = S3SigningKeys::open(auth)?;
         let agent = ureq::AgentBuilder::new().build();
         let region = match region.filter(|region| !region.trim().is_empty()) {
             Some(region) => region,
@@ -421,7 +440,9 @@ impl S3Store {
     /// reported with the code and message of S3's error document. One that
     /// turns on who is asking also says what the request was signed with,
     /// since S3 words a denial the same whether the keys were wrong or never
-    /// sent.
+    /// sent. So does a bad request a chain without keys left unsigned: a
+    /// bucket that serves no anonymous request at all, as an S3 table's does,
+    /// refuses an unsigned one as malformed rather than as denied.
     fn explain_failure(&self, verb: &str, target: &str, error: ureq::Error) -> StoreError {
         let ureq::Error::Status(status, response) = error else {
             return StoreError::Http(format!("{verb} {target}: {error}"));
@@ -437,7 +458,9 @@ impl S3Store {
         if let Some(refusal) = &refusal {
             explanation.push_str(&format!(" ({}: {})", refusal.code, refusal.message));
         }
+        let was_left_unsigned = self.keys.is_some() && self.find_held_keys().is_none();
         let turns_on_identity = matches!(status, 401 | 403)
+            || (status == 400 && was_left_unsigned)
             || refusal.is_some_and(|refusal| REFUSED_TOKEN_CODES.contains(&refusal.code.as_str()));
         if turns_on_identity {
             explanation.push_str("; ");
@@ -453,15 +476,10 @@ impl S3Store {
                 "the request was signed with the access key `{}`",
                 keys.access_key
             ),
-            (Some(keys), None) => {
-                let mut explanation = format!(
-                    "the request was sent unsigned because no AWS credentials were found in {KEY_SOURCES}"
-                );
-                if let Some(reason) = keys.explain_no_identity() {
-                    explanation.push_str(&format!(" ({reason})"));
-                }
-                explanation
-            }
+            (Some(keys), None) => format!(
+                "the request was sent unsigned because {}",
+                keys.explain_missing_keys()
+            ),
             (None, None) => {
                 "the request was sent unsigned, as the store is opened for anonymous access"
                     .to_string()
@@ -572,7 +590,7 @@ impl ObjectStore for S3Store {
                     StoreError::Http(format!("HEAD {object}: response names no Content-Length"))
                 }),
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(e) => Err(StoreError::Http(format!("HEAD {object}: {e}"))),
+            Err(e) => Err(self.explain_failure("HEAD", &object, e)),
         }
     }
 

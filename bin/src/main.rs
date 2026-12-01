@@ -42,7 +42,10 @@ enum PivotCommand {
     /// The catalog is authenticated to with PIVOT_ICEBERG_TOKEN (a bearer
     /// token) or PIVOT_ICEBERG_CREDENTIAL (an OAuth2 client_id:client_secret,
     /// refined by the optional PIVOT_ICEBERG_OAUTH2_SERVER_URI and
-    /// PIVOT_ICEBERG_OAUTH2_SCOPE), or with nothing when neither is set. The
+    /// PIVOT_ICEBERG_OAUTH2_SCOPE), or with nothing when neither is set. A
+    /// catalog served by Amazon S3 Tables or AWS Glue, told by its host
+    /// (s3tables.<region>.amazonaws.com, glue.<region>.amazonaws.com), is
+    /// then signed for with the S3 credentials below instead. The
     /// tables' files are read from wherever the catalog says they are, with the
     /// credentials the catalog vends or those of the environment below.
     ///

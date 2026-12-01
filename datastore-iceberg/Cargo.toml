@@ -16,6 +16,8 @@ arrow-array = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
 async-trait = "0.1"
+# The signature a catalog served by AWS takes on every request.
+aws-sigv4 = "1"
 tracing = { workspace = true }
 # The REST catalog client is async: catalog calls block on the ambient runtime
 # from the blocking pool, or on a runtime of this crate's own when there is

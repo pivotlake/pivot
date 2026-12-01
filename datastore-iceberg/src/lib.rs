@@ -135,6 +135,7 @@
 //! type has no Pivot type or whose initial default would require synthesizing
 //! values for older files.
 
+mod aws;
 mod binding;
 pub mod env;
 mod rest_catalog;
@@ -149,6 +150,7 @@ mod table_store;
 pub mod test_support;
 mod write;
 
+pub use crate::aws::AwsSigningScope;
 pub use crate::rest_catalog::{IcebergCatalogAuth, IcebergCatalogConfig};
 /// The cache [`IcebergDatastore::open`] takes, and its default byte budget.
 pub use iceberg_tables::table_metadata_cache::{
@@ -237,6 +239,14 @@ pub enum Error {
     },
     #[error(transparent)]
     Store(#[from] object_storage::StoreError),
+    #[error(
+        "catalog `{uri}` is served by AWS, which takes only requests signed with AWS keys: {reason}"
+    )]
+    UnsignableAwsCatalog { uri: String, reason: String },
+    #[error(
+        "catalog `{uri}` is served by AWS, whose signed requests are sent only over https; write its URI with `https://`"
+    )]
+    InsecureAwsCatalog { uri: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -147,6 +147,30 @@ kind of delete file is refused rather than read with the deleted rows present.
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).
 
+#### Amazon S3 Tables and AWS Glue
+
+The Iceberg REST endpoints of Amazon S3 Tables and AWS Glue need no `secret`.
+Pivot recognises them by the host of `uri` and signs every catalog request with
+AWS Signature Version 4, using the keys of the [S3 secret](#s3-secrets) written
+without a `scope`, else the server's own AWS identity:
+
+```yaml
+datastores:
+  lake:
+    kind: iceberg
+    uri: https://s3tables.us-east-1.amazonaws.com/iceberg
+    warehouse: arn:aws:s3tables:us-east-1:111122223333:bucket/example-table-bucket
+```
+
+| Catalog | `uri` | `warehouse` |
+| --- | --- | --- |
+| Amazon S3 Tables | `https://s3tables.<region>.amazonaws.com/iceberg` | The table bucket's ARN. |
+| AWS Glue | `https://glue.<region>.amazonaws.com/iceberg` | `<account-id>:s3tablescatalog/<table-bucket>` for a table bucket, or the account ID. |
+
+AWS Glue vends credentials for the tables Lake Formation grants access to; the
+Amazon S3 Tables endpoint vends none, so its tables' files are read with
+[storage credentials](#storage-credentials).
+
 ## Storage credentials
 
 The `secrets` map holds two kinds of secret, told apart by `type`:

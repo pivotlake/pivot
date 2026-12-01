@@ -3,6 +3,7 @@
 use datastore_iceberg::env::EnvCredentialError;
 use datastore_iceberg::{IcebergCatalogAuth, IcebergCatalogConfig};
 use datastore_pivotlake::TableFormat;
+use object_storage::{AwsCredentialChain, S3Auth};
 
 /// The datastore a shell instance serves.
 #[derive(Clone, Debug)]
@@ -39,15 +40,21 @@ impl ShellTarget {
     }
 
     /// The catalog at `catalog_uri`, authenticated to with the credentials
-    /// the environment carries (see [`IcebergCatalogAuth::from_env`]).
+    /// the environment carries (see [`IcebergCatalogAuth::from_env`]). With
+    /// none, a catalog AWS serves is signed for as the AWS identity the
+    /// environment gives the shell.
     pub fn iceberg(
         catalog_uri: String,
         warehouse: Option<String>,
     ) -> Result<Self, EnvCredentialError> {
+        let auth = IcebergCatalogAuth::from_env()?.or_else(|| {
+            let ambient = S3Auth::Chain(AwsCredentialChain::ambient());
+            IcebergCatalogAuth::detect_aws_signing(&catalog_uri, ambient)
+        });
         Ok(Self::Iceberg(IcebergCatalogConfig {
             uri: catalog_uri,
             warehouse,
-            auth: IcebergCatalogAuth::from_env()?,
+            auth,
             properties: Default::default(),
         }))
     }
