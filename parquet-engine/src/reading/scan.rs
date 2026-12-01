@@ -185,6 +185,7 @@ pub fn table_input_with_filter_and_eq_predicates(
                 ),
                 in_memory_injector.clone(),
                 siblings.clone(),
+                dispatcher.plan_node_id(),
             )
         })
         .collect();
@@ -242,6 +243,7 @@ pub fn materialize(
                         MaterializerFactory::new(table.clone(), io_row_groups_channel.clone()),
                         rb_ch,
                         siblings_materializer.clone(),
+                        dispatcher.plan_node_id(),
                     ),
                     RowGroupFetcherFactory::new(
                         shared_projection.clone(),
@@ -252,6 +254,7 @@ pub fn materialize(
                     ),
                     rq_ch,
                     siblings_fetcher.clone(),
+                    dispatcher.plan_node_id(),
                 )
             },
         )

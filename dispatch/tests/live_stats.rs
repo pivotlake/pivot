@@ -123,13 +123,42 @@ fn the_first_message_describes_the_operators_and_their_inputs() {
                 name: "Forward",
                 inputs: vec![],
                 side_inputs: vec![],
+                plan_node_id: None,
             },
             OperatorDescription {
                 name: "Map",
                 inputs: vec![0],
                 side_inputs: vec![],
+                plan_node_id: None,
             },
         ])
+    );
+}
+
+#[test]
+fn an_operator_is_described_with_the_plan_node_it_was_created_for() {
+    let dispatch = dispatch(WORKER_COUNT);
+    let (subscribed, live_stats) = subscribe_to_live_stats(&dispatch);
+    let batch = strings_and_ints(&["a"], &[1]);
+
+    values_input(&subscribed.for_plan_node(Some(4)), [batch])
+        .record_batches()
+        .for_plan_node(Some(1))
+        .project(|| |batch: arrow_array::RecordBatch| Ok(batch))
+        .collect()
+        .unwrap();
+
+    let LiveStatsMessage::OperatorsDescription(operators) = live_stats.try_recv().unwrap() else {
+        panic!("the first message describes the operators");
+    };
+    let operators_and_plan_nodes: Vec<(&str, Option<usize>)> = operators
+        .iter()
+        .map(|operator| (operator.name, operator.plan_node_id))
+        .collect();
+    // The source, the projection, and the stage that hands the result over.
+    assert_eq!(
+        operators_and_plan_nodes,
+        vec![("Forward", Some(4)), ("Map", Some(1)), ("Map", Some(1))]
     );
 }
 

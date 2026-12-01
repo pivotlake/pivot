@@ -142,12 +142,13 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         C: ChannelFactory<O>,
     {
         let siblings_left = Arc::new(AtomicUsize::new(self.factories.len()));
+        let plan_node_id = self.dispatcher.plan_node_id();
         let factories: Vec<_> = channels
             .into_iter()
             .zip(unaries)
             .zip(self.factories)
             .map(|((channel, unary), head)| {
-                UnaryOperatorFactory::new(head, unary, channel, siblings_left.clone())
+                UnaryOperatorFactory::new(head, unary, channel, siblings_left.clone(), plan_node_id)
             })
             .collect();
         OperatorSpec::new(self.dispatcher, factories)
@@ -214,6 +215,7 @@ fn source_input<T: Send + 'static, S: RootChannelFactory<T> + Clone>(
                 DefaultUnaryFactory::<Forward<T>>::new(),
                 source.clone(),
                 siblings_left.clone(),
+                dispatcher.plan_node_id(),
             )
         })
         .collect();

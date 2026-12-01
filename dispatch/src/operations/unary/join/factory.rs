@@ -413,6 +413,9 @@ pub struct JoinRecordBatchOperatorFactory<PF> {
     pub probe_channel_factory: StealableChannelFactory<RecordBatch>,
     pub probe_siblings_left: Arc<AtomicUsize>,
     pub build_ready: Arc<AtomicBool>,
+    /// The plan node the probe is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    pub plan_node_id: Option<crate::Identifier>,
 }
 
 impl<PF> OperatorFactory<RecordBatch> for JoinRecordBatchOperatorFactory<PF>
@@ -429,7 +432,7 @@ where
             .probe_head
             .build(Box::new(probe_tx), context)
             .gated_by(self.build_ready);
-        let probe_context = context.create_next_operator_context();
+        let probe_context = context.create_next_operator_context(self.plan_node_id);
         let sender = context.count_rows_sent(probe_context.operator_idx, sender);
         let Built {
             inner: probe,

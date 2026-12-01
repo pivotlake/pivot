@@ -192,6 +192,12 @@ pub struct OperatorDescription {
     /// reading it as input: for a join's probe, the last operator of its
     /// build side.
     pub side_inputs: Vec<Identifier>,
+    /// The node of the query's plan this operator was created for, as the
+    /// code that compiled the plan numbered its nodes (see
+    /// [`DataFlowDispatcher::for_plan_node`](crate::DataFlowDispatcher::for_plan_node)).
+    /// One plan node usually becomes several operators. `None` for an
+    /// operator that no plan node stands for.
+    pub plan_node_id: Option<Identifier>,
 }
 
 /// One worker's counters for one dataflow, as of the moment the message was
@@ -243,6 +249,7 @@ impl LiveStatsMessage {
                             "name": operator.name,
                             "inputs": operator.inputs,
                             "side_inputs": operator.side_inputs,
+                            "plan_node": operator.plan_node_id,
                         })
                     })
                     .collect();
@@ -451,6 +458,7 @@ impl StatsCollector {
                             .map_or(without_generics, |(_, last_segment)| last_segment),
                         inputs: operator.inputs,
                         side_inputs: operator.side_inputs,
+                        plan_node_id: operator.plan_node_id,
                     }
                 })
                 .collect();

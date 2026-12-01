@@ -241,9 +241,9 @@ impl RecordBatchOperatorSpec {
     ) -> Self {
         Self::from_spec(OperatorSpec::new(
             dispatcher.clone(),
-            nullary_factories
-                .into_iter()
-                .map(NullaryOperatorFactory::new),
+            nullary_factories.into_iter().map(|nullary_factory| {
+                NullaryOperatorFactory::new(nullary_factory, dispatcher.plan_node_id())
+            }),
         ))
     }
 
@@ -275,6 +275,7 @@ impl RecordBatchOperatorSpec {
                     channel_factory,
                     cte_index,
                     siblings_left: siblings_left.clone(),
+                    plan_node_id: dispatcher.plan_node_id(),
                 }) as Box<dyn OperatorFactory<RecordBatch>>
             })
             .collect();
@@ -349,6 +350,7 @@ impl RecordBatchOperatorSpec {
 
         let nullable = Arc::new(nullable);
         let siblings_left = Arc::new(AtomicUsize::new(worker_count));
+        let plan_node_id = self.dispatcher.plan_node_id();
         // Each worker gets a list of heads, this spec's first and then each
         // other spec's in order.
         let mut per_worker_inputs: Vec<Vec<Box<dyn OperatorFactory<RecordBatch>>>> =
@@ -368,6 +370,7 @@ impl RecordBatchOperatorSpec {
                     channel_factory,
                     siblings_left: siblings_left.clone(),
                     nullable: nullable.clone(),
+                    plan_node_id,
                 }) as Box<dyn OperatorFactory<RecordBatch>>
             })
             .collect();
@@ -383,6 +386,19 @@ impl RecordBatchOperatorSpec {
         &self.dispatcher
     }
 
+    /// Have every stage added to this spec from here on be created for
+    /// plan node `plan_node_id` (see
+    /// [`DataFlowDispatcher::for_plan_node`]). The stages the spec already
+    /// holds keep the plan node they were created for. The code that
+    /// compiles a plan calls this on a node's compiled input before adding
+    /// the stages of the node itself, and with `None` on the compiled plan,
+    /// so the stage its caller adds to take the result belongs to no plan
+    /// node.
+    pub fn for_plan_node(mut self, plan_node_id: Option<crate::Identifier>) -> Self {
+        self.dispatcher = self.dispatcher.for_plan_node(plan_node_id);
+        self
+    }
+
     /// Append a unary (one-in, one-out) stage to the dataflow.
     ///
     /// Takes an iterator of [`UnaryFactory`] instances (one per worker) and wraps
@@ -392,6 +408,7 @@ impl RecordBatchOperatorSpec {
         unary_factories: impl IntoIterator<Item = UF>,
     ) -> Self {
         let siblings_left = Arc::new(AtomicUsize::new(self.worker_count()));
+        let plan_node_id = self.dispatcher.plan_node_id();
         let factories = if self.stream_ordered {
             let target = self.dispatcher.next_worker();
             to_single_worker_mpsc::<RecordBatch>(self.worker_count(), target)
@@ -404,6 +421,7 @@ impl RecordBatchOperatorSpec {
                         unary_factory,
                         channel_factory,
                         siblings_left.clone(),
+                        plan_node_id,
                     )) as Box<dyn OperatorFactory<RecordBatch>>
                 })
                 .collect()
@@ -418,6 +436,7 @@ impl RecordBatchOperatorSpec {
                         unary_factory,
                         channel_factory,
                         siblings_left.clone(),
+                        plan_node_id,
                     )) as Box<dyn OperatorFactory<RecordBatch>>
                 })
                 .collect()
@@ -547,6 +566,7 @@ impl RecordBatchOperatorSpec {
     {
         let worker_count = self.worker_count();
         let siblings_left = Arc::new(AtomicUsize::new(worker_count));
+        let plan_node_id = self.dispatcher.plan_node_id();
         let factories: Vec<_> = stealable::<RecordBatch>(self.dispatcher.topology())
             .into_iter()
             .zip((0..worker_count).map(|_| MapFactory(builder())))
@@ -557,6 +577,7 @@ impl RecordBatchOperatorSpec {
                     unary_factory,
                     channel_factory,
                     siblings_left.clone(),
+                    plan_node_id,
                 )
             })
             .collect();
@@ -574,6 +595,7 @@ impl RecordBatchOperatorSpec {
     {
         let worker_count = self.worker_count();
         let siblings_left = Arc::new(AtomicUsize::new(worker_count));
+        let plan_node_id = self.dispatcher.plan_node_id();
         let target = self.dispatcher.next_worker();
         let factories: Vec<_> = to_single_worker_mpsc::<RecordBatch>(worker_count, target)
             .into_iter()
@@ -585,6 +607,7 @@ impl RecordBatchOperatorSpec {
                     unary_factory,
                     channel_factory,
                     siblings_left.clone(),
+                    plan_node_id,
                 )
             })
             .collect();
@@ -705,6 +728,7 @@ impl RecordBatchOperatorSpec {
         let topology = self.dispatcher.topology();
         let worker_count = self.worker_count();
         let collector_worker = self.dispatcher.next_worker();
+        let plan_node_id = self.dispatcher.plan_node_id();
         let (sorters, collectors) =
             create_normalizing_order_by_factories(order_by, topology, collector_worker);
         let input_siblings = Arc::new(AtomicUsize::new(worker_count));
@@ -727,12 +751,14 @@ impl RecordBatchOperatorSpec {
                             sorter,
                             input_channel,
                             input_siblings.clone(),
+                            plan_node_id,
                         );
                         Box::new(UnaryOperatorFactory::new(
                             sorter,
                             collector,
                             group_channel,
                             collector_siblings.clone(),
+                            plan_node_id,
                         )) as Box<dyn OperatorFactory<RecordBatch>>
                     },
                 )
@@ -752,12 +778,14 @@ impl RecordBatchOperatorSpec {
                             sorter,
                             input_channel,
                             input_siblings.clone(),
+                            plan_node_id,
                         );
                         Box::new(UnaryOperatorFactory::new(
                             sorter,
                             collector,
                             group_channel,
                             collector_siblings.clone(),
+                            plan_node_id,
                         )) as Box<dyn OperatorFactory<RecordBatch>>
                     },
                 )
@@ -1123,6 +1151,7 @@ impl RecordBatchOperatorSpec {
         );
 
         let topology = self.dispatcher.topology();
+        let plan_node_id = self.dispatcher.plan_node_id();
         let (_, build_heads) = build.into_parts();
         let probe_siblings_left = Arc::new(AtomicUsize::new(worker_count));
         let probe_channels = stealable::<RecordBatch>(topology);
@@ -1171,12 +1200,14 @@ impl RecordBatchOperatorSpec {
                             build_factory,
                             build_channel,
                             build_siblings_left.clone(),
+                            plan_node_id,
                         );
                         let build_graph = Box::new(UnaryOperatorFactory::new(
                             first_breaker,
                             collector_factory,
                             group_channel,
                             collector_siblings_left.clone(),
+                            plan_node_id,
                         ))
                             as Box<dyn OperatorFactory<()>>;
                         Box::new(JoinRecordBatchOperatorFactory {
@@ -1186,6 +1217,7 @@ impl RecordBatchOperatorSpec {
                             probe_channel_factory,
                             probe_siblings_left: probe_siblings_left.clone(),
                             build_ready: build_ready.clone(),
+                            plan_node_id,
                         }) as Box<dyn OperatorFactory<RecordBatch>>
                     },
                 )
@@ -1219,6 +1251,7 @@ impl RecordBatchOperatorSpec {
                             build_factory,
                             build_channel,
                             build_siblings_left.clone(),
+                            plan_node_id,
                         ))
                             as Box<dyn OperatorFactory<()>>;
                         Box::new(JoinRecordBatchOperatorFactory {
@@ -1228,6 +1261,7 @@ impl RecordBatchOperatorSpec {
                             probe_channel_factory,
                             probe_siblings_left: probe_siblings_left.clone(),
                             build_ready: build_ready.clone(),
+                            plan_node_id,
                         }) as Box<dyn OperatorFactory<RecordBatch>>
                     },
                 )
@@ -1369,6 +1403,7 @@ impl RecordBatchOperatorSpec {
         let (build_factories, probe_factories, build_ready) =
             create_range_join_factories::<T>(spec, worker_count, target);
 
+        let plan_node_id = self.dispatcher.plan_node_id();
         let (_, build_heads) = build.into_parts();
         let build_siblings_left = Arc::new(AtomicUsize::new(worker_count));
         let probe_siblings_left = Arc::new(AtomicUsize::new(worker_count));
@@ -1395,6 +1430,7 @@ impl RecordBatchOperatorSpec {
                         build_factory,
                         build_channel_factory,
                         build_siblings_left.clone(),
+                        plan_node_id,
                     )) as Box<dyn OperatorFactory<()>>;
                     Box::new(JoinRecordBatchOperatorFactory {
                         probe_head,
@@ -1403,6 +1439,7 @@ impl RecordBatchOperatorSpec {
                         probe_channel_factory,
                         probe_siblings_left: probe_siblings_left.clone(),
                         build_ready: build_ready.clone(),
+                        plan_node_id,
                     }) as Box<dyn OperatorFactory<RecordBatch>>
                 },
             )

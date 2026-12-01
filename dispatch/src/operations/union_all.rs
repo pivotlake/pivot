@@ -110,6 +110,9 @@ pub struct UnionAllFactory {
     pub siblings_left: Arc<AtomicUsize>,
     /// Whether each output column can hold NULLs.
     pub nullable: Arc<Vec<bool>>,
+    /// The plan node the converging stage is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    pub plan_node_id: Option<crate::Identifier>,
 }
 
 impl OperatorFactory<RecordBatch> for UnionAllFactory {
@@ -124,7 +127,9 @@ impl OperatorFactory<RecordBatch> for UnionAllFactory {
         let mut inputs = self.inputs.into_iter();
         let first = inputs.next().expect("a UNION ALL has at least one input");
         let first_chain = first.build(Box::new(tx.clone()), context);
-        let operator_idx = context.create_next_operator_context().operator_idx;
+        let operator_idx = context
+            .create_next_operator_context(self.plan_node_id)
+            .operator_idx;
         let sender = context.count_rows_sent(operator_idx, sender);
         let mut graph = first_chain.with(
             operator_idx,

@@ -135,7 +135,7 @@ mod tests {
     fn claiming_the_last_file_wakes_the_pool() {
         let waker = observable_waker();
         let injector = FileInjectorFactory::new(&[data_file("a"), data_file("b")])
-            .build(&dispatch::BuildContext::new(0).create_next_operator_context());
+            .build(&dispatch::BuildContext::new(0).create_next_operator_context(None));
 
         let before = waker.wake_count();
         injector.steal().expect("first file");
@@ -159,7 +159,7 @@ mod tests {
     fn the_eager_claim_path_also_wakes_the_pool_on_drain() {
         let waker = observable_waker();
         let injector = FileInjectorFactory::new(&[data_file("only")])
-            .build(&dispatch::BuildContext::new(0).create_next_operator_context());
+            .build(&dispatch::BuildContext::new(0).create_next_operator_context(None));
 
         let before = waker.wake_count();
         // `try_recv` is deliberately single-shot, so retry past a lost steal race.

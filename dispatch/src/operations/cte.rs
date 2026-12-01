@@ -59,6 +59,9 @@ pub struct CteScanFactory {
     pub channel_factory: StealableChannelFactory<RecordBatch>,
     pub cte_index: usize,
     pub siblings_left: Arc<AtomicUsize>,
+    /// The plan node the scan site is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    pub plan_node_id: Option<crate::Identifier>,
 }
 
 impl OperatorFactory<RecordBatch> for CteScanFactory {
@@ -69,7 +72,9 @@ impl OperatorFactory<RecordBatch> for CteScanFactory {
     ) -> OperatorGraphBuilder {
         let (tx, rx) = self.channel_factory.build();
         context.deposit_cte_sender(self.cte_index, tx);
-        let operator_idx = context.create_next_operator_context().operator_idx;
+        let operator_idx = context
+            .create_next_operator_context(self.plan_node_id)
+            .operator_idx;
         let sender = context.count_rows_sent(operator_idx, sender);
         OperatorGraphBuilder::root(
             operator_idx,

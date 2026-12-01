@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Conn, RawConn, conn, server_port};
+use common::{Conn, RawConn, conn, select_rows, server_port};
 use rstest::rstest;
 
 /// What every live-stats notice's message starts with; the rest is one
@@ -144,6 +144,58 @@ async fn a_group_by_is_described_by_its_own_name(#[future] conn: Conn) {
         !operator_names.contains(&"PipelineBreaker"),
         "{operator_names:?}"
     );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operators_plan_node_is_the_line_of_explain_it_was_created_for(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE live_stats_plan_nodes (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_plan_nodes VALUES (1), (2)")
+        .await
+        .unwrap();
+    let explained_plan = select_rows(
+        &conn,
+        "EXPLAIN SELECT id, count(*) FROM live_stats_plan_nodes GROUP BY id",
+    )
+    .await;
+    let find_explain_line = |operator: &str| {
+        explained_plan
+            .iter()
+            .position(|row| {
+                row[0]
+                    .as_deref()
+                    .unwrap()
+                    .trim_start()
+                    .starts_with(operator)
+            })
+            .unwrap() as u64
+    };
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id, count(*) FROM live_stats_plan_nodes GROUP BY id",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let operators = live_stats[0]["operators"].as_array().unwrap();
+    let find_plan_node = |name: &str| {
+        operators
+            .iter()
+            .find(|operator| operator["name"] == name)
+            .unwrap()["plan_node"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(find_plan_node("Group"), find_explain_line("Aggregate("));
+    assert_eq!(
+        find_plan_node("RowGroupFetcher"),
+        find_explain_line("Input(")
+    );
+    assert_eq!(find_plan_node("Decoder"), find_explain_line("Input("));
 }
 
 #[rstest]

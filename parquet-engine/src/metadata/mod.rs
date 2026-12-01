@@ -131,12 +131,13 @@ pub fn file_row_groups_from_metadata(
 /// file's [`FileRef`] rides along on the [`DataFile`] and lands on the result).
 fn fetch_file_row_group_factories(
     files: &[DataFile],
-    workers: usize,
+    dispatcher: &DataFlowDispatcher,
     table_columns: TableColumns,
 ) -> Vec<
     RootUnaryOperatorFactory<DataFile, FileRowGroups, MetadataFetcherFactory, FileInjectorFactory>,
 > {
     let injector = FileInjectorFactory::new(files);
+    let workers = dispatcher.worker_count();
     let siblings = Arc::new(AtomicUsize::new(workers));
     (0..workers)
         .map(|_| {
@@ -146,6 +147,7 @@ fn fetch_file_row_group_factories(
                 },
                 injector.clone(),
                 siblings.clone(),
+                dispatcher.plan_node_id(),
             )
         })
         .collect()
@@ -169,7 +171,7 @@ pub fn load_file_row_groups(
     }
     let loaded: Vec<FileRowGroups> = OperatorSpec::new(
         dispatcher.clone(),
-        fetch_file_row_group_factories(files, dispatcher.worker_count(), table_columns),
+        fetch_file_row_group_factories(files, dispatcher, table_columns),
     )
     .collect()?;
     // Workers finish in any order: hand the footers back in the order of `files`.
@@ -204,7 +206,7 @@ where
 {
     let fetch = OperatorSpec::new(
         dispatcher.clone(),
-        fetch_file_row_group_factories(files, dispatcher.worker_count(), table_columns),
+        fetch_file_row_group_factories(files, dispatcher, table_columns),
     );
 
     // One worker receives every row group and the staging closure; the channel

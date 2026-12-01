@@ -201,6 +201,13 @@ impl Plan {
     /// [`dispatch::RecordBatchOperatorSpec`] on the given dispatcher. Base-table
     /// scans and table functions use self-contained bindings captured while
     /// planning; DDL resolves through `transaction`.
+    ///
+    /// Every operator the spec builds is created for one node of the plan,
+    /// and a query's live stats describe the operator with that node's id
+    /// (`plan_node` in the operators description). A node's id is its
+    /// position in the plan counting from 0 at the root, each node before its
+    /// inputs and the inputs in order: the order `EXPLAIN` prints the nodes
+    /// in, one per line.
     pub fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
@@ -210,7 +217,7 @@ impl Plan {
         // snapshot. A cached plan reaches this compile only after the server
         // verifies that every recorded table revision matches this transaction.
         let mut slots = RuntimeFilterSlots::default();
-        let compiled = self.root.compile(dispatcher, transaction, &mut slots)?;
+        let compiled = self.root.compile(dispatcher, transaction, &mut slots, 0)?;
         Ok(stamp_output_names(compiled, &self.output_names))
     }
 }
@@ -274,12 +281,28 @@ fn stamp_output_names(spec: RecordBatchOperatorSpec, names: &[String]) -> Record
 }
 
 impl PlanNode {
+    /// Lower this node and the nodes below it. `plan_node_id` is this node's
+    /// id (see [`Plan::compile`]); the operators this node adds are created
+    /// for it, and those of each input for that input's own id.
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         transaction: &dyn CatalogTransaction,
         slots: &mut RuntimeFilterSlots,
+        plan_node_id: usize,
     ) -> Result<RecordBatchOperatorSpec, Error> {
+        // What this node creates from a dispatcher (a source, a statement
+        // that runs as one operator) is created for this node. Only live
+        // stats read an operator's plan node, so a query without them
+        // compiles through the dispatcher it was given and makes no copy.
+        let plan_node_dispatcher;
+        let dispatcher = if dispatcher.live_stats_enabled() {
+            plan_node_dispatcher = dispatcher.clone().for_plan_node(Some(plan_node_id));
+            &plan_node_dispatcher
+        } else {
+            dispatcher
+        };
+
         // Peephole: an unfiltered global MIN/MAX or COUNT(*) over a bare scan is
         // fully determined by table metadata (e.g. parquet row-group
         // statistics). It must run before the child scan is compiled, since
@@ -303,9 +326,16 @@ impl PlanNode {
             return explain.compile(dispatcher, plan_text);
         }
 
+        // An input's id follows the ids of this node and of every node under
+        // the inputs before it. Once an input is compiled, what this node
+        // adds on top of it is created for this node.
         let mut inputs = Vec::with_capacity(self.inputs.len());
+        let mut input_plan_node_id = plan_node_id + 1;
         for input in &self.inputs {
-            inputs.push(input.compile(dispatcher, transaction, slots)?);
+            let compiled_input =
+                input.compile(dispatcher, transaction, slots, input_plan_node_id)?;
+            inputs.push(compiled_input.for_plan_node(Some(plan_node_id)));
+            input_plan_node_id += input.count_nodes();
         }
 
         match &self.operator {

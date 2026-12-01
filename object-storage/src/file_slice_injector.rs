@@ -112,7 +112,7 @@ mod tests {
         init_worker_waker(&waker);
         init_waker_set(WakerSet::new(vec![waker.clone()], 1));
         let injector = FileSliceInjectorFactory::new(&[file_slice("a"), file_slice("b")])
-            .build(&dispatch::BuildContext::new(0).create_next_operator_context());
+            .build(&dispatch::BuildContext::new(0).create_next_operator_context(None));
 
         let before = waker.wake_count();
         injector.steal().expect("first slice");
