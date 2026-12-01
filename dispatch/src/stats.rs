@@ -21,6 +21,7 @@ use crate::io::{DataFlowRequest, FsRequest, ReadyBytesLen, RemoteReadTime, Remot
 use crate::worker::WORKER_IDX;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once, mpsc};
 use std::time::{Duration, Instant};
 
@@ -121,6 +122,9 @@ impl CpuAndIoCounters {
 /// details, in whatever shape the operator chooses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomStat {
+    /// The dataflow the reporting operator belongs to, as
+    /// [`LiveStatsMessage::OperatorsDescription`] named it.
+    pub dataflow_id: Identifier,
     /// The worker the reporting operator runs on.
     pub worker_idx: usize,
     /// The index of the reporting operator, as
@@ -136,6 +140,11 @@ pub struct CustomStat {
 /// details. Unlike a [`CustomStat`] it belongs to no worker and no operator.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanningStat {
+    /// The node of the query's plan whose planning reported the stat: the
+    /// one the reporting dispatcher handle was set to (see
+    /// [`DataFlowDispatcher::for_plan_node`](crate::DataFlowDispatcher::for_plan_node)).
+    /// `None` when it was set to none.
+    pub plan_node_id: Option<Identifier>,
     pub name: &'static str,
     pub value: serde_json::Value,
 }
@@ -172,7 +181,15 @@ pub enum LiveStatsMessage {
     /// dataflow's operators, in the order of the operator graph, which is the
     /// same on every worker. A [`WorkerDataFlowStats`] lists its counters in
     /// this order too.
-    OperatorsDescription(Vec<OperatorDescription>),
+    ///
+    /// `dataflow_id` tells the dataflows of one query apart: a query can
+    /// launch several, and their messages can arrive mixed. Every
+    /// [`WorkerDataFlowStats`] and [`CustomStat`] of the dataflow carries
+    /// the same id.
+    OperatorsDescription {
+        dataflow_id: Identifier,
+        operators: Vec<OperatorDescription>,
+    },
     /// One worker's counters for a dataflow so far.
     Statistics(WorkerDataFlowStats),
     /// One stat an operator reported, sent the moment it was reported.
@@ -205,6 +222,9 @@ pub struct OperatorDescription {
 /// later message from the same worker replaces an earlier one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerDataFlowStats {
+    /// The dataflow these counters are of, as
+    /// [`LiveStatsMessage::OperatorsDescription`] named it.
+    pub dataflow_id: Identifier,
     pub worker_idx: usize,
     /// Whether this is the worker's last message for the dataflow.
     pub finished: bool,
@@ -236,10 +256,14 @@ impl LiveStatsMessage {
         match self {
             LiveStatsMessage::PlanningStat(stat) => serde_json::json!({
                 "type": "planning_stat",
+                "plan_node": stat.plan_node_id,
                 "name": stat.name,
                 "value": stat.value,
             }),
-            LiveStatsMessage::OperatorsDescription(operators) => {
+            LiveStatsMessage::OperatorsDescription {
+                dataflow_id,
+                operators,
+            } => {
                 let operators: Vec<serde_json::Value> = operators
                     .iter()
                     .enumerate()
@@ -253,7 +277,11 @@ impl LiveStatsMessage {
                         })
                     })
                     .collect();
-                serde_json::json!({ "type": "operators_description", "operators": operators })
+                serde_json::json!({
+                    "type": "operators_description",
+                    "dataflow": dataflow_id,
+                    "operators": operators,
+                })
             }
             LiveStatsMessage::Statistics(worker) => {
                 let operators: Vec<serde_json::Value> = worker
@@ -283,6 +311,7 @@ impl LiveStatsMessage {
                     .collect();
                 serde_json::json!({
                     "type": "statistics",
+                    "dataflow": worker.dataflow_id,
                     "worker": worker.worker_idx,
                     "finished": worker.finished,
                     "unattributed_cpu_us": worker.unattributed_cpu.as_micros() as u64,
@@ -291,6 +320,7 @@ impl LiveStatsMessage {
             }
             LiveStatsMessage::CustomStat(stat) => serde_json::json!({
                 "type": "custom_stat",
+                "dataflow": stat.dataflow_id,
                 "worker": stat.worker_idx,
                 "operator": stat.operator_idx,
                 "name": stat.name,
@@ -302,7 +332,7 @@ impl LiveStatsMessage {
 
 /// What an operator reports its custom stats through. Each one is sent to
 /// the query's live-stats subscriber the moment it is reported, carrying the
-/// operator's index and its worker.
+/// operator's dataflow, its index and its worker.
 ///
 /// An operator is constructed with its own, which the factory building it
 /// asks for (see
@@ -311,15 +341,16 @@ impl LiveStatsMessage {
 /// nothing, and reporting costs one branch.
 #[derive(Clone, Default)]
 pub struct CustomStatSender {
-    /// Where the stats go and the index of the operator that owns this
-    /// sender; `None` when the query has no live stats.
-    subscriber_and_operator: Option<(LiveStatsSender, Identifier)>,
+    /// The live stats of the dataflow of the operator that owns this
+    /// sender, and the operator's index; `None` when the query has no live
+    /// stats.
+    dataflow_and_operator: Option<(DataFlowLiveStats, Identifier)>,
 }
 
 impl CustomStatSender {
-    pub(crate) fn new(sender: LiveStatsSender, operator_idx: Identifier) -> Self {
+    pub(crate) fn new(live_stats: DataFlowLiveStats, operator_idx: Identifier) -> Self {
         Self {
-            subscriber_and_operator: Some((sender, operator_idx)),
+            dataflow_and_operator: Some((live_stats, operator_idx)),
         }
     }
 
@@ -327,13 +358,14 @@ impl CustomStatSender {
     /// details. `build_value` runs only when the query has live stats.
     #[inline]
     pub fn report(&self, name: &'static str, build_value: impl FnOnce() -> serde_json::Value) {
-        if let Some((sender, operator_idx)) = &self.subscriber_and_operator {
-            send_custom_stat(sender, *operator_idx, name, build_value);
+        if let Some((live_stats, operator_idx)) = &self.dataflow_and_operator {
+            send_custom_stat(live_stats, *operator_idx, name, build_value);
         }
     }
 }
 
-/// Build one custom stat of operator `operator_idx` and send it to `sender`.
+/// Build one custom stat of operator `operator_idx` of the dataflow
+/// `live_stats` is of, and send it to that dataflow's subscriber.
 ///
 /// Kept out of [`CustomStatSender::report`] and never inlined, so that the
 /// functions reporting a stat, which run for every page or row group of a
@@ -342,17 +374,47 @@ impl CustomStatSender {
 #[cold]
 #[inline(never)]
 fn send_custom_stat(
-    sender: &LiveStatsSender,
+    live_stats: &DataFlowLiveStats,
     operator_idx: Identifier,
     name: &'static str,
     build_value: impl FnOnce() -> serde_json::Value,
 ) {
-    sender(LiveStatsMessage::CustomStat(CustomStat {
+    (live_stats.subscription.sender)(LiveStatsMessage::CustomStat(CustomStat {
+        dataflow_id: live_stats.dataflow_id,
         worker_idx: WORKER_IDX.get(),
         operator_idx,
         name,
         value: build_value(),
     }));
+}
+
+/// What the workers that run one dataflow share to send its live stats.
+/// Created once when the dataflow is launched, and cloned to every worker.
+#[derive(Clone)]
+pub(crate) struct DataFlowLiveStats {
+    /// Who receives the messages, and how often each worker sends its
+    /// counters.
+    pub(crate) subscription: LiveStatsSubscription,
+    /// The id every message about the dataflow carries. It is the same on
+    /// every worker, unlike the id each worker gives its own copy of the
+    /// dataflow.
+    pub(crate) dataflow_id: Identifier,
+    /// Run by the first worker to describe the dataflow's operators, so
+    /// that exactly one of them sends the description.
+    operators_sent: Arc<Once>,
+}
+
+impl DataFlowLiveStats {
+    /// The live stats of a dataflow about to be launched, sent to
+    /// `subscription`.
+    pub(crate) fn new(subscription: LiveStatsSubscription) -> Self {
+        static NEXT_DATAFLOW_ID: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            subscription,
+            dataflow_id: NEXT_DATAFLOW_ID.fetch_add(1, Ordering::Relaxed),
+            operators_sent: Arc::new(Once::new()),
+        }
+    }
 }
 
 /// The CPU time of the operators of one worker's dataflow, and the clock of
@@ -418,9 +480,9 @@ pub struct StatsCollector {
     reports_totals: bool,
     /// Where [`report`](Self::report) ships the totals for the handle to fold.
     tx: mpsc::Sender<CpuAndIoCounters>,
-    /// Who receives this worker's live stats; `None` when the query did not
-    /// subscribe.
-    live_stats: Option<LiveStatsSubscription>,
+    /// The live stats of the dataflow, which say who receives this worker's;
+    /// `None` when the query did not subscribe.
+    live_stats: Option<DataFlowLiveStats>,
     /// One entry per operator of the dataflow, indexed by operator index,
     /// holding its IO counters; its CPU time is in `operator_cpu_times`.
     /// Empty unless totals or live stats are on.
@@ -476,14 +538,15 @@ impl StatsCollector {
         Self::new(tx, false, 0)
     }
 
-    /// Start sending this dataflow's live stats to `subscription`.
+    /// Start sending this dataflow's live stats to the subscriber of
+    /// `live_stats`.
     ///
     /// `operators` describes each operator, in operator-index order, with its
     /// full type name; the message carries the names without module path and
     /// generics. The first worker of the dataflow to get here sends them as
-    /// [`LiveStatsMessage::OperatorsDescription`], and `operators_sent`,
-    /// which the dataflow's workers share, holds the others back until it
-    /// has, so that message comes before any worker's statistics.
+    /// [`LiveStatsMessage::OperatorsDescription`], and `live_stats`, which
+    /// the dataflow's workers share, holds the others back until it has, so
+    /// that message comes before any worker's statistics.
     ///
     /// `rows_sent_counters` holds, for each operator that sends record
     /// batches, its index and the count of rows it sent.
@@ -491,8 +554,7 @@ impl StatsCollector {
     /// operators add up each operator's CPU time.
     pub(crate) fn enable_live_stats(
         &mut self,
-        subscription: LiveStatsSubscription,
-        operators_sent: &Once,
+        live_stats: DataFlowLiveStats,
         operators: Vec<OperatorDescription>,
         rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
         operator_cpu_times: Rc<OperatorCpuTimes>,
@@ -500,7 +562,7 @@ impl StatsCollector {
         self.per_operator = vec![CpuAndIoCounters::default(); operators.len()];
         self.rows_sent_counters = rows_sent_counters;
         self.operator_cpu_times = Some(operator_cpu_times);
-        operators_sent.call_once(|| {
+        live_stats.operators_sent.call_once(|| {
             let operators = operators
                 .into_iter()
                 .map(|operator| {
@@ -518,10 +580,13 @@ impl StatsCollector {
                     }
                 })
                 .collect();
-            (subscription.sender)(LiveStatsMessage::OperatorsDescription(operators));
+            (live_stats.subscription.sender)(LiveStatsMessage::OperatorsDescription {
+                dataflow_id: live_stats.dataflow_id,
+                operators,
+            });
         });
         self.last_published = Some(Instant::now());
-        self.live_stats = Some(subscription);
+        self.live_stats = Some(live_stats);
     }
 
     /// Whether collection is on, so a caller can skip a clock read it would only
@@ -676,11 +741,11 @@ impl StatsCollector {
         // ones in which a worker finds nothing to do.
         let now = Instant::now();
         self.unattributed_cpu += now - unattributed_since;
-        let (Some(subscription), Some(last_published)) = (&self.live_stats, self.last_published)
+        let (Some(live_stats), Some(last_published)) = (&self.live_stats, self.last_published)
         else {
             return;
         };
-        if now.duration_since(last_published) >= subscription.interval {
+        if now.duration_since(last_published) >= live_stats.subscription.interval {
             self.publish_statistics(false);
         }
     }
@@ -690,7 +755,7 @@ impl StatsCollector {
     /// when a counter changed since the previous one. Does nothing without a
     /// subscription.
     fn publish_statistics(&mut self, finished: bool) {
-        let (Some(subscription), Some(operator_cpu_times)) =
+        let (Some(live_stats), Some(operator_cpu_times)) =
             (&self.live_stats, &self.operator_cpu_times)
         else {
             return;
@@ -715,7 +780,8 @@ impl StatsCollector {
         for (operator_idx, rows_sent) in &self.rows_sent_counters {
             operators[*operator_idx].rows_sent = Some(rows_sent.get());
         }
-        (subscription.sender)(LiveStatsMessage::Statistics(WorkerDataFlowStats {
+        (live_stats.subscription.sender)(LiveStatsMessage::Statistics(WorkerDataFlowStats {
+            dataflow_id: live_stats.dataflow_id,
             worker_idx: WORKER_IDX.get(),
             finished,
             unattributed_cpu: self.unattributed_cpu,

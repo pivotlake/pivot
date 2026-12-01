@@ -26,7 +26,7 @@ use crate::memory::{DataflowEvict, Evict, SpillDirectory, Spiller, memory_ctx};
 use crate::operations::timed_operator::TimedOperator;
 use crate::operations::{FinishStatus, Operator};
 use crate::stats::{
-    CpuAndIoCounters, LiveStatsSubscription, OperatorCpuTimes, OperatorDescription, StatsCollector,
+    CpuAndIoCounters, DataFlowLiveStats, OperatorCpuTimes, OperatorDescription, StatsCollector,
 };
 use crate::waker::waker_set;
 use crate::worker::WORKER_IDX;
@@ -37,7 +37,7 @@ use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, mpsc};
+use std::sync::{Arc, mpsc};
 use std::{panic, result};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -504,10 +504,9 @@ impl DataFlow {
         self.profiled
     }
 
-    /// Have this worker send the dataflow's live stats to `subscription`.
-    /// The first of the dataflow's workers to get here also sends the
-    /// description of its operators; `operators_sent` is shared by those
-    /// workers to see to that. `side_inputs` pairs an operator with the
+    /// Have this worker send the dataflow's live stats, as `live_stats`,
+    /// which the dataflow's workers share, says. The first of them to get
+    /// here also sends the description of its operators. `side_inputs` pairs an operator with the
     /// operator that uses its result without reading it as input, which the
     /// graph has no edge for. `plan_node_ids` holds the plan node each
     /// operator was created for, indexed by operator index.
@@ -521,8 +520,7 @@ impl DataFlow {
     /// live stats never gets here and runs its operators unwrapped.
     pub(crate) fn with_live_stats(
         mut self,
-        subscription: LiveStatsSubscription,
-        operators_sent: &Once,
+        live_stats: DataFlowLiveStats,
         side_inputs: &[(Identifier, Identifier)],
         plan_node_ids: &[Option<Identifier>],
         rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
@@ -560,8 +558,7 @@ impl DataFlow {
             });
         }
         self.stats.enable_live_stats(
-            subscription,
-            operators_sent,
+            live_stats,
             operators,
             rows_sent_counters,
             operator_cpu_times,

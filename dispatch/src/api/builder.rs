@@ -3,11 +3,11 @@ use crate::api::BuildContext;
 use crate::data_flow::DataFlow;
 use crate::memory::Evict;
 use crate::operations::Operator;
-use crate::stats::{CpuAndIoCounters, LiveStatsSubscription};
+use crate::stats::{CpuAndIoCounters, DataFlowLiveStats};
 use ahash::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Once, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use thiserror::Error;
 
 static ID: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
@@ -233,10 +233,9 @@ pub struct DataFlowBuilder {
     /// launching dispatcher was marked (see [`with_profiling`](Self::with_profiling)).
     #[cfg(feature = "perf")]
     profiled: bool,
-    /// Who receives this dataflow's live stats, and the flag every worker's
-    /// builder of this dataflow shares so that exactly one of them sends the
-    /// description of its operators. `None` when the query did not subscribe.
-    live_stats: Option<(LiveStatsSubscription, Arc<Once>)>,
+    /// The live stats of this dataflow, which every worker's builder of it
+    /// is given a clone of. `None` when the query did not subscribe.
+    live_stats: Option<DataFlowLiveStats>,
     /// Builds the per-worker operator graph.
     build: Box<dyn FnOnce(&mut BuildContext) -> OperatorGraphBuilder + Send>,
 }
@@ -261,16 +260,12 @@ impl DataFlowBuilder {
         }
     }
 
-    /// Have the dataflow this builds send its live stats to `subscription`.
-    /// Every worker's builder of one launched dataflow is given the same
-    /// `operators_sent`, so the first of them to build sends the description
-    /// of the dataflow's operators and the others send only their stats.
-    pub fn with_live_stats(
-        mut self,
-        subscription: LiveStatsSubscription,
-        operators_sent: Arc<Once>,
-    ) -> Self {
-        self.live_stats = Some((subscription, operators_sent));
+    /// Have the dataflow this builds send its live stats. Every worker's
+    /// builder of one launched dataflow is given a clone of the same
+    /// `live_stats`, so the first of them to build sends the description of
+    /// the dataflow's operators and the others send only their stats.
+    pub(crate) fn with_live_stats(mut self, live_stats: DataFlowLiveStats) -> Self {
+        self.live_stats = Some(live_stats);
         self
     }
 
@@ -290,7 +285,7 @@ impl DataFlowBuilder {
         let dataflow_id = next_dataflow_id();
         let context = BuildContext::new(dataflow_id);
         let mut context = match &self.live_stats {
-            Some((subscription, _)) => context.with_live_stats_sender(subscription.sender.clone()),
+            Some(live_stats) => context.with_live_stats(live_stats.clone()),
             None => context,
         };
         let (graph, side_inputs) = match catch_unwind(AssertUnwindSafe(|| {
@@ -342,9 +337,8 @@ impl DataFlowBuilder {
         #[cfg(feature = "perf")]
         let data_flow = data_flow.with_profiling(self.profiled);
         Ok(match self.live_stats {
-            Some((subscription, operators_sent)) => data_flow.with_live_stats(
-                subscription,
-                &operators_sent,
+            Some(live_stats) => data_flow.with_live_stats(
+                live_stats,
                 &side_inputs,
                 &context.take_plan_node_ids(),
                 context.take_rows_sent_counters(),
