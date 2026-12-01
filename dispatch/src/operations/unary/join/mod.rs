@@ -499,7 +499,7 @@ mod tests {
             .into_iter()
             .map(|f| {
                 extract_consumer(
-                    f.build_unary(&BuildContext::new(0).create_next_operator_context())
+                    f.build_unary(&BuildContext::new(0).create_next_operator_context(None))
                         .inner,
                 )
             })
@@ -538,7 +538,7 @@ mod tests {
         let mut probers: Vec<_> = probes
             .into_iter()
             .map(|p| {
-                p.build_unary(&BuildContext::new(0).create_next_operator_context())
+                p.build_unary(&BuildContext::new(0).create_next_operator_context(None))
                     .inner
             })
             .collect();
@@ -909,7 +909,7 @@ mod tests {
             },
             RowDelivery::Coalesced,
         )
-        .build_unary(&BuildContext::new(0).create_next_operator_context())
+        .build_unary(&BuildContext::new(0).create_next_operator_context(None))
         .inner;
         // Same-schema filler rows below the emit threshold first, so the
         // join's oversized batch lands on a part-full accumulator, as q20's

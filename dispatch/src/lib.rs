@@ -220,6 +220,11 @@ pub struct DataFlowDispatcher {
     /// [`with_live_stats`](Self::with_live_stats)); `None` on the shared
     /// handle, whose dataflows send none.
     live_stats: Option<LiveStatsSubscription>,
+    /// The node of the query's plan that the operators created through this
+    /// handle are created for. Set only on the clone a plan node is compiled
+    /// through (see [`for_plan_node`](Self::for_plan_node)); `None` on the
+    /// shared handle.
+    plan_node_id: Option<Identifier>,
 }
 
 #[cfg(feature = "perf")]
@@ -247,6 +252,25 @@ impl DataFlowDispatcher {
     pub fn with_live_stats(mut self, subscription: LiveStatsSubscription) -> Self {
         self.live_stats = Some(subscription);
         self
+    }
+
+    /// Return this dispatcher with `plan_node_id` set: every operator
+    /// factory created through it from then on is created for that node of
+    /// the query's plan, and the live stats describe the operator with it
+    /// (see [`OperatorDescription::plan_node_id`]). The code that compiles a
+    /// plan passes each node's sources a handle set to that node, and sets
+    /// each input's spec to it before adding the node's own stages (see
+    /// [`RecordBatchOperatorSpec::for_plan_node`]). `None` is for operators
+    /// that no plan node stands for.
+    pub fn for_plan_node(mut self, plan_node_id: Option<Identifier>) -> Self {
+        self.plan_node_id = plan_node_id;
+        self
+    }
+
+    /// The plan node that operators created through this handle are created
+    /// for. Code that creates an operator factory hands it this.
+    pub fn plan_node_id(&self) -> Option<Identifier> {
+        self.plan_node_id
     }
 
     /// Who receives the live stats of the dataflows launched through this
@@ -336,7 +360,10 @@ impl DataFlowDispatcher {
         let mut task = Some(f);
         let factories = (0..worker_count).map(|worker| {
             let task = if worker == target { task.take() } else { None };
-            NullaryOperatorFactory::new(OneShotNullaryFactory::new(move || task.map(|task| task())))
+            NullaryOperatorFactory::new(
+                OneShotNullaryFactory::new(move || task.map(|task| task())),
+                self.plan_node_id,
+            )
         });
         let spec = OperatorSpec::new(self.clone(), factories);
         let mut results = spec.collect()?;
@@ -358,7 +385,10 @@ impl DataFlowDispatcher {
     {
         let factories = (0..self.worker_count()).map(|_| {
             let f = f.clone();
-            NullaryOperatorFactory::new(OneShotNullaryFactory::new(move || Some(f())))
+            NullaryOperatorFactory::new(
+                OneShotNullaryFactory::new(move || Some(f())),
+                self.plan_node_id,
+            )
         });
         OperatorSpec::new(self.clone(), factories)
             .collect()
@@ -510,6 +540,7 @@ impl Dispatch {
                 #[cfg(feature = "perf")]
                 profiled: false,
                 live_stats: None,
+                plan_node_id: None,
             },
             handles: threads,
             shutdown: Shutdown {

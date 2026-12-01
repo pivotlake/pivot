@@ -58,7 +58,7 @@ mod tests {
     fn maps_each_item_one_to_one() {
         // Setup
         let map = MapFactory(|x: i32| Ok(x * 2))
-            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context(None))
             .inner;
 
         // Execute
@@ -72,7 +72,7 @@ mod tests {
     fn output_type_can_differ_from_input() {
         // Setup: i32 → String.
         let mut map = MapFactory(|x: i32| Ok(format!("v={x}")))
-            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context(None))
             .inner;
 
         // Execute
@@ -90,7 +90,7 @@ mod tests {
     fn empty_input_produces_empty_output() {
         // Setup
         let map = MapFactory(|x: i32| Ok(x + 1))
-            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+            .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context(None))
             .inner;
 
         // Execute
@@ -106,7 +106,7 @@ mod tests {
             3 => Err(unary::Error::Operator("three is refused".into())),
             _ => Ok(x),
         })
-        .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+        .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context(None))
         .inner;
         let mut collector: CollectSender<i32> = CollectSender::new();
         let mut test_io = crate::io::TestOperatorIO::default();

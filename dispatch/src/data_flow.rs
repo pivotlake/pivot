@@ -515,7 +515,9 @@ impl DataFlow {
     /// description of its operators; `operators_sent` is shared by those
     /// workers to see to that. `side_inputs` pairs an operator with the
     /// operator that uses its result without reading it as input, which the
-    /// graph has no edge for. `rows_sent_counters` holds, for each operator
+    /// graph has no edge for. `plan_node_ids` holds the plan node each
+    /// operator was created for, indexed by operator index.
+    /// `rows_sent_counters` holds, for each operator
     /// that sends record batches, the count of rows it sent, which its
     /// sender keeps up to date. Called once, right after the dataflow is
     /// built, while every operator is still in the graph to be described.
@@ -524,6 +526,7 @@ impl DataFlow {
         subscription: LiveStatsSubscription,
         operators_sent: &Once,
         side_inputs: &[(Identifier, Identifier)],
+        plan_node_ids: &[Option<Identifier>],
         rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
     ) -> Self {
         let operators = self
@@ -543,6 +546,7 @@ impl DataFlow {
                     .filter(|(_, user_idx)| *user_idx == idx)
                     .map(|(side_output, _)| *side_output)
                     .collect(),
+                plan_node_id: plan_node_ids[idx],
             })
             .collect();
         self.stats

@@ -870,7 +870,9 @@ mod tests {
             .into_iter()
             .map(|factory| {
                 match factory
-                    .build_unary(&crate::api::BuildContext::new(0).create_next_operator_context())
+                    .build_unary(
+                        &crate::api::BuildContext::new(0).create_next_operator_context(None),
+                    )
                     .inner
                 {
                     PipelineBreaker::Consuming(sorter) => sorter,
@@ -937,7 +939,7 @@ mod tests {
                 .map(|factory| {
                     match factory
                         .build_unary(
-                            &crate::api::BuildContext::new(0).create_next_operator_context(),
+                            &crate::api::BuildContext::new(0).create_next_operator_context(None),
                         )
                         .inner
                     {
