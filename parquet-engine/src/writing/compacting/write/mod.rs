@@ -23,7 +23,7 @@
 //!                              │ RowGroupLeaf
 //!                              ▼
 //!                 ┌──────────────────────────┐
-//!                 │   RowGroupLeafEncoder    │  any other worker
+//!                 │   RowGroupLeafEncoder    │  the workers that encode
 //!                 └──────────────────────────┘
 //!                              │ EncodedRowGroupLeaf
 //!                              ▼
@@ -47,10 +47,10 @@
 //!   the output file and passed on a batch of bytes at a time, so a row
 //!   group's first columns are written while its last are still being read.
 //!
-//! Gathering and encoding are the heavy steps, and any worker but the
-//! compaction worker does them. The two steps that only wait for pieces
-//! and pass them on run on one worker, the write worker, which is not the
-//! compaction worker either when there are two workers or more.
+//! Gathering and encoding are the heavy steps. The two steps that only
+//! wait for pieces and pass them on run on one worker, the write worker.
+//! Which workers gather and which encode is in
+//! [`worker_roles`](super::worker_roles).
 
 pub(crate) mod column_chunk_batcher;
 pub(crate) mod leaf_collector;
@@ -64,6 +64,7 @@ use dispatch::{OperatorFactory, OperatorSpec, shared_work_queue, to_single_worke
 use super::memory_budget::MemoryBudget;
 use super::read::output::MergedBatchColumn;
 use super::settings::MergeSortSettings;
+use super::worker_roles::WorkerRoles;
 use crate::writing::shredding::FileShredding;
 use column_chunk_batcher::{ColumnChunkBatcher, EncodedColumnChunks};
 use leaf_collector::{LeafCollector, RowGroupLeaf};
@@ -74,28 +75,30 @@ use leaf_gatherer::{GatheredLeaves, LeafGatherer};
 /// batches that `merged_batch_columns` produces as the output's column
 /// chunks, shredded as `shredding` says and batched as `settings` says, and
 /// counts what it holds in `memory_budget`. The column chunks are put in
-/// file order on `write_worker`, and `compaction_worker` and `write_worker`
-/// take none of the gathering or encoding while other workers can.
+/// file order on the write worker of `worker_roles`, which also say which
+/// workers gather and which encode.
 pub(super) fn encode_column_chunks_spec<OF>(
     merged_batch_columns: OperatorSpec<MergedBatchColumn, OF>,
     shredding: &Arc<FileShredding>,
     settings: MergeSortSettings,
     memory_budget: &Arc<MemoryBudget>,
-    compaction_worker: usize,
-    write_worker: usize,
+    worker_roles: &WorkerRoles,
 ) -> OperatorSpec<EncodedColumnChunks, impl OperatorFactory<EncodedColumnChunks> + 'static + use<OF>>
 where
     OF: OperatorFactory<MergedBatchColumn> + 'static,
 {
-    let worker_count = merged_batch_columns.dispatcher().worker_count();
-    let gathers_and_encodes =
-        list_workers_that_gather_and_encode(worker_count, compaction_worker, write_worker);
+    let worker_count = worker_roles.worker_count;
+    let write_worker = worker_roles.write_worker;
     merged_batch_columns
         .chain(
             shared_work_queue::<MergedBatchColumn>(worker_count)
                 .into_iter()
                 .collect(),
-            LeafGatherer::create_for_workers(shredding, memory_budget, &gathers_and_encodes),
+            LeafGatherer::create_for_workers(
+                shredding,
+                memory_budget,
+                &worker_roles.list_workers_that_gather(),
+            ),
         )
         .chain(
             to_single_worker_mpsc::<GatheredLeaves>(worker_count, write_worker)
@@ -107,7 +110,10 @@ where
             shared_work_queue::<RowGroupLeaf>(worker_count)
                 .into_iter()
                 .collect(),
-            RowGroupLeafEncoder::create_for_workers(memory_budget, &gathers_and_encodes),
+            RowGroupLeafEncoder::create_for_workers(
+                memory_budget,
+                &worker_roles.list_workers_that_encode(),
+            ),
         )
         .chain(
             to_single_worker_mpsc::<EncodedRowGroupLeaf>(worker_count, write_worker)
@@ -120,26 +126,4 @@ where
                 worker_count,
             ),
         )
-}
-
-/// For each of `worker_count` workers, whether it takes gathering and
-/// encoding work.
-///
-/// The compaction worker's time goes to the read, and the write worker's to
-/// passing pieces on and issuing writes: a leaf can take long to encode, and
-/// everything that waits for either worker waits that long with it. So
-/// neither takes that work when there is a third worker to do it. With two
-/// workers the write worker takes it, and a single worker does everything.
-fn list_workers_that_gather_and_encode(
-    worker_count: usize,
-    compaction_worker: usize,
-    write_worker: usize,
-) -> Vec<bool> {
-    (0..worker_count)
-        .map(|worker| match worker_count {
-            1 => true,
-            2 => worker != compaction_worker,
-            _ => worker != compaction_worker && worker != write_worker,
-        })
-        .collect()
 }

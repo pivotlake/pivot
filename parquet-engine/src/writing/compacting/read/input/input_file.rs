@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use arrow_array::Array;
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use dispatch::Projection;
 
@@ -77,7 +77,7 @@ pub(crate) struct ColumnRead {
     decoded_rows_end: u32,
     /// The decoded values that still hold rows to send on, by their first
     /// row. They arrive in any order.
-    unsent_values: BTreeMap<u32, InputValues>,
+    unsent_values: BTreeMap<u32, ArrayRef>,
 }
 
 impl ColumnRead {
@@ -138,17 +138,17 @@ impl ColumnRead {
 
     /// Keep `values`, decoded values of the column that arrived, whose
     /// first row is row `first_row` of the row group.
-    fn store_values(&mut self, first_row: u32, values: InputValues) {
+    fn store_values(&mut self, first_row: u32, values: ArrayRef) {
         self.unsent_values.insert(first_row, values);
         while let Some(next) = self.unsent_values.get(&self.decoded_rows_end) {
-            self.decoded_rows_end += next.values.len() as u32;
+            self.decoded_rows_end += next.len() as u32;
         }
     }
 
     /// Append the decoded rows `rows` of the row group to `sources`, as
-    /// slices of the values they arrived in, and let go of the values whose
+    /// rows of the values they arrived in, and let go of the values whose
     /// last row is among them. The memory budget counts values until every
-    /// slice of them is dropped too.
+    /// source that holds them is dropped too.
     ///
     /// Rows are taken in row order, each once, so values whose last row is
     /// taken hold no row that is still to be taken.
@@ -160,13 +160,11 @@ impl ColumnRead {
                 .range(..=first_row)
                 .next_back()
                 .expect("rows are taken after they have arrived decoded");
-            let values_rows_end = values_first_row + unsent.values.len() as u32;
+            let values_rows_end = values_first_row + unsent.len() as u32;
             let taken_rows_end = rows.end.min(values_rows_end);
             sources.push(InputValues {
-                values: unsent.values.slice(
-                    (first_row - values_first_row) as usize,
-                    (taken_rows_end - first_row) as usize,
-                ),
+                values: unsent.clone(),
+                rows: first_row - values_first_row..taken_rows_end - values_first_row,
             });
             if taken_rows_end == values_rows_end {
                 self.unsent_values.remove(&values_first_row);
@@ -277,10 +275,7 @@ impl FileRowGroup {
         requests
             .memory_budget
             .subtract(read.decoded_size.count_bytes_of_rows(&rows));
-        let values = InputValues {
-            values: decoded.values,
-        };
-        read.store_values(rows.start, values);
+        read.store_values(rows.start, decoded.values);
         Ok(())
     }
 }
@@ -289,6 +284,11 @@ impl FileRowGroup {
 pub(crate) struct InputFile {
     /// The file's row groups that hold rows, in file order.
     pub(crate) row_groups: Vec<FileRowGroup>,
+    /// For each table column, the file row that every file row before was
+    /// released of, to be decompressed and decoded. A file's rows are
+    /// released in file order, so this is where the released rows end in
+    /// the file's first row group that is not released whole.
+    pub(crate) released_rows_end: Vec<u64>,
 }
 
 impl InputFile {
@@ -314,6 +314,7 @@ impl InputFile {
             if starts_new_file {
                 files.push(InputFile {
                     row_groups: Vec::new(),
+                    released_rows_end: vec![0; column_count],
                 });
             }
             let file = files.last_mut().unwrap();
@@ -384,30 +385,11 @@ impl InputFile {
         first..end
     }
 
-    /// Every file row of table column `column` before this one was released
-    /// to be decompressed and decoded.
-    ///
-    /// A file's rows are released in file order, so this is where the
-    /// released rows end in the file's first row group that is not released
-    /// whole.
-    pub(crate) fn find_released_rows_end(&self, column: usize) -> u64 {
-        let first_partly_released = self.row_groups.partition_point(|row_group| {
-            let read = &row_group.columns[column];
-            read.released_rows_end == read.row_count
-        });
-        match self.row_groups.get(first_partly_released) {
-            Some(row_group) => {
-                row_group.rows.start + row_group.columns[column].released_rows_end as u64
-            }
-            None => self.count_rows(),
-        }
-    }
-
     /// The file's row groups that hold the file rows of table column
     /// `column` before `rows_end` that are not released yet. None if every
     /// such row is released.
     fn find_row_groups_to_release(&self, column: usize, rows_end: u64) -> &[FileRowGroup] {
-        let released_rows_end = self.find_released_rows_end(column);
+        let released_rows_end = self.released_rows_end[column];
         if rows_end <= released_rows_end {
             return &[];
         }
@@ -461,7 +443,7 @@ impl InputFile {
         rows_end_limit: u64,
         requests: &mut ReadRequests,
     ) -> bool {
-        let released_rows_end = self.find_released_rows_end(column);
+        let released_rows_end = self.released_rows_end[column];
         if rows_end <= released_rows_end {
             return false;
         }
@@ -470,6 +452,8 @@ impl InputFile {
             let rows_end = row_group.find_rows_end_within(rows_end);
             let rows_end_limit = row_group.find_rows_end_within(rows_end_limit);
             row_group.start_decoding_rows(column, rows_end, rows_end_limit, requests);
+            self.released_rows_end[column] =
+                row_group.rows.start + row_group.columns[column].released_rows_end as u64;
         }
         true
     }
@@ -482,16 +466,21 @@ impl InputFile {
     /// So are the rows that were released along with them: the rows of a
     /// read are cut up to where its released rows end, so the rows asked
     /// for are not cut while a later released row waits for room.
+    ///
+    /// Returns whether any row became required that was not.
     pub(crate) fn require_rows(
         &self,
         column: usize,
         rows: &Range<u64>,
         requests: &mut ReadRequests,
-    ) {
+    ) -> bool {
+        let mut has_required_rows = false;
         for row_group in &self.row_groups[self.find_row_groups_of_rows(rows)] {
             let released_rows_end = row_group.columns[column].released_rows_end;
-            requests.require_rows_before(row_group.table_index, column, released_rows_end);
+            has_required_rows |=
+                requests.require_rows_before(row_group.table_index, column, released_rows_end);
         }
+        has_required_rows
     }
 
     /// Whether the file rows `rows` of table column `column`, which must
@@ -506,7 +495,7 @@ impl InputFile {
     }
 
     /// Append the decoded file rows `rows` of table column `column`, which
-    /// must not be empty, to `sources`, in file order, as slices of the
+    /// must not be empty, to `sources`, in file order, as rows of the
     /// values they arrived in.
     pub(crate) fn take_input_values(
         &mut self,

@@ -25,6 +25,7 @@
 mod memory_budget;
 mod read;
 mod settings;
+mod worker_roles;
 mod write;
 
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use dispatch::{DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection};
 use crate::writing::error::WriteError;
 use crate::writing::shredding::{self, FileShredding};
 use memory_budget::MemoryBudget;
+use worker_roles::WorkerRoles;
 
 pub use memory_budget::RowGroupInFlight;
 pub use settings::MergeSortSettings;
@@ -122,12 +124,14 @@ pub fn compact_files_spec(
         output_row_group_rows <= dispatch::BUFFER_SIZE / 16,
         "a row group's widest column must fit one block"
     );
-    let compaction_worker = dispatcher.next_worker();
-    let write_worker = (compaction_worker + 1) % dispatcher.worker_count();
+    let worker_roles = Arc::new(WorkerRoles::new(
+        dispatcher.worker_count(),
+        dispatcher.next_worker(),
+    ));
     let memory_budget = MemoryBudget::new(
         dispatcher.waker_set(),
         settings.memory_bytes,
-        compaction_worker,
+        worker_roles.compaction_worker,
     );
     let row_count = table.total_rows() as usize;
     let merged_batch_columns = read::read_in_merge_order_spec(
@@ -137,19 +141,18 @@ pub fn compact_files_spec(
         output_row_group_rows,
         settings,
         memory_budget.clone(),
-        compaction_worker,
+        worker_roles.clone(),
     )?;
     let column_chunks = write::encode_column_chunks_spec(
         merged_batch_columns,
         &shredding,
         settings,
         &memory_budget,
-        compaction_worker,
-        write_worker,
+        &worker_roles,
     );
     Ok(FileCompaction {
         column_chunks,
-        write_worker,
+        write_worker: worker_roles.write_worker,
         row_count,
     })
 }

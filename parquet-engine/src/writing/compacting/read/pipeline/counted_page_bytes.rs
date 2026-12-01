@@ -13,11 +13,15 @@
 //! the pool the buffer lies in (see [`BlockPin`]). The pin is dropped when
 //! the last reference to the buffer is, and the block is counted as held,
 //! whole, for as long as any buffer of any page pins it.
+//!
+//! The [`DecompressGate`](super::decompress_gate::DecompressGate) does the
+//! same with the compressed bytes of a page it passes on, which hold their
+//! blocks until the page is decompressed.
 
 use bytes::Bytes;
 use dispatch::memory::BlockPin;
 
-/// One buffer of a decompressed page, with the pin that counts its block.
+/// One buffer of a page, with the pin that counts its block.
 pub(crate) struct CountedPageBytes {
     bytes: Bytes,
     _pin: BlockPin,

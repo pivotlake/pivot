@@ -23,9 +23,20 @@
 //!   in.
 //!
 //! It gets all of that or none of it. Without room nothing stays pinned or
-//! counted, the rows stay uncut, and the cutter looks again when memory
-//! was given back. Rows the compacter has marked as required are cut
-//! whatever the budget says: the output cannot go on without them.
+//! counted, the rows stay uncut, and the read waits in line for room. When
+//! memory was given back, the reads in that line are tried from the first
+//! that was refused, and no further than the first that is refused again:
+//! rows are released in the order the output takes them, so the rows it
+//! takes first get the room first. Rows the compacter has marked as
+//! required are cut whatever the budget says: the output cannot go on
+//! without them.
+//!
+//! # One cutter
+//!
+//! Every page reaches the cutter of the compaction worker, which the
+//! compacter tells of each read it releases rows of. That worker takes no
+//! long work, so released rows whose pages are there are cut at once, and
+//! do not wait for a worker that is in the middle of encoding a leaf.
 //!
 //! # Pages that wait
 //!
@@ -62,9 +73,10 @@
 //! where pages and chunks do, so what such a drop leaves goes when the
 //! last column of the row group is cut through.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use bytes::Bytes;
 
@@ -79,6 +91,7 @@ use crate::types::metadata::{QueryRowGroupMetadata, ReadKey, RowSelection};
 use crate::types::page::{DataPage, DecompressedPageType};
 use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::writing::compacting::read::decoded_size::DecodedSize;
+use crate::writing::compacting::worker_roles::WorkerRoles;
 use crate::{DecodeRange, DecompressedPage, ParquetTable, WorkerAllocator};
 
 /// A column read whose pages have started to arrive and that has rows
@@ -89,6 +102,19 @@ struct OpenColumnRead {
     cut_rows_end: u32,
     /// What the decoded values of the read's column own.
     decoded_size: DecodedSize,
+    /// Whether the read is in the line of reads that wait for room.
+    waits_for_room: bool,
+}
+
+/// What came of cutting the released rows of a read.
+enum CutOutcome {
+    /// A range was cut and sent to the decoders.
+    Cut,
+    /// No row is released and uncut, or the pages of those rows are still
+    /// on their way.
+    NothingToCut,
+    /// The memory budget had no room for the rows.
+    NoRoom,
 }
 
 /// What came of pinning the pages of the rows a cutter is about to cut.
@@ -112,6 +138,11 @@ pub(crate) struct ReleasedRowsCutterFactory {
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
+    /// Says which worker decodes the ranges of a read.
+    worker_roles: Arc<WorkerRoles>,
+    /// The number of each read that rows were released of or became
+    /// required of, as the compacter moves those marks.
+    released_reads: mpsc::Receiver<usize>,
     /// The worker's allocator for the dictionaries built of its reads,
     /// those that copy their entries.
     allocator: Arc<WorkerAllocator>,
@@ -120,14 +151,19 @@ pub(crate) struct ReleasedRowsCutterFactory {
 impl ReleasedRowsCutterFactory {
     /// One factory per worker, each with the worker's allocator of
     /// `allocators` and its sender of `page_request_senders` into the
-    /// queue the fetchers take their requests from.
+    /// queue the fetchers take their requests from. The cutter of the
+    /// compaction worker of `worker_roles` is told of the releases through
+    /// `released_reads`. No page and no release reaches another worker's.
     pub(crate) fn create_for_workers(
         table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         allocators: Vec<Arc<WorkerAllocator>>,
         page_request_senders: Vec<SharedWorkQueueSender<QueryRowGroupMetadata>>,
+        released_reads: mpsc::Receiver<usize>,
+        worker_roles: &Arc<WorkerRoles>,
     ) -> Vec<Self> {
+        let mut released_reads = Some(released_reads);
         allocators
             .into_iter()
             .zip(page_request_senders)
@@ -138,6 +174,13 @@ impl ReleasedRowsCutterFactory {
                 memory_budget: memory_budget.clone(),
                 page_request_sender,
                 worker,
+                worker_roles: worker_roles.clone(),
+                released_reads: match worker == worker_roles.compaction_worker {
+                    true => released_reads
+                        .take()
+                        .expect("one worker is the compaction worker"),
+                    false => mpsc::channel().1,
+                },
                 allocator,
             })
             .collect()
@@ -154,8 +197,11 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
             memory_budget: self.memory_budget,
             page_request_sender: self.page_request_sender,
             worker: self.worker,
+            worker_roles: self.worker_roles,
+            released_reads: self.released_reads,
             collected_pages: CollectedPages::for_column_reads(self.allocator),
             open_column_reads: HashMap::new(),
+            reads_waiting_for_room: VecDeque::new(),
         })
     }
 }
@@ -163,7 +209,8 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
 /// Cuts a range of rows for the decoders once the rows are released, their
 /// pages have arrived, and the memory budget has room for them.
 ///
-/// Every worker has one, for the reads that worker fetched.
+/// Every worker has one, and every page is sent to the compaction
+/// worker's.
 pub(crate) struct ReleasedRowsCutter {
     /// The table whose files are read.
     table: Arc<ParquetTable>,
@@ -174,10 +221,18 @@ pub(crate) struct ReleasedRowsCutter {
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
+    /// Says which worker decodes the ranges of a read.
+    worker_roles: Arc<WorkerRoles>,
+    /// The number of each read that rows were released of or became
+    /// required of, as the compacter moves those marks.
+    released_reads: mpsc::Receiver<usize>,
     /// The pages of each read as they arrive, and the reads' dictionaries.
     collected_pages: CollectedPages,
     /// The reads that have rows still to cut, by the number of the read.
     open_column_reads: HashMap<usize, OpenColumnRead>,
+    /// The reads whose released rows the memory budget had no room for,
+    /// the one refused first in front.
+    reads_waiting_for_room: VecDeque<usize>,
 }
 
 impl ReleasedRowsCutter {
@@ -264,11 +319,8 @@ impl ReleasedRowsCutter {
         let memory_budget = &self.memory_budget;
         if is_required {
             memory_budget.add(decoded_bytes);
-        } else {
-            self.gated_reads.record_cutter_asking_for_room();
-            if !memory_budget.try_add(decoded_bytes) {
-                return Ok(PagePins::NoRoom);
-            }
+        } else if !memory_budget.try_add(decoded_bytes) {
+            return Ok(PagePins::NoRoom);
         }
         let pages = self.collected_pages.pages_of(open_read.read_key);
         // A page that has just arrived is taken from the cache like the
@@ -318,7 +370,8 @@ impl ReleasedRowsCutter {
     }
 
     /// Cut `rows` of `read`, whose pages are pinned, into ranges and send
-    /// them to the decoders. The compacter is told how far the read is cut.
+    /// them to the read's decode worker. The compacter is told how far the
+    /// read is cut.
     ///
     /// A page whose last row is cut is dropped from the decompressed
     /// cache, and its chunk's bytes up to its end from the compressed
@@ -334,9 +387,12 @@ impl ReleasedRowsCutter {
         let open_read = open_read.expect("ranges are sent of an open read");
         let pages = self.collected_pages.pages_of(open_read.read_key);
         let mut finished_pages = Vec::new();
+        let decode_worker = self.worker_roles.find_decode_worker_of(read);
         for range_start in rows.clone().step_by(range_rows as usize) {
             let range = range_start..(range_start + range_rows).min(rows.end);
-            sender.send(pages.cut_rows(range, Some(&mut finished_pages)))?;
+            let mut decode_range = pages.cut_rows(range, Some(&mut finished_pages));
+            decode_range.route_to_worker(decode_worker);
+            sender.send(decode_range)?;
         }
         open_read.cut_rows_end = rows.end;
         self.gated_reads.record_rows_cut(read, rows.end);
@@ -367,8 +423,7 @@ impl ReleasedRowsCutter {
 
     /// Cut the rows of `read`, an open read, that are released and whose
     /// pages have arrived, and send them to the decoders, if the memory
-    /// budget has room for them or they are required. Returns whether any
-    /// range was cut.
+    /// budget has room for them or they are required.
     ///
     /// The read's pages are pinned for the cut, and only the ranges cut of
     /// them hold them once it is done. Nothing is cut while a page that
@@ -378,14 +433,16 @@ impl ReleasedRowsCutter {
         &mut self,
         read: usize,
         sender: &mut dyn Sender<DecodeRange>,
-    ) -> UnaryResult<bool> {
+    ) -> UnaryResult<CutOutcome> {
         let rows = self.find_rows_to_cut(read);
         if rows.is_empty() {
-            return Ok(false);
+            return Ok(CutOutcome::NothingToCut);
         }
-        let PagePins::Pinned = self.pin_pages_of(read, &rows)? else {
-            return Ok(false);
-        };
+        match self.pin_pages_of(read, &rows)? {
+            PagePins::Pinned => {}
+            PagePins::NoRoom => return Ok(CutOutcome::NoRoom),
+            PagePins::AskedForAgain => return Ok(CutOutcome::NothingToCut),
+        }
         self.send_ranges_of(read, rows.clone(), sender)?;
         let pages = self
             .collected_pages
@@ -395,31 +452,74 @@ impl ReleasedRowsCutter {
         } else {
             pages.unpin_pages_of_sent_rows();
         }
-        Ok(true)
+        Ok(CutOutcome::Cut)
     }
 
-    /// If the compacter has released or required rows, or memory was given
-    /// back, since the cutter last looked at its reads, cut what can be cut
-    /// of each of them. Returns whether any range was cut.
+    /// Cut the released rows of `read`, if it is open, as
+    /// [`cut_released_rows`](Self::cut_released_rows) does. A read the
+    /// memory budget has no room for joins the line of reads that wait for
+    /// room. Returns whether any range was cut.
+    fn cut_released_rows_or_wait_for_room(
+        &mut self,
+        read: usize,
+        sender: &mut dyn Sender<DecodeRange>,
+    ) -> UnaryResult<bool> {
+        if !self.open_column_reads.contains_key(&read) {
+            return Ok(false);
+        }
+        let outcome = self.cut_released_rows(read, sender)?;
+        if let CutOutcome::NoRoom = outcome {
+            let open_read = self.open_column_reads.get_mut(&read);
+            let open_read = open_read.expect("a read that was refused room is open");
+            if !std::mem::replace(&mut open_read.waits_for_room, true) {
+                self.reads_waiting_for_room.push_back(read);
+            }
+        }
+        Ok(matches!(outcome, CutOutcome::Cut))
+    }
+
+    /// Cut the released rows of the reads that wait for room, from the
+    /// one refused first, while the memory budget is within its limit and
+    /// until one is refused again. Returns whether any range was cut.
     ///
-    /// The compacter wakes the waiting workers then, which takes their
-    /// registrations away. So a cutter whose worker is still registered
-    /// has nothing new to find. One that is not registers again before it
-    /// looks, so that a change it does not see yet wakes it.
-    fn cut_newly_released_rows(
+    /// A read in the line may have been cut since, as its rows became
+    /// required, or closed. It then leaves the line with nothing to cut.
+    fn cut_rows_that_waited_for_room(
         &mut self,
         sender: &mut dyn Sender<DecodeRange>,
     ) -> UnaryResult<bool> {
-        let waiting_cutters = &self.gated_reads.waiting_cutters;
-        if self.open_column_reads.is_empty() || waiting_cutters.is_registered(self.worker) {
-            return Ok(false);
-        }
-        waiting_cutters.register(self.worker);
-        let reads: Vec<usize> = self.open_column_reads.keys().copied().collect();
         let mut has_cut = false;
-        for read in reads {
-            has_cut |= self.cut_released_rows(read, sender)?;
+        while self.memory_budget.has_room_for(0)
+            && let Some(&read) = self.reads_waiting_for_room.front()
+        {
+            if self.open_column_reads.contains_key(&read) {
+                match self.cut_released_rows(read, sender)? {
+                    CutOutcome::NoRoom => break,
+                    CutOutcome::Cut => has_cut = true,
+                    CutOutcome::NothingToCut => {}
+                }
+            }
+            self.reads_waiting_for_room.pop_front();
+            if let Some(open_read) = self.open_column_reads.get_mut(&read) {
+                open_read.waits_for_room = false;
+            }
         }
+        Ok(has_cut)
+    }
+
+    /// Cut the rows of the reads the compacter has released or required
+    /// rows of since the cutter last looked, and then the rows that waited
+    /// for room, if memory was given back. Returns whether any range was
+    /// cut.
+    fn cut_rows_of_released_reads(
+        &mut self,
+        sender: &mut dyn Sender<DecodeRange>,
+    ) -> UnaryResult<bool> {
+        let mut has_cut = false;
+        while let Ok(read) = self.released_reads.try_recv() {
+            has_cut |= self.cut_released_rows_or_wait_for_room(read, sender)?;
+        }
+        has_cut |= self.cut_rows_that_waited_for_room(sender)?;
         Ok(has_cut)
     }
 }
@@ -429,16 +529,16 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
     /// if they are released and the memory budget has room for them. A
     /// page that is not cut of now is not held: the cache keeps it.
     ///
-    /// While the worker is registered as waiting, nothing has changed
-    /// since the cutter last looked at its reads, so only the read of this
-    /// page can have rows to cut. Otherwise the cutter registers and looks
-    /// at every read: the compacter may have released rows of any of them.
+    /// The cutter looks at what the compacter has told it first: a turn
+    /// brings it a page or calls [`run`](Self::run), not both, and pages
+    /// arrive all the time.
     fn consume(
         &mut self,
         mut page: DecompressedPage,
         sender: &mut dyn Sender<DecodeRange>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
+        self.cut_rows_of_released_reads(sender)?;
         let read = self
             .gated_reads
             .find_read_index(&page.query_row_group_metadata);
@@ -456,14 +556,11 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
                 read_key,
                 cut_rows_end: 0,
                 decoded_size: DecodedSize::compute_for_field(field)?,
+                waits_for_room: false,
             };
             self.open_column_reads.insert(read, open_read);
         }
-        if self.gated_reads.waiting_cutters.is_registered(self.worker) {
-            self.cut_released_rows(read, sender)?;
-        } else {
-            self.cut_newly_released_rows(sender)?;
-        }
+        self.cut_released_rows_or_wait_for_room(read, sender)?;
         if self.open_column_reads.contains_key(&read) {
             self.collected_pages
                 .pages_of(read_key)
@@ -473,16 +570,17 @@ impl Unary<DecompressedPage, DecodeRange> for ReleasedRowsCutter {
         Ok(())
     }
 
-    /// Cut the rows that can be cut since the cutter last looked.
+    /// Cut the rows of the reads the compacter has released or required
+    /// rows of since the last turn, and then the rows that waited for
+    /// room, if memory was given back.
     fn run(
         &mut self,
         sender: &mut dyn Sender<DecodeRange>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<WorkStatus> {
-        Ok(if self.cut_newly_released_rows(sender)? {
-            WorkStatus::Ran
-        } else {
-            WorkStatus::Pending
+        Ok(match self.cut_rows_of_released_reads(sender)? {
+            true => WorkStatus::Ran,
+            false => WorkStatus::Pending,
         })
     }
 

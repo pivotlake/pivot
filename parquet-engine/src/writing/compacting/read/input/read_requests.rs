@@ -3,12 +3,13 @@
 //! An [`InputFile`](super::input_file::InputFile) fetches, decompresses and
 //! decodes nothing itself. It asks through the [`ReadRequests`]: a request
 //! for a column chunk goes into the pipeline's request queue, and a release
-//! of rows goes to the gates and the cutters (see [`GatedReads`]). A
+//! of rows goes to the gate and the cutter (see [`GatedReads`]). A
 //! requested chunk is counted here against the compaction's one
 //! [`MemoryBudget`]; what the released rows hold is counted where they are
 //! cut.
 
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use dispatch::ChannelInputSender;
 
@@ -30,9 +31,16 @@ pub(crate) struct ReadRequests {
     /// through to be decompressed, once a chunk fetched ahead is among
     /// them.
     fetch_ahead_bytes: usize,
-    /// Whether rows were released since the gates' workers were last
-    /// woken.
-    has_releases_to_wake_gates_for: bool,
+    /// The most compressed bytes that may be on their way from the files,
+    /// requested and not yet at the `DecompressGate`, once a chunk fetched
+    /// ahead is among them.
+    most_bytes_on_their_way: usize,
+    /// Tells the `DecompressGate` the number of each read that rows were
+    /// released of.
+    released_reads_to_gate: mpsc::Sender<usize>,
+    /// Tells the `ReleasedRowsCutter` the number of each read that rows
+    /// were released of or became required of.
+    released_reads_to_cutter: mpsc::Sender<usize>,
 }
 
 impl ReadRequests {
@@ -40,18 +48,27 @@ impl ReadRequests {
     /// pipeline through `request_sender`, which must have room for one
     /// request per column of every row group of the table. Chunks are
     /// fetched ahead within `fetch_ahead_bytes` (see
-    /// [`has_room_to_fetch_ahead`](Self::has_room_to_fetch_ahead)).
+    /// [`has_room_to_fetch_ahead`](Self::has_room_to_fetch_ahead)), and
+    /// only while no more than `most_bytes_on_their_way` are on their way
+    /// from the files. The gate and the cutter are told of the reads whose
+    /// marks move through `released_reads_to_gate` and
+    /// `released_reads_to_cutter`.
     pub(crate) fn new(
         table: Arc<ParquetTable>,
         gated_reads: Arc<GatedReads>,
         memory_budget: Arc<MemoryBudget>,
         request_sender: ChannelInputSender<QueryRowGroupMetadata>,
         fetch_ahead_bytes: usize,
+        most_bytes_on_their_way: usize,
+        released_reads_to_gate: mpsc::Sender<usize>,
+        released_reads_to_cutter: mpsc::Sender<usize>,
     ) -> Self {
         Self {
             requested_compressed_bytes: 0,
             fetch_ahead_bytes,
-            has_releases_to_wake_gates_for: false,
+            most_bytes_on_their_way,
+            released_reads_to_gate,
+            released_reads_to_cutter,
             table,
             request_sender,
             gated_reads,
@@ -81,56 +98,67 @@ impl ReadRequests {
     /// Whether a chunk of `compressed_bytes` may be requested before its
     /// rows are to be decoded.
     ///
-    /// It may while the memory budget has room for it and, with it, the
-    /// compressed bytes that were requested and not yet let through to be
-    /// decompressed stay within the limit on fetching ahead. Those bytes
-    /// are on their way from disk or wait at the `DecompressGate`.
+    /// It may while all of these hold:
+    ///
+    /// - The memory budget has room for it.
+    /// - With it, the compressed bytes that were requested and not yet let
+    ///   through to be decompressed stay within the limit on fetching
+    ///   ahead. Those bytes are on their way from the files or wait at the
+    ///   `DecompressGate`.
+    /// - With it, the bytes on their way from the files stay within what
+    ///   the files' medium delivers in the time one read takes, and within
+    ///   the bytes let through so far, or nothing is on its way. The pool
+    ///   keeps a block for every byte from the moment it is asked for.
+    ///   Bytes asked for beyond what can arrive meanwhile would only hold
+    ///   those blocks for longer. And when the read starts, the budget is
+    ///   empty and would let all of them be asked for at once, on top of
+    ///   which the first rows are then decoded: so fetching ahead grows
+    ///   with what the read has let through, and the chunks its first rows
+    ///   need are requested as those rows are released.
     pub(crate) fn has_room_to_fetch_ahead(&self, compressed_bytes: usize) -> bool {
-        let waiting_bytes =
-            self.requested_compressed_bytes - self.gated_reads.count_compressed_bytes_let_through();
+        let let_through_bytes = self.gated_reads.count_compressed_bytes_let_through();
+        let waiting_bytes = self.requested_compressed_bytes - let_through_bytes;
+        let bytes_on_their_way =
+            self.requested_compressed_bytes - self.gated_reads.count_compressed_bytes_arrived();
+        let most_bytes_on_their_way = self.most_bytes_on_their_way.min(let_through_bytes);
+        let has_room_on_the_way = bytes_on_their_way == 0
+            || bytes_on_their_way + compressed_bytes <= most_bytes_on_their_way;
         waiting_bytes + compressed_bytes <= self.fetch_ahead_bytes
+            && has_room_on_the_way
             && self.memory_budget.has_room_for(compressed_bytes)
     }
 
     /// Let every row before `rows_end` of table column `column` of the row
     /// group at `row_group` be decompressed, and cut for the decoders once
-    /// the memory budget has room. The gates and cutters that hold some of
-    /// those rows learn of it when
-    /// [`wake_gates_after_releases`](Self::wake_gates_after_releases) is
-    /// called.
+    /// the memory budget has room. The gate and the cutter are told of the
+    /// read. They run on the compacter's worker, after the compacter, so
+    /// they look at the read before that worker does anything else.
+    ///
+    /// A gate or cutter that has finished is told nothing more: it holds
+    /// no page of any read by then.
     pub(crate) fn release_rows_before(&mut self, row_group: usize, column: usize, rows_end: u32) {
-        self.gated_reads
-            .release_rows_before(self.gated_reads.index_read(row_group, column), rows_end);
-        self.has_releases_to_wake_gates_for = true;
+        let read = self.gated_reads.index_read(row_group, column);
+        self.gated_reads.release_rows_before(read, rows_end);
+        let _ = self.released_reads_to_gate.send(read);
+        let _ = self.released_reads_to_cutter.send(read);
     }
 
     /// Have every row before `rows_end` of table column `column` of the row
     /// group at `row_group` cut for the decoders whatever the memory
-    /// budget says: the output cannot go on without those rows.
-    pub(crate) fn require_rows_before(&mut self, row_group: usize, column: usize, rows_end: u32) {
+    /// budget says: the output cannot go on without those rows. Returns
+    /// whether that is news, of which the cutter is then told.
+    pub(crate) fn require_rows_before(
+        &mut self,
+        row_group: usize,
+        column: usize,
+        rows_end: u32,
+    ) -> bool {
         let read = self.gated_reads.index_read(row_group, column);
-        if self.gated_reads.require_rows_before(read, rows_end) {
-            self.has_releases_to_wake_gates_for = true;
+        let is_news = self.gated_reads.require_rows_before(read, rows_end);
+        if is_news {
+            let _ = self.released_reads_to_cutter.send(read);
         }
-    }
-
-    /// If rows were released or became required since the last call, wake
-    /// the workers whose gates and cutters hold pages, so that they look
-    /// again at what may go on. The cutters are woken too when one of them
-    /// was refused room for released rows and the memory budget is within
-    /// its limit again.
-    pub(crate) fn wake_gates_after_releases(&mut self) {
-        let waker_set = dispatch::waker::waker_set();
-        if std::mem::take(&mut self.has_releases_to_wake_gates_for) {
-            self.gated_reads
-                .waiting_decompress_gates
-                .wake_all(waker_set);
-            self.gated_reads.waiting_cutters.wake_all(waker_set);
-        } else if self.memory_budget.has_room_for(0)
-            && self.gated_reads.take_cutter_waiting_for_room()
-        {
-            self.gated_reads.waiting_cutters.wake_all(waker_set);
-        }
+        is_news
     }
 
     /// Tell the pipeline that no request follows, which lets the dataflow

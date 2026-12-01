@@ -114,8 +114,19 @@ pub(super) fn collect_distinct_values(
     let mut first_rows: Vec<u32> = Vec::new();
     let mut plain_bytes = 0;
     let mut indices = Vec::with_capacity(values.len());
+    // The value of the row before, and its position among the distinct
+    // values. A value often repeats from one row to the next, above all in
+    // a leaf the rows are sorted by, and a repeated value is at the same
+    // position without a lookup.
+    let mut previous: Option<(&[u8], u32)> = None;
     for row in 0..values.len() {
         let value = reader.value_at(row);
+        if let Some((previous_value, previous_position)) = previous
+            && previous_value == value
+        {
+            indices.push(previous_position);
+            continue;
+        }
         let next_position = first_rows.len() as u32;
         let position = *position_of_value.entry(value).or_insert(next_position);
         if position == next_position {
@@ -125,6 +136,7 @@ pub(super) fn collect_distinct_values(
                 return Ok(None);
             }
         }
+        previous = Some((value, position));
         indices.push(position);
     }
     let distinct = arrow_select::take::take(values.as_ref(), &UInt32Array::from(first_rows), None)?;

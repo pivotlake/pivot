@@ -47,11 +47,18 @@
 //! whole stretch, so every such step orders at least one stretch. Rows with
 //! equal keys go out in no particular order.
 //!
-//! The keys are compared as they were decoded, with the comparison and the
-//! merge of sorted stretches that `ORDER BY` uses ([`RowComparer`],
-//! [`ChunkedRowSorter`]). The merge holds the decoded keys only until their
-//! rows are merged, which is before the read sends those rows on, so it
-//! holds nothing the read does not already count.
+//! The rows before the cut are merged a run at a time, not a row at a
+//! time. The stretch whose next row goes out first gives a run: its rows
+//! up to the next row of the stretch in second place. Where that run ends
+//! is found by doubling steps and then bisection, so a run costs a number
+//! of comparisons that grows with the logarithm of its length. Files
+//! sorted by the same key hold many rows with equal keys one after the
+//! other, and each such group is one run.
+//!
+//! The keys are compared as they were decoded, with the comparison that
+//! `ORDER BY` uses ([`RowComparer`]). The merge holds the decoded keys only
+//! until their rows are merged, which is before the read sends those rows
+//! on, so it holds nothing the read does not already count.
 //!
 //! When a run takes the last unmerged row of a file's row group, the row
 //! groups are found again from where each file's next unmerged row then is.
@@ -66,7 +73,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, new_null_array};
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema};
-use dispatch::{ChunkedRowSorter, OrderBy, RECORD_BATCH_SIZE, RowComparer};
+use dispatch::{OrderBy, RECORD_BATCH_SIZE, RowComparer};
 
 use crate::types::metadata::RowGroupMetadata;
 use crate::writing::error::{WriteError, WriteResult};
@@ -629,41 +636,54 @@ impl KeyMerge {
             })
             .collect::<WriteResult<_>>()?;
 
+        // One comparer of the rows of every stretch. It numbers a batch by
+        // its place among the batches of all the stretches.
+        let mut batches = Vec::new();
+        let mut first_batch_per_stretch = Vec::with_capacity(stretches.len());
+        for stretch in &stretches {
+            first_batch_per_stretch.push(batches.len());
+            batches.extend(stretch.batches.iter().cloned());
+        }
+        let mut comparer = RowComparer::try_new(&self.order_by, &batches, &batches)?;
+        // How the key of a row of one stretch orders against the key of a
+        // row of another. A row is given as its stretch's place and its
+        // number in the stretch.
+        let mut compare_keys = |(stretch, row): (usize, usize),
+                                (other, other_row): (usize, usize)| {
+            let (batch, row_in_batch) = stretches[stretch].locate_row(row);
+            let (other_batch, other_row_in_batch) = stretches[other].locate_row(other_row);
+            comparer.compare(
+                (first_batch_per_stretch[stretch] + batch, row_in_batch),
+                (
+                    first_batch_per_stretch[other] + other_batch,
+                    other_row_in_batch,
+                ),
+            )
+        };
+
         // The stretch whose last key is the smallest. Nothing after that
         // key can be ordered yet.
         let mut limiting = 0;
         for candidate in 1..stretches.len() {
-            let (candidate_stretch, limiting_stretch) =
-                (&stretches[candidate], &stretches[limiting]);
-            let mut comparer = RowComparer::try_new(
-                &self.order_by,
-                &candidate_stretch.batches,
-                &limiting_stretch.batches,
-            )?;
-            let ordering = comparer.compare(
-                candidate_stretch.locate_row(candidate_stretch.row_count - 1),
-                limiting_stretch.locate_row(limiting_stretch.row_count - 1),
-            );
-            if ordering == Ordering::Less {
+            let last_row_of_candidate = (candidate, stretches[candidate].row_count - 1);
+            let last_row_of_limiting = (limiting, stretches[limiting].row_count - 1);
+            if compare_keys(last_row_of_candidate, last_row_of_limiting) == Ordering::Less {
                 limiting = candidate;
             }
         }
 
         // How many rows of each stretch are at or before that key.
-        let limiting_stretch = &stretches[limiting];
-        let last_key = limiting_stretch.locate_row(limiting_stretch.row_count - 1);
+        let last_row_of_limiting = (limiting, stretches[limiting].row_count - 1);
         let mut row_counts = Vec::with_capacity(stretches.len());
         for (place, stretch) in stretches.iter().enumerate() {
             if place == limiting {
                 row_counts.push(stretch.row_count);
                 continue;
             }
-            let mut comparer =
-                RowComparer::try_new(&self.order_by, &stretch.batches, &limiting_stretch.batches)?;
             let (mut rows_before_cut, mut rows_end) = (0, stretch.row_count);
             while rows_before_cut < rows_end {
                 let middle = rows_before_cut + (rows_end - rows_before_cut) / 2;
-                match comparer.compare(stretch.locate_row(middle), last_key) {
+                match compare_keys((place, middle), last_row_of_limiting) {
                     Ordering::Greater => rows_end = middle,
                     Ordering::Less | Ordering::Equal => rows_before_cut = middle + 1,
                 }
@@ -671,30 +691,79 @@ impl KeyMerge {
             row_counts.push(rows_before_cut);
         }
 
-        // Merge the rows before the cut. Each stretch is in key order.
-        let batches: Vec<&RecordBatch> = stretches
-            .iter()
-            .flat_map(|stretch| &stretch.batches)
+        // Merge the rows before the cut, a run at a time. A row goes out
+        // before a row of another stretch if its key is lower, or if the
+        // keys are equal and its stretch is the earlier one.
+        //
+        // The stretches that have rows left before the cut are kept in the
+        // order their next rows go out in. The first gives a run, and then
+        // moves back to where its next row goes out.
+        let mut next_row_per_stretch = vec![0; stretches.len()];
+        let mut stretches_left: Vec<usize> = (0..stretches.len())
+            .filter(|&stretch| row_counts[stretch] > 0)
             .collect();
-        let mut file_of_batch = Vec::with_capacity(batches.len());
-        let mut rows = Vec::with_capacity(row_counts.iter().sum());
-        for (stretch, &row_count) in stretches.iter().zip(&row_counts) {
-            let first_batch = file_of_batch.len();
-            file_of_batch.extend(std::iter::repeat_n(stretch.file, stretch.batches.len()));
-            rows.extend((0..row_count).map(|row| {
-                let (place, row_in_batch) = stretch.locate_row(row);
-                ((first_batch + place) as u32, row_in_batch as u32)
-            }));
-        }
-        ChunkedRowSorter::try_new(&self.order_by, &batches)?
-            .merge_sorted_runs(&mut rows, &row_counts);
-
-        for (batch, _) in rows {
-            let file = file_of_batch[batch as usize];
+        stretches_left.sort_by(|&stretch, &other| {
+            compare_keys((stretch, 0), (other, 0)).then(stretch.cmp(&other))
+        });
+        while let Some(&stretch) = stretches_left.first() {
+            let first_row = next_row_per_stretch[stretch];
+            let rows_end = row_counts[stretch];
+            let run_rows_end = match stretches_left.get(1) {
+                None => rows_end,
+                // The run ends at the stretch's first row that goes out
+                // after the next row of the stretch in second place. The
+                // run's first row goes out before it. Steps that double
+                // find a row that does not, and bisection the first such
+                // row.
+                Some(&second) => {
+                    let next_row_of_second = (second, next_row_per_stretch[second]);
+                    let mut goes_out_before = |row: usize| {
+                        let ordering = compare_keys((stretch, row), next_row_of_second);
+                        ordering.then(stretch.cmp(&second)) == Ordering::Less
+                    };
+                    let (mut last_row_before, mut step, mut search_end) = (first_row, 1, rows_end);
+                    while last_row_before + step < rows_end {
+                        if !goes_out_before(last_row_before + step) {
+                            search_end = last_row_before + step;
+                            break;
+                        }
+                        last_row_before += step;
+                        step *= 2;
+                    }
+                    let mut run_rows_end = last_row_before + 1;
+                    while run_rows_end < search_end {
+                        let middle = run_rows_end + (search_end - run_rows_end) / 2;
+                        match goes_out_before(middle) {
+                            true => run_rows_end = middle + 1,
+                            false => search_end = middle,
+                        }
+                    }
+                    run_rows_end
+                }
+            };
+            let file = stretches[stretch].file;
+            let run_rows = (run_rows_end - first_row) as u64;
             match self.ordered_runs.back_mut() {
-                Some((last_file, run_rows)) if *last_file == file => *run_rows += 1,
-                _ => self.ordered_runs.push_back((file, 1)),
+                Some((last_file, last_run_rows)) if *last_file == file => {
+                    *last_run_rows += run_rows
+                }
+                _ => self.ordered_runs.push_back((file, run_rows)),
             }
+            next_row_per_stretch[stretch] = run_rows_end;
+            if run_rows_end == rows_end {
+                stretches_left.remove(0);
+                continue;
+            }
+            // The stretch moves back behind the stretches whose next rows
+            // go out before its own.
+            let stretches_before = stretches_left[1..].partition_point(|&other| {
+                let ordering = compare_keys(
+                    (other, next_row_per_stretch[other]),
+                    (stretch, run_rows_end),
+                );
+                ordering.then(other.cmp(&stretch)) == Ordering::Less
+            });
+            stretches_left[..=stretches_before].rotate_left(1);
         }
         Ok(())
     }

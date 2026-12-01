@@ -31,8 +31,8 @@ pub(crate) struct GatheredLeaves {
 }
 
 /// Turns each [`MergedBatchColumn`] into the leaves of its column, with the
-/// rows in output order ([`GatheredLeaves`]). Runs on every worker but the
-/// compaction worker, a batch per turn.
+/// rows in output order ([`GatheredLeaves`]). Runs on the workers that
+/// gather, a batch per turn.
 ///
 /// The rows are copied out of the values they were decoded as, so those
 /// values, and the pages their strings point into, are given back as soon
@@ -47,7 +47,7 @@ pub(crate) struct LeafGatherer {
     shredding: Arc<FileShredding>,
     memory_budget: Arc<MemoryBudget>,
     /// Whether this worker's gatherer takes batches (see
-    /// [`list_workers_that_gather_and_encode`](super::list_workers_that_gather_and_encode)).
+    /// [`WorkerRoles::list_workers_that_gather`](super::super::worker_roles::WorkerRoles::list_workers_that_gather)).
     takes_batches: bool,
     /// Backs the gathered values. Created on first use, on the worker.
     allocator: Option<SlabAllocator>,
@@ -73,17 +73,43 @@ impl LeafGatherer {
             .collect()
     }
 
-    /// The rows of `batch` in output order, copied out of `sources`, which
-    /// hold them file by file.
+    /// The rows of `batch` in output order, copied out of the values they
+    /// were decoded into.
     fn gather_into_output_order(
         allocator: &mut SlabAllocator,
-        sources: &[ArrayRef],
         batch: &MergedBatchColumn,
     ) -> WriteResult<ArrayRef> {
-        Ok(match sources {
-            [_] => concat_chunks(allocator, sources)?,
-            _ => take_chunked(allocator, sources, &batch.list_rows())?,
+        Ok(match &batch.sources[..] {
+            [source] => concat_chunks(allocator, &[source.slice_values()])?,
+            sources => {
+                let values: Vec<ArrayRef> =
+                    sources.iter().map(|source| source.values.clone()).collect();
+                take_chunked(allocator, &values, &batch.list_rows())?
+            }
         })
+    }
+
+    /// The rows of `batch`, a variant column, in output order and not
+    /// shredded, copied out of the values they were decoded into.
+    fn gather_unshredded_into_output_order(
+        allocator: &mut SlabAllocator,
+        batch: &MergedBatchColumn,
+    ) -> WriteResult<ArrayRef> {
+        let plain_sources = batch
+            .sources
+            .iter()
+            .map(|source| shredding::unshred_column(&source.slice_values(), allocator))
+            .collect::<WriteResult<Vec<_>>>()?;
+        if plain_sources.len() == 1 {
+            return Ok(concat_chunks(allocator, &plain_sources)?);
+        }
+        // A plain source holds only the rows the batch takes, so its rows
+        // are numbered from the first of them.
+        let mut rows = batch.list_rows();
+        for (source, row) in &mut rows {
+            *row -= batch.sources[*source as usize].rows.start;
+        }
+        Ok(take_chunked(allocator, &plain_sources, &rows)?)
     }
 }
 
@@ -106,16 +132,12 @@ impl Unary<MergedBatchColumn, GatheredLeaves> for LeafGatherer {
             SlabAllocator::new_charged_to(false, &self.memory_budget.blocks)
         });
         let field = self.shredding.schema.field(batch.column);
-        let sources = batch.sources.iter().map(|source| source.values.clone());
         let is_shredded_as_output = batch
             .sources
             .iter()
             .all(|source| source.values.data_type() == field.data_type());
         let values = if crate::is_variant_field(field) && !is_shredded_as_output {
-            let plain_sources = sources
-                .map(|source| shredding::unshred_column(&source, allocator))
-                .collect::<WriteResult<Vec<_>>>()?;
-            let plain_values = Self::gather_into_output_order(allocator, &plain_sources, &batch)?;
+            let plain_values = Self::gather_unshredded_into_output_order(allocator, &batch)?;
             match &self.shredding.column_shredding[batch.column] {
                 Some(column_shredding) => {
                     shredding::shred_column(&plain_values, column_shredding, allocator)?
@@ -123,8 +145,7 @@ impl Unary<MergedBatchColumn, GatheredLeaves> for LeafGatherer {
                 None => plain_values,
             }
         } else {
-            let sources: Vec<ArrayRef> = sources.collect();
-            Self::gather_into_output_order(allocator, &sources, &batch)?
+            Self::gather_into_output_order(allocator, &batch)?
         };
         let leaves = leaves::to_parquet_leaves(field, &values)?;
         drop(values);

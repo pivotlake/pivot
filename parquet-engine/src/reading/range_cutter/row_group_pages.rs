@@ -114,8 +114,10 @@ struct RangeContents {
     rows: Range<u32>,
     /// One entry per decoded leaf, in decode order.
     columns: Vec<RangeColumn>,
-    /// The worker that cut the range, which holds the row group's pages.
-    cut_on_worker: usize,
+    /// The worker a channel that routes by worker sends the range to: the
+    /// worker that cut it, which holds the row group's pages, unless its
+    /// cutter named another.
+    routed_to_worker: usize,
     /// The row group's rows still to decode, shared by all its ranges.
     rows_left: Arc<AtomicUsize>,
     /// The scan's count of row groups claimed but not yet decoded, released
@@ -158,13 +160,21 @@ impl DecodeRange {
     }
 }
 
-/// A range routed by worker goes to the worker that cut it: a reader whose
-/// ranges are short decodes each row group as one stream there, where a
-/// worker taking a range over would skip into its first page of every
-/// column.
+/// A range routed by worker goes to the worker that cut it, unless its
+/// cutter named another (see [`DecodeRange::route_to_worker`]): a reader
+/// whose ranges are short decodes each row group as one stream on one
+/// worker, where a worker taking a range over would skip into its first
+/// page of every column.
 impl WorkerIdOutput for DecodeRange {
     fn worker_id(&self) -> usize {
-        self.0.cut_on_worker
+        self.0.routed_to_worker
+    }
+}
+
+impl DecodeRange {
+    /// Have a channel that routes by worker send the range to `worker`.
+    pub fn route_to_worker(&mut self, worker: usize) {
+        self.0.routed_to_worker = worker;
     }
 }
 
@@ -460,7 +470,7 @@ impl RowGroupPages {
             plan: self.plan.clone(),
             rows,
             columns,
-            cut_on_worker: dispatch::worker::WORKER_IDX.get(),
+            routed_to_worker: dispatch::worker::WORKER_IDX.get(),
             rows_left: self.rows_left.clone(),
             outstanding_row_groups: self.outstanding_row_groups.clone(),
         }))

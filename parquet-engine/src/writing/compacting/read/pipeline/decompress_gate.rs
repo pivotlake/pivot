@@ -14,14 +14,20 @@
 //! asks the fetchers for the page again, by the stretch of its chunk it
 //! lies in. The page then arrives here released, from the cache or from the
 //! file, and goes on.
+//!
+//! Every page reaches the gate of the compaction worker, which the
+//! compacter tells of each release. That worker takes no long work, so a
+//! released page is asked for at once.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use dispatch::{BuildContext, Built, BuiltUnary, Sender, Unary, UnaryFactory, UnaryResult};
 use dispatch::{OperatorIO, SharedWorkQueueSender, WorkStatus};
 
+use super::counted_page_bytes::CountedPageBytes;
 use super::gated_reads::GatedReads;
 use crate::types::metadata::{PageStretch, QueryRowGroupMetadata, RowSelection};
 use crate::writing::compacting::memory_budget::MemoryBudget;
@@ -62,8 +68,9 @@ impl Ord for WaitingPage {
 /// Passes a page on to be decompressed if one of its rows is released.
 /// Otherwise it lets go of the page, and asks for it again once one is.
 ///
-/// Every worker has one, which takes the pages that reached that worker and
-/// passes them on to that worker's queue of pages to decompress.
+/// Every worker has one, and every page is sent to the compaction
+/// worker's. It passes pages on to the queue every worker decompresses
+/// from.
 pub(crate) struct DecompressGate {
     /// The table whose files are read.
     table: Arc<ParquetTable>,
@@ -72,8 +79,9 @@ pub(crate) struct DecompressGate {
     /// Puts a request for a page to read again into the queue every
     /// worker's fetcher takes from.
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
-    /// The worker the gate runs on.
-    worker: usize,
+    /// The number of each read that rows were released of, as the
+    /// compacter releases them.
+    released_reads: mpsc::Receiver<usize>,
     /// The pages that wait for their rows to be released, by the number of
     /// their read.
     waiting_pages: HashMap<usize, BinaryHeap<WaitingPage>>,
@@ -81,13 +89,18 @@ pub(crate) struct DecompressGate {
 
 impl DecompressGate {
     /// One gate per worker, each with its sender of `page_request_senders`
-    /// into the queue the fetchers take their requests from.
+    /// into the queue the fetchers take their requests from. The gate of
+    /// `compaction_worker` is told of the releases through
+    /// `released_reads`. No page and no release reaches another worker's.
     pub(crate) fn create_for_workers(
         table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         page_request_senders: Vec<SharedWorkQueueSender<QueryRowGroupMetadata>>,
+        released_reads: mpsc::Receiver<usize>,
+        compaction_worker: usize,
     ) -> Vec<Self> {
+        let mut released_reads = Some(released_reads);
         page_request_senders
             .into_iter()
             .enumerate()
@@ -96,7 +109,12 @@ impl DecompressGate {
                 gated_reads: gated_reads.clone(),
                 memory_budget: memory_budget.clone(),
                 page_request_sender,
-                worker,
+                released_reads: match worker == compaction_worker {
+                    true => released_reads
+                        .take()
+                        .expect("one worker is the compaction worker"),
+                    false => mpsc::channel().1,
+                },
                 waiting_pages: HashMap::new(),
             })
             .collect()
@@ -106,17 +124,24 @@ impl DecompressGate {
     /// decompressed from here on, in place of its compressed size, until it
     /// arrives at its
     /// [`ReleasedRowsCutter`](super::released_rows_cutter::ReleasedRowsCutter).
+    /// Its compressed bytes hold the blocks of the pool they lie in until
+    /// the page is decompressed, and a block is held whole however little
+    /// of it the page is: the budget counts those blocks for as long.
     /// The compacter is told that the page no longer waits, which makes
     /// room for another chunk to be fetched ahead, unless it was told when
     /// the page was asked for again.
     fn pass_page_on(
         &self,
-        page: CompressedPage,
+        mut page: CompressedPage,
         sender: &mut dyn Sender<CompressedPage>,
     ) -> UnaryResult<()> {
         self.memory_budget
             .add(page.header.uncompressed_page_size as usize);
         self.memory_budget.subtract(page.span);
+        for buffer in page.data.iter_mut().filter(|buffer| !buffer.is_empty()) {
+            let pin = self.memory_budget.pin_block_of(buffer);
+            *buffer = CountedPageBytes::wrap(std::mem::take(buffer), pin);
+        }
         if !matches!(page.row_group.selection(), RowSelection::PageStretch(_)) {
             self.gated_reads.record_page_let_through(page.span);
         }
@@ -185,26 +210,15 @@ impl DecompressGate {
         Ok(has_released_pages)
     }
 
-    /// If the compacter has released rows since the gate last looked at the
-    /// pages that wait, ask again for those whose first row is now
-    /// released. Returns whether any page was asked for.
-    ///
-    /// The compacter wakes the waiting workers after it releases rows, which
-    /// takes their registrations away. So a gate whose worker is still
-    /// registered has nothing new to find. One that is not registers again
-    /// before it looks, so that a release it does not see yet wakes it.
-    fn ask_for_newly_released_pages(&mut self) -> UnaryResult<bool> {
-        let waiting_gates = &self.gated_reads.waiting_decompress_gates;
-        if self.waiting_pages.is_empty() || waiting_gates.is_registered(self.worker) {
-            return Ok(false);
+    /// Ask again for the waiting pages of the reads the compacter has
+    /// released rows of since the gate last looked, those whose first row
+    /// is now released. Returns whether any page was asked for.
+    fn ask_for_pages_of_released_reads(&mut self) -> UnaryResult<bool> {
+        let mut has_asked_for_pages = false;
+        while let Ok(read) = self.released_reads.try_recv() {
+            has_asked_for_pages |= self.ask_for_released_pages_of(read)?;
         }
-        waiting_gates.register(self.worker);
-        let reads: Vec<usize> = self.waiting_pages.keys().copied().collect();
-        let mut has_released_pages = false;
-        for read in reads {
-            has_released_pages |= self.ask_for_released_pages_of(read)?;
-        }
-        Ok(has_released_pages)
+        Ok(has_asked_for_pages)
     }
 }
 
@@ -223,42 +237,40 @@ impl Unary<CompressedPage, CompressedPage> for DecompressGate {
     /// of its read. A page the decompressed cache held arrives
     /// decompressed, and is treated the same.
     ///
-    /// The row of a page that is let go of may be released just then. While
-    /// the worker is registered as waiting, no row was released since the
-    /// gate last looked at the pages that wait, so only this page's read
-    /// can have one to ask for. Otherwise the gate registers and looks at
-    /// every page that waits: the compacter may have released rows of any
-    /// of them.
+    /// A page that is let go of is asked for again when the compacter
+    /// tells the gate that rows of its read were released. The gate looks
+    /// at what the compacter has told it first: a turn brings it a page or
+    /// calls [`run`](Self::run), not both, and pages arrive all the time.
     fn consume(
         &mut self,
         page: CompressedPage,
         sender: &mut dyn Sender<CompressedPage>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
+        self.ask_for_pages_of_released_reads()?;
         let read = self.gated_reads.find_read_index(&page.row_group);
+        // A page that was asked for again arrived with its chunk before.
+        if !matches!(page.row_group.selection(), RowSelection::PageStretch(_)) {
+            self.gated_reads.record_page_arrived(page.span);
+        }
         if self.gated_reads.is_row_released(read, page.first_row) {
             return self.pass_page_on(page, sender);
         }
         self.let_go_of_page(read, page);
-        let waiting_gates = &self.gated_reads.waiting_decompress_gates;
-        if waiting_gates.is_registered(self.worker) {
-            self.ask_for_released_pages_of(read)?;
-        } else {
-            self.ask_for_newly_released_pages()?;
-        }
         Ok(())
     }
 
-    /// Ask again for the waiting pages whose rows have been released since.
+    /// Ask again for the waiting pages of the reads the compacter has
+    /// released rows of since the last turn, those whose first row is now
+    /// released.
     fn run(
         &mut self,
         _sender: &mut dyn Sender<CompressedPage>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<WorkStatus> {
-        Ok(if self.ask_for_newly_released_pages()? {
-            WorkStatus::Ran
-        } else {
-            WorkStatus::Pending
+        Ok(match self.ask_for_pages_of_released_reads()? {
+            true => WorkStatus::Ran,
+            false => WorkStatus::Pending,
         })
     }
 

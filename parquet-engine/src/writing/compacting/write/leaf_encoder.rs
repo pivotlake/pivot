@@ -25,8 +25,8 @@ pub(crate) struct EncodedRowGroupLeaf {
 }
 
 /// Encodes each [`RowGroupLeaf`] with the encoder every write uses
-/// ([`encoder::encode_leaf`]). Runs on every worker but the compaction
-/// worker, a leaf per turn.
+/// ([`encoder::encode_leaf`]). Runs on the workers that encode, a leaf
+/// per turn.
 ///
 /// The encoder takes a leaf's values as one array, so the leaf's chunks are
 /// copied into one first. The copy is counted before it is made and until
@@ -34,7 +34,7 @@ pub(crate) struct EncodedRowGroupLeaf {
 pub(crate) struct RowGroupLeafEncoder {
     memory_budget: Arc<MemoryBudget>,
     /// Whether this worker's encoder takes leaves (see
-    /// [`list_workers_that_gather_and_encode`](super::list_workers_that_gather_and_encode)).
+    /// [`WorkerRoles::list_workers_that_encode`](super::super::worker_roles::WorkerRoles::list_workers_that_encode)).
     takes_leaves: bool,
     /// Backs the copy of a leaf's values. Created on first use, on the
     /// worker.
