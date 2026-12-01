@@ -34,6 +34,10 @@ use std::rc::Rc;
 /// allocated here just before the operator is built (see
 /// [`create_next_operator_context`](Self::create_next_operator_context)), so
 /// the operator can be constructed knowing it.
+///
+/// For a query with live stats it also notes which node of the query's plan
+/// each operator was created for, which the factory creating the operator
+/// says as it asks for the operator's index.
 pub struct BuildContext {
     dataflow_id: Identifier,
     cte_senders: HashMap<usize, Vec<Rc<Worker<RecordBatch>>>>,
@@ -46,6 +50,11 @@ pub struct BuildContext {
     /// [`count_rows_sent`](Self::count_rows_sent)). Empty for a query without
     /// live stats.
     rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
+    /// The plan node of each operator built so far, indexed by operator
+    /// index, for the description of the dataflow's operators (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    /// Empty for a query without live stats.
+    plan_node_ids: Vec<Option<Identifier>>,
 }
 
 /// What the factories of one operator are given to build it: the transform's
@@ -78,6 +87,7 @@ impl BuildContext {
             next_operator_idx: 0,
             live_stats_sender: None,
             rows_sent_counters: Vec::new(),
+            plan_node_ids: Vec::new(),
         }
     }
 
@@ -92,10 +102,19 @@ impl BuildContext {
     /// its factories build it with. Called once per operator, after
     /// everything upstream of it in its chain was built and right before the
     /// operator itself is, so indices follow the order operators are added to
-    /// the graph.
-    pub fn create_next_operator_context(&mut self) -> OperatorBuildContext {
+    /// the graph. `plan_node_id` is the plan node the operator was created
+    /// for, which the factory calling this was created with; `None` for an
+    /// operator that no plan node stands for, such as the stages of a file
+    /// write.
+    pub fn create_next_operator_context(
+        &mut self,
+        plan_node_id: Option<Identifier>,
+    ) -> OperatorBuildContext {
         let operator_idx = self.next_operator_idx;
         self.next_operator_idx += 1;
+        if self.live_stats_sender.is_some() {
+            self.plan_node_ids.push(plan_node_id);
+        }
         OperatorBuildContext {
             dataflow_id: self.dataflow_id,
             operator_idx,
@@ -126,6 +145,12 @@ impl BuildContext {
     /// up, each with its operator's index, for the dataflow's stats to read.
     pub(crate) fn take_rows_sent_counters(&mut self) -> Vec<(Identifier, Rc<Cell<u64>>)> {
         std::mem::take(&mut self.rows_sent_counters)
+    }
+
+    /// Hand over the plan node of every operator built, indexed by operator
+    /// index, for the dataflow's description of its operators.
+    pub(crate) fn take_plan_node_ids(&mut self) -> Vec<Option<Identifier>> {
+        std::mem::take(&mut self.plan_node_ids)
     }
 
     /// How many operators an index was allocated for so far.

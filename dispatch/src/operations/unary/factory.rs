@@ -11,6 +11,7 @@
 //!   Uses a [`RootChannelFactory`] that only produces a receiver (the sender lives
 //!   externally, e.g. a shared injector queue).
 
+use crate::Identifier;
 use crate::api::OperatorGraphBuilder;
 use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory};
 use crate::operations::Built;
@@ -58,6 +59,9 @@ pub struct UnaryOperatorFactory<
     siblings_left: Arc<AtomicUsize>,
     unary_factory: UF,
     channel_factory: C,
+    /// The plan node the operator is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    plan_node_id: Option<Identifier>,
     _phantom: std::marker::PhantomData<fn(I) -> O>,
 }
 
@@ -69,12 +73,14 @@ impl<I, O, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: OperatorFactory<I>>
         unary_factory: UF,
         channel_factory: C,
         siblings_left: Arc<AtomicUsize>,
+        plan_node_id: Option<Identifier>,
     ) -> Self {
         Self {
             head,
             siblings_left,
             unary_factory,
             channel_factory,
+            plan_node_id,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -90,7 +96,7 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: O
     ) -> OperatorGraphBuilder {
         let (tx, rx) = self.channel_factory.build();
         let chain = Box::new(self.head).build(Box::new(tx), context);
-        let operator_context = context.create_next_operator_context();
+        let operator_context = context.create_next_operator_context(self.plan_node_id);
         let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let Built {
             inner: unary,
@@ -113,15 +119,24 @@ pub struct RootUnaryOperatorFactory<I, O, UF: UnaryFactory<I, O>, C: RootChannel
     siblings_left: Arc<AtomicUsize>,
     unary_factory: UF,
     channel_factory: C,
+    /// The plan node the operator is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    plan_node_id: Option<Identifier>,
     _phantom: std::marker::PhantomData<fn(I) -> O>,
 }
 
 impl<I, O, UF: UnaryFactory<I, O>, C: RootChannelFactory<I>> RootUnaryOperatorFactory<I, O, UF, C> {
-    pub fn new(unary_factory: UF, channel_factory: C, siblings_left: Arc<AtomicUsize>) -> Self {
+    pub fn new(
+        unary_factory: UF,
+        channel_factory: C,
+        siblings_left: Arc<AtomicUsize>,
+        plan_node_id: Option<Identifier>,
+    ) -> Self {
         Self {
             siblings_left,
             unary_factory,
             channel_factory,
+            plan_node_id,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -135,7 +150,7 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: RootChannelFactory<I>> O
         sender: Box<dyn Sender<O>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
-        let operator_context = context.create_next_operator_context();
+        let operator_context = context.create_next_operator_context(self.plan_node_id);
         let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let rx = self.channel_factory.build(&operator_context);
         let Built {

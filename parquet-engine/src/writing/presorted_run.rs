@@ -104,7 +104,7 @@ mod tests {
         let mut wrapper = PresortedRun::create_for_workers(None, &[], Topology::single_node(1))
             .pop()
             .unwrap()
-            .build_unary(&dispatch::BuildContext::new(0).create_next_operator_context())
+            .build_unary(&dispatch::BuildContext::new(0).create_next_operator_context(None))
             .inner;
         let mut sender = CollectSender::new();
 

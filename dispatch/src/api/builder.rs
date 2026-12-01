@@ -331,6 +331,7 @@ impl DataFlowBuilder {
                 subscription,
                 &operators_sent,
                 &side_inputs,
+                &context.take_plan_node_ids(),
                 context.take_rows_sent_counters(),
             ),
             None => data_flow,

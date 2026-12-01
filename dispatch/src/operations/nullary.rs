@@ -151,13 +151,17 @@ impl<O, N: Nullary<O>> Operator for NullaryOperator<O, N> {
 /// An [`OperatorFactory`] for root/source operators with no input channel.
 pub struct NullaryOperatorFactory<O, NF: NullaryFactory<O>> {
     nullary_factory: NF,
+    /// The plan node the operator is created for (see
+    /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
+    plan_node_id: Option<crate::Identifier>,
     _phantom: PhantomData<fn() -> O>,
 }
 
 impl<O, NF: NullaryFactory<O>> NullaryOperatorFactory<O, NF> {
-    pub fn new(nullary_factory: NF) -> Self {
+    pub fn new(nullary_factory: NF, plan_node_id: Option<crate::Identifier>) -> Self {
         Self {
             nullary_factory,
+            plan_node_id,
             _phantom: PhantomData,
         }
     }
@@ -169,7 +173,7 @@ impl<O: 'static, NF: NullaryFactory<O>> OperatorFactory<O> for NullaryOperatorFa
         sender: Box<dyn Sender<O>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
-        let operator_context = context.create_next_operator_context();
+        let operator_context = context.create_next_operator_context(self.plan_node_id);
         let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let Built {
             inner: nullary,

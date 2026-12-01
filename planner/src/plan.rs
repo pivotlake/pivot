@@ -111,6 +111,11 @@ impl PlanNode {
         Ok(true)
     }
 
+    /// How many nodes the plan under this node holds, this node included.
+    pub(crate) fn count_nodes(&self) -> usize {
+        1 + self.inputs.iter().map(PlanNode::count_nodes).sum::<usize>()
+    }
+
     fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, indent: usize) -> fmt::Result {
         let prefix = "  ".repeat(indent);
         writeln!(f, "{prefix}{}", self.operator)?;

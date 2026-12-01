@@ -84,7 +84,12 @@ pub fn load_file_slices(
     let siblings = Arc::new(AtomicUsize::new(workers));
     let factories: Vec<_> = (0..workers)
         .map(|_| {
-            RootUnaryOperatorFactory::new(ObjectFetcherFactory, injector.clone(), siblings.clone())
+            RootUnaryOperatorFactory::new(
+                ObjectFetcherFactory,
+                injector.clone(),
+                siblings.clone(),
+                dispatcher.plan_node_id(),
+            )
         })
         .collect();
     let loaded: Vec<LoadedObject> = OperatorSpec::new(dispatcher.clone(), factories).collect()?;
