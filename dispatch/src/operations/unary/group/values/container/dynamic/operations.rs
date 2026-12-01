@@ -406,6 +406,10 @@ fn fail_on_non_additive_operation() -> ! {
 /// Up to eight operations stay inline. This lets the compiler keep their column
 /// pointers in registers across the probe loop. Larger signatures use a boxed
 /// slice to keep the enum reasonably sized.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "boxing the inline operations would put a pointer chase in the probe loop"
+)]
 pub enum OperationsReader<'b> {
     Inline {
         len: usize,
