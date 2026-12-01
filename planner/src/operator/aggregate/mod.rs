@@ -148,7 +148,7 @@ impl Aggregate {
     /// key gets its `Date32`/`Timestamp` back; a decimal key gets its declared
     /// `Decimal64(p, s)`/`Decimal128(p, s)` restamped over the raw values the
     /// group operator emits (a metadata-only restamp inside
-    /// [`reinterpret_columns`], never a rescaling arrow cast). Zero-copy where
+    /// [`reinterpret::reinterpret_columns`], never a rescaling arrow cast). Zero-copy where
     /// the widths match.
     fn restore_declared_key_types(&self, op: RecordBatchOperatorSpec) -> RecordBatchOperatorSpec {
         let targets: Vec<Option<DataType>> = self
