@@ -1680,6 +1680,44 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_tie_on_a_day_and_a_long_string_sort_by_the_key_after_the_string() {
+        // Four days. Every name is longer than a packed key holds and is
+        // held by two rows of the same day, with different amounts.
+        let names: Vec<String> = (0..2000)
+            .map(|row| format!("a name that starts the same way {:03}", row * 7919 % 1000))
+            .collect();
+        let rows: Vec<(i32, i64, &str)> = (0..2000)
+            .map(|row| {
+                (
+                    (row % 4) as i32,
+                    (row * 31 % 2000) as i64,
+                    names[row].as_str(),
+                )
+            })
+            .collect();
+        let batches = [day_amount_name_batch(&rows)];
+        let day_then_name_then_amount = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(2, false, false),
+            OrderBy::new(1, false, false),
+        ];
+        let mut positions = positions_of_one_batch(2000);
+
+        ChunkedRowSorter::try_new(&day_then_name_then_amount, &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        let key_of = |&(day, amount, name): &(i32, i64, &str)| (day, name.to_string(), amount);
+        let sorted_keys: Vec<(i32, String, i64)> = positions
+            .iter()
+            .map(|&(_, row)| key_of(&rows[row as usize]))
+            .collect();
+        let mut expected_keys: Vec<(i32, String, i64)> = rows.iter().map(key_of).collect();
+        expected_keys.sort();
+        assert_eq!(sorted_keys, expected_keys);
+    }
+
+    #[test]
     fn many_short_sorted_stretches_merge_with_equal_rows_in_the_order_given() {
         // 64 stretches that each hold the numbers 0 to 31.
         let numbers: Vec<i64> = (0..64).flat_map(|_| 0..32).collect();
@@ -1720,5 +1758,46 @@ mod tests {
         let mut expected_numbers = numbers.clone();
         expected_numbers.sort();
         assert_eq!(merged_numbers, expected_numbers);
+    }
+
+    #[test]
+    fn row_positions_in_reverse_key_order_come_out_in_key_order() {
+        // Every number from 1,999 down to 0, each held by four rows.
+        let numbers: Vec<i64> = (0..8000).rev().map(|row| row / 4).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(8000);
+
+        ChunkedRowSorter::try_new(&[OrderBy::new(0, false, false)], &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        let expected_numbers: Vec<i64> = (0..8000).map(|row| row / 4).collect();
+        assert_eq!(sorted_numbers, expected_numbers);
+    }
+
+    #[test]
+    fn long_runs_in_and_against_key_order_sort_with_the_scattered_rows_between_them() {
+        // A run of even numbers going up, then scattered numbers, then a
+        // run of odd numbers going down. Every number below 6,000 once.
+        let rising_evens = (0..2000).map(|row| 2 * row);
+        let scattered = (0..2000).map(|row| 4000 + row * 7919 % 2000);
+        let falling_odds = (0..2000).rev().map(|row| 2 * row + 1);
+        let numbers: Vec<i64> = rising_evens.chain(scattered).chain(falling_odds).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(6000);
+
+        ChunkedRowSorter::try_new(&[OrderBy::new(0, false, false)], &batches)
+            .unwrap()
+            .sort(&mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        assert_eq!(sorted_numbers, (0..6000).collect::<Vec<i64>>());
     }
 }

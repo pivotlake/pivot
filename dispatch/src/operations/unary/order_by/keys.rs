@@ -414,6 +414,20 @@ pub(super) struct KeyedRow<Key> {
     pub(super) row: u32,
 }
 
+/// What [`PackedKeyPrefix::pack_rows`] reports about the keys it packed.
+pub(super) struct PackedKeys {
+    /// Whether the keys alone order the rows. They do not when a key column
+    /// is left out of the keys, or when some key holds only the first bytes
+    /// of its value. Rows with equal keys then still have to be compared on
+    /// the full key.
+    pub(super) order_the_rows: bool,
+    /// How many of a key's lowest bits belong to the first column in which
+    /// some row's key holds only the first bytes of its value, and to the
+    /// columns after it. The bits above them hold the same columns, whole,
+    /// in every key. Zero when every key holds every packed column whole.
+    pub(super) bits_from_first_cut_off_column: u32,
+}
+
 /// The length written to a key for a value longer than [`INLINE_VIEW_LEN`]
 /// bytes, of which the key holds only the first bytes.
 const LONGER_VALUE_LENGTH: u32 = INLINE_VIEW_LEN + 1;
@@ -564,10 +578,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
     /// column at a time, so each column is read by a loop written for its
     /// type.
     ///
-    /// Returns whether the keys alone order the rows. They do not when a key
-    /// column is left out of the keys, or when some key holds only the first
-    /// bytes of its value. Rows with equal keys then still have to be
-    /// compared on the full key.
+    /// Returns what a sort has to know about the keys (see [`PackedKeys`]).
     ///
     /// A key that holds only the first bytes of a value has every column
     /// after that value set to zero. Two rows that agree up to those first
@@ -578,7 +589,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         column_bits: &[u32],
         rows: &[(u32, u32)],
         keyed_rows: &mut Vec<KeyedRow<Key>>,
-    ) -> bool {
+    ) -> PackedKeys {
         let key_bits: u32 = column_bits.iter().sum();
         assert!(key_bits <= Key::BITS);
         keyed_rows.clear();
@@ -591,6 +602,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         // how many bits the later columns take in the key.
         let mut entries_holding_a_value_prefix = Vec::new();
         let mut bits_after_column = key_bits;
+        let mut bits_from_first_cut_off_column = 0;
         for (column, &bits) in self.columns.iter().zip(column_bits) {
             if bits == 0 {
                 // A byte-view column whose values are all empty.
@@ -618,14 +630,22 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                         unreachable!("a fixed-width packed column has a normalized key reader")
                     )
                 }
-                PackedColumnValues::ViewBytes { chunks } => ViewChunk::append_values_to_keys(
-                    chunks,
-                    bits,
-                    descending_mask,
-                    bits_after_column,
-                    keyed_rows,
-                    &mut entries_holding_a_value_prefix,
-                ),
+                PackedColumnValues::ViewBytes { chunks } => {
+                    let cut_off_entries_before = entries_holding_a_value_prefix.len();
+                    ViewChunk::append_values_to_keys(
+                        chunks,
+                        bits,
+                        descending_mask,
+                        bits_after_column,
+                        keyed_rows,
+                        &mut entries_holding_a_value_prefix,
+                    );
+                    let cut_a_value_off =
+                        entries_holding_a_value_prefix.len() > cut_off_entries_before;
+                    if cut_a_value_off && bits_from_first_cut_off_column == 0 {
+                        bits_from_first_cut_off_column = bits_after_column + bits;
+                    }
+                }
             }
         }
         for &(entry, bits_of_later_columns) in &entries_holding_a_value_prefix {
@@ -633,7 +653,11 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                 .key
                 .clear_lowest_bits(bits_of_later_columns);
         }
-        column_bits.len() == self.key_column_count && entries_holding_a_value_prefix.is_empty()
+        PackedKeys {
+            order_the_rows: column_bits.len() == self.key_column_count
+                && entries_holding_a_value_prefix.is_empty(),
+            bits_from_first_cut_off_column,
+        }
     }
 }
 
