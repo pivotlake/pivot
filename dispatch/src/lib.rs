@@ -297,6 +297,7 @@ impl DataFlowDispatcher {
     ) {
         if let Some(subscription) = &self.live_stats {
             (subscription.sender)(LiveStatsMessage::PlanningStat(PlanningStat {
+                plan_node_id: self.plan_node_id,
                 name,
                 value: build_value(),
             }));

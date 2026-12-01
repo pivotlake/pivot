@@ -6,11 +6,12 @@ use crate::operations::{
     ChannelInputSender, ChannelSourceFactory, DefaultUnaryFactory, Forward, InjectorSourceFactory,
     MapFactory, RootUnaryOperatorFactory, UnaryFactory, UnaryOperatorFactory,
 };
+use crate::stats::DataFlowLiveStats;
 use crate::{DataFlowBuilder, DataFlowDispatcher, DataFlowHandle, OperatorGraphBuilder};
 use arrow_array::RecordBatch;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Arc, Once};
 
 /// Generic, strongly-typed spec for building multi-stage pipelines.
 ///
@@ -75,12 +76,13 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         let cancelled = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "perf")]
         let profiled = self.dispatcher.profiled();
-        // One flag for the whole launch, so exactly one of the workers that
-        // run this dataflow sends the description of its operators.
+        // Made once for the whole launch and shared by its workers, so they
+        // all name the dataflow by one id and exactly one of them sends the
+        // description of its operators.
         let live_stats = self
             .dispatcher
             .live_stats()
-            .map(|subscription| (subscription.clone(), Arc::new(Once::new())));
+            .map(|subscription| DataFlowLiveStats::new(subscription.clone()));
         let wakers = self
             .dispatcher
             .push_data_flow(self.factories.into_iter().map(|f| {
@@ -98,9 +100,7 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
                 #[cfg(feature = "perf")]
                 let builder = builder.with_profiling(profiled);
                 match &live_stats {
-                    Some((subscription, operators_sent)) => {
-                        builder.with_live_stats(subscription.clone(), operators_sent.clone())
-                    }
+                    Some(live_stats) => builder.with_live_stats(live_stats.clone()),
                     None => builder,
                 }
             }));

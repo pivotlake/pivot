@@ -3,7 +3,7 @@
 use crate::Identifier;
 use crate::operations::channels::Sender;
 use crate::operations::channels::row_counting::RowCountingSender;
-use crate::stats::{CustomStatSender, LiveStatsSender};
+use crate::stats::{CustomStatSender, DataFlowLiveStats};
 use ahash::HashMap;
 use arrow_array::RecordBatch;
 use crossbeam_deque::Worker;
@@ -43,8 +43,9 @@ pub struct BuildContext {
     cte_senders: HashMap<usize, Vec<Rc<Worker<RecordBatch>>>>,
     /// The index the next operator to be built gets.
     next_operator_idx: Identifier,
-    /// Who receives the query's live stats; `None` when it did not subscribe.
-    live_stats_sender: Option<LiveStatsSender>,
+    /// The live stats of the dataflow being built; `None` when the query did
+    /// not subscribe.
+    live_stats: Option<DataFlowLiveStats>,
     /// The count of rows sent by each operator built so far that sends
     /// record batches, with the operator's index (see
     /// [`count_rows_sent`](Self::count_rows_sent)). Empty for a query without
@@ -64,15 +65,15 @@ pub struct OperatorBuildContext {
     pub dataflow_id: Identifier,
     /// The operator's index in that dataflow, the same on every worker.
     pub operator_idx: Identifier,
-    live_stats_sender: Option<LiveStatsSender>,
+    live_stats: Option<DataFlowLiveStats>,
 }
 
 impl OperatorBuildContext {
     /// The sender this operator reports its custom stats through. For a
     /// query without live stats it sends nothing.
     pub fn create_custom_stat_sender(&self) -> CustomStatSender {
-        match &self.live_stats_sender {
-            Some(sender) => CustomStatSender::new(sender.clone(), self.operator_idx),
+        match &self.live_stats {
+            Some(live_stats) => CustomStatSender::new(live_stats.clone(), self.operator_idx),
             None => CustomStatSender::default(),
         }
     }
@@ -85,16 +86,16 @@ impl BuildContext {
             dataflow_id,
             cte_senders: HashMap::default(),
             next_operator_idx: 0,
-            live_stats_sender: None,
+            live_stats: None,
             rows_sent_counters: Vec::new(),
             plan_node_ids: Vec::new(),
         }
     }
 
-    /// Have the operators this build creates send their custom stats to
-    /// `sender`.
-    pub fn with_live_stats_sender(mut self, sender: LiveStatsSender) -> Self {
-        self.live_stats_sender = Some(sender);
+    /// Have the operators this build creates send their custom stats as
+    /// part of `live_stats`, the live stats of the dataflow being built.
+    pub(crate) fn with_live_stats(mut self, live_stats: DataFlowLiveStats) -> Self {
+        self.live_stats = Some(live_stats);
         self
     }
 
@@ -112,13 +113,13 @@ impl BuildContext {
     ) -> OperatorBuildContext {
         let operator_idx = self.next_operator_idx;
         self.next_operator_idx += 1;
-        if self.live_stats_sender.is_some() {
+        if self.live_stats.is_some() {
             self.plan_node_ids.push(plan_node_id);
         }
         OperatorBuildContext {
             dataflow_id: self.dataflow_id,
             operator_idx,
-            live_stats_sender: self.live_stats_sender.clone(),
+            live_stats: self.live_stats.clone(),
         }
     }
 
@@ -132,7 +133,7 @@ impl BuildContext {
         operator_idx: Identifier,
         sender: Box<dyn Sender<O>>,
     ) -> Box<dyn Sender<O>> {
-        if self.live_stats_sender.is_none() || TypeId::of::<O>() != TypeId::of::<RecordBatch>() {
+        if self.live_stats.is_none() || TypeId::of::<O>() != TypeId::of::<RecordBatch>() {
             return sender;
         }
         let rows_sent = Rc::new(Cell::new(0));

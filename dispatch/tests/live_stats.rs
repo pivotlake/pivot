@@ -98,6 +98,7 @@ fn a_planning_stat_is_sent_the_moment_it_is_reported() {
     assert_eq!(
         live_stats.try_recv().unwrap(),
         LiveStatsMessage::PlanningStat(PlanningStat {
+            plan_node_id: None,
             name: "input_skipped",
             value: serde_json::json!({ "input": 3 }),
         })
@@ -115,10 +116,13 @@ fn the_first_message_describes_the_operators_and_their_inputs() {
         .collect_with_stats()
         .unwrap();
 
-    let first_message = live_stats.try_recv().unwrap();
+    let LiveStatsMessage::OperatorsDescription { operators, .. } = live_stats.try_recv().unwrap()
+    else {
+        panic!("the first message describes the operators");
+    };
     assert_eq!(
-        first_message,
-        LiveStatsMessage::OperatorsDescription(vec![
+        operators,
+        vec![
             OperatorDescription {
                 name: "Forward",
                 inputs: vec![],
@@ -131,7 +135,7 @@ fn the_first_message_describes_the_operators_and_their_inputs() {
                 side_inputs: vec![],
                 plan_node_id: None,
             },
-        ])
+        ]
     );
 }
 
@@ -148,7 +152,8 @@ fn an_operator_is_described_with_the_plan_node_it_was_created_for() {
         .collect()
         .unwrap();
 
-    let LiveStatsMessage::OperatorsDescription(operators) = live_stats.try_recv().unwrap() else {
+    let LiveStatsMessage::OperatorsDescription { operators, .. } = live_stats.try_recv().unwrap()
+    else {
         panic!("the first message describes the operators");
     };
     let operators_and_plan_nodes: Vec<(&str, Option<usize>)> = operators
