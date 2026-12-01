@@ -24,7 +24,7 @@ use crate::expression::{
     AggregateFunc, Arithmetic, ArithmeticOp, Between, BucketGrid, ByteLength, Case, CaseCheck,
     Cast, Compare, Concat, Conjunction, ConjunctionOp, Contains, CountStar, DatePart, DatePartKind,
     DateTrunc, Divide, Error, Expression, FormatBytes, Function, InList, IntervalArithmetic,
-    IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
+    IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, Negate, NormalizedInterval, Not,
     NumericAggregate, Prefix, Ref, RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round,
     Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
     VariantGet, count_epoch_months,
@@ -379,6 +379,9 @@ impl Function {
             // `~~` is the operator's function name, `!~~` the negated form.
             "~~" => Ok(Function::Like(Like::from_handle(func, false)?)),
             "!~~" => Ok(Function::Like(Like::from_handle(func, true)?)),
+            // Unary minus binds to the subtraction operator's name with a
+            // single argument.
+            "-" if func.children()?.len() == 1 => Ok(Function::Negate(Negate::from_handle(func)?)),
             // `date`/`timestamp` ± `INTERVAL` carries an INTERVAL constant operand;
             // plain numeric `+`/`-` does not and stays `Arithmetic`.
             "+" | "-" => match interval_operand_index(func)? {
@@ -568,14 +571,44 @@ impl Arithmetic {
             "*" => ArithmeticOp::Mul,
             _ => return Err(Error::UnsupportedScalarFunction(name)),
         };
-        // Unary forms (e.g. `-x`) bind to the same function names with one
-        // parameter; only the binary forms are supported.
+        // Unary minus binds to the same `-` with one parameter and is routed
+        // to `Negate` before it gets here; unary plus is not supported.
         let params = function_args(func, 2)?;
         Ok(Arithmetic {
             op,
             left: Box::new(Expression::from_handle(params[0])?),
             right: Box::new(Expression::from_handle(params[1])?),
             return_type: type_from_logical(func.return_type()?)?,
+        })
+    }
+}
+
+impl Negate {
+    pub(crate) fn from_handle(func: FunctionHandle<'_>) -> Result<Negate, Error> {
+        let params = function_args(func, 1)?;
+        let input = Expression::from_handle(params[0])?;
+        let return_type = type_from_logical(func.return_type()?)?;
+        // Unary minus also negates unsigned integers (wrapping around their
+        // range) and intervals; only the signed numeric forms are supported.
+        let is_signed_numeric = matches!(
+            return_type,
+            Type::Int8
+                | Type::Int16
+                | Type::Int32
+                | Type::Int64
+                | Type::Int128
+                | Type::Float32
+                | Type::Float64
+                | Type::Decimal { .. }
+        );
+        if !is_signed_numeric {
+            return Err(Error::UnsupportedScalarFunction(format!(
+                "- over {return_type} (only signed integers, floats and decimals can be negated)"
+            )));
+        }
+        Ok(Negate {
+            input: Box::new(input),
+            return_type,
         })
     }
 }

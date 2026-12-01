@@ -3,9 +3,9 @@
 
 use super::{
     Arithmetic, ByteLength, Concat, Contains, DatePart, DateTrunc, Divide, FormatBytes,
-    IntervalArithmetic, Length, Like, Logarithm, NormalizedInterval, Prefix, RegexpFullMatch,
-    RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring, Suffix,
-    TemporalConvert, TimeBucket, VariantGet,
+    IntervalArithmetic, Length, Like, Logarithm, Negate, NormalizedInterval, Prefix,
+    RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring,
+    Suffix, TemporalConvert, TimeBucket, VariantGet,
 };
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
 use crate::expression::Expression;
@@ -65,6 +65,8 @@ pub enum Function {
     /// optimizer leaves alone (several wildcards, or a `_`).
     Like(Like),
     Arithmetic(Arithmetic),
+    /// `-value` — unary minus.
+    Negate(Negate),
     /// `length(string)` — the number of characters in a string.
     Length(Length),
     /// `strlen(string)` — the number of bytes in a string.
@@ -137,6 +139,7 @@ impl Function {
                 visit(&a.left);
                 visit(&a.right);
             }
+            Function::Negate(n) => visit(&n.input),
             Function::Length(l) => visit(&l.input),
             Function::ByteLength(b) => visit(&b.input),
             Function::FormatBytes(b) => visit(&b.input),
@@ -189,6 +192,7 @@ impl Function {
                 visit(&mut a.left);
                 visit(&mut a.right);
             }
+            Function::Negate(n) => visit(&mut n.input),
             Function::Length(l) => visit(&mut l.input),
             Function::ByteLength(b) => visit(&mut b.input),
             Function::FormatBytes(b) => visit(&mut b.input),
@@ -229,6 +233,7 @@ impl Display for Function {
             Function::Suffix(s) => write!(f, "{s}"),
             Function::Like(l) => write!(f, "{l}"),
             Function::Arithmetic(a) => write!(f, "{a}"),
+            Function::Negate(n) => write!(f, "{n}"),
             Function::Length(l) => write!(f, "{l}"),
             Function::ByteLength(b) => write!(f, "{b}"),
             Function::FormatBytes(b) => write!(f, "{b}"),
@@ -292,6 +297,7 @@ impl Function {
             | Function::RegexpFullMatch(_) => Type::Boolean,
             // Arithmetic and the extractors carry DuckDB's bound result type.
             Function::Arithmetic(a) => a.return_type.clone(),
+            Function::Negate(n) => n.return_type.clone(),
             Function::Length(l) => l.return_type.clone(),
             Function::ByteLength(b) => b.return_type.clone(),
             Function::DatePart(d) => d.return_type.clone(),
@@ -337,6 +343,7 @@ impl Function {
             Function::Suffix(s) => s.compile(),
             Function::Like(l) => l.compile(),
             Function::Arithmetic(a) => a.compile(),
+            Function::Negate(n) => n.compile(),
             Function::Length(l) => l.compile(),
             Function::ByteLength(b) => b.compile(),
             Function::FormatBytes(b) => b.compile(),

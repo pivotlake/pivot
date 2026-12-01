@@ -1,11 +1,11 @@
 ---
 title: "Arithmetic"
-description: Add, subtract, multiply, divide, round, take logarithms, and adjust dates and timestamps.
+description: Add, subtract, multiply, divide, negate, round, take logarithms, and adjust dates and timestamps.
 sidebar:
   order: 4
 ---
 
-Pivot supports binary arithmetic, rounding, and logarithms on numeric
+Pivot supports binary arithmetic, negation, rounding, and logarithms on numeric
 expressions, and limited interval arithmetic on dates and timestamps.
 
 | Operator | Result |
@@ -14,6 +14,7 @@ expressions, and limited interval arithmetic on dates and timestamps.
 | [Subtraction](#subtraction) | Difference between two values. |
 | [Multiplication](#multiplication) | Product of two values. |
 | [Division](#division) | Floating-point quotient. |
+| [Negation](#negation) | A value with its sign flipped. |
 
 | Function | Result |
 | --- | --- |
@@ -73,6 +74,29 @@ other numeric pairs use `DOUBLE`.
 SELECT range / 2 AS result FROM range(5, 6);
 -- result: 2.5
 ```
+
+## Negation
+
+```sql
+-value
+```
+
+Flips the sign of a signed integer, `REAL`, `DOUBLE`, or `DECIMAL` value. The
+result keeps the type of `value`, and a `NULL` stays `NULL`.
+
+```sql
+SELECT -range AS result FROM range(3, 4);
+-- result: -3
+```
+
+Negation has these edge cases:
+
+- The smallest value of a `TINYINT`, `SMALLINT`, `INTEGER`, or `BIGINT` has no
+  positive counterpart and negates to itself: `-x` over a `TINYINT` holding
+  -128 is -128. Negating the smallest `HUGEINT` fails the query.
+- Negating a `REAL` or `DOUBLE` zero returns negative zero, and NaN stays NaN.
+- Unsigned integers and `INTERVAL` values cannot be negated. A negated
+  constant, such as `-INTERVAL '1 hour'`, is still accepted.
 
 ## floor
 
