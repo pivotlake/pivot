@@ -67,6 +67,8 @@ pub use streamed::{ChannelInputFull, ChannelInputSender, ChannelSourceFactory};
 pub mod nullary;
 pub use nullary::*;
 
+pub(crate) mod timed_operator;
+
 pub mod unary;
 pub use unary::*;
 

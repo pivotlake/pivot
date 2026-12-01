@@ -23,8 +23,11 @@ use crate::Identifier;
 use crate::graph::Graph;
 use crate::io::{FsWriteRequest, HttpUploadRequest, IORequester, OperatorIO, ReadResponse};
 use crate::memory::{DataflowEvict, Evict, SpillDirectory, Spiller, memory_ctx};
+use crate::operations::timed_operator::TimedOperator;
 use crate::operations::{FinishStatus, Operator};
-use crate::stats::{CpuAndIoCounters, LiveStatsSubscription, OperatorDescription, StatsCollector};
+use crate::stats::{
+    CpuAndIoCounters, LiveStatsSubscription, OperatorCpuTimes, OperatorDescription, StatsCollector,
+};
 use crate::waker::waker_set;
 use crate::worker::WORKER_IDX;
 use ahash::HashMap;
@@ -242,10 +245,7 @@ impl OperatorGraph {
 
     /// Advance finishing from every root. A pending node blocks only what is
     /// downstream of it, not sibling roots.
-    ///
-    /// An operator that finished, or is still emitting its final output, did
-    /// work in this pass, so the time it took is billed to it in `stats`.
-    fn try_finish(&mut self, stats: &mut StatsCollector) -> Result<FinishStatus> {
+    fn try_finish(&mut self) -> Result<FinishStatus> {
         let mut working = false;
 
         let mut stack: Vec<usize> = self.graph.roots().to_vec();
@@ -269,14 +269,8 @@ impl OperatorGraph {
                     // Retiring the node drops the operator, and with it the
                     // sender it holds, so a stage that watches the other end
                     // of that channel learns the stage is over.
-                    FinishStatus::Done => {
-                        self.drop_operator(idx);
-                        stats.bill_cpu_lap_to_operator(idx);
-                    }
-                    FinishStatus::Working => {
-                        stats.bill_cpu_lap_to_operator(idx);
-                        working = true;
-                    }
+                    FinishStatus::Done => self.drop_operator(idx),
+                    FinishStatus::Working => working = true,
                     FinishStatus::Pending => {}
                 }
             }
@@ -521,6 +515,10 @@ impl DataFlow {
     /// that sends record batches, the count of rows it sent, which its
     /// sender keeps up to date. Called once, right after the dataflow is
     /// built, while every operator is still in the graph to be described.
+    ///
+    /// Every operator is wrapped here in a [`TimedOperator`], which measures
+    /// the CPU time of the work the operator does. A dataflow without
+    /// live stats never gets here and runs its operators unwrapped.
     pub(crate) fn with_live_stats(
         mut self,
         subscription: LiveStatsSubscription,
@@ -549,8 +547,25 @@ impl DataFlow {
                 plan_node_id: plan_node_ids[idx],
             })
             .collect();
-        self.stats
-            .enable_live_stats(subscription, operators_sent, operators, rows_sent_counters);
+        let operator_count = self.graph.nodes().len();
+        let operator_cpu_times = Rc::new(OperatorCpuTimes::new(operator_count));
+        for operator_idx in 0..operator_count {
+            let node = self.graph.node_mut(operator_idx);
+            node.operator = node.operator.take().map(|operator| {
+                Box::new(TimedOperator::new(
+                    operator,
+                    operator_idx,
+                    operator_cpu_times.clone(),
+                )) as Box<dyn Operator>
+            });
+        }
+        self.stats.enable_live_stats(
+            subscription,
+            operators_sent,
+            operators,
+            rows_sent_counters,
+            operator_cpu_times,
+        );
         self
     }
 
@@ -606,12 +621,14 @@ impl DataFlow {
     fn try_run_or<R>(&mut self, default: R, f: impl FnOnce(&mut Self) -> Result<R>) -> R {
         // Every operator step funnels through here, so it's the one place that
         // can see the dataflow's CPU work (the worker only sees opaque method
-        // calls). The step is timed as one lap: `f` bills the part an operator
-        // worked for to that operator, and what is left when the step ends
-        // goes to the dataflow. No clock is read when stats are off.
-        self.stats.start_cpu_lap();
+        // calls). The step is timed as a whole: with live stats the
+        // `TimedOperator` wrapper of each operator that works in it attributes
+        // its part to that operator, and what is left when the step ends is
+        // the dataflow's unattributed time. No clock is read when stats are
+        // off.
+        self.stats.start_cpu_timing();
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| f(self)));
-        self.stats.finish_cpu_lap();
+        self.stats.finish_cpu_timing();
         match outcome {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
@@ -641,7 +658,7 @@ impl DataFlow {
     /// An operator that reports [`FinishStatus::Done`] is dropped there and then,
     /// so subsequent passes step over its node.
     pub fn maybe_finish(&mut self) -> FinishStatus {
-        self.try_run_or(FinishStatus::Pending, |d| d.graph.try_finish(&mut d.stats))
+        self.try_run_or(FinishStatus::Pending, |d| d.graph.try_finish())
     }
 
     /// Honour any pending upstream-cancellation request: for each operator that
@@ -685,7 +702,6 @@ impl DataFlow {
                 let mut io =
                     OperatorIO::new(requester, data_flow_id, node.id, stats, next_request_id);
                 operator.process_read_response(&mut io, response)?;
-                d.stats.bill_cpu_lap_to_operator(node_id);
             }
             Ok(())
         });
@@ -699,7 +715,6 @@ impl DataFlow {
             let node = d.graph.node_mut(node_id);
             if let Some(operator) = node.operator.as_deref_mut() {
                 operator.process_fs_write_response(request)?;
-                d.stats.bill_cpu_lap_to_operator(node_id);
             }
             Ok(())
         });
@@ -716,7 +731,6 @@ impl DataFlow {
             let node = d.graph.node_mut(node_id);
             if let Some(operator) = node.operator.as_deref_mut() {
                 operator.process_http_upload_response(request)?;
-                d.stats.bill_cpu_lap_to_operator(node_id);
             }
             Ok(())
         });
@@ -727,25 +741,19 @@ impl DataFlow {
     pub fn run_ready_cpu_work(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
         self.try_run_or(WorkStatus::Ran, |d| {
             let mut io = OperatorIO::new(requester, d.id, 0, &mut d.stats, &mut d.next_request_id);
-            let mut operator_that_ran = None;
-            let _: ControlFlow<()> = d.graph.traverse_backwards(|node_id, operator| {
-                io.set_operator_idx(node_id);
-                let status = operator.run_cpu_work(&mut io)?;
-                match status {
-                    WorkStatus::Pending => Ok(ControlFlow::Continue(())),
-                    WorkStatus::Ran => {
-                        operator_that_ran = Some(node_id);
-                        Ok(ControlFlow::Break(()))
+            d.graph
+                .traverse_backwards(|node_id, operator| {
+                    io.set_operator_idx(node_id);
+                    let status = operator.run_cpu_work(&mut io)?;
+                    match status {
+                        WorkStatus::Pending => Ok(ControlFlow::Continue(())),
+                        WorkStatus::Ran => Ok(ControlFlow::Break(())),
                     }
-                }
-            })?;
-            Ok(match operator_that_ran {
-                None => WorkStatus::Pending,
-                Some(node_id) => {
-                    d.stats.bill_cpu_lap_to_operator(node_id);
-                    WorkStatus::Ran
-                }
-            })
+                })
+                .map(|c| match c {
+                    ControlFlow::Continue(_) => WorkStatus::Pending,
+                    ControlFlow::Break(_) => WorkStatus::Ran,
+                })
         })
     }
 
@@ -779,7 +787,6 @@ impl DataFlow {
                     spiller.buffers_spilled()
                 };
                 buffers_spilled += spilled_by_operator;
-                d.stats.bill_cpu_lap_to_operator(node_id);
                 Ok(if buffers_spilled >= count {
                     ControlFlow::Break(())
                 } else {
@@ -811,28 +818,22 @@ impl DataFlow {
                     &mut d.stats,
                     &mut d.next_request_id,
                 );
-                let mut operator_issued_reads = false;
-                let budget_has_room = loop {
+                loop {
                     // Asked on its own line: the requester must not stay
                     // borrowed while the operator borrows it to issue a read.
                     let has_room = requester.borrow().has_any_read_ahead_room();
                     if !has_room {
-                        break false;
+                        return Ok(dataflow_status);
                     }
                     let node_status = d.graph.node_mut(node_id).run(&mut |_, operator| {
                         Ok(ControlFlow::Break(operator.saturate_available_io(&mut io)?))
                     })?;
                     match node_status {
-                        Some(ControlFlow::Break(WorkStatus::Ran)) => operator_issued_reads = true,
-                        _ => break true,
+                        Some(ControlFlow::Break(WorkStatus::Ran)) => {
+                            dataflow_status = WorkStatus::Ran;
+                        }
+                        _ => break,
                     }
-                };
-                if operator_issued_reads {
-                    d.stats.bill_cpu_lap_to_operator(node_id);
-                    dataflow_status = WorkStatus::Ran;
-                }
-                if !budget_has_room {
-                    return Ok(dataflow_status);
                 }
             }
             Ok(dataflow_status)
@@ -844,25 +845,19 @@ impl DataFlow {
     pub fn try_stealing_work(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
         self.try_run_or(WorkStatus::Ran, |d| {
             let mut io = OperatorIO::new(requester, d.id, 0, &mut d.stats, &mut d.next_request_id);
-            let mut operator_that_stole = None;
-            let _: ControlFlow<()> = d.graph.traverse_forwards(|node_id, operator| {
-                io.set_operator_idx(node_id);
-                let status = operator.try_steal_work(&mut io)?;
-                match status {
-                    WorkStatus::Pending => Ok(ControlFlow::Continue(())),
-                    WorkStatus::Ran => {
-                        operator_that_stole = Some(node_id);
-                        Ok(ControlFlow::Break(()))
+            d.graph
+                .traverse_forwards(|node_id, operator| {
+                    io.set_operator_idx(node_id);
+                    let status = operator.try_steal_work(&mut io)?;
+                    match status {
+                        WorkStatus::Pending => Ok(ControlFlow::Continue(())),
+                        WorkStatus::Ran => Ok(ControlFlow::Break(())),
                     }
-                }
-            })?;
-            Ok(match operator_that_stole {
-                None => WorkStatus::Pending,
-                Some(node_id) => {
-                    d.stats.bill_cpu_lap_to_operator(node_id);
-                    WorkStatus::Ran
-                }
-            })
+                })
+                .map(|c| match c {
+                    ControlFlow::Continue(_) => WorkStatus::Pending,
+                    ControlFlow::Break(_) => WorkStatus::Ran,
+                })
         })
     }
 }
@@ -1234,10 +1229,7 @@ mod tests {
         let mut graph =
             OperatorGraph::from_edges(0, false, operators, Vec::new(), HashMap::default());
 
-        assert_eq!(
-            graph.try_finish(&mut StatsCollector::disabled()).unwrap(),
-            FinishStatus::Done
-        );
+        assert_eq!(graph.try_finish().unwrap(), FinishStatus::Done);
 
         assert!(dropped.load(Ordering::Acquire));
     }
@@ -1251,10 +1243,7 @@ mod tests {
         let mut graph =
             OperatorGraph::from_edges(0, false, operators, Vec::new(), HashMap::default());
 
-        assert_eq!(
-            graph.try_finish(&mut StatsCollector::disabled()).unwrap(),
-            FinishStatus::Pending
-        );
+        assert_eq!(graph.try_finish().unwrap(), FinishStatus::Pending);
         assert!(!graph.graph.node(0).is_finished());
         assert!(graph.graph.node(1).is_finished());
     }
@@ -1305,20 +1294,11 @@ mod tests {
             vec![Box::new(FinishOperator::new(FinishStatus::Done))];
         let mut graph = OperatorGraph::from_edges(0, false, operators, Vec::new(), gates);
 
-        assert_eq!(
-            graph.try_finish(&mut StatsCollector::disabled()).unwrap(),
-            FinishStatus::Pending
-        );
+        assert_eq!(graph.try_finish().unwrap(), FinishStatus::Pending);
         first.store(true, Ordering::Release);
-        assert_eq!(
-            graph.try_finish(&mut StatsCollector::disabled()).unwrap(),
-            FinishStatus::Pending
-        );
+        assert_eq!(graph.try_finish().unwrap(), FinishStatus::Pending);
         second.store(true, Ordering::Release);
-        assert_eq!(
-            graph.try_finish(&mut StatsCollector::disabled()).unwrap(),
-            FinishStatus::Done
-        );
+        assert_eq!(graph.try_finish().unwrap(), FinishStatus::Done);
     }
 
     #[test]
