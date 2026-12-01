@@ -213,4 +213,17 @@ pub trait Operator {
     fn spill(&mut self, _spiller: &mut Spiller, _count: usize) -> Result<()> {
         Ok(())
     }
+
+    /// Give up this operator's work because nothing downstream reads its
+    /// output any more, releasing what it held.
+    ///
+    /// An operator with an input channel returns an operator that keeps the
+    /// receiving end and discards what arrives. The same stage on another
+    /// worker may not have been abandoned yet and may still send to this
+    /// worker, and a send to a receiver that is gone fails the query. The
+    /// returned operator finishes like any other, once no worker can send to
+    /// it. An operator with no input, the default, leaves nothing behind.
+    fn abandon(self: Box<Self>) -> Option<Box<dyn Operator>> {
+        None
+    }
 }

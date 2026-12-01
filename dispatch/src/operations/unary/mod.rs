@@ -307,7 +307,9 @@ impl<I, O, U: Unary<I, O>, R: Receiver<I>> UnaryOperator<I, O, U, R> {
     }
 }
 
-impl<I, O, U: Unary<I, O>, IN: Receiver<I>> Operator for UnaryOperator<I, O, U, IN> {
+impl<I: 'static, O, U: Unary<I, O>, IN: Receiver<I> + 'static> Operator
+    for UnaryOperator<I, O, U, IN>
+{
     fn name(&self) -> &'static str {
         self.unary.name()
     }
@@ -438,6 +440,79 @@ impl<I, O, U: Unary<I, O>, IN: Receiver<I>> Operator for UnaryOperator<I, O, U, 
     fn spill(&mut self, spiller: &mut Spiller, count: usize) -> super::Result<()> {
         Ok(self.unary.spill(spiller, count)?)
     }
+
+    fn abandon(self: Box<Self>) -> Option<Box<dyn Operator>> {
+        Some(Box::new(DiscardedInput {
+            receiver: self.receiver,
+            notified_finished: self.notified_finished,
+            siblings_left: self.siblings_left,
+            _phantom: PhantomData,
+        }))
+    }
+}
+
+/// What an abandoned [`UnaryOperator`] leaves behind: the receiving end of its
+/// input channel, which discards whatever arrives.
+///
+/// The same stage on another worker may not have been abandoned yet, and what
+/// it sends to this worker must still have somewhere to go. This takes part in
+/// the same `siblings_left` countdown as the operator it replaces, so it
+/// finishes once the stage feeding it has finished on every worker, and only
+/// then is the receiver dropped.
+struct DiscardedInput<I, R: Receiver<I>> {
+    receiver: R,
+    notified_finished: bool,
+    siblings_left: Arc<AtomicUsize>,
+    _phantom: PhantomData<I>,
+}
+
+impl<I: 'static, R: Receiver<I> + 'static> Operator for DiscardedInput<I, R> {
+    /// Discarding is not work the worker has to come back for, so this never
+    /// reports [`WorkStatus::Ran`].
+    fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> super::Result<WorkStatus> {
+        while self.receiver.try_recv().is_some() {}
+        Ok(WorkStatus::Pending)
+    }
+
+    /// A read the abandoned operator asked for may complete after it is gone.
+    fn process_read_response(
+        &mut self,
+        _io: &mut OperatorIO,
+        _response: ReadResponse,
+    ) -> super::Result<()> {
+        Ok(())
+    }
+
+    /// A write the abandoned operator asked for may complete after it is gone.
+    fn process_fs_write_response(&mut self, _request: FsWriteRequest) -> super::Result<()> {
+        Ok(())
+    }
+
+    /// An upload the abandoned operator asked for may complete after it is
+    /// gone.
+    fn process_http_upload_response(&mut self, _request: HttpUploadRequest) -> super::Result<()> {
+        Ok(())
+    }
+
+    fn try_finish(&mut self) -> super::Result<FinishStatus> {
+        // The dataflow asks only once the stage feeding this one has finished
+        // on this worker, so this worker sends nothing more to the stage.
+        if !self.notified_finished {
+            self.notified_finished = true;
+            if self.siblings_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                waker_set().notify_all();
+            }
+        }
+        // While a sibling is left, its worker may still send here.
+        if self.siblings_left.load(Ordering::Acquire) != 0 {
+            return Ok(FinishStatus::Pending);
+        }
+        Ok(FinishStatus::Done)
+    }
+
+    fn abandon(self: Box<Self>) -> Option<Box<dyn Operator>> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]
@@ -465,6 +540,20 @@ mod tests {
         fn run(&mut self, _: &mut dyn Sender<()>, _: &mut OperatorIO) -> Result<WorkStatus> {
             self.steps += 1;
             Ok(WorkStatus::Ran)
+        }
+    }
+
+    /// A transform that takes input and keeps nothing of it.
+    struct Discarder;
+
+    impl Unary<Arc<()>, ()> for Discarder {
+        fn consume(
+            &mut self,
+            _: Arc<()>,
+            _: &mut dyn Sender<()>,
+            _: &mut OperatorIO,
+        ) -> Result<()> {
+            Ok(())
         }
     }
 
@@ -511,6 +600,50 @@ mod tests {
         assert!(matches!(status, WorkStatus::Ran));
         assert_eq!(operator.unary.reads_issued, 1);
         assert!(!operator.receiver.is_empty());
+    }
+
+    /// The same stage on a worker that has not abandoned it yet can still send
+    /// to an abandoned operator, and what it sends is thrown away.
+    #[test]
+    fn an_abandoned_operator_discards_what_it_is_sent() {
+        let (mut input, receiver) = mpsc_channel::<Arc<()>>();
+        let operator: Box<dyn Operator> = Box::new(UnaryOperator::new(
+            Discarder,
+            receiver,
+            Box::new(CollectSender::<()>::new()),
+            Arc::new(AtomicUsize::new(1)),
+        ));
+        let mut test_io = TestOperatorIO::default();
+        let sent = Arc::new(());
+
+        let mut abandoned = operator.abandon().unwrap();
+        input.send(sent.clone()).unwrap();
+        let status = abandoned.run_cpu_work(&mut test_io.io()).unwrap();
+
+        assert_eq!(Arc::strong_count(&sent), 1);
+        assert!(matches!(status, WorkStatus::Pending));
+    }
+
+    /// An abandoned operator stays, receiver and all, while the stage on
+    /// another worker has yet to finish.
+    #[test]
+    fn an_abandoned_operator_finishes_only_after_its_siblings() {
+        let (_input, receiver) = mpsc_channel::<()>();
+        let siblings_left = Arc::new(AtomicUsize::new(2));
+        let operator: Box<dyn Operator> = Box::new(UnaryOperator::new(
+            Reader { reads_issued: 0 },
+            receiver,
+            Box::new(CollectSender::<()>::new()),
+            siblings_left.clone(),
+        ));
+
+        let mut abandoned = operator.abandon().unwrap();
+        let with_a_sibling_left = abandoned.try_finish().unwrap();
+        siblings_left.fetch_sub(1, Ordering::AcqRel);
+        let with_none_left = abandoned.try_finish().unwrap();
+
+        assert!(matches!(with_a_sibling_left, FinishStatus::Pending));
+        assert!(matches!(with_none_left, FinishStatus::Done));
     }
 
     /// A transform that is not ready for input still gets its turn through

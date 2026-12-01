@@ -43,8 +43,9 @@ use tracing::{debug, error, info, warn};
 /// in the parent `DataFlow` as index lists.
 struct OperatorNode {
     id: Identifier,
-    /// The node's operator, or `None` once it has finished (or been abandoned).
-    /// Dropping it at that moment frees what it held right away: the batches
+    /// The node's operator, or `None` once it has finished. An abandoned node
+    /// with an input holds what its operator left behind to discard that input
+    /// (see [`Operator::abandon`]) until that finishes too. Dropping it at that moment frees what it held right away: the batches
     /// buffered in its channels, its hash tables, and the downstream sender it
     /// owns. Releasing that sender is also how a stage's completion becomes
     /// observable to whoever holds the other end.
@@ -190,6 +191,20 @@ impl OperatorGraph {
         }
     }
 
+    /// Have a node give up its work. A node with an input keeps receiving and
+    /// discards what arrives, and retires through [`try_finish`](Self::try_finish)
+    /// once no worker can send to it. A node with no input retires now.
+    fn abandon_operator(&mut self, idx: Identifier) {
+        let node = self.graph.node_mut(idx);
+        // What a gate holds back is the node's work, and none is left. The
+        // stage that would have opened the gate may be abandoned as well.
+        node.gates.clear();
+        node.operator = node.operator.take().and_then(Operator::abandon);
+        if node.is_finished() {
+            self.drop_operator(idx);
+        }
+    }
+
     fn nodes(&self) -> &[OperatorNode] {
         self.graph.nodes()
     }
@@ -319,7 +334,7 @@ impl OperatorGraph {
                 // that had not finished.
                 continue;
             }
-            self.drop_operator(idx);
+            self.abandon_operator(idx);
             done[idx] = true;
             stack.extend(self.graph.back_edges(idx).iter().copied());
         }
