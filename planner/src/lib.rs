@@ -140,6 +140,7 @@ mod build;
 pub mod catalog;
 pub mod compile;
 pub mod dynamic_filter;
+mod explain_analyze;
 pub mod expression;
 pub mod operator;
 pub mod plan;
@@ -148,6 +149,7 @@ mod test_support;
 pub mod types;
 use std::sync::Arc;
 
+pub use explain_analyze::ExplainedStatementLiveStats;
 pub use operator::{
     Compact, CopyChunk, CopyFormat, CopyFromStdin, CreateUser, FrameDecoder, Operator, SetVariable,
     TableFunction, TableFunctionSignature,

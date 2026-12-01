@@ -165,6 +165,85 @@ async fn a_group_by_is_described_by_its_own_name(#[future] conn: Conn) {
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn explain_analyze_returns_the_plan_with_the_rows_each_node_produced(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE explain_analyzed (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO explain_analyzed VALUES (1), (2), (2)")
+        .await
+        .unwrap();
+
+    let analyzed_plan: Vec<String> = select_rows(
+        &conn,
+        "EXPLAIN ANALYZE SELECT id, count(*) FROM explain_analyzed GROUP BY id",
+    )
+    .await
+    .into_iter()
+    .map(|row| row[0].clone().unwrap())
+    .collect();
+
+    let find_line = |start: &str| {
+        analyzed_plan
+            .iter()
+            .find(|line| line.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("no line starts with {start}: {analyzed_plan:#?}"))
+    };
+    assert!(
+        find_line("Input(").contains("(rows=3 cpu="),
+        "{analyzed_plan:#?}"
+    );
+    assert!(
+        find_line("Aggregate(").contains("(rows=2 cpu="),
+        "{analyzed_plan:#?}"
+    );
+    assert!(
+        find_line("files in table: 1, files selected: 1")
+            .contains("row groups in selected files: 1"),
+        "{analyzed_plan:#?}"
+    );
+    assert!(
+        find_line("Execution Time:").ends_with(" ms"),
+        "{analyzed_plan:#?}"
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_analyze_shows_how_many_of_a_tables_files_a_filtered_scan_selected(
+    #[future] conn: Conn,
+) {
+    conn.simple_query("CREATE TABLE explain_analyzed_files (id BIGINT)")
+        .await
+        .unwrap();
+    for inserted_ids in ["(1), (2)", "(101), (102)", "(201), (202)"] {
+        conn.simple_query(&format!(
+            "INSERT INTO explain_analyzed_files VALUES {inserted_ids}"
+        ))
+        .await
+        .unwrap();
+    }
+
+    let analyzed_plan: Vec<String> = select_rows(
+        &conn,
+        "EXPLAIN ANALYZE SELECT id FROM explain_analyzed_files WHERE id > 200",
+    )
+    .await
+    .into_iter()
+    .map(|row| row[0].clone().unwrap())
+    .collect();
+
+    assert!(
+        analyzed_plan.iter().any(|line| line
+            .trim_start()
+            .starts_with("files in table: 3, files selected: 1")),
+        "{analyzed_plan:#?}"
+    );
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_operators_plan_node_is_the_line_of_explain_it_was_created_for(#[future] conn: Conn) {
     conn.simple_query("CREATE TABLE live_stats_plan_nodes (id BIGINT)")
         .await
