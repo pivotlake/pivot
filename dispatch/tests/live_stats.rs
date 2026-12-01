@@ -188,6 +188,27 @@ fn every_worker_ends_with_a_message_holding_each_operators_counters() {
 }
 
 #[test]
+fn the_dataflows_total_cpu_includes_what_live_stats_attributed_to_each_operator() {
+    let dispatch = dispatch(WORKER_COUNT);
+    let (subscribed, live_stats) = subscribe_to_live_stats(&dispatch);
+
+    let (_, totals) = values_input(&subscribed, 0..1000i64)
+        .map_each(|x| Ok(x * 2))
+        .execute_with_stats()
+        .collect_with_stats()
+        .unwrap();
+
+    let cpu_attributed_to_operators: Duration = take_statistics(&live_stats)
+        .into_iter()
+        .filter(|worker| worker.finished)
+        .flat_map(|worker| worker.operators)
+        .map(|operator| operator.cpu_and_io.cpu)
+        .sum();
+    assert!(cpu_attributed_to_operators > Duration::ZERO);
+    assert!(totals.cpu >= cpu_attributed_to_operators);
+}
+
+#[test]
 fn a_custom_stat_arrives_with_the_operator_and_worker_that_reported_it() {
     let dispatch = dispatch(WORKER_COUNT);
     let (subscribed, live_stats) = subscribe_to_live_stats(&dispatch);
