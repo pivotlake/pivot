@@ -19,6 +19,11 @@
 //! * `i64_presorted` - the same shape with globally ascending keys. Batches
 //!   arrive already ordered and extend runs untouched; this is the ordered
 //!   input fast path and the cost floor of re-emitting the input.
+//! * `i64_reversed_runs` - the same shape, sorted descending, with keys that
+//!   ascend within each input batch from a start of the batch's own. Every
+//!   batch is a long run in the reverse of the order asked for, and no two
+//!   batches continue each other, so the rows a worker sorts together are
+//!   several reversed runs and not one reversed list.
 //! * `i64_wide_payload` - the `i64` key with four `i64` payload columns and a
 //!   ~32 B string payload column. Compare cost matches `i64_random`, but each
 //!   reordered row drags ~88 B through the gather, so take/scatter dominates.
@@ -465,6 +470,28 @@ fn bench_order_by_large(c: &mut Criterion, d: &DataFlowDispatcher) {
             })
         },
         vec![OrderBy::new(0, false, false)],
+    );
+
+    register(
+        &mut group,
+        d,
+        "i64_reversed_runs",
+        move || {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let mut rng = Rng::new(12);
+            generate_until(target, &schema, |n| {
+                // A quarter of the range leaves room for the batch to ascend.
+                let mut next_key = (rng.next_u64() >> 2) as i64;
+                vec![
+                    generate_i64_ascending(&mut next_key, n),
+                    generate_i64_random(&mut rng, n),
+                ]
+            })
+        },
+        vec![OrderBy::new(0, true, false)],
     );
 
     register(
