@@ -103,17 +103,17 @@ fn explain_wraps_the_explained_plan(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
-fn explain_analyze_is_rejected(mut testing_planner: TestingPlanner) {
-    let error = testing_planner
+fn explain_analyze_wraps_the_explained_plan_as_one_to_run(mut testing_planner: TestingPlanner) {
+    let plan = testing_planner
         .plan("EXPLAIN ANALYZE SELECT a, b FROM example_table")
-        .unwrap_err();
+        .unwrap();
 
-    assert!(
-        error
-            .to_string()
-            .contains("EXPLAIN ANALYZE is not supported"),
-        "{error}"
-    );
+    assert!(plan.is_explain_analyze());
+    assert_snapshot!(plan.to_string(), @"
+    Explain
+      Projection(a:Int32, b:Int32)
+        Input([a:Int32, b:Int32])
+    ");
 }
 
 #[rstest]

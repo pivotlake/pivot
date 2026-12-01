@@ -354,8 +354,8 @@ pub enum Operator<'plan> {
     ChunkGet(ChunkGet<'plan>),
     /// The single-row source under a `FROM`-less `SELECT`.
     DummyScan,
-    /// `EXPLAIN [ANALYZE] <query>`; the consumer checks
-    /// [`Explain::is_analyze`] and supports only plain `EXPLAIN`.
+    /// `EXPLAIN [ANALYZE] <query>`; [`Explain::is_analyze`] tells the two
+    /// apart.
     Explain(Explain<'plan>),
     /// Any operator type the consumer doesn't handle.
     Unsupported,

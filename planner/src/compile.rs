@@ -176,6 +176,8 @@ pub enum Error {
     Insert(#[source] crate::catalog::Error),
     #[error("SET/RESET is a session command, not a compilable query")]
     SetVariableNotCompilable,
+    #[error("EXPLAIN ANALYZE runs its statement before it has a result to compile")]
+    ExplainAnalyzeNotCompilable,
     #[error("COMPACT runs as its own statement and cannot be part of a query")]
     CompactNotCompilable,
     #[error("VACUUM runs as its own statement and cannot be part of a query")]
@@ -218,7 +220,8 @@ impl Plan {
         // verifies that every recorded table revision matches this transaction.
         let mut slots = RuntimeFilterSlots::default();
         let compiled = self.root.compile(dispatcher, transaction, &mut slots, 0)?;
-        Ok(stamp_output_names(compiled, &self.output_names))
+        // What the caller adds to take the result belongs to no plan node.
+        Ok(stamp_output_names(compiled, &self.output_names).for_plan_node(None))
     }
 }
 
@@ -232,7 +235,10 @@ impl Plan {
 /// operator that appends trailing bookkeeping columns) keeps its extra fields;
 /// a narrower one than DuckDB reported is left untouched rather than risk
 /// mislabeling.
-fn stamp_output_names(spec: RecordBatchOperatorSpec, names: &[String]) -> RecordBatchOperatorSpec {
+pub(crate) fn stamp_output_names(
+    spec: RecordBatchOperatorSpec,
+    names: &[String],
+) -> RecordBatchOperatorSpec {
     if names.is_empty() {
         return spec;
     }
@@ -317,7 +323,12 @@ impl PlanNode {
         // EXPLAIN renders its (already-optimized) child plan as text and emits
         // that. The child is formatted here, not compiled, so the explained
         // query never runs. This must happen before the input-compile loop below.
+        // EXPLAIN ANALYZE has to run the query first, which whoever executes
+        // the plan does before any of it is compiled this way.
         if let crate::Operator::Explain(explain) = &self.operator {
+            if explain.analyze {
+                return Err(Error::ExplainAnalyzeNotCompilable);
+            }
             let plan_text = self
                 .inputs
                 .first()

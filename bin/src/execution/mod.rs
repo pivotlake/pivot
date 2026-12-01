@@ -12,8 +12,8 @@ mod dataflow;
 mod planning;
 mod types;
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 
@@ -232,6 +232,12 @@ impl Executor {
             });
         }
 
+        if plan.is_explain_analyze() {
+            return self
+                .execute_explain_analyze(plan, plan_time, options, transaction, convert)
+                .await;
+        }
+
         let statement_kind = StatementKind::from_plan(&plan);
         let columns = result_columns(&plan)?;
         let dispatcher = self.dispatcher.clone();
@@ -290,6 +296,91 @@ impl Executor {
         };
         Ok(Execution {
             output,
+            stats: ExecutionStats {
+                plan: plan_time,
+                compile: compile_time,
+                execute: execute_time,
+                flow,
+            },
+        })
+    }
+
+    /// Execute an `EXPLAIN ANALYZE`: run the statement it explains to its
+    /// end, throwing its rows away, and return the statement's plan with
+    /// what each node of it did as the result (see
+    /// [`planner::Plan::render_explain_analyze`]).
+    ///
+    /// What each node did is read from the statement's live stats, which a
+    /// subscription of this function's own adds up as they arrive, keeping
+    /// no message. A subscription in `options` receives nothing about the
+    /// statement. The returned stats are those of the explained statement.
+    async fn execute_explain_analyze<T, F>(
+        &self,
+        plan: Arc<planner::Plan>,
+        plan_time: Duration,
+        options: ExecuteOptions,
+        transaction: Arc<dyn planner::catalog::CatalogTransaction>,
+        convert: F,
+    ) -> Result<Execution<T>>
+    where
+        T: Send + 'static,
+        F: dispatch::OutputConvert<T>,
+    {
+        let columns = result_columns(&plan)?;
+        let live_stats = Arc::new(Mutex::new(planner::ExplainedStatementLiveStats::default()));
+        let live_stats_of_workers = live_stats.clone();
+        let dispatcher = self
+            .dispatcher
+            .clone()
+            .with_live_stats(dispatch::LiveStatsSubscription {
+                // Only each worker's last message is read, and a worker sends
+                // that one whatever the interval is.
+                interval: Duration::MAX,
+                sender: Arc::new(move |message: dispatch::LiveStatsMessage| {
+                    live_stats_of_workers
+                        .lock()
+                        .unwrap()
+                        .record_message(message);
+                }),
+            });
+        #[cfg(feature = "perf")]
+        let dispatcher = dispatcher.with_profiling(options.profile);
+        #[cfg(not(feature = "perf"))]
+        let _ = options;
+
+        let started = Instant::now();
+        let explained_plan = plan.clone();
+        let handle = tokio::task::spawn_blocking(move || -> Result<StatementHandle<()>> {
+            let spec =
+                explained_plan.compile_explained_statement(&dispatcher, transaction.as_ref())?;
+            Ok(StatementHandle::Batches(
+                spec.execute_with_stats(|_batch: &RecordBatch| Ok(())),
+            ))
+        })
+        .await
+        .map_err(Error::PlannerPanic)??;
+        let compile_time = started.elapsed();
+        // Every worker has sent its last message by the time this returns.
+        let (_, flow, execute_time) = collect_handle(handle).await?;
+
+        let rendered_plan = plan.render_explain_analyze(
+            &live_stats.lock().unwrap(),
+            plan_time,
+            compile_time + execute_time,
+        );
+        let result_dispatcher = self.dispatcher.clone();
+        let handle = tokio::task::spawn_blocking(move || -> Result<StatementHandle<T>> {
+            let spec = plan.compile_explain_analyze_result(&result_dispatcher, rendered_plan)?;
+            Ok(StatementHandle::Batches(spec.execute(convert)))
+        })
+        .await
+        .map_err(Error::PlannerPanic)??;
+        let (results, _, _) = collect_handle(handle).await?;
+        let StatementResults::Batches(batches) = results else {
+            unreachable!("the rendered plan is returned as rows");
+        };
+        Ok(Execution {
+            output: StatementOutput::Rows { columns, batches },
             stats: ExecutionStats {
                 plan: plan_time,
                 compile: compile_time,

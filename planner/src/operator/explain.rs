@@ -7,6 +7,11 @@
 //! plan tree and emits it, so the explained query never runs. The single output
 //! column is named `QUERY PLAN`, matching PostgreSQL's `EXPLAIN`, with one row
 //! per plan line.
+//!
+//! `EXPLAIN ANALYZE <query>` does run the query, and the text it emits
+//! holds what each node of the plan did. Running it is up to whoever
+//! executes the plan (see the `explain_analyze` module); this operator only
+//! emits the text they rendered.
 
 use crate::compile::Error;
 use arrow_array::{RecordBatch, StringArray};
@@ -24,11 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const PLAN_COLUMN: &str = "QUERY PLAN";
 
 /// Emits a planned query's operator tree as text (the `EXPLAIN <query>`
-/// statement). Carries no payload: the plan it explains is its child input,
-/// which `compile` formats rather than lowers, so the explained
-/// query never runs.
+/// statement). The plan it explains is its child input, which `compile`
+/// formats rather than lowers, so the explained query never runs.
 #[derive(Debug)]
-pub struct Explain;
+pub struct Explain {
+    /// Whether the statement is `EXPLAIN ANALYZE`, which runs the explained
+    /// query before it has a text to emit.
+    pub analyze: bool,
+}
 
 impl Explain {
     /// Compile into a source that emits `plan_text` (the formatted child plan,
