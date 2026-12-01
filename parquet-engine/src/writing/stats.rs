@@ -37,9 +37,15 @@ pub(super) fn column_min_max(array: &ArrayRef) -> Option<(ArrayRef, ArrayRef)> {
         ($arr:ty) => {{
             let a = array.as_any().downcast_ref::<$arr>()?;
             // Rust `&str` ordering is byte-lexicographic, matching Parquet's
-            // unsigned-byte ordering for UTF8 columns.
-            let lo: ArrayRef = Arc::new(<$arr>::from(vec![a.iter().flatten().min()?]));
-            let hi: ArrayRef = Arc::new(<$arr>::from(vec![a.iter().flatten().max()?]));
+            // unsigned-byte ordering for UTF8 columns. One walk finds both
+            // bounds.
+            let mut values = a.iter().flatten();
+            let first = values.next()?;
+            let (lowest, highest) = values.fold((first, first), |(lowest, highest), value| {
+                (lowest.min(value), highest.max(value))
+            });
+            let lo: ArrayRef = Arc::new(<$arr>::from(vec![lowest]));
+            let hi: ArrayRef = Arc::new(<$arr>::from(vec![highest]));
             Some((lo, hi))
         }};
     }

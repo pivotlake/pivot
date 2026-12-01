@@ -31,12 +31,13 @@
 //! required are cut whatever the budget says: the output cannot go on
 //! without them.
 //!
-//! # One cutter
+//! # A cutter per worker
 //!
-//! Every page reaches the cutter of the compaction worker, which the
-//! compacter tells of each read it releases rows of. That worker takes no
-//! long work, so released rows whose pages are there are cut at once, and
-//! do not wait for a worker that is in the middle of encoding a leaf.
+//! A read's pages go back to the cutter of the worker that fetched them,
+//! and its ranges to that worker's decoder, which so decodes the read as
+//! one stream: a worker that took a range over would have to skip into
+//! the page from its start. The compacter tells every cutter of each read
+//! it releases rows of, and the one that holds the read cuts them.
 //!
 //! # Pages that wait
 //!
@@ -91,7 +92,6 @@ use crate::types::metadata::{QueryRowGroupMetadata, ReadKey, RowSelection};
 use crate::types::page::{DataPage, DecompressedPageType};
 use crate::writing::compacting::memory_budget::MemoryBudget;
 use crate::writing::compacting::read::decoded_size::DecodedSize;
-use crate::writing::compacting::worker_roles::WorkerRoles;
 use crate::{DecodeRange, DecompressedPage, ParquetTable, WorkerAllocator};
 
 /// A column read whose pages have started to arrive and that has rows
@@ -138,8 +138,6 @@ pub(crate) struct ReleasedRowsCutterFactory {
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
-    /// Says which worker decodes the ranges of a read.
-    worker_roles: Arc<WorkerRoles>,
     /// The number of each read that rows were released of or became
     /// required of, as the compacter moves those marks.
     released_reads: mpsc::Receiver<usize>,
@@ -151,38 +149,32 @@ pub(crate) struct ReleasedRowsCutterFactory {
 impl ReleasedRowsCutterFactory {
     /// One factory per worker, each with the worker's allocator of
     /// `allocators` and its sender of `page_request_senders` into the
-    /// queue the fetchers take their requests from. The cutter of the
-    /// compaction worker of `worker_roles` is told of the releases through
-    /// `released_reads`. No page and no release reaches another worker's.
+    /// queue the fetchers take their requests from, and the one of
+    /// `released_reads` through which its cutter is told of the releases.
     pub(crate) fn create_for_workers(
         table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         allocators: Vec<Arc<WorkerAllocator>>,
         page_request_senders: Vec<SharedWorkQueueSender<QueryRowGroupMetadata>>,
-        released_reads: mpsc::Receiver<usize>,
-        worker_roles: &Arc<WorkerRoles>,
+        released_reads: Vec<mpsc::Receiver<usize>>,
     ) -> Vec<Self> {
-        let mut released_reads = Some(released_reads);
         allocators
             .into_iter()
             .zip(page_request_senders)
+            .zip(released_reads)
             .enumerate()
-            .map(|(worker, (allocator, page_request_sender))| Self {
-                table: table.clone(),
-                gated_reads: gated_reads.clone(),
-                memory_budget: memory_budget.clone(),
-                page_request_sender,
-                worker,
-                worker_roles: worker_roles.clone(),
-                released_reads: match worker == worker_roles.compaction_worker {
-                    true => released_reads
-                        .take()
-                        .expect("one worker is the compaction worker"),
-                    false => mpsc::channel().1,
+            .map(
+                |(worker, ((allocator, page_request_sender), released_reads))| Self {
+                    table: table.clone(),
+                    gated_reads: gated_reads.clone(),
+                    memory_budget: memory_budget.clone(),
+                    page_request_sender,
+                    worker,
+                    released_reads,
+                    allocator,
                 },
-                allocator,
-            })
+            )
             .collect()
     }
 }
@@ -197,7 +189,6 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
             memory_budget: self.memory_budget,
             page_request_sender: self.page_request_sender,
             worker: self.worker,
-            worker_roles: self.worker_roles,
             released_reads: self.released_reads,
             collected_pages: CollectedPages::for_column_reads(self.allocator),
             open_column_reads: HashMap::new(),
@@ -209,8 +200,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for ReleasedRowsCutterFactory {
 /// Cuts a range of rows for the decoders once the rows are released, their
 /// pages have arrived, and the memory budget has room for them.
 ///
-/// Every worker has one, and every page is sent to the compaction
-/// worker's.
+/// Every worker has one, for the reads that worker fetched.
 pub(crate) struct ReleasedRowsCutter {
     /// The table whose files are read.
     table: Arc<ParquetTable>,
@@ -221,8 +211,6 @@ pub(crate) struct ReleasedRowsCutter {
     page_request_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     /// The worker the cutter runs on.
     worker: usize,
-    /// Says which worker decodes the ranges of a read.
-    worker_roles: Arc<WorkerRoles>,
     /// The number of each read that rows were released of or became
     /// required of, as the compacter moves those marks.
     released_reads: mpsc::Receiver<usize>,
@@ -370,8 +358,7 @@ impl ReleasedRowsCutter {
     }
 
     /// Cut `rows` of `read`, whose pages are pinned, into ranges and send
-    /// them to the read's decode worker. The compacter is told how far the
-    /// read is cut.
+    /// them to the decoders. The compacter is told how far the read is cut.
     ///
     /// A page whose last row is cut is dropped from the decompressed
     /// cache, and its chunk's bytes up to its end from the compressed
@@ -387,12 +374,9 @@ impl ReleasedRowsCutter {
         let open_read = open_read.expect("ranges are sent of an open read");
         let pages = self.collected_pages.pages_of(open_read.read_key);
         let mut finished_pages = Vec::new();
-        let decode_worker = self.worker_roles.find_decode_worker_of(read);
         for range_start in rows.clone().step_by(range_rows as usize) {
             let range = range_start..(range_start + range_rows).min(rows.end);
-            let mut decode_range = pages.cut_rows(range, Some(&mut finished_pages));
-            decode_range.route_to_worker(decode_worker);
-            sender.send(decode_range)?;
+            sender.send(pages.cut_rows(range, Some(&mut finished_pages)))?;
         }
         open_read.cut_rows_end = rows.end;
         self.gated_reads.record_rows_cut(read, rows.end);
@@ -474,6 +458,7 @@ impl ReleasedRowsCutter {
             if !std::mem::replace(&mut open_read.waits_for_room, true) {
                 self.reads_waiting_for_room.push_back(read);
             }
+            self.gated_reads.record_cutter_waiting_for_room();
         }
         Ok(matches!(outcome, CutOutcome::Cut))
     }

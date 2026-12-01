@@ -16,7 +16,7 @@
 mod distinct;
 
 use crate::thrift::general::{CompressionCodec, Encoding};
-use arrow_array::Array;
+use arrow_array::{Array, ArrayRef};
 use dispatch::memory::SlabAllocator;
 
 use super::super::error::WriteResult;
@@ -34,6 +34,16 @@ const DICTIONARY_PAGE_SIZE_LIMIT: usize = 1024 * 1024;
 /// in five, which is what DuckDB's writer uses.
 const MAX_DISTINCT_SHARE: usize = 5;
 
+/// A leaf encoded with a dictionary.
+pub(super) struct DictionaryEncodedLeaf {
+    /// The distinct values, PLAIN-encoded.
+    pub(super) dictionary_page: EncodedPage,
+    /// Each row's value as its place among the distinct values.
+    pub(super) index_page: EncodedPage,
+    /// The leaf's distinct values, in the order the leaf first holds them.
+    pub(super) distinct_values: ArrayRef,
+}
+
 /// Dictionary-encode a leaf if it pays: collect its distinct values, and
 /// while they stay under both [`MAX_DISTINCT_SHARE`] of the rows and
 /// [`DICTIONARY_PAGE_SIZE_LIMIT`], return the PLAIN dictionary page and the
@@ -44,7 +54,7 @@ pub(super) fn try_encode(
     leaf: &Leaf,
     codec: CompressionCodec,
     allocator: &mut SlabAllocator,
-) -> WriteResult<Option<(EncodedPage, EncodedPage)>> {
+) -> WriteResult<Option<DictionaryEncodedLeaf>> {
     let limits = DistinctLimits {
         count: leaf.values.len().div_ceil(MAX_DISTINCT_SHARE),
         plain_bytes: DICTIONARY_PAGE_SIZE_LIMIT,
@@ -58,16 +68,19 @@ pub(super) fn try_encode(
     let mut dict_raw = Vec::new();
     plain::encode_into(distinct.as_ref(), &mut dict_raw)?;
 
-    Ok(Some((
-        dictionary_page(dict_raw, distinct.len(), codec, allocator)?,
-        index_page(
-            leaf,
-            indices,
-            index_bit_width(distinct.len()),
-            codec,
-            allocator,
-        )?,
-    )))
+    let dictionary_page = dictionary_page(dict_raw, distinct.len(), codec, allocator)?;
+    let index_page = index_page(
+        leaf,
+        indices,
+        index_bit_width(distinct.len()),
+        codec,
+        allocator,
+    )?;
+    Ok(Some(DictionaryEncodedLeaf {
+        dictionary_page,
+        index_page,
+        distinct_values: collected.values,
+    }))
 }
 
 /// Bits to encode an index into a dictionary of `len` entries — the width of its

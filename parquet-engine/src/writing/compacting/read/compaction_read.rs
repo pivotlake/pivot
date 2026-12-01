@@ -229,6 +229,7 @@ impl CompactionRead {
         has_progressed |= self.require_rows_the_output_waits_for();
         has_progressed |= self.start_decoding_sort_keys_ahead();
         has_progressed |= self.fetch_other_columns_ahead();
+        self.requests.wake_workers_told_of_reads();
         if self.has_sent_every_row() {
             self.requests.close();
         }

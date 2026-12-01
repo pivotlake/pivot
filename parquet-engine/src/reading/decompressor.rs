@@ -15,10 +15,10 @@ use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::types::page::{CompressedPage, DataPage, DecompressedPage, DecompressedPageType};
 use bytes::Bytes;
+use dispatch::DefaultUnaryFactory;
 use dispatch::Sender;
 use dispatch::Unary;
 use dispatch::memory::{CacheKey, DecompressedPageMeta, memory_ctx};
-use dispatch::{BuildContext, Built, BuiltUnary, UnaryFactory};
 use snap::raw::Decoder;
 use thiserror::Error;
 use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
@@ -44,23 +44,8 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Builds one worker's [`Decompressor`].
-pub struct DecompressorFactory {
-    /// Whether this worker's decompressor takes pages. A worker that
-    /// others wait for turns it off, and its pages go to the others.
-    pub takes_pages: bool,
-}
-
-impl UnaryFactory<CompressedPage, DecompressedPage> for DecompressorFactory {
-    type Unary = Decompressor;
-
-    fn build_unary(self, _context: &mut BuildContext) -> BuiltUnary<Self::Unary> {
-        Built::new(Decompressor {
-            takes_pages: self.takes_pages,
-            ..Decompressor::default()
-        })
-    }
-}
+/// Factory for creating [`Decompressor`] instances, one per worker thread.
+pub type DecompressorFactory = DefaultUnaryFactory<Decompressor>;
 
 /// Decompressor that converts [`CompressedPage`]s into [`DecompressedPage`]s,
 /// dispatching on each page's codec.
@@ -70,8 +55,6 @@ impl UnaryFactory<CompressedPage, DecompressedPage> for DecompressorFactory {
 pub struct Decompressor {
     snappy_decoder: Decoder,
     zstd_decoder: DCtx<'static>,
-    /// Whether the decompressor takes pages at all.
-    takes_pages: bool,
 }
 
 impl Default for Decompressor {
@@ -79,7 +62,6 @@ impl Default for Decompressor {
         Self {
             snappy_decoder: Decoder::new(),
             zstd_decoder: DCtx::create(),
-            takes_pages: true,
         }
     }
 }
@@ -288,10 +270,6 @@ fn serialize_header(header: &PageHeader) -> Vec<Bytes> {
 }
 
 impl Unary<CompressedPage, DecompressedPage> for Decompressor {
-    fn ready_for_more_work(&mut self) -> bool {
-        self.takes_pages
-    }
-
     fn consume(
         &mut self,
         page: CompressedPage,

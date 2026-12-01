@@ -31,8 +31,8 @@ pub(crate) struct GatheredLeaves {
 }
 
 /// Turns each [`MergedBatchColumn`] into the leaves of its column, with the
-/// rows in output order ([`GatheredLeaves`]). Runs on the workers that
-/// gather, a batch per turn.
+/// rows in output order ([`GatheredLeaves`]). Runs on every worker but the
+/// compaction worker and the write worker, a batch per turn.
 ///
 /// The rows are copied out of the values they were decoded as, so those
 /// values, and the pages their strings point into, are given back as soon
@@ -47,7 +47,7 @@ pub(crate) struct LeafGatherer {
     shredding: Arc<FileShredding>,
     memory_budget: Arc<MemoryBudget>,
     /// Whether this worker's gatherer takes batches (see
-    /// [`WorkerRoles::list_workers_that_gather`](super::super::worker_roles::WorkerRoles::list_workers_that_gather)).
+    /// [`list_workers_that_gather_and_encode`](super::list_workers_that_gather_and_encode)).
     takes_batches: bool,
     /// Backs the gathered values. Created on first use, on the worker.
     allocator: Option<SlabAllocator>,

@@ -57,9 +57,7 @@ where
         )
         .chain(
             stealable::<CompressedPage>(topology).into_iter().collect(),
-            (0..n)
-                .map(|_| DecompressorFactory { takes_pages: true })
-                .collect(),
+            (0..n).map(|_| DecompressorFactory::new()).collect(),
         )
         .chain(
             return_to_worker_mpsc::<DecompressedPage>(n)

@@ -37,6 +37,7 @@ const BYTE_ARRAY_LEN_PREFIX: usize = size_of::<u32>();
 
 /// One page's extent, in rows and in stored values. The two differ only for a
 /// leaf with absent rows, which spend a definition level but no value.
+#[derive(Clone)]
 pub(super) struct PageRange {
     pub(super) rows: Range<usize>,
     pub(super) values: Range<usize>,

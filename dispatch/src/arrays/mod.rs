@@ -291,6 +291,67 @@ pub fn concat_chunks(
     }
 }
 
+/// Concatenate a string or binary view column's `chunks` into one array
+/// that reads the values' bytes from the chunks' own buffers: only the views
+/// are written, each naming its chunk's buffer among the array's, which
+/// holds on to every buffer of every chunk. For a caller that reads the
+/// array once and lets it go, where [`concat_chunks`] would copy every
+/// out-of-line value into blocks of the array's own. A column of any other
+/// type is concatenated as [`concat_chunks`] does. The chunks must share one
+/// data type.
+pub fn concat_chunks_sharing_bytes(
+    allocator: &mut SlabAllocator,
+    chunks: &[ArrayRef],
+) -> Result<ArrayRef, ArrowError> {
+    let data_type = chunks[0].data_type();
+    if !matches!(data_type, DataType::Utf8View | DataType::BinaryView) {
+        return concat_chunks(allocator, chunks);
+    }
+    let data: Vec<ArrayData> = chunks.iter().map(|chunk| chunk.to_data()).collect();
+    let rows: usize = data.iter().map(ArrayData::len).sum();
+    let slab = allocator.create_slab_buffer::<u128>(rows, false);
+    let mut data_buffers: Vec<Buffer> = Vec::new();
+    let mut out_row = 0;
+    for chunk in &data {
+        // A view names its buffer by the buffer's place among the array's
+        // data buffers, and this chunk's come after those of the chunks
+        // before it.
+        let first_buffer_of_chunk = (data_buffers.len() as u128) << 64;
+        data_buffers.extend_from_slice(&chunk.buffers()[1..]);
+        // SAFETY (of the `add`): buffer 0 of a view array holds `offset + len`
+        // views, so the offset stays within its allocation.
+        let views = unsafe { (chunk.buffers()[0].as_ptr() as *const u128).add(chunk.offset()) };
+        let validity = chunk.nulls();
+        for row in 0..chunk.len() {
+            let valid = validity.is_none_or(|validity| validity.is_valid(row));
+            // SAFETY: the row is in bounds; unaligned reads tolerate sliced
+            // offsets. A null row's view is never read — its bytes are dead.
+            let view = if valid {
+                unsafe { views.add(row).read_unaligned() }
+            } else {
+                0
+            };
+            let joined = if view as u32 <= INLINE_VIEW_LEN {
+                view
+            } else {
+                view + first_buffer_of_chunk
+            };
+            // SAFETY: the slab holds `rows` slots.
+            unsafe { slab.ptr_at_index(out_row).write(joined) };
+            out_row += 1;
+        }
+    }
+    let out = ArrayData::builder(data_type.clone())
+        .len(rows)
+        .add_buffer(slab.into_buffer(rows * size_of::<u128>()))
+        .add_buffers(data_buffers)
+        .nulls(concatenated_validity(allocator, &data, rows));
+    // SAFETY: each view is either inline, the view of a chunk with its buffer
+    // renumbered to where that buffer now is, or the empty view of a row the
+    // bitmap marks null.
+    Ok(make_array(unsafe { out.build_unchecked() }))
+}
+
 /// The chunks of each child column of a struct column's `chunks`, child by
 /// child: `children[i]` holds child `i` of every chunk, in chunk order. A
 /// sliced struct chunk hands out children already sliced with it, so a row
@@ -809,6 +870,39 @@ mod tests {
         let sources: Vec<&dyn Array> = chunks.iter().map(|chunk| chunk.as_ref()).collect();
         let expected = arrow::compute::concat(&sources).unwrap();
         assert_eq!(&concatenated, &expected);
+    }
+
+    #[test]
+    fn concat_chunks_sharing_bytes_reads_long_values_from_the_chunks_buffers() {
+        use arrow_array::cast::AsArray;
+
+        init_test_free_pool(4);
+        let chunks: Vec<ArrayRef> = vec![
+            Arc::new(StringViewArray::from(vec![
+                Some("short"),
+                Some("a long value that lives in the first chunk's data buffer"),
+            ])),
+            (Arc::new(StringViewArray::from(vec![
+                Some("a long value that is sliced away from the second chunk"),
+                None,
+                Some("another long value, of the second chunk"),
+            ])) as ArrayRef)
+                .slice(1, 2),
+        ];
+        let mut allocator = SlabAllocator::new(false);
+
+        let joined = concat_chunks_sharing_bytes(&mut allocator, &chunks).unwrap();
+
+        let sources: Vec<&dyn Array> = chunks.iter().map(|chunk| chunk.as_ref()).collect();
+        assert_eq!(&joined, &arrow::compute::concat(&sources).unwrap());
+        let buffers_of = |array: &ArrayRef| -> Vec<*const u8> {
+            let buffers = array.as_string_view().data_buffers().iter();
+            buffers.map(|buffer| buffer.as_ptr()).collect()
+        };
+        assert_eq!(
+            buffers_of(&joined),
+            [buffers_of(&chunks[0]), buffers_of(&chunks[1])].concat()
+        );
     }
 
     /// Chunk concatenation matches Arrow's concat, nulls and out-of-line

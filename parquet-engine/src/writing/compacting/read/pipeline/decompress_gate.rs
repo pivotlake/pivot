@@ -15,9 +15,9 @@
 //! lies in. The page then arrives here released, from the cache or from the
 //! file, and goes on.
 //!
-//! Every page reaches the gate of the compaction worker, which the
-//! compacter tells of each release. That worker takes no long work, so a
-//! released page is asked for at once.
+//! Every worker has a gate, for the pages that reached that worker. The
+//! compacter tells each of them of every release, and the gate that holds
+//! pages of the read asks for those that are released.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -68,9 +68,8 @@ impl Ord for WaitingPage {
 /// Passes a page on to be decompressed if one of its rows is released.
 /// Otherwise it lets go of the page, and asks for it again once one is.
 ///
-/// Every worker has one, and every page is sent to the compaction
-/// worker's. It passes pages on to the queue every worker decompresses
-/// from.
+/// Every worker has one, which takes the pages that reached that worker
+/// and passes them on to the queue every worker decompresses from.
 pub(crate) struct DecompressGate {
     /// The table whose files are read.
     table: Arc<ParquetTable>,
@@ -89,32 +88,24 @@ pub(crate) struct DecompressGate {
 
 impl DecompressGate {
     /// One gate per worker, each with its sender of `page_request_senders`
-    /// into the queue the fetchers take their requests from. The gate of
-    /// `compaction_worker` is told of the releases through
-    /// `released_reads`. No page and no release reaches another worker's.
+    /// into the queue the fetchers take their requests from, and with the
+    /// one of `released_reads` through which it is told of the releases.
     pub(crate) fn create_for_workers(
         table: &Arc<ParquetTable>,
         gated_reads: &Arc<GatedReads>,
         memory_budget: &Arc<MemoryBudget>,
         page_request_senders: Vec<SharedWorkQueueSender<QueryRowGroupMetadata>>,
-        released_reads: mpsc::Receiver<usize>,
-        compaction_worker: usize,
+        released_reads: Vec<mpsc::Receiver<usize>>,
     ) -> Vec<Self> {
-        let mut released_reads = Some(released_reads);
         page_request_senders
             .into_iter()
-            .enumerate()
-            .map(|(worker, page_request_sender)| Self {
+            .zip(released_reads)
+            .map(|(page_request_sender, released_reads)| Self {
                 table: table.clone(),
                 gated_reads: gated_reads.clone(),
                 memory_budget: memory_budget.clone(),
                 page_request_sender,
-                released_reads: match worker == compaction_worker {
-                    true => released_reads
-                        .take()
-                        .expect("one worker is the compaction worker"),
-                    false => mpsc::channel().1,
-                },
+                released_reads,
                 waiting_pages: HashMap::new(),
             })
             .collect()

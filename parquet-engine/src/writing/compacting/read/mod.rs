@@ -26,17 +26,17 @@
 //!                 └──────────────────────────┘  chunk into pages
 //!   │                          │ CompressedPage
 //!                              ▼
-//!   │             ┌──────────────────────────┐  the compaction worker;
-//!     ┌ ─ ─ ─ ─ ─▶│      DecompressGate      │  lets a page on once a row
-//!   │             └──────────────────────────┘  of it is released
+//!   │             ┌──────────────────────────┐
+//!     ┌ ─ ─ ─ ─ ─▶│      DecompressGate      │  any worker; lets a page on
+//!   │             └──────────────────────────┘  once a row of it is released
 //!     │                        │ CompressedPage
 //!   │                          ▼
 //!     │           ┌──────────────────────────┐
-//!   │             │       Decompressor       │  any other worker
+//!   │             │       Decompressor       │  any worker
 //!     │           └──────────────────────────┘
 //!   │                          │ DecompressedPage
 //!     │                        ▼
-//!   │             ┌──────────────────────────┐  the compaction worker;
+//!   │             ┌──────────────────────────┐  the worker that fetched;
 //!     │           │                          │  builds the dictionary, cuts
 //!   │ ├ ─ ─ ─ ─ ─▶│    ReleasedRowsCutter    │  the rows that are released
 //!     │           │                          │  once the budget has room
@@ -44,7 +44,7 @@
 //!     │                        │ DecodeRange
 //!     │                        ▼
 //!   │             ┌──────────────────────────┐
-//!     │           │         Decoder          │  the read's decode worker
+//!     │           │         Decoder          │  the worker that cut
 //!   │             └──────────────────────────┘
 //!     │                        │ RecordBatch, then DecodedValues
 //!   │                          ▼
@@ -69,15 +69,11 @@
 //! they did not (see [`pipeline`]). How many columns are read at once is
 //! not decided up front: it is as many as the budget has room for.
 //!
-//! The gate and the cutter run on the compaction worker, next to the
-//! compacter that tells them what to let through, and that worker
-//! decompresses and decodes nothing. The other workers also encode the
-//! output, a leaf of a row group at a time, which can take long. A release
-//! that had to wait for one of
-//! them to get back to its gate or its cutter would hold up the rows the
-//! output is waiting for. A page is decompressed by the first worker that
-//! is free. A range is decoded by the read's decode worker, which encodes
-//! nothing (see [`worker_roles`](super::worker_roles)).
+//! A read's decompressed pages go back to the worker that fetched them,
+//! and its ranges to the decoder of that same worker, which so decodes the
+//! read as one stream: a worker that took a range over would have to skip
+//! into the page from its start. Fetched chunks and pages to decompress go
+//! to the first worker that is free.
 //!
 //! Inside the compacter, each decision is made in one layer, from the top
 //! down:
@@ -125,13 +121,12 @@ use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
     SharedWorkQueueChannelFactory, SharedWorkQueueSender, channel_input, return_to_worker_mpsc,
-    shared_work_queue, stealable_fifo, to_single_worker_mpsc,
+    shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
 };
 
 use super::into_dataflow_error;
 use super::memory_budget::MemoryBudget;
 use super::settings::MergeSortSettings;
-use super::worker_roles::WorkerRoles;
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::writing::error::WriteError;
 use crate::{
@@ -166,7 +161,7 @@ const MOST_BYTES_FETCHED_AHEAD: usize = 1 << 30;
 /// Builds the read half of the dataflow: it reads the files of `table`,
 /// each already sorted by `sort_column_names`, in merge order, for output
 /// row groups of `output_row_group_rows` rows, within `memory_budget`. The
-/// [`MergeSortCompacter`] runs on the compaction worker of `worker_roles`.
+/// [`MergeSortCompacter`] runs on `compaction_worker`.
 ///
 /// The output is one [`MergedBatchColumn`] per column of each merged batch.
 /// Fails for a table that has deleted rows.
@@ -177,7 +172,7 @@ pub(super) fn read_in_merge_order_spec(
     output_row_group_rows: usize,
     settings: MergeSortSettings,
     memory_budget: Arc<MemoryBudget>,
-    worker_roles: Arc<WorkerRoles>,
+    compaction_worker: usize,
 ) -> Result<
     OperatorSpec<MergedBatchColumn, impl OperatorFactory<MergedBatchColumn> + 'static>,
     dispatch::DataFlowError,
@@ -189,8 +184,7 @@ pub(super) fn read_in_merge_order_spec(
     {
         return Err(into_dataflow_error(WriteError::CompactionOfDeletedRows));
     }
-    let worker_count = worker_roles.worker_count;
-    let compaction_worker = worker_roles.compaction_worker;
+    let worker_count = dispatcher.worker_count();
     let topology = dispatcher.topology();
 
     let sort_columns: Vec<usize> = sort_column_names
@@ -200,11 +194,12 @@ pub(super) fn read_in_merge_order_spec(
         .map_err(|error| into_dataflow_error(error.into()))?;
     let row_group_count = table.row_groups().len();
     let column_count = table.schema().fields().len();
-    let gated_reads = GatedReads::new(row_group_count, column_count, &sort_columns);
-    // The compacter tells the gate and the cutter of each read it releases
-    // rows of.
-    let (released_reads_to_gate, released_reads_of_gate) = std::sync::mpsc::channel();
-    let (released_reads_to_cutter, released_reads_of_cutter) = std::sync::mpsc::channel();
+    let gated_reads = GatedReads::new(
+        row_group_count,
+        column_count,
+        &sort_columns,
+        compaction_worker,
+    );
     // The queue has room for every read, one per column of every row group,
     // so a request is never refused.
     let (request_sender, requests) = channel_input::<QueryRowGroupMetadata>(
@@ -213,15 +208,16 @@ pub(super) fn read_in_merge_order_spec(
         Box::new(|| {}),
     );
     let read_medium = table.get_read_medium();
-    let read_requests = ReadRequests::new(
+    // The compacter tells the gate and the cutter of every worker of each
+    // read it releases rows of.
+    let (read_requests, released_reads_of_gates, released_reads_of_cutters) = ReadRequests::new(
         table.clone(),
         gated_reads.clone(),
         memory_budget.clone(),
         request_sender,
         MOST_BYTES_FETCHED_AHEAD,
         read_medium.count_read_ahead_bytes(worker_count),
-        released_reads_to_gate,
-        released_reads_to_cutter,
+        worker_count,
     );
     let compaction_read = CompactionRead::new(
         &table,
@@ -289,30 +285,25 @@ pub(super) fn read_in_merge_order_spec(
             (0..worker_count).map(|_| IndexerFactory::new()).collect(),
         )
         .chain(
-            to_single_worker_mpsc::<CompressedPage>(worker_count, compaction_worker)
-                .into_iter()
-                .collect(),
+            stealable::<CompressedPage>(topology).into_iter().collect(),
             DecompressGate::create_for_workers(
                 &table,
                 &gated_reads,
                 &memory_budget,
                 gate_page_request_senders,
-                released_reads_of_gate,
-                compaction_worker,
+                released_reads_of_gates,
             ),
         )
         .chain(
             shared_work_queue::<CompressedPage>(worker_count)
                 .into_iter()
                 .collect(),
-            worker_roles
-                .list_workers_that_decompress()
-                .into_iter()
-                .map(|takes_pages| DecompressorFactory { takes_pages })
+            (0..worker_count)
+                .map(|_| DecompressorFactory::new())
                 .collect(),
         )
         .chain(
-            to_single_worker_mpsc::<DecompressedPage>(worker_count, compaction_worker)
+            return_to_worker_mpsc::<DecompressedPage>(worker_count)
                 .into_iter()
                 .collect(),
             ReleasedRowsCutterFactory::create_for_workers(
@@ -321,13 +312,13 @@ pub(super) fn read_in_merge_order_spec(
                 &memory_budget,
                 create_worker_allocators(),
                 cutter_page_request_senders,
-                released_reads_of_cutter,
-                &worker_roles,
+                released_reads_of_cutters,
             ),
         )
         .chain(
-            // A range goes to the decode worker its cutter named: the one
-            // that decodes every range of the read.
+            // A range goes to the decoder of the worker that cut it, which
+            // decodes each read as one stream: a worker that took a range
+            // over would skip into its first page of every column.
             return_to_worker_mpsc::<DecodeRange>(worker_count)
                 .into_iter()
                 .collect(),
