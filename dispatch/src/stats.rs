@@ -355,6 +355,56 @@ fn send_custom_stat(
     }));
 }
 
+/// The CPU time of the operators of one worker's dataflow, and the clock of
+/// the dataflow step being timed.
+///
+/// The worker's [`StatsCollector`] starts and ends each step here. With live
+/// stats, every operator is wrapped in a
+/// [`TimedOperator`](crate::operations::timed_operator::TimedOperator) that
+/// attributes its part of the step to the operator; the wrappers and the
+/// collector share this through an `Rc`, all on the worker's own thread.
+pub(crate) struct OperatorCpuTimes {
+    /// When the part of the current dataflow step that is attributed to no
+    /// one yet began: the start of the step, or the last time within it
+    /// that time was attributed to an operator. `None` outside a step.
+    unattributed_since: Cell<Option<Instant>>,
+    /// Each timed operator's CPU time so far, indexed by operator index.
+    /// Empty when only the dataflow's totals are collected, which time no
+    /// operator on its own.
+    cpu_by_operator: Vec<Cell<Duration>>,
+    /// Whether any operator's CPU time grew since the worker last sent its
+    /// counters. A worker with nothing new to send sends nothing.
+    has_unpublished_cpu_time: Cell<bool>,
+}
+
+impl OperatorCpuTimes {
+    /// Times for a dataflow of which `timed_operator_count` operators are
+    /// timed on their own.
+    pub(crate) fn new(timed_operator_count: usize) -> Self {
+        Self {
+            unattributed_since: Cell::new(None),
+            cpu_by_operator: vec![Cell::new(Duration::ZERO); timed_operator_count],
+            has_unpublished_cpu_time: Cell::new(false),
+        }
+    }
+
+    /// Attribute to operator `operator_idx` the time since the current step
+    /// began, or since time was last attributed to an operator within it:
+    /// this is how an operator's CPU time is measured. Called right after
+    /// the operator did work. Does nothing outside a step, where an operator
+    /// is only ever dropped.
+    pub(crate) fn attribute_elapsed_time_to(&self, operator_idx: Identifier) {
+        let Some(unattributed_since) = self.unattributed_since.get() else {
+            return;
+        };
+        let now = Instant::now();
+        let cpu = &self.cpu_by_operator[operator_idx];
+        cpu.set(cpu.get() + (now - unattributed_since));
+        self.unattributed_since.set(Some(now));
+        self.has_unpublished_cpu_time.set(true);
+    }
+}
+
 /// Accumulates one worker's stats for a dataflow, or nothing when the query
 /// asked for neither totals nor live stats — in which case every `record_*`
 /// is a no-op and no clock is read. Owned by the
@@ -371,15 +421,16 @@ pub struct StatsCollector {
     /// Who receives this worker's live stats; `None` when the query did not
     /// subscribe.
     live_stats: Option<LiveStatsSubscription>,
-    /// One entry per operator of the dataflow, indexed by operator index.
+    /// One entry per operator of the dataflow, indexed by operator index,
+    /// holding its IO counters; its CPU time is in `operator_cpu_times`.
     /// Empty unless totals or live stats are on.
     per_operator: Vec<CpuAndIoCounters>,
-    /// CPU time of dataflow steps that was not billed to an operator.
+    /// CPU time of dataflow steps that was not attributed to an operator.
     unattributed_cpu: Duration,
-    /// When the time of the current dataflow step not yet billed to anyone
-    /// started: the start of the step, or the last billing within it. `None`
-    /// outside a step, and always when nothing is collected.
-    cpu_lap_started: Option<Instant>,
+    /// The clock of the dataflow step being timed and, with live stats, each
+    /// operator's CPU time, which the operators' wrappers add to. `None`
+    /// when nothing is collected.
+    operator_cpu_times: Option<Rc<OperatorCpuTimes>>,
     /// When the worker last sent its counters or found it had nothing new to
     /// send. `None` without live stats.
     last_published: Option<Instant>,
@@ -410,7 +461,8 @@ impl StatsCollector {
                 Vec::new()
             },
             unattributed_cpu: Duration::ZERO,
-            cpu_lap_started: None,
+            // Totals time each step as a whole and no operator on its own.
+            operator_cpu_times: reports_totals.then(|| Rc::new(OperatorCpuTimes::new(0))),
             last_published: None,
             has_unpublished_changes: false,
             rows_sent_counters: Vec::new(),
@@ -435,15 +487,19 @@ impl StatsCollector {
     ///
     /// `rows_sent_counters` holds, for each operator that sends record
     /// batches, its index and the count of rows it sent.
+    /// `operator_cpu_times` is where the wrappers of the dataflow's
+    /// operators add up each operator's CPU time.
     pub(crate) fn enable_live_stats(
         &mut self,
         subscription: LiveStatsSubscription,
         operators_sent: &Once,
         operators: Vec<OperatorDescription>,
         rows_sent_counters: Vec<(Identifier, Rc<Cell<u64>>)>,
+        operator_cpu_times: Rc<OperatorCpuTimes>,
     ) {
         self.per_operator = vec![CpuAndIoCounters::default(); operators.len()];
         self.rows_sent_counters = rows_sent_counters;
+        self.operator_cpu_times = Some(operator_cpu_times);
         operators_sent.call_once(|| {
             let operators = operators
                 .into_iter()
@@ -573,7 +629,7 @@ impl StatsCollector {
 
     /// Add the time since `submitted_at` to the duration `bucket` picks out
     /// of operator `operator_idx`'s counters. An operation issued while
-    /// collection was off carries no `submitted_at` and bills nothing.
+    /// collection was off carries no `submitted_at` and adds nothing.
     fn record_elapsed(
         &mut self,
         operator_idx: Identifier,
@@ -586,50 +642,40 @@ impl StatsCollector {
         }
     }
 
-    /// Start timing one dataflow step. The time from here on is billed by
-    /// [`bill_cpu_lap_to_operator`](Self::bill_cpu_lap_to_operator) and
-    /// [`finish_cpu_lap`](Self::finish_cpu_lap).
-    pub(crate) fn start_cpu_lap(&mut self) {
-        if self.enabled() {
-            self.cpu_lap_started = Some(Instant::now());
+    /// Start timing one dataflow step. With live stats, the wrapper of each
+    /// operator that does work in the step attributes its part of the step
+    /// to the operator (see
+    /// [`OperatorCpuTimes::attribute_elapsed_time_to`]), and
+    /// [`finish_cpu_timing`](Self::finish_cpu_timing) counts the rest as
+    /// unattributed. Without them no operator is wrapped, and the whole
+    /// step is counted as unattributed when it finishes.
+    pub(crate) fn start_cpu_timing(&mut self) {
+        if let Some(operator_cpu_times) = &self.operator_cpu_times {
+            operator_cpu_times
+                .unattributed_since
+                .set(Some(Instant::now()));
         }
     }
 
-    /// Bill the time since the step started, or since the last billing within
-    /// it, to operator `operator_idx`: this is how each operator's CPU time
-    /// is measured. The dataflow calls it right after an operator did work.
-    /// Only live stats break CPU time down by operator, so without them this
-    /// reads no clock and the whole step is billed when it finishes.
-    pub(crate) fn bill_cpu_lap_to_operator(&mut self, operator_idx: Identifier) {
-        if self.live_stats.is_none() {
-            return;
-        }
-        let Some(lap_started) = self.cpu_lap_started else {
-            return;
-        };
-        let now = Instant::now();
-        self.per_operator[operator_idx].cpu += now - lap_started;
-        self.cpu_lap_started = Some(now);
-        self.has_unpublished_changes = true;
-    }
-
-    /// End the dataflow step started by [`start_cpu_lap`](Self::start_cpu_lap):
-    /// bill the time no operator was billed for to the dataflow itself, and
+    /// End the dataflow step started by
+    /// [`start_cpu_timing`](Self::start_cpu_timing): add the time that was
+    /// attributed to no operator to the dataflow's unattributed time, and
     /// send the worker's counters if the subscription's interval has passed
     /// since it last sent them or found nothing new to send. A worker that
     /// goes idle sooner than that keeps what it did last until its next
     /// step.
-    pub(crate) fn finish_cpu_lap(&mut self) {
-        if !self.enabled() {
-            return;
-        }
-        let Some(lap_started) = self.cpu_lap_started.take() else {
+    pub(crate) fn finish_cpu_timing(&mut self) {
+        let Some(unattributed_since) = self
+            .operator_cpu_times
+            .as_ref()
+            .and_then(|operator_cpu_times| operator_cpu_times.unattributed_since.take())
+        else {
             return;
         };
         // One clock read serves both: this runs on every step, including the
         // ones in which a worker finds nothing to do.
         let now = Instant::now();
-        self.unattributed_cpu += now - lap_started;
+        self.unattributed_cpu += now - unattributed_since;
         let (Some(subscription), Some(last_published)) = (&self.live_stats, self.last_published)
         else {
             return;
@@ -644,18 +690,25 @@ impl StatsCollector {
     /// when a counter changed since the previous one. Does nothing without a
     /// subscription.
     fn publish_statistics(&mut self, finished: bool) {
-        let Some(subscription) = &self.live_stats else {
+        let (Some(subscription), Some(operator_cpu_times)) =
+            (&self.live_stats, &self.operator_cpu_times)
+        else {
             return;
         };
         self.last_published = Some(Instant::now());
-        if !finished && !self.has_unpublished_changes {
+        let has_unpublished_cpu_time = operator_cpu_times.has_unpublished_cpu_time.replace(false);
+        if !finished && !self.has_unpublished_changes && !has_unpublished_cpu_time {
             return;
         }
         let mut operators: Vec<OperatorStats> = self
             .per_operator
             .iter()
-            .map(|cpu_and_io| OperatorStats {
-                cpu_and_io: *cpu_and_io,
+            .zip(&operator_cpu_times.cpu_by_operator)
+            .map(|(io_counters, cpu)| OperatorStats {
+                cpu_and_io: CpuAndIoCounters {
+                    cpu: cpu.get(),
+                    ..*io_counters
+                },
                 rows_sent: None,
             })
             .collect();
@@ -682,6 +735,13 @@ impl StatsCollector {
                 totals.merge(counters);
             }
             totals.cpu += self.unattributed_cpu;
+            if let Some(operator_cpu_times) = &self.operator_cpu_times {
+                totals.cpu += operator_cpu_times
+                    .cpu_by_operator
+                    .iter()
+                    .map(Cell::get)
+                    .sum::<Duration>();
+            }
             let _ = self.tx.send(totals);
         }
     }
