@@ -71,7 +71,7 @@ use duckdb_bridge::ffi;
 use thiserror::Error;
 use tikv_jemalloc_sys as _;
 
-pub use catalog_provider::{DuckDBTable, DuckDBTransaction};
+pub use catalog_provider::{ColumnStatistics, DuckDBTable, DuckDBTransaction};
 pub use duckdb_bridge::duckdb_types::LogicalTypeId;
 pub use duckdb_bridge::ffi::DuckDBColumn;
 pub use handle::{BridgeError, Expr, LogicalOp, Plan};

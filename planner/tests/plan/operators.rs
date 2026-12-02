@@ -477,14 +477,14 @@ fn insert_by_name_matches_the_select_output_names(mut testing_planner: TestingPl
 fn an_unsupported_join_type_is_named_in_the_error(mut testing_planner: TestingPlanner) {
     let error = testing_planner
         .plan(
-            "SELECT (SELECT max(b) FROM example_table inner_table \
-             WHERE inner_table.a = example_table.a) FROM example_table",
+            "SELECT l.a, r.b FROM example_table l \
+             FULL JOIN example_table r ON l.a < r.a",
         )
         .unwrap_err()
         .to_string();
 
     assert!(
-        error.ends_with("Unsupported range join type: LEFT"),
+        error.ends_with("Unsupported range join type: FULL"),
         "{error}"
     );
 }
@@ -604,7 +604,7 @@ fn correlated_scalar_subquery_becomes_a_delim_join(mut testing_planner: TestingP
                   CteScan(#9223372036854775807)
                   Projection(avg(i_qty):Float64, o_key:Int64)
                     Projection(#0:Int64, (cast(#1:Int128 as Float64) / cast(#2:Int64 as Float64)))
-                      Aggregate(groups: [o_key:Int64], exprs: [sum(i_qty:Int64), count(i_qty:Int64)])
+                      Aggregate(groups: [o_key:Int64], exprs: [sum(i_qty:Int64), count_star()])
                         Join(probe_keys: [0], build_keys: [0], probe_output: [0, 1], build_output: [0], publishes key bounds: [0])
                           Input([i_order:Int64, i_qty:Int64], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
                           CteScan(#9223372036854775808)
@@ -1080,8 +1080,8 @@ fn filter_on_a_cte_union_all_pushes_into_every_scan(mut testing_planner: Testing
     ");
 }
 
-// A plain UNION is the same concatenation with DuckDB's DISTINCT modifier
-// above it, so the union node never dedups on its own.
+// A plain UNION is the same concatenation with a dedup above it, here a group
+// by every column, so the union node never dedups on its own.
 #[rstest]
 fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanner) {
     add_other_table(&testing_planner);
@@ -1091,8 +1091,8 @@ fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanne
         .unwrap();
 
     assert_snapshot!(plan.to_string(), @"
-    Distinct(keys: [0])
-      Projection(#0:Int32)
+    Projection(#0:Int32)
+      Aggregate(groups: [a:Int32], exprs: [])
         UnionAll
           Projection(a:Int32)
             Input([a:Int32])

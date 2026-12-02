@@ -34,6 +34,7 @@
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -1465,6 +1466,14 @@ const Expression &lo_delim_join_column(const LogicalOperator &op, size_t index) 
 // True: the join was flipped and the roles reverse.
 bool lo_delim_join_is_flipped(const LogicalOperator &op) {
 	return as<duckdb::LogicalComparisonJoin>(op).delim_flipped;
+}
+
+size_t lo_empty_result_column_count(const LogicalOperator &op) {
+	return as<duckdb::LogicalEmptyResult>(op).return_types.size();
+}
+
+BridgeLogicalType lo_empty_result_column_type(const LogicalOperator &op, size_t index) {
+	return bridge_logical_type(as<duckdb::LogicalEmptyResult>(op).return_types[index]);
 }
 
 size_t lo_delim_get_column_count(const LogicalOperator &op) {

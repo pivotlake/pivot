@@ -18,13 +18,21 @@ use async_trait::async_trait;
 
 use crate::expression::{CompareType, Expression};
 use crate::operator::built_in_table_function;
-use crate::types::{Type, logical_from_type};
-use arrow_array::{ArrayRef, Scalar};
+use crate::types::{Type, logical_from_type, physical_arrow_type};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Date32Type, Decimal64Type, Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
+use arrow_array::{Array, ArrayRef, Datum, Scalar};
+use arrow_schema::DataType;
 use dispatch::{BoundarySlot, DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
 use duckdb_planner::DuckDBColumn;
 use duckdb_planner::Expr;
 use duckdb_planner::ScalarValue;
-use duckdb_planner::catalog_provider::{DuckDBTable, DuckDBTransaction, ScalarFunctionDef};
+use duckdb_planner::catalog_provider::{
+    ColumnStatistics, DuckDBTable, DuckDBTransaction, ScalarFunctionDef,
+};
 use std::fmt::Debug;
 use std::sync::Arc;
 use thiserror::Error;
@@ -549,6 +557,19 @@ pub trait BoundTable: Debug + Send + Sync {
         None
     }
 
+    /// A lower and an upper bound on every value of the `column` in the rows a
+    /// scan of this binding reads, from metadata alone (e.g. Parquet row-group
+    /// statistics), for the cost model and for proving filters always true or
+    /// never true. Unlike [`column_min_max`](BoundTable::column_min_max) the
+    /// bounds need not be values the column holds, and pushed predicates
+    /// don't invalidate them. The scalars carry the column's physical storage
+    /// type. `None` means unbounded and is always a safe answer. Answered from
+    /// the binding's captured snapshot, as in
+    /// [`compile_scan`](BoundTable::compile_scan).
+    fn column_bounds(&self, _column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
+        None
+    }
+
     /// The table's total row count derived purely from metadata, if it can be
     /// answered without scanning any rows (e.g. summing Parquet row-group row
     /// counts, with no predicates pushed into this binding). `None` means
@@ -609,6 +630,54 @@ impl DuckDBTable for DuckDBTableAdapter {
 
     fn estimate_row_count(&self) -> Option<u64> {
         self.table.estimate_row_count()
+    }
+
+    /// `None` for a column the table neither bounds nor proves free of NULLs.
+    fn column_statistics(&self, column: usize) -> Option<ColumnStatistics> {
+        let column_type = self.table.columns().swap_remove(column).col_type;
+        let integer_bounds = self.table.column_bounds(column).and_then(|(lower, upper)| {
+            Some((
+                read_integer_bound(&lower, &column_type)?,
+                read_integer_bound(&upper, &column_type)?,
+            ))
+        });
+        let may_hold_null = self.table.nullability()[column];
+        if may_hold_null && integer_bounds.is_none() {
+            return None;
+        }
+        Some(ColumnStatistics {
+            may_hold_null,
+            integer_bounds,
+        })
+    }
+}
+
+/// A bound of a column of `column_type` in the integer form DuckDB stores the
+/// column's values in, or `None` for a column DuckDB does not store as an
+/// integer, or a bound that does not fit one.
+fn read_integer_bound(bound: &Scalar<ArrayRef>, column_type: &Type) -> Option<i64> {
+    let bound = arrow::compute::cast(bound.get().0, &physical_arrow_type(column_type)).ok()?;
+    if bound.is_null(0) {
+        return None;
+    }
+    match column_type {
+        Type::Int8 => Some(bound.as_primitive::<Int8Type>().value(0).into()),
+        Type::Int16 => Some(bound.as_primitive::<Int16Type>().value(0).into()),
+        Type::Int32 => Some(bound.as_primitive::<Int32Type>().value(0).into()),
+        Type::Int64 => Some(bound.as_primitive::<Int64Type>().value(0)),
+        Type::UInt8 => Some(bound.as_primitive::<UInt8Type>().value(0).into()),
+        Type::UInt16 => Some(bound.as_primitive::<UInt16Type>().value(0).into()),
+        Type::UInt32 => Some(bound.as_primitive::<UInt32Type>().value(0).into()),
+        Type::UInt64 => i64::try_from(bound.as_primitive::<UInt64Type>().value(0)).ok(),
+        Type::Date => Some(bound.as_primitive::<Date32Type>().value(0).into()),
+        Type::Timestamp | Type::TimestampTz => {
+            Some(bound.as_primitive::<TimestampMicrosecondType>().value(0))
+        }
+        Type::Decimal { .. } => match bound.data_type() {
+            DataType::Decimal64(..) => Some(bound.as_primitive::<Decimal64Type>().value(0)),
+            _ => i64::try_from(bound.as_primitive::<Decimal128Type>().value(0)).ok(),
+        },
+        _ => None,
     }
 }
 

@@ -32,9 +32,9 @@ use crate::expression::{
 };
 use crate::operator::{
     Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan,
-    Distinct, DropTable, DummyScan, Error as OperatorError, Explain, Filter, Input, Insert, Join,
-    JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable, TableFunctionScan,
-    TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
+    Distinct, DropTable, DummyScan, EmptyResult, Error as OperatorError, Explain, Filter, Input,
+    Insert, Join, JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable,
+    TableFunctionScan, TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
 };
 use crate::plan::{self, PlanNode};
 use crate::types::{Type, physical_arrow_type, type_from_logical};
@@ -233,6 +233,7 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::CreateUser(c) => Operator::CreateUser(CreateUser::from_handle(c)?),
         // No view to construct from: this carries no kind-specific payload.
         DuckOperator::DummyScan => Operator::DummyScan(DummyScan),
+        DuckOperator::EmptyResult(empty) => Operator::EmptyResult(EmptyResult::from_handle(empty)?),
         DuckOperator::Explain(explain) => {
             // EXPLAIN ANALYZE would print the plan without ever running the
             // query; reject it rather than silently answer as plain EXPLAIN.

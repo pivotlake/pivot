@@ -59,6 +59,30 @@ pub trait DuckDBTable: Any {
     fn estimate_row_count(&self) -> Option<u64> {
         None
     }
+
+    /// What the backend's metadata says of the values of column `column` (in
+    /// [`duckdb_typed_columns`](DuckDBTable::duckdb_typed_columns) order) in
+    /// the rows a scan of this table reads. Feeds DuckDB's statistics hook:
+    /// the join order optimizer takes a column's distinct count from its
+    /// bounds' span, and statistics propagation proves filters and join
+    /// conditions always true or never true from them, so the statistics must
+    /// hold for every row the scan emits. `None` means unknown.
+    fn column_statistics(&self, _column: usize) -> Option<ColumnStatistics> {
+        None
+    }
+}
+
+/// What a table's metadata says of one column's values; see
+/// [`DuckDBTable::column_statistics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnStatistics {
+    /// Whether any value may be NULL.
+    pub may_hold_null: bool,
+    /// A lower and an upper bound on the non-NULL values, for a column DuckDB
+    /// stores as an integer, in that integer form: a date's days, a
+    /// timestamp's microseconds and a decimal's unscaled value. They need not
+    /// be values the column holds.
+    pub integer_bounds: Option<(i64, i64)>,
 }
 
 /// Newtype around `Option<Box<dyn DuckDBTable>>` needed because CXX cannot declare
@@ -283,6 +307,32 @@ pub(crate) fn pushdown_filter(
         .as_mut()
         .ok_or_else(|| -> Error { "pushdown_filter called on unbound table".into() })?;
     table.pushdown_filter(Expr::from_raw(expr))
+}
+
+pub(crate) fn table_column_statistics(
+    table: &OptionalTableWrapper,
+    column: usize,
+) -> ffi::BridgeColumnStatistics {
+    let table = table
+        .table
+        .as_ref()
+        .expect("column_statistics called on unbound table");
+    match table.column_statistics(column) {
+        Some(statistics) => ffi::BridgeColumnStatistics {
+            known: true,
+            may_hold_null: statistics.may_hold_null,
+            has_bounds: statistics.integer_bounds.is_some(),
+            min: statistics.integer_bounds.map_or(0, |(min, _)| min),
+            max: statistics.integer_bounds.map_or(0, |(_, max)| max),
+        },
+        None => ffi::BridgeColumnStatistics {
+            known: false,
+            may_hold_null: true,
+            has_bounds: false,
+            min: 0,
+            max: 0,
+        },
+    }
 }
 
 pub(crate) fn table_estimate_row_count(table: &OptionalTableWrapper) -> ffi::CardinalityEstimate {

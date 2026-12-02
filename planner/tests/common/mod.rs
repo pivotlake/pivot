@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringViewArray};
+use arrow_array::{ArrayRef, Int32Array, RecordBatch, Scalar, StringViewArray};
 use arrow_json::ArrayWriter;
 use arrow_schema::{Field, Schema};
 use parquet::arrow::ArrowWriter;
@@ -26,6 +26,9 @@ struct TestTable {
     parquet_table: Arc<ParquetTable>,
     columns: Vec<Column>,
     nullability: Vec<bool>,
+    /// Whether the table hands the planner its row-group bounds, which let
+    /// DuckDB's optimizer drop filters it proves always true.
+    reports_column_bounds: bool,
 }
 
 impl TestTable {
@@ -110,6 +113,7 @@ impl TestTable {
             parquet_table,
             columns,
             nullability,
+            reports_column_bounds: false,
         }
     }
 }
@@ -172,6 +176,13 @@ impl BoundTable for TestTable {
         ))
     }
 
+    fn column_bounds(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
+        if !self.reports_column_bounds {
+            return None;
+        }
+        self.parquet_table.column_bounds(column)
+    }
+
     fn estimate_row_count(&self) -> Option<u64> {
         Some(
             self.parquet_table
@@ -207,6 +218,21 @@ impl TestCatalog {
             .lock()
             .unwrap()
             .insert(name.to_string(), TestTable::new(dispatch, name, columns));
+    }
+
+    /// [`add_table`](Self::add_table), for a table that reports its
+    /// row-group bounds to the planner.
+    pub fn add_table_reporting_bounds(
+        &self,
+        dispatch: &Dispatch,
+        name: &str,
+        columns: &[(&str, Type, ArrayRef)],
+    ) {
+        let table = TestTable {
+            reports_column_bounds: true,
+            ..TestTable::new(dispatch, name, columns)
+        };
+        self.tables.lock().unwrap().insert(name.to_string(), table);
     }
 
     /// Register a table whose data spans one parquet file per batch (the files
@@ -326,6 +352,12 @@ impl TestingPlanner {
     /// `Dispatch` so the parquet write/open happens on a worker.
     pub fn add_table(&self, name: &str, columns: &[(&str, Type, ArrayRef)]) {
         self.catalog.add_table(&self.dispatch, name, columns);
+    }
+
+    /// Register an ad-hoc table that reports its row-group bounds.
+    pub fn add_table_reporting_bounds(&self, name: &str, columns: &[(&str, Type, ArrayRef)]) {
+        self.catalog
+            .add_table_reporting_bounds(&self.dispatch, name, columns);
     }
 
     /// Register a table whose data spans one parquet file per batch.

@@ -12,7 +12,7 @@ use crate::catalog_provider::{
     CatalogContext, OptionalTableWrapper, TransactionContext, catalog_bind_table_function,
     catalog_context_default, catalog_context_names, catalog_does_schema_exist,
     catalog_get_scalar_function, catalog_get_table, catalog_table_functions,
-    clone_table_function_table, pushdown_filter, table_estimate_row_count,
+    clone_table_function_table, pushdown_filter, table_column_statistics, table_estimate_row_count,
     table_supports_late_materialization,
 };
 
@@ -109,6 +109,17 @@ pub mod ffi {
         pub rows: u64,
     }
 
+    /// A table column's statistics for DuckDB's optimizer. `known = false`
+    /// when the backend says nothing of the column; `min` and `max` are read
+    /// only when `has_bounds` (see `catalog_provider::ColumnStatistics`).
+    struct BridgeColumnStatistics {
+        pub known: bool,
+        pub may_hold_null: bool,
+        pub has_bounds: bool,
+        pub min: i64,
+        pub max: i64,
+    }
+
     /// Outcome of `extract_plan`.
     ///
     /// On success `error_kind` is empty and `plan` owns DuckDB's resolved plan
@@ -167,6 +178,10 @@ pub mod ffi {
         ) -> CatalogGetScalarFunctionResult;
         fn pushdown_filter(table: &mut OptionalTableWrapper, expr: &Expression) -> Result<bool>;
         fn table_estimate_row_count(table: &OptionalTableWrapper) -> CardinalityEstimate;
+        fn table_column_statistics(
+            table: &OptionalTableWrapper,
+            column: usize,
+        ) -> BridgeColumnStatistics;
         fn table_supports_late_materialization(table: &OptionalTableWrapper) -> bool;
     }
 
@@ -576,6 +591,11 @@ pub mod ffi {
         /// False: the LHS is de-duplicated and the DELIM_GETs sit under the RHS.
         /// True: the join was flipped and the roles reverse.
         fn lo_delim_join_is_flipped(op: &LogicalOperator) -> Result<bool>;
+        fn lo_empty_result_column_count(op: &LogicalOperator) -> Result<usize>;
+        fn lo_empty_result_column_type(
+            op: &LogicalOperator,
+            index: usize,
+        ) -> Result<BridgeLogicalType>;
         fn lo_delim_get_column_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_delim_get_column_type(
             op: &LogicalOperator,
