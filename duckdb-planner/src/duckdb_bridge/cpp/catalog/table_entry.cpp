@@ -105,6 +105,38 @@ static void PivotScanPushdownComplexFilter(ClientContext &context, LogicalGet &g
 	PivotPushdownComplexFilters(get, data.table, filters);
 }
 
+// Accepts a predicate over one of the scan's stored columns into the scan's
+// table filters. DuckDB's row estimates read the filters a scan holds, while a
+// predicate left in a filter above the scan gets a flat default selectivity
+// each time the estimator meets that filter. Execution is unchanged: the bridge
+// hands every table filter back to pivot as a condition over the scan's output
+// column (see `collect_filter` in bridge.cpp).
+static bool PivotScanPushdownExpression(ClientContext &context, const LogicalGet &get, Expression &expr) {
+	if (expr.IsVolatile()) {
+		return false;
+	}
+	optional_ptr<const ColumnBinding> column_binding;
+	bool single_column = true;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+	    expr, [&](const BoundColumnRefExpression &column_ref) {
+		    if (!column_binding) {
+			    column_binding = &column_ref.Binding();
+		    } else if (*column_binding != column_ref.Binding()) {
+			    single_column = false;
+		    }
+	    });
+	if (!column_binding || !single_column || column_binding->table_index != get.table_index) {
+		return false;
+	}
+	auto &column_ids = get.GetColumnIds();
+	auto projected = column_binding->column_index.GetIndex();
+	if (projected >= column_ids.size()) {
+		return false;
+	}
+	auto &column = column_ids[projected];
+	return column.HasPrimaryIndex() && !column.IsVirtualColumn() && !column.HasChildren();
+}
+
 // Expose the table's virtual columns (notably the default `rowid`) so DuckDB's
 // late-materialization optimizer can reference a row-id when it rewrites a wide
 // Top-N/Limit scan into a row-id SEMI join.
@@ -148,6 +180,7 @@ TableFunction PivotTableCatalogEntry::GetScanFunction(ClientContext &context, un
 	TableFunction func(name, {}, nullptr, nullptr);
 	func.get_table_entry = PivotScanGetTableEntry;
 	func.pushdown_complex_filter = PivotScanPushdownComplexFilter;
+	func.pushdown_expression = PivotScanPushdownExpression;
 	// Enabling filter_pushdown lets DuckDB's optimizer passes install filters
 	// into get.table_filters — both `col op const` leftovers and the
 	// DynamicFilters produced by the Top-N pushdown pass. The Rust catalog
