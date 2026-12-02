@@ -477,14 +477,14 @@ fn insert_by_name_matches_the_select_output_names(mut testing_planner: TestingPl
 fn an_unsupported_join_type_is_named_in_the_error(mut testing_planner: TestingPlanner) {
     let error = testing_planner
         .plan(
-            "SELECT l.a, r.b FROM example_table l \
-             FULL JOIN example_table r ON l.a < r.a",
+            "SELECT (SELECT max(b) FROM example_table inner_table \
+             WHERE inner_table.a = example_table.a) FROM example_table",
         )
         .unwrap_err()
         .to_string();
 
     assert!(
-        error.ends_with("Unsupported range join type: FULL"),
+        error.ends_with("Unsupported range join type: LEFT"),
         "{error}"
     );
 }
@@ -1080,8 +1080,8 @@ fn filter_on_a_cte_union_all_pushes_into_every_scan(mut testing_planner: Testing
     ");
 }
 
-// A plain UNION is the same concatenation with a dedup above it, here a group
-// by every column, so the union node never dedups on its own.
+// A plain UNION is the same concatenation with DuckDB's DISTINCT modifier
+// above it, so the union node never dedups on its own.
 #[rstest]
 fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanner) {
     add_other_table(&testing_planner);
@@ -1091,8 +1091,8 @@ fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanne
         .unwrap();
 
     assert_snapshot!(plan.to_string(), @"
-    Projection(#0:Int32)
-      Aggregate(groups: [a:Int32], exprs: [])
+    Distinct(keys: [0])
+      Projection(#0:Int32)
         UnionAll
           Projection(a:Int32)
             Input([a:Int32])
