@@ -58,7 +58,10 @@ query pays a version lookup:
 ```
 
 The workflow's `run_duckdb` checkbox adds that stream to every pass as a
-reference column that never gates.
+reference column that never gates. A query DuckDB fails gets no timing and its
+error is listed in the report; DuckDB's answers are checked once, untimed,
+against the after side's, and a timing whose answer differs is marked `!`.
+Every DuckDB output is uploaded with the report.
 
 ## Queries
 
