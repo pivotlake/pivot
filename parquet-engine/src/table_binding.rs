@@ -17,6 +17,9 @@ use planner::catalog::{
 };
 use planner::expression::Expression;
 
+use crate::reading::scan_live_stats::{
+    FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
+};
 use crate::{
     ParquetTable, PushedPredicate, equality_predicates, materialize, row_group_filter_from,
     scan_order_from, table_input_with_filter_and_eq_predicates,
@@ -36,6 +39,13 @@ pub struct ScanSelection {
     /// free of them here; any other is reported nullable by a scan that
     /// reads no file.
     pub nullability: Vec<bool>,
+    /// How many data files the scan reads: those the filters could not rule
+    /// out by partition or by the files' column bounds.
+    pub files_selected: usize,
+    /// How many data files the table version holds, the ones the filters
+    /// ruled out included. `None` when the table's metadata does not count
+    /// them, as an Iceberg manifest list of format version 1 may not.
+    pub files_in_table: Option<u64>,
 }
 
 /// One version of a catalog table as a [`ParquetTableBinding`] reads and
@@ -145,6 +155,8 @@ impl ParquetTableBinding {
         let selection = Arc::new(ScanSelection {
             row_groups: Arc::new(self.pruned_parquet(&selected.row_groups)),
             nullability: selected.nullability,
+            files_selected: selected.files_selected,
+            files_in_table: selected.files_in_table,
         });
         *cached = Some(Arc::clone(&selection));
         Ok(selection)
@@ -210,12 +222,20 @@ impl BoundTable for ParquetTableBinding {
         // files that shred it, so each row group resolves the path itself.
         let eq_predicates = equality_predicates(&self.list_pushed_predicates());
 
-        // Only a query with live stats is told which row groups the
-        // statistics ruled out, so only it pays for selecting the scan
-        // again as it was before they were removed.
+        // Only a query with live stats is told how many files and row
+        // groups the scan chose from and which row groups the statistics
+        // ruled out, so only it pays for selecting the scan again as it was
+        // before they were removed.
         if dispatcher.live_stats_enabled() {
-            self.table
-                .select_scan(&self.filters)?
+            let selected = self.table.select_scan(&self.filters)?;
+            if let Some(files_in_table) = selected.files_in_table {
+                dispatcher.report_planning_stat(FILES_IN_TABLE, || files_in_table.into());
+            }
+            dispatcher.report_planning_stat(FILES_SELECTED, || selected.files_selected.into());
+            dispatcher.report_planning_stat(ROW_GROUPS_IN_SELECTED_FILES, || {
+                selected.row_groups.row_groups().len().into()
+            });
+            selected
                 .row_groups
                 .report_row_groups_pruned_by_statistics(&self.list_pushed_predicates(), dispatcher);
         }
