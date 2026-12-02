@@ -14,7 +14,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use catalog::{CommitAction, CommitQueue};
+use async_trait::async_trait;
+use catalog::{CommitAction, CommitQueue, apply_on_blocking_pool};
 use dispatch::RecordBatchOperatorSpec;
 use iceberg::spec::{FormatVersion, Schema};
 use iceberg_tables::Table;
@@ -100,6 +101,7 @@ pub(crate) struct PendingInsert {
     pub uploaded_files: UploadedFiles,
 }
 
+#[async_trait]
 impl CommitAction<IcebergDatastore> for PendingInsert {
     /// Commit the files as one append snapshot and publish the table at the
     /// committed version into the datastore's index, so the next query sees the
@@ -107,8 +109,23 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
     /// removes the files it wrote, as a discard does: nothing names them. A
     /// commit whose outcome is unknown may have succeeded, so its files stay.
     /// Once the commit has succeeded so has the statement: a version
-    /// that cannot be entered now is seen at the next refresh.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
+    /// that cannot be entered now is seen at the next refresh. All of it
+    /// runs on the blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || self.commit_uploads(&datastore)).await
+    }
+
+    /// Delete every file the INSERT uploaded: none is in a snapshot, so no
+    /// reader can be holding one.
+    fn discard(self: Box<Self>) {
+        self.uploaded_files.delete_all();
+    }
+}
+
+impl PendingInsert {
+    /// Commit the uploaded files and publish the version they wrote
+    /// ([`CommitAction::apply`]). Blocking catalog and store I/O.
+    fn commit_uploads(&self, datastore: &IcebergDatastore) -> CatalogResult<()> {
         let uploads = self.uploaded_files.take();
         if uploads.is_empty() {
             return Ok(());
@@ -134,14 +151,6 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
         Ok(())
     }
 
-    /// Delete every file the INSERT uploaded: none is in a snapshot, so no
-    /// reader can be holding one.
-    fn discard(self: Box<Self>) {
-        self.uploaded_files.delete_all();
-    }
-}
-
-impl PendingInsert {
     /// Commit `files`, written by the bound table, as one append snapshot,
     /// and hand back the table at the committed version. The first commit is
     /// built on the bound table as it is held, without asking the catalog

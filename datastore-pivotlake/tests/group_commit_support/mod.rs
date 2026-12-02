@@ -68,12 +68,14 @@ pub fn commit_together(
         .collect()
 }
 
-/// Refuse manifest writes before a table version can reference them.
+/// Refuse manifest writes before a table version can reference them, or
+/// panic when asked for a listing.
 #[derive(Debug)]
 pub struct RejectingStore {
     pub inner: Arc<dyn ObjectStore>,
     pub reject_manifests: AtomicBool,
     pub rejected_writes: AtomicUsize,
+    pub panic_on_listing: AtomicBool,
 }
 
 impl ObjectStore for RejectingStore {
@@ -118,6 +120,10 @@ impl ObjectStore for RejectingStore {
         name_prefix: &str,
         after: Option<&str>,
     ) -> object_storage::Result<DirectoryListing> {
+        assert!(
+            !self.panic_on_listing.load(Ordering::SeqCst),
+            "the listing panicked"
+        );
         self.inner.list_filtered(directory, name_prefix, after)
     }
 

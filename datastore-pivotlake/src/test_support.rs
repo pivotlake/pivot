@@ -32,7 +32,7 @@ use crate::iceberg::directory_metadata_store::{
 };
 use crate::table::TableFile;
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
-use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat};
+use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat, Vacuumer};
 
 /// The files of one partition, beside the partition, each as the record
 /// the compacter takes of it.
@@ -112,6 +112,17 @@ impl PivotlakeDatastore {
     }
 }
 
+impl Vacuumer {
+    /// Run one round ([`vacuum_all`](Self::vacuum_all)) to its end from
+    /// outside a runtime, on a runtime of its own.
+    pub fn vacuum_all_blocking(&self, now_ms: u64) -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(self.vacuum_all(now_ms))
+    }
+}
+
 impl TableCommitQueue {
     /// How many requests no turn has taken yet.
     fn count_pending(&self) -> usize {
@@ -120,10 +131,16 @@ impl TableCommitQueue {
 }
 
 impl CatalogTable {
-    /// Hold an exclusive commit turn while `action` arranges concurrent writers.
+    /// Hold an exclusive commit turn while `action` arranges concurrent
+    /// writers. Called from outside a runtime: the turn is waited for, and
+    /// runs, on a runtime of its own.
     pub fn with_commit_turn<T>(&self, action: impl FnOnce() -> T) -> T {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
         let queue = self.commit_queue();
-        let _turn = queue.acquire_turn();
+        let _turn = runtime.block_on(queue.acquire_turn()).unwrap();
         action()
     }
 

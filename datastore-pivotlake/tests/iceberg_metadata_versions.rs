@@ -207,7 +207,7 @@ fn vacuum_from_another_process(db: &Database, now_ms: u64) {
     )
     .unwrap();
     Vacuumer::new(DEFAULT_VACUUM_POLL, other_process)
-        .vacuum_all(now_ms)
+        .vacuum_all_blocking(now_ms)
         .unwrap();
 }
 
@@ -599,7 +599,7 @@ fn an_expiry_whose_outcome_is_unknown_hands_back_no_metadata_file_to_delete() {
     faults.fail_metadata_puts.store(true, Ordering::SeqCst);
 
     let error = Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())
-        .vacuum_all(now_ms() + FIVE_HOURS_MS)
+        .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
         .expect_err("the expiry's outcome is unknown");
 
     assert!(error.may_have_committed());

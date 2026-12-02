@@ -13,21 +13,34 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use crossbeam_deque::{Injector, Steal};
 use planner::catalog::{Error as CatalogError, Result as CatalogResult};
 
 /// One durable effect a statement staged on its transaction against a
 /// datastore of type `D`.
-pub trait CommitAction<D>: Send {
-    /// Make the effect durable and visible. Blocking I/O: the commit runs
-    /// every action on the blocking pool.
-    fn apply(self: Box<Self>, datastore: &D) -> CatalogResult<()>;
+#[async_trait]
+pub trait CommitAction<D: Send + Sync + 'static>: Send {
+    /// Make the effect durable and visible. The commit awaits it on an async
+    /// worker, so whatever blocks (store or catalog I/O) runs on the
+    /// blocking pool ([`apply_on_blocking_pool`]).
+    async fn apply(self: Box<Self>, datastore: Arc<D>) -> CatalogResult<()>;
 
     /// Undo what the action put outside the catalog before its commit: a
     /// rolled-back or never-committed INSERT removes the files it uploaded.
     /// Best effort: what cannot be removed is logged and left behind,
-    /// unreferenced.
+    /// unreferenced. Blocking I/O: called off the async workers.
     fn discard(self: Box<Self>);
+}
+
+/// Run `apply`, the blocking part of an action's commit, on the blocking
+/// pool, and wait for it without holding an async worker.
+pub async fn apply_on_blocking_pool<T: Send + 'static>(
+    apply: impl FnOnce() -> CatalogResult<T> + Send + 'static,
+) -> CatalogResult<T> {
+    tokio::task::spawn_blocking(apply)
+        .await
+        .map_err(|error| CatalogError::Other(format!("commit thread panicked: {error}").into()))?
 }
 
 /// The queue a transaction's statements stage their actions on, shared
@@ -36,7 +49,7 @@ pub type CommitQueue<D> = Arc<Injector<Box<dyn CommitAction<D>>>>;
 
 /// The actions one transaction staged against a datastore, awaiting its
 /// commit in the order they were staged.
-pub struct StagedCommit<D> {
+pub struct StagedCommit<D: Send + Sync + 'static> {
     datastore: Arc<D>,
     actions: CommitQueue<D>,
     /// Whether commit has run. A second commit is refused, and the drop
@@ -63,10 +76,14 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
         Arc::clone(&self.actions)
     }
 
-    /// Apply every staged action in order on the blocking pool. A read-only
-    /// transaction staged nothing and finishes inline. A failure stops the
-    /// commit, keeps the effects applied before it, and discards the actions
-    /// after it.
+    /// Apply every staged action in order, each awaited to its end before
+    /// the next starts. A read-only transaction staged nothing and finishes
+    /// inline. A failure stops the commit, keeps the effects applied before
+    /// it, and discards the actions after it on the blocking pool.
+    ///
+    /// The actions are applied by a task of their own, so a caller that
+    /// stops waiting leaves the commit running to its end: no staged action
+    /// is left neither applied nor discarded.
     pub async fn commit(&self) -> CatalogResult<()> {
         // Marked at entry, not on success: the swap refuses a second commit,
         // and a failed commit has already drained the staged state, so the
@@ -79,20 +96,24 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
         }
         let datastore = Arc::clone(&self.datastore);
         let actions = drain_injector(&self.actions);
-        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+        tokio::spawn(async move {
             let mut actions = actions.into_iter();
             while let Some(action) = actions.next() {
-                if let Err(error) = action.apply(&datastore) {
-                    for unapplied in actions {
-                        unapplied.discard();
-                    }
+                if let Err(error) = action.apply(Arc::clone(&datastore)).await {
+                    apply_on_blocking_pool(move || {
+                        for unapplied in actions {
+                            unapplied.discard();
+                        }
+                        Ok(())
+                    })
+                    .await?;
                     return Err(error);
                 }
             }
             Ok(())
         })
         .await
-        .map_err(|error| CatalogError::Other(format!("commit thread panicked: {error}").into()))?
+        .map_err(|error| CatalogError::Other(format!("commit task panicked: {error}").into()))?
     }
 
     /// Discard every staged action, removing what it already wrote. Blocking
@@ -110,7 +131,7 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
 /// them here, so no owner mistake can leave them in limbo. Reaching this is
 /// a bug in the owner, hence the warning; read-only transactions drop
 /// silently.
-impl<D> Drop for StagedCommit<D> {
+impl<D: Send + Sync + 'static> Drop for StagedCommit<D> {
     fn drop(&mut self) {
         if self.committed.load(Ordering::Acquire) {
             return;
@@ -165,8 +186,9 @@ mod tests {
         journal: Arc<Journal>,
     }
 
+    #[async_trait]
     impl CommitAction<Journal> for Step {
-        fn apply(self: Box<Self>, journal: &Journal) -> CatalogResult<()> {
+        async fn apply(self: Box<Self>, journal: Arc<Journal>) -> CatalogResult<()> {
             if self.fails {
                 return Err(CatalogError::Other(format!("{} failed", self.name).into()));
             }

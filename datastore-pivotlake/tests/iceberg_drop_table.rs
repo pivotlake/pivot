@@ -14,7 +14,7 @@ use planner::catalog::SchemaQualifiedTableName;
 
 fn vacuum(db: &Database, now_ms: u64) {
     Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone()))
-        .vacuum_all(now_ms)
+        .vacuum_all_blocking(now_ms)
         .unwrap();
 }
 
