@@ -4,7 +4,8 @@
 # comparison with pivot-bench, either over the SAME normalized parquet
 # directories pivot reads (see setup.sql / prep-tpch-data.sh; each base table
 # is exposed as a view, so the unmodified official qNN.sql files run as-is),
-# or over a native DuckDB database of the same data.
+# over a native DuckDB database of the same data, or over the pivotlake
+# Iceberg tables pivot-bench's --datastore serves.
 #
 # Usage:
 #   ./run-duckdb.sh --source ~/tpch-sf100                    # all queries, 1 run
@@ -13,15 +14,27 @@
 #   ./run-duckdb.sh --source ~/tpch-sf100 --no-drop-caches   # skip the cache drop
 #   ./run-duckdb.sh --source ~/tpch-sf100 --query 12 --write-expected  # write q12.tsv
 #   ./run-duckdb.sh --data native --source /mnt/nvme/tpch-native.duckdb --query 12
+#   ./run-duckdb.sh --data iceberg --source s3://pivotlake-tpch-iceberg/sf100/
 #   ./run-duckdb.sh --source ~/tpch-sf100 --sleep 500        # quiet gap between queries
 #
 # We always report DuckDB's own `.timer` "Run Time" (query execution only).
 #
-# --data parquet|native  (default parquet)
+# --data parquet|native|iceberg  (default parquet)
 #   parquet: --source is the dataset root directory; each table is a view over
 #     its parquet files.
 #   native:  --source is a .duckdb database file holding the base tables (see
 #     fetch-native-dbs.sh); opened read-only.
+#   iceberg: --source is a pivotlake datastore root on S3 whose tables are
+#     Iceberg (s3://bucket/prefix/), read anonymously with the aws cli and
+#     DuckDB's iceberg and httpfs extensions. Before anything is timed, each
+#     table of the datastore's main schema is resolved to the metadata file of
+#     its current version (the highest numbered v<20 digits>.metadata.json in
+#     its metadata/ directory, pivot's own rule; pivot writes no
+#     version-hint.text) and becomes a view over iceberg_scan of that one
+#     file, which spares DuckDB the version lookup a table directory costs on
+#     every query. Creating the views reads each table's metadata file,
+#     manifest list and manifests, so in per-run mode the timed queries find
+#     them cached and fetch only data.
 #
 # --duckdb-process per-run|per-query|per-iteration  (default per-run)
 #   per-run: ONE duckdb process executes the whole query list, so every query
@@ -62,7 +75,7 @@ duckdb_process="per-run"
 data="parquet"
 
 usage() {
-    sed -n '3,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -89,16 +102,20 @@ case "$duckdb_process" in
 esac
 
 case "$data" in
-    parquet|native) ;;
-    *) echo "error: --data must be parquet|native (got '$data')" >&2; usage 1 ;;
+    parquet|native|iceberg) ;;
+    *) echo "error: --data must be parquet|native|iceberg (got '$data')" >&2; usage 1 ;;
 esac
 
 [[ -n "$source_path" ]] || { echo "error: --source is required" >&2; usage 1; }
-if [[ "$data" == "parquet" ]]; then
-    [[ -d "$source_path" ]] || { echo "error: --source must be the dataset root directory" >&2; exit 1; }
-else
-    [[ -f "$source_path" ]] || { echo "error: --source must be a .duckdb database file" >&2; exit 1; }
-fi
+case "$data" in
+    parquet)
+        [[ -d "$source_path" ]] || { echo "error: --source must be the dataset root directory" >&2; exit 1; } ;;
+    native)
+        [[ -f "$source_path" ]] || { echo "error: --source must be a .duckdb database file" >&2; exit 1; } ;;
+    iceberg)
+        [[ "$source_path" =~ ^s3://[^/]+ ]] || { echo "error: --source must be an s3:// datastore root" >&2; exit 1; }
+        command -v aws >/dev/null 2>&1 || { echo "error: aws cli not found on PATH" >&2; exit 1; } ;;
+esac
 
 command -v duckdb >/dev/null 2>&1 || {
     echo "error: duckdb not found on PATH" >&2
@@ -111,14 +128,62 @@ flush_page_cache() {
     echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
 }
 
-# One view per base table over its parquet directory; a native database
-# already holds the base tables and needs no setup.
+# Fills session_setup and setup for the pivotlake datastore at source_path.
+# The extensions are installed here, outside any timed process, so no download
+# lands in a timing. Each table of the main schema becomes a view over
+# iceberg_scan of the metadata file of its current version: the datastore's
+# manifest names the table's directory, and the version is the highest
+# numbered metadata file there, the padded names sorting in version order.
+build_iceberg_setup() {
+    local root="${source_path%/}/"
+    local bucket="${root#s3://}"
+    bucket="${bucket%%/*}"
+    local key_prefix="${root#"s3://$bucket/"}"
+    local region manifest table_locations name location listed_keys current_metadata_key
+
+    duckdb -c "INSTALL iceberg; INSTALL httpfs;" >/dev/null
+    region="$(aws s3api head-bucket --no-sign-request --bucket "$bucket" \
+        --query BucketRegion --output text)"
+    manifest="$(aws s3 cp --no-sign-request --region "$region" --only-show-errors \
+        "${root}_pivot_manifest.json" -)"
+    table_locations="$(python3 -I -c '
+import json, sys
+manifest = json.load(sys.stdin)
+(main,) = [schema for schema in manifest["schemas"] if schema["name"] == "main"]
+for name, table_id in main["table_ids"].items():
+    print(name, manifest["table_locations"][table_id])
+' <<<"$manifest")"
+
+    # A table's files never change once written (a new version is a new
+    # metadata file), so the HTTP metadata cache can stop the HEAD a scan
+    # sends before reading a file from repeating on every query.
+    session_setup="LOAD iceberg; LOAD httpfs; SET s3_region='$region'; SET enable_http_metadata_cache=true;"$'\n'
+    while read -r name location; do
+        listed_keys="$(aws s3api list-objects-v2 --no-sign-request --region "$region" \
+            --bucket "$bucket" --prefix "$key_prefix$location/metadata/v" \
+            --query 'Contents[].Key' --output text)"
+        current_metadata_key="$(tr '\t' '\n' <<<"$listed_keys" \
+            | { grep -E '/v[0-9]{20}\.metadata\.json$' || true; } | sort | tail -n 1)"
+        [[ -n "$current_metadata_key" ]] || {
+            echo "error: no metadata file in $root$location/metadata/" >&2
+            exit 1
+        }
+        setup+="CREATE VIEW $name AS SELECT * FROM iceberg_scan('s3://$bucket/$current_metadata_key');"$'\n'
+    done <<<"$table_locations"
+}
+
+# Statements every duckdb process runs before it reads anything
+# (session_setup), and one view per base table (setup). A native database
+# already holds the base tables and needs neither.
+session_setup=""
 setup=""
 if [[ "$data" == "parquet" ]]; then
     tables=(lineitem orders customer part partsupp supplier nation region)
     for t in "${tables[@]}"; do
         setup+="CREATE VIEW $t AS SELECT * FROM read_parquet('${source_path%/}/$t/*.parquet');"$'\n'
     done
+elif [[ "$data" == "iceberg" ]]; then
+    build_iceberg_setup
 fi
 
 # Build the list of qNN.sql files to run.
@@ -148,16 +213,17 @@ else
 fi
 echo
 
-# Parquet mode persists the views into a throwaway .db once, then opens it
-# fresh each iteration with parquet metadata caching on, so a timed run
-# doesn't pay the view re-creation. Native mode opens the database itself,
-# read-only so a run can never dirty it.
+# Parquet and iceberg modes persist the views into a throwaway .db once, then
+# open it fresh each iteration (re-running the session setup, which a .db does
+# not keep) with parquet metadata caching on, so a timed run doesn't pay the
+# view re-creation. Native mode opens the database itself, read-only so a run
+# can never dirty it.
 if [[ "$write_expected" != "1" && "$duckdb_process" != "per-run" ]]; then
-    if [[ "$data" == "parquet" ]]; then
+    if [[ "$data" != "native" ]]; then
         query_db="$(mktemp -u)-tpch.db"
         trap 'rm -f "$query_db" "$query_db".wal' EXIT
-        duckdb "$query_db" -c "$setup" >/dev/null 2>&1
-        iter_cmd=(duckdb "$query_db" -c "SET parquet_metadata_cache=true" -c ".timer on")
+        duckdb "$query_db" -c "$session_setup$setup" >/dev/null 2>&1
+        iter_cmd=(duckdb "$query_db" -c "${session_setup}SET parquet_metadata_cache=true" -c ".timer on")
     else
         iter_cmd=(duckdb -readonly "$source_path" -c ".timer on")
     fi
@@ -174,8 +240,8 @@ if [[ "$write_expected" != "1" && "$duckdb_process" == "per-run" ]]; then
     trap 'rm -f "$script" "$flush_helper"' EXIT
     printf 'sync\necho 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null\n' >"$flush_helper"
     {
-        if [[ "$data" == "parquet" ]]; then
-            printf '%s' "$setup"
+        if [[ "$data" != "native" ]]; then
+            printf '%s' "$session_setup$setup"
             echo "SET parquet_metadata_cache=true;"
         fi
         echo ".timer on"
@@ -213,7 +279,7 @@ for f in "${query_files[@]}"; do
         expected_cmd=(duckdb)
         [[ "$data" == "native" ]] && expected_cmd=(duckdb -readonly "$source_path")
         printf '%s\n.headers off\n.nullvalue '\'''\''\n.mode tabs\n.output %s\n%s\n' \
-            "$setup" "$out_file" "$sql" \
+            "$session_setup$setup" "$out_file" "$sql" \
             | "${expected_cmd[@]}"
         echo "  wrote $out_file ($(wc -l < "$out_file" | tr -d ' ') rows)"
         echo

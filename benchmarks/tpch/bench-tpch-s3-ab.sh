@@ -28,6 +28,13 @@
 # --regression-pct fails the run, as does a missing timing or an output
 # mismatch between the two sides.
 #
+# With --duckdb, DuckDB gets the same stream shape over the same Iceberg
+# tables as a reference column via run-duckdb.sh: one fresh duckdb process
+# per pass, the same gap between queries, each table a view pinned to the
+# metadata file of its current version. Creating the views reads every
+# table's metadata and manifests before the stream starts, so the column
+# times data reads alone. It never gates.
+#
 # One pivot-bench drives both servers: the after commit's, since serving an
 # existing datastore (--datastore) is the client's feature and the before
 # commit may predate it. The client links no engine code, so the choice does
@@ -47,18 +54,20 @@
 #     --datastore-root s3://bucket [--scale sf100|sf1000] \
 #     --cache-prefix s3://bucket/cache \
 #     [--mode pgo|release] [--passes 3] [--regression-pct 10] \
-#     [--query q06,q12] [--bench-env 'PIVOT_X=1 PIVOT_Y=true'] \
+#     [--query q06,q12] [--duckdb] [--bench-env 'PIVOT_X=1 PIVOT_Y=true'] \
 #     [--report /tmp/ab-report.txt] [--before-label <sha>] [--after-label <sha>]
 
 set -uo pipefail
 
-# The shared library sits in ../lib in the repo, but the workflow ships both
-# files flat into one /tmp directory on the box; find it either way.
+# The shared library sits in ../lib in the repo and the DuckDB runner next to
+# this script, but the workflow ships all three flat into one /tmp directory
+# on the box; find them either way.
 _here="${BASH_SOURCE[0]%/*}"
 _common="$_here/bench-ab-common.sh"
 [[ -f "$_common" ]] || _common="$_here/../lib/bench-ab-common.sh"
 # shellcheck source=../lib/bench-ab-common.sh
 source "$_common"
+duckdb_runner="$_here/run-duckdb.sh"
 
 pid_file="${PID_FILE:-/tmp/bench-tpch-s3-ab.pid}"
 echo $$ >"$pid_file"
@@ -83,6 +92,7 @@ mode="pgo"
 passes=3
 regression_pct=10
 queries=""
+run_duckdb=0
 bench_env=""
 report="/tmp/ab-report.txt"
 before_label="before"
@@ -102,6 +112,7 @@ while [[ $# -gt 0 ]]; do
         --passes)         passes="$2"; shift 2 ;;
         --regression-pct) regression_pct="$2"; shift 2 ;;
         --query)          queries="$2"; shift 2 ;;
+        --duckdb)         run_duckdb=1; shift ;;
         # Extra environment for both sides' profiling and measurement runs,
         # space-separated KEY=VALUE pairs, applied identically to keep the
         # comparison like for like.
@@ -119,6 +130,11 @@ done
 if [[ "$mode" != "pgo" && "$mode" != "release" ]]; then
     echo "error: --mode must be pgo or release" >&2
     exit 2
+fi
+# Fail before the builds, not after them, when the DuckDB column cannot run.
+if [[ "$run_duckdb" == "1" ]]; then
+    [[ -f "$duckdb_runner" ]] || { echo "error: --duckdb needs $duckdb_runner" >&2; exit 2; }
+    command -v duckdb >/dev/null 2>&1 || { echo "error: --duckdb needs duckdb on PATH" >&2; exit 2; }
 fi
 
 ab_common_init
@@ -144,6 +160,23 @@ run_power() {
     # between the query id and the time.
     grep -E "Query q[0-9]+.*[0-9]ms$" <<<"$out" \
         | sed -E 's/^.*Query (q[0-9]+).*[[:space:]]([0-9]+)ms$/\1 \2/'
+}
+
+# The same stream shape for DuckDB via run-duckdb.sh, over the same Iceberg
+# tables: one fresh duckdb process streams every query once, the same gap
+# between queries, no cache drops inside the stream (the caller drops them
+# once before it). Query files come from the after checkout. Echoes
+# "<query> <ms>" per line.
+run_duckdb_power() {
+    local out
+    out="$(bash "$duckdb_runner" --suite-dir "$after_dir/benchmarks/tpch" \
+        --data iceberg --source "$measure_datastore" --query "$queries" \
+        --iterations 1 --sleep "$power_sleep" --no-drop-caches 2>&1)" || true
+    awk '/^=== q[0-9]+ ===$/ { query = $2; next }
+        /Run Time/ {
+            for (i = 1; i <= NF; i++)
+                if ($i == "real") { printf "%s %d\n", query, $(i + 1) * 1000; break }
+        }' <<<"$out"
 }
 
 # Produce a profile for one side on the sf1 datastore: the client drives the
@@ -302,28 +335,38 @@ for pass in $(seq "$passes"); do
     run_power "$after_server" "$after_dir" >"$stream"
     awk -v side=after 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
     echo "    pass $pass after: $(wc -l <"$stream") queries timed"
+    if [[ "$run_duckdb" == "1" ]]; then
+        drop_caches; sleep 3
+        run_duckdb_power >"$stream"
+        awk -v side=duckdb 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
+        echo "    pass $pass duckdb: $(wc -l <"$stream") queries timed"
+    fi
 done
 
 # ---------------------------------------------------------------------------
 # Report + gate. Cold, the only number a power stream yields, is the gate.
+# DuckDB, when present, is a reference only.
 # ---------------------------------------------------------------------------
 {
     echo "=== TPC-H S3 A/B: '$before_label' (before) vs '$after_label' (after) ==="
     echo "mode=$mode datastore=$measure_datastore passes=$passes regression_pct=$regression_pct"
     echo "shape: cold power runs; per side and pass, one process starts a fresh server and streams every query once, ${power_sleep}ms apart; cold = per-query min across passes"
+    [[ "$run_duckdb" == "1" ]] && echo "duckdb column: $(duckdb --version) over the same Iceberg tables, one process per pass, each view pinned to its table's current metadata file; table metadata and manifests are read when the views are created, before the timed stream"
     [[ -n "$bench_env" ]] && echo "bench_env=$bench_env"
     [[ "$mode" == "release" ]] && echo "NOTE: release mode is non-PGO; numbers carry code-alignment noise, use for iteration only"
     echo "correctness (before vs after, 1e-6 relative): $correctness"
     echo
 } >"$report"
 
-failures="$(awk -F'\t' -v t="$regression_pct" '
+failures="$(awk -F'\t' -v t="$regression_pct" -v duck="$run_duckdb" '
 function pct(b, a) { b = (b < 1 ? 1 : b); return (a - b) / b * 100 }
 function valid(x) { return (x != "") }
 function keepmin(arr, k, v) { if (!(k in arr) || v + 0 < arr[k] + 0) arr[k] = v }
 { keepmin(c, $1 "," $2, $3); if (!seen[$1]++) order[n++] = $1 }
 END {
-    printf "%-5s %8s %8s %8s  status\n", "query", "cold_b", "cold_a", "coldD%" > "/dev/stderr"
+    hdr = sprintf("%-5s %8s %8s %8s", "query", "cold_b", "cold_a", "coldD%")
+    if (duck == 1) hdr = hdr sprintf("   %8s %7s", "duckdb", "a/dk")
+    print hdr "  status" > "/dev/stderr"
     for (i = 0; i < n; i++) {
         q = order[i]
         cb = c[q ",before"]; ca = c[q ",after"]
@@ -335,7 +378,13 @@ END {
             if (cp >= t) { status = "REGRESSION"; print q " cold " cd }
             else if (cp <= -t) status = "improved"
         }
-        printf "%-5s %8s %8s %8s  %s\n", q, cb, ca, cd, status > "/dev/stderr"
+        line = sprintf("%-5s %8s %8s %8s", q, cb, ca, cd)
+        if (duck == 1) {
+            dc = c[q ",duckdb"]; ratio = "-"
+            if (valid(ca) && valid(dc)) ratio = sprintf("%.2fx", (ca + 10) / (dc + 10))
+            line = line sprintf("   %8s %7s", dc, ratio)
+        }
+        print line "  " status > "/dev/stderr"
         if (valid(cb) && valid(ca)) {
             best = (cb < ca ? cb : ca)
             bcl += log((cb + 10) / (best + 10)); acl += log((ca + 10) / (best + 10)); cn++
