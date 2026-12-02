@@ -432,11 +432,7 @@ impl CompactionRead {
             let room = self.row_group_being_ordered.count_room_for_next_run();
             match self.merge.plan_next_run(room as u64)? {
                 NextRun::Found { file, rows } => {
-                    self.row_group_being_ordered.append_run(
-                        file,
-                        self.merge.count_merged_rows(file) - rows,
-                        rows as u32,
-                    );
+                    self.row_group_being_ordered.append_run(file, rows as u32);
                     has_ordered_rows = true;
                     self.has_ordered_rows_since_sort_columns_were_fetched = true;
                     self.are_sort_keys_ahead_released = false;
@@ -526,54 +522,77 @@ impl CompactionRead {
         let mut has_started = false;
         for position in 0..self.output_row_groups.len() {
             while let Some(next) = self.output_row_groups[position].find_next_to_decode() {
-                let row_group = &self.output_row_groups[position];
-                let rows_end_per_file = row_group.merged_batches[next.batch]
-                    .rows_per_file
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rows)| !rows.is_empty())
-                    .map(|(file, rows)| (file, rows.end));
-                let is_every_row_released = rows_end_per_file.clone().all(|(file, rows_end)| {
-                    rows_end <= self.files[file].released_rows_end[next.column]
-                });
-                let is_required = position == 0
-                    && row_group.find_first_unsent() == Some(next)
-                    && !self.requests.memory_budget.has_output_row_group_in_flight();
-                if !is_every_row_released && !is_required {
-                    let unrequested_bytes: usize = rows_end_per_file
-                        .clone()
-                        .map(|(file, rows_end)| {
-                            self.files[file].count_unrequested_bytes(next.column, rows_end)
-                        })
-                        .sum();
-                    let may_release = self.released_batches.len() < MOST_BATCHES_RELEASED_AHEAD
-                        && self.requests.memory_budget.has_room_for(unrequested_bytes);
-                    if !may_release {
+                if self.has_unreleased_rows(position, next) {
+                    if !self.may_release(position, next) {
                         return has_started;
                     }
-                }
-                for (file, rows_end) in rows_end_per_file.clone() {
-                    let rows_end_limit = row_group
-                        .find_rows_end_of_file(file)
-                        .expect("a row group takes rows from the files its merged batches do");
-                    self.files[file].start_decoding_rows(
-                        next.column,
-                        rows_end,
-                        rows_end_limit,
-                        &mut self.requests,
-                    );
-                }
-                if !is_every_row_released {
-                    self.released_batches.push_back(ReleasedBatch {
-                        column: next.column,
-                        files: rows_end_per_file.map(|(file, _)| file).collect(),
-                    });
+                    self.release_merged_batch(position, next);
                 }
                 self.output_row_groups[position].record_decoding_started();
                 has_started = true;
             }
         }
         has_started
+    }
+
+    /// Whether any row of the merged batch `batch` of the ordered output
+    /// row group at `position` is not released yet.
+    ///
+    /// The batch's rows end, in every file, where the output has got to in
+    /// that file, so every file is looked at alike.
+    fn has_unreleased_rows(&self, position: usize, batch: ColumnBatch) -> bool {
+        let rows_per_file =
+            &self.output_row_groups[position].merged_batches[batch.batch].rows_per_file;
+        let mut rows_of_files = rows_per_file.iter().zip(&self.files);
+        rows_of_files.any(|(rows, file)| rows.end > file.released_rows_end[batch.column])
+    }
+
+    /// Whether the unreleased rows of the merged batch `batch` of the
+    /// ordered output row group at `position` may be released now (see
+    /// [`start_decoding_other_columns`](Self::start_decoding_other_columns)).
+    fn may_release(&self, position: usize, batch: ColumnBatch) -> bool {
+        let row_group = &self.output_row_groups[position];
+        let memory_budget = &self.requests.memory_budget;
+        let is_required = position == 0
+            && row_group.find_first_unsent() == Some(batch)
+            && !memory_budget.has_output_row_group_in_flight();
+        if is_required {
+            return true;
+        }
+        if self.released_batches.len() >= MOST_BATCHES_RELEASED_AHEAD {
+            return false;
+        }
+        let rows_per_file = &row_group.merged_batches[batch.batch].rows_per_file;
+        let unrequested_bytes: usize = rows_per_file
+            .iter()
+            .zip(&self.files)
+            .map(|(rows, file)| file.count_unrequested_bytes(batch.column, rows.end))
+            .sum();
+        memory_budget.has_room_for(unrequested_bytes)
+    }
+
+    /// Release the rows of the merged batch `batch` of the ordered output
+    /// row group at `position`, in every file it takes rows from, and keep
+    /// it among the released merged batches until those files are cut.
+    fn release_merged_batch(&mut self, position: usize, batch: ColumnBatch) {
+        let row_group = &self.output_row_groups[position];
+        let rows_per_file = &row_group.merged_batches[batch.batch].rows_per_file;
+        let mut files = Vec::new();
+        for (file, rows) in rows_per_file.iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            self.files[file].start_decoding_rows(
+                batch.column,
+                rows.end,
+                row_group.find_rows_end_of_file(file),
+                &mut self.requests,
+            );
+            files.push(file);
+        }
+        let column = batch.column;
+        self.released_batches
+            .push_back(ReleasedBatch { column, files });
     }
 
     /// Forget the released merged batches, from the oldest, whose rows were

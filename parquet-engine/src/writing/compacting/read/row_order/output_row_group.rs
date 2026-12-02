@@ -12,8 +12,10 @@ pub(crate) struct MergedBatch {
     /// The runs the batch consists of, in output order. They are shared
     /// with the columns of the batch that were sent on.
     pub(crate) runs: Arc<Vec<FileRun>>,
-    /// For each input file, the file rows the batch takes from it. Empty
-    /// for a file the batch takes no row from.
+    /// For each input file, the file rows the batch takes from it. For a
+    /// file the batch takes no row from, it is empty and lies at the file's
+    /// next row to merge. So every range ends where the rows end that the
+    /// output takes from the file up to and including this batch.
     pub(crate) rows_per_file: Vec<Range<u64>>,
 }
 
@@ -48,6 +50,9 @@ pub(crate) struct OutputRowGroup {
     /// numbered from 0 in output order.
     pub(crate) output_idx: usize,
     pub(crate) merged_batches: Vec<MergedBatch>,
+    /// For each input file, its first file row that neither this row group
+    /// nor an earlier one takes.
+    next_row_per_file: Vec<u64>,
     /// The first merged batch of a column whose rows' decoding was not
     /// started yet. The columns are started in order, and each column's
     /// merged batches in order, so the decoding of everything before this
@@ -76,6 +81,7 @@ impl OutputRowGroup {
             file_count,
             output_idx: 0,
             merged_batches: Vec::new(),
+            next_row_per_file: vec![0; file_count],
             next_to_decode: ColumnBatch {
                 column: 0,
                 batch: 0,
@@ -89,6 +95,7 @@ impl OutputRowGroup {
     pub(crate) fn start_next(&self) -> Self {
         Self {
             output_idx: self.output_idx + 1,
+            next_row_per_file: self.next_row_per_file.clone(),
             ..Self::new(
                 self.sent_batches.len(),
                 self.file_count,
@@ -126,26 +133,26 @@ impl OutputRowGroup {
         room_in_batch.min(self.row_limit - self.count_rows())
     }
 
-    /// Record that the row group's next `rows` rows are the rows of `file`
-    /// from file row `first_row` on. They go to the last merged batch, or
-    /// to a new one if the last is full.
-    pub(crate) fn append_run(&mut self, file: usize, first_row: u64, rows: u32) {
+    /// Record that the row group's next `rows` rows are the next rows of
+    /// `file`: a file's rows are merged in file order. They go to the last
+    /// merged batch, or to a new one if the last is full.
+    pub(crate) fn append_run(&mut self, file: usize, rows: u32) {
         let is_last_batch_full = self
             .merged_batches
             .last()
             .is_none_or(|batch| batch.count_rows() == self.merged_batch_rows);
         if is_last_batch_full {
+            let next_row_per_file = self.next_row_per_file.iter();
             self.merged_batches.push(MergedBatch {
                 runs: Arc::new(Vec::new()),
-                rows_per_file: vec![0..0; self.file_count],
+                rows_per_file: next_row_per_file
+                    .map(|&next_row| next_row..next_row)
+                    .collect(),
             });
         }
         let batch = self.merged_batches.last_mut().unwrap();
-        let rows_of_file = &mut batch.rows_per_file[file];
-        if rows_of_file.is_empty() {
-            *rows_of_file = first_row..first_row;
-        }
-        rows_of_file.end += rows as u64;
+        batch.rows_per_file[file].end += rows as u64;
+        self.next_row_per_file[file] += rows as u64;
         let runs = Arc::get_mut(&mut batch.runs)
             .expect("no column of a merged batch is sent on before its row group is ordered");
         match runs.last_mut() {
@@ -155,13 +162,10 @@ impl OutputRowGroup {
     }
 
     /// The file row right after the last row the row group takes from
-    /// `file`, or `None` if it takes none.
-    pub(crate) fn find_rows_end_of_file(&self, file: usize) -> Option<u64> {
-        let rows_per_batch = self.merged_batches.iter().rev();
-        let mut rows_per_batch = rows_per_batch.map(|batch| &batch.rows_per_file[file]);
-        rows_per_batch
-            .find(|rows| !rows.is_empty())
-            .map(|rows| rows.end)
+    /// `file`. For a file it takes no row from, the file's next row to
+    /// merge.
+    pub(crate) fn find_rows_end_of_file(&self, file: usize) -> u64 {
+        self.next_row_per_file[file]
     }
 
     /// The first merged batch of a column whose rows' decoding was not
@@ -221,16 +225,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_rows_a_row_group_takes_of_a_file_end_with_its_last_run_of_the_file() {
+    fn the_rows_of_a_merged_batch_end_where_the_output_has_got_to_in_each_file() {
         let mut row_group = OutputRowGroup::new(1, 3, 8, 4);
-        row_group.append_run(0, 10, 3);
-        row_group.append_run(1, 0, 1);
-        row_group.append_run(0, 13, 2);
 
-        let rows_end_per_file: Vec<Option<u64>> = (0..3)
-            .map(|file| row_group.find_rows_end_of_file(file))
-            .collect();
+        row_group.append_run(0, 3);
+        row_group.append_run(1, 1);
+        row_group.append_run(0, 2);
 
-        assert_eq!(rows_end_per_file, [Some(15), Some(1), None]);
+        assert_eq!(
+            row_group.merged_batches[0].rows_per_file,
+            [0..3, 0..1, 0..0]
+        );
+        assert_eq!(
+            row_group.merged_batches[1].rows_per_file,
+            [3..5, 1..1, 0..0]
+        );
     }
 }
