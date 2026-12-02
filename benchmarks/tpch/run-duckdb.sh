@@ -46,6 +46,12 @@
 #   per-iteration: a FRESH duckdb process per timed iteration (engine-cold,
 #     page cache warm after iteration 1).
 #
+# --full-output FILE (per-run only) also writes the duckdb process's complete
+# output to FILE: every result and every error message whole, where stdout
+# keeps only the markers, Run Time lines and lines naming an error. DuckDB
+# prints a Run Time for a statement that failed too, so a consumer must not
+# read a Run Time that follows an error as a timing.
+#
 # The OS page cache is dropped once before each query (needs root, via sudo),
 # so iteration 1 is a true cold read; --no-drop-caches skips that.
 #
@@ -59,7 +65,9 @@
 # --write-expected runs each query once and writes its rows to the suite's
 # qNN.tsv in pivot-bench's exact wire format (tab-separated, no header, NULL as
 # empty), so the expected file is an independent oracle rather than pivot
-# grading its own output. Queries must carry a total ORDER BY.
+# grading its own output. Queries must carry a total ORDER BY. A query that
+# fails leaves no qNN.tsv (DuckDB would leave an empty one, which reads as an
+# empty answer); the rest still run, and the script exits 1 naming the failed.
 
 set -euo pipefail
 
@@ -73,6 +81,7 @@ write_expected=0
 sleep_ms=0
 duckdb_process="per-run"
 data="parquet"
+full_output_file=""
 
 usage() {
     sed -n '3,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -90,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --duckdb-process) duckdb_process="$2"; shift 2 ;;
         --no-drop-caches) drop_caches=0; shift ;;
         --write-expected) write_expected=1; shift ;;
+        --full-output) full_output_file="$2"; shift 2 ;;
         -h|--help)    usage 0 ;;
         *) echo "unknown argument: $1" >&2; usage 1 ;;
     esac
@@ -105,6 +115,11 @@ case "$data" in
     parquet|native|iceberg) ;;
     *) echo "error: --data must be parquet|native|iceberg (got '$data')" >&2; usage 1 ;;
 esac
+
+if [[ -n "$full_output_file" && ( "$write_expected" == "1" || "$duckdb_process" != "per-run" ) ]]; then
+    echo "error: --full-output is for the per-run timed stream" >&2
+    exit 1
+fi
 
 [[ -n "$source_path" ]] || { echo "error: --source is required" >&2; usage 1; }
 case "$data" in
@@ -263,11 +278,16 @@ if [[ "$write_expected" != "1" && "$duckdb_process" == "per-run" ]]; then
     } >"$script"
     run_cmd=(duckdb)
     [[ "$data" == "native" ]] && run_cmd=(duckdb -readonly "$source_path")
-    "${run_cmd[@]}" <"$script" 2>&1 | grep -E '=== q|Run Time|Error' || true
+    if [[ -n "$full_output_file" ]]; then
+        "${run_cmd[@]}" <"$script" 2>&1 | tee "$full_output_file" | grep -E '=== q|Run Time|Error' || true
+    else
+        "${run_cmd[@]}" <"$script" 2>&1 | grep -E '=== q|Run Time|Error' || true
+    fi
     exit 0
 fi
 
 queries_timed=0
+declare -a unanswered_queries=()
 for f in "${query_files[@]}"; do
     stem="$(basename "$f" .sql)"
     [[ -f "$suite_dir/$stem-duckdb.sql" ]] && f="$suite_dir/$stem-duckdb.sql"
@@ -278,10 +298,15 @@ for f in "${query_files[@]}"; do
         out_file="$suite_dir/$stem.tsv"
         expected_cmd=(duckdb)
         [[ "$data" == "native" ]] && expected_cmd=(duckdb -readonly "$source_path")
-        printf '%s\n.headers off\n.nullvalue '\'''\''\n.mode tabs\n.output %s\n%s\n' \
+        if printf '%s\n.headers off\n.nullvalue '\'''\''\n.mode tabs\n.output %s\n%s\n' \
             "$session_setup$setup" "$out_file" "$sql" \
-            | "${expected_cmd[@]}"
-        echo "  wrote $out_file ($(wc -l < "$out_file" | tr -d ' ') rows)"
+            | "${expected_cmd[@]}"; then
+            echo "  wrote $out_file ($(wc -l < "$out_file" | tr -d ' ') rows)"
+        else
+            rm -f "$out_file"
+            unanswered_queries+=("$stem")
+            echo "  failed, no $out_file written"
+        fi
         echo
         continue
     fi
@@ -306,3 +331,8 @@ for f in "${query_files[@]}"; do
     fi
     echo
 done
+
+if [[ "${#unanswered_queries[@]}" -gt 0 ]]; then
+    echo "error: no expected file for: ${unanswered_queries[*]}" >&2
+    exit 1
+fi

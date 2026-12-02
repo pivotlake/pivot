@@ -267,6 +267,13 @@ jobs:
 
           scp -F "$HOME/.ssh/config" box:/tmp/ab-report.txt ab-report.txt || true
           scp -F "$HOME/.ssh/config" box:/tmp/ab.log ab-full.log || true
+          # Every DuckDB output (each pass's complete stream, the results run
+          # and its tsvs, the error list) sits under the harness's default
+          # work dir; it goes with the report, since the box does not outlive
+          # the job.
+          if [ "$RUN_DUCKDB" = "true" ]; then
+            scp -r -F "$HOME/.ssh/config" box:/mnt/nvme/ab/duckdb duckdb-output || true
+          fi
           {
             echo "## pivotdb TPC-H S3 A/B ($SCALE, $BUILD_MODE)"
             echo ""
@@ -291,6 +298,7 @@ jobs:
           path: |
             ab-report.txt
             ab-full.log
+            duckdb-output/
           if-no-files-found: ignore
 
       - name: Terminate the box
