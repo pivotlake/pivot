@@ -10,6 +10,11 @@ fn main() {
     duckdb_config
         .profile("Release")
         .define("BUILD_EXTENSIONS", "icu")
+        // Only the static library and its extensions are linked, so DuckDB's
+        // shell and unit test runner are left out of the configure step. Their
+        // CMake files also call file(CHMOD), which needs CMake 3.19 or newer.
+        .define("BUILD_SHELL", "OFF")
+        .define("BUILD_UNITTESTS", "OFF")
         .build_target("duckdb_static");
 
     // Route DuckDB's C/C++ compiles through ccache so a fresh checkout restores
