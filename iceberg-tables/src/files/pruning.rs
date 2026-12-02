@@ -422,6 +422,34 @@ impl ComparedColumn {
         self.is_written
     }
 
+    /// Whether the bounds of `bound_type` recorded for the column, read as
+    /// integers, are values of the column's type read as integers: those
+    /// [`plan_comparison`](Self::plan_comparison) orders as integers and as
+    /// decimals. A date reads as its days, a timestamp as its microseconds
+    /// and a decimal as its unscaled value.
+    pub(crate) fn reads_bounds_as_integers(&self, bound_type: &PrimitiveType) -> bool {
+        if !self.is_bounded {
+            return false;
+        }
+        match (bound_type, &self.column_type) {
+            (PrimitiveType::Int, PrimitiveType::Int)
+            | (PrimitiveType::Date, PrimitiveType::Date)
+            | (PrimitiveType::Long, PrimitiveType::Long)
+            | (PrimitiveType::Timestamp, PrimitiveType::Timestamp)
+            | (PrimitiveType::Timestamptz, PrimitiveType::Timestamptz)
+            // A bound recorded before the column was widened.
+            | (PrimitiveType::Int, PrimitiveType::Long) => true,
+            // A wider precision keeps the scale, and the unscaled values.
+            (
+                PrimitiveType::Decimal {
+                    scale: bound_scale, ..
+                },
+                PrimitiveType::Decimal { scale, .. },
+            ) => bound_scale == scale,
+            _ => false,
+        }
+    }
+
     /// How every bound of `bound_type` recorded for the column orders
     /// against `constant`, found once for all of them. The bounds order
     /// against it when the constant is of the column's type and they were

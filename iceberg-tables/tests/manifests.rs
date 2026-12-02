@@ -1,13 +1,16 @@
 //! What a table reads of its manifest list and its manifests: the delete
 //! manifests a scan cannot skip, told by the partition summaries of each
-//! one's own spec, and of the data manifests' entries the live files, each
-//! under the schema its manifest was written with.
+//! one's own spec, and of the data manifests' entries the live files and
+//! the bounds of their columns, each under the schema its manifest was
+//! written with.
 
 mod support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, Scalar, TimestampMicrosecondArray};
 use iceberg::io::FileIO;
 use iceberg::spec::{
@@ -16,9 +19,9 @@ use iceberg::spec::{
     Snapshot, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
     Transform as IcebergTransform, Type, UnboundPartitionSpec,
 };
-use iceberg_tables::block_on;
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::test_support::ManifestList;
+use iceberg_tables::{Table, block_on};
 use object_storage::{FileRef, ObjectPath};
 use parquet_engine::{BoundSide, SortValue};
 use parquet_engine::{FileStats, ScanSelection};
@@ -497,4 +500,108 @@ fn a_bound_recorded_before_its_sort_column_was_widened_reads_as_its_value() {
             (SortValue::Integer(30), "wide-thirty.parquet"),
         ]
     );
+}
+
+/// The bounds a scan over `filters` is told of the table's `BIGINT` column
+/// at `position`.
+fn read_bounds(table: &Table, filters: &[Expression], position: usize) -> Option<(i64, i64)> {
+    let statistics = table.read_scan_statistics(filters).unwrap();
+    let (lower, upper) = statistics.column_bounds[position].clone()?;
+    let read = |bound: Scalar<ArrayRef>| bound.into_inner().as_primitive::<Int64Type>().value(0);
+    Some((read(lower), read(upper)))
+}
+
+/// An entry for `name`, a file of ten rows of which `nulls` hold no `v`,
+/// that records no bound of `v`.
+fn entry_without_bounds(name: &str, nulls: i64) -> AddedDataFile {
+    let mut unbounded = entry(name, 10, 0, 0);
+    let stats = Arc::get_mut(unbounded.stats.as_mut().unwrap()).unwrap();
+    stats.min_values.clear();
+    stats.max_values.clear();
+    stats.null_counts.insert("v".to_string(), nulls);
+    unbounded
+}
+
+#[test]
+fn a_scan_is_told_the_bounds_the_entries_of_its_files_record() {
+    let (_fixture, created) = create_table(&[]);
+    let table = append(
+        &created,
+        vec![entry("low", 10, 1, 5), entry("high", 10, 10, 20)],
+    );
+    let eight: ArrayRef = Arc::new(Int64Array::from(vec![8]));
+
+    let whole = read_bounds(&table, &[], 0);
+    let above_eight = read_bounds(&table, &predicate(CompareType::Greater, eight), 0);
+
+    assert_eq!(whole, Some((1, 20)));
+    assert_eq!(above_eight, Some((10, 20)));
+}
+
+#[test]
+fn a_file_whose_entry_records_no_bound_of_a_column_leaves_it_unbounded() {
+    let (_fixture, created) = create_table(&[]);
+    let unbounded = entry_without_bounds("unbounded", 0);
+    let table = append(&created, vec![entry("bounded", 10, 1, 5), unbounded]);
+
+    let bounds = read_bounds(&table, &[], 0);
+
+    assert_eq!(bounds, None);
+}
+
+#[test]
+fn a_file_of_only_nulls_in_a_column_bounds_nothing_of_it() {
+    let (_fixture, created) = create_table(&[]);
+    let only_nulls = entry_without_bounds("only-nulls", 10);
+    let table = append(&created, vec![entry("bounded", 10, 1, 5), only_nulls]);
+
+    let bounds = read_bounds(&table, &[], 0);
+
+    assert_eq!(bounds, Some((1, 5)));
+}
+
+#[test]
+fn a_file_written_before_its_column_was_added_bounds_nothing_of_it() {
+    let (fixture, created) = create_table_of(&[column("other", PivotType::Int64)], &[], &[]);
+    let one: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    append(
+        &created,
+        vec![entry_holding("without-the-column", "other", one)],
+    );
+    let with_id = publish_changed(&fixture, |builder| {
+        let with_id = schema_with_id(PrimitiveType::Long);
+        builder
+            .add_schema(with_id)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+    });
+    let nine: ArrayRef = Arc::new(Int64Array::from(vec![9]));
+    let table = append(&with_id, vec![entry_holding("with-the-column", "id", nine)]);
+
+    let bounds = read_bounds(&table, &[], 1);
+
+    assert_eq!(bounds, Some((9, 9)));
+}
+
+#[test]
+fn a_bound_recorded_before_its_column_was_widened_bounds_the_column() {
+    let (fixture, created) = create_table_of(&[column("id", PivotType::Int32)], &[], &[]);
+    let narrow: ArrayRef = Arc::new(Int32Array::from(vec![-7]));
+    append(&created, vec![entry_holding("narrow", "id", narrow)]);
+    let widened = publish_changed(&fixture, |builder| {
+        let wide_id = NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long));
+        let wide = Schema::builder().with_fields(vec![Arc::new(wide_id)]);
+        builder
+            .add_schema(wide.build().unwrap())
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+    });
+    let wide: ArrayRef = Arc::new(Int64Array::from(vec![1 << 40]));
+    let table = append(&widened, vec![entry_holding("wide", "id", wide)]);
+
+    let bounds = read_bounds(&table, &[], 0);
+
+    assert_eq!(bounds, Some((-7, 1 << 40)));
 }

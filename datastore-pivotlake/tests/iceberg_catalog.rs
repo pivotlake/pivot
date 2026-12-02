@@ -154,7 +154,7 @@ fn binding_a_reopened_table_reads_none_of_its_data_files() {
 }
 
 #[test]
-fn a_scan_whose_files_cannot_be_read_binds_every_column_nullable_and_fails_the_query() {
+fn a_scan_whose_files_cannot_be_read_binds_as_its_manifests_record_and_fails_the_query() {
     let mut db = Database::new();
     db.execute("CREATE TABLE t (value BIGINT, label VARCHAR)");
     db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')");
@@ -170,8 +170,28 @@ fn a_scan_whose_files_cannot_be_read_binds_every_column_nullable_and_fails_the_q
         .try_execute("SELECT count(*) FROM t a JOIN t b ON a.value = b.value")
         .unwrap_err();
 
-    assert_eq!(nullability, [true, true]);
+    assert_eq!(nullability, [false, false]);
     assert!(error.contains("compiling table scan"), "{error}");
+}
+
+#[test]
+fn a_join_on_keys_whose_manifests_record_bounds_apart_plans_no_scan_with_no_data_file_read() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE near (value BIGINT)");
+    db.execute("CREATE TABLE far (value BIGINT)");
+    db.execute("INSERT INTO near VALUES (1), (2), (3)");
+    db.execute("INSERT INTO far VALUES (100), (101)");
+    for name in ["near", "far"] {
+        let table_path = db.table_path(name);
+        for file in parquet_files_in(&table_path) {
+            std::fs::remove_file(table_path.join(file)).unwrap();
+        }
+    }
+    let mut reopened = Database::reopen(db.close());
+
+    let plan = reopened.execute("EXPLAIN SELECT near.value FROM near JOIN far USING (value)");
+
+    assert_eq!(collect_strings(&plan, 0), ["EmptyResult"]);
 }
 
 #[test]

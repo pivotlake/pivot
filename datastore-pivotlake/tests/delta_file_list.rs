@@ -6,7 +6,9 @@
 mod iceberg_support;
 
 use datastore_pivotlake::{PivotlakeDatastore, TableFormat};
-use iceberg_support::{Database, collect_i64s, shared_dispatcher, single_i64, write_int_parquet};
+use iceberg_support::{
+    Database, collect_i64s, collect_strings, shared_dispatcher, single_i64, write_int_parquet,
+};
 use planner::catalog::SchemaQualifiedTableName;
 
 /// The directory, under the root of `db`, the files of the table `name` are
@@ -64,6 +66,18 @@ fn the_first_query_on_a_reopened_database_reads_no_footer() {
     let extremes = query_extremes(&mut reopened, "t");
 
     assert_eq!(extremes, Ok((0, 2)));
+}
+
+#[test]
+fn a_join_on_keys_whose_held_footers_bound_them_apart_plans_no_scan() {
+    let mut db = Database::in_format(TableFormat::Delta);
+    create_table_of_files(&mut db, "near", 3);
+    db.execute("CREATE TABLE far (value BIGINT)");
+    db.execute("INSERT INTO far VALUES (100), (101)");
+
+    let plan = db.execute("EXPLAIN SELECT near.value FROM near JOIN far USING (value)");
+
+    assert_eq!(collect_strings(&plan, 0), ["EmptyResult"]);
 }
 
 #[test]

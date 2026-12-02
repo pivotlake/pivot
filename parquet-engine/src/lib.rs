@@ -70,7 +70,7 @@ pub use metadata::{
 mod pushdown;
 mod table_binding;
 pub use pushdown::{PushedPredicate, equality_predicates};
-pub use table_binding::{ParquetBackedTable, ParquetTableBinding, ScanSelection};
+pub use table_binding::{ParquetBackedTable, ParquetTableBinding, ScanSelection, ScanStatistics};
 
 mod row_group_stats;
 pub use row_group_stats::{
@@ -94,7 +94,8 @@ pub use types::metadata::{ColumnStatistics, RowGroupMetadata};
 pub use types::page::{CompressedPage, DecompressedPage};
 pub use types::requests::RowGroupBuffer;
 pub use types::table::{
-    Error as ParquetTableError, ParquetTable, is_variant_field, variant_extension_metadata,
+    Error as ParquetTableError, ParquetTable, fold_column_bounds, is_variant_field,
+    variant_extension_metadata,
 };
 
 mod sort_value;

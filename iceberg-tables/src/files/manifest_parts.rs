@@ -21,9 +21,10 @@
 //! may hold a file of it and checking its filters against the bounds of the
 //! columns they compare, an array at a time: each comparison yields a bit
 //! for each file, and the bits of a scan's filters are combined a word at a
-//! time. The parts of the columns no filter compares are not read, so they
-//! are the first the cache lets go of, and what stays held is what scans
-//! prune by.
+//! time. The parts of the columns that no filter compares, and whose bounds
+//! no plan folds ([`CachedColumnBounds::fold_integer_bounds`]), are not
+//! read, so they are the first the cache lets go of, and what stays held is
+//! what plans read.
 //!
 //! Parsing a manifest decodes every entry of it whole, so one parse yields
 //! every part of the manifest ([`GroupedManifest`]): a part the cache let go
@@ -62,9 +63,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Datum as ArrowDatum, Decimal128Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
+    Float32Array, Float64Array, Int32Array, Int64Array, PrimitiveArray, Scalar, StringArray,
 };
 use arrow_buffer::BooleanBuffer;
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
@@ -225,6 +227,63 @@ impl CachedPartitionFiles {
     pub(crate) fn estimate_heap_bytes(&self) -> u64 {
         self.heap_bytes
     }
+}
+
+/// What bounds the values of a column in some files, each value read as an
+/// integer: a date as its days, a timestamp as its microseconds and a
+/// decimal as its unscaled value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum IntegerRange {
+    /// None of the files holds a value of the column.
+    Empty,
+    /// Every value of the column in the files lies from `lower` to `upper`.
+    Within { lower: i128, upper: i128 },
+    /// One of the files holds values of the column that nothing bounds.
+    Unbounded,
+}
+
+impl IntegerRange {
+    /// What bounds the values of the column in the files of both ranges.
+    pub(crate) fn merge(self, other: IntegerRange) -> IntegerRange {
+        match (self, other) {
+            (IntegerRange::Unbounded, _) | (_, IntegerRange::Unbounded) => IntegerRange::Unbounded,
+            (IntegerRange::Empty, range) | (range, IntegerRange::Empty) => range,
+            (
+                IntegerRange::Within { lower, upper },
+                IntegerRange::Within {
+                    lower: other_lower,
+                    upper: other_upper,
+                },
+            ) => IntegerRange::Within {
+                lower: lower.min(other_lower),
+                upper: upper.max(other_upper),
+            },
+        }
+    }
+}
+
+/// The least lower bound and the greatest upper bound of `pair` in the
+/// files `files` has a bit set for, at least one; [`IntegerRange::Unbounded`]
+/// when one of those files misses a bound.
+fn fold_integer_pair<Bound>(
+    pair: &BoundPair<PrimitiveArray<Bound>>,
+    files: &BooleanBuffer,
+) -> IntegerRange
+where
+    Bound: ArrowPrimitiveType,
+    Bound::Native: Into<i128>,
+{
+    let mut range = IntegerRange::Empty;
+    for position in files.set_indices() {
+        if pair.lower.is_null(position) || pair.upper.is_null(position) {
+            return IntegerRange::Unbounded;
+        }
+        range = range.merge(IntegerRange::Within {
+            lower: pair.lower.value(position).into(),
+            upper: pair.upper.value(position).into(),
+        });
+    }
+    range
 }
 
 /// The lower bounds and the upper bounds of one column, file for file, a
@@ -519,6 +578,36 @@ impl CachedColumnBounds {
             BoundArrays::Bytes(pair) => read(pair.on(side), position, |bounds, at| {
                 PrimitiveLiteral::Binary(bounds.value(at).to_vec())
             }),
+        }
+    }
+
+    /// What the manifest bounds the values of the column to in the files
+    /// `is_selected` has a bit set for, `column` being how those files
+    /// record it: the least lower bound and the greatest upper bound
+    /// recorded, read as integers. A file whose every value is NULL holds
+    /// none. Any other leaves the column unbounded when a bound of it is
+    /// missing, or when the bounds do not read as integers
+    /// ([`ComparedColumn::reads_bounds_as_integers`]).
+    pub(crate) fn fold_integer_bounds(
+        &self,
+        column: &ComparedColumn,
+        is_selected: &BooleanBuffer,
+    ) -> IntegerRange {
+        let files_with_values = is_selected & &!&self.only_nulls;
+        if files_with_values.count_set_bits() == 0 {
+            return IntegerRange::Empty;
+        }
+        let Some(bounds) = &self.bounds else {
+            return IntegerRange::Unbounded;
+        };
+        if !column.reads_bounds_as_integers(&bounds.bound_type) {
+            return IntegerRange::Unbounded;
+        }
+        match &bounds.arrays {
+            BoundArrays::Int(pair) => fold_integer_pair(pair, &files_with_values),
+            BoundArrays::Long(pair) => fold_integer_pair(pair, &files_with_values),
+            BoundArrays::Decimal(pair) => fold_integer_pair(pair, &files_with_values),
+            _ => unreachable!("bounds that read as integers are held as integers"),
         }
     }
 

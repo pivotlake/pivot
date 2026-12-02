@@ -27,6 +27,11 @@ pub struct ScanSelection {
     /// The row groups the scan reads, in an order the version and the
     /// filters fix.
     pub row_groups: Arc<ParquetTable>,
+}
+
+/// What a table version's metadata records of the files a scan over some
+/// filters reads: what the planner is told of the scan's columns.
+pub struct ScanStatistics {
     /// Whether each column (in the table's column order) can hold a NULL in
     /// the files the scan reads, as the data shows it, not as the schema
     /// declares it. A column is reported free of NULLs only when that is
@@ -36,6 +41,11 @@ pub struct ScanSelection {
     /// free of them here; any other is reported nullable by a scan that
     /// reads no file.
     pub nullability: Vec<bool>,
+    /// A lower and an upper bound on every value of each column (in the
+    /// table's column order) in the files the scan reads, as
+    /// [`BoundTable::column_bounds`] reports them; `None` for a column the
+    /// metadata does not bound.
+    pub column_bounds: Vec<Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)>>,
 }
 
 /// One version of a catalog table as a [`ParquetTableBinding`] reads and
@@ -58,6 +68,11 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
     /// in an order fixed by the version, so the same filters yield the same
     /// row-group positions for scanning and materialization.
     fn select_scan(&self, filters: &[Expression]) -> CatalogResult<ScanSelection>;
+
+    /// What the metadata this version holds records of the files a scan
+    /// over `filters` reads, with no footer read that the version does not
+    /// hold already.
+    fn read_scan_statistics(&self, filters: &[Expression]) -> CatalogResult<ScanStatistics>;
 
     /// The rows a scan of the whole table returns, when this version's
     /// metadata counts them exactly; `None` when only a scan can.
@@ -92,10 +107,14 @@ pub struct ParquetTableBinding {
     /// groups and feed the scan's equality checks.
     filters: Vec<Expression>,
     /// What a scan of this binding reads, once something asked for it:
-    /// nullability, statistics, scanning and late materialization, the last
-    /// compiled from a clone of this binding, reuse the one load. A plan
-    /// kept for a later execution keeps the footers it reads here.
+    /// exact extrema, scanning and late materialization, the last compiled
+    /// from a clone of this binding, reuse the one load. A plan kept for a
+    /// later execution keeps the footers it reads here.
     cached_scan_selection: Arc<Mutex<Option<Arc<ScanSelection>>>>,
+    /// What the table's metadata records of the files a scan of this
+    /// binding reads, once something asked for it: nullability and column
+    /// bounds reuse the one read, and the clones of this binding share it.
+    cached_scan_statistics: Arc<Mutex<Option<Arc<ScanStatistics>>>>,
 }
 
 impl std::fmt::Debug for ParquetTableBinding {
@@ -119,6 +138,7 @@ impl ParquetTableBinding {
             columns,
             filters: Vec::new(),
             cached_scan_selection: Arc::default(),
+            cached_scan_statistics: Arc::default(),
         }
     }
 
@@ -144,10 +164,22 @@ impl ParquetTableBinding {
         let selected = self.table.select_scan(&self.filters)?;
         let selection = Arc::new(ScanSelection {
             row_groups: Arc::new(self.pruned_parquet(&selected.row_groups)),
-            nullability: selected.nullability,
         });
         *cached = Some(Arc::clone(&selection));
         Ok(selection)
+    }
+
+    /// What the table's metadata records of the files a scan of this
+    /// binding reads. Read by whatever asks first, under a lock the clones
+    /// share, and kept on a successful read.
+    fn load_scan_statistics(&self) -> CatalogResult<Arc<ScanStatistics>> {
+        let mut cached = self.cached_scan_statistics.lock().unwrap();
+        if let Some(statistics) = cached.as_ref() {
+            return Ok(Arc::clone(statistics));
+        }
+        let statistics = Arc::new(self.table.read_scan_statistics(&self.filters)?);
+        *cached = Some(Arc::clone(&statistics));
+        Ok(statistics)
     }
 
     /// The row groups a scan of this binding reads.
@@ -248,15 +280,15 @@ impl BoundTable for ParquetTableBinding {
 
     /// The columns the table's metadata declares free of NULLs are answered
     /// with nothing read; the others for the files the pushed filters keep.
-    /// A scan that cannot be selected may hold a NULL in any of those;
-    /// compiling it reports what is wrong.
+    /// Statistics that cannot be read let any of those hold a NULL;
+    /// compiling the scan reports what is wrong.
     fn nullability(&self) -> Vec<bool> {
         let declared_nullability = self.table.declared_nullability();
         if declared_nullability.iter().all(|is_nullable| !is_nullable) {
             return declared_nullability;
         }
-        match self.load_scan_selection() {
-            Ok(selection) => selection.nullability.clone(),
+        match self.load_scan_statistics() {
+            Ok(statistics) => statistics.nullability.clone(),
             Err(_) => declared_nullability,
         }
     }
@@ -287,6 +319,7 @@ impl BoundTable for ParquetTableBinding {
         // What was selected for fewer filters is not this binding's view; it
         // stays the view of the clones made before this filter.
         self.cached_scan_selection = Arc::default();
+        self.cached_scan_statistics = Arc::default();
 
         Ok(false)
     }
@@ -302,12 +335,12 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
-    /// Bounds of the row groups a scan reads: a pushed filter only removes
-    /// row groups, so what bounds them bounds the rows the scan emits. A view
-    /// that cannot be selected bounds nothing; compiling the scan reports
-    /// what is wrong.
+    /// Bounds the table's metadata records of the files a scan reads: a
+    /// pushed filter only removes files and rows, so what bounds those
+    /// files bounds the rows the scan emits. Statistics that cannot be read
+    /// bound nothing; compiling the scan reports what is wrong.
     fn column_bounds(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
-        self.load_pruned_parquet().ok()?.column_bounds(column)
+        self.load_scan_statistics().ok()?.column_bounds[column].clone()
     }
 
     fn row_count(&self) -> Option<i64> {

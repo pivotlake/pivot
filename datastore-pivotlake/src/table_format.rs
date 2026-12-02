@@ -24,7 +24,7 @@ use catalog::datastore::DatastoreTableMetadata;
 use iceberg_tables::PartitionKeys;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use object_storage::{FileRef, ObjectPath};
-use parquet_engine::{RowGroupMetadata, ScanSelection};
+use parquet_engine::{RowGroupMetadata, ScanSelection, ScanStatistics};
 use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::Expression;
 use serde::{Deserialize, Serialize};
@@ -361,9 +361,13 @@ pub(crate) trait Table: Send + Sync {
     /// What a scan over `filters`, the predicates pushed into it, reads:
     /// the row groups of the files this version's metadata cannot rule out,
     /// in an order fixed by the version, so the same filters yield the same
-    /// row-group positions for scanning and materialization. A format may
-    /// answer nullability for more files than the scan reads.
+    /// row-group positions for scanning and materialization.
     fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection>;
+    /// What the metadata this version holds records of the files a scan
+    /// over `filters` reads, with no footer read that the version does not
+    /// hold already. A format may answer nullability for more files than
+    /// the scan reads.
+    fn read_scan_statistics(&self, filters: &[Expression]) -> Result<ScanStatistics>;
     /// The latest committed version, or `None` when this one is still current.
     fn refresh(&self) -> Result<Option<Arc<dyn Table>>>;
     /// Commit, on top of this version, the removal of `removed`, each a
