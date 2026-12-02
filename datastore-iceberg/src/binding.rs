@@ -8,7 +8,7 @@ use std::sync::Arc;
 use catalog::CommitQueue;
 use dispatch::RecordBatchOperatorSpec;
 use iceberg_tables::Table;
-use parquet_engine::{ParquetBackedTable, ScanSelection};
+use parquet_engine::{ParquetBackedTable, ScanSelection, ScanStatistics};
 use planner::catalog::{Column, Result as CatalogResult, TableRevision};
 use planner::expression::Expression;
 
@@ -58,6 +58,14 @@ impl ParquetBackedTable for BoundIcebergTable {
         Ok(self
             .table
             .select_scan(filters)
+            .map_err(crate::Error::from)?)
+    }
+
+    /// Read from the manifest entries of the files the filters keep.
+    fn read_scan_statistics(&self, filters: &[Expression]) -> CatalogResult<ScanStatistics> {
+        Ok(self
+            .table
+            .read_scan_statistics(filters)
             .map_err(crate::Error::from)?)
     }
 

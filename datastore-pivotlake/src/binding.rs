@@ -6,7 +6,7 @@
 
 use catalog::CommitQueue;
 use dispatch::RecordBatchOperatorSpec;
-use parquet_engine::{ParquetBackedTable, ScanSelection};
+use parquet_engine::{ParquetBackedTable, ScanSelection, ScanStatistics};
 use planner::catalog::{Column, Error as CatalogError, Result as CatalogResult, TableRevision};
 use planner::expression::Expression;
 
@@ -72,6 +72,12 @@ impl ParquetBackedTable for BoundCatalogTable {
         self.table
             .load_scan_selection(filters)
             .map_err(|e| CatalogError::Other(Box::new(e)))
+    }
+
+    fn read_scan_statistics(&self, filters: &[Expression]) -> CatalogResult<ScanStatistics> {
+        self.table
+            .read_scan_statistics(filters)
+            .map_err(|error| CatalogError::Other(Box::new(error)))
     }
 
     /// What the captured snapshot's metadata counts; a count it cannot give

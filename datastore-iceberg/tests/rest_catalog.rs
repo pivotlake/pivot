@@ -5376,7 +5376,8 @@ fn a_filter_that_keeps_only_partitions_without_nulls_binds_the_column_as_not_nul
 }
 
 #[test]
-fn asking_a_filtered_binding_for_nullability_reads_what_its_scan_reads_and_no_more() {
+fn asking_a_filtered_binding_for_nullability_reads_the_manifest_its_scan_selects_through_and_no_footer()
+ {
     let Some(harness) = harness() else { return };
     create_orders_with_a_null_customer_in_one_partition(&harness, "nullability_reads");
     let reads = ReadLog::default();
@@ -5403,15 +5404,20 @@ fn asking_a_filtered_binding_for_nullability_reads_what_its_scan_reads_and_no_mo
         1,
         "the manifest of the kept partition alone: {nullability_reads:?}"
     );
+    let count_footers = |reads: &[String]| {
+        let footers = reads.iter().filter(|path| path.ends_with(".parquet"));
+        footers.count()
+    };
     assert_eq!(
-        nullability_reads
-            .iter()
-            .filter(|path| path.ends_with(".parquet"))
-            .count(),
-        1,
+        count_footers(&nullability_reads),
+        0,
         "{nullability_reads:?}"
     );
-    assert!(scan_reads.is_empty(), "{scan_reads:?}");
+    assert_eq!(count_footers(&scan_reads), 1, "{scan_reads:?}");
+    assert!(
+        list_manifests_among(&scan_reads).is_empty(),
+        "{scan_reads:?}"
+    );
 }
 
 #[test]
@@ -5445,7 +5451,7 @@ fn a_required_column_binds_as_not_nullable_with_nothing_read() {
 }
 
 #[test]
-fn a_binding_whose_scan_failed_to_load_binds_its_optional_columns_nullable_until_a_load_succeeds() {
+fn a_binding_whose_footers_fail_to_load_binds_its_nullability_from_its_manifests() {
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("unloaded_nulls", "orders", orders_schema());
     harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
@@ -5454,11 +5460,9 @@ fn a_binding_whose_scan_failed_to_load_binds_its_optional_columns_nullable_until
     let binding = bind_orders(&catalog, "unloaded_nulls");
     reads.fail_next_footer();
 
-    let nullability_after_a_failed_load = binding.nullability();
-    let nullability_after_a_load = binding.nullability();
+    let nullability = binding.nullability();
 
-    assert_eq!(nullability_after_a_failed_load, [false, true, true]);
-    assert_eq!(nullability_after_a_load, [false, false, false]);
+    assert_eq!(nullability, [false, false, false]);
 }
 
 #[test]

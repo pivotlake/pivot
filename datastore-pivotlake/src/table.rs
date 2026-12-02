@@ -16,7 +16,7 @@ use dispatch::{DataFlowDispatcher, Projection};
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use object_storage::{FileRef, ObjectPath, ObjectStore};
 use parquet_engine::writing::upload::UploadedFiles;
-use parquet_engine::{ParquetTable, RowGroupMetadata, ScanSelection};
+use parquet_engine::{ParquetTable, RowGroupMetadata, ScanSelection, ScanStatistics};
 use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::Expression;
 use uuid::Uuid;
@@ -358,16 +358,23 @@ impl CatalogTable {
     /// `filters` keep every file. A scan and its materialize must build the
     /// view from the same filters (they do: both go through the binding's
     /// predicates) to address the same groups. See `Table::select_scan`.
-    ///
-    /// With it, whether each column (in [`columns`](Self::columns) order)
-    /// can hold SQL NULLs in the files the scan reads, as the data shows it
-    /// rather than as the schema declares it: the planner uses the flags to
-    /// route between the branch-free and the null-aware execution paths.
     pub(crate) fn load_scan_selection(
         &self,
         filters: &[Expression],
     ) -> crate::Result<ScanSelection> {
         self.table.select_scan(filters)
+    }
+
+    /// What the table's metadata records of the files a scan over `filters`
+    /// reads: whether each column (in [`columns`](Self::columns) order) can
+    /// hold SQL NULLs in them, as the data shows it rather than as the
+    /// schema declares it, and what bounds each column's values. See
+    /// `Table::read_scan_statistics`.
+    pub(crate) fn read_scan_statistics(
+        &self,
+        filters: &[Expression],
+    ) -> crate::Result<ScanStatistics> {
+        self.table.read_scan_statistics(filters)
     }
 
     /// The table's columns (schema), as the planner's [`Column`]s.

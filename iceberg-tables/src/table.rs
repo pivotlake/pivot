@@ -107,6 +107,7 @@ mod live_files;
 mod manifest_files;
 pub(crate) mod manifest_reader;
 mod selection;
+mod statistics;
 
 pub(crate) use live_files::ListedFile;
 pub use manifest_files::ManifestPartitionFiles;
@@ -152,9 +153,6 @@ pub(crate) struct SelectedFiles {
     /// Where the parts of the table's manifests the files were selected
     /// through are.
     read_parts: Vec<CachedPartKey>,
-    /// Whether each declared column may hold a NULL in one of the files
-    /// (see [`ScanSelection::nullability`]).
-    pub(crate) nullability: Vec<bool>,
 }
 
 impl Table {
@@ -323,13 +321,11 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its
-    /// order, with the rows their
-    /// deletion vectors delete marked on them, and whether each column may
-    /// hold a NULL in those files. The order is fixed by the version, and
-    /// with file-local row-group order makes the same filters yield the
-    /// same row-group positions for scanning and materialization. Of the
-    /// delete manifests, those the partition summaries of their
+    /// `select_scan_files` selects, in its order, with the rows their
+    /// deletion vectors delete marked on them. The order is fixed by the
+    /// version, and with file-local row-group order makes the same filters
+    /// yield the same row-group positions for scanning and materialization.
+    /// Of the delete manifests, those the partition summaries of their
     /// manifest-list entries cannot rule out are read. The filters are
     /// bound once, and projected once onto each partition spec, for the
     /// data manifests, the partitions and the delete manifests alike.
@@ -349,11 +345,7 @@ impl Table {
         };
         let selector = FileSelector::new(&self.metadata_file.metadata, filters)
             .map_err(invalid_partition_metadata)?;
-        let SelectedFiles {
-            files,
-            read_parts,
-            nullability,
-        } = self.select_scan_files(&selector)?;
+        let SelectedFiles { files, read_parts } = self.select_scan_files(&selector)?;
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
             selector.select_manifests(self.manifest_list.list_delete_manifests());
@@ -386,7 +378,6 @@ impl Table {
         };
         Ok(ScanSelection {
             row_groups: Arc::new(parquet),
-            nullability,
         })
     }
 

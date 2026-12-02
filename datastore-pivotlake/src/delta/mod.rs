@@ -65,7 +65,10 @@ use iceberg_tables::PartitionKeys;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use imbl::{OrdMap, OrdSet};
 use object_storage::{self, DataFile, FileRef, ObjectPath, ObjectStore};
-use parquet_engine::{ParquetTable, PushedPredicate, RowGroupMetadata, ScanSelection};
+use parquet_engine::{
+    ParquetTable, PushedPredicate, RowGroupMetadata, ScanSelection, ScanStatistics,
+    fold_column_bounds,
+};
 use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::{CompareType, Expression};
 use tracing::{info, warn};
@@ -511,6 +514,28 @@ impl DeltaTable {
             .collect()
     }
 
+    /// The row groups of the files whose recorded partition tuple and
+    /// column bounds admit a row `filters` keep, in the order of the files'
+    /// paths.
+    fn select_row_groups(&self, filters: &[Expression]) -> Vec<Arc<RowGroupMetadata>> {
+        let predicates: Vec<PushedPredicate> = filters
+            .iter()
+            .flat_map(PushedPredicate::from_filter)
+            .collect();
+        let partition_by = &self.shape.partition_by;
+        let partition_filters = self.partition_filter_candidates(&predicates);
+        let stat_filters = self.stat_filter_candidates(&predicates);
+        self.files
+            .list_files()
+            .filter(|file| {
+                file.entry
+                    .maybe_matches_partition(partition_by, &partition_filters)
+                    && file.entry.maybe_matches_stats(&stat_filters)
+            })
+            .flat_map(|file| file.row_groups.iter().cloned())
+            .collect()
+    }
+
     /// Whether each column can hold a NULL in `row_groups`, those of the
     /// files a scan reads: a column is free of NULLs when every row group
     /// has it and says so; a file missing the column reads as all-NULL. A
@@ -661,29 +686,33 @@ impl Table for DeltaTable {
 
     /// The row groups of the files whose recorded partition tuple and
     /// column bounds admit a row the filters keep, in the order of the
-    /// files' paths. Nullability is answered for the files the scan reads.
+    /// files' paths.
     fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection> {
-        let predicates: Vec<PushedPredicate> = filters
-            .iter()
-            .flat_map(PushedPredicate::from_filter)
-            .collect();
-        let partition_by = &self.shape.partition_by;
-        let partition_filters = self.partition_filter_candidates(&predicates);
-        let stat_filters = self.stat_filter_candidates(&predicates);
-        let row_groups: Vec<Arc<RowGroupMetadata>> = self
-            .files
-            .list_files()
-            .filter(|file| {
-                file.entry
-                    .maybe_matches_partition(partition_by, &partition_filters)
-                    && file.entry.maybe_matches_stats(&stat_filters)
-            })
-            .flat_map(|file| file.row_groups.iter().cloned())
-            .collect();
-        let nullability = self.find_nullable_columns(&row_groups);
         Ok(ScanSelection {
-            row_groups: Arc::new(ParquetTable::new(row_groups)),
-            nullability,
+            row_groups: Arc::new(ParquetTable::new(self.select_row_groups(filters))),
+        })
+    }
+
+    /// From the footers the version holds of the files the scan reads,
+    /// which it read when it was loaded: the row groups' NULL counts, and
+    /// the bounds their statistics record of each column, looked up by name
+    /// in each row group. A file without the column holds no value of it.
+    fn read_scan_statistics(&self, filters: &[Expression]) -> Result<ScanStatistics> {
+        let row_groups = self.select_row_groups(filters);
+        let column_bounds = self
+            .shape
+            .columns
+            .iter()
+            .map(|column| {
+                fold_column_bounds(row_groups.iter().filter_map(|row_group| {
+                    let position = row_group.schema.index_of(&column.name).ok()?;
+                    Some((row_group.as_ref(), position))
+                }))
+            })
+            .collect();
+        Ok(ScanStatistics {
+            nullability: self.find_nullable_columns(&row_groups),
+            column_bounds,
         })
     }
 

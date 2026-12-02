@@ -43,7 +43,7 @@ use iceberg_tables::{
     CompactionInput, Partition, PartitionKeys, TableLocation, check_partition_terms,
 };
 use object_storage::{FileRef, ObjectPath, ObjectStore};
-use parquet_engine::{RowGroupMetadata, ScanSelection};
+use parquet_engine::{RowGroupMetadata, ScanSelection, ScanStatistics};
 use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::Expression;
 use tracing::{info, warn};
@@ -483,10 +483,13 @@ impl Table for IcebergTable {
         self.table.declared_nullability()
     }
 
-    /// Nullability is answered for the files the filters keep, from their
-    /// manifest entries.
     fn select_scan(&self, filters: &[Expression]) -> crate::Result<ScanSelection> {
         Ok(self.table.select_scan(filters)?)
+    }
+
+    /// Read from the manifest entries of the files the filters keep.
+    fn read_scan_statistics(&self, filters: &[Expression]) -> crate::Result<ScanStatistics> {
+        Ok(self.table.read_scan_statistics(filters)?)
     }
 
     /// One short listing from the version held; of a newer version, its

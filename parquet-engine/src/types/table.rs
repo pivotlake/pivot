@@ -221,49 +221,15 @@ impl ParquetTable {
     }
 
     /// A lower and an upper bound on every value of the `column`, folded from
-    /// the row-group statistics: the least lower bound and the greatest upper
-    /// bound recorded, which need not be values the column holds, and which
-    /// still bound a row group's rows when some are deleted. A row group of
-    /// NULLs only bounds nothing and is passed over. `None` when any other row
-    /// group records no bounds, when the row groups' bounds differ in type,
-    /// for a nested column (its statistics are its first leaf's), and for a
-    /// table without a row group holding a value. The scalars carry the
-    /// column's physical storage type.
+    /// the row-group statistics ([`fold_column_bounds`]), the column standing
+    /// at the same place in every row group. The scalars carry the column's
+    /// physical storage type.
     pub fn column_bounds(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
-        if self.schema.field(column).data_type().is_nested() {
-            return None;
-        }
-        let mut bounds: Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> = None;
-        for row_group in &self.row_groups {
-            let stats = row_group.column_statistics(column)?;
-            if stats.null_count == Some(row_group.num_rows) {
-                continue;
-            }
-            let (group_min, group_max) = (stats.min()?, stats.max()?);
-            bounds = Some(match bounds {
-                None => (group_min, group_max),
-                Some((min, max)) => {
-                    if scalar_type(&group_min) != scalar_type(&min)
-                        || scalar_type(&group_max) != scalar_type(&max)
-                    {
-                        return None;
-                    }
-                    (
-                        if scalar_lt(&group_min, &min) {
-                            group_min
-                        } else {
-                            min
-                        },
-                        if scalar_lt(&max, &group_max) {
-                            group_max
-                        } else {
-                            max
-                        },
-                    )
-                }
-            });
-        }
-        bounds
+        fold_column_bounds(
+            self.row_groups
+                .iter()
+                .map(|row_group| (row_group.as_ref(), column)),
+        )
     }
 
     /// Returns the table's Arrow schema. Preserved across pruning, so a table
@@ -271,6 +237,54 @@ impl ParquetTable {
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
     }
+}
+
+/// A lower and an upper bound on every value of a column in some row groups,
+/// each given with where the column stands in it, folded from their
+/// statistics: the least lower bound and the greatest upper bound recorded,
+/// which need not be values the column holds, and which still bound a row
+/// group's rows when some are deleted. A row group of NULLs only bounds
+/// nothing and is passed over. `None` when any other row group records no
+/// bounds, when the row groups' bounds differ in type, for a nested column
+/// (its statistics are its first leaf's), and when no row group holds a
+/// value. The scalars carry the column's physical storage type.
+pub fn fold_column_bounds<'a>(
+    columns: impl IntoIterator<Item = (&'a RowGroupMetadata, usize)>,
+) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
+    let mut bounds: Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> = None;
+    for (row_group, column) in columns {
+        if row_group.schema.field(column).data_type().is_nested() {
+            return None;
+        }
+        let stats = row_group.column_statistics(column)?;
+        if stats.null_count == Some(row_group.num_rows) {
+            continue;
+        }
+        let (group_min, group_max) = (stats.min()?, stats.max()?);
+        bounds = Some(match bounds {
+            None => (group_min, group_max),
+            Some((min, max)) => {
+                if scalar_type(&group_min) != scalar_type(&min)
+                    || scalar_type(&group_max) != scalar_type(&max)
+                {
+                    return None;
+                }
+                (
+                    if scalar_lt(&group_min, &min) {
+                        group_min
+                    } else {
+                        min
+                    },
+                    if scalar_lt(&max, &group_max) {
+                        group_max
+                    } else {
+                        max
+                    },
+                )
+            }
+        });
+    }
+    bounds
 }
 
 /// `a < b` for two single-value scalar bounds, compared in their shared

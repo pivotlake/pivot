@@ -81,7 +81,10 @@ fn a_scan_that_keeps_only_partitions_without_nulls_reports_the_column_free_of_th
     let opened = load(&fixture);
     fixture.delete_manifest(&find_joined_manifest(&dense, &holed));
 
-    let nullability = opened.select_scan(&v_equals(7)).unwrap().nullability;
+    let nullability = opened
+        .read_scan_statistics(&v_equals(7))
+        .unwrap()
+        .nullability;
 
     assert_eq!(nullability, [false]);
 }
@@ -94,7 +97,7 @@ fn a_scan_of_every_partition_reports_a_column_with_a_null_in_one_of_them_nullabl
     append(&dense, vec![holed]);
     let opened = load(&fixture);
 
-    let nullability = opened.select_scan(&[]).unwrap().nullability;
+    let nullability = opened.read_scan_statistics(&[]).unwrap().nullability;
 
     assert_eq!(nullability, [true]);
 }
@@ -105,10 +108,10 @@ fn a_scan_that_keeps_no_file_reports_every_column_nullable() {
     append(&created, vec![partition_entry("seven", 7, 0)]);
     let opened = load(&fixture);
 
-    let selection = opened.select_scan(&v_equals(8)).unwrap();
+    let statistics = opened.read_scan_statistics(&v_equals(8)).unwrap();
 
-    assert!(selection.row_groups.row_groups().is_empty());
-    assert_eq!(selection.nullability, [true]);
+    assert_eq!(statistics.nullability, [true]);
+    assert!(statistics.column_bounds[0].is_none());
 }
 
 /// The value of `v` each of `partitions` holds the files of.

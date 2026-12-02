@@ -344,7 +344,7 @@ fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it(
         .unwrap()
         .unwrap();
 
-    let scan_nullability = |table: &Table| table.select_scan(&[]).unwrap().nullability;
+    let scan_nullability = |table: &Table| table.read_scan_statistics(&[]).unwrap().nullability;
     assert_eq!(scan_nullability(&created), [true]);
     assert_eq!(scan_nullability(&dense), [false]);
     assert_eq!(scan_nullability(&with_holes), [true]);

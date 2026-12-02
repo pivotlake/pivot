@@ -18,98 +18,62 @@ use std::sync::Arc;
 
 use arrow_buffer::BooleanBuffer;
 use iceberg::expr::{BoundPredicate, PredicateOperator};
-use iceberg::spec::{Datum, Schema, TableMetadata};
+use iceberg::spec::{Datum, NestedField, Schema, TableMetadata};
 use object_storage::ObjectPath;
 use planner::expression::Expression;
 
 use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use super::{SelectedFiles, Table};
 use crate::files::manifest_list::ListedManifest;
-use crate::files::manifest_parts::CachedPartitionFiles;
 use crate::files::partition::Partition;
 use crate::files::pruning::{self, ComparedColumn, FieldRange, PartitionPruner};
+use crate::table_metadata_cache::CachedPartKey;
 use crate::{Error, Result};
 
-/// Which declared columns may hold a NULL in the files a scan selected.
-struct SelectedNulls {
-    /// The field id of each declared column; `None` for a column the
-    /// table's schema gives none.
-    field_ids: Vec<Option<i32>>,
-    /// Whether the table's schema lets a file hold a NULL in each declared
-    /// column.
-    declared_nullability: Vec<bool>,
-    /// Whether some selected file may hold a NULL in each declared column.
-    may_hold_nulls: Vec<bool>,
-    is_any_file_selected: bool,
-}
-
-impl SelectedNulls {
-    fn new(table: &Table) -> Self {
-        let schema = table.metadata().current_schema();
-        Self {
-            field_ids: table
-                .columns()
-                .iter()
-                .map(|column| schema.field_id_by_name(&column.name))
-                .collect(),
-            declared_nullability: table.declared_nullability(),
-            may_hold_nulls: vec![false; table.columns().len()],
-            is_any_file_selected: false,
-        }
-    }
-
-    /// Count the files of `files` whose bit `is_selected` has set among
-    /// the selected: a column may hold a NULL in one unless its manifest
-    /// entry counts none, which an entry of a file written without the
-    /// column does not. A column the table's schema lets no file hold a
-    /// NULL in is not looked at.
-    fn observe(&mut self, files: &CachedPartitionFiles, is_selected: &BooleanBuffer) {
-        if is_selected.count_set_bits() == 0 {
-            return;
-        }
-        self.is_any_file_selected = true;
-        let columns = self.field_ids.iter().zip(&self.declared_nullability);
-        for ((field_id, is_declared_nullable), may_hold_nulls) in
-            columns.zip(&mut self.may_hold_nulls)
-        {
-            if *may_hold_nulls || !is_declared_nullable {
-                continue;
-            }
-            *may_hold_nulls = match field_id.and_then(|field_id| files.find_stats_field(field_id)) {
-                None => true,
-                Some(field_position) => files.may_hold_nulls(is_selected, field_position),
-            };
-        }
-    }
-
-    /// Whether each declared column may hold a NULL in a selected file.
-    fn into_nullability(self) -> Vec<bool> {
-        self.declared_nullability
-            .iter()
-            .zip(self.may_hold_nulls)
-            .map(|(is_declared_nullable, may_hold_nulls)| {
-                *is_declared_nullable && (may_hold_nulls || !self.is_any_file_selected)
-            })
-            .collect()
-    }
-}
-
 impl Table {
-    /// What a scan over the filters of `selector` selects: the files it reads, each located
-    /// for reading, those that the files' partition values and column
-    /// bounds cannot rule out, by partition in their order, a partition's
+    /// What a scan over the filters of `selector` selects: the files it
+    /// reads, each located for reading, in the order
+    /// [`visit_selected_files`](Self::visit_selected_files) goes through
+    /// them, and the parts of the table's manifests they were selected
+    /// through.
+    pub(crate) fn select_scan_files(&self, selector: &FileSelector) -> Result<SelectedFiles> {
+        let mut files = Vec::new();
+        let read_parts = self.visit_selected_files(selector, &[], |slice, is_selected| {
+            for position in is_selected.set_indices() {
+                files.push(self.location.locate_file_at_path(
+                    &ObjectPath::new(slice.files.path(position)),
+                    slice.files.size(position),
+                )?);
+            }
+            Ok(())
+        })?;
+        Ok(SelectedFiles { files, read_parts })
+    }
+
+    /// Go through the files a scan over the filters of `selector` selects,
+    /// those that the files' partition values and column bounds cannot rule
+    /// out: `visit` is handed the files of each partition in each manifest,
+    /// read with the bounds of the columns the filters compare and of the
+    /// fields `bounded_field_ids`, with a bit for each file, set for one the
+    /// scan reads. They come by partition in their order, a partition's
     /// manifests in manifest-list order and a manifest's files as it lists
-    /// them; the parts of the table's manifests they were selected
-    /// through; and whether each declared column may hold a NULL in one of
-    /// them.
+    /// them. Hands back where the parts of the table's manifests the files
+    /// were selected through are.
     ///
     /// Only the manifests whose manifest-list entries the filters cannot
     /// rule out are looked at, and of those only the partitions the
     /// filters keep are read. A manifest is read and parsed only for a
     /// part of it the cache does not hold, and one parsed to learn its
     /// partitions leaves the files of the kept ones with the reader.
-    pub(crate) fn select_scan_files(&self, selector: &FileSelector) -> Result<SelectedFiles> {
-        let mut reader = ManifestReader::new(self, selector.compared_field_ids().collect());
+    pub(crate) fn visit_selected_files(
+        &self,
+        selector: &FileSelector,
+        bounded_field_ids: &[i32],
+        mut visit: impl FnMut(&PartitionSlice, &BooleanBuffer) -> Result<()>,
+    ) -> Result<Vec<CachedPartKey>> {
+        let field_ids = selector.compared_field_ids();
+        let field_ids = field_ids.chain(bounded_field_ids.iter().copied());
+        let mut reader = ManifestReader::new(self, field_ids.collect());
         let invalid_partition_metadata = |source| Error::InvalidPartitionMetadata {
             table: self.name.to_string(),
             source: Box::new(source),
@@ -125,29 +89,66 @@ impl Table {
             reader.match_partitions(&manifests, WantedPartitions::Matching(&mut keeps))?;
         let partition_slices = reader.load_slices(&partitions)?;
 
-        let mut files = Vec::new();
-        let mut nulls = SelectedNulls::new(self);
+        let mut file_count = 0;
         for slice in partition_slices.iter().flatten() {
             let is_selected = selector.select_files(slice);
-            nulls.observe(&slice.files, &is_selected);
-            for position in is_selected.set_indices() {
-                files.push(self.location.locate_file_at_path(
-                    &ObjectPath::new(slice.files.path(position)),
-                    slice.files.size(position),
-                )?);
-            }
+            file_count += is_selected.count_set_bits();
+            visit(slice, &is_selected)?;
         }
         tracing::debug!(
             table = %self.name,
             partitions = partitions.len(),
-            files = files.len(),
+            files = file_count,
             "selected Iceberg files"
         );
-        Ok(SelectedFiles {
-            files,
-            read_parts: reader.read_parts,
-            nullability: nulls.into_nullability(),
-        })
+        Ok(reader.read_parts)
+    }
+}
+
+/// How the files of each schema a table lists record some columns of its
+/// current schema, resolved once for all of them.
+pub(crate) struct ColumnsPerSchema {
+    /// The columns as the files of each listed schema record them, in the
+    /// order they were given, by schema id in order.
+    listed: Vec<(i32, Vec<ComparedColumn>)>,
+    /// The columns as the files of a schema the table does not list record
+    /// them.
+    unlisted: Vec<ComparedColumn>,
+}
+
+impl ColumnsPerSchema {
+    /// `columns`, fields of the current schema of the table `metadata`
+    /// describes, as the files of each schema it lists record them.
+    pub(crate) fn resolve(metadata: &TableMetadata, columns: &[&NestedField]) -> Self {
+        let resolve_columns = |file_schema: Option<&Schema>| -> Vec<ComparedColumn> {
+            columns
+                .iter()
+                .map(|column| ComparedColumn::resolve(column, file_schema))
+                .collect()
+        };
+        let mut listed: Vec<(i32, Vec<ComparedColumn>)> = metadata
+            .schemas_iter()
+            .map(|file_schema| (file_schema.schema_id(), resolve_columns(Some(file_schema))))
+            .collect();
+        listed.sort_unstable_by_key(|(schema_id, _)| *schema_id);
+        Self {
+            listed,
+            unlisted: resolve_columns(None),
+        }
+    }
+
+    /// The columns as the files written under the schema `schema_id`
+    /// record them, in the order they were given.
+    pub(crate) fn find(&self, schema_id: i32) -> &[ComparedColumn] {
+        match find_by_id(&self.listed, schema_id) {
+            Some(columns) => columns,
+            None => &self.unlisted,
+        }
+    }
+
+    /// The ids of the columns' fields, in the order the columns were given.
+    pub(crate) fn list_field_ids(&self) -> impl Iterator<Item = i32> {
+        self.unlisted.iter().map(ComparedColumn::field_id)
     }
 }
 
@@ -161,9 +162,8 @@ pub(crate) struct FileSelector {
     /// lists, in spec id order.
     partition_pruners: Vec<(i32, PartitionPruner)>,
     /// How the files of each schema the table lists record the columns the
-    /// filters compare, in schema id order.
-    columns_per_schema: Vec<(i32, Vec<ComparedColumn>)>,
-    columns_of_unlisted_schema: Vec<ComparedColumn>,
+    /// filters compare.
+    compared_columns: ColumnsPerSchema,
 }
 
 impl FileSelector {
@@ -178,24 +178,12 @@ impl FileSelector {
             partition_pruners.push((partition_spec.spec_id(), pruner));
         }
         partition_pruners.sort_unstable_by_key(|(spec_id, _)| *spec_id);
-        let compared_columns = pruning::list_compared_fields(&row_filters);
-        let resolve_columns = |file_schema: Option<&Schema>| -> Vec<ComparedColumn> {
-            compared_columns
-                .iter()
-                .map(|column| ComparedColumn::resolve(column, file_schema))
-                .collect()
-        };
-        let mut columns_per_schema: Vec<(i32, Vec<ComparedColumn>)> = metadata
-            .schemas_iter()
-            .map(|file_schema| (file_schema.schema_id(), resolve_columns(Some(file_schema))))
-            .collect();
-        columns_per_schema.sort_unstable_by_key(|(schema_id, _)| *schema_id);
-        let columns_of_unlisted_schema = resolve_columns(None);
+        let compared_columns =
+            ColumnsPerSchema::resolve(metadata, &pruning::list_compared_fields(&row_filters));
         Ok(Self {
             row_filters,
             partition_pruners,
-            columns_per_schema,
-            columns_of_unlisted_schema,
+            compared_columns,
         })
     }
 
@@ -231,9 +219,7 @@ impl FileSelector {
     /// The ids of the fields the filters compare with constants, each once:
     /// the columns whose bounds [`select_files`](Self::select_files) reads.
     pub(crate) fn compared_field_ids(&self) -> impl Iterator<Item = i32> {
-        self.columns_of_unlisted_schema
-            .iter()
-            .map(ComparedColumn::field_id)
+        self.compared_columns.list_field_ids()
     }
 
     /// The files of `slice`, those of one partition whose tuple the
@@ -242,12 +228,8 @@ impl FileSelector {
     /// a bit for each file, set for one that is.
     pub(crate) fn select_files(&self, slice: &PartitionSlice) -> BooleanBuffer {
         let files = &slice.files;
-        let columns = match find_by_id(&self.columns_per_schema, files.schema_id()) {
-            Some(columns) => columns,
-            None => &self.columns_of_unlisted_schema,
-        };
         let selection = BoundsSelection {
-            columns,
+            columns: self.compared_columns.find(files.schema_id()),
             file_count: files.count_files(),
             slice,
         };
