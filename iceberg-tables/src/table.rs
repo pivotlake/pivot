@@ -387,6 +387,8 @@ impl Table {
         Ok(ScanSelection {
             row_groups: Arc::new(parquet),
             nullability,
+            files_selected: files.len(),
+            files_in_table: self.manifest_list.count_data_files(),
         })
     }
 

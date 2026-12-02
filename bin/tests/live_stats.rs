@@ -1,7 +1,7 @@
 //! End-to-end tests for live stats: after `SET live_stats_interval_ms`, the
-//! server sends notices about a statement while it runs: first its operators,
-//! then every worker's per-operator counters and each custom stat an operator
-//! reports.
+//! server sends notices about a statement while it runs: what its planning
+//! reports, its operators, and then every worker's per-operator counters and
+//! each custom stat an operator reports.
 
 mod common;
 
@@ -45,6 +45,18 @@ fn parse_live_stats(messages: &[(u8, Vec<u8>)]) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// The operators of the statement's dataflow, as its description among
+/// `live_stats` lists them. The stats a scan's planning reports are sent
+/// before it.
+fn find_described_operators(live_stats: &[serde_json::Value]) -> &Vec<serde_json::Value> {
+    live_stats
+        .iter()
+        .find(|message| message["type"] == "operators_description")
+        .unwrap()["operators"]
+        .as_array()
+        .unwrap()
 }
 
 /// The custom stats among `live_stats`.
@@ -91,7 +103,7 @@ async fn a_scan_with_live_stats_on_names_the_row_group_it_fetched(#[future] conn
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_live_stats_notice_describes_the_operators_and_their_inputs(
+async fn a_dataflows_operators_and_their_inputs_are_described_before_any_workers_counters(
     #[future] conn: Conn,
 ) {
     conn.simple_query("CREATE TABLE live_stats_operators (id BIGINT)")
@@ -108,8 +120,14 @@ async fn the_first_live_stats_notice_describes_the_operators_and_their_inputs(
     .await;
 
     let live_stats = parse_live_stats(&response);
-    assert_eq!(live_stats[0]["type"], "operators_description");
-    let operators = live_stats[0]["operators"].as_array().unwrap();
+    let find_first = |message_type: &str| {
+        live_stats
+            .iter()
+            .position(|message| message["type"] == message_type)
+            .unwrap()
+    };
+    assert!(find_first("operators_description") < find_first("statistics"));
+    let operators = find_described_operators(&live_stats);
     assert_eq!(operators[0]["name"], "RowGroupFetcher");
     assert_eq!(operators[0]["inputs"], serde_json::json!([]));
     assert_eq!(operators[1]["inputs"], serde_json::json!([0]));
@@ -133,9 +151,7 @@ async fn a_group_by_is_described_by_its_own_name(#[future] conn: Conn) {
     .await;
 
     let live_stats = parse_live_stats(&response);
-    let operator_names: Vec<&str> = live_stats[0]["operators"]
-        .as_array()
-        .unwrap()
+    let operator_names: Vec<&str> = find_described_operators(&live_stats)
         .iter()
         .map(|operator| operator["name"].as_str().unwrap())
         .collect();
@@ -181,7 +197,7 @@ async fn an_operators_plan_node_is_the_line_of_explain_it_was_created_for(#[futu
     .await;
 
     let live_stats = parse_live_stats(&response);
-    let operators = live_stats[0]["operators"].as_array().unwrap();
+    let operators = find_described_operators(&live_stats);
     let find_plan_node = |name: &str| {
         operators
             .iter()
@@ -216,7 +232,7 @@ async fn a_joins_probe_is_described_with_its_build_side_as_a_side_input(#[future
     .await;
 
     let live_stats = parse_live_stats(&response);
-    let operators = live_stats[0]["operators"].as_array().unwrap();
+    let operators = find_described_operators(&live_stats);
     let operators_with_side_inputs: Vec<&serde_json::Value> = operators
         .iter()
         .filter(|operator| !operator["side_inputs"].as_array().unwrap().is_empty())
@@ -253,9 +269,7 @@ async fn the_workers_last_messages_count_the_rows_a_scan_decoded(#[future] conn:
     .await;
 
     let live_stats = parse_live_stats(&response);
-    let decoder_idx = live_stats[0]["operators"]
-        .as_array()
-        .unwrap()
+    let decoder_idx = find_described_operators(&live_stats)
         .iter()
         .position(|operator| operator["name"] == "Decoder")
         .unwrap();
