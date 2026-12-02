@@ -47,6 +47,19 @@ cd .. && cargo run --release -- --suite tpch \
 `bench-tpch-s3-ab.sh` (the `TPC-H S3 A/B` workflow) compares two commits this
 way, as `bench-tpch-ab.sh` does over local disk.
 
+DuckDB reads the same tables with `run-duckdb.sh --data iceberg`. Each table
+becomes a view over `iceberg_scan` of the metadata file of its current
+version (the highest numbered `v<20 digits>.metadata.json` in the table's
+`metadata/` directory, found with the aws cli before anything is timed), so no
+query pays a version lookup:
+
+```sh
+./run-duckdb.sh --data iceberg --source s3://pivotlake-tpch-iceberg/sf100/ --sleep 500
+```
+
+The workflow's `run_duckdb` checkbox adds that stream to every pass as a
+reference column that never gates.
+
 ## Queries
 
 Official TPC-H query texts (default substitution parameters), added one by one

@@ -11,7 +11,10 @@ name: TPC-H S3 A/B
 # pivot-bench process starts a fresh server and streams the whole suite, each
 # query once, 500ms apart. Cold is the per-query min across passes; a cold
 # regression past the threshold, or an output mismatch between the sides,
-# fails the run.
+# fails the run. With run_duckdb, DuckDB streams the suite the same way over
+# the same Iceberg tables through benchmarks/tpch/run-duckdb.sh, each table
+# pinned to its current metadata file, as a reference column that never
+# gates.
 #
 # The after commit must carry pivot-bench's --datastore: its client drives
 # both sides' servers.
@@ -67,6 +70,10 @@ on:
         description: "Cold-time regression threshold (percent) that fails the run."
         required: false
         default: "10"
+      run_duckdb:
+        description: "Also stream the suite through DuckDB (run-duckdb.sh) over the same Iceberg tables as a reference column (never gates)."
+        type: boolean
+        default: false
       bench_env:
         description: "Extra env for both sides' runs, space-separated KEY=VALUE (e.g. PIVOT_COMPRESSED_CACHE_PCT=70)."
         required: false
@@ -188,6 +195,7 @@ jobs:
           QUERY: ${{ inputs.query }}
           PASSES: ${{ inputs.passes }}
           REGRESSION_PCT: ${{ inputs.regression_pct }}
+          RUN_DUCKDB: ${{ inputs.run_duckdb }}
           BENCH_ENV: ${{ inputs.bench_env }}
           # Ephemeral, repo-read token: lets the box fetch the two commits into
           # its baked clone. It expires when the job ends and the box is
@@ -195,14 +203,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Ship the harness and its shared library from the run's commit (the
-          # 'before' commit may predate them). The harness finds the library
-          # by relative path, so both land in the same /tmp directory.
+          # Ship the harness, its shared library and the DuckDB runner from
+          # the run's commit (the 'before' commit may predate them). The
+          # harness finds both siblings by relative path, so all three land in
+          # the same /tmp directory.
           scp -F "$HOME/.ssh/config" benchmarks/tpch/bench-tpch-s3-ab.sh box:/tmp/bench-tpch-s3-ab.sh
           scp -F "$HOME/.ssh/config" benchmarks/lib/bench-ab-common.sh box:/tmp/bench-ab-common.sh
+          scp -F "$HOME/.ssh/config" benchmarks/tpch/run-duckdb.sh box:/tmp/run-duckdb.sh
 
           query_arg=""
           [ -n "$QUERY" ] && query_arg="--query '$QUERY'"
+          duckdb_arg=""
+          [ "$RUN_DUCKDB" = "true" ] && duckdb_arg="--duckdb"
           env_arg=""
           [ -n "$BENCH_ENV" ] && env_arg="--bench-env '$BENCH_ENV'"
 
@@ -218,7 +230,7 @@ jobs:
             --mode '$BUILD_MODE' --passes '$PASSES' \
             --regression-pct '$REGRESSION_PCT' \
             --report /tmp/ab-report.txt \
-            $query_arg $env_arg >/tmp/ab.log 2>&1 </dev/null &
+            $query_arg $duckdb_arg $env_arg >/tmp/ab.log 2>&1 </dev/null &
           EOF
           scp -F "$HOME/.ssh/config" /tmp/launch.sh box:/tmp/launch.sh
           ssh box 'bash /tmp/launch.sh && rm -f /tmp/launch.sh'
