@@ -654,8 +654,8 @@ impl DuckDBTable for DuckDBTableAdapter {
 
 /// A bound of a column of `column_type` in the integer form DuckDB stores the
 /// column's values in, or `None` for a column DuckDB does not store as an
-/// integer, or a bound that does not fit one.
-fn read_integer_bound(bound: &Scalar<ArrayRef>, column_type: &Type) -> Option<i64> {
+/// integer.
+fn read_integer_bound(bound: &Scalar<ArrayRef>, column_type: &Type) -> Option<i128> {
     let bound = arrow::compute::cast(bound.get().0, &physical_arrow_type(column_type)).ok()?;
     if bound.is_null(0) {
         return None;
@@ -664,18 +664,22 @@ fn read_integer_bound(bound: &Scalar<ArrayRef>, column_type: &Type) -> Option<i6
         Type::Int8 => Some(bound.as_primitive::<Int8Type>().value(0).into()),
         Type::Int16 => Some(bound.as_primitive::<Int16Type>().value(0).into()),
         Type::Int32 => Some(bound.as_primitive::<Int32Type>().value(0).into()),
-        Type::Int64 => Some(bound.as_primitive::<Int64Type>().value(0)),
+        Type::Int64 => Some(bound.as_primitive::<Int64Type>().value(0).into()),
         Type::UInt8 => Some(bound.as_primitive::<UInt8Type>().value(0).into()),
         Type::UInt16 => Some(bound.as_primitive::<UInt16Type>().value(0).into()),
         Type::UInt32 => Some(bound.as_primitive::<UInt32Type>().value(0).into()),
-        Type::UInt64 => i64::try_from(bound.as_primitive::<UInt64Type>().value(0)).ok(),
+        Type::UInt64 => Some(bound.as_primitive::<UInt64Type>().value(0).into()),
+        Type::Int128 => Some(bound.as_primitive::<Decimal128Type>().value(0)),
         Type::Date => Some(bound.as_primitive::<Date32Type>().value(0).into()),
-        Type::Timestamp | Type::TimestampTz => {
-            Some(bound.as_primitive::<TimestampMicrosecondType>().value(0))
-        }
+        Type::Timestamp | Type::TimestampTz => Some(
+            bound
+                .as_primitive::<TimestampMicrosecondType>()
+                .value(0)
+                .into(),
+        ),
         Type::Decimal { .. } => match bound.data_type() {
-            DataType::Decimal64(..) => Some(bound.as_primitive::<Decimal64Type>().value(0)),
-            _ => i64::try_from(bound.as_primitive::<Decimal128Type>().value(0)).ok(),
+            DataType::Decimal64(..) => Some(bound.as_primitive::<Decimal64Type>().value(0).into()),
+            _ => Some(bound.as_primitive::<Decimal128Type>().value(0)),
         },
         _ => None,
     }

@@ -80,9 +80,10 @@ pub struct ColumnStatistics {
     pub may_hold_null: bool,
     /// A lower and an upper bound on the non-NULL values, for a column DuckDB
     /// stores as an integer, in that integer form: a date's days, a
-    /// timestamp's microseconds and a decimal's unscaled value. They need not
-    /// be values the column holds.
-    pub integer_bounds: Option<(i64, i64)>,
+    /// timestamp's microseconds and a decimal's unscaled value. 128 bits hold
+    /// every such form, a UBIGINT, a HUGEINT and a 38-digit decimal included.
+    /// They need not be values the column holds.
+    pub integer_bounds: Option<(i128, i128)>,
 }
 
 /// Newtype around `Option<Box<dyn DuckDBTable>>` needed because CXX cannot declare
@@ -322,16 +323,25 @@ pub(crate) fn table_column_statistics(
             known: true,
             may_hold_null: statistics.may_hold_null,
             has_bounds: statistics.integer_bounds.is_some(),
-            min: statistics.integer_bounds.map_or(0, |(min, _)| min),
-            max: statistics.integer_bounds.map_or(0, |(_, max)| max),
+            min: statistics.integer_bounds.map_or(0, |(min, _)| min).into(),
+            max: statistics.integer_bounds.map_or(0, |(_, max)| max).into(),
         },
         None => ffi::BridgeColumnStatistics {
             known: false,
             may_hold_null: true,
             has_bounds: false,
-            min: 0,
-            max: 0,
+            min: 0.into(),
+            max: 0.into(),
         },
+    }
+}
+
+impl From<i128> for ffi::BridgeHugeint {
+    fn from(value: i128) -> Self {
+        ffi::BridgeHugeint {
+            hi: (value >> 64) as i64,
+            lo: value as u64,
+        }
     }
 }
 

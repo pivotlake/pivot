@@ -2,6 +2,9 @@
 #include "duckdb-planner/src/duckdb_bridge/cpp/bridge.h"
 
 #include "duckdb/common/column_index.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -42,6 +45,37 @@ static unique_ptr<NodeStatistics> PivotScanCardinality(ClientContext &context, c
 // span, and statistics propagation proves filters and join conditions always
 // true or never true from them. A column nested in a path, or a virtual one,
 // has no statistics here; null means "unknown".
+// A column bound, which crosses the bridge as a 128-bit integer, as a Value of
+// the column's type. Hugeint::Cast would turn a bound the type cannot hold into
+// 0, a wrong bound, so every narrowing checks and throws instead.
+static Value ConvertBoundToValue(const LogicalType &type, const BridgeHugeint &bound) {
+	hugeint_t hugeint_bound(bound.hi, bound.lo);
+	switch (type.id()) {
+	case LogicalTypeId::HUGEINT:
+		return Value::HUGEINT(hugeint_bound);
+	case LogicalTypeId::UBIGINT: {
+		uint64_t unsigned_bound;
+		if (!Hugeint::TryCast(hugeint_bound, unsigned_bound)) {
+			throw InternalException("column bound %s does not fit UBIGINT", Hugeint::ToString(hugeint_bound));
+		}
+		return Value::UBIGINT(unsigned_bound);
+	}
+	case LogicalTypeId::DECIMAL:
+		if (DecimalType::GetWidth(type) > Decimal::MAX_WIDTH_INT64) {
+			return Value::DECIMAL(hugeint_bound, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+		}
+		break;
+	default:
+		break;
+	}
+	int64_t bigint_bound;
+	if (!Hugeint::TryCast(hugeint_bound, bigint_bound)) {
+		throw InternalException("column bound %s does not fit %s", Hugeint::ToString(hugeint_bound),
+		                        type.ToString());
+	}
+	return Value::Numeric(type, bigint_bound);
+}
+
 static unique_ptr<BaseStatistics> PivotScanStatistics(ClientContext &context, TableFunctionGetStatisticsInput &input) {
 	auto &column_index = input.column_index;
 	if (column_index.HasChildren() || column_index.IsVirtualColumn()) {
@@ -56,8 +90,8 @@ static unique_ptr<BaseStatistics> PivotScanStatistics(ClientContext &context, Ta
 	auto &type = data.catalog_entry.GetColumn(LogicalIndex(column)).Type();
 	auto result = BaseStatistics::CreateUnknown(type);
 	if (statistics.has_bounds) {
-		NumericStats::SetMin(result, Value::Numeric(type, statistics.min));
-		NumericStats::SetMax(result, Value::Numeric(type, statistics.max));
+		NumericStats::SetMin(result, ConvertBoundToValue(type, statistics.min));
+		NumericStats::SetMax(result, ConvertBoundToValue(type, statistics.max));
 	}
 	if (!statistics.may_hold_null) {
 		result.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);

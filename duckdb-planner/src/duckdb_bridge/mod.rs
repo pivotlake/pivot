@@ -53,7 +53,8 @@ pub mod ffi {
         pub scale: u8,
     }
 
-    /// A `HUGEINT` constant split into halves (CXX has no 128-bit type).
+    /// A 128-bit integer split into halves (CXX has no 128-bit type): a
+    /// `HUGEINT` constant, or a column bound.
     struct BridgeHugeint {
         pub hi: i64,
         pub lo: u64,
@@ -116,8 +117,8 @@ pub mod ffi {
         pub known: bool,
         pub may_hold_null: bool,
         pub has_bounds: bool,
-        pub min: i64,
-        pub max: i64,
+        pub min: BridgeHugeint,
+        pub max: BridgeHugeint,
     }
 
     /// Outcome of `extract_plan`.
