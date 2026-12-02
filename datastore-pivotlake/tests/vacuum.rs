@@ -110,7 +110,9 @@ fn unreferenced_file_past_retention_is_deleted_and_the_live_file_is_kept() {
     write_parquet(&table_dir.join("orphan.parquet"));
 
     let vacuumer = Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()));
-    vacuumer.vacuum_all(now_ms() + FIVE_HOURS_MS).unwrap();
+    vacuumer
+        .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
+        .unwrap();
 
     assert!(
         !table_dir.join("orphan.parquet").exists(),
@@ -139,7 +141,7 @@ fn unreferenced_file_within_retention_is_kept() {
     write_parquet(&table_dir.join("orphan.parquet"));
 
     let vacuumer = Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()));
-    vacuumer.vacuum_all(now_ms()).unwrap();
+    vacuumer.vacuum_all_blocking(now_ms()).unwrap();
 
     assert!(
         table_dir.join("orphan.parquet").exists(),
@@ -166,7 +168,9 @@ fn a_file_in_the_adopted_directory_is_never_deleted() {
     write_parquet(&adopted_dir.join("theirs.parquet"));
 
     let vacuumer = Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()));
-    vacuumer.vacuum_all(now_ms() + FIVE_HOURS_MS).unwrap();
+    vacuumer
+        .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
+        .unwrap();
 
     assert!(adopted_dir.join("theirs.parquet").exists());
 }
@@ -197,7 +201,7 @@ fn compaction_merges_adopted_files_without_deleting_them() {
 
     run_final_round(&datastore, &name).unwrap();
     Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()))
-        .vacuum_all(now_ms() + FIVE_HOURS_MS)
+        .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
         .unwrap();
 
     // One merged file in the table's own directory, holding every row.
@@ -279,7 +283,7 @@ fn a_retired_file_is_kept_while_its_tombstone_is_inside_the_window() {
     backdate_past_retention(&retired);
 
     Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()))
-        .vacuum_all(now_ms())
+        .vacuum_all_blocking(now_ms())
         .unwrap();
 
     assert!(
@@ -319,7 +323,7 @@ fn a_reopened_datastore_dates_a_retired_file_by_the_log_tombstone() {
     .unwrap();
 
     Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, reopened))
-        .vacuum_all(now_ms())
+        .vacuum_all_blocking(now_ms())
         .unwrap();
 
     assert!(
@@ -349,7 +353,7 @@ fn a_retired_file_is_deleted_once_its_tombstone_is_past_the_window() {
     let live = table_dir.join(rewrite_table_files(&datastore, &name));
 
     Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()))
-        .vacuum_all(now_ms() + FIVE_HOURS_MS)
+        .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
         .unwrap();
 
     assert!(

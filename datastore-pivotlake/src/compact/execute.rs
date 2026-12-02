@@ -172,7 +172,9 @@ pub(super) struct MergeOutcome {
 }
 
 /// Write the merges of `batch` and swap them into the table in one commit
-/// ([`write_and_commit_merges`]), on the blocking pool. Returns the
+/// ([`write_and_commit_merges`]), as a task of its own: once started it
+/// runs to its end even with nothing waiting for it, so no merge written
+/// is left neither committed nor deleted. Returns the
 /// partition and the reserved paths of the batch beside the outcome so the
 /// round can release the reservations however the merges went, and the
 /// version the inputs were selected from so the round can tell a conflict
@@ -187,11 +189,9 @@ pub(super) async fn compact_batch(
     let partition = batch.partition.clone();
     let reserved_paths = batch.list_reserved_paths();
     let selected_at_version = batch.selected_at_version;
-    // `spawn_blocking` needs a `'static` closure, so the merges take the
-    // datastore handle rather than a borrow of it.
-    let committed = tokio::task::spawn_blocking(move || {
-        write_and_commit_merges(datastore.as_ref(), id, &name, batch, &selection)
-    })
+    let committed = tokio::spawn(write_and_commit_merges(
+        datastore, id, name, batch, selection,
+    ))
     .await
     .unwrap_or_else(|error| Err(Error::CompactionJobPanicked(error.to_string())));
     MergeOutcome {
@@ -236,42 +236,64 @@ impl MergeKind {
 /// outputs. Parquet headers and footers are excluded, and an individually
 /// oversized row group is emitted alone.
 ///
-/// Blocking store I/O, so callers run it on the blocking pool.
-fn write_and_commit_merges(
-    datastore: &PivotlakeDatastore,
+/// The merges are written, and outputs that will not be committed are
+/// deleted, on the blocking pool; the wait for the commit holds no thread.
+async fn write_and_commit_merges(
+    datastore: Arc<PivotlakeDatastore>,
     id: Uuid,
-    name: &SchemaQualifiedTableName,
+    name: SchemaQualifiedTableName,
     batch: MergeBatch,
-    selection: &MergeSelection,
+    selection: MergeSelection,
 ) -> Result<()> {
     let table = datastore
         .table_handle_by_id(&id)
         .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
     let partition = batch.partition.clone();
+    let (table, written) = run_on_blocking_pool(move || {
+        let written = batch.write_merges(&table, &selection, &name);
+        (table, written)
+    })
+    .await?;
     let WrittenMerges {
         inputs,
         outputs,
         failure,
-    } = batch.write_merges(&table, selection, name);
+    } = written;
     let all_written = failure.map_or(Ok(()), Err);
     if inputs.is_empty() {
         return all_written;
     }
 
-    let removed: Vec<RemovedFile<'_>> = inputs
-        .iter()
-        .map(|file| RemovedFile {
-            partition: &partition,
-            path: &file.file().path,
-        })
-        .collect();
     // The swap goes through the datastore's one in-process write path, under
     // the table's commit queue.
-    let committed = datastore.commit_to_table(id, &removed, outputs.clone(), false);
-    if let Err(error) = &committed
-        && !error.may_have_committed()
-    {
-        delete_uncommitted_outputs(&table, &outputs, error);
+    let swap = {
+        let removed: Vec<RemovedFile<'_>> = inputs
+            .iter()
+            .map(|file| RemovedFile {
+                partition: &partition,
+                path: &file.file().path,
+            })
+            .collect();
+        datastore.commit_to_table(id, &removed, outputs.clone(), false)
+    };
+    match swap.await {
+        Ok(()) => all_written,
+        Err(error) if error.may_have_committed() => Err(error),
+        Err(error) => {
+            run_on_blocking_pool(move || {
+                delete_uncommitted_outputs(&table, &outputs, &error);
+                Err(error)
+            })
+            .await?
+        }
     }
-    committed.and(all_written)
+}
+
+/// Run `step`, blocking work of a batch, on the blocking pool.
+async fn run_on_blocking_pool<T: Send + 'static>(
+    step: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(step)
+        .await
+        .map_err(|error| Error::CompactionJobPanicked(error.to_string()))
 }

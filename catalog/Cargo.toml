@@ -24,7 +24,8 @@ async-trait = "0.1"
 # The staging queues a CREATE USER's dataflow and a datastore's writing
 # statements push into.
 crossbeam-deque = { workspace = true }
-# A transaction's commit applies its staged actions on the blocking pool.
+# A transaction's commit applies its staged actions in a task of its own,
+# their blocking parts on the blocking pool.
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 # A stored SCRAM verifier's salt and salted password are base64 in its text form.

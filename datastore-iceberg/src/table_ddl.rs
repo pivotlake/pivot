@@ -8,8 +8,10 @@
 //! value of it ([`widen_to_native_columns`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use catalog::{CommitAction, CommitQueue};
+use async_trait::async_trait;
+use catalog::{CommitAction, CommitQueue, apply_on_blocking_pool};
 use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent};
@@ -96,17 +98,21 @@ impl PendingTableCreation {
     }
 }
 
+#[async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableCreation {
     /// Register the table through the catalog, then refresh the index, which
-    /// is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        match self.create_in(&datastore.catalog) {
-            Ok(()) => {}
-            Err(Error::Catalog(error))
-                if self.if_not_exists && error.kind() == ErrorKind::TableAlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(datastore.refresh()?)
+    /// is shaped by what the catalog lists, on the blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || {
+            match self.create_in(&datastore.catalog) {
+                Ok(()) => {}
+                Err(Error::Catalog(error))
+                    if self.if_not_exists && error.kind() == ErrorKind::TableAlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            Ok(datastore.refresh()?)
+        })
+        .await
     }
 
     /// A table creation writes nothing before its commit.
@@ -135,12 +141,17 @@ impl PendingTableDrop {
     }
 }
 
+#[async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableDrop {
     /// Unregister the table through the catalog, leaving its files, then
-    /// refresh the index, which is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        self.drop_from(&datastore.catalog)?;
-        Ok(datastore.refresh()?)
+    /// refresh the index, which is shaped by what the catalog lists, on the
+    /// blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || {
+            self.drop_from(&datastore.catalog)?;
+            Ok(datastore.refresh()?)
+        })
+        .await
     }
 
     /// A table drop writes nothing before its commit.

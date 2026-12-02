@@ -45,7 +45,7 @@ fn vacuum(db: &Database, now_ms: u64) {
 
 /// One vacuum round, with the first error a table's cleanup failed with.
 fn try_vacuum(db: &Database, now_ms: u64) -> datastore_pivotlake::Result<()> {
-    Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())).vacuum_all(now_ms)
+    Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())).vacuum_all_blocking(now_ms)
 }
 
 const THIRTY_DAYS: Duration = Duration::from_secs(30 * 24 * 60 * 60);

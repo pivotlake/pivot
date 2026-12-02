@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use datastore_pivotlake::test_support::commit_external_append;
 use datastore_pivotlake::{Error, TableFormat, Vacuumer};
 use group_commit_support::{
     RejectingStore, commit_together, hold_table, stage_insert, start_commit,
@@ -67,6 +68,7 @@ fn report_a_failed_group_to_every_member_and_delete_its_uploads() {
         inner: Arc::new(LocalStore::new(directory.path()).unwrap()),
         reject_manifests: false.into(),
         rejected_writes: 0.into(),
+        panic_on_listing: false.into(),
     });
     let mut db = Database::over_store(
         directory.path().to_string_lossy().into_owned(),
@@ -130,6 +132,37 @@ fn preserve_unknown_commit_outcomes_and_every_members_uploads() {
 }
 
 #[test]
+fn answer_every_member_of_a_group_whose_commit_panics_and_commit_the_next_insert() {
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().to_string_lossy().into_owned();
+    let store = Arc::new(RejectingStore {
+        inner: Arc::new(LocalStore::new(directory.path()).unwrap()),
+        reject_manifests: false.into(),
+        rejected_writes: 0.into(),
+        panic_on_listing: false.into(),
+    });
+    let mut db = Database::over_store(root.clone(), store.clone());
+    db.execute("CREATE TABLE events (value BIGINT)");
+    let inserts = (0..3)
+        .map(|value| stage_insert(&db.datastore, value))
+        .collect();
+    let table_directory = db.table_directory("events");
+    commit_external_append(&root, &table_directory, "outside.parquet", b"", 0).unwrap();
+    store.panic_on_listing.store(true, Ordering::SeqCst);
+
+    let results = commit_together(&db.datastore, inserts);
+
+    for result in results {
+        let error = read_commit_error(result.unwrap_err());
+        assert!(matches!(error, Error::CommitterPanicked), "{error:?}");
+        assert!(error.may_have_committed());
+    }
+    store.panic_on_listing.store(false, Ordering::SeqCst);
+    db.insert_rows("events", vec![int_batch(&[9])]);
+    assert_eq!(hold_table(&db.datastore).version(), 3);
+}
+
+#[test]
 fn commit_a_queued_compaction_alone_between_append_groups() {
     for format in [TableFormat::Iceberg, TableFormat::Delta] {
         let mut db = Database::in_format(format);
@@ -186,7 +219,8 @@ fn give_snapshot_expiry_its_turn_between_append_groups() {
         table.wait_for_queued_commits(2);
         let datastore = db.datastore.clone();
         let expiry = std::thread::spawn(move || {
-            Vacuumer::new(Duration::from_secs(3600), datastore).vacuum_all(now_ms() + FIVE_HOURS_MS)
+            Vacuumer::new(Duration::from_secs(3600), datastore)
+                .vacuum_all_blocking(now_ms() + FIVE_HOURS_MS)
         });
         table.wait_for_queued_commits(3);
         commits.extend(inserts.map(start_commit));

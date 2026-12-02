@@ -1,9 +1,13 @@
 //! FIFO commit turns, with consecutive appends sharing one turn.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use object_storage::ObjectPath;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 use crate::table::TableFile;
 use crate::table_format::{PartitionHandle, RemovedFile};
@@ -37,30 +41,43 @@ impl FileChanges {
     }
 }
 
-type ResultSlot = Arc<Mutex<Option<Result<()>>>>;
+/// The outcomes of the requests of one turn, one per request, in order.
+pub(crate) type GroupOutcome = Pin<Box<dyn Future<Output = Vec<Result<()>>> + Send>>;
+
+/// Commits the requests that share one turn.
+pub(crate) type GroupCommitter = Box<dyn FnOnce(Vec<FileChanges>) -> GroupOutcome + Send>;
 
 enum Request {
-    Files(FileChanges),
-    Exclusive,
+    Files {
+        changes: FileChanges,
+        /// What commits the turn this request is the first of.
+        committer: GroupCommitter,
+        outcome: oneshot::Sender<Result<()>>,
+    },
+    Exclusive {
+        turn: oneshot::Sender<CommitTurn>,
+    },
 }
 
 impl Request {
     fn is_mergeable(&self) -> bool {
-        matches!(self, Self::Files(changes) if changes.is_mergeable())
+        matches!(self, Self::Files { changes, .. } if changes.is_mergeable())
     }
 }
 
 pub(crate) struct QueuedRequest {
     request: Request,
-    result: ResultSlot,
+    /// The runtime of the caller, which a turn this request is the first of
+    /// runs on: a caller waiting for its outcome keeps that runtime alive.
+    runtime: Handle,
 }
 
 #[derive(Default)]
 pub(crate) struct QueueState {
     /// The requests no turn has taken yet, oldest first.
     pub(crate) pending: VecDeque<QueuedRequest>,
-    /// Whether a turn is in progress.
-    active: bool,
+    /// Whether a turn is in progress, or about to be started.
+    driving: bool,
 }
 
 /// The order in which one table's in-process writers commit. One turn runs
@@ -68,141 +85,181 @@ pub(crate) struct QueueState {
 /// directly behind an append share its turn and its version. Every other
 /// request commits alone.
 ///
-/// A turn that ends in a panic ends like any other: the queue is free for
-/// the next request, and the requests no turn has taken yet are led as
-/// usual. The requests the panicked turn took and left without an outcome
-/// are answered with [`Error::CommitterPanicked`].
+/// A caller waits for its turn as a future, holding no thread. Each turn
+/// runs as a task of its own, on the runtime of the caller whose request is
+/// its first, and the turn that ends starts the next: a caller that stops
+/// waiting neither stops its request from being committed nor holds up the
+/// requests behind it.
+///
+/// A turn whose commit panics answers each of its requests with
+/// [`Error::CommitterPanicked`], and a turn whose runtime shut down under
+/// it leaves each of them with [`Error::CommitTurnAbandoned`]. The queue
+/// carries on with the next request either way.
 #[derive(Default)]
 pub(crate) struct TableCommitQueue {
     pub(crate) state: Mutex<QueueState>,
-    changed: Condvar,
-}
-
-enum Turn<'queue> {
-    Completed(Result<()>),
-    Leader(CommitTurn<'queue>, Vec<QueuedRequest>),
 }
 
 /// Exclusive access until this turn is dropped.
-pub(crate) struct CommitTurn<'queue> {
-    queue: &'queue TableCommitQueue,
+pub(crate) struct CommitTurn {
+    /// Dropped with the turn, which is what the queue waits for.
+    _released: oneshot::Sender<()>,
 }
 
-impl Drop for CommitTurn<'_> {
+/// Starts the queue's next turn when the turn holding it ends, however it
+/// ends: finished, panicked, or dropped by a runtime that shut down.
+struct TurnHandoff {
+    queue: Arc<TableCommitQueue>,
+}
+
+impl Drop for TurnHandoff {
     fn drop(&mut self) {
-        let mut state = self.queue.state.lock().unwrap();
-        state.active = false;
-        self.queue.changed.notify_all();
-    }
-}
-
-/// The result slots of the requests one turn took. Dropped while the
-/// leader's thread is panicking, it answers every request still without an
-/// outcome with [`Error::CommitterPanicked`], so that no writer waits for
-/// an outcome nobody is left to give. It is dropped before the turn, whose
-/// end is what wakes the waiting writers.
-struct TurnOutcomes {
-    slots: Vec<ResultSlot>,
-}
-
-impl Drop for TurnOutcomes {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        for slot in &self.slots {
-            slot.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(Err(Error::CommitterPanicked));
-        }
+        self.queue.start_next_turn();
     }
 }
 
 impl TableCommitQueue {
-    /// Wait for this request's turn and return its outcome. The caller whose
-    /// request heads the queue when no turn is in progress leads the turn: it
-    /// runs `commit` on its request and the appends queued directly behind
-    /// it, and `commit` answers with one outcome per request, in order. Every
-    /// other caller waits for the leader of its turn to hand it its outcome.
+    /// Queue `changes` and wait for their outcome. The request shares a
+    /// turn with the appends queued directly around it when it is an append
+    /// itself, and the committer of the turn's first request commits them
+    /// all, answering with one outcome per request, in order.
     ///
-    /// When `commit` panics, the panic carries on through the leader, and
-    /// every other request of the turn still without an outcome is answered
-    /// with [`Error::CommitterPanicked`]: whether its files were committed
-    /// is unknown.
-    pub(crate) fn commit(
-        &self,
+    /// Called on a Tokio runtime, which runs the turn this request is the
+    /// first of.
+    pub(crate) async fn commit(
+        self: &Arc<Self>,
         changes: FileChanges,
-        commit: impl FnOnce(Vec<FileChanges>) -> Vec<Result<()>>,
+        committer: GroupCommitter,
     ) -> Result<()> {
-        match self.wait_for_turn(Request::Files(changes)) {
-            Turn::Completed(result) => result,
-            Turn::Leader(turn, requests) => {
-                let (changes, slots): (Vec<_>, Vec<_>) = requests
-                    .into_iter()
-                    .map(|queued| {
-                        let Request::Files(changes) = queued.request else {
-                            unreachable!("a file commit leads only file requests")
-                        };
-                        (changes, queued.result)
-                    })
-                    .unzip();
-                // Declared after `turn`, so an unwinding panic drops the
-                // outcomes first and the turn, which wakes the waiters, last.
-                let outcomes = TurnOutcomes { slots };
-                let results = commit(changes);
-                assert_eq!(results.len(), outcomes.slots.len());
-                for (slot, result) in outcomes.slots.iter().zip(results) {
-                    *slot.lock().unwrap() = Some(result);
-                }
-                let result = outcomes.slots[0].lock().unwrap().take().unwrap();
-                drop(outcomes);
-                drop(turn);
-                result
-            }
-        }
-    }
-
-    /// Take an unmerged turn for a metadata operation. The turn ends when
-    /// it is dropped, a panic of its holder included.
-    pub(crate) fn acquire_turn(&self) -> CommitTurn<'_> {
-        match self.wait_for_turn(Request::Exclusive) {
-            Turn::Leader(turn, _) => turn,
-            Turn::Completed(_) => unreachable!("an exclusive request leads its own turn"),
-        }
-    }
-
-    fn wait_for_turn(&self, request: Request) -> Turn<'_> {
-        let result: ResultSlot = Arc::default();
-        let mut state = self.state.lock().unwrap();
-        state.pending.push_back(QueuedRequest {
-            request,
-            result: Arc::clone(&result),
+        let (outcome, received) = oneshot::channel();
+        self.enqueue(Request::Files {
+            changes,
+            committer,
+            outcome,
         });
-        loop {
-            if let Some(result) = result.lock().unwrap().take() {
-                return Turn::Completed(result);
-            }
-            if !state.active
+        received.await.unwrap_or(Err(Error::CommitTurnAbandoned))
+    }
+
+    /// Wait for an unmerged turn for a metadata operation. The turn ends
+    /// when it is dropped.
+    ///
+    /// Called on a Tokio runtime, which runs the turn.
+    pub(crate) async fn acquire_turn(self: &Arc<Self>) -> Result<CommitTurn> {
+        let (turn, received) = oneshot::channel();
+        self.enqueue(Request::Exclusive { turn });
+        received.await.map_err(|_| Error::CommitTurnAbandoned)
+    }
+
+    fn enqueue(self: &Arc<Self>, request: Request) {
+        let queued = QueuedRequest {
+            request,
+            runtime: Handle::current(),
+        };
+        let mut state = self.state.lock().unwrap();
+        state.pending.push_back(queued);
+        if state.driving {
+            return;
+        }
+        state.driving = true;
+        drop(state);
+        self.start_next_turn();
+    }
+
+    /// Take the oldest request, with the appends directly behind it when it
+    /// is an append, and run their turn as a task on the runtime of that
+    /// request's caller. With no request left, no turn is in progress.
+    fn start_next_turn(self: &Arc<Self>) {
+        let (runtime, requests) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(first) = state.pending.pop_front() else {
+                state.driving = false;
+                return;
+            };
+            let mergeable = first.request.is_mergeable();
+            let mut requests = vec![first.request];
+            while mergeable
                 && state
                     .pending
                     .front()
-                    .is_some_and(|front| Arc::ptr_eq(&front.result, &result))
+                    .is_some_and(|next| next.request.is_mergeable())
             {
-                state.active = true;
-                let first = state.pending.pop_front().unwrap();
-                let mergeable = first.request.is_mergeable();
-                let mut requests = vec![first];
-                while mergeable
-                    && state
-                        .pending
-                        .front()
-                        .is_some_and(|next| next.request.is_mergeable())
-                {
-                    requests.push(state.pending.pop_front().unwrap());
-                }
-                return Turn::Leader(CommitTurn { queue: self }, requests);
+                requests.push(state.pending.pop_front().unwrap().request);
             }
-            state = self.changed.wait(state).unwrap();
+            (first.runtime, requests)
+        };
+        // The task owns the handoff from before its first poll, so a
+        // runtime that drops it unpolled still starts the next turn.
+        let handoff = TurnHandoff {
+            queue: Arc::clone(self),
+        };
+        runtime.spawn(async move {
+            let _handoff = handoff;
+            run_turn(requests).await;
+        });
+    }
+}
+
+/// Run the turn of `requests`: hand an exclusive request its turn and wait
+/// for it to be dropped, or commit the file requests together and send each
+/// its outcome. A caller that stopped waiting is not sent anything.
+async fn run_turn(mut requests: Vec<Request>) {
+    if matches!(requests[..], [Request::Exclusive { .. }]) {
+        let Some(Request::Exclusive { turn }) = requests.pop() else {
+            unreachable!("matched just above")
+        };
+        let (released, turn_dropped) = oneshot::channel();
+        // A caller that stopped waiting drops the turn it is sent.
+        if turn
+            .send(CommitTurn {
+                _released: released,
+            })
+            .is_ok()
+        {
+            let _ = turn_dropped.await;
+        }
+        return;
+    }
+    let mut group_committer = None;
+    let mut group_changes = Vec::with_capacity(requests.len());
+    let mut outcomes = Vec::with_capacity(requests.len());
+    for request in requests {
+        let Request::Files {
+            changes,
+            committer,
+            outcome,
+        } = request
+        else {
+            unreachable!("an exclusive request shares its turn with no other")
+        };
+        group_committer.get_or_insert(committer);
+        group_changes.push(changes);
+        outcomes.push(outcome);
+    }
+    let group_committer = group_committer.expect("a turn holds a request");
+    let request_count = outcomes.len();
+    // The commit runs as a task of its own, so its panic ends that task
+    // and not the turn.
+    let committed = tokio::spawn(async move {
+        let results = group_committer(group_changes).await;
+        assert_eq!(results.len(), request_count);
+        results
+    })
+    .await;
+    match committed {
+        Ok(results) => {
+            for (outcome, result) in outcomes.into_iter().zip(results) {
+                let _ = outcome.send(result);
+            }
+        }
+        Err(stopped) => {
+            for outcome in outcomes {
+                let error = if stopped.is_panic() {
+                    Error::CommitterPanicked
+                } else {
+                    Error::CommitTurnAbandoned
+                };
+                let _ = outcome.send(Err(error));
+            }
         }
     }
 }

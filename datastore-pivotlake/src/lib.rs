@@ -92,7 +92,7 @@ use uuid::Uuid;
 
 use async_trait::async_trait;
 use catalog::datastore::{Datastore, DatastoreTableMetadata, DatastoreTransaction};
-use catalog::{CommitAction, CommitQueue, StagedCommit};
+use catalog::{CommitAction, CommitQueue, StagedCommit, apply_on_blocking_pool};
 use dispatch::{DataFlowDispatcher, DataFlowError, OneShotNullaryFactory, RecordBatchOperatorSpec};
 use local_lock::LocalDatastoreLock;
 use maintenance::{MaintenanceStopped, MaintenanceTasks, StopSignal};
@@ -210,9 +210,13 @@ pub enum Error {
     #[error(transparent)]
     SharedCommit(Arc<Error>),
     #[error(
-        "the writer making this commit together with its own panicked; whether the commit was made is unknown"
+        "the commit this write shared a turn with panicked; whether the commit was made is unknown"
     )]
     CommitterPanicked,
+    #[error(
+        "the runtime running this write's commit turn shut down before the turn reported its outcome; whether the commit was made is unknown"
+    )]
+    CommitTurnAbandoned,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -225,7 +229,7 @@ impl Error {
         match self {
             Self::Iceberg(error) => error.may_have_committed(),
             Self::SharedCommit(error) => error.may_have_committed(),
-            Self::CommitterPanicked => true,
+            Self::CommitterPanicked | Self::CommitTurnAbandoned => true,
             _ => false,
         }
     }
@@ -793,37 +797,57 @@ impl PivotlakeDatastore {
     ///
     /// File changes use the table's FIFO commit queue. A caller's
     /// [`CatalogTable`] copy is a read view, never a commit base.
+    ///
+    /// The caller waits for its turn and its outcome without holding a
+    /// thread; the turn's own work runs on the blocking pool. Awaited on a
+    /// Tokio runtime.
     pub(crate) fn commit_to_table(
-        &self,
+        self: &Arc<Self>,
         id: Uuid,
         removed: &[RemovedFile<'_>],
         added: Vec<TableFile>,
         data_change: bool,
-    ) -> Result<()> {
-        let queue = self
-            .tables_index
-            .read()
-            .unwrap()
-            .get_table_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?
-            .commit_queue();
-        queue.commit(
-            commit_queue::FileChanges::new(removed, added, data_change),
-            |requests| {
-                // Read the commit base only after acquiring the table's turn.
-                let Some(mut table) = self.table_handle_by_id(&id) else {
-                    return commit_queue::share_result(
-                        Err(Error::TableNotFound(id.to_string())),
-                        requests.len(),
-                    );
-                };
-                let results = table.commit_group(requests);
-                if results.iter().any(Result::is_ok) {
-                    self.publish_table(table);
-                }
-                results
-            },
-        )
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let changes = commit_queue::FileChanges::new(removed, added, data_change);
+        let datastore = Arc::clone(self);
+        async move {
+            let queue = datastore
+                .tables_index
+                .read()
+                .unwrap()
+                .get_table_by_id(&id)
+                .ok_or_else(|| Error::TableNotFound(id.to_string()))?
+                .commit_queue();
+            let committer: commit_queue::GroupCommitter =
+                Box::new(move |requests| Box::pin(datastore.commit_group(id, requests)));
+            queue.commit(changes, committer).await
+        }
+    }
+
+    /// Commit `requests`, the file changes of one turn of the table `id`,
+    /// on the blocking pool, and publish the version they wrote. One outcome
+    /// per request, in order. A panic of the commit is this future's.
+    async fn commit_group(
+        self: Arc<Self>,
+        id: Uuid,
+        requests: Vec<commit_queue::FileChanges>,
+    ) -> Vec<Result<()>> {
+        let committed = tokio::task::spawn_blocking(move || {
+            // Read the commit base only once the table's turn has started.
+            let Some(mut table) = self.table_handle_by_id(&id) else {
+                return commit_queue::share_result(
+                    Err(Error::TableNotFound(id.to_string())),
+                    requests.len(),
+                );
+            };
+            let results = table.commit_group(requests);
+            if results.iter().any(Result::is_ok) {
+                self.publish_table(table);
+            }
+            results
+        })
+        .await;
+        committed.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
@@ -1259,22 +1283,24 @@ impl PivotlakeTransaction {
     }
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingSchemaCreation {
     /// Record the schema in the database manifest and publish it into the live
-    /// schema set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_schema_creation(*self)?)
+    /// schema set, on the blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || Ok(datastore.finalize_schema_creation(*self)?)).await
     }
 
     /// A schema creation writes nothing before its commit.
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
     /// Initialize the table's Delta log, register it in the database manifest
-    /// and publish it into the live table set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_table_creation(*self)?)
+    /// and publish it into the live table set, on the blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || Ok(datastore.finalize_table_creation(*self)?)).await
     }
 
     /// A table creation writes nothing before its commit: the log is
@@ -1282,16 +1308,19 @@ impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
-    /// Unregister the table from the database manifest and the live table set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_table_drop(*self)?)
+    /// Unregister the table from the database manifest and the live table
+    /// set, on the blocking pool.
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        apply_on_blocking_pool(move || Ok(datastore.finalize_table_drop(*self)?)).await
     }
 
     /// A table drop writes nothing before its commit.
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingInsert {
     /// Append every file the INSERT uploaded, sharing a version with queued appends,
     /// through [`PivotlakeDatastore::commit_to_table`]. The transaction's frozen
@@ -1299,8 +1328,10 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
     /// froze versions ago would lose the compare-and-swap against every INSERT
     /// that committed since. A commit that did not succeed removes the files it
     /// wrote, as a discard does: nothing names them. A commit whose outcome
-    /// is unknown may have succeeded, so its files stay.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
+    /// is unknown may have succeeded, so its files stay. The wait for the
+    /// commit holds no thread, and the files are deleted on the blocking
+    /// pool.
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
         let uploaded = self.uploaded_files.take();
         if uploaded.is_empty() {
             return Ok(());
@@ -1320,11 +1351,17 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
                 TableFile::new(entry, uploaded.row_groups.clone())
             })
             .collect();
-        let committed = datastore.commit_to_table(self.table_id, &[], files, true);
+        let committed = datastore
+            .commit_to_table(self.table_id, &[], files, true)
+            .await;
         if let Err(error) = &committed
             && !error.may_have_committed()
         {
-            uploaded.iter().for_each(UploadedFile::delete);
+            apply_on_blocking_pool(move || {
+                uploaded.iter().for_each(UploadedFile::delete);
+                Ok(())
+            })
+            .await?;
         }
         committed?;
         Ok(())
@@ -1607,12 +1644,12 @@ impl DatastoreTransaction for PivotlakeTransaction {
 
     async fn vacuum(&self) -> CatalogResult<()> {
         let datastore = self.datastore.clone();
-        tokio::task::spawn_blocking(move || {
-            datastore.refresh_from_store()?;
-            Vacuumer::new(DEFAULT_VACUUM_POLL, datastore).vacuum_all(vacuum::now_unix_ms())
-        })
-        .await
-        .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        tokio::task::spawn_blocking(move || datastore.refresh_from_store())
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Vacuumer::new(DEFAULT_VACUUM_POLL, self.datastore.clone())
+            .vacuum_all(vacuum::now_unix_ms())
+            .await?;
         Ok(())
     }
 
