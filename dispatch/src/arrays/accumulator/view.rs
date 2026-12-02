@@ -24,6 +24,7 @@ use super::BUFFER_SIZE;
 use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
 use super::fixed_width::gather_fixed_width;
 use super::validity::ValidityMask;
+use crate::arrays::view_buffers::BufferKey;
 use crate::memory::{SlabAllocator, SlabBuffer};
 use arrow::array::ArrayData;
 use arrow_array::builder::make_view;
@@ -31,6 +32,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType};
+use std::collections::HashMap;
 
 /// Bytes a view column takes for copied values at a time. Well under a slab, so
 /// blocks pack into the buffers the allocator is bumping through rather than
@@ -59,6 +61,10 @@ pub(super) struct ViewColumn {
     /// entry.
     open_block_idx: Option<usize>,
     validity: ValidityMask,
+    /// Where each retained buffer first sits on `buffers`, by its
+    /// [`BufferKey`], so a source whose buffers are already held is rebased
+    /// onto them rather than listed again. Reset with the list.
+    retained_positions: HashMap<BufferKey, u32>,
     /// Per-batch rebase cache for multi-batch appends: the buffer-list position
     /// a batch's data buffers were registered at. An entry is live only while
     /// its generation matches `generation`, which
@@ -128,34 +134,10 @@ impl ViewColumn {
             buffers: Vec::new(),
             open_block_idx: None,
             validity: ValidityMask::new(capacity),
+            retained_positions: HashMap::new(),
             batch_bases: Vec::new(),
             generation: 1,
         }
-    }
-
-    /// Where `source`'s buffers already sit on the list as one run of retained
-    /// entries, if they do. A source is retained as a run, so its buffers are
-    /// found together or not at all.
-    ///
-    /// Comparing by address is sound because the list holds a clone of every
-    /// buffer it retains: those clones keep the allocations alive, so an address
-    /// that still matches cannot have been freed and handed to a different buffer
-    /// in the meantime.
-    fn find_retained_run(&self, source: &[Buffer]) -> Option<u128> {
-        (0..(self.buffers.len() + 1).saturating_sub(source.len()))
-            .find(|&start| {
-                self.buffers[start..start + source.len()]
-                    .iter()
-                    .zip(source)
-                    .all(|(held, incoming)| {
-                        if let DataBlock::Retained(buffer) = held {
-                            buffer.as_ptr() == incoming.as_ptr() && buffer.len() == incoming.len()
-                        } else {
-                            false
-                        }
-                    })
-            })
-            .map(|start| start as u128)
     }
 
     /// Decide where an append of `selected` of a source's `source_rows` rows
@@ -170,16 +152,20 @@ impl ViewColumn {
             // Every value of the source inlines, so no view will be rebased.
             return Placement::Rebase(0);
         }
-        if let Some(base) = self.find_retained_run(source_buffers) {
-            return Placement::Rebase(base);
+        if let Some(base) =
+            find_retained_run(&self.buffers, &self.retained_positions, source_buffers)
+        {
+            return Placement::Rebase(base as u128);
         }
         if selected * 100 < source_rows * RETAIN_SHARE_PERCENT {
             return Placement::Copy;
         }
-        let base = self.buffers.len() as u128;
-        self.buffers
-            .extend(source_buffers.iter().cloned().map(DataBlock::Retained));
-        Placement::Rebase(base)
+        let base = retain_run(
+            &mut self.buffers,
+            &mut self.retained_positions,
+            source_buffers,
+        );
+        Placement::Rebase(base as u128)
     }
 
     /// Read the view at `row` through a batch's resolved values pointer, whose
@@ -195,6 +181,8 @@ impl ViewColumn {
     /// chunks are retained whatever share of each the append takes: a caller
     /// holding rows as chunks keeps them alive for as long as it gathers from
     /// them, so referencing them pins nothing the caller does not pin already.
+    /// A chunk whose buffers are already on the list is rebased onto them, so
+    /// buffers that many chunks share are listed once.
     fn append_batches<I: Copy + Into<u64>>(
         &mut self,
         column: &ChunkedColumn,
@@ -214,6 +202,7 @@ impl ViewColumn {
         let Self {
             views,
             buffers,
+            retained_positions,
             batch_bases,
             generation,
             ..
@@ -231,13 +220,12 @@ impl ViewColumn {
                 if view as u32 > INLINE_VIEW_LEN {
                     let entry = batch_bases.get_unchecked_mut(batch_idx);
                     if entry.0 != *generation {
-                        *entry = (*generation, buffers.len() as u32);
-                        buffers.extend(
-                            column.data[batch_idx].buffers()[1..]
-                                .iter()
-                                .cloned()
-                                .map(DataBlock::Retained),
+                        let base = retain_run(
+                            buffers,
+                            retained_positions,
+                            &column.data[batch_idx].buffers()[1..],
                         );
+                        *entry = (*generation, base);
                     }
                     view += (entry.1 as u128) << 64;
                 }
@@ -449,6 +437,7 @@ impl ColumnAccumulator for ViewColumn {
         allocator: &mut SlabAllocator,
     ) -> Result<ArrayRef, ArrowError> {
         self.generation += 1;
+        self.retained_positions.clear();
         let fresh = allocator.create_slab_buffer(self.capacity, false);
         let views = std::mem::replace(&mut self.views, fresh).into_buffer(len * size_of::<u128>());
         self.open_block_idx = None;
@@ -467,6 +456,50 @@ impl ColumnAccumulator for ViewColumn {
         // source held, which the validity marks as not a value.
         Ok(make_array(unsafe { out.build_unchecked() }))
     }
+}
+
+/// Where `source`'s buffers already sit on `buffers` as one run, if they do:
+/// from where its first buffer first sits, every one of them must follow in
+/// order.
+///
+/// Comparing by address is sound because `buffers` holds a clone of every
+/// buffer it retains: those clones keep the allocations alive, so an address
+/// that still matches cannot have been freed and handed to a different buffer
+/// in the meantime.
+fn find_retained_run(
+    buffers: &[DataBlock],
+    retained_positions: &HashMap<BufferKey, u32>,
+    source: &[Buffer],
+) -> Option<u32> {
+    let base = *retained_positions.get(&BufferKey::of(&source[0]))?;
+    let start = base as usize;
+    let held = buffers.get(start..start + source.len())?;
+    held.iter()
+        .zip(source)
+        .all(|(held, incoming)| {
+            matches!(held, DataBlock::Retained(buffer) if BufferKey::of(buffer) == BufferKey::of(incoming))
+        })
+        .then_some(base)
+}
+
+/// The position of `source`'s buffers on `buffers`, retaining them there as
+/// one run unless they already are.
+fn retain_run(
+    buffers: &mut Vec<DataBlock>,
+    retained_positions: &mut HashMap<BufferKey, u32>,
+    source: &[Buffer],
+) -> u32 {
+    if let Some(base) = find_retained_run(buffers, retained_positions, source) {
+        return base;
+    }
+    let base = buffers.len() as u32;
+    for buffer in source {
+        retained_positions
+            .entry(BufferKey::of(buffer))
+            .or_insert(buffers.len() as u32);
+        buffers.push(DataBlock::Retained(buffer.clone()));
+    }
+    base
 }
 
 /// Borrow view metadata through the concrete array type. `to_data` would clone

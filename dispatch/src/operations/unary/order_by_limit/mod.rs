@@ -51,6 +51,7 @@
 //! of the two already-sorted runs would make that O(fetch + survivors); deferred
 //! until a large-`fetch` workload needs it.
 
+use crate::arrays::prune_view_buffers;
 use crate::boundary_slot::BoundarySlot;
 use crate::gather_barrier::GatherBarrier;
 use crate::operations::channels::Sender;
@@ -128,7 +129,7 @@ fn merge_top_keys(a: &ArrayRef, b: &ArrayRef, fetch: usize, descending: bool) ->
         nulls_first: false,
     };
     let indices = arrow::compute::sort_to_indices(&pool, Some(options), Some(fetch))?;
-    Ok(take(&pool, &indices, None)?)
+    Ok(prune_view_buffers(&take(&pool, &indices, None)?))
 }
 
 #[derive(Debug, Error)]
@@ -197,6 +198,12 @@ fn get_top_k_from_top_ks(
 /// Sort a single batch by `order_by` keys, take the first `fetch` rows, then
 /// drop the leading `skip` of them (so the result has at most `fetch - skip`
 /// rows). `skip` is non-zero only at the final global stage, to honour OFFSET.
+///
+/// A byte-view column of the result lists only the data buffers its rows
+/// reference (see [`prune_view_buffers`]). The running top-k is concatenated
+/// with each new batch's candidates and cut down again here, so without that
+/// it would keep listing, and keeping alive, the buffers of every batch it
+/// ever merged.
 fn get_top_k_from_single(
     batch: &RecordBatch,
     order_by: &[OrderBy],
@@ -204,14 +211,17 @@ fn get_top_k_from_single(
     skip: usize,
 ) -> Result<RecordBatch> {
     // No sort keys → a plain LIMIT/OFFSET: any rows satisfy it, so keep the
-    // first `fetch` rows of the batch then drop the leading `skip`, as a cheap
-    // O(1) logical slice (no sort kernel — `lexsort_to_indices` rejects an empty
+    // first `fetch` rows of the batch then drop the leading `skip`, as a
+    // logical slice (no sort kernel — `lexsort_to_indices` rejects an empty
     // column list anyway). Downstream consumers handle logically-sliced arrays
     // (e.g. the materializer walks `RunEndBuffer::sliced_values()`).
     if order_by.is_empty() {
         let end = batch.num_rows().min(fetch);
         let skip = skip.min(end);
-        return Ok(batch.slice(skip, end - skip));
+        let kept = batch.slice(skip, end - skip);
+        let columns = kept.columns().iter().map(prune_view_buffers).collect();
+        // SAFETY: pruning keeps each column's type, length and values.
+        return Ok(unsafe { RecordBatch::new_unchecked(kept.schema(), columns, kept.num_rows()) });
     }
 
     let sort_columns: Vec<SortColumn> = order_by
@@ -236,8 +246,8 @@ fn get_top_k_from_single(
     let columns = batch
         .columns()
         .iter()
-        .map(|c| take(c.as_ref(), &kept, None))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .map(|c| Ok(prune_view_buffers(&take(c.as_ref(), &kept, None)?)))
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(unsafe { RecordBatch::new_unchecked(batch.schema(), columns, kept.len()) })
 }
@@ -521,7 +531,8 @@ mod tests {
     use super::*;
     use crate::operations::unary::test_utils::CollectSender;
     use crate::waker::install_test_worker_waker;
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    use arrow_array::cast::AsArray;
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -813,6 +824,34 @@ mod tests {
             .collect();
 
         run_order_by_limit_workers(consumers, worker_batches)
+    }
+
+    /// Each batch is merged into the running top-k, yet the output lists only
+    /// the data buffer of the row it kept, not one per batch merged.
+    #[test]
+    fn the_top_k_lists_only_the_buffers_of_its_rows() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batches: Vec<RecordBatch> = (0..10)
+            .rev()
+            .map(|i| {
+                let value = format!("value {i}, long enough to live out of line");
+                let column = StringViewArray::from_iter_values([value]);
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap()
+            })
+            .collect();
+
+        let sender = run_order_by(vec![batches], 1, false);
+
+        assert_eq!(
+            sender.string_column(0),
+            vec!["value 0, long enough to live out of line"]
+        );
+        let output = sender.items[0].column(0).as_string_view();
+        assert_eq!(output.data_buffers().len(), 1);
     }
 
     #[test]

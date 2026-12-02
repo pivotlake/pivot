@@ -657,6 +657,45 @@ mod tests {
         Buffer::from_slice_ref("a value longer than twelve bytes".as_bytes())
     }
 
+    /// Row 0 of every one of `batches`, gathered across them by encoded id.
+    fn gather_first_rows(batches: &[RecordBatch], allocator: &mut SlabAllocator) -> RecordBatch {
+        let mut accumulator = BatchAccumulator::new(batches[0].schema(), allocator);
+        let column = ChunkedColumn::new(
+            batches
+                .iter()
+                .map(|batch| batch.column(0).to_data())
+                .collect(),
+        );
+        let shift = 16;
+        let ids: Vec<u32> = (0..batches.len() as u32)
+            .map(|batch| batch << shift)
+            .collect();
+
+        accumulator.append_from_batches(&[column], shift, EncodedRowIds::Narrow(&ids), allocator);
+        accumulator.take_batch(allocator).unwrap()
+    }
+
+    /// Batches that all view one data buffer, gathered across batches twice
+    /// in a row, still emit an array listing that buffer once.
+    #[test]
+    fn a_buffer_shared_by_many_batches_is_listed_once_through_stacked_gathers() {
+        init_test_free_pool(8);
+        let shared = long_value_buffer();
+        let sources: Vec<RecordBatch> = (0..50)
+            .map(|_| twenty_long_rows(vec![shared.clone()]))
+            .collect();
+        let mut allocator = SlabAllocator::new(false);
+
+        let gathered: Vec<RecordBatch> = sources
+            .chunks(10)
+            .map(|group| gather_first_rows(group, &mut allocator))
+            .collect();
+        let emitted = gather_first_rows(&gathered, &mut allocator);
+
+        assert_eq!(emitted, sources[0].slice(0, 5));
+        assert_eq!(data_buffer_pointers(&emitted, 0), vec![shared.as_ptr()]);
+    }
+
     /// An append taking a few of a source's rows copies their values, so the
     /// emitted batch names none of the source's data buffers and keeps none of
     /// them alive.
