@@ -31,7 +31,7 @@ use crate::iceberg::directory_metadata_store::{
     parse_metadata_file_version,
 };
 use crate::table::TableFile;
-use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
+use crate::table_format::{CompactionFile, PartitionHandle};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat, Vacuumer};
 
 /// The files of one partition, beside the partition, each as the record
@@ -301,15 +301,14 @@ impl CatalogTable {
             .map(|(entry, footer)| TableFile::new(entry.clone(), footer.row_groups))
             .collect();
         if removed.is_empty() {
-            return self.commit_files(&[], added, data_change);
+            return iceberg_tables::block_on(self.commit_files(&[], added, data_change));
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
-        let removed: Vec<RemovedFile<'_>> = removed_partitions
-            .iter()
-            .zip(removed)
-            .map(|(partition, path)| RemovedFile { partition, path })
+        let removed: Vec<(PartitionHandle, ObjectPath)> = removed_partitions
+            .into_iter()
+            .zip(removed.iter().cloned())
             .collect();
-        self.commit_files(&removed, added, data_change)
+        iceberg_tables::block_on(self.commit_files(&removed, added, data_change))
     }
 
     /// Read the footers of `entries`, files under this table's location that

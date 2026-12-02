@@ -799,8 +799,8 @@ impl PivotlakeDatastore {
     /// [`CatalogTable`] copy is a read view, never a commit base.
     ///
     /// The caller waits for its turn and its outcome without holding a
-    /// thread; the turn's own work runs on the blocking pool. Awaited on a
-    /// Tokio runtime.
+    /// thread, and so does the turn itself: only what blocks of the commit
+    /// runs on the blocking pool. Awaited on a Tokio runtime.
     pub(crate) fn commit_to_table(
         self: &Arc<Self>,
         id: Uuid,
@@ -825,29 +825,26 @@ impl PivotlakeDatastore {
     }
 
     /// Commit `requests`, the file changes of one turn of the table `id`,
-    /// on the blocking pool, and publish the version they wrote. One outcome
-    /// per request, in order. A panic of the commit is this future's.
+    /// and publish the version they wrote. One outcome per request, in
+    /// order. What of the commit blocks runs on the blocking pool, as the
+    /// table's format has it; a panic of the commit is this future's.
     async fn commit_group(
         self: Arc<Self>,
         id: Uuid,
         requests: Vec<commit_queue::FileChanges>,
     ) -> Vec<Result<()>> {
-        let committed = tokio::task::spawn_blocking(move || {
-            // Read the commit base only once the table's turn has started.
-            let Some(mut table) = self.table_handle_by_id(&id) else {
-                return commit_queue::share_result(
-                    Err(Error::TableNotFound(id.to_string())),
-                    requests.len(),
-                );
-            };
-            let results = table.commit_group(requests);
-            if results.iter().any(Result::is_ok) {
-                self.publish_table(table);
-            }
-            results
-        })
-        .await;
-        committed.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
+        // Read the commit base only once the table's turn has started.
+        let Some(mut table) = self.table_handle_by_id(&id) else {
+            return commit_queue::share_result(
+                Err(Error::TableNotFound(id.to_string())),
+                requests.len(),
+            );
+        };
+        let results = table.commit_group(requests).await;
+        if results.iter().any(Result::is_ok) {
+            self.publish_table(table);
+        }
+        results
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
