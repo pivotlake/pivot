@@ -7,5 +7,6 @@ mod expressions;
 mod joins;
 mod operators;
 mod set_operations;
+mod statistics;
 mod unnest;
 mod variant;

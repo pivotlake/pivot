@@ -11,6 +11,7 @@
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 
 using namespace duckdb;
@@ -33,6 +34,35 @@ static unique_ptr<NodeStatistics> PivotScanCardinality(ClientContext &context, c
 	// The count is reported as an estimate and not as an upper bound. DuckDB drops a LIMIT above an
 	// input it knows to be no larger, and pivot's LIMIT is what stops a scan early.
 	return make_uniq<NodeStatistics>(estimate.rows);
+}
+
+// Feed DuckDB's optimizer what the table's metadata says of a column's values:
+// whether any is NULL and, for a column stored as an integer, bounds on them.
+// The join order optimizer takes the column's distinct count from the bounds'
+// span, and statistics propagation proves filters and join conditions always
+// true or never true from them. A column nested in a path, or a virtual one,
+// has no statistics here; null means "unknown".
+static unique_ptr<BaseStatistics> PivotScanStatistics(ClientContext &context, TableFunctionGetStatisticsInput &input) {
+	auto &column_index = input.column_index;
+	if (column_index.HasChildren() || column_index.IsVirtualColumn()) {
+		return nullptr;
+	}
+	auto &data = input.bind_data->Cast<PivotScanBindData>();
+	auto column = column_index.GetPrimaryIndex();
+	auto statistics = table_column_statistics(data.table, column);
+	if (!statistics.known) {
+		return nullptr;
+	}
+	auto &type = data.catalog_entry.GetColumn(LogicalIndex(column)).Type();
+	auto result = BaseStatistics::CreateUnknown(type);
+	if (statistics.has_bounds) {
+		NumericStats::SetMin(result, Value::Numeric(type, statistics.min));
+		NumericStats::SetMax(result, Value::Numeric(type, statistics.max));
+	}
+	if (!statistics.may_hold_null) {
+		result.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+	}
+	return result.ToUnique();
 }
 
 // Walk an expression tree and rewrite every BoundReferenceExpression's index
@@ -160,7 +190,8 @@ TableFunction PivotTableCatalogEntry::GetScanFunction(ClientContext &context, un
 	func.projection_pushdown = true;
 	// Push variant/struct field extracts into this scan's column_ids so we read
 	// only the referenced leaves. Gated by the optimizer on `func.statistics`
-	// being unset, which it is.
+	// being unset: statistics come through `statistics_extended`, which is
+	// handed the extract's path.
 	func.supports_pushdown_extract = PivotScanSupportsPushdownExtract;
 	// A capable table lets DuckDB rewrite a wide Top-N into a narrow row-id
 	// scan whose survivors Pivot materializes. The row-id is a plan-time marker;
@@ -172,11 +203,12 @@ TableFunction PivotTableCatalogEntry::GetScanFunction(ClientContext &context, un
 		func.get_row_id_columns = PivotScanGetRowIdColumns;
 	}
 	func.cardinality = PivotScanCardinality;
+	func.statistics_extended = PivotScanStatistics;
 	return func;
 }
 
-// Per-column statistics (min/max, distinct counts) are not plumbed from the
-// Rust catalog; table-level cardinality (PivotScanCardinality) is. Null means
+// The optimizer reads a scan's column statistics through the scan function
+// (PivotScanStatistics), never through the catalog entry. Null means
 // "unknown" and is always safe.
 unique_ptr<BaseStatistics> PivotTableCatalogEntry::GetStatistics(ClientContext &context, column_t column_id) {
 	return nullptr;

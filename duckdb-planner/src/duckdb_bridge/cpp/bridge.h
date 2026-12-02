@@ -297,6 +297,8 @@ size_t lo_join_right_projection_map_index(const LogicalOperator &op, size_t inde
 size_t lo_delim_join_column_count(const LogicalOperator &op);
 const Expression &lo_delim_join_column(const LogicalOperator &op, size_t index);
 bool lo_delim_join_is_flipped(const LogicalOperator &op);
+size_t lo_empty_result_column_count(const LogicalOperator &op);
+BridgeLogicalType lo_empty_result_column_type(const LogicalOperator &op, size_t index);
 size_t lo_delim_get_column_count(const LogicalOperator &op);
 BridgeLogicalType lo_delim_get_column_type(const LogicalOperator &op, size_t index);
 

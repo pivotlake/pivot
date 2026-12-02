@@ -220,6 +220,52 @@ impl ParquetTable {
         Some((min, max))
     }
 
+    /// A lower and an upper bound on every value of the `column`, folded from
+    /// the row-group statistics: the least lower bound and the greatest upper
+    /// bound recorded, which need not be values the column holds, and which
+    /// still bound a row group's rows when some are deleted. A row group of
+    /// NULLs only bounds nothing and is passed over. `None` when any other row
+    /// group records no bounds, when the row groups' bounds differ in type,
+    /// for a nested column (its statistics are its first leaf's), and for a
+    /// table without a row group holding a value. The scalars carry the
+    /// column's physical storage type.
+    pub fn column_bounds(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
+        if self.schema.field(column).data_type().is_nested() {
+            return None;
+        }
+        let mut bounds: Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> = None;
+        for row_group in &self.row_groups {
+            let stats = row_group.column_statistics(column)?;
+            if stats.null_count == Some(row_group.num_rows) {
+                continue;
+            }
+            let (group_min, group_max) = (stats.min()?, stats.max()?);
+            bounds = Some(match bounds {
+                None => (group_min, group_max),
+                Some((min, max)) => {
+                    if scalar_type(&group_min) != scalar_type(&min)
+                        || scalar_type(&group_max) != scalar_type(&max)
+                    {
+                        return None;
+                    }
+                    (
+                        if scalar_lt(&group_min, &min) {
+                            group_min
+                        } else {
+                            min
+                        },
+                        if scalar_lt(&max, &group_max) {
+                            group_max
+                        } else {
+                            max
+                        },
+                    )
+                }
+            });
+        }
+        bounds
+    }
+
     /// Returns the table's Arrow schema. Preserved across pruning, so a table
     /// whose row groups were all eliminated still reports its real schema.
     pub fn schema(&self) -> &SchemaRef {
@@ -234,6 +280,11 @@ impl ParquetTable {
 pub(crate) fn scalar_lt(a: &Scalar<ArrayRef>, b: &Scalar<ArrayRef>) -> bool {
     arrow_ord::cmp::lt(a, b)
         .is_ok_and(|result| result.len() == 1 && result.is_valid(0) && result.value(0))
+}
+
+/// The type of a single-value scalar bound.
+fn scalar_type(scalar: &Scalar<ArrayRef>) -> &DataType {
+    arrow_array::Datum::get(scalar).0.data_type()
 }
 
 /// How much of a file's tail to fetch when probing for the footer. Almost every

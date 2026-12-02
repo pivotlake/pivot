@@ -25,6 +25,7 @@ mod cte;
 mod distinct;
 mod drop_table;
 mod dummy_scan;
+mod empty_result;
 mod explain;
 mod filter;
 mod input;
@@ -54,6 +55,7 @@ pub use cte::{Cte, CteScan};
 pub use distinct::Distinct;
 pub use drop_table::DropTable;
 pub use dummy_scan::DummyScan;
+pub use empty_result::EmptyResult;
 pub use explain::Explain;
 pub use filter::Filter;
 pub use input::Input;
@@ -127,6 +129,8 @@ pub enum Operator {
     /// that stages the user; the transaction's commit creates it.
     CreateUser(CreateUser),
     DummyScan(DummyScan),
+    /// No rows, in place of a subtree the optimizer proved to produce none.
+    EmptyResult(EmptyResult),
     /// `SET`/`RESET` of a session variable — handled by the server, not compiled.
     SetVariable(SetVariable),
     /// `COMPACT <table> [FINAL]` — handled by the server, not compiled.
@@ -209,6 +213,7 @@ impl Operator {
             // A FROM-less SELECT's one-row source emits one placeholder
             // column, as DuckDB's dummy scan declares.
             Operator::DummyScan(_) => Ok(vec![Type::Int32]),
+            Operator::EmptyResult(empty) => Ok(empty.types.clone()),
             // EXPLAIN renders its child plan as text, one line per row.
             Operator::Explain(_) => Ok(vec![Type::Utf8]),
             // A CTE emits what the query reading it emits; the definition
@@ -294,6 +299,10 @@ impl Operator {
                 inputs[0].clone()
             }
             Operator::DummyScan(_) => vec![true],
+            // No row holds a NULL, but the columns keep the null-aware paths
+            // of the operators above, which DuckDB typed for the replaced
+            // subtree.
+            Operator::EmptyResult(empty) => vec![true; empty.types.len()],
             Operator::Explain(_) => vec![false],
             // A VALUES row may hold NULL literals; stay conservative.
             Operator::Values(values) => {
@@ -385,6 +394,7 @@ impl fmt::Display for Operator {
             Operator::DropTable(d) => write!(f, "{d}"),
             Operator::CreateUser(c) => write!(f, "{c}"),
             Operator::DummyScan(d) => write!(f, "{d}"),
+            Operator::EmptyResult(e) => write!(f, "{e}"),
             Operator::SetVariable(s) => write!(f, "{s}"),
             Operator::Compact(c) => write!(f, "{c}"),
             Operator::Vacuum => f.write_str("Vacuum"),

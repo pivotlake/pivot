@@ -280,6 +280,7 @@ impl<'plan> LogicalOp<'plan> {
             L::LOGICAL_CHUNK_GET => Operator::ChunkGet(ChunkGet { raw: self.raw }),
             L::LOGICAL_DUMMY_SCAN => Operator::DummyScan,
             L::LOGICAL_EXPLAIN => Operator::Explain(Explain { raw: self.raw }),
+            L::LOGICAL_EMPTY_RESULT => Operator::EmptyResult(EmptyResult { raw: self.raw }),
             _ => Operator::Unsupported,
         })
     }
@@ -357,6 +358,8 @@ pub enum Operator<'plan> {
     /// `EXPLAIN [ANALYZE] <query>`; the consumer checks
     /// [`Explain::is_analyze`] and supports only plain `EXPLAIN`.
     Explain(Explain<'plan>),
+    /// No rows, with the columns of the subtree it replaced.
+    EmptyResult(EmptyResult<'plan>),
     /// Any operator type the consumer doesn't handle.
     Unsupported,
 }
@@ -439,6 +442,9 @@ define_handles! { ffi::LogicalOperator;
     ChunkGet,
     /// A `LogicalExplain`: `EXPLAIN [ANALYZE] <query>`.
     Explain,
+    /// A `LogicalEmptyResult`: what the optimizer replaced a subtree it
+    /// proved to produce no rows with.
+    EmptyResult,
 }
 
 impl<'plan> MaterializedCte<'plan> {
@@ -1301,6 +1307,19 @@ impl<'plan> DelimJoin<'plan> {
     /// True: the join was flipped and the roles reverse.
     pub fn is_flipped(self) -> Result<bool> {
         Ok(ffi::lo_delim_join_is_flipped(self.raw)?)
+    }
+}
+
+impl<'plan> EmptyResult<'plan> {
+    /// The types of the columns of the subtree this replaced, in order.
+    pub fn column_types(self) -> Result<Vec<BoundLogicalType>> {
+        (0..ffi::lo_empty_result_column_count(self.raw)?)
+            .map(|i| {
+                Ok(bound_type_from(ffi::lo_empty_result_column_type(
+                    self.raw, i,
+                )?))
+            })
+            .collect()
     }
 }
 

@@ -302,6 +302,14 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
+    /// Bounds of the row groups a scan reads: a pushed filter only removes
+    /// row groups, so what bounds them bounds the rows the scan emits. A view
+    /// that cannot be selected bounds nothing; compiling the scan reports
+    /// what is wrong.
+    fn column_bounds(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
+        self.load_pruned_parquet().ok()?.column_bounds(column)
+    }
+
     fn row_count(&self) -> Option<i64> {
         // Only sound for the whole, unfiltered table: a pushed-down filter
         // means the scan this binding stands for excludes rows.
