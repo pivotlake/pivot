@@ -89,11 +89,9 @@ unique_ptr<NodeStatistics> pivot_table_function_cardinality(ClientContext &,
 // catalog scan, so offer its filters through the same storage-index remapping
 // path. A table that returns false leaves the filter above the scan.
 void pivot_table_function_pushdown_complex_filter(
-    ClientContext &, LogicalGet &get, optional_ptr<const FunctionData> bind_data,
+    ClientContext &, LogicalGet &get, FunctionData *bind_data,
     vector<unique_ptr<Expression>> &filters) {
-	// The table narrows what it scans as it accepts filters, which changes the bound table and not
-	// the bind data DuckDB holds.
-	auto &data = const_cast<FunctionData &>(*bind_data).Cast<PivotTableFunctionBindData>();
+	auto &data = bind_data->Cast<PivotTableFunctionBindData>();
 	PivotPushdownComplexFilters(get, *data.table, filters);
 }
 
@@ -110,7 +108,7 @@ virtual_column_map_t pivot_table_function_get_virtual_columns(
 }
 
 vector<column_t> pivot_table_function_get_row_id_columns(
-    ClientContext &, optional_ptr<const FunctionData>) {
+    ClientContext &, optional_ptr<FunctionData>) {
 	return {COLUMN_IDENTIFIER_ROW_ID};
 }
 

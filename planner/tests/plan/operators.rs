@@ -14,12 +14,11 @@ fn in_subquery_semijoin_is_a_join(mut testing_planner: TestingPlanner) {
 
     assert_snapshot!(plan.to_string(), @"
     Projection(a:Int32)
-      Projection(#0:Int32)
-        Join[probe semi](probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [], publishes key bounds: [0])
-          Input([a:Int32], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
-          Projection(b:Int32)
-            Filter(b:Int32 > 20:Int32 -> Boolean)
-              Input([b:Int32])
+      Join[probe semi](probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [], publishes key bounds: [0])
+        Input([a:Int32], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
+        Projection(b:Int32)
+          Filter(b:Int32 > 20:Int32 -> Boolean)
+            Input([b:Int32])
     ");
 }
 
@@ -657,19 +656,18 @@ fn a_not_exists_subquery_becomes_an_anti_delim_join(mut testing_planner: Testing
 
     assert_snapshot!(plan.to_string(), @"
     Projection(o_key:Int64)
-      Projection(#0:Int64)
-        Cte(#9223372036854775807, sites: 2)
-          Input([o_key:Int64])
-          Cte(#9223372036854775808, sites: 1)
-            Distinct(keys: [0])
-              CteScan(#9223372036854775807)
-            Join[probe anti](probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [])
-              CteScan(#9223372036854775807)
-              Projection(o_key:Int64)
-                Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0])
-                  CteScan(#9223372036854775808)
-                  Filter(i_qty:Int64 > 5:Int64 -> Boolean)
-                    Input([i_order:Int64, i_qty:Int64])
+      Cte(#9223372036854775807, sites: 2)
+        Input([o_key:Int64])
+        Cte(#9223372036854775808, sites: 1)
+          Distinct(keys: [0])
+            CteScan(#9223372036854775807)
+          Join[probe anti](probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [])
+            CteScan(#9223372036854775807)
+            Projection(o_key:Int64)
+              Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0])
+                CteScan(#9223372036854775808)
+                Filter(i_qty:Int64 > 5:Int64 -> Boolean)
+                  Input([i_order:Int64, i_qty:Int64])
     ");
 }
 
@@ -704,19 +702,18 @@ fn a_small_outer_exists_becomes_a_flipped_delim_join(mut testing_planner: Testin
 
     assert_snapshot!(plan.to_string(), @"
     Projection(o_key:Int64)
-      Projection(#0:Int64)
-        Cte(#9223372036854775807, sites: 2)
-          Input([o_key:Int64])
-          Cte(#9223372036854775808, sites: 1)
-            Distinct(keys: [0])
-              CteScan(#9223372036854775807)
-            Join[build semi](probe_keys: [0], build_keys: [0], probe_output: [], build_output: [0])
-              Projection(o_key:Int64)
-                Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0], publishes key bounds: [0])
-                  Filter(i_qty:Int64 > 5:Int64 -> Boolean)
-                    Input([i_order:Int64, i_qty:Int64], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
-                  CteScan(#9223372036854775808)
-              CteScan(#9223372036854775807)
+      Cte(#9223372036854775807, sites: 2)
+        Input([o_key:Int64])
+        Cte(#9223372036854775808, sites: 1)
+          Distinct(keys: [0])
+            CteScan(#9223372036854775807)
+          Join[build semi](probe_keys: [0], build_keys: [0], probe_output: [], build_output: [0])
+            Projection(o_key:Int64)
+              Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0], publishes key bounds: [0])
+                Filter(i_qty:Int64 > 5:Int64 -> Boolean)
+                  Input([i_order:Int64, i_qty:Int64], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
+                CteScan(#9223372036854775808)
+            CteScan(#9223372036854775807)
     ");
 }
 
@@ -749,19 +746,18 @@ fn a_not_exists_over_a_large_inner_table_filters_its_scan(mut testing_planner: T
 
     assert_snapshot!(plan.to_string(), @"
     Projection(o_key:Int64)
-      Projection(#0:Int64)
-        Cte(#9223372036854775807, sites: 2)
-          Input([o_key:Int64])
-          Cte(#9223372036854775808, sites: 1)
-            Distinct(keys: [0])
-              CteScan(#9223372036854775807)
-            Join[build anti](probe_keys: [0], build_keys: [0], probe_output: [], build_output: [0])
-              Projection(o_key:Int64)
-                Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0], publishes key bounds: [0])
-                  Filter(i_qty:Int64 > 5:Int64 -> Boolean)
-                    Input([i_order:Int64, i_qty:Int64], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
-                  CteScan(#9223372036854775808)
-              CteScan(#9223372036854775807)
+      Cte(#9223372036854775807, sites: 2)
+        Input([o_key:Int64])
+        Cte(#9223372036854775808, sites: 1)
+          Distinct(keys: [0])
+            CteScan(#9223372036854775807)
+          Join[build anti](probe_keys: [0], build_keys: [0], probe_output: [], build_output: [0])
+            Projection(o_key:Int64)
+              Join(probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [0], publishes key bounds: [0])
+                Filter(i_qty:Int64 > 5:Int64 -> Boolean)
+                  Input([i_order:Int64, i_qty:Int64], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
+                CteScan(#9223372036854775808)
+            CteScan(#9223372036854775807)
     ");
 }
 
@@ -1071,15 +1067,16 @@ fn filter_on_a_cte_union_all_pushes_into_every_scan(mut testing_planner: Testing
 
     assert_snapshot!(plan.to_string(), @"
     Projection(a:Int32)
-      UnionAll
-        Projection(#0:Int32)
-          Projection(a:Int32)
-            Filter(a:Int32 > 5:Int32 -> Boolean)
-              Input([a:Int32])
-        Projection(#0:Int32)
-          Projection(a:Int32)
-            Filter(a:Int32 > 5:Int32 -> Boolean)
-              Input([a:Int32])
+      Projection(#0:Int32)
+        UnionAll
+          Projection(#0:Int32)
+            Projection(a:Int32)
+              Filter(a:Int32 > 5:Int32 -> Boolean)
+                Input([a:Int32])
+          Projection(#0:Int32)
+            Projection(a:Int32)
+              Filter(a:Int32 > 5:Int32 -> Boolean)
+                Input([a:Int32])
     ");
 }
 

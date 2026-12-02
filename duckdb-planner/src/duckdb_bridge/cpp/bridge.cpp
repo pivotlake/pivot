@@ -179,13 +179,6 @@ DuckPlannerContext::DuckPlannerContext(rust::Box<CatalogContext> catalog)
                 throw std::runtime_error(delim_result->GetError());
         }
 
-        // Pivot holds a DECIMAL in at most 128 bits, so arithmetic keeps its
-        // results within 38 digits.
-        auto decimal_result = con.Query("SET max_decimal_width=38");
-        if (decimal_result->HasError()) {
-                throw std::runtime_error(decimal_result->GetError());
-        }
-
         // `~`, `!~` and SIMILAR TO match a pattern against the whole value.
         auto regex_result = con.Query("SET regex_match_operator_semantics='full'");
         if (regex_result->HasError()) {
@@ -197,17 +190,10 @@ DuckPlannerContext::DuckPlannerContext(rust::Box<CatalogContext> catalog)
         // unnests it. Pivot has neither lists nor unnest; its window operator
         // applies such a limit itself.
         //
-        // duplicate_eliminated_domain replaces a delim scan with a copy of the
-        // scan it deduplicates, and DuckDB copies a plan by serializing it,
-        // which a pivot scan does not support.
-        //
         // distinct_aggregate_rewrite computes each DISTINCT aggregate in its
         // own grouped aggregate and joins the results on keys that treat NULLs
         // as equal. Pivot runs mixed DISTINCT aggregates in one operator and
         // has no such join.
-        //
-        // case_to_filter_aggregate turns an aggregate over a CASE into an
-        // aggregate with a FILTER clause, which pivot does not run.
         //
         // aggregate_reuse and partial_aggregate_pushdown compute an aggregate
         // in two steps: one operator exports each group's unfinished state
@@ -215,8 +201,8 @@ DuckPlannerContext::DuckPlannerContext(rust::Box<CatalogContext> catalog)
         // aggregates do not export their states.
         auto disable_result = con.Query(
             "SET disabled_optimizers='compressed_materialization,empty_result_pullup,regex_range,"
-            "top_n_window_elimination,duplicate_eliminated_domain,distinct_aggregate_rewrite,"
-            "case_to_filter_aggregate,aggregate_reuse,partial_aggregate_pushdown'");
+            "top_n_window_elimination,distinct_aggregate_rewrite,aggregate_reuse,"
+            "partial_aggregate_pushdown'");
         if (disable_result->HasError()) {
                 throw std::runtime_error(disable_result->GetError());
         }
@@ -1441,9 +1427,9 @@ size_t lo_join_pushdown_column_count(const LogicalOperator &op, size_t target) {
 
 bool lo_join_pushdown_compares_scan_column_directly(const LogicalOperator &op, size_t target, size_t index) {
 	auto &column = join_pushdown(op)->probe_info[target].columns[index];
-	return column.mode == duckdb::JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION && column.input_expression &&
-	       column.input_expression->GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF &&
-	       column.input_expression->GetReturnType() == column.storage_type;
+	// A VARIANT key can reach the join through variant_normalize, which records no cast.
+	return column.mode == duckdb::JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION &&
+	       column.runtime_filter_casts.empty() && column.storage_type.id() != duckdb::LogicalTypeId::VARIANT;
 }
 
 size_t lo_join_pushdown_probe_table(const LogicalOperator &op, size_t target, size_t index) {
@@ -1575,7 +1561,7 @@ rust::String value_string(const Value &v) {
 // A DECIMAL Value stores its unscaled integer in the physical width its
 // precision requires; widen the raw (unrescaled) integer to 128 bits.
 BridgeDecimalValue value_decimal(const Value &v) {
-	uint32_t width, scale;
+	uint8_t width, scale;
 	v.type().GetDecimalProperties(width, scale);
 	duckdb::hugeint_t raw;
 	switch (v.type().InternalType()) {

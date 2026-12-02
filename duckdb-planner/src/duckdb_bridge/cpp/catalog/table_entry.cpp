@@ -62,14 +62,14 @@ static unique_ptr<Expression> RewriteRefsToStorage(unique_ptr<Expression> expr,
 	// `BoundColumnRefExpression`, whose binding's column index is a
 	// `ProjectionIndex` into the LogicalGet's projected output. Remap to
 	// storage with `column_ids`.
-	return ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
-	    std::move(expr), [&](const BoundColumnRefExpression &column_ref) {
-		    auto &binding = column_ref.Binding();
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    expr, [&](BoundColumnRefExpression &column_ref, unique_ptr<Expression> &) {
+		    auto &binding = column_ref.BindingMutable();
 		    auto projected = binding.column_index.GetIndex();
 		    D_ASSERT(projected < column_ids.size());
-		    return column_ref.WithBinding(
-		        ColumnBinding(binding.table_index, ProjectionIndex(column_ids[projected].GetPrimaryIndex())));
+		    binding.column_index = ProjectionIndex(column_ids[projected].GetPrimaryIndex());
 	    });
+	return expr;
 }
 
 // This function is used to "hook" the filters a LogicalGet has before stats /
@@ -99,7 +99,7 @@ void PivotPushdownComplexFilters(LogicalGet &get, OptionalTableWrapper &table,
 }
 
 static void PivotScanPushdownComplexFilter(ClientContext &context, LogicalGet &get,
-                                           optional_ptr<const FunctionData> bind_data,
+                                           FunctionData *bind_data,
                                            vector<unique_ptr<Expression>> &filters) {
 	auto &data = bind_data->Cast<PivotScanBindData>();
 	PivotPushdownComplexFilters(get, data.table, filters);
@@ -118,7 +118,7 @@ static virtual_column_map_t PivotScanGetVirtualColumns(ClientContext &context,
 // `rowid` from TableCatalogEntry. Plan-time only; pivot never executes a
 // DuckDB scan, so no real row-id values are produced.
 static vector<column_t> PivotScanGetRowIdColumns(ClientContext &context,
-                                                 optional_ptr<const FunctionData> bind_data_p) {
+                                                 optional_ptr<FunctionData> bind_data_p) {
 	auto &data = bind_data_p->Cast<PivotScanBindData>();
 	return data.catalog_entry.GetRowIdColumns();
 }
