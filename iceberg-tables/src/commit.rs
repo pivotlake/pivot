@@ -158,7 +158,7 @@ impl Table {
             None,
         )?;
         let created = if creation.adopted.is_empty() {
-            unpublished.commit_transaction(|transaction| {
+            block_on(unpublished.commit_transaction(|transaction| {
                 // A transaction with no action commits nothing, so the one
                 // that publishes a table without files states the
                 // document's properties again, which changes none.
@@ -170,7 +170,7 @@ impl Table {
                         |properties, (key, value)| properties.set(key.clone(), value.clone()),
                     )
                     .apply(transaction)
-            })?
+            }))?
         } else {
             unpublished.commit(&[], creation.adopted)?
         };
@@ -198,16 +198,35 @@ impl Table {
     /// file sits in that file's partition, which only the fields of the
     /// default spec can hold. A replace is refused, too, in a table that
     /// carries delete files ([`Error::DeleteFiles`]).
+    ///
+    /// Blocks the calling thread until the commit is through: the files are
+    /// found ([`find_removed_entries`](Self::find_removed_entries)) and the
+    /// commit awaited ([`commit_entries`](Self::commit_entries)) on it.
     pub fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: Vec<AddedDataFile>,
     ) -> Result<Option<Table>> {
         let removed_entries = self.find_removed_entries(removed)?;
+        block_on(self.commit_entries(removed_entries, added))
+    }
+
+    /// [`commit`](Self::commit), awaited, of files to remove already found
+    /// in this version
+    /// ([`find_removed_entries`](Self::find_removed_entries)). The task
+    /// awaiting it holds no thread while the table's store and its metadata
+    /// store answer: their blocking calls run on the blocking pool, each
+    /// for as long as it takes.
+    pub async fn commit_entries(
+        &self,
+        removed_entries: RemovedEntries,
+        added: Vec<AddedDataFile>,
+    ) -> Result<Option<Table>> {
+        let RemovedEntries(removed_entries) = removed_entries;
         // An append lists the delete manifests as they are. A replace is
         // refused: compacting a table that carries deletion vectors is not
         // supported yet (https://github.com/pivotlake/pivot/issues/95).
-        if !removed.is_empty()
+        if !removed_entries.is_empty()
             && let Some(manifest) = self.manifest_list().delete_manifests().next()
         {
             return Err(Error::DeleteFiles {
@@ -225,14 +244,14 @@ impl Table {
             });
         }
         let default_spec_id = self.metadata().default_partition_spec_id();
-        let of_another_spec = removed
+        let of_another_spec = removed_entries
             .iter()
-            .find(|file| file.partition.spec_id() != default_spec_id);
-        if let Some(file) = of_another_spec {
+            .find(|entry| entry.partition.spec_id() != default_spec_id);
+        if let Some(entry) = of_another_spec {
             return Err(Error::ReplacedFileOfAnotherPartitionSpec {
                 table: self.name().to_string(),
-                file: file.path.to_string(),
-                spec_id: file.partition.spec_id(),
+                file: entry.listed.file.path.to_string(),
+                spec_id: entry.partition.spec_id(),
                 default_spec_id,
             });
         }
@@ -277,6 +296,7 @@ impl Table {
             }
             rewrite.apply(transaction)
         })
+        .await
     }
 
     /// The live files `removed` names, which a commit is to remove, each
@@ -285,10 +305,10 @@ impl Table {
     /// partitions in the order `removed` first names them. A path this
     /// version has no live file of its partition at is refused, the first
     /// such in the order given.
-    fn find_removed_entries<'a>(
-        &self,
-        removed: &[RemovedFile<'a>],
-    ) -> Result<Vec<RemovedEntry<'a>>> {
+    ///
+    /// Reads the manifests of the partitions named, blocking the calling
+    /// thread; nothing is read when `removed` is empty.
+    pub fn find_removed_entries(&self, removed: &[RemovedFile<'_>]) -> Result<RemovedEntries> {
         let mut partitions: Vec<(&Arc<Partition>, Vec<usize>)> = Vec::new();
         let mut partition_positions: HashMap<&Partition, usize> = HashMap::new();
         for (removed_position, file) in removed.iter().enumerate() {
@@ -319,11 +339,11 @@ impl Table {
                 file: file.path.to_string(),
             })?;
             Ok(RemovedEntry {
-                partition: file.partition,
+                partition: Arc::clone(file.partition),
                 listed,
             })
         });
-        entries.collect()
+        Ok(RemovedEntries(entries.collect::<Result<_>>()?))
     }
 
     /// Drop every snapshot that has outlived the table's retention window as
@@ -345,12 +365,14 @@ impl Table {
     /// The expiry handed back is of a commit that succeeded. An error of
     /// the commit leaves open whether it did ([`Error::may_have_committed`])
     /// and hands back nothing to delete by.
+    ///
+    /// Blocks the calling thread until the commit is through.
     pub fn expire_snapshots(&self, now_ms: i64) -> Result<ExpiryOutcome> {
         let expired_snapshot_ids = self.expired_snapshot_ids(now_ms)?;
         if expired_snapshot_ids.is_empty() {
             return Ok(ExpiryOutcome::NothingExpired);
         }
-        let committed = self.commit_transaction(|transaction| {
+        let committed = block_on(self.commit_transaction(|transaction| {
             // Which snapshots expire is decided by
             // `Table::expired_snapshot_ids`, so the spec crate's own
             // selection by age is switched off with a cutoff nothing is
@@ -360,7 +382,7 @@ impl Table {
                 .expire_snapshot_ids(expired_snapshot_ids)
                 .expire_older_than_ms(i64::MIN)
                 .apply(transaction)
-        })?;
+        }))?;
         let Some(table) = committed else {
             return Ok(ExpiryOutcome::OutOfDate);
         };
@@ -398,9 +420,12 @@ impl Table {
     /// ([`Error::may_have_committed`]); when the store refused the commit
     /// outright, as a catalog does for a table that was dropped, they stay
     /// in the table's directory, named by no metadata.
-    fn commit_transaction(
+    ///
+    /// Awaited on a Tokio runtime, which the transaction runs its writes
+    /// on.
+    async fn commit_transaction(
         &self,
-        build_transaction: impl FnOnce(Transaction) -> iceberg::Result<Transaction>,
+        build_transaction: impl FnOnce(Transaction) -> iceberg::Result<Transaction> + Send,
     ) -> Result<Option<Table>> {
         let file_io = self.location().build_file_io();
         let base = SpecTable::builder()
@@ -414,7 +439,7 @@ impl Table {
             "" => base,
             location => base.metadata_location(location),
         };
-        let committed = block_on(async {
+        let committed = async {
             let base = base
                 .runtime(Runtime::try_current().map_err(Error::spec)?)
                 .build()
@@ -428,8 +453,8 @@ impl Table {
                 .commit(&catalog)
                 .await
                 .map_err(|error| Error::Catalog(Box::new(error)))
-        });
-        let committed = match committed {
+        };
+        let committed = match committed.await {
             Ok(committed) => committed,
             Err(Error::Catalog(error)) if error.kind() == ErrorKind::CatalogCommitConflicts => {
                 return Ok(None);
@@ -442,6 +467,7 @@ impl Table {
             Err(error) => return Err(error),
         };
         self.load_committed(&committed)
+            .await
             .map(Some)
             .map_err(|error| Error::CommittedTableUnloaded {
                 table: self.name().to_string(),
@@ -452,10 +478,11 @@ impl Table {
     /// The table at the version `committed`, which a commit on top of this
     /// version just made current, derived from this version. Its manifest
     /// list is this version's when the commit added no snapshot; the one a
-    /// snapshot it added names is read whole from the table's store, which
-    /// tells its length. No manifest is read: the parts of the manifests
-    /// the commit wrote are read when something first asks for them.
-    fn load_committed(&self, committed: &SpecTable) -> Result<Table> {
+    /// snapshot it added names is read whole from the table's store, on the
+    /// blocking pool, which tells its length. No manifest is read: the
+    /// parts of the manifests the commit wrote are read when something
+    /// first asks for them.
+    async fn load_committed(&self, committed: &SpecTable) -> Result<Table> {
         let metadata_file = MetadataFile::try_from(committed)?;
         let metadata = &metadata_file.metadata;
         let held_manifest_list = self
@@ -468,9 +495,14 @@ impl Table {
                 (self.manifest_list().clone(), self.manifest_list_size())
             }
             Some(snapshot) => {
-                let bytes = self
-                    .location()
-                    .read_object_at_uri(snapshot.manifest_list())?;
+                let location = self.location().clone();
+                let manifest_list_uri = snapshot.manifest_list().to_string();
+                let read = tokio::task::spawn_blocking(move || {
+                    location.read_object_at_uri(&manifest_list_uri)
+                });
+                let bytes = read
+                    .await
+                    .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))?;
                 (
                     ManifestList::parse(&self.name().to_string(), metadata, &bytes)?,
                     Some(bytes.len() as u64),
@@ -499,13 +531,17 @@ fn is_outcome_unknown(error: &iceberg::Error) -> bool {
         .is_some_and(Error::may_have_committed)
 }
 
+/// The live files a commit removes, each found in the partition it sits
+/// in, in the order the commit names them.
+pub struct RemovedEntries(Vec<RemovedEntry>);
+
 /// A live file a commit removes, found in the partition it sits in.
-struct RemovedEntry<'a> {
-    partition: &'a Arc<Partition>,
+struct RemovedEntry {
+    partition: Arc<Partition>,
     listed: ListedFile,
 }
 
-impl RemovedEntry<'_> {
+impl RemovedEntry {
     /// The file as the transaction of a commit that removes it is handed
     /// it: named by its URI under `location`, with its own partition's
     /// tuple and spec, its size and its row count, beside the path of the

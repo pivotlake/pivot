@@ -20,6 +20,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use catalog::datastore::DatastoreTableMetadata;
 use iceberg_tables::PartitionKeys;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
@@ -295,6 +297,7 @@ pub(crate) trait TableFactory: Send + Sync {
 /// One table at one committed version, as its format holds it. Immutable: a
 /// refresh or a commit hands back the next version as a new value, so a
 /// copy handed to a query never changes under it.
+#[async_trait]
 pub(crate) trait Table: Send + Sync {
     /// The committed version this value is at: monotonic per table, so a
     /// published copy is newer than the catalog's exactly when its version is
@@ -383,10 +386,13 @@ pub(crate) trait Table: Send + Sync {
     /// for a rearrangement (compaction) that leaves the table's rows as
     /// they were. Nothing is committed when this version does not hold one
     /// of `removed` in its partition.
-    fn commit(
-        &self,
-        removed: &[RemovedFile<'_>],
-        added: &[TableFile],
+    ///
+    /// Awaited on a Tokio runtime, the task awaiting it holding no thread:
+    /// whatever of the commit blocks runs on the blocking pool.
+    async fn commit(
+        self: Arc<Self>,
+        removed: Vec<(PartitionHandle, ObjectPath)>,
+        added: Vec<TableFile>,
         data_change: bool,
     ) -> Result<CommitOutcome>;
     /// How long a file this table no longer references is kept before it may
@@ -417,6 +423,26 @@ pub(crate) trait Table: Send + Sync {
         storage: &TableStorage,
         now_ms: u64,
     ) -> Result<()>;
+}
+
+/// Run `step`, blocking work of a commit, on the blocking pool. A panic of
+/// the step is this future's.
+pub(crate) async fn run_on_blocking_pool<T: Send + 'static>(
+    step: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    tokio::task::spawn_blocking(step)
+        .await
+        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
+}
+
+/// The files `removed` names, each borrowed with its partition.
+pub(crate) fn borrow_removed_files(
+    removed: &[(PartitionHandle, ObjectPath)],
+) -> Vec<RemovedFile<'_>> {
+    removed
+        .iter()
+        .map(|(partition, path)| RemovedFile { partition, path })
+        .collect()
 }
 
 /// A file a commit removes, and the partition it sits in. The partition is

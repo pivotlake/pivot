@@ -33,6 +33,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use catalog::datastore::DatastoreTableMetadata;
 use dispatch::DataFlowDispatcher;
 use iceberg_tables::commit::{COMMIT_RETRIES, ExpiryOutcome, TableCreation};
@@ -53,8 +55,8 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, SnapshotExpiry,
+    Table, TableFactory, TablePartition, downcast_partition, run_on_blocking_pool,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -328,6 +330,7 @@ fn is_under_table_directory(path: &ObjectPath) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
+#[async_trait]
 impl Table for IcebergTable {
     /// The number of the metadata file this version was loaded from.
     fn version(&self) -> u64 {
@@ -516,10 +519,14 @@ impl Table for IcebergTable {
 
     /// The manifests the commit wrote are new to whoever keeps the table's
     /// files, who loads them through their parts.
-    fn commit(
-        &self,
-        removed: &[RemovedFile<'_>],
-        added: &[TableFile],
+    ///
+    /// The files to remove are found in their manifests on the blocking
+    /// pool, an append having none to find; the commit itself is awaited,
+    /// its store calls each on the blocking pool for as long as it takes.
+    async fn commit(
+        self: Arc<Self>,
+        removed: Vec<(PartitionHandle, ObjectPath)>,
+        added: Vec<TableFile>,
         _data_change: bool,
     ) -> crate::Result<CommitOutcome> {
         // An Iceberg snapshot says what a commit did by its shape: an append
@@ -528,17 +535,30 @@ impl Table for IcebergTable {
             .iter()
             .map(|file| self.build_uncommitted_entry(file))
             .collect();
-        let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
-            .iter()
-            .map(|file| {
-                let IcebergPartition(partition) = file.partition.read_as();
-                iceberg_tables::commit::RemovedFile {
-                    partition,
-                    path: file.path,
-                }
+        let found = if removed.is_empty() {
+            self.table.find_removed_entries(&[])
+        } else {
+            let held = Arc::clone(&self);
+            run_on_blocking_pool(move || {
+                let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
+                    .iter()
+                    .map(|(partition, path)| {
+                        let IcebergPartition(partition) = partition.read_as();
+                        iceberg_tables::commit::RemovedFile { partition, path }
+                    })
+                    .collect();
+                held.table.find_removed_entries(&removed)
             })
-            .collect();
-        let committed = self.table.commit(&removed, added_entries);
+            .await
+        };
+        let committed = match found {
+            Ok(removed_entries) => {
+                self.table
+                    .commit_entries(removed_entries, added_entries)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let next = match committed {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(CommitOutcome::OutOfDate),

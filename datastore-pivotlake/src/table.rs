@@ -9,7 +9,7 @@ use crate::Error;
 use crate::commit_queue::{FileChanges, TableCommitQueue, share_result};
 use crate::file_entry::{FileEntry, PartitionValues};
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
+    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, Table, run_on_blocking_pool,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -196,34 +196,31 @@ impl CatalogTable {
     /// normally handles contention from another process on a shared remote
     /// store.
     ///
-    /// Runs off the dispatch workers: the retry's `refresh` may drive a
-    /// dataflow that reads the table's metadata, and every commit path
-    /// commits from a blocking
-    /// thread, never a pinned worker (which would deadlock driving a dataflow
-    /// from inside one).
-    pub(crate) fn commit_files(
+    /// Awaited on a Tokio runtime, off the dispatch workers. The retry's
+    /// refresh may drive a dataflow that reads the table's metadata, which
+    /// it does on the blocking pool, never on a pinned worker (which would
+    /// deadlock driving a dataflow from inside one).
+    pub(crate) async fn commit_files(
         &mut self,
-        removed: &[RemovedFile<'_>],
+        removed: &[(PartitionHandle, ObjectPath)],
         added: Vec<TableFile>,
         data_change: bool,
     ) -> crate::Result<()> {
-        while !self.try_commit_files(removed, &added, data_change)? {}
+        while !self.try_commit_files(removed, &added, data_change).await? {}
         Ok(())
     }
 
     /// Commit one queue turn, isolating invalid append members on each version.
-    pub(crate) fn commit_group(
+    pub(crate) async fn commit_group(
         &mut self,
         mut requests: Vec<FileChanges>,
     ) -> Vec<crate::Result<()>> {
         if requests.len() == 1 {
             let request = requests.pop().unwrap();
-            let removed: Vec<_> = request
-                .removed
-                .iter()
-                .map(|(partition, path)| RemovedFile { partition, path })
-                .collect();
-            return vec![self.commit_files(&removed, request.added, request.data_change)];
+            let committed = self
+                .commit_files(&request.removed, request.added, request.data_change)
+                .await;
+            return vec![committed];
         }
         let mut results: Vec<_> = (0..requests.len()).map(|_| Ok(())).collect();
         let mut pending: Vec<_> = requests.into_iter().enumerate().collect();
@@ -244,7 +241,7 @@ impl CatalogTable {
                 .iter()
                 .flat_map(|(_, request)| request.added.iter().cloned())
                 .collect();
-            let outcome = match self.try_commit_files(&[], &added, true) {
+            let outcome = match self.try_commit_files(&[], &added, true).await {
                 Ok(false) => continue,
                 Ok(true) => Ok(()),
                 Err(error) => Err(error),
@@ -258,25 +255,27 @@ impl CatalogTable {
     }
 
     /// Attempt one commit, refreshing on a version conflict before returning false.
-    fn try_commit_files(
+    async fn try_commit_files(
         &mut self,
-        removed: &[RemovedFile<'_>],
+        removed: &[(PartitionHandle, ObjectPath)],
         added: &[TableFile],
         data_change: bool,
     ) -> crate::Result<bool> {
-        match self.table.commit(removed, added, data_change) {
+        let held = Arc::clone(&self.table);
+        let committed = held.commit(removed.to_vec(), added.to_vec(), data_change);
+        match committed.await {
             Ok(CommitOutcome::Committed(committed)) => {
                 self.table = committed;
                 Ok(true)
             }
             Ok(CommitOutcome::OutOfDate) => {
-                self.refresh()?;
+                self.refresh_on_blocking_pool().await?;
                 Ok(false)
             }
             Ok(CommitOutcome::MissingFile(path)) => Err(self.conflict_at(&path)),
             Err(Error::Iceberg(error @ iceberg_tables::Error::CommittedTableUnloaded { .. })) => {
                 tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
-                if let Err(refresh_error) = self.refresh() {
+                if let Err(refresh_error) = self.refresh_on_blocking_pool().await {
                     tracing::warn!(
                         error = %refresh_error,
                         "refreshing onto a committed version failed; the next refresh loads it"
@@ -286,6 +285,17 @@ impl CatalogTable {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// [`refresh`](Self::refresh), its reads of the table's metadata run on
+    /// the blocking pool and awaited.
+    async fn refresh_on_blocking_pool(&mut self) -> crate::Result<bool> {
+        let held = Arc::clone(&self.table);
+        let Some(table) = run_on_blocking_pool(move || held.refresh()).await? else {
+            return Ok(false);
+        };
+        self.table = table;
+        Ok(true)
     }
 
     /// [`Error::CommitConflict`] naming `path`, a file this version no
