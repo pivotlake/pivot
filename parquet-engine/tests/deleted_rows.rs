@@ -13,8 +13,9 @@ use object_storage::{DataFile, FileRef, FileSlice, ObjectPath};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeleteSource, FileDeletes, FileRowGroups, ParquetTable, RowGroupFilter, ScanOrder,
-    TableColumns, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    DeleteSource, DeletedRowDelivery, FileDeletes, FileRowGroups, ParquetTable, RowGroupFilter,
+    ScanOrder, TableColumns, table_input, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -448,6 +449,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
             descending: false,
         }),
         Arc::default(),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -490,6 +492,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
             descending: false,
         }),
         Arc::default(),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
