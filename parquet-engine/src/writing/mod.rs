@@ -53,6 +53,7 @@
 //! memory.
 
 mod assembler;
+pub mod compacting;
 mod compression;
 pub(crate) mod encoder;
 pub(crate) mod error;

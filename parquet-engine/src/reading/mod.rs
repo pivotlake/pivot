@@ -32,13 +32,14 @@ pub use range_cutter::{DecodeRange, RangeCutterFactory};
 mod materializer;
 pub use materializer::MaterializerFactory;
 
-mod record_batch_metadata;
+pub(crate) mod record_batch_metadata;
 
 pub mod scan_live_stats;
 
 mod empty_projection_scan;
 
 mod scan;
+pub(crate) use scan::read_parquet;
 pub use scan::{
     materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
