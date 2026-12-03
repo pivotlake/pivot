@@ -14,9 +14,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
+use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray};
 use dispatch::io::FileRange;
 use dispatch::{DataFlowDispatcher, Projection};
 use iceberg::delete_vector::DeleteVector;
@@ -215,12 +215,18 @@ fn locate_deletion_vector(
         });
     }
     let data_file = file.uri().to_string();
-    let decode: DecodeDeletedPositions = Arc::new(move |blob| {
-        let deleted = DeleteVector::deserialize(blob).map_err(|source| Error::DeletionVector {
+    let decode: DecodeDeletedPositions = Arc::new(move |blob, deleted| {
+        let invalid = |message: String| Error::DeletionVector {
             file: data_file.clone(),
-            message: source.to_string(),
-        })?;
-        Ok(deleted.into_treemap())
+            message,
+        };
+        let positions = DeleteVector::deserialize(blob)
+            .map_err(|source| invalid(source.to_string()))?
+            .into_treemap();
+        deleted
+            .add_treemap(&positions)
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(())
     });
     Ok(DeleteSource::Blob {
         slice: FileSlice {
@@ -238,17 +244,63 @@ fn locate_deletion_vector(
 /// What takes the positions deleted from the data file at `data_file` out of
 /// each batch of the position-delete file at `delete_file`. A row naming
 /// another data file is passed over.
+///
+/// A file lists its rows by data file, so the rows naming one data file come
+/// in a run, and the rows decoded from one dictionary entry share their
+/// string view: the path is compared once per run of equal views, and the
+/// run's positions are added together.
 fn collect_positions_deleted_from(data_file: &str, delete_file: &str) -> CollectDeletedPositions {
     let (data_file, delete_file) = (data_file.to_string(), delete_file.to_string());
     Arc::new(move |batch, deleted| {
-        visit_position_delete_rows(batch, &delete_file, |uri, position| {
-            if uri == data_file {
-                deleted.insert(position.read()?);
+        let invalid = |message: String| {
+            Box::new(Error::PositionDeleteFile {
+                file: delete_file.clone(),
+                message,
+            }) as DeleteError
+        };
+        let (uris, positions) = position_delete_columns(batch, &delete_file)?;
+        let views = uris.views();
+        let positions = positions.values();
+        let mut run_start = 0;
+        while run_start < views.len() {
+            let view = views[run_start];
+            let run_end = views[run_start..]
+                .iter()
+                .position(|&other| other != view)
+                .map_or(views.len(), |run_len| run_start + run_len);
+            if uris.value(run_start) == data_file {
+                deleted
+                    .add_positions(&positions[run_start..run_end])
+                    .map_err(|error| invalid(error.to_string()))?;
             }
-            Ok(())
-        })
-        .map_err(|error| Box::new(error) as DeleteError)
+            run_start = run_end;
+        }
+        Ok(())
     })
+}
+
+/// The file-path and position columns of `batch`, a batch of the
+/// position-delete file at `delete_file`, neither with a null.
+fn position_delete_columns<'a>(
+    batch: &'a RecordBatch,
+    delete_file: &str,
+) -> Result<(&'a StringViewArray, &'a Int64Array)> {
+    let invalid = |message: &str| Error::PositionDeleteFile {
+        file: delete_file.to_string(),
+        message: message.to_string(),
+    };
+    let uris = batch
+        .column(0)
+        .as_string_view_opt()
+        .ok_or_else(|| invalid("its file-path column is not a string column"))?;
+    let positions = batch
+        .column(1)
+        .as_primitive_opt::<Int64Type>()
+        .ok_or_else(|| invalid("its position column is not a long column"))?;
+    if uris.null_count() > 0 || positions.null_count() > 0 {
+        return Err(invalid("a row has no file path or no position"));
+    }
+    Ok((uris, positions))
 }
 
 /// The position a row of the position-delete file at `delete_file` names, as
@@ -276,22 +328,8 @@ fn visit_position_delete_rows(
     delete_file: &str,
     mut visit: impl FnMut(&str, StoredPosition) -> Result<()>,
 ) -> Result<()> {
-    let invalid = |message: &str| Error::PositionDeleteFile {
-        file: delete_file.to_string(),
-        message: message.to_string(),
-    };
-    let uris = batch
-        .column(0)
-        .as_string_view_opt()
-        .ok_or_else(|| invalid("its file-path column is not a string column"))?;
-    let positions = batch
-        .column(1)
-        .as_primitive_opt::<Int64Type>()
-        .ok_or_else(|| invalid("its position column is not a long column"))?;
-    for (uri, position) in uris.iter().zip(positions.iter()) {
-        let (Some(uri), Some(position)) = (uri, position) else {
-            return Err(invalid("a row has no file path or no position"));
-        };
+    let (uris, positions) = position_delete_columns(batch, delete_file)?;
+    for (uri, &position) in uris.iter().flatten().zip(positions.values()) {
         visit(
             uri,
             StoredPosition {

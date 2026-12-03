@@ -33,6 +33,7 @@
 //! reading and of no other.
 
 use crate::types::deletes::FileDeletes;
+use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupRequest;
@@ -41,7 +42,6 @@ use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
 use dispatch::memory::PageCaches;
 use dispatch::{Receiver, RootChannelFactory};
-use roaring::RoaringTreemap;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -494,7 +494,7 @@ impl FilesAwaitingDeletes {
     /// deleted from it, is read: each holds the positions from here on, and
     /// goes to the row groups expected to be in memory when the decompressed
     /// cache holds pages of it, to those expected to need a read otherwise.
-    pub fn release(&self, file: FileAwaitingDeletes, deleted: &Arc<RoaringTreemap>) {
+    pub fn release(&self, file: FileAwaitingDeletes, deleted: &Arc<DeletionBitmap>) {
         let FileAwaitingDeletes {
             row_groups,
             has_cached_row_groups,
@@ -1087,7 +1087,7 @@ mod tests {
                 file: object_storage::DataFile::local("deleted.bin".into(), 8),
                 range: dispatch::io::FileRange::new(0, 8),
             },
-            decode: Arc::new(|_| Ok(RoaringTreemap::new())),
+            decode: Arc::new(|_, _| Ok(())),
         };
         Arc::new(FileDeletes::new(None, vec![blob], None))
     }

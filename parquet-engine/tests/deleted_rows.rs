@@ -114,12 +114,13 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
             file: DataFile::local(path, size),
             range: dispatch::io::FileRange::new(0, size as usize),
         },
-        decode: Arc::new(|bytes| {
+        decode: Arc::new(|bytes, deleted| {
             let (positions, _) = bytes.as_chunks::<8>();
-            Ok(positions
+            let positions: Vec<i64> = positions
                 .iter()
-                .map(|position| u64::from_le_bytes(*position))
-                .collect())
+                .map(|position| i64::from_le_bytes(*position))
+                .collect();
+            Ok(deleted.add_positions(&positions)?)
         }),
     }
 }
@@ -164,8 +165,7 @@ fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .unwrap();
-            deleted.extend(positions.values().iter().map(|position| *position as u64));
-            Ok(())
+            Ok(deleted.add_positions(positions.values())?)
         }),
     }
 }

@@ -90,6 +90,7 @@ pub use types::deletes::{
     CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeleteSource,
     DeletedPositionsCollector, FileDeletes, ReleaseDeletedPositions, ScannedDeleteFile,
 };
+pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder, PositionOutsideFile};
 pub use types::leaves::{
     ShreddedScalarPath, first_leaf, leaf_count, leaf_fields, variant_shredded_leaves,
     variant_value_leaf_is_semantically_null,

@@ -18,7 +18,7 @@ use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata, RowSelectio
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
 use crate::types::projection::Projection;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{FieldRef, Fields, Schema, SchemaRef};
 use dispatch::memory::SlabAllocator;
 use std::cmp::min;
@@ -331,18 +331,10 @@ impl RowGroupDecoder {
     /// materializer's index list was drawn from rows that already passed
     /// here, so an index selection has none deleted.
     fn live_rows_of(&self, rows: &Range<u32>) -> Option<BooleanBuffer> {
-        if !matches!(self.metadata.selection(), RowSelection::All)
-            || !self.metadata.may_hold_deleted_rows()
-            || self.metadata.count_deleted_in(rows.clone()) == 0
-        {
+        if !matches!(self.metadata.selection(), RowSelection::All) {
             return None;
         }
-        let mut live = BooleanBufferBuilder::new(rows.len());
-        live.append_n(rows.len(), true);
-        for position in self.metadata.deleted_rows_in(rows.clone()) {
-            live.set_bit((position - rows.start) as usize, false);
-        }
-        Some(live.finish())
+        self.metadata.live_rows_in(rows.clone())
     }
 
     /// Whether every row of the attached range has been emitted.
