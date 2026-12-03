@@ -26,6 +26,8 @@ use dispatch::{SharedWorkQueueChannelFactory, SharedWorkQueueSender};
 use dispatch::{Unary, UnaryFactory};
 use std::mem;
 use std::sync::Arc;
+
+use crate::types::projection::Projection;
 use std::sync::atomic::Ordering;
 
 /// Factory for creating [`Materializer`] instances within the unary pipeline.
@@ -35,6 +37,7 @@ use std::sync::atomic::Ordering;
 /// Consumed once via [`UnaryFactory::build_unary`].
 pub struct MaterializerFactory {
     table: Arc<ParquetTable>,
+    projection: Arc<Projection>,
     io_row_groups_channel: SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
 }
 
@@ -42,14 +45,17 @@ impl MaterializerFactory {
     /// Creates a new factory.
     ///
     /// * `table` – shared handle to the Parquet table metadata.
+    /// * `projection` – the columns read for the surviving rows.
     /// * `io_row_groups_channel` – the queue the row groups expected to need a
     ///   read are sent to, shared with every worker's fetcher.
     pub fn new(
         table: Arc<ParquetTable>,
+        projection: Arc<Projection>,
         io_row_groups_channel: SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
             table,
+            projection,
             io_row_groups_channel,
         }
     }
@@ -61,6 +67,7 @@ impl UnaryFactory<RecordBatch, QueryRowGroupMetadata> for MaterializerFactory {
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Materializer> {
         Built::new(Materializer::new(
             self.table,
+            self.projection,
             self.io_row_groups_channel.build_sender(),
         ))
     }
@@ -78,6 +85,8 @@ pub struct Materializer {
     /// Row group ID -> collected row indices within that group.
     pending_row_groups: HashMap<u32, Vec<u32>>,
     table: Arc<ParquetTable>,
+    /// The columns read for the surviving rows.
+    projection: Arc<Projection>,
     /// Where the row groups expected to need a read are sent.
     io_row_groups_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
 }
@@ -87,15 +96,18 @@ impl Materializer {
     ///
     /// * `table` – shared Parquet table metadata used to build each row
     ///   group's metadata.
+    /// * `projection` – the columns read for the surviving rows.
     /// * `io_row_groups_sender` – the queue the row groups expected to need a read are
     ///   pushed to.
     pub fn new(
         table: Arc<ParquetTable>,
+        projection: Arc<Projection>,
         io_row_groups_sender: SharedWorkQueueSender<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
             pending_row_groups: HashMap::default(),
             table,
+            projection,
             io_row_groups_sender,
         }
     }
@@ -158,6 +170,7 @@ impl Unary<RecordBatch, QueryRowGroupMetadata> for Materializer {
                 &self.table,
                 group as usize,
                 RowSelection::Indices(indices.into()),
+                self.projection.clone(),
             );
             let is_expected_in_memory = row_group
                 .get_metadata()
@@ -205,6 +218,7 @@ mod tests {
     fn consume(batch: RecordBatch) -> HashMap<u32, Vec<u32>> {
         let mut materializer = Materializer::new(
             Arc::new(ParquetTable::new(vec![])),
+            Arc::new(dispatch::Projection::columns([])),
             dispatch::shared_work_queue::<QueryRowGroupMetadata>(1)
                 .into_iter()
                 .next()

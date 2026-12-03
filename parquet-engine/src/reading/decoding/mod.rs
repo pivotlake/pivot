@@ -340,7 +340,6 @@ pub(crate) mod tests {
         ColumnChunkMeta, QueryRowGroupMetadata, RowGroupMetadata, RowSelection,
     };
     use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
-    use crate::types::projection::Projection;
     use crate::types::table::ParquetTable;
     use arrow_array::{Array, Int32Array};
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -552,14 +551,10 @@ pub(crate) mod tests {
         (0..a.len()).map(|i| a.value(i).to_string()).collect()
     }
 
-    /// A cutter for `table` with no scan behind it: the scan's outstanding
-    /// count is seeded high enough that releases never underflow it.
-    pub(crate) fn new_cutter(
-        table: &Arc<ParquetTable>,
-        eq_predicates: Vec<ScanEqualityPredicate>,
-    ) -> RangeCutter {
+    /// A cutter with no scan behind it: the scan's outstanding count is
+    /// seeded high enough that releases never underflow it.
+    pub(crate) fn new_cutter(eq_predicates: Vec<ScanEqualityPredicate>) -> RangeCutter {
         RangeCutter::new(
-            Projection::all_from_schema(table.schema()),
             Arc::new(eq_predicates),
             Arc::new(AtomicUsize::new(usize::MAX / 2)),
             Arc::new(WorkerAllocator::new()),
@@ -572,18 +567,17 @@ pub(crate) mod tests {
     }
 
     /// Cuts `pages` into ranges.
-    pub(crate) fn cut(table: &Arc<ParquetTable>, pages: Vec<DecompressedPage>) -> Vec<DecodeRange> {
-        run_unary_to_completion(new_cutter(table, Vec::new()), pages)
+    pub(crate) fn cut(pages: Vec<DecompressedPage>) -> Vec<DecodeRange> {
+        run_unary_to_completion(new_cutter(Vec::new()), pages)
     }
 
     /// Cuts `pages` into ranges and decodes them on one worker.
     fn decode(
-        table: &Arc<ParquetTable>,
         pages: Vec<DecompressedPage>,
         batch_size: usize,
         eq_predicates: Vec<ScanEqualityPredicate>,
     ) -> Vec<RecordBatch> {
-        let ranges = run_unary_to_completion(new_cutter(table, eq_predicates), pages);
+        let ranges = run_unary_to_completion(new_cutter(eq_predicates), pages);
         run_unary_to_completion(new_decoder(batch_size), ranges)
     }
 
@@ -619,13 +613,12 @@ pub(crate) mod tests {
     fn view_eq_filters_batches_to_matching_rows() {
         init_test_free_pool(4);
         let table = string_and_i32_table(5, true);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let dict = make_dict_page(metadata.clone(), 0, &["MAIL", "DELIVER IN PERSON", "SHIP"]);
         let strings = make_rle_data_page(metadata.clone(), 0, &[0, 1, 2, 1, 0], 0);
         let values = make_data_page(metadata, 1, encode_i32s(&[1, 2, 3, 4, 5]), 5, 0, 0);
 
         let out = decode(
-            &table,
             vec![dict, strings, values],
             1024,
             vec![string_eq_predicate(0, "DELIVER IN PERSON")],
@@ -644,13 +637,12 @@ pub(crate) mod tests {
     fn duplicate_dictionary_entries_disable_view_eq() {
         init_test_free_pool(4);
         let table = string_and_i32_table(3, true);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let dict = make_dict_page(metadata.clone(), 0, &["AIR", "AIR", "RAIL"]);
         let strings = make_rle_data_page(metadata.clone(), 0, &[0, 1, 2], 0);
         let values = make_data_page(metadata, 1, encode_i32s(&[1, 2, 3]), 3, 0, 0);
 
         let out = decode(
-            &table,
             vec![dict, strings, values],
             1024,
             vec![string_eq_predicate(0, "AIR")],
@@ -666,13 +658,12 @@ pub(crate) mod tests {
     fn mixed_encoding_chunk_is_not_view_filtered() {
         init_test_free_pool(4);
         let table = string_and_i32_table(3, false);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let dict = make_dict_page(metadata.clone(), 0, &["MAIL", "SHIP"]);
         let strings = make_rle_data_page(metadata.clone(), 0, &[0, 1, 0], 0);
         let values = make_data_page(metadata, 1, encode_i32s(&[1, 2, 3]), 3, 0, 0);
 
         let out = decode(
-            &table,
             vec![dict, strings, values],
             1024,
             vec![string_eq_predicate(0, "MAIL")],
@@ -688,12 +679,12 @@ pub(crate) mod tests {
     fn the_decoder_reads_through_the_dictionary_the_cutter_built() {
         init_test_free_pool(4);
         let table = string_and_i32_table(3, true);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let dict = make_dict_page(metadata.clone(), 0, &["MAIL", "SHIP"]);
         let strings = make_rle_data_page(metadata.clone(), 0, &[1, 0, 1], 0);
         let values = make_data_page(metadata, 1, encode_i32s(&[1, 2, 3]), 3, 0, 0);
 
-        let out = decode(&table, vec![dict, strings, values], 1024, Vec::new());
+        let out = decode(vec![dict, strings, values], 1024, Vec::new());
 
         let kept: Vec<String> = out.iter().flat_map(|b| extract_strings(b, 0)).collect();
         assert_eq!(kept, vec!["SHIP", "MAIL", "SHIP"]);
@@ -703,10 +694,10 @@ pub(crate) mod tests {
     fn a_single_page_decodes_to_one_batch() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 5);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let out = decode(&table, vec![page], 1024, Vec::new());
+        let out = decode(vec![page], 1024, Vec::new());
 
         assert_eq!(out.len(), 1);
         assert_eq!(extract_i32s(&out[0], 0), vec![10, 20, 30, 40, 50]);
@@ -716,11 +707,11 @@ pub(crate) mod tests {
     fn a_batch_holds_every_column() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a", "b"]), 3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page_a = make_data_page(metadata.clone(), 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
         let page_b = make_data_page(metadata, 1, encode_i32s(&[40, 50, 60]), 3, 0, 0);
 
-        let out = decode(&table, vec![page_a, page_b], 1024, Vec::new());
+        let out = decode(vec![page_a, page_b], 1024, Vec::new());
 
         assert_eq!(out.len(), 1);
         assert_eq!(extract_i32s(&out[0], 0), vec![10, 20, 30]);
@@ -731,10 +722,10 @@ pub(crate) mod tests {
     fn the_batch_size_splits_the_output() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 5);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let out = decode(&table, vec![page], 2, Vec::new());
+        let out = decode(vec![page], 2, Vec::new());
 
         assert_eq!(out.len(), 3);
         assert_eq!(extract_i32s(&out[0], 0), vec![10, 20]);
@@ -746,11 +737,11 @@ pub(crate) mod tests {
     fn the_pages_of_a_column_decode_in_order() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 5);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page1 = make_data_page(metadata.clone(), 0, encode_i32s(&[40, 50]), 2, 1, 3);
         let page0 = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
 
-        let out = decode(&table, vec![page1, page0], 1024, Vec::new());
+        let out = decode(vec![page1, page0], 1024, Vec::new());
 
         let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
         assert_eq!(rows, vec![10, 20, 30, 40, 50]);
@@ -768,10 +759,10 @@ pub(crate) mod tests {
     fn deleted_rows_are_dropped_from_every_batch() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let out = decode(&table, vec![page], 2, Vec::new());
+        let out = decode(vec![page], 2, Vec::new());
 
         let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
         assert_eq!(rows, vec![10, 30, 50]);
@@ -781,10 +772,10 @@ pub(crate) mod tests {
     fn a_batch_fills_up_with_the_rows_kept_past_the_deleted_ones() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let out = decode(&table, vec![page], 3, Vec::new());
+        let out = decode(vec![page], 3, Vec::new());
 
         assert_eq!(out.len(), 1);
         assert_eq!(extract_i32s(&out[0], 0), vec![10, 30, 50]);
@@ -794,10 +785,10 @@ pub(crate) mod tests {
     fn the_rows_kept_keep_their_row_index() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let ranges = run_unary_to_completion(new_cutter(&table, Vec::new()), vec![page]);
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
         let out = run_unary_to_completion(
             Decoder::new(2, true, Arc::new(WorkerAllocator::new())),
             ranges,
@@ -816,10 +807,10 @@ pub(crate) mod tests {
     fn a_batch_deleted_whole_still_carries_its_row_index() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[0, 1]);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let ranges = run_unary_to_completion(new_cutter(&table, Vec::new()), vec![page]);
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
         let out = run_unary_to_completion(
             Decoder::new(2, true, Arc::new(WorkerAllocator::new())),
             ranges,
@@ -838,15 +829,15 @@ pub(crate) mod tests {
     fn an_index_selection_emits_only_its_rows() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 5);
-        let metadata =
-            QueryRowGroupMetadata::new(&table, 0, RowSelection::Indices(vec![3, 4].into()));
+        let rows = RowSelection::Indices(vec![3, 4].into());
+        let metadata = crate::test_utils::first_row_group_metadata(&table, rows);
         let skipped = make_skipped_page(metadata.clone(), 0, 3, 0, 0);
         let mut kept = make_data_page(metadata.clone(), 0, encode_i32s(&[40, 50]), 2, 1, 3);
         if let DecompressedPageType::Data(data) = &mut kept.data {
             data.filter_mask = Some(FilterMask::new(3, 5, &[3, 4]));
         }
 
-        let out = decode(&table, vec![skipped, kept], 1024, Vec::new());
+        let out = decode(vec![skipped, kept], 1024, Vec::new());
 
         let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
         assert_eq!(rows, vec![40, 50]);
@@ -856,11 +847,11 @@ pub(crate) mod tests {
     fn the_output_schema_follows_the_projection() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["x", "y"]), 2);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page_x = make_data_page(metadata.clone(), 0, encode_i32s(&[10, 20]), 2, 0, 0);
         let page_y = make_data_page(metadata, 1, encode_i32s(&[30, 40]), 2, 0, 0);
 
-        let out = decode(&table, vec![page_x, page_y], 1024, Vec::new());
+        let out = decode(vec![page_x, page_y], 1024, Vec::new());
 
         assert_eq!(out[0].schema().fields().len(), 2);
         assert_eq!(out[0].schema().field(0).name(), "x");
@@ -875,8 +866,8 @@ pub(crate) mod tests {
     fn a_range_taken_by_another_worker_decodes_its_rows_from_inside_a_page() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 40_000);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
-        let mut ranges = cut(&table, row_number_pages(&metadata, 40_000, 20_000));
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let mut ranges = cut(row_number_pages(&metadata, 40_000, 20_000));
         let middle = ranges.remove(1);
 
         let first_worker = run_unary_to_completion(new_decoder(8192), ranges);

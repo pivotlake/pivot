@@ -380,6 +380,8 @@ pub struct QueryRowGroupMetadata {
     pub row_group_metadata: Arc<RowGroupMetadata>,
     /// The rows read through this metadata.
     selection: RowSelection,
+    /// The table columns read through this metadata.
+    projection: Arc<Projection>,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
     pub row_group_index: usize,
@@ -391,11 +393,18 @@ pub struct QueryRowGroupMetadata {
 }
 
 impl QueryRowGroupMetadata {
-    /// Metadata for reading the `selection` of row group `index`.
-    pub fn new(table: &ParquetTable, index: usize, selection: RowSelection) -> Self {
+    /// Metadata for reading the columns `projection` of the `selection` of
+    /// row group `index`.
+    pub fn new(
+        table: &ParquetTable,
+        index: usize,
+        selection: RowSelection,
+        projection: Arc<Projection>,
+    ) -> Self {
         Self {
             row_group_metadata: table.row_groups[index].clone(),
             selection,
+            projection,
             row_group_index: index,
             pruned: Arc::new(AtomicBool::new(false)),
         }
@@ -404,6 +413,11 @@ impl QueryRowGroupMetadata {
     /// The rows read through this metadata.
     pub fn selection(&self) -> &RowSelection {
         &self.selection
+    }
+
+    /// The table columns read through this metadata.
+    pub fn projection(&self) -> &Arc<Projection> {
+        &self.projection
     }
 
     /// Whether this row group has been pruned (no row can match a pushed-down
@@ -435,12 +449,12 @@ impl QueryRowGroupMetadata {
         self.row_group_index
     }
 
-    /// The compressed bytes of the chunks a read of `projection` fetches. A
-    /// nested column counts every leaf chunk under it, and a pushed extract
-    /// counts the leaves it reads.
-    pub fn compute_projected_bytes(&self, projection: &Projection) -> usize {
+    /// The compressed bytes of the chunks a read of the projection fetches.
+    /// A nested column counts every leaf chunk under it, and a pushed
+    /// extract counts the leaves it reads.
+    pub fn compute_projected_bytes(&self) -> usize {
         let fields = self.row_group_metadata.schema.fields();
-        projected_leaves(fields, self, projection)
+        projected_leaves(fields, self, &self.projection)
             .iter()
             .map(|&leaf| self.columns()[leaf].total_compressed_size as usize)
             .sum()
@@ -481,10 +495,13 @@ mod tests {
             columns: vec![chunk_of(10), chunk_of(20), chunk_of(300)],
             ..(*crate::test_utils::dummy_row_group()).clone()
         })]);
-        let row_group = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let point = Arc::new(Projection::columns([0]));
+        let label = Arc::new(Projection::columns([1]));
+        let read_of_point = QueryRowGroupMetadata::new(&table, 0, RowSelection::All, point);
+        let read_of_label = QueryRowGroupMetadata::new(&table, 0, RowSelection::All, label);
 
-        let point_bytes = row_group.compute_projected_bytes(&Projection::columns([0]));
-        let label_bytes = row_group.compute_projected_bytes(&Projection::columns([1]));
+        let point_bytes = read_of_point.compute_projected_bytes();
+        let label_bytes = read_of_label.compute_projected_bytes();
 
         assert_eq!(point_bytes, 30);
         assert_eq!(label_bytes, 300);
