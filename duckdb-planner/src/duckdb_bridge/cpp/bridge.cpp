@@ -213,10 +213,15 @@ DuckPlannerContext::DuckPlannerContext(rust::Box<CatalogContext> catalog)
         // in two steps: one operator exports each group's unfinished state
         // and another combines and finalizes those states. Pivot's
         // aggregates do not export their states.
+        //
+        // group_by_top_key puts a filter under a grouped aggregate whose
+        // Top-N orders by its group keys. The filter tracks the smallest keys
+        // seen so far and drops the rows that sort after them. Pivot has no
+        // such operator.
         auto disable_result = con.Query(
             "SET disabled_optimizers='compressed_materialization,empty_result_pullup,regex_range,"
             "top_n_window_elimination,duplicate_eliminated_domain,distinct_aggregate_rewrite,"
-            "case_to_filter_aggregate,aggregate_reuse,partial_aggregate_pushdown'");
+            "case_to_filter_aggregate,aggregate_reuse,partial_aggregate_pushdown,group_by_top_key'");
         if (disable_result->HasError()) {
                 throw std::runtime_error(disable_result->GetError());
         }

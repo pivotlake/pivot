@@ -16,7 +16,8 @@ fn in_subquery_semijoin_is_a_join(mut testing_planner: TestingPlanner) {
     Projection(a:Int32)
       Projection(#0:Int32)
         Join[probe semi](probe_keys: [0], build_keys: [0], probe_output: [0], build_output: [], publishes key bounds: [0])
-          Input([a:Int32], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
+          Filter(a:Int32 > 20:Int32 -> Boolean)
+            Input([a:Int32], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
           Projection(b:Int32)
             Filter(b:Int32 > 20:Int32 -> Boolean)
               Input([b:Int32])
@@ -442,7 +443,7 @@ fn insert_with_a_column_list_widens_its_values_to_the_whole_table(
         .unwrap();
     assert_snapshot!(plan.to_string(), @"
     Insert
-      Projection(a:Int32, NULL:Int32, NULL:Int32, name:Utf8)
+      Projection(6:Int32, NULL:Int32, NULL:Int32, eve:Utf8View)
         Values(rows: 1)
           DummyScan
     ");

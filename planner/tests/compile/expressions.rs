@@ -1141,9 +1141,33 @@ fn grouped_count_distinct_over_product(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
-fn aggregate_with_a_filter_clause_is_refused(mut testing_planner: TestingPlanner) {
+fn ungrouped_aggregates_sharing_a_filter_clause_see_only_the_passing_rows(
+    mut testing_planner: TestingPlanner,
+) {
+    let results = testing_planner
+        .plan(
+            "SELECT COUNT(*) FILTER (WHERE a > 2) AS n, SUM(b) FILTER (WHERE a > 2) AS s \
+             FROM example_table",
+        )
+        .unwrap()
+        .compile(
+            testing_planner.dispatcher(),
+            testing_planner.transaction().as_ref(),
+        )
+        .unwrap()
+        .collect()
+        .unwrap();
+
+    let rows = batches_to_json(&results);
+
+    assert_eq!(rows[0]["n"], 3);
+    assert_eq!(rows[0]["s"], 120); // 30 + 40 + 50
+}
+
+#[rstest]
+fn grouped_aggregate_with_a_filter_clause_is_refused(mut testing_planner: TestingPlanner) {
     let error = testing_planner
-        .plan("SELECT COUNT(*) FILTER (WHERE a > 2) AS n FROM example_table")
+        .plan("SELECT name, COUNT(*) FILTER (WHERE a > 2) AS n FROM example_table GROUP BY name")
         .unwrap_err();
 
     assert!(
