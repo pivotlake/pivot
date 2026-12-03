@@ -5,7 +5,7 @@
 //! worker's requester performs those physical tasks the moment the operator
 //! asks, through the [`OperatorIO`] handle dispatch wraps around each call.
 
-use super::{LocalFile, OpenFile};
+use super::OpenFile;
 use crate::io::requester::resolve_read_through_cache;
 use crate::memory::cache::{CacheId, CompressedCache, RingCache};
 use crate::memory::{FileBytes, Slab};
@@ -129,11 +129,11 @@ pub struct SlabRead {
     pub slab: Slab,
 }
 
-/// A logical read of a local file around the compressed cache, into slabs
-/// the reader supplies.
+/// A logical read of a file around every cache, into slabs the reader
+/// supplies.
 pub struct PendingDirectReadRequest {
     pub id: ReadRequestId,
-    pub file: LocalFile,
+    pub file: OpenFile,
     pub reads: Vec<SlabRead>,
 }
 
@@ -211,15 +211,19 @@ impl<'a> OperatorIO<'a> {
         Ok(id)
     }
 
-    /// Read ranges of `file` around the compressed cache, each into the slab
-    /// given for it. For bytes only their writer reads back, such as a spill
-    /// file's: a cache fill reads whole blocks, and so bytes that writes still
-    /// in flight are changing, and keeps them. The response comes back the
-    /// same way as [`read`](Self::read)'s, one location per range in the
-    /// order given, each a view of its slab.
+    /// Read ranges of `file` around every cache, each into the slab given
+    /// for it: exactly the bytes asked for, kept nowhere but in those slabs.
+    /// A cache fill reads whole blocks and keeps them, which is wrong for
+    /// bytes only their writer reads back, such as a spill file's, whose
+    /// blocks writes still in flight are changing, and wasteful for bytes
+    /// read once into memory the reader accounts for itself. A range of a
+    /// remote object is fetched from the store even when the disk cache
+    /// holds it. The response comes back the same way as
+    /// [`read`](Self::read)'s, one location per range in the order given,
+    /// each a view of its slab.
     pub fn read_direct(
         &mut self,
-        file: LocalFile,
+        file: OpenFile,
         reads: Vec<SlabRead>,
     ) -> Result<ReadRequestId, crate::io::IORequesterError> {
         let id = ReadRequestId(*self.next_request_id);

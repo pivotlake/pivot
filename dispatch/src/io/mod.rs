@@ -525,6 +525,16 @@ pub struct HttpGetRequest {
     pub block: MissingExtent,
 }
 
+/// An HTTP(S) range GET that goes around the compressed cache and the disk
+/// cache: `slab.size()` bytes at `offset` of `remote`, into a slab its issuer
+/// supplied. The request owns the slab while the GET is in flight, so its
+/// memory outlives a cancelled issuer.
+pub struct HttpDirectGetRequest {
+    pub remote: Arc<RemoteFile>,
+    pub offset: u64,
+    pub slab: Slab,
+}
+
 /// An object upload driven by the same per-worker HTTP connection pool and
 /// io_uring as range GETs. Always a `PUT`. The body goes out run by run, like a
 /// filesystem write's.
@@ -534,10 +544,11 @@ pub struct HttpUploadRequest {
 }
 
 /// An HTTP operation issued by a dataflow operator. GETs pass through the
-/// compressed/disk cache; uploads bypass it but share the same worker-local
-/// transport and connection pool.
+/// compressed/disk cache; direct GETs and uploads bypass it but share the same
+/// worker-local transport and connection pool.
 pub enum HttpRequest {
     Get(HttpGetRequest),
+    GetDirect(HttpDirectGetRequest),
     Upload(HttpUploadRequest),
 }
 
@@ -562,6 +573,12 @@ impl ReadyBytesLen for FsDirectReadRequest {
 impl ReadyBytesLen for HttpGetRequest {
     fn ready_bytes_len(&self) -> u64 {
         self.block.len() as u64
+    }
+}
+
+impl ReadyBytesLen for HttpDirectGetRequest {
+    fn ready_bytes_len(&self) -> u64 {
+        self.slab.size() as u64
     }
 }
 
@@ -591,6 +608,7 @@ impl ReadyBytesLen for HttpRequest {
     fn ready_bytes_len(&self) -> u64 {
         match self {
             Self::Get(request) => request.ready_bytes_len(),
+            Self::GetDirect(request) => request.ready_bytes_len(),
             Self::Upload(request) => request.ready_bytes_len(),
         }
     }
@@ -673,6 +691,9 @@ pub enum Completion {
     FsReadDirect(DataFlowRequest<FileRange>),
     FsWrite(DataFlowRequest<FsWriteRequest>),
     HttpGet(DataFlowRequest<HttpGetRequest>, RemoteReadTime),
+    /// A direct GET that landed, with the range of the object it read and the
+    /// time it was in flight; its slab has already gone to the read's response.
+    HttpGetDirect(DataFlowRequest<FileRange>, RemoteReadTime),
     HttpUpload(DataFlowRequest<HttpUploadRequest>),
 }
 

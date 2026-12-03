@@ -8,6 +8,10 @@
 //!   HTTP and written back.
 //! * With no cache, it's a single piece fetched from the network.
 //!
+//! A direct GET ([`CachedHttpEngine::get_direct`]) is the exception: one piece
+//! fetched from the network into the slab its request carries, whether or not
+//! the disk cache holds the range, and written back nowhere.
+//!
 //! The original request is held by its [`RequestedRead`] and handed back
 //! unchanged once the last piece lands, so the operator sees exactly the request
 //! it submitted regardless of how it was satisfied.
@@ -26,8 +30,8 @@ use crate::io::backend::IOBackend;
 use crate::io::disk_cache::{DiskCache, Object, Segment};
 use crate::io::http::{BodyPart, HttpEngine, RemoteRead, RemoteUpload, default_client_config};
 use crate::io::{
-    Completion, DataFlowRequest, FailedIO, HttpGetRequest, HttpUploadRequest, OpenFile,
-    RemoteReadTime, RemoteSplit,
+    Completion, DataFlowRequest, FailedIO, HttpDirectGetRequest, HttpGetRequest, HttpUploadRequest,
+    OpenFile, RemoteReadTime, RemoteSplit,
 };
 use crate::memory::cache::MissingExtent;
 use std::collections::HashMap;
@@ -92,6 +96,10 @@ pub(crate) struct CachedHttpEngine {
     cache_reads: HashMap<Identifier, CacheRead>,
     /// Pieces being fetched over HTTP (engine request-id space).
     http_reads: HashMap<Identifier, HttpRead>,
+    /// Direct GETs being fetched over HTTP (engine request-id space). Each
+    /// holds its request, and so the slab the fetch writes into, until the
+    /// fetch ends.
+    direct_gets: HashMap<Identifier, DirectGet>,
     /// Whole-object uploads, keyed by the same engine request id space and
     /// driven by the same connection pool as reads.
     http_uploads: HashMap<Identifier, DataFlowRequest<HttpUploadRequest>>,
@@ -166,6 +174,36 @@ struct HttpRead {
     expected_body_len: usize,
 }
 
+/// One direct GET in flight.
+struct DirectGet {
+    request: DataFlowRequest<HttpDirectGetRequest>,
+    /// How many times the fetch was issued again because its connection
+    /// stalled.
+    reissues: u64,
+}
+
+impl DirectGet {
+    /// The request of a direct GET that landed, with the time it was in
+    /// flight.
+    fn into_landed(self) -> LandedDirectGet {
+        let time = RemoteReadTime {
+            http: self
+                .request
+                .submitted_at
+                .map_or(std::time::Duration::ZERO, |submitted_at| {
+                    submitted_at.elapsed()
+                }),
+            http_reissues: self.reissues,
+            ..RemoteReadTime::default()
+        };
+        (self.request, time)
+    }
+}
+
+/// A direct GET whose bytes are all in its slab, with the time it was in
+/// flight.
+pub(crate) type LandedDirectGet = (DataFlowRequest<HttpDirectGetRequest>, RemoteReadTime);
+
 /// A write-back populating the cache file after an HTTP piece landed.
 struct CacheWrite {
     object: Arc<Object>,
@@ -187,6 +225,7 @@ impl CachedHttpEngine {
             next_read_id: 0,
             cache_reads: HashMap::new(),
             http_reads: HashMap::new(),
+            direct_gets: HashMap::new(),
             http_uploads: HashMap::new(),
             next_http_id: 0,
             cache_writes: HashMap::new(),
@@ -378,6 +417,55 @@ impl CachedHttpEngine {
                 remaining: segments.len(),
                 request,
                 time: RemoteReadTime::default(),
+            },
+        );
+        Ok(split)
+    }
+
+    /// Register a GET of exactly the request's range of its object, into the
+    /// slab the request carries. Nothing of it touches the disk cache: the
+    /// range is fetched from the network even when the cache file holds it,
+    /// and is not written back.
+    ///
+    /// Like a piece of [`get`](Self::get), the fetch goes out with
+    /// [`issue_registered_fetches`](Self::issue_registered_fetches). A range
+    /// reaching past the end of the object is refused here.
+    pub fn get_direct(
+        &mut self,
+        request: DataFlowRequest<HttpDirectGetRequest>,
+    ) -> Result<RemoteSplit> {
+        let HttpDirectGetRequest {
+            remote,
+            offset,
+            slab,
+        } = &request.request;
+        let fetch = RemoteRead {
+            remote: remote.clone(),
+            offset: *offset,
+            parts: vec![BodyPart::Kept {
+                dest: slab.ptr,
+                len: slab.size(),
+            }],
+        };
+        if fetch.expected_body_len() < slab.size() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "direct read reaches past the end of the remote object",
+            )
+            .into());
+        }
+        let split = RemoteSplit {
+            http_bytes: slab.size() as u64,
+            ..RemoteSplit::default()
+        };
+        let id = self.next_http_id;
+        self.next_http_id += 1;
+        self.unissued_fetches.push((id, fetch));
+        self.direct_gets.insert(
+            id,
+            DirectGet {
+                request,
+                reissues: 0,
             },
         );
         Ok(split)
@@ -642,11 +730,15 @@ impl CachedHttpEngine {
     /// Drain HTTP reads the engine finished this pass: each piece commits, gets
     /// written back if cached, and advances its read; the original request is
     /// yielded once its last piece lands. Terminal failures cancel the dataflow.
+    ///
+    /// A direct GET that landed goes to `landed_direct_gets` instead of `out`,
+    /// request and slab together, for the caller to hand the slab on.
     pub fn drain(
         &mut self,
         backend: &mut IOBackend,
         disk_id: &mut Identifier,
         out: &mut Vec<ReadResult>,
+        landed_direct_gets: &mut Vec<LandedDirectGet>,
     ) -> Result<()> {
         // A caller that registered pieces without issuing them has them issued
         // here, so no piece waits on a call that never comes.
@@ -665,6 +757,8 @@ impl CachedHttpEngine {
                 && let Some(read) = self.requested_reads.get_mut(&http_read.read)
             {
                 read.time.http_reissues += 1;
+            } else if let Some(direct_get) = self.direct_gets.get_mut(&id) {
+                direct_get.reissues += 1;
             }
         }
         for id in self.http.take_completed() {
@@ -677,11 +771,13 @@ impl CachedHttpEngine {
             for piece in joined.as_deref().unwrap_or(std::slice::from_ref(&id)) {
                 if let Some(http_read) = self.http_reads.remove(piece) {
                     self.complete_http_read(backend, disk_id, http_read, out)?;
+                } else if let Some(direct_get) = self.direct_gets.remove(piece) {
+                    landed_direct_gets.push(direct_get.into_landed());
                 }
             }
         }
         for (id, error) in self.http.take_failed() {
-            if self.http_reads.contains_key(&id) {
+            if self.http_reads.contains_key(&id) || self.direct_gets.contains_key(&id) {
                 self.fail_fetch(id, error.into(), out);
             } else if let Some(upload) = self.http_uploads.remove(&id) {
                 out.push(Err(FailedIO {
@@ -713,8 +809,18 @@ impl CachedHttpEngine {
     /// Fail the read the network piece `id` belongs to: its extent leaves the
     /// cache so the next reader starts a fill of its own, and the owning
     /// dataflow is told. A read a sibling piece already failed is gone, and
-    /// has been reported.
+    /// has been reported. A direct GET is its own read, and its slab is
+    /// dropped with its request.
     fn fail_http_read(&mut self, id: Identifier, error: Error, out: &mut Vec<ReadResult>) {
+        if let Some(direct_get) = self.direct_gets.remove(&id) {
+            out.push(Err(FailedIO {
+                data_flow_id: direct_get.request.data_flow_id,
+                operator_idx: direct_get.request.operator_idx,
+                pending_read_id: direct_get.request.pending_read_id,
+                error,
+            }));
+            return;
+        }
         if let Some(http_read) = self.http_reads.remove(&id)
             && let Some(request) = self.fail_read(http_read.read)
         {
@@ -733,7 +839,10 @@ impl CachedHttpEngine {
 
     /// `true` while any HTTP GET or upload is in flight or held back.
     pub fn has_network_pending(&self) -> bool {
-        self.http.has_active() || !self.http_reads.is_empty() || !self.http_uploads.is_empty()
+        self.http.has_active()
+            || !self.http_reads.is_empty()
+            || !self.direct_gets.is_empty()
+            || !self.http_uploads.is_empty()
     }
 
     /// `true` if an HTTP completion is already in hand (non-Linux only, where the
@@ -759,9 +868,10 @@ impl CachedHttpEngine {
     }
 
     /// Number of network operations currently outstanding. With no cache this
-    /// is one per GET; with a cache it counts GET holes, plus every upload.
+    /// is one per GET; with a cache it counts GET holes, plus every direct GET
+    /// and every upload.
     pub fn network_in_flight(&self) -> usize {
-        self.http_reads.len() + self.http_uploads.len()
+        self.http_reads.len() + self.direct_gets.len() + self.http_uploads.len()
     }
 
     /// A cache-file piece landed: commit its sub-blocks and, if it was the last

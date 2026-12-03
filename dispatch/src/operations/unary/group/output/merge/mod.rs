@@ -28,7 +28,7 @@ use read_rows::merge_read_rows;
 use scatter_rows::merge_scatter_rows;
 use tables::merge_tables;
 
-use crate::io::{OperatorIO, ReadData, ReadRequestId, SlabRead};
+use crate::io::{OpenFile, OperatorIO, ReadData, ReadRequestId, SlabRead};
 use crate::memory::{SPILL_BLOCK_SIZE, SlabAllocator, decompress_spilled_rows};
 use crate::operations::unary;
 use crate::operations::unary::group::hashtables::{
@@ -93,7 +93,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> RunningPartitionMerge<K, V> 
                         ),
                     })
                     .collect();
-                let read = io.read_direct(on_disk.file, reads)?;
+                let read = io.read_direct(OpenFile::Local(on_disk.file), reads)?;
                 reads_in_flight.push((read, on_disk.stretches));
             }
         }

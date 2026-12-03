@@ -114,10 +114,11 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// One stretch of a remote range read's body, in the order the bytes arrive.
 #[derive(Clone)]
 pub(crate) enum BodyPart {
-    /// `len` bytes that go to `dest`: a pointer into a pinned cache slot, kept
-    /// alive by the pin of the
-    /// [`MissingExtent`](crate::memory::cache::MissingExtent) the
-    /// part fills.
+    /// `len` bytes that go to `dest`. For a read through the cache it is a
+    /// pointer into a pinned cache slot, kept alive by the pin of the
+    /// [`MissingExtent`](crate::memory::cache::MissingExtent) the part fills.
+    /// For a direct read it is the start of the slab the read's request
+    /// carries, which whoever tracks the read holds until it ends.
     Kept { dest: *mut u8, len: usize },
     /// `len` bytes nobody asked for, lying between two ranges that were: read
     /// off the connection and dropped, so one request serves both ranges.
@@ -170,10 +171,11 @@ impl RemoteRead {
 }
 
 // SAFETY: each kept part's `dest` points into a cache slot kept alive for the
-// read's whole lifetime by the originating block's `Arc<ReadBuffer>` pin; only
-// this read writes to `[dest, dest+len)` (currently-invalid sub-blocks), so
-// moving the descriptor into the engine is sound. Mirrors the file path's
-// PendingRead.
+// read's whole lifetime by the originating block's `Arc<ReadBuffer>` pin, or
+// into the slab of a direct read, which the read's request owns until the read
+// ends; only this read writes to `[dest, dest+len)` (currently-invalid
+// sub-blocks, or a slab nobody else holds), so moving the descriptor into the
+// engine is sound. Mirrors the file path's PendingRead.
 unsafe impl Send for RemoteRead {}
 
 /// Where the next bytes of a read's body go.
