@@ -20,6 +20,7 @@
 pub mod accumulator;
 pub mod builders;
 mod int_bits;
+mod retain;
 mod slab_column;
 pub mod variant;
 
@@ -42,6 +43,7 @@ pub use builders::{
     ViewBuilder, append_bits, bit_at, count_set, expand_present, set_bit, set_run, write_bit,
 };
 pub use int_bits::IntBits;
+pub use retain::{retain_live_bits, retain_live_values};
 pub use slab_column::SlabColumn;
 
 /// Collect the ascending positions of the set bits of `bits` into `out`,
