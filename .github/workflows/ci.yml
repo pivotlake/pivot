@@ -145,14 +145,16 @@ jobs:
           done
 
       # The x86 runner VM is Ubuntu 20.04 with gcc 9.4, which aws-lc-sys rejects
-      # (GCC bug 95189). Build the C/C++ deps with clang there, like the
-      # deploy and pages workflows do; GitHub-hosted runners have a newer,
-      # unaffected gcc, so leave them on the default.
+      # (GCC bug 95189). Build the C/C++ deps with clang there, like the pages
+      # workflow does; GitHub-hosted runners have a newer, unaffected gcc, so
+      # leave them on the default. The VM's own clang is version 10, too old
+      # for DuckDB's sources, so the builds name the clang 18 installed beside
+      # it from apt.llvm.org.
       - name: Use clang on the self-hosted runner
         if: runner.environment == 'self-hosted'
         run: |
-          echo "CC=clang" >> "$GITHUB_ENV"
-          echo "CXX=clang++" >> "$GITHUB_ENV"
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
 
       # A dispatch test runs a group-by that spills: its worker opens one file
       # per partition, thousands of them, past the default soft limit of 1024

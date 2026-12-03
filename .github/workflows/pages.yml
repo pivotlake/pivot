@@ -68,8 +68,10 @@ jobs:
           # The x86 runner VM is Ubuntu 20.04 with gcc 9.4, which aws-lc-sys rejects
           # (GCC bug 95189). Build the C/C++ deps with clang there; GitHub-hosted
           # runners have a newer, unaffected gcc, so leave them on the default.
+          # The VM's own clang is version 10, so the build names the clang 18
+          # installed beside it from apt.llvm.org.
           if [ "${{ runner.environment }}" = "self-hosted" ]; then
-            export CC=clang CXX=clang++
+            export CC=clang-18 CXX=clang++-18
           fi
           cargo doc --no-deps
 

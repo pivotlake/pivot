@@ -1071,20 +1071,22 @@ fn filter_on_a_cte_union_all_pushes_into_every_scan(mut testing_planner: Testing
 
     assert_snapshot!(plan.to_string(), @"
     Projection(a:Int32)
-      UnionAll
-        Projection(#0:Int32)
-          Projection(a:Int32)
-            Filter(a:Int32 > 5:Int32 -> Boolean)
-              Input([a:Int32])
-        Projection(#0:Int32)
-          Projection(a:Int32)
-            Filter(a:Int32 > 5:Int32 -> Boolean)
-              Input([a:Int32])
+      Projection(#0:Int32)
+        UnionAll
+          Projection(#0:Int32)
+            Projection(a:Int32)
+              Filter(a:Int32 > 5:Int32 -> Boolean)
+                Input([a:Int32])
+          Projection(#0:Int32)
+            Projection(a:Int32)
+              Filter(a:Int32 > 5:Int32 -> Boolean)
+                Input([a:Int32])
     ");
 }
 
-// A plain UNION is the same concatenation with DuckDB's DISTINCT modifier
-// above it, so the union node never dedups on its own.
+// A plain UNION is the same concatenation with a dedup above it, which DuckDB
+// plans as a group-by on the output columns, so the union node never dedups
+// on its own.
 #[rstest]
 fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanner) {
     add_other_table(&testing_planner);
@@ -1094,8 +1096,8 @@ fn plain_union_dedups_above_the_concatenation(mut testing_planner: TestingPlanne
         .unwrap();
 
     assert_snapshot!(plan.to_string(), @"
-    Distinct(keys: [0])
-      Projection(#0:Int32)
+    Projection(#0:Int32)
+      Aggregate(groups: [a:Int32], exprs: [])
         UnionAll
           Projection(a:Int32)
             Input([a:Int32])

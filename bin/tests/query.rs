@@ -745,6 +745,14 @@ async fn system_connections_reports_the_connection_running_the_query(#[future] c
 #[tokio::test(flavor = "multi_thread")]
 async fn system_connections_reports_an_idle_connection(#[future] conn: Conn) {
     let _idle = connect_named_client("connections_idle").await;
+    // The server lists a connection a moment after telling its client the
+    // startup is done.
+    wait_for_single_value(
+        &conn,
+        "SELECT count(*) FROM system.connections WHERE application_name = 'connections_idle'",
+        "1",
+    )
+    .await;
 
     let rows = select_rows(
         &conn,
@@ -823,7 +831,9 @@ async fn system_connections_drops_a_closed_connection(#[future] conn: Conn) {
     let closing = connect_named_client("connections_closed").await;
     let count_sql = "SELECT count(*) FROM system.connections \
                      WHERE application_name = 'connections_closed'";
-    assert_eq!(single_value(&conn, count_sql).await, "1");
+    // The server lists a connection a moment after telling its client the
+    // startup is done.
+    wait_for_single_value(&conn, count_sql, "1").await;
 
     drop(closing);
 

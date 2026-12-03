@@ -366,10 +366,11 @@ fn filter_above_a_cte_union_all_is_pushed_into_each_table() {
 
     assert_snapshot!(plan.to_string(), @"
     Projection(a:Int32)
-      UnionAll
-        Projection(a:Int32)
-          Input([a:Int32])
-        Projection(a:Int32)
-          Input([a:Int32])
+      Projection(#0:Int32)
+        UnionAll
+          Projection(a:Int32)
+            Input([a:Int32])
+          Projection(a:Int32)
+            Input([a:Int32])
     ");
 }
