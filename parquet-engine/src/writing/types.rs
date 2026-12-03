@@ -48,6 +48,8 @@ pub struct AssembledFile {
     pub bytes: FileBytes,
     /// Retained to avoid parsing the footer immediately after writing it.
     pub metadata: crate::thrift::footer::FileMetaData,
+    /// The file's page locations, retained for the same reason.
+    pub page_locations: crate::types::page_locations::FilePageLocations,
     pub partition: Option<crate::PartitionValues>,
     /// The columns the file's rows are in order of, each ascending with NULLs
     /// first, as the stages that ordered them report it: an INSERT's sort

@@ -15,7 +15,8 @@ use crate::types::metadata::{
 /// for a file, hold between them, the list of them included: every
 /// allocation at the size an allocator serves it at. A footer read builds
 /// one open of the file, one schema and one set of statistics, which every
-/// row group shares, so they are counted once.
+/// row group shares, and so are the file's page locations, so they are
+/// counted once.
 pub fn estimate_footer_heap_bytes(row_groups: &[Arc<RowGroupMetadata>]) -> u64 {
     let own_bytes = measure_allocation(std::mem::size_of_val(row_groups))
         + row_groups
@@ -32,6 +33,7 @@ pub fn estimate_footer_heap_bytes(row_groups: &[Arc<RowGroupMetadata>]) -> u64 {
         row_group.open_file.heap_bytes()
             + estimate_schema_bytes(&row_group.schema)
             + estimate_statistics_bytes(&row_group.statistics)
+            + measure_shared_allocation(std::mem::size_of_val(&*row_group.page_locations))
     });
     (own_bytes + shared_bytes) as u64
 }
