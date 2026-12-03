@@ -42,7 +42,6 @@
 
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
-use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use dispatch::Receiver;
 use dispatch::Sender;
@@ -52,14 +51,11 @@ use dispatch::io::{OperatorIO, ReadAheadCharge, ReadMedium, ReadRequestId, ReadR
 use dispatch::memory::memory_ctx;
 use dispatch::{SharedWorkQueueReceiver, SharedWorkQueueSender};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 /// `IoRowGroupsReceiver` is the source of the row groups expected to need a
 /// read: a table scan's injector, or the queue a late materialization sends
 /// them to.
 pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>> {
-    /// The columns the scan reads from every row group.
-    projection: Arc<Projection>,
     /// The medium the table is read from, whose read-ahead budget the
     /// fetcher's reads count against.
     read_medium: ReadMedium,
@@ -85,7 +81,6 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
 
 impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
     pub fn new(
-        projection: Arc<Projection>,
         read_medium: ReadMedium,
         reads_ahead_of_cpu_work: bool,
         io_row_groups_receiver: I,
@@ -94,7 +89,6 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
-            projection,
             read_medium,
             reads_ahead_of_cpu_work,
             io_row_groups_receiver,
@@ -122,9 +116,9 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             return Ok(WorkStatus::Pending);
         };
 
-        let projected_bytes = row_group.compute_projected_bytes(&self.projection);
+        let projected_bytes = row_group.compute_projected_bytes();
         let read_ahead_charge = io.charge_read_ahead(self.read_medium, projected_bytes);
-        let request = RowGroupRequest::from(row_group, &self.projection);
+        let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
                 request
@@ -170,7 +164,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
         sender: &mut dyn Sender<RowGroupBuffer>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let request = RowGroupRequest::from(row_group, &self.projection);
+        let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
                 request

@@ -1984,8 +1984,8 @@ mod tests {
                 &table,
                 0,
                 crate::types::metadata::RowSelection::All,
+                Arc::new(projection),
             ),
-            &projection,
         );
         let batch = scan(&table, vec![1]);
 

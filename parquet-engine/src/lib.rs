@@ -151,6 +151,16 @@ pub(crate) mod test_utils {
 
     pub fn dummy_metadata(selection: RowSelection) -> QueryRowGroupMetadata {
         let table = ParquetTable::new(vec![dummy_row_group()]);
-        QueryRowGroupMetadata::new(&table, 0, selection)
+        first_row_group_metadata(&table, selection)
+    }
+
+    /// The metadata for reading every column of the `selection` of the
+    /// first row group of `table`.
+    pub fn first_row_group_metadata(
+        table: &ParquetTable,
+        selection: RowSelection,
+    ) -> QueryRowGroupMetadata {
+        let every_column = Arc::new(dispatch::Projection::all_from_schema(table.schema()));
+        QueryRowGroupMetadata::new(table, 0, selection, every_column)
     }
 }
