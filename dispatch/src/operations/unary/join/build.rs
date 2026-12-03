@@ -1,5 +1,5 @@
 use crate::GatherBarrier;
-use crate::arrays::prune_view_buffers;
+use crate::arrays::take_pruning_view_buffers;
 use crate::memory::{MultiSlabBuffer, SlabAllocator, SlabVec};
 use crate::operations::channels::Sender;
 use crate::operations::unary::join::JoinBuildFilter;
@@ -188,8 +188,7 @@ fn combine_extremes(candidates: Vec<ArrayRef>, largest: bool) -> Option<ArrayRef
     let combined = concat(&refs).expect("extreme candidates share one type");
     let indices = sort_to_indices(&combined, Some(options), Some(1))
         .expect("join key columns support ordering");
-    let extreme = take(&combined, &indices, None).expect("a sort index is in bounds");
-    Some(prune_view_buffers(&extreme))
+    Some(take_pruning_view_buffers(&combined, &indices).expect("a sort index is in bounds"))
 }
 
 impl<K: JoinKey, const TRACK_MATCHED_BUILD_ROWS: bool, O, Out> Consumer<RecordBatch, Out>

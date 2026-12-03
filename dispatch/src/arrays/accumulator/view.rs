@@ -7,10 +7,11 @@
 //!
 //! - An append taking at least [`RETAIN_SHARE_PERCENT`] of the source's rows
 //!   copies no bytes. The source's data buffers join the emitted array's buffer
-//!   list and each view's buffer index is rebased onto it, so the emitted array
-//!   keeps that source alive. A source whose buffers are all already on the
-//!   list is rebased onto the entries it has, whatever share the append takes,
-//!   since referencing them again keeps nothing extra alive.
+//!   list, each listed once however many sources share it, and each view's
+//!   buffer index is renumbered onto it, so the emitted array keeps that source
+//!   alive. A source whose buffers are all already on the list is renumbered
+//!   onto the entries it has, whatever share the append takes, since
+//!   referencing them again keeps nothing extra alive.
 //! - A smaller append copies each value into blocks the column owns, so the
 //!   emitted array names nothing of that source. Retaining a source for a few
 //!   rows would pin its whole page (a decompressed page is a ring slot) for as
@@ -24,7 +25,7 @@ use super::BUFFER_SIZE;
 use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
 use super::fixed_width::gather_fixed_width;
 use super::validity::ValidityMask;
-use crate::arrays::view_buffers::BufferKey;
+use crate::arrays::view_buffers::BufferList;
 use crate::memory::{SlabAllocator, SlabBuffer};
 use arrow::array::ArrayData;
 use arrow_array::builder::make_view;
@@ -32,7 +33,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType};
-use std::collections::HashMap;
 
 /// Bytes a view column takes for copied values at a time. Well under a slab, so
 /// blocks pack into the buffers the allocator is bumping through rather than
@@ -53,24 +53,20 @@ pub(super) struct ViewColumn {
     capacity: usize,
     views: SlabBuffer<u128>,
     /// The emitted array's data buffers, in the order the views' buffer
-    /// indices name them: retained source buffers and owned blocks, as the
-    /// appends that added them came.
-    buffers: Vec<DataBlock>,
+    /// indices name them: retained source buffers, each listed once, and owned
+    /// blocks, as the appends that added them came.
+    buffers: BufferList<DataBlock>,
     /// The position on `buffers` of the block copied values are going into.
     /// Retained buffers can follow it on the list, so it need not be the last
     /// entry.
     open_block_idx: Option<usize>,
     validity: ValidityMask,
-    /// Where each retained buffer first sits on `buffers`, by its
-    /// [`BufferKey`], so a source whose buffers are already held is rebased
-    /// onto them rather than listed again. Reset with the list.
-    retained_positions: HashMap<BufferKey, u32>,
-    /// Per-batch rebase cache for multi-batch appends: the buffer-list position
-    /// a batch's data buffers were registered at. An entry is live only while
-    /// its generation matches `generation`, which
+    /// Per-batch rebase cache for multi-batch appends: how a batch's views
+    /// are renumbered onto the list, decided when its buffers were registered.
+    /// An entry is live only while its generation matches `generation`, which
     /// [`take_array`](ColumnAccumulator::take_array) bumps because the buffer
     /// list resets with every emitted batch.
-    batch_bases: Vec<(u64, u32)>,
+    batch_rebases: Vec<(u64, Rebase)>,
     generation: u64,
 }
 
@@ -112,13 +108,66 @@ impl DataBlock {
     }
 }
 
+impl From<Buffer> for DataBlock {
+    fn from(buffer: Buffer) -> Self {
+        Self::Retained(buffer)
+    }
+}
+
 /// Where an append's values go, decided by [`ViewColumn::place_source_buffer`].
 enum Placement {
-    /// Rebase the views onto the source's buffers, which sit at this position
-    /// of the buffer list.
-    Rebase(u128),
+    /// Keep the views pointing at the source's buffers, renumbered onto where
+    /// those sit on the buffer list.
+    Rebase(Rebase),
     /// Copy the values into owned blocks.
     Copy,
+}
+
+/// How the views of one source are renumbered onto the emitted array's buffer
+/// list.
+enum Rebase {
+    /// The source's buffers sit on the list as one run in the source's order,
+    /// starting at this position, so every buffer index moves by it.
+    Shift(u32),
+    /// Where each of the source's buffers sits on the list, by its index on
+    /// the source.
+    Remap(Box<[u32]>),
+}
+
+/// The bits of a view that hold its buffer index.
+const BUFFER_INDEX_BITS: u128 = (u32::MAX as u128) << 64;
+
+impl Rebase {
+    /// The rebase for a source whose buffers sit at `positions` on the list,
+    /// one per source buffer in the source's order.
+    fn from_positions(positions: Vec<u32>) -> Self {
+        let base = positions[0];
+        let one_run = positions
+            .iter()
+            .enumerate()
+            .all(|(index, &position)| position as usize == base as usize + index);
+        if one_run {
+            Self::Shift(base)
+        } else {
+            Self::Remap(positions.into_boxed_slice())
+        }
+    }
+
+    /// `view` renumbered onto the list. A view inlining its value names no
+    /// buffer and comes back as it is.
+    #[inline(always)]
+    fn renumber(&self, view: u128) -> u128 {
+        if view as u32 <= INLINE_VIEW_LEN {
+            return view;
+        }
+        match self {
+            Self::Shift(base) => view + ((*base as u128) << 64),
+            Self::Remap(positions) => {
+                let index = (view >> 64) as u32 as usize;
+                (view & !BUFFER_INDEX_BITS) | ((positions[index] as u128) << 64)
+            }
+        }
+    }
 }
 
 impl ViewColumn {
@@ -131,17 +180,17 @@ impl ViewColumn {
             data_type: data_type.clone(),
             capacity,
             views: allocator.create_slab_buffer(capacity, false),
-            buffers: Vec::new(),
+            buffers: BufferList::new(),
             open_block_idx: None,
             validity: ValidityMask::new(capacity),
-            retained_positions: HashMap::new(),
-            batch_bases: Vec::new(),
+            batch_rebases: Vec::new(),
             generation: 1,
         }
     }
 
     /// Decide where an append of `selected` of a source's `source_rows` rows
-    /// puts its values, retaining the source's buffers when it does.
+    /// puts its values, retaining the source's buffers when it does. Each
+    /// source buffer is looked up on the list once.
     fn place_source_buffer(
         &mut self,
         source_buffers: &[Buffer],
@@ -149,23 +198,24 @@ impl ViewColumn {
         source_rows: usize,
     ) -> Placement {
         if source_buffers.is_empty() {
-            // Every value of the source inlines, so no view will be rebased.
-            return Placement::Rebase(0);
+            // Every value of the source inlines, so no view will be renumbered.
+            return Placement::Rebase(Rebase::Shift(0));
         }
-        if let Some(base) =
-            find_retained_run(&self.buffers, &self.retained_positions, source_buffers)
-        {
-            return Placement::Rebase(base as u128);
-        }
-        if selected * 100 < source_rows * RETAIN_SHARE_PERCENT {
+        let held: Vec<Option<u32>> = source_buffers
+            .iter()
+            .map(|buffer| self.buffers.find(buffer))
+            .collect();
+        if held.iter().any(Option::is_none) && selected * 100 < source_rows * RETAIN_SHARE_PERCENT {
             return Placement::Copy;
         }
-        let base = retain_run(
-            &mut self.buffers,
-            &mut self.retained_positions,
-            source_buffers,
-        );
-        Placement::Rebase(base as u128)
+        let positions = held
+            .into_iter()
+            .zip(source_buffers)
+            .map(|(position, buffer)| {
+                position.unwrap_or_else(|| self.buffers.find_or_append(buffer))
+            })
+            .collect();
+        Placement::Rebase(Rebase::from_positions(positions))
     }
 
     /// Read the view at `row` through a batch's resolved values pointer, whose
@@ -181,8 +231,7 @@ impl ViewColumn {
     /// chunks are retained whatever share of each the append takes: a caller
     /// holding rows as chunks keeps them alive for as long as it gathers from
     /// them, so referencing them pins nothing the caller does not pin already.
-    /// A chunk whose buffers are already on the list is rebased onto them, so
-    /// buffers that many chunks share are listed once.
+    /// Buffers that many chunks share are listed once.
     fn append_batches<I: Copy + Into<u64>>(
         &mut self,
         column: &ChunkedColumn,
@@ -196,14 +245,14 @@ impl ViewColumn {
                     .nulls()
                     .filter(|nulls| nulls.null_count() > 0)
             });
-        if self.batch_bases.len() < column.data.len() {
-            self.batch_bases.resize(column.data.len(), (0, 0));
+        if self.batch_rebases.len() < column.data.len() {
+            self.batch_rebases
+                .resize_with(column.data.len(), || (0, Rebase::Shift(0)));
         }
         let Self {
             views,
             buffers,
-            retained_positions,
-            batch_bases,
+            batch_rebases,
             generation,
             ..
         } = self;
@@ -216,18 +265,14 @@ impl ViewColumn {
                 let mut view = Self::view_at(*column.values.get_unchecked(batch_idx), row);
                 // A view longer than the inline limit points into its batch's
                 // data buffers (buffers 1 onward); register those once per
-                // emitted batch and rebase the buffer index onto the list.
+                // emitted batch and renumber the buffer index onto the list.
                 if view as u32 > INLINE_VIEW_LEN {
-                    let entry = batch_bases.get_unchecked_mut(batch_idx);
+                    let entry = batch_rebases.get_unchecked_mut(batch_idx);
                     if entry.0 != *generation {
-                        let base = retain_run(
-                            buffers,
-                            retained_positions,
-                            &column.data[batch_idx].buffers()[1..],
-                        );
-                        *entry = (*generation, base);
+                        let rebase = retain_source(buffers, &column.data[batch_idx].buffers()[1..]);
+                        *entry = (*generation, rebase);
                     }
-                    view += (entry.1 as u128) << 64;
+                    view = entry.1.renumber(view);
                 }
                 dst.write(view);
                 dst = dst.add(1);
@@ -236,10 +281,10 @@ impl ViewColumn {
     }
 
     /// Append indexed views that keep pointing at the source's data buffers,
-    /// which sit at `base` of the buffer list.
+    /// renumbered by `rebase`.
     fn append_rebasing_indices(
         &mut self,
-        base: u128,
+        rebase: &Rebase,
         views: &[u128],
         indices: &[u32],
         destination_start: usize,
@@ -247,25 +292,22 @@ impl ViewColumn {
         unsafe {
             let src = views.as_ptr();
             let dst = self.views.ptr_at_index(destination_start);
-            if base == 0 {
+            if let Rebase::Shift(0) = rebase {
                 gather_fixed_width::<u128>(src.cast(), dst.cast(), indices);
             } else {
                 for (destination, &row) in indices.iter().enumerate() {
-                    let mut view = src.add(row as usize).read_unaligned();
-                    if view as u32 > INLINE_VIEW_LEN {
-                        view += base << 64;
-                    }
-                    dst.add(destination).write(view);
+                    let view = src.add(row as usize).read_unaligned();
+                    dst.add(destination).write(rebase.renumber(view));
                 }
             }
         }
     }
 
     /// Append a contiguous range of views that keep pointing at the source's data
-    /// buffers, which sit at `base` of the buffer list.
+    /// buffers, renumbered by `rebase`.
     fn append_rebasing_range(
         &mut self,
-        base: u128,
+        rebase: &Rebase,
         views: &[u128],
         start: usize,
         len: usize,
@@ -274,15 +316,12 @@ impl ViewColumn {
         unsafe {
             let src = views.as_ptr();
             let dst = self.views.ptr_at_index(destination_start);
-            if base == 0 {
+            if let Rebase::Shift(0) = rebase {
                 std::ptr::copy_nonoverlapping(src.add(start), dst, len);
             } else {
                 for (destination, row) in (start..start + len).enumerate() {
-                    let mut view = src.add(row).read_unaligned();
-                    if view as u32 > INLINE_VIEW_LEN {
-                        view += base << 64;
-                    }
-                    dst.add(destination).write(view);
+                    let view = src.add(row).read_unaligned();
+                    dst.add(destination).write(rebase.renumber(view));
                 }
             }
         }
@@ -313,7 +352,7 @@ impl ViewColumn {
                 let offset = (view >> 96) as u32 as usize;
                 let value = &source_buffers[buffer][offset..offset + length as usize];
                 copy_value(
-                    &mut self.buffers,
+                    self.buffers.entries_mut(),
                     &mut self.open_block_idx,
                     value,
                     allocator,
@@ -341,8 +380,8 @@ impl ColumnAccumulator for ViewColumn {
         self.validity
             .append_indices(nulls, indices, destination_start);
         match self.place_source_buffer(source_buffers, indices.len(), column.len()) {
-            Placement::Rebase(base) => {
-                self.append_rebasing_indices(base, views, indices, destination_start)
+            Placement::Rebase(rebase) => {
+                self.append_rebasing_indices(&rebase, views, indices, destination_start)
             }
             Placement::Copy => self.append_copying_values(
                 views,
@@ -369,8 +408,8 @@ impl ColumnAccumulator for ViewColumn {
         self.validity
             .append_range(nulls, start, len, destination_start);
         match self.place_source_buffer(source_buffers, len, column.len()) {
-            Placement::Rebase(base) => {
-                self.append_rebasing_range(base, views, start, len, destination_start)
+            Placement::Rebase(rebase) => {
+                self.append_rebasing_range(&rebase, views, start, len, destination_start)
             }
             Placement::Copy => self.append_copying_values(
                 views,
@@ -398,10 +437,10 @@ impl ColumnAccumulator for ViewColumn {
         // One placement for the whole selection: the share the append takes
         // of the source is what decides it, not the length of any one run.
         match self.place_source_buffer(source_buffers, selected_count, column.len()) {
-            Placement::Rebase(base) => {
+            Placement::Rebase(rebase) => {
                 let mut destination = destination_start;
                 for (start, end) in mask.set_slices() {
-                    self.append_rebasing_range(base, views, start, end - start, destination);
+                    self.append_rebasing_range(&rebase, views, start, end - start, destination);
                     destination += end - start;
                 }
             }
@@ -437,11 +476,12 @@ impl ColumnAccumulator for ViewColumn {
         allocator: &mut SlabAllocator,
     ) -> Result<ArrayRef, ArrowError> {
         self.generation += 1;
-        self.retained_positions.clear();
         let fresh = allocator.create_slab_buffer(self.capacity, false);
         let views = std::mem::replace(&mut self.views, fresh).into_buffer(len * size_of::<u128>());
         self.open_block_idx = None;
-        let buffers: Vec<Buffer> = std::mem::take(&mut self.buffers)
+        let buffers: Vec<Buffer> = self
+            .buffers
+            .take_entries()
             .into_iter()
             .map(DataBlock::into_buffer)
             .collect();
@@ -458,48 +498,15 @@ impl ColumnAccumulator for ViewColumn {
     }
 }
 
-/// Where `source`'s buffers already sit on `buffers` as one run, if they do:
-/// from where its first buffer first sits, every one of them must follow in
-/// order.
-///
-/// Comparing by address is sound because `buffers` holds a clone of every
-/// buffer it retains: those clones keep the allocations alive, so an address
-/// that still matches cannot have been freed and handed to a different buffer
-/// in the meantime.
-fn find_retained_run(
-    buffers: &[DataBlock],
-    retained_positions: &HashMap<BufferKey, u32>,
-    source: &[Buffer],
-) -> Option<u32> {
-    let base = *retained_positions.get(&BufferKey::of(&source[0]))?;
-    let start = base as usize;
-    let held = buffers.get(start..start + source.len())?;
-    held.iter()
-        .zip(source)
-        .all(|(held, incoming)| {
-            matches!(held, DataBlock::Retained(buffer) if BufferKey::of(buffer) == BufferKey::of(incoming))
-        })
-        .then_some(base)
-}
-
-/// The position of `source`'s buffers on `buffers`, retaining them there as
-/// one run unless they already are.
-fn retain_run(
-    buffers: &mut Vec<DataBlock>,
-    retained_positions: &mut HashMap<BufferKey, u32>,
-    source: &[Buffer],
-) -> u32 {
-    if let Some(base) = find_retained_run(buffers, retained_positions, source) {
-        return base;
-    }
-    let base = buffers.len() as u32;
-    for buffer in source {
-        retained_positions
-            .entry(BufferKey::of(buffer))
-            .or_insert(buffers.len() as u32);
-        buffers.push(DataBlock::Retained(buffer.clone()));
-    }
-    base
+/// How `source`'s views are renumbered onto `buffers`, retaining each of its
+/// buffers not listed yet.
+fn retain_source(buffers: &mut BufferList<DataBlock>, source: &[Buffer]) -> Rebase {
+    Rebase::from_positions(
+        source
+            .iter()
+            .map(|buffer| buffers.find_or_append(buffer))
+            .collect(),
+    )
 }
 
 /// Borrow view metadata through the concrete array type. `to_data` would clone

@@ -44,7 +44,7 @@ pub use builders::{
 };
 pub use int_bits::IntBits;
 pub use slab_column::SlabColumn;
-pub use view_buffers::{interleave, prune_view_buffers};
+pub use view_buffers::{interleave, prune_view_buffers, take_pruning_view_buffers};
 
 /// Collect the ascending positions of the set bits of `bits` into `out`,
 /// replacing its contents.

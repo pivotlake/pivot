@@ -657,8 +657,16 @@ mod tests {
         Buffer::from_slice_ref("a value longer than twelve bytes".as_bytes())
     }
 
-    /// Row 0 of every one of `batches`, gathered across them by encoded id.
-    fn gather_first_rows(batches: &[RecordBatch], allocator: &mut SlabAllocator) -> RecordBatch {
+    /// How far a test's encoded row id shifts the batch index.
+    const ROW_ID_SHIFT: u32 = 16;
+
+    /// The rows of `batches` at `ids` (`batch << ROW_ID_SHIFT | row`),
+    /// gathered across them.
+    fn gather_by_ids(
+        batches: &[RecordBatch],
+        ids: &[u32],
+        allocator: &mut SlabAllocator,
+    ) -> RecordBatch {
         let mut accumulator = BatchAccumulator::new(batches[0].schema(), allocator);
         let column = ChunkedColumn::new(
             batches
@@ -666,13 +674,95 @@ mod tests {
                 .map(|batch| batch.column(0).to_data())
                 .collect(),
         );
-        let shift = 16;
-        let ids: Vec<u32> = (0..batches.len() as u32)
-            .map(|batch| batch << shift)
-            .collect();
 
-        accumulator.append_from_batches(&[column], shift, EncodedRowIds::Narrow(&ids), allocator);
+        accumulator.append_from_batches(
+            &[column],
+            ROW_ID_SHIFT,
+            EncodedRowIds::Narrow(ids),
+            allocator,
+        );
         accumulator.take_batch(allocator).unwrap()
+    }
+
+    /// Row 0 of every one of `batches`, gathered across them by encoded id.
+    fn gather_first_rows(batches: &[RecordBatch], allocator: &mut SlabAllocator) -> RecordBatch {
+        let ids: Vec<u32> = (0..batches.len() as u32)
+            .map(|batch| batch << ROW_ID_SHIFT)
+            .collect();
+        gather_by_ids(batches, &ids, allocator)
+    }
+
+    const VALUE_IN_A: &str = "a value held in buffer A";
+    const VALUE_IN_B: &str = "a value held in buffer B";
+    const VALUE_IN_C: &str = "a value held in buffer C";
+
+    /// Two-row batches over three buffers A, B and C, whose buffer lists
+    /// overlap and name the shared buffers in either order, and the buffers.
+    fn make_overlapping_sources() -> (Vec<RecordBatch>, [Buffer; 3]) {
+        let [a, b, c] = [VALUE_IN_A, VALUE_IN_B, VALUE_IN_C]
+            .map(|value| Buffer::from_slice_ref(value.as_bytes()));
+        let sources = vec![
+            view_batch(
+                vec![a.clone(), b.clone()],
+                &[(0, VALUE_IN_A), (1, VALUE_IN_B)],
+            ),
+            view_batch(
+                vec![a.clone(), c.clone()],
+                &[(0, VALUE_IN_A), (1, VALUE_IN_C)],
+            ),
+            view_batch(
+                vec![a.clone(), c.clone()],
+                &[(1, VALUE_IN_C), (0, VALUE_IN_A)],
+            ),
+            view_batch(
+                vec![c.clone(), a.clone()],
+                &[(0, VALUE_IN_C), (1, VALUE_IN_A)],
+            ),
+        ];
+        (sources, [a, b, c])
+    }
+
+    #[test]
+    fn lists_each_buffer_once_across_overlapping_and_reordered_sources() {
+        init_test_free_pool(8);
+        let (sources, [a, b, c]) = make_overlapping_sources();
+        let mut allocator = SlabAllocator::new(false);
+        let mut accumulator = BatchAccumulator::new(sources[0].schema(), &mut allocator);
+
+        for source in &sources {
+            accumulator.append_batch_by_indices(source, &[0, 1], &mut allocator);
+        }
+        let emitted = accumulator.take_batch(&mut allocator).unwrap();
+
+        assert_eq!(
+            emitted,
+            concat_batches(&sources[0].schema(), &sources).unwrap()
+        );
+        assert_eq!(
+            data_buffer_pointers(&emitted, 0),
+            vec![a.as_ptr(), b.as_ptr(), c.as_ptr()]
+        );
+    }
+
+    #[test]
+    fn lists_each_buffer_once_across_overlapping_and_reordered_batches() {
+        init_test_free_pool(8);
+        let (sources, [a, b, c]) = make_overlapping_sources();
+        let ids: Vec<u32> = (0..sources.len() as u32)
+            .flat_map(|batch| [batch << ROW_ID_SHIFT, batch << ROW_ID_SHIFT | 1])
+            .collect();
+        let mut allocator = SlabAllocator::new(false);
+
+        let emitted = gather_by_ids(&sources, &ids, &mut allocator);
+
+        assert_eq!(
+            emitted,
+            concat_batches(&sources[0].schema(), &sources).unwrap()
+        );
+        assert_eq!(
+            data_buffer_pointers(&emitted, 0),
+            vec![a.as_ptr(), b.as_ptr(), c.as_ptr()]
+        );
     }
 
     /// Batches that all view one data buffer, gathered across batches twice
