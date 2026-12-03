@@ -370,6 +370,7 @@ pub(crate) mod tests {
                     fixed_len_byte_width: None,
                     data_pages_all_dictionary: false,
                     absent: false,
+                    pages: 0..0,
                 })
                 .collect(),
             statistics: Arc::default(),
@@ -377,6 +378,7 @@ pub(crate) mod tests {
             file_row_offset: 0,
             deleted_rows: None,
             file_row_group_idx: 0,
+            page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
     }
@@ -466,6 +468,7 @@ pub(crate) mod tests {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: all_dictionary,
             absent: false,
+            pages: 0..0,
         };
         Arc::new(ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             open_file: dispatch::io::OpenFile::Local(file),
@@ -476,6 +479,7 @@ pub(crate) mod tests {
             file_row_offset: 0,
             deleted_rows: None,
             file_row_group_idx: 0,
+            page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
     }

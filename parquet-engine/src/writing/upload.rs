@@ -207,6 +207,8 @@ struct PendingUpload {
     /// The footer metadata the writer produced for this file, used to record its
     /// row groups once the upload lands (no re-parsing the file we just wrote).
     metadata: crate::thrift::footer::FileMetaData,
+    /// The page locations the writer produced for this file, used with it.
+    page_locations: crate::types::page_locations::FilePageLocations,
 }
 
 pub(super) struct Upload {
@@ -254,6 +256,7 @@ impl Upload {
             pending.file.clone(),
             source,
             pending.metadata,
+            pending.page_locations,
             &crate::TableColumns::by_name(self.declared_columns.clone()),
         )
         .map_err(crate::op_err)?;
@@ -318,6 +321,7 @@ impl Unary<AssembledFile, RecordBatch> for Upload {
                 partition: encoded.partition,
                 sorted_by: encoded.sorted_by,
                 metadata: encoded.metadata,
+                page_locations: encoded.page_locations,
             },
         );
         Ok(())
