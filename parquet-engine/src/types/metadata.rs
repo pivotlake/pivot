@@ -15,7 +15,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
 use arrow_schema::{DataType, SchemaRef};
 use dispatch::Projection;
-use dispatch::io::OpenFile;
+use dispatch::io::{FileRange, OpenFile};
 use roaring::RoaringTreemap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -181,6 +181,14 @@ pub struct ColumnChunkMeta {
     ///
     /// [`ColumnResolution::ByFieldId`]: crate::ColumnResolution::ByFieldId
     pub absent: bool,
+    /// Where the chunk's offset index is in the file, for a file that has
+    /// one. The offset index lists where each data page of the chunk is and
+    /// which row it starts at (see
+    /// [`OffsetIndex`](crate::thrift::footer::OffsetIndex)).
+    ///
+    /// It is not read with the footer. Whoever needs the page locations
+    /// reads this range and parses it.
+    pub offset_index: Option<FileRange>,
 }
 
 impl ColumnChunkMeta {
@@ -200,6 +208,7 @@ impl ColumnChunkMeta {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: true,
+            offset_index: None,
         }
     }
 }
@@ -478,6 +487,7 @@ mod tests {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: false,
+            offset_index: None,
         }
     }
 

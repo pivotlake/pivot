@@ -370,6 +370,7 @@ pub(crate) mod tests {
                     fixed_len_byte_width: None,
                     data_pages_all_dictionary: false,
                     absent: false,
+                    offset_index: None,
                 })
                 .collect(),
             statistics: Arc::default(),
@@ -466,6 +467,7 @@ pub(crate) mod tests {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: all_dictionary,
             absent: false,
+            offset_index: None,
         };
         Arc::new(ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             open_file: dispatch::io::OpenFile::Local(file),

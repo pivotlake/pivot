@@ -18,8 +18,11 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{BUFFER_SIZE, Dispatch, values_input};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::basic::ColumnOrder;
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_variant_compute::{
     ShreddedSchemaBuilder, VariantArray, json_to_variant, shred_variant, unshred_variant,
@@ -1212,4 +1215,36 @@ fn a_date_column_writes_whichever_encoding_it_takes() {
         .values()
         .to_vec();
     assert_eq!(read, days);
+}
+
+/// arrow-rs, told to require the offset index, reads the last row of a column of
+/// several pages. It finds that row's page through the offset index the
+/// file carries.
+#[test]
+fn another_reader_finds_the_page_of_a_row_through_the_offset_index() {
+    let row_count = 40_000;
+    let texts: Vec<String> = (0..row_count).map(|row| format!("{row:0>100}")).collect();
+    let column: ArrayRef = Arc::new(StringArray::from(texts));
+
+    let files = write(vec![ColumnsItem(vec![("text", column)])], row_count);
+
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let file = bytes::Bytes::copy_from_slice(&files[0]);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    let page_count = reader.metadata().offset_index().unwrap()[0][0]
+        .page_locations()
+        .len();
+    let last_row = RowSelection::from(vec![
+        RowSelector::skip(row_count - 1),
+        RowSelector::select(1),
+    ]);
+    let batches: Vec<RecordBatch> = reader
+        .with_row_selection(last_row)
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let last_text = arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap();
+    assert!(page_count > 1);
+    assert_eq!(last_text, format!("{:0>100}", row_count - 1));
 }

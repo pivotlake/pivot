@@ -279,6 +279,34 @@ thrift_struct!(
     pub struct ColumnChunk {
         2: required i64 file_offset;
         3: optional ColumnMetaData meta_data;
+        /// Where the chunk's [`OffsetIndex`] starts in the file.
+        4: optional i64 offset_index_offset;
+        /// How many bytes the chunk's [`OffsetIndex`] is.
+        5: optional i32 offset_index_length;
+    }
+);
+
+thrift_struct!(
+    /// Where one data page of a column chunk is, and which row it starts at.
+    pub struct PageLocation {
+        /// The offset in the file of the page's header.
+        1: required i64 offset;
+        /// The page's size in the file: its header and its compressed body.
+        2: required i32 compressed_page_size;
+        /// The page's first row, counted from the first row of its row group.
+        3: required i64 first_row_index;
+    }
+);
+
+thrift_struct!(
+    /// A column chunk's offset index: the location of each of its data
+    /// pages, in file order. It does not list the dictionary page.
+    ///
+    /// A file keeps its offset indexes after its last row group and before
+    /// its footer. With one, a reader can fetch only the pages that hold
+    /// the rows it wants.
+    pub struct OffsetIndex {
+        1: required list<PageLocation> page_locations;
     }
 );
 

@@ -22,6 +22,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use dispatch::DataFlowDispatcher;
+use dispatch::io::FileRange;
 use object_storage::DataFile;
 use planner::catalog::Column;
 use planner::types::Type;
@@ -313,6 +314,13 @@ pub(crate) fn row_groups_from_metadata(
             .into_iter()
             .enumerate()
             .map(|(j, cc)| {
+                // A footer that records only one of the two, or an empty
+                // range, has no usable offset index.
+                let offset_index = cc
+                    .offset_index_offset
+                    .zip(cc.offset_index_length)
+                    .filter(|&(offset, length)| offset > 0 && length > 0)
+                    .map(|(offset, length)| FileRange::new(offset as usize, length as usize));
                 let meta = cc.meta_data.expect("missing column metadata");
                 let physical_type = meta.physical_type;
                 leaf_physical_types[j] = physical_type;
@@ -330,6 +338,7 @@ pub(crate) fn row_groups_from_metadata(
                     fixed_len_byte_width: leaf_infos[j].type_length,
                     data_pages_all_dictionary,
                     absent: false,
+                    offset_index,
                 }
             })
             .collect();
@@ -1236,6 +1245,27 @@ mod tests {
                 .value(0),
             &[2]
         );
+    }
+
+    #[test]
+    fn a_column_chunk_records_where_its_offset_index_is() {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let (dir, table) = write_parquet(&batch, EnabledStatistics::Chunk);
+
+        let chunk = &table.row_groups()[0].columns[0];
+        let offset_index = chunk.offset_index.unwrap();
+
+        let file = std::fs::read(dir.path().join("data.parquet")).unwrap();
+        let bytes = &file[offset_index.offset..offset_index.offset + offset_index.len];
+        let page_locations = crate::thrift::footer::OffsetIndex::read_thrift(
+            &mut ThriftSliceInputProtocol::new(bytes),
+        )
+        .unwrap()
+        .page_locations;
+        assert_eq!(page_locations.len(), 1);
+        assert_eq!(page_locations[0].offset, chunk.data_page_offset);
+        assert_eq!(page_locations[0].first_row_index, 0);
     }
 
     #[test]

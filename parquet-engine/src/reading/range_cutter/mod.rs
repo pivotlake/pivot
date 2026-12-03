@@ -263,6 +263,7 @@ mod tests {
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: true,
                 absent: false,
+                offset_index: None,
             }],
             statistics: Arc::default(),
             num_rows,
