@@ -22,11 +22,12 @@ pub mod builders;
 mod int_bits;
 mod slab_column;
 pub mod variant;
+mod view_buffers;
 
 use std::sync::Arc;
 
 use arrow::array::ArrayData;
-use arrow::compute::kernels::interleave::interleave;
+use arrow::compute::kernels::interleave::interleave as arrow_interleave;
 use arrow::compute::take as arrow_take;
 use arrow_array::cast::AsArray;
 use arrow_array::{
@@ -43,6 +44,7 @@ pub use builders::{
 };
 pub use int_bits::IntBits;
 pub use slab_column::SlabColumn;
+pub use view_buffers::{interleave, prune_view_buffers, take_pruning_view_buffers};
 
 /// Collect the ascending positions of the set bits of `bits` into `out`,
 /// replacing its contents.
@@ -540,7 +542,7 @@ fn interleave_via_arrow(
         .iter()
         .map(|&(chunk, row)| (chunk as usize, row as usize))
         .collect();
-    interleave(chunks, &indices)
+    arrow_interleave(chunks, &indices)
 }
 
 #[cfg(test)]
@@ -738,7 +740,7 @@ mod tests {
         let taken = take_chunked(&mut allocator, &chunks, &mapping).unwrap();
 
         let sources: Vec<&dyn Array> = chunks.iter().map(|chunk| chunk.as_ref()).collect();
-        let expected = interleave(&sources, &[(1, 0), (0, 1), (0, 0)]).unwrap();
+        let expected = arrow_interleave(&sources, &[(1, 0), (0, 1), (0, 0)]).unwrap();
         assert_eq!(&taken, &expected);
         let source_buffers: Vec<*const u8> = chunks
             .iter()
