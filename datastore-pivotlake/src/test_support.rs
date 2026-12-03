@@ -31,7 +31,7 @@ use crate::iceberg::directory_metadata_store::{
     parse_metadata_file_version,
 };
 use crate::table::TableFile;
-use crate::table_format::{CompactionFile, PartitionHandle};
+use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat, Vacuumer};
 
 /// The files of one partition, beside the partition, each as the record
@@ -131,16 +131,16 @@ impl TableCommitQueue {
 }
 
 impl CatalogTable {
-    /// Hold an exclusive commit turn while `action` arranges concurrent
-    /// writers. Called from outside a runtime: the turn is waited for, and
-    /// runs, on a runtime of its own.
-    pub fn with_commit_turn<T>(&self, action: impl FnOnce() -> T) -> T {
+    /// Hold the table's commit lock while `action` arranges concurrent
+    /// writers. Called from outside a runtime: the lock is waited for, and
+    /// its turn runs, on a runtime of its own.
+    pub fn with_commit_lock<T>(&self, action: impl FnOnce() -> T) -> T {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .build()
             .unwrap();
         let queue = self.commit_queue();
-        let _turn = runtime.block_on(queue.acquire_turn()).unwrap();
+        let _lock = runtime.block_on(queue.lock()).unwrap();
         action()
     }
 
@@ -304,9 +304,10 @@ impl CatalogTable {
             return iceberg_tables::block_on(self.commit_files(&[], added, data_change));
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
-        let removed: Vec<(PartitionHandle, ObjectPath)> = removed_partitions
+        let removed: Vec<RemovedFile> = removed_partitions
             .into_iter()
             .zip(removed.iter().cloned())
+            .map(|(partition, path)| RemovedFile { partition, path })
             .collect();
         iceberg_tables::block_on(self.commit_files(&removed, added, data_change))
     }

@@ -80,8 +80,7 @@ use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
     CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition, borrow_removed_files,
-    run_on_blocking_pool,
+    SnapshotExpiry, Table, TableFactory, TablePartition, run_on_blocking_pool,
 };
 use crate::{Error, Result};
 
@@ -430,7 +429,7 @@ impl DeltaTable {
     /// that stay. Blocking log I/O.
     fn commit_file_changes(
         &self,
-        removed: &[RemovedFile<'_>],
+        removed: &[RemovedFile],
         added: &[TableFile],
         data_change: bool,
     ) -> Result<CommitOutcome> {
@@ -438,7 +437,7 @@ impl DeltaTable {
         let mut removed_entries: Vec<FileEntry> = Vec::with_capacity(removed.len());
         for file in removed {
             let partition: &DeltaPartition = file.partition.read_as();
-            match self.files.find_in_partition(partition, file.path) {
+            match self.files.find_in_partition(partition, &file.path) {
                 Some(held) => removed_entries.push(held.entry.clone()),
                 None => return Ok(CommitOutcome::MissingFile(file.path.clone())),
             }
@@ -463,7 +462,7 @@ impl DeltaTable {
         };
         let mut files = self.files.clone();
         for file in removed {
-            files.remove(file.path);
+            files.remove(&file.path);
         }
         for record in added_records {
             files.insert(record);
@@ -516,7 +515,7 @@ impl DeltaTable {
     /// worth of retirements.
     fn tombstones_after(
         &self,
-        removed: &[RemovedFile<'_>],
+        removed: &[RemovedFile],
         retired_at_ms: u64,
     ) -> Arc<HashMap<ObjectPath, u64>> {
         if removed.is_empty() {
@@ -778,14 +777,11 @@ impl Table for DeltaTable {
     /// through blocking calls ([`DeltaTable::commit_file_changes`]).
     async fn commit(
         self: Arc<Self>,
-        removed: Vec<(PartitionHandle, ObjectPath)>,
+        removed: Vec<RemovedFile>,
         added: Vec<TableFile>,
         data_change: bool,
     ) -> Result<CommitOutcome> {
-        run_on_blocking_pool(move || {
-            self.commit_file_changes(&borrow_removed_files(&removed), &added, data_change)
-        })
-        .await
+        run_on_blocking_pool(move || self.commit_file_changes(&removed, &added, data_change)).await
     }
 
     /// The table's `delta.deletedFileRetentionDuration`, or the datastore's

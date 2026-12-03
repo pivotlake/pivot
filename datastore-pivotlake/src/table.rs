@@ -9,7 +9,8 @@ use crate::Error;
 use crate::commit_queue::{FileChanges, TableCommitQueue, share_result};
 use crate::file_entry::{FileEntry, PartitionValues};
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, Table, run_on_blocking_pool,
+    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
+    run_on_blocking_pool,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -202,7 +203,7 @@ impl CatalogTable {
     /// deadlock driving a dataflow from inside one).
     pub(crate) async fn commit_files(
         &mut self,
-        removed: &[(PartitionHandle, ObjectPath)],
+        removed: &[RemovedFile],
         added: Vec<TableFile>,
         data_change: bool,
     ) -> crate::Result<()> {
@@ -257,7 +258,7 @@ impl CatalogTable {
     /// Attempt one commit, refreshing on a version conflict before returning false.
     async fn try_commit_files(
         &mut self,
-        removed: &[(PartitionHandle, ObjectPath)],
+        removed: &[RemovedFile],
         added: &[TableFile],
         data_change: bool,
     ) -> crate::Result<bool> {
@@ -308,7 +309,7 @@ impl CatalogTable {
     }
 
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the exclusive commit turn the caller holds. When that committed a version, this
+    /// the commit lock the caller holds. When that committed a version, this
     /// copy advances to it and what the expiry dropped is handed back, for
     /// the caller to [delete the objects of](Self::delete_snapshot_objects)
     /// once it has released the lock.

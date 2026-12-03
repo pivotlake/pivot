@@ -391,7 +391,7 @@ pub(crate) trait Table: Send + Sync {
     /// whatever of the commit blocks runs on the blocking pool.
     async fn commit(
         self: Arc<Self>,
-        removed: Vec<(PartitionHandle, ObjectPath)>,
+        removed: Vec<RemovedFile>,
         added: Vec<TableFile>,
         data_change: bool,
     ) -> Result<CommitOutcome>;
@@ -399,7 +399,7 @@ pub(crate) trait Table: Send + Sync {
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;
     /// Expire the snapshots the table's retention allows as of `now_ms`, under
-    /// the table's exclusive commit turn, and hand back the version that wrote with
+    /// the table's commit lock, and hand back the version that wrote with
     /// what it expired. `None` means nothing had expired, which is learned
     /// from the metadata the version holds, with nothing read. A race with
     /// another writer is retried inside. It lists nothing and deletes
@@ -411,7 +411,7 @@ pub(crate) trait Table: Send + Sync {
     /// in this version, the one their expiry committed, logging
     /// what it could not delete: it fails nothing. It reads manifests and
     /// deletes objects, which no writer should wait for, so a caller runs
-    /// it once it has released the table's exclusive commit turn.
+    /// it once it has released the table's commit lock.
     fn delete_snapshot_objects(&self, storage: &TableStorage, expired: &ExpiredSnapshots);
     /// Delete, through `storage`, what this version retired longer ago than
     /// the retention window as of `now_ms` that is not a snapshot's to
@@ -435,23 +435,13 @@ pub(crate) async fn run_on_blocking_pool<T: Send + 'static>(
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
 }
 
-/// The files `removed` names, each borrowed with its partition.
-pub(crate) fn borrow_removed_files(
-    removed: &[(PartitionHandle, ObjectPath)],
-) -> Vec<RemovedFile<'_>> {
-    removed
-        .iter()
-        .map(|(partition, path)| RemovedFile { partition, path })
-        .collect()
-}
-
 /// A file a commit removes, and the partition it sits in. The partition is
 /// named, so a format that holds its files a partition at a time finds the
 /// file without looking through the others.
-#[derive(Clone, Copy)]
-pub(crate) struct RemovedFile<'a> {
-    pub partition: &'a PartitionHandle,
-    pub path: &'a ObjectPath,
+#[derive(Clone)]
+pub(crate) struct RemovedFile {
+    pub partition: PartitionHandle,
+    pub path: ObjectPath,
 }
 
 /// A snapshot expiry a table committed.

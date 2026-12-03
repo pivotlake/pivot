@@ -804,11 +804,15 @@ impl PivotlakeDatastore {
     pub(crate) fn commit_to_table(
         self: &Arc<Self>,
         id: Uuid,
-        removed: &[RemovedFile<'_>],
+        removed: Vec<RemovedFile>,
         added: Vec<TableFile>,
         data_change: bool,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let changes = commit_queue::FileChanges::new(removed, added, data_change);
+        let changes = commit_queue::FileChanges {
+            removed,
+            added,
+            data_change,
+        };
         let datastore = Arc::clone(self);
         async move {
             let queue = datastore
@@ -1349,7 +1353,7 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
             })
             .collect();
         let committed = datastore
-            .commit_to_table(self.table_id, &[], files, true)
+            .commit_to_table(self.table_id, Vec::new(), files, true)
             .await;
         if let Err(error) = &committed
             && !error.may_have_committed()

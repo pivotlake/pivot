@@ -55,8 +55,8 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, SnapshotExpiry,
-    Table, TableFactory, TablePartition, downcast_partition, run_on_blocking_pool,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
+    SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition, run_on_blocking_pool,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -525,7 +525,7 @@ impl Table for IcebergTable {
     /// its store calls each on the blocking pool for as long as it takes.
     async fn commit(
         self: Arc<Self>,
-        removed: Vec<(PartitionHandle, ObjectPath)>,
+        removed: Vec<RemovedFile>,
         added: Vec<TableFile>,
         _data_change: bool,
     ) -> crate::Result<CommitOutcome> {
@@ -542,9 +542,12 @@ impl Table for IcebergTable {
             run_on_blocking_pool(move || {
                 let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
                     .iter()
-                    .map(|(partition, path)| {
-                        let IcebergPartition(partition) = partition.read_as();
-                        iceberg_tables::commit::RemovedFile { partition, path }
+                    .map(|file| {
+                        let IcebergPartition(partition) = file.partition.read_as();
+                        iceberg_tables::commit::RemovedFile {
+                            partition,
+                            path: &file.path,
+                        }
                     })
                     .collect();
                 held.table.find_removed_entries(&removed)
