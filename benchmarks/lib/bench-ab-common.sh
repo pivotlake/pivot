@@ -201,20 +201,50 @@ restore_cache() {
 # a tree that never contained that commit, and cargo links new sources
 # against a stale dependency rlib. save_cache records the tree its artifacts
 # were built from; touching everything that changed since makes exactly those
-# files newer than every artifact. A tarball carrying no record (or one from
-# an unrelated history) gets every tracked file touched, trusting none of the
-# restored workspace units against these sources.
+# files newer than every artifact. A submodule checked out at another commit
+# than the one the tarball was built from is a single path in that comparison,
+# while make judges the objects it keeps for the submodule in the restored
+# build directory source file by source file, so every file the submodule
+# tracks is touched. A tarball carrying no record (or one from an unrelated
+# history) gets every tracked file touched, submodules included, trusting
+# none of the restored workspace units against these sources.
 refresh_sources_changed_since_build() {
     local dest="$1"
-    local repo_root built_tree
+    local repo_root built_tree submodule_path
     repo_root="$(git -C "$dest" rev-parse --show-toplevel 2>/dev/null)" || return 0
     built_tree="$(cat "$dest/.ab-built-from" 2>/dev/null || true)"
     if [[ -n "$built_tree" ]] && git -C "$repo_root" cat-file -e "$built_tree" 2>/dev/null; then
         git -C "$repo_root" diff --name-only -z "$built_tree" HEAD \
             | (cd "$repo_root" && xargs -0 -r touch -c --)
+        while IFS= read -r -d '' submodule_path; do
+            touch_tracked_files "$repo_root/$submodule_path"
+        done < <(list_submodules_moved_since "$repo_root" "$built_tree")
     else
-        git -C "$repo_root" ls-files -z | (cd "$repo_root" && xargs -0 -r touch -c --)
+        touch_tracked_files "$repo_root"
     fi
+}
+
+# Touches every file a checkout tracks, those of its submodules included.
+touch_tracked_files() {
+    local checkout="$1"
+    git -C "$checkout" ls-files -z --recurse-submodules \
+        | (cd "$checkout" && xargs -0 -r touch -c --)
+}
+
+# Prints, NUL-terminated, the path of every submodule that HEAD records at
+# another commit than the given tree does, or that the tree did not have.
+# A raw diff record is the entry's mode in each tree, its object id in each
+# and a status, followed by the path; a submodule is the entry whose mode in
+# HEAD is 160000.
+list_submodules_moved_since() {
+    local repo_root="$1" built_tree="$2"
+    local change changed_path mode_in_head
+    while IFS= read -r -d '' change && IFS= read -r -d '' changed_path; do
+        read -r _ mode_in_head _ <<<"$change"
+        if [[ "$mode_in_head" == 160000 ]]; then
+            printf '%s\0' "$changed_path"
+        fi
+    done < <(git -C "$repo_root" diff --raw -z --no-renames "$built_tree" HEAD)
 }
 
 # Restoring into ~/.cargo must never touch bin/ (the AMI's toolchain), so the
