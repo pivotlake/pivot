@@ -3056,6 +3056,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "catalog",
+ "crc32fast",
  "dispatch",
  "futures",
  "hashbrown 0.17.1",

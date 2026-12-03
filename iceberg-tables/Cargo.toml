@@ -25,6 +25,8 @@ tracing = { workspace = true }
 # ambient runtime or on one of this crate's own.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 roaring = { workspace = true }
+# Checking a deletion vector blob read straight into a scan.
+crc32fast = { workspace = true }
 # A decimal bound stays exact when a table's description renders it as a
 # JSON number.
 serde_json = { workspace = true, features = ["raw_value"] }

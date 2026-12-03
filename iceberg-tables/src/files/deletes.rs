@@ -19,7 +19,6 @@ use arrow_array::types::Int64Type;
 use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray};
 use dispatch::io::FileRange;
 use dispatch::{DataFlowDispatcher, Projection};
-use iceberg::delete_vector::DeleteVector;
 use iceberg::spec::{
     DataContentType, DataFileFormat, Datum, FormatVersion, Manifest, ManifestFile, PrimitiveLiteral,
 };
@@ -32,6 +31,7 @@ use planner::catalog::Column;
 use planner::types::Type;
 use roaring::RoaringTreemap;
 
+use crate::files::deletion_vector::read_deletion_vector;
 use crate::files::manifest_parts::read_sequence_number;
 use crate::metadata::layout::TableLocation;
 use crate::{Error, Result};
@@ -220,12 +220,7 @@ fn locate_deletion_vector(
             file: data_file.clone(),
             message,
         };
-        let positions = DeleteVector::deserialize(blob)
-            .map_err(|source| invalid(source.to_string()))?
-            .into_treemap();
-        deleted
-            .add_treemap(&positions)
-            .map_err(|error| invalid(error.to_string()))?;
+        read_deletion_vector(blob, deleted).map_err(invalid)?;
         Ok(())
     });
     Ok(DeleteSource::Blob {

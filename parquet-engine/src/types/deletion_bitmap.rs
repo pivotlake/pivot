@@ -164,15 +164,21 @@ impl DeletionBitmapBuilder {
 
     /// Mark every position of `positions` deleted.
     pub fn add_treemap(&self, positions: &RoaringTreemap) -> Result<(), PositionOutsideFile> {
-        if let Some(last) = positions.max().filter(|&last| last >= self.row_count) {
-            return Err(PositionOutsideFile {
-                position: last as i128,
-                row_count: self.row_count,
-            });
-        }
+        self.add_ascending_positions(positions.iter())
+    }
+
+    /// Mark the positions `positions` yields deleted, in any order; ascending
+    /// ones share their words' updates.
+    pub fn add_ascending_positions(
+        &self,
+        positions: impl IntoIterator<Item = u64>,
+    ) -> Result<(), PositionOutsideFile> {
         let mut word_index = usize::MAX;
         let mut bits = 0u64;
         for position in positions {
+            if position >= self.row_count {
+                return Err(self.outside(position));
+            }
             let index = (position / WORD_BITS) as usize;
             if index != word_index {
                 self.set_bits(word_index, bits);
@@ -182,6 +188,47 @@ impl DeletionBitmapBuilder {
             bits |= 1 << (position % WORD_BITS);
         }
         self.set_bits(word_index, bits);
+        Ok(())
+    }
+
+    /// Mark the positions of `positions` deleted.
+    pub fn add_range(&self, positions: Range<u64>) -> Result<(), PositionOutsideFile> {
+        if positions.end > self.row_count {
+            return Err(self.outside(positions.end - 1));
+        }
+        let mut position = positions.start;
+        while position < positions.end {
+            let in_word = position % WORD_BITS;
+            let run = (WORD_BITS - in_word).min(positions.end - position);
+            let bits = if run == WORD_BITS {
+                u64::MAX
+            } else {
+                ((1u64 << run) - 1) << in_word
+            };
+            self.set_bits((position / WORD_BITS) as usize, bits);
+            position += run;
+        }
+        Ok(())
+    }
+
+    /// Mark deleted the positions whose bits are set in `words`, 64-bit
+    /// little-endian words of which the first holds positions
+    /// `64 * first_word` on.
+    pub fn add_words(&self, first_word: usize, words: &[u8]) -> Result<(), PositionOutsideFile> {
+        let (words, rest) = words.as_chunks::<8>();
+        assert!(rest.is_empty(), "whole words");
+        for (offset, word) in words.iter().enumerate() {
+            let index = first_word + offset;
+            let bits = u64::from_le_bytes(*word);
+            if bits == 0 {
+                continue;
+            }
+            let last = index as u64 * WORD_BITS + (WORD_BITS - 1 - bits.leading_zeros() as u64);
+            if last >= self.row_count {
+                return Err(self.outside(last));
+            }
+            self.set_bits(index, bits);
+        }
         Ok(())
     }
 
@@ -211,6 +258,13 @@ impl DeletionBitmapBuilder {
                 .iter()
                 .map(|word| word.load(Ordering::Relaxed))
                 .collect(),
+        }
+    }
+
+    fn outside(&self, position: u64) -> PositionOutsideFile {
+        PositionOutsideFile {
+            position: position as i128,
+            row_count: self.row_count,
         }
     }
 
@@ -302,5 +356,39 @@ mod tests {
         assert_eq!(negative.position, -1);
         assert_eq!(in_treemap.position, 12);
         assert_eq!(in_bitmap.position, 11);
+    }
+
+    #[test]
+    fn a_builder_takes_ranges_and_words() {
+        let builder = DeletionBitmapBuilder::new(300);
+        let words: Vec<u8> = [0b1001u64, 1 << 63]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        builder.add_range(60..70).unwrap();
+        builder.add_words(2, &words).unwrap();
+        builder.add_ascending_positions([250, 299]).unwrap();
+
+        let deleted: Vec<u64> = builder.finish().deleted_positions_in(0..300).collect();
+        let mut expected: Vec<u64> = (60..70).collect();
+        expected.extend([128, 131, 255, 250, 299]);
+        expected.sort();
+        assert_eq!(deleted, expected);
+    }
+
+    #[test]
+    fn a_builder_refuses_ranges_and_words_outside_the_file() {
+        let builder = DeletionBitmapBuilder::new(100);
+
+        let range = builder.add_range(90..101).unwrap_err();
+        let word = builder
+            .add_words(1, &(1u64 << 40).to_le_bytes())
+            .unwrap_err();
+        let in_last_word = builder.add_ascending_positions([100]).unwrap_err();
+
+        assert_eq!(range.position, 100);
+        assert_eq!(word.position, 104);
+        assert_eq!(in_last_word.position, 100);
     }
 }
