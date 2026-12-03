@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-mod async_store;
 mod aws_credentials;
 pub mod file_injector;
 mod file_slice_injector;
@@ -37,7 +36,6 @@ mod refreshed_credentials;
 mod s3;
 #[cfg(feature = "test-support")]
 pub mod test_support;
-pub use async_store::AsyncObjectStore;
 pub use aws_credentials::AwsCredentialChain;
 pub use gcs::{GcsStore, GcsToken};
 pub use instance_bandwidth::{
@@ -76,10 +74,6 @@ pub enum StoreError {
     /// it, so it surfaces only once those retries are exhausted.
     #[error("object `{key}` was changed by another writer")]
     VersionConflict { key: String },
-    /// A store call run on the blocking pool panicked. Whether the call
-    /// reached the store is unknown.
-    #[error("a store call panicked: {0}")]
-    CallPanicked(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
