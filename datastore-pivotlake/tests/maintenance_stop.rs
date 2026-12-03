@@ -29,8 +29,9 @@ fn compact_after_stop_fails_as_the_compacter_stopped() {
     assert!(error.contains("compaction actor stopped"), "{error}");
 }
 
-/// The first `COMPACT` spawns the compaction actor, so the second finds its
-/// handle and is answered by an actor that was only told to stop.
+/// The compaction actor has been running since the catalog started, on the
+/// database's own runtime, so the second `COMPACT` is sent to an actor that
+/// was only told to stop and may be returning as the command arrives.
 #[test]
 fn compact_after_a_requested_stop_fails_as_the_compacter_stopped() {
     let mut db = Database::new();

@@ -473,7 +473,14 @@ impl CompacterHandle {
                 result,
             })
             .map_err(|_| Error::CompacterStopped)?;
-        answer.await.map_err(|_| Error::CompacterStopped)?
+        // A command that reaches the channel as the actor returns is neither
+        // answered nor dropped while a handle to the actor lives, so the
+        // channel closing is what tells its caller the actor stopped.
+        tokio::select! {
+            biased;
+            answered = answer => answered.map_err(|_| Error::CompacterStopped)?,
+            _ = self.commands.closed() => Err(Error::CompacterStopped),
+        }
     }
 }
 
@@ -495,8 +502,8 @@ impl CompacterActor {
     /// Returns once the stop signal is raised. A round in flight then starts
     /// no further merge, waits for the ones it has running and ends with
     /// [`Error::CompacterStopped`], which is what its command answers; a
-    /// command still queued is dropped unanswered, which its caller reads as
-    /// the same error.
+    /// command still queued, or sent as the actor returns, goes unanswered,
+    /// which its caller reads as the same error.
     pub async fn run(mut self) {
         let mut tick = self.poll_interval.map(|d| {
             let mut t = tokio::time::interval(d);
