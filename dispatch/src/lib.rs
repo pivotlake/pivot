@@ -110,7 +110,8 @@ pub use numa::{Topology, default_worker_count, dominant_node};
 pub use operations::channels::{MpscSender, Sender};
 pub use operations::nullary::Result as NullaryResult;
 pub use operations::unary::filter::{
-    RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
+    LIVE_ROWS_FIELD_NAME, RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
+    schema_with_live_rows, with_live_rows,
 };
 pub use operations::{
     Built, BuiltNullary, BuiltUnary, JoinBuildFilter, JoinKind, JoinResidualFn, JoinResidualSpec,

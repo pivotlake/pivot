@@ -307,6 +307,35 @@ impl PlanNode {
         slots: &mut RuntimeFilterSlots,
         plan_node_id: usize,
     ) -> Result<RecordBatchOperatorSpec, Error> {
+        self.compile_feeding(dispatcher, transaction, slots, plan_node_id, false)
+    }
+
+    /// Whether this node is a filter none of whose conditions can fail.
+    ///
+    /// A scan right below such a filter feeds it its batches directly, rows a
+    /// table format deleted included, for the filter to drop with its own.
+    /// Under a condition that can fail they are dropped first: a condition
+    /// failing on a value only a deleted row holds would fail a query that
+    /// reads no such row.
+    fn is_infallible_filter(&self) -> bool {
+        match &self.operator {
+            crate::Operator::Filter(filter) => {
+                filter.conditions.iter().all(Expression::never_fails)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`PlanNode::compile`], for a node whose parent is a filter none of
+    /// whose conditions can fail when `feeds_infallible_filter` is set.
+    fn compile_feeding(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        transaction: &dyn CatalogTransaction,
+        slots: &mut RuntimeFilterSlots,
+        plan_node_id: usize,
+        feeds_infallible_filter: bool,
+    ) -> Result<RecordBatchOperatorSpec, Error> {
         // What this node creates from a dispatcher (a source, a statement
         // that runs as one operator) is created for this node. Only live
         // stats read an operator's plan node, so a query without them
@@ -353,14 +382,19 @@ impl PlanNode {
         let mut inputs = Vec::with_capacity(self.inputs.len());
         let mut input_plan_node_id = plan_node_id + 1;
         for input in &self.inputs {
-            let compiled_input =
-                input.compile(dispatcher, transaction, slots, input_plan_node_id)?;
+            let compiled_input = input.compile_feeding(
+                dispatcher,
+                transaction,
+                slots,
+                input_plan_node_id,
+                self.is_infallible_filter(),
+            )?;
             inputs.push(compiled_input.for_plan_node(Some(plan_node_id)));
             input_plan_node_id += input.count_nodes();
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, feeds_infallible_filter),
             crate::Operator::Values(o) => o.compile(dispatcher),
             crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),

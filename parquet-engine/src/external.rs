@@ -17,7 +17,7 @@ use planner::expression::Expression;
 use planner::types::{Type, type_from_physical};
 
 use crate::{
-    ParquetTable, PushedPredicate, is_variant_field, materialize,
+    DeletedRowDelivery, ParquetTable, PushedPredicate, is_variant_field, materialize,
     table_input_with_filter_and_eq_predicates,
 };
 use object_storage::{
@@ -124,6 +124,7 @@ impl BoundTable for ExternalParquetTable {
             crate::row_group_filter_from(dynamic_filters),
             None,
             Arc::new(equality_predicates),
+            DeletedRowDelivery::Dropped,
         ))
     }
 
