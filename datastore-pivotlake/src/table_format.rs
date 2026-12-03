@@ -425,8 +425,8 @@ pub(crate) trait Table: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Run `step`, blocking work of a commit, on the blocking pool. A panic of
-/// the step is this future's.
+/// Run `step`, work that blocks its thread, on the blocking pool, and hand
+/// back what it returns. A panic of the step is this future's.
 pub(crate) async fn run_on_blocking_pool<T: Send + 'static>(
     step: impl FnOnce() -> T + Send + 'static,
 ) -> T {

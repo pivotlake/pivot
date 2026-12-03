@@ -49,6 +49,7 @@ use planner::catalog::SchemaQualifiedTableName;
 use uuid::Uuid;
 
 use crate::maintenance::StopSignal;
+use crate::table_format::run_on_blocking_pool;
 
 use crate::{CatalogTable, Error, PivotlakeDatastore, Result};
 
@@ -220,14 +221,4 @@ impl Vacuumer {
         })
         .await
     }
-}
-
-/// Run `step`, blocking store I/O of a round, on the blocking pool. A panic
-/// of the step is this future's.
-async fn run_on_blocking_pool<T: Send + 'static>(
-    step: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(step)
-        .await
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
 }
