@@ -263,12 +263,14 @@ mod tests {
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: true,
                 absent: false,
+                pages: 0..0,
             }],
             statistics: Arc::default(),
             num_rows,
             file_row_offset: 0,
             deleted_rows: None,
             file_row_group_idx: 0,
+            page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
     }

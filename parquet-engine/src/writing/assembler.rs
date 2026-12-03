@@ -16,10 +16,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::thrift::footer::{
-    ColumnChunk, ColumnMetaData, ColumnOrder, FileMetaData, LogicalType, RowGroup, SchemaElement,
+    ColumnChunk, ColumnMetaData, ColumnOrder, FileMetaData, LogicalType, OffsetIndex, PageLocation,
+    RowGroup, SchemaElement,
 };
 use crate::thrift::general::Encoding;
 use crate::thrift::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
+use crate::types::page_locations::FilePageLocations;
 use arrow_schema::{DataType, FieldRef, SchemaRef};
 use dispatch::{DefaultUnaryFactory, Sender, Unary, UnaryResult};
 
@@ -137,10 +139,11 @@ impl Unary<EncodedLeafChunk, AssembledFile> for FileAssembler {
             context.file_info.max_file_size,
             allocator,
         )?;
-        for (bytes, metadata) in files {
+        for (bytes, metadata, page_locations) in files {
             sender.send(AssembledFile {
                 bytes,
                 metadata,
+                page_locations,
                 partition: context.file_info.partition.clone(),
                 sorted_by: context.file_info.sorted_by.clone(),
             })?;
@@ -149,12 +152,21 @@ impl Unary<EncodedLeafChunk, AssembledFile> for FileAssembler {
     }
 }
 
-/// Encoded bytes and footer column metadata for one row group. Column offsets
-/// are relative to the row group until `build_file` rebases them.
+/// One column chunk as written into a row group's bytes.
+struct AssembledColumnChunk {
+    /// The chunk's footer metadata.
+    chunk: ColumnChunk,
+    /// The location of each of the chunk's data pages, for its offset index.
+    page_locations: Vec<PageLocation>,
+}
+
+/// Encoded bytes and footer column metadata for one row group. Column and
+/// page offsets are relative to the row group until `build_file` rebases
+/// them.
 struct AssembledRowGroup {
     row_group_id: RowGroupId,
     bytes: FileBytes,
-    columns: Vec<ColumnChunk>,
+    columns: Vec<AssembledColumnChunk>,
 }
 
 impl AssembledRowGroup {
@@ -186,7 +198,7 @@ fn build_files(
     groups: Vec<AssembledRowGroup>,
     target_size: Option<usize>,
     allocator: &mut SlabAllocator,
-) -> WriteResult<Vec<(FileBytes, FileMetaData)>> {
+) -> WriteResult<Vec<(FileBytes, FileMetaData, FilePageLocations)>> {
     let ranges = match target_size {
         Some(target_size) if !groups.is_empty() => {
             let weights = groups
@@ -290,19 +302,23 @@ fn linear_partitions(weights: &[usize], parts: usize) -> Vec<Range<usize>> {
 }
 
 /// Stitch several assembled row groups into one Parquet file, rebasing each row
-/// group's column offsets to its position in the file. Returns the bytes and the
-/// footer metadata just written into them, so a consumer that needs the file's
-/// row-group metadata can take it directly instead of parsing the footer back.
+/// group's column offsets to its position in the file. Returns the bytes, and
+/// the footer metadata and page locations just written into them, so a consumer
+/// that needs the file's row-group metadata can take it directly instead of
+/// parsing the footer and the offset indexes back.
 /// The magic and footer are carved from `allocator`.
 fn build_file(
     schema: &SchemaRef,
     groups: Vec<AssembledRowGroup>,
     allocator: &mut SlabAllocator,
-) -> WriteResult<(FileBytes, FileMetaData)> {
+) -> WriteResult<(FileBytes, FileMetaData, FilePageLocations)> {
     let mut out = FileBytes::new();
     out.push_slab(run_of(PARQUET_MAGIC, allocator));
 
     let mut row_groups = Vec::with_capacity(groups.len());
+    // The page locations of every column chunk, in the order the footer
+    // lists the chunks.
+    let mut page_locations_per_chunk = Vec::new();
     let mut num_rows = 0i64;
     for group in groups {
         let base = out.len() as i64;
@@ -315,7 +331,15 @@ fn build_file(
         let columns: Vec<ColumnChunk> = group
             .columns
             .into_iter()
-            .map(|mut chunk| {
+            .map(|column| {
+                let AssembledColumnChunk {
+                    mut chunk,
+                    mut page_locations,
+                } = column;
+                for page_location in &mut page_locations {
+                    page_location.offset += base;
+                }
+                page_locations_per_chunk.push(page_locations);
                 chunk.file_offset += base;
                 if let Some(meta) = chunk.meta_data.as_mut() {
                     meta.data_page_offset += base;
@@ -336,6 +360,13 @@ fn build_file(
         });
     }
 
+    let page_locations = write_offset_indexes(
+        &mut out,
+        &mut row_groups,
+        page_locations_per_chunk,
+        allocator,
+    )?;
+
     // Readers following the spec only honour a chunk's `min_value`/`max_value`
     // when the footer names an order for every leaf column.
     let schema_elements = build_schema_elements(schema)?;
@@ -352,13 +383,47 @@ fn build_file(
         column_orders: Some(vec![ColumnOrder::TYPE_ORDER; leaf_count]),
     };
     write_footer(&mut out, &file_meta, allocator)?;
-    Ok((out, file_meta))
+    Ok((out, file_meta, page_locations))
+}
+
+/// Append every column chunk's offset index to `out`, in the order the
+/// footer lists the chunks, and record in each chunk where its own is.
+/// Returns the page locations written, as a reader of the file would parse
+/// them.
+///
+/// `page_locations_per_chunk` holds one list for each chunk of
+/// `row_groups`, in that order.
+fn write_offset_indexes(
+    out: &mut FileBytes,
+    row_groups: &mut [RowGroup],
+    page_locations_per_chunk: Vec<Vec<PageLocation>>,
+    allocator: &mut SlabAllocator,
+) -> WriteResult<FilePageLocations> {
+    let offset_indexes_start = out.len();
+    let mut offset_indexes = Vec::new();
+    let mut written_page_locations = FilePageLocations::default();
+    let chunks = row_groups
+        .iter_mut()
+        .flat_map(|row_group| &mut row_group.columns);
+    for (chunk, page_locations) in chunks.zip(page_locations_per_chunk) {
+        let offset_index_start = offset_indexes.len();
+        let offset_index = OffsetIndex { page_locations };
+        offset_index.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut offset_indexes))?;
+        written_page_locations
+            .push_chunk(&offset_index)
+            .expect("the page locations the writer made are in range");
+        chunk.offset_index_offset = Some((offset_indexes_start + offset_index_start) as i64);
+        chunk.offset_index_length = Some((offset_indexes.len() - offset_index_start) as i32);
+    }
+    out.push_slab(run_of(&offset_indexes, allocator));
+    Ok(written_page_locations)
 }
 
 /// Append one leaf's column chunk to `out`: its dictionary page (if any) followed
-/// by its data pages, contiguously. Returns the chunk metadata with offsets
-/// relative to `out` (rebased to the file by [`build_file`]).
-fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<ColumnChunk> {
+/// by its data pages, contiguously. Returns the chunk metadata and the
+/// location of each data page, with offsets relative to `out` (rebased to the
+/// file by [`build_file`]).
+fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<AssembledColumnChunk> {
     if leaf.data_pages.is_empty() {
         return Err(WriteError::MissingPages {
             path: leaf.path.join("."),
@@ -377,10 +442,18 @@ fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<Colum
 
     let data_page_offset = out.len() as i64;
     let mut num_values = 0i64;
+    let mut page_locations = Vec::with_capacity(leaf.data_pages.len());
     for page in leaf.data_pages {
+        let page_offset = out.len();
+        let first_row_index = num_values;
         num_values += page.num_rows;
         uncompressed += (page.header_len + page.uncompressed_size) as i64;
         out.push_slab(page.bytes);
+        page_locations.push(PageLocation {
+            offset: page_offset as i64,
+            compressed_page_size: (out.len() - page_offset) as i32,
+            first_row_index,
+        });
     }
     let compressed = out.len() as i64 - chunk_start;
 
@@ -392,8 +465,10 @@ fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<Colum
     } else {
         vec![leaf.data_page_encoding as i32]
     };
-    Ok(ColumnChunk {
+    let chunk = ColumnChunk {
         file_offset: chunk_start,
+        offset_index_offset: None,
+        offset_index_length: None,
         meta_data: Some(ColumnMetaData {
             physical_type: leaf.physical_type,
             encodings,
@@ -407,6 +482,10 @@ fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<Colum
             statistics: Some(leaf.statistics),
             encoding_stats: None,
         }),
+    };
+    Ok(AssembledColumnChunk {
+        chunk,
+        page_locations,
     })
 }
 
@@ -522,7 +601,7 @@ fn write_footer(
 }
 
 /// A run holding a copy of `bytes`, for the small pieces of a file that are not
-/// pages: the leading magic, and the footer.
+/// pages: the leading magic, the offset indexes, and the footer.
 fn run_of(bytes: &[u8], allocator: &mut SlabAllocator) -> Slab {
     let mut run = allocator.get_slab_of_size(bytes.len(), false);
     run.as_mut_slice().copy_from_slice(bytes);

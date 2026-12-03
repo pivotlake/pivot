@@ -172,6 +172,7 @@ mod tests {
                     num_rows: *rows,
                     deleted_rows: deleted_rows(0, deleted),
                     file_row_group_idx: index,
+                    page_locations: Arc::from([]),
                     live_decompressed_pages: Arc::default(),
                     ..(*dummy).clone()
                 })

@@ -11,6 +11,7 @@ use crate::thrift::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
 use crate::types::columns::{ColumnResolution, TableColumns};
 use crate::types::leaves::leaf_count;
 use crate::types::metadata::{ColumnChunkMeta, FileLeafStatistics, RowGroupMetadata};
+use crate::types::page_locations::FilePageLocations;
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -241,24 +242,13 @@ pub(crate) fn scalar_lt(a: &Scalar<ArrayRef>, b: &Scalar<ArrayRef>) -> bool {
 /// second read.
 pub(crate) const FOOTER_PROBE_BYTES: usize = 64 * 1024;
 
-/// Parse raw thrift footer bytes into this file's row groups (file-local
-/// indices), tying each to `open_file` for the column-chunk reads that follow.
-/// `table_columns` is the table's declared schema and how the file's columns
-/// match it (see [`resolve_column_layout`]).
-pub(crate) fn row_groups_from_footer(
-    footer: &[u8],
-    open_file: dispatch::io::OpenFile,
-    table_columns: &TableColumns,
-) -> Result<Vec<RowGroupMetadata>> {
-    let file_meta = parse_footer_thrift(footer)?;
-    row_groups_from_metadata(file_meta, open_file, table_columns)
-}
-
-/// Build the per-row-group metadata from a parsed footer and the (local or
-/// remote) open file. Shared by the local and remote readers and by the writer's
-/// upload path, which already holds the footer metadata it wrote and so skips the
-/// parse. Row groups carry only their *file-local* index; the global index is the
-/// row group's eventual position in the table's flat list.
+/// Build the per-row-group metadata from a parsed footer, the file's page
+/// locations and the (local or remote) open file. Shared by the local and
+/// remote readers and by the writer's upload path, which already holds the
+/// footer metadata and the page locations it wrote and so skips the parse.
+/// `page_locations` has an entry for every column chunk of the footer. Row
+/// groups carry only their *file-local* index; the global index is the row
+/// group's eventual position in the table's flat list.
 ///
 /// The file's leaves are read in the file's own order, then laid out as
 /// `table_columns` resolves them: a row group's `schema`, `columns` and
@@ -266,6 +256,7 @@ pub(crate) fn row_groups_from_footer(
 /// same way whatever the file stored.
 pub(crate) fn row_groups_from_metadata(
     file_meta: FileMetaData,
+    page_locations: FilePageLocations,
     open_file: dispatch::io::OpenFile,
     table_columns: &TableColumns,
 ) -> Result<Vec<RowGroupMetadata>> {
@@ -313,6 +304,7 @@ pub(crate) fn row_groups_from_metadata(
             .into_iter()
             .enumerate()
             .map(|(j, cc)| {
+                let pages = page_locations.find_pages_of_chunk(i * file_leaf_count + j);
                 let meta = cc.meta_data.expect("missing column metadata");
                 let physical_type = meta.physical_type;
                 leaf_physical_types[j] = physical_type;
@@ -330,6 +322,7 @@ pub(crate) fn row_groups_from_metadata(
                     fixed_len_byte_width: leaf_infos[j].type_length,
                     data_pages_all_dictionary,
                     absent: false,
+                    pages,
                 }
             })
             .collect();
@@ -368,6 +361,7 @@ pub(crate) fn row_groups_from_metadata(
             .collect::<Vec<_>>(),
     );
 
+    let page_locations = page_locations.into_pages();
     let mut file_row_offset = 0u64;
     Ok(row_groups
         .into_iter()
@@ -378,6 +372,7 @@ pub(crate) fn row_groups_from_metadata(
                 schema: schema.clone(),
                 columns,
                 statistics: statistics.clone(),
+                page_locations: page_locations.clone(),
                 num_rows,
                 file_row_offset,
                 deleted_rows: None,
@@ -810,7 +805,7 @@ fn i128_from_be_bytes(bytes: &[u8]) -> Option<i128> {
 }
 
 /// Deserialises raw Thrift bytes into a [`FileMetaData`].
-fn parse_footer_thrift(buf: &[u8]) -> Result<FileMetaData> {
+pub(crate) fn parse_footer_thrift(buf: &[u8]) -> Result<FileMetaData> {
     let mut prot = ThriftSliceInputProtocol::new(buf);
     FileMetaData::read_thrift(&mut prot)
         .map_err(|e| Error::IO(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))
@@ -1236,6 +1231,54 @@ mod tests {
                 .value(0),
             &[2]
         );
+    }
+
+    #[test]
+    fn a_row_group_lists_the_data_pages_of_each_column_chunk() {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let (_dir, table) = write_parquet(&batch, EnabledStatistics::Chunk);
+
+        let row_group = &table.row_groups()[0];
+        let pages = row_group.list_pages(0);
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].offset,
+            row_group.columns[0].data_page_offset as u64
+        );
+        assert_eq!(pages[0].first_row, 0);
+    }
+
+    /// With a thousand row groups the footer is longer than the end of the
+    /// file that is read first, so the offset indexes take a read of their
+    /// own.
+    #[test]
+    fn a_file_with_a_long_footer_lists_its_data_pages_too() {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
+
+        assert_eq!(table.row_groups().len(), 1000);
+        for row_group in table.row_groups() {
+            let pages = row_group.list_pages(0);
+            assert_eq!(pages.len(), 1);
+            assert_eq!(
+                pages[0].offset,
+                row_group.columns[0].data_page_offset as u64
+            );
+        }
     }
 
     #[test]

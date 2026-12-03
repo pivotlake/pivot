@@ -10,6 +10,7 @@
 
 use crate::thrift::general::CompressionCodec;
 use crate::types::leaves::{plan_leaves, resolve_output_reads};
+use crate::types::page_locations::PageLocation;
 use crate::types::table::ParquetTable;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
@@ -181,6 +182,10 @@ pub struct ColumnChunkMeta {
     ///
     /// [`ColumnResolution::ByFieldId`]: crate::ColumnResolution::ByFieldId
     pub absent: bool,
+    /// Which of the file's page locations are this chunk's data pages (see
+    /// [`RowGroupMetadata::list_pages`]). Empty when the file has no offset
+    /// index for the chunk.
+    pub pages: Range<u32>,
 }
 
 impl ColumnChunkMeta {
@@ -200,6 +205,7 @@ impl ColumnChunkMeta {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: true,
+            pages: 0..0,
         }
     }
 }
@@ -221,6 +227,10 @@ pub struct RowGroupMetadata {
     /// The whole file's statistics, shared by every row group in it and read at
     /// this row group's `file_row_group_idx`.
     pub(crate) statistics: Arc<FileStatistics>,
+    /// The data pages of every column chunk of the file, as its offset
+    /// indexes list them, shared by every row group in it. Each chunk's
+    /// `pages` says which are its own.
+    pub(crate) page_locations: Arc<[PageLocation]>,
     /// Total number of rows in this row group, deleted ones included.
     pub num_rows: i64,
     /// The position in the file of this row group's first row: how many rows
@@ -247,6 +257,15 @@ pub struct RowGroupMetadata {
 }
 
 impl RowGroupMetadata {
+    /// The data pages of the column chunk of `leaf`, in file order: where
+    /// each is in the file and which row of the row group it starts at.
+    /// Empty when the file has no offset index for the chunk, and for a
+    /// leaf the file has no chunk for.
+    pub fn list_pages(&self, leaf: usize) -> &[PageLocation] {
+        let pages = &self.columns[leaf].pages;
+        &self.page_locations[pages.start as usize..pages.end as usize]
+    }
+
     /// How a scan's custom stats name this row group in a query's live
     /// stats: where its file is (see
     /// [`OpenFile::location`](dispatch::io::OpenFile::location)) and its
@@ -484,6 +503,7 @@ mod tests {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: false,
+            pages: 0..0,
         }
     }
 
