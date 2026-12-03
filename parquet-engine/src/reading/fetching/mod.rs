@@ -20,8 +20,8 @@
 //!   worker has no other work, and asks for the others ahead of the worker's
 //!   CPU work, bounded by the worker's read-ahead budgets of bytes.
 
-/// Builds one worker's [`RowGroupFetcher`], carrying the scan's projection,
-/// the medium its table is read from (see
+/// Builds one worker's [`RowGroupFetcher`], carrying the medium its table
+/// is read from (see
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
 /// the receiver the row groups expected to need a read wait in (a table
@@ -29,7 +29,6 @@
 /// materialization's materializer sends them to), and the queue every
 /// worker's fetcher pushes the uncached row groups to and takes them from.
 pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
-    projection: std::sync::Arc<crate::types::projection::Projection>,
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
     io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
@@ -38,14 +37,12 @@ pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
 
 impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     pub fn new(
-        projection: std::sync::Arc<crate::types::projection::Projection>,
         read_medium: dispatch::io::ReadMedium,
         reads_ahead_of_cpu_work: bool,
         io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
         uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
-            projection,
             read_medium,
             reads_ahead_of_cpu_work,
             io_row_groups_receiver_factory,
@@ -68,7 +65,6 @@ where
         let (uncached_row_groups_sender, uncached_row_groups_receiver) =
             dispatch::ChannelFactory::build(self.uncached_row_groups_channel);
         Built::new(RowGroupFetcher::new(
-            self.projection,
             self.read_medium,
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as

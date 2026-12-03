@@ -3,7 +3,6 @@ use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
 use crate::types::leaves::projected_leaves;
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
-use crate::types::projection::Projection;
 use bytes::Bytes;
 use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadResponse};
 use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
@@ -69,14 +68,14 @@ impl RowGroupRequest {
     /// Build a request for all projected columns in the given row group: each
     /// chunk is looked up in the decompressed cache, the pages it holds are
     /// taken, pinned, and the stretches between them become ranges to read.
-    pub fn from(metadata_handle: QueryRowGroupMetadata, projection: &Projection) -> Self {
+    pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf
         // chunks in this file's layout. The decoder resolves leaves the same
         // way, so a fetched chunk's position lines up with its decoder.
         let fields = metadata_handle.get_metadata().schema.fields();
-        let leaves = projected_leaves(fields, &metadata_handle, projection);
+        let leaves = projected_leaves(fields, &metadata_handle, metadata_handle.projection());
 
         let planned = leaves
             .iter()

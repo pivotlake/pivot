@@ -59,8 +59,8 @@ use std::sync::atomic::AtomicUsize;
 
 use arrow_array::RecordBatch;
 use dispatch::{
-    DataFlowDispatcher, DefaultUnaryFactory, OperatorFactory, OperatorSpec, Projection,
-    RECORD_BATCH_SIZE, channel_input, shared_work_queue, stealable, to_single_worker_mpsc,
+    DataFlowDispatcher, DefaultUnaryFactory, OperatorFactory, OperatorSpec, RECORD_BATCH_SIZE,
+    channel_input, shared_work_queue, stealable, to_single_worker_mpsc,
 };
 
 use crate::reading::read_parquet;
@@ -103,7 +103,6 @@ pub fn order_sort_keys_spec(
         column.expect("sort columns name columns of the table")
     });
     let sort_columns: Vec<usize> = sort_columns.collect();
-    let projection = Projection::columns(sort_columns.iter().copied());
     let sort_column_count = sort_columns.len();
 
     // A file has at most one row group asked for at a time, so the queue
@@ -115,7 +114,6 @@ pub fn order_sort_keys_spec(
     let planner_worker = dispatcher.next_worker();
     let cutter_worker = dispatcher.next_worker();
 
-    let shared_projection = Arc::new(projection.clone());
     let read_medium = table.get_read_medium();
     let fetched_row_groups = requested_row_groups.chain(
         stealable::<QueryRowGroupMetadata>(topology)
@@ -129,7 +127,6 @@ pub fn order_sort_keys_spec(
             .zip(shared_work_queue::<QueryRowGroupMetadata>(worker_count))
             .map(|(io_row_groups_channel, uncached_row_groups_channel)| {
                 RowGroupFetcherFactory::new(
-                    shared_projection.clone(),
                     read_medium,
                     true,
                     io_row_groups_channel,
@@ -140,7 +137,6 @@ pub fn order_sort_keys_spec(
     );
     let sort_keys = read_parquet(
         fetched_row_groups,
-        projection,
         RECORD_BATCH_SIZE,
         true,
         Arc::new(Vec::new()),

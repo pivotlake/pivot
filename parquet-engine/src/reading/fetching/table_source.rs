@@ -242,9 +242,12 @@ impl RowGroupInjectorFactory {
             Some(order) => steal_order(table, order),
             None => plain_scan_order(table, &projection),
         };
+        let projection = Arc::new(projection);
         let row_groups: Vec<QueryRowGroupMetadata> = order
             .iter()
-            .map(|&idx| QueryRowGroupMetadata::new(table, idx, RowSelection::All))
+            .map(|&idx| {
+                QueryRowGroupMetadata::new(table, idx, RowSelection::All, projection.clone())
+            })
             .collect();
         let speculation = scan_order.map(|_| {
             Arc::new(SpeculationGate {

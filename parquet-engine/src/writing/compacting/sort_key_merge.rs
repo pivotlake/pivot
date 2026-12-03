@@ -64,7 +64,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_schema::ArrowError;
-use dispatch::{ChannelInputSender, KWayMergePlan, MergeRun, OrderBy, RowComparer, Topology};
+use dispatch::{
+    ChannelInputSender, KWayMergePlan, MergeRun, OrderBy, Projection, RowComparer, Topology,
+};
 
 use super::input_file::InputFile;
 use super::sort_key_merge_executor::MergedSortKeys;
@@ -92,6 +94,9 @@ pub(super) struct SortKeyMerge {
     files: Vec<InputFile>,
     /// For each table row group, the number of its file in `files`.
     file_of_row_group: Vec<usize>,
+    /// The sort columns, in sort order: what every request asks the scan
+    /// to read.
+    sort_columns: Arc<Projection>,
     /// The table column that is the first sort column. Its footer bounds
     /// say where a row group starts and ends.
     first_sort_column: usize,
@@ -133,6 +138,7 @@ impl SortKeyMerge {
             table,
             files,
             file_of_row_group,
+            sort_columns: Arc::new(Projection::columns(sort_columns.iter().copied())),
             first_sort_column: *sort_columns
                 .first()
                 .expect("a merge by sort keys has a sort column"),
@@ -280,7 +286,12 @@ impl SortKeyMerge {
                 continue;
             }
             let row_group = file.start_loading_next_row_group();
-            let request = QueryRowGroupMetadata::new(&self.table, row_group, RowSelection::All);
+            let request = QueryRowGroupMetadata::new(
+                &self.table,
+                row_group,
+                RowSelection::All,
+                self.sort_columns.clone(),
+            );
             // The queue has room for one request per file, and a file has
             // at most one row group asked for at a time.
             if self.requests.try_send(request).is_err() {

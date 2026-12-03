@@ -30,7 +30,6 @@ use crate::{
 /// [`RowGroupBuffer`]s, producing decoded `RecordBatch`es.
 pub(crate) fn read_parquet<OF>(
     input: OperatorSpec<RowGroupBuffer, OF>,
-    projection: Projection,
     batch_size: usize,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
@@ -66,7 +65,6 @@ where
             dictionary_allocators
                 .into_iter()
                 .map(|allocator| RangeCutterFactory {
-                    projection: projection.clone(),
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
                     allocator,
@@ -170,14 +168,12 @@ pub fn table_input_with_filter_and_eq_predicates(
             dispatcher.topology().node_count,
         );
     let siblings = Arc::new(AtomicUsize::new(n));
-    let shared_projection = Arc::new(projection.clone());
     let read_medium = table.get_read_medium();
     let factories: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
         .into_iter()
         .map(|uncached_row_groups_channel| {
             RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
-                    shared_projection.clone(),
                     read_medium,
                     reads_ahead_of_cpu_work,
                     io_row_groups_injector.clone(),
@@ -191,7 +187,6 @@ pub fn table_input_with_filter_and_eq_predicates(
     let input = OperatorSpec::new(dispatcher.clone(), factories);
     read_parquet(
         input,
-        projection,
         RECORD_BATCH_SIZE,
         add_row_group_metadata,
         eq_predicates,
@@ -224,7 +219,7 @@ pub fn materialize(
     // all pin one worker.
     let host = dispatcher.next_worker();
     let read_medium = table.get_read_medium();
-    let shared_projection = Arc::new(projection.clone());
+    let shared_projection = Arc::new(projection);
     let factories: Vec<_> = to_single_worker_mpsc::<RecordBatch>(n, host)
         .into_iter()
         .zip(stealable::<QueryRowGroupMetadata>(dispatcher.topology()))
@@ -239,12 +234,15 @@ pub fn materialize(
                 UnaryOperatorFactory::new(
                     UnaryOperatorFactory::new(
                         heads.pop_front().unwrap(),
-                        MaterializerFactory::new(table.clone(), io_row_groups_channel.clone()),
+                        MaterializerFactory::new(
+                            table.clone(),
+                            shared_projection.clone(),
+                            io_row_groups_channel.clone(),
+                        ),
                         rb_ch,
                         siblings_materializer.clone(),
                     ),
                     RowGroupFetcherFactory::new(
-                        shared_projection.clone(),
                         read_medium,
                         true,
                         io_row_groups_channel,
@@ -259,7 +257,6 @@ pub fn materialize(
     let input = OperatorSpec::new(dispatcher, factories);
     read_parquet(
         input,
-        projection,
         RECORD_BATCH_SIZE,
         false,
         Arc::new(Vec::new()),
