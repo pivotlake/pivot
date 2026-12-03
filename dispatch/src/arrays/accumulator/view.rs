@@ -11,14 +11,17 @@
 //!   keeps that source alive. A source whose buffers are all already on the
 //!   list is rebased onto the entries it has, whatever share the append takes,
 //!   since referencing them again keeps nothing extra alive.
+//! - An append gathering rows across many batches retains the batches' data
+//!   buffers too, each listed once however many of the batches share it, and
+//!   renumbers each view's buffer index to where its buffer sits on the list.
 //! - A smaller append copies each value into blocks the column owns, so the
 //!   emitted array names nothing of that source. Retaining a source for a few
 //!   rows would pin its whole page (a decompressed page is a ring slot) for as
 //!   long as the accumulation and then the emitted batch live, which under a
 //!   selective filter is one pinned page per source batch for the whole scan.
 //!
-//! A value of up to [`INLINE_VIEW_LEN`] bytes needs neither: it lives inside its
-//! own view, and both paths copy that view across as it lies.
+//! A value of up to [`INLINE_VIEW_LEN`] bytes needs none of these: it lives
+//! inside its own view, and every path copies that view across as it lies.
 
 use super::BUFFER_SIZE;
 use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
@@ -31,6 +34,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType};
+use std::collections::HashMap;
 
 /// Bytes a view column takes for copied values at a time. Well under a slab, so
 /// blocks pack into the buffers the allocator is bumping through rather than
@@ -44,6 +48,9 @@ pub(in crate::arrays) const INLINE_VIEW_LEN: u32 = 12;
 /// The share of a source's rows an append must take for the source's data
 /// buffers to be retained rather than its values copied (see the module docs).
 const RETAIN_SHARE_PERCENT: usize = 15;
+
+/// The bits of a view that hold its buffer index.
+const BUFFER_INDEX_BITS: u128 = (u32::MAX as u128) << 64;
 
 /// A column of byte views, with the bytes behind them held as the module docs say.
 pub(super) struct ViewColumn {
@@ -59,13 +66,17 @@ pub(super) struct ViewColumn {
     /// entry.
     open_block_idx: Option<usize>,
     validity: ValidityMask,
-    /// Per-batch rebase cache for multi-batch appends: the buffer-list position
-    /// a batch's data buffers were registered at. An entry is live only while
-    /// its generation matches `generation`, which
-    /// [`take_array`](ColumnAccumulator::take_array) bumps because the buffer
-    /// list resets with every emitted batch.
-    batch_bases: Vec<(u64, u32)>,
-    generation: u64,
+    /// For each source batch, the positions of its data buffers in `buffers`,
+    /// in source order. Empty until registered by a multi-batch append.
+    batch_buffer_positions: Vec<Vec<u32>>,
+    /// Where each buffer a multi-batch append retained sits on `buffers`, by
+    /// its address and length. Reset with the list.
+    ///
+    /// Comparing by address is sound because the list holds a clone of every
+    /// buffer it retains: those clones keep the allocations alive, so an
+    /// address that still matches cannot have been freed and handed to a
+    /// different buffer in the meantime.
+    position_by_buffer_address: HashMap<(usize, usize), u32>,
 }
 
 /// One data buffer of an accumulating view column, shared with the chunked
@@ -128,8 +139,8 @@ impl ViewColumn {
             buffers: Vec::new(),
             open_block_idx: None,
             validity: ValidityMask::new(capacity),
-            batch_bases: Vec::new(),
-            generation: 1,
+            batch_buffer_positions: Vec::new(),
+            position_by_buffer_address: HashMap::new(),
         }
     }
 
@@ -195,6 +206,7 @@ impl ViewColumn {
     /// chunks are retained whatever share of each the append takes: a caller
     /// holding rows as chunks keeps them alive for as long as it gathers from
     /// them, so referencing them pins nothing the caller does not pin already.
+    /// A data buffer joins the list once, however many of the chunks list it.
     fn append_batches<I: Copy + Into<u64>>(
         &mut self,
         column: &ChunkedColumn,
@@ -208,14 +220,15 @@ impl ViewColumn {
                     .nulls()
                     .filter(|nulls| nulls.null_count() > 0)
             });
-        if self.batch_bases.len() < column.data.len() {
-            self.batch_bases.resize(column.data.len(), (0, 0));
+        if self.batch_buffer_positions.len() < column.data.len() {
+            self.batch_buffer_positions
+                .resize_with(column.data.len(), Vec::new);
         }
         let Self {
             views,
             buffers,
-            batch_bases,
-            generation,
+            batch_buffer_positions,
+            position_by_buffer_address,
             ..
         } = self;
         // SAFETY: the views slab has capacity for `destination_start` plus the
@@ -227,19 +240,21 @@ impl ViewColumn {
                 let mut view = Self::view_at(*column.values.get_unchecked(batch_idx), row);
                 // A view longer than the inline limit points into its batch's
                 // data buffers (buffers 1 onward); register those once per
-                // emitted batch and rebase the buffer index onto the list.
+                // emitted batch and renumber the buffer index onto the list.
                 if view as u32 > INLINE_VIEW_LEN {
-                    let entry = batch_bases.get_unchecked_mut(batch_idx);
-                    if entry.0 != *generation {
-                        *entry = (*generation, buffers.len() as u32);
-                        buffers.extend(
-                            column.data[batch_idx].buffers()[1..]
-                                .iter()
-                                .cloned()
-                                .map(DataBlock::Retained),
-                        );
+                    let positions = batch_buffer_positions.get_unchecked_mut(batch_idx);
+                    if positions.is_empty() {
+                        positions.extend(column.data[batch_idx].buffers()[1..].iter().map(
+                            |buffer| retain_buffer(buffers, position_by_buffer_address, buffer),
+                        ));
                     }
-                    view += (entry.1 as u128) << 64;
+                    let index = (view >> 64) as u32 as usize;
+                    // A view naming no buffer of its batch can only be the
+                    // view of a null row, whose bytes are not a value and
+                    // cross as they lie.
+                    if let Some(&position) = positions.get(index) {
+                        view = (view & !BUFFER_INDEX_BITS) | ((position as u128) << 64);
+                    }
                 }
                 dst.write(view);
                 dst = dst.add(1);
@@ -448,7 +463,10 @@ impl ColumnAccumulator for ViewColumn {
         len: usize,
         allocator: &mut SlabAllocator,
     ) -> Result<ArrayRef, ArrowError> {
-        self.generation += 1;
+        for positions in &mut self.batch_buffer_positions {
+            positions.clear();
+        }
+        self.position_by_buffer_address.clear();
         let fresh = allocator.create_slab_buffer(self.capacity, false);
         let views = std::mem::replace(&mut self.views, fresh).into_buffer(len * size_of::<u128>());
         self.open_block_idx = None;
@@ -467,6 +485,21 @@ impl ColumnAccumulator for ViewColumn {
         // source held, which the validity marks as not a value.
         Ok(make_array(unsafe { out.build_unchecked() }))
     }
+}
+
+/// Where `buffer` sits on `buffers`, retaining it at the end first if no
+/// multi-batch append has retained it yet.
+fn retain_buffer(
+    buffers: &mut Vec<DataBlock>,
+    position_by_buffer_address: &mut HashMap<(usize, usize), u32>,
+    buffer: &Buffer,
+) -> u32 {
+    *position_by_buffer_address
+        .entry((buffer.as_ptr() as usize, buffer.len()))
+        .or_insert_with(|| {
+            buffers.push(DataBlock::Retained(buffer.clone()));
+            buffers.len() as u32 - 1
+        })
 }
 
 /// Borrow view metadata through the concrete array type. `to_data` would clone
