@@ -1750,7 +1750,9 @@ fn scan_pushed_bare_extract_yields_a_subvariant() {
 fn scan_pushed_extract_filters_by_an_equality_constant() {
     use arrow_array::Scalar;
     use dispatch::VariantExtract;
-    use parquet_engine::{ScanEqualityPredicate, table_input_with_filter_and_eq_predicates};
+    use parquet_engine::{
+        DeletedRowDelivery, ScanEqualityPredicate, table_input_with_filter_and_eq_predicates,
+    };
     use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
 
     let dispatch = dispatch(1);
@@ -1791,6 +1793,7 @@ fn scan_pushed_extract_filters_by_an_equality_constant() {
         None,
         None,
         Arc::new(vec![predicate]),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1810,7 +1813,9 @@ fn scan_pushed_extract_filters_by_an_equality_constant() {
 fn scan_pushed_extract_ignores_an_equality_constant_it_cannot_apply() {
     use arrow_array::Scalar;
     use dispatch::VariantExtract;
-    use parquet_engine::{ScanEqualityPredicate, table_input_with_filter_and_eq_predicates};
+    use parquet_engine::{
+        DeletedRowDelivery, ScanEqualityPredicate, table_input_with_filter_and_eq_predicates,
+    };
     use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
 
     let dispatch = dispatch(1);
@@ -1850,6 +1855,7 @@ fn scan_pushed_extract_ignores_an_equality_constant_it_cannot_apply() {
         None,
         None,
         Arc::new(vec![predicate]),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1868,7 +1874,9 @@ fn scan_pushed_extract_ignores_an_equality_constant_it_cannot_apply() {
 fn scan_pushed_extract_ignores_an_equality_constant_across_a_cast() {
     use arrow_array::Scalar;
     use dispatch::VariantExtract;
-    use parquet_engine::{ScanEqualityPredicate, table_input_with_filter_and_eq_predicates};
+    use parquet_engine::{
+        DeletedRowDelivery, ScanEqualityPredicate, table_input_with_filter_and_eq_predicates,
+    };
     use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
 
     let dispatch = dispatch(1);
@@ -1910,6 +1918,7 @@ fn scan_pushed_extract_ignores_an_equality_constant_across_a_cast() {
         None,
         None,
         Arc::new(vec![predicate]),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
