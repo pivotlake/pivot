@@ -31,6 +31,17 @@ export type AnalyzedRun = {
 // How often the view is drawn again from the recording while the statement
 // runs.
 const LIVE_REFRESH_MS = 100;
+
+// What a row of the pipeline stands for: one operator of the dataflow, or
+// every operator that was created for one node of the statement's plan.
+type PipelineRows = "operators" | "planNodes";
+// Where the page keeps which of the two was last picked.
+const STORED_PIPELINE_ROWS_KEY = "pivot-web.analysis-pipeline-rows";
+
+function readStoredPipelineRows(): PipelineRows {
+  return window.localStorage.getItem(STORED_PIPELINE_ROWS_KEY) === "operators" ? "operators" : "planNodes";
+}
+
 // How many stretches the timeline cuts the run into to draw its CPU use.
 const TIMELINE_SAMPLE_COUNT = 240;
 
@@ -49,7 +60,7 @@ function measureShareOfCpu(state: DataflowState, operator: number): number {
 // measured and where it was dragged to.
 function syncOperatorNodes(
   current: OperatorFlowNode[],
-  dataflowIndex: number,
+  graphKey: string,
   dataflow: RecordedDataflow,
   positions: { x: number; y: number }[],
   state: DataflowState,
@@ -58,7 +69,7 @@ function syncOperatorNodes(
   pickedOperator: number | undefined,
 ): OperatorFlowNode[] {
   return dataflow.operators.map((operator, operatorIndex): OperatorFlowNode => {
-    const nodeId = `dataflow-${dataflowIndex}-operator-${operatorIndex}`;
+    const nodeId = `${graphKey}-operator-${operatorIndex}`;
     const data: OperatorFlowNode["data"] = {
       operator,
       operatorIndex,
@@ -178,11 +189,25 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
   const [dataflowChoice, setDataflowChoice] = useState<"running" | number>("running");
   const dataflowIndex =
     dataflowChoice === "running" ? findDataflowAt(recording, section.endMs) : dataflowChoice;
-  const dataflow: RecordedDataflow | undefined = recording.dataflows[dataflowIndex];
-  // The operator whose details are open beside the pipeline, and the
-  // dataflow it is an operator of.
-  const [picked, setPicked] = useState<{ dataflowIndex: number; operator: number }>();
-  const pickedOperator = picked?.dataflowIndex === dataflowIndex ? picked.operator : undefined;
+  const recordedDataflow: RecordedDataflow | undefined = recording.dataflows[dataflowIndex];
+  // What a row of the pipeline stands for. A plan node's operators can only
+  // be drawn as one when the server described the statement's plan.
+  const [pipelineRows, setPipelineRows] = useState(readStoredPipelineRows);
+  const choosePipelineRows = (rows: PipelineRows) => {
+    window.localStorage.setItem(STORED_PIPELINE_ROWS_KEY, rows);
+    setPipelineRows(rows);
+  };
+  const planNodeMerge = pipelineRows === "planNodes" ? recordedDataflow?.mergedByPlanNode : undefined;
+  // The dataflow that is drawn: the one the server described, or that one
+  // with every plan node's operators merged into one.
+  const dataflow = planNodeMerge ? planNodeMerge.dataflow : recordedDataflow;
+  // Tells this dataflow's graph from the graph of another, and from the
+  // graph of the same dataflow drawn the other way.
+  const graphKey = `${planNodeMerge ? "plan-nodes" : "operators"}-of-dataflow-${dataflowIndex}`;
+  // The operator whose details are open beside the pipeline, and the graph
+  // it is drawn in.
+  const [picked, setPicked] = useState<{ graphKey: string; operator: number }>();
+  const pickedOperator = picked?.graphKey === graphKey ? picked.operator : undefined;
 
   // The recording changes without React knowing. Whenever it gains a report
   // the run's end moves, so what is read from it is read again when that
@@ -200,14 +225,22 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
     [recording, lookedAtWorkers, endMs],
   );
 
-  const positions = useMemo(() => dataflow && layoutOperators(dataflow.operators), [dataflow]);
   const [nodes, setNodes, onNodesChange] = useNodesState<OperatorFlowNode>([]);
+  // The nodes are brought up to date after a draw, so the first draw of
+  // another graph still holds the nodes of the graph before it. Those are
+  // left out: React Flow fits the view to the first nodes it measures, and
+  // would fit it to the graph that was drawn before.
+  const graphNodes = useMemo(
+    () => nodes.filter((node) => node.id.startsWith(`${graphKey}-operator-`)),
+    [nodes, graphKey],
+  );
+  const positions = useMemo(() => dataflow && layoutOperators(dataflow.operators), [dataflow]);
   useEffect(() => {
     if (!dataflow || !state || !positions) return;
     setNodes((current) =>
       syncOperatorNodes(
         current,
-        dataflowIndex,
+        graphKey,
         dataflow,
         positions,
         state,
@@ -216,15 +249,15 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
         pickedOperator,
       ),
     );
-  }, [dataflowIndex, dataflow, positions, state, lookedAtWorkers, isRunning, pickedOperator, setNodes]);
+  }, [graphKey, dataflow, positions, state, lookedAtWorkers, isRunning, pickedOperator, setNodes]);
   const edges = useMemo(() => {
     if (!dataflow || !state) return [];
     return dataflow.operators.flatMap((operator, operatorIndex) => {
       const drawEdge = (from: number, isSideInput: boolean): OperatorFlowEdge => ({
-        id: `dataflow-${dataflowIndex}-from-${from}-to-${operatorIndex}`,
+        id: `${graphKey}-from-${from}-to-${operatorIndex}`,
         type: "operatorInput",
-        source: `dataflow-${dataflowIndex}-operator-${from}`,
-        target: `dataflow-${dataflowIndex}-operator-${operatorIndex}`,
+        source: `${graphKey}-operator-${from}`,
+        target: `${graphKey}-operator-${operatorIndex}`,
         data: {
           isFlowing: state.operators[from].coresBusy >= BUSY_CORES_THRESHOLD,
           isSideInput,
@@ -241,9 +274,22 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
         ...operator.sideInputs.map((sideInput) => drawEdge(sideInput, true)),
       ];
     });
-  }, [dataflowIndex, dataflow, state, isRunning]);
+  }, [graphKey, dataflow, state, isRunning]);
 
-  if (!dataflow || !state) {
+  // The operators merged into the picked row, each with the CPU time it used
+  // during the section shown, when the row is a plan node's operators.
+  const mergedOperatorsOfPicked = useMemo(() => {
+    const mergedOperators =
+      pickedOperator === undefined ? undefined : dataflow?.operators[pickedOperator].mergedOperators;
+    if (!recordedDataflow || !mergedOperators) return undefined;
+    const operatorsState = readDataflowState(recordedDataflow, lookedAtWorkers, section, rateSection);
+    return mergedOperators.map((operatorIndex) => ({
+      operator: recordedDataflow.operators[operatorIndex],
+      cpuUs: operatorsState.operators[operatorIndex].totals.cpuUs,
+    }));
+  }, [recordedDataflow, dataflow, pickedOperator, lookedAtWorkers, section, rateSection]);
+
+  if (!recordedDataflow || !dataflow || !state) {
     return (
       <p className="page-note">
         {isRunning
@@ -263,6 +309,29 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
           choice={workerChoice}
           onChoose={setWorkerChoice}
         />
+        {recordedDataflow.mergedByPlanNode && (
+          <div className="dataflow-picker" role="group" aria-label="What a row of the pipeline stands for">
+            <span className="section-label">Graph</span>
+            <button
+              type="button"
+              className="worker-button is-all"
+              aria-pressed={pipelineRows === "planNodes"}
+              title="One row for every node of the statement's plan, holding what the operators created for it did together"
+              onClick={() => choosePipelineRows("planNodes")}
+            >
+              plan nodes
+            </button>
+            <button
+              type="button"
+              className="worker-button is-all"
+              aria-pressed={pipelineRows === "operators"}
+              title="One row for every operator of the dataflow"
+              onClick={() => choosePipelineRows("operators")}
+            >
+              operators
+            </button>
+          </div>
+        )}
         {recording.dataflows.length > 1 && (
           <div className="dataflow-picker" role="group" aria-label="Dataflow to draw">
             <span className="section-label">Dataflow</span>
@@ -297,18 +366,18 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
 
       <div className="analysis-pipeline">
         <ReactFlow
-          // A different dataflow is a different graph, fitted to the view anew.
-          key={dataflowIndex}
-          nodes={nodes}
+          // A different dataflow is a different graph, fitted to the view anew,
+          // and so is the same dataflow drawn the other way.
+          key={graphKey}
+          nodes={graphNodes}
           edges={edges}
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           onNodesChange={onNodesChange}
-          onNodeClick={(_, node) => setPicked({ dataflowIndex, operator: node.data.operatorIndex })}
+          onNodeClick={(_, node) => setPicked({ graphKey, operator: node.data.operatorIndex })}
           onPaneClick={() => setPicked(undefined)}
           nodeOrigin={[0.5, 0]}
           fitView
-          fitViewOptions={{ padding: "14px" }}
           minZoom={0.1}
           maxZoom={2}
           nodesConnectable={false}
@@ -325,6 +394,8 @@ export function AnalysisView({ run }: { run: AnalyzedRun }) {
             dataflow={dataflow}
             operatorIndex={pickedOperator}
             state={state.operators[pickedOperator]}
+            planNodes={recording.planNodes}
+            mergedOperators={mergedOperatorsOfPicked}
             shareOfCpu={measureShareOfCpu(state, pickedOperator)}
             workers={state.workers}
             lookedAtWorkers={lookedAtWorkers}

@@ -8,10 +8,21 @@ import dagre from "@dagrejs/dagre";
 import type { RecordedOperator } from "./recording";
 
 // The room an operator's row is given. A row is as wide as this. One that
-// has files or IO to report is taller than this by a second line, which the
-// gap between rows leaves room for.
+// has files or IO to report is taller than this by a second line.
 export const OPERATOR_ROW_WIDTH = 416;
 const OPERATOR_ROW_HEIGHT = 34;
+const OPERATOR_SECOND_LINE_HEIGHT = 20;
+
+// How tall a row the layout makes room for. An operator that reads nothing
+// is where the dataflow's files are read, so its row is given room for the
+// second line from the start: the rows below it then stay where they are
+// when the line appears, and the rows sent along the edge below it have the
+// gap to themselves. Another operator's second line takes its room from the
+// gap below it.
+function reserveRowHeight(operator: RecordedOperator): number {
+  const readsNothing = operator.inputs.length + operator.sideInputs.length === 0;
+  return readsNothing ? OPERATOR_ROW_HEIGHT + OPERATOR_SECOND_LINE_HEIGHT : OPERATOR_ROW_HEIGHT;
+}
 
 const GAP_BETWEEN_CHAINS = 36;
 const GAP_BETWEEN_ROWS = 22;
@@ -26,8 +37,8 @@ const SIDE_INPUT_EDGE_WEIGHT = 1;
 export function layoutOperators(operators: RecordedOperator[]): { x: number; y: number }[] {
   const graph = new dagre.graphlib.Graph();
   graph.setGraph({ rankdir: "TB", ranksep: GAP_BETWEEN_ROWS, nodesep: GAP_BETWEEN_CHAINS });
-  operators.forEach((_, operator) => {
-    graph.setNode(String(operator), { width: OPERATOR_ROW_WIDTH, height: OPERATOR_ROW_HEIGHT });
+  operators.forEach((operator, operatorIndex) => {
+    graph.setNode(String(operatorIndex), { width: OPERATOR_ROW_WIDTH, height: reserveRowHeight(operator) });
   });
   operators.forEach((operator, operatorIndex) => {
     for (const input of operator.inputs) {
@@ -38,8 +49,8 @@ export function layoutOperators(operators: RecordedOperator[]): { x: number; y: 
     }
   });
   dagre.layout(graph);
-  return operators.map((_, operator) => {
-    const placed = graph.node(String(operator));
-    return { x: placed.x, y: placed.y - OPERATOR_ROW_HEIGHT / 2 };
+  return operators.map((operator, operatorIndex) => {
+    const placed = graph.node(String(operatorIndex));
+    return { x: placed.x, y: placed.y - reserveRowHeight(operator) / 2 };
   });
 }

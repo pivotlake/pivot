@@ -244,7 +244,14 @@ impl Executor {
         #[cfg(feature = "perf")]
         let dispatcher = dispatcher.with_profiling(options.profile);
         let dispatcher = match options.live_stats {
-            Some(subscription) => dispatcher.with_live_stats(subscription),
+            Some(subscription) => {
+                // The plan is described before it is compiled, so that every
+                // message naming one of its nodes comes after.
+                (subscription.sender)(dispatch::LiveStatsMessage::PlanDescription {
+                    nodes: plan.describe_nodes(),
+                });
+                dispatcher.with_live_stats(subscription)
+            }
             None => dispatcher,
         };
         let collect_stats = options.collect_stats;

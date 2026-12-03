@@ -2,7 +2,7 @@
 // time each report arrived, so the page can show the statement as it was at
 // any moment of its run: now, while it runs, or any earlier moment afterwards.
 
-import type { LiveStatsMessage, WireOperatorCounters } from "./analysisStream";
+import type { LiveStatsMessage, WireOperatorCounters, WireOperatorDescription } from "./analysisStream";
 
 // The custom stats a table scan reports about its row groups
 // (`parquet-engine/src/reading/scan_live_stats.rs`).
@@ -11,6 +11,13 @@ export const ROW_GROUP_FROM_MEMORY = "row_group_from_memory";
 export const ROW_GROUP_PRUNED_BY_STATISTICS = "row_group_pruned_by_statistics";
 export const ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER = "row_group_pruned_by_dynamic_filter";
 export const ROW_GROUP_PRUNED_BY_DICTIONARY = "row_group_pruned_by_dictionary";
+// The planning stats a table scan reports about what it chose from: how many
+// files its table holds, how many of them it reads, and how many row groups
+// those hold. Each of those row groups is then ruled out by its statistics
+// in planning, or read, found in memory or skipped as the scan runs.
+export const FILES_IN_TABLE = "files_in_table";
+export const FILES_SELECTED = "files_selected";
+export const ROW_GROUPS_IN_SELECTED_FILES = "row_groups_in_selected_files";
 
 // How long a stretch the rates of a statement that is still running are
 // measured over: its CPU time, rows and bytes during it, divided by its
@@ -47,10 +54,31 @@ const IO_COUNTER_NAMES = [
   "disk_cache_us",
 ] as const;
 
-// One operator of a dataflow.
+// One node of the statement's plan.
+export type RecordedPlanNode = {
+  // The node's line of the plan, as `EXPLAIN` prints it.
+  description: string;
+  // The ids of the nodes whose rows it reads.
+  inputs: number[];
+};
+
+// One operator of a dataflow. In a dataflow merged by plan node (see
+// `RecordedDataflow.mergedByPlanNode`) it is every operator created for one
+// node of the plan, as if they were one.
 export type RecordedOperator = {
-  // The operator's type name, such as `RowGroupFetcher`.
+  // The operator's type name, such as `RowGroupFetcher`. For a plan node's
+  // operators merged into one, the node's line of the plan.
   name: string;
+  // What tells it from another of the same name: `#3` for the dataflow's
+  // operator 3, and for a plan node's operators merged into one, for node 3
+  // of the plan.
+  tag: string;
+  // The id of the plan node it was created for. Absent for an operator that
+  // no plan node stands for, and when the server did not describe the plan.
+  planNode?: number;
+  // For a plan node's operators merged into one: those operators, by their
+  // indices in the dataflow as the server described it.
+  mergedOperators?: number[];
   // The indices of the operators whose output it reads.
   inputs: number[];
   // The indices of the operators whose result it uses without reading it as
@@ -63,6 +91,12 @@ export type RecordedOperator = {
   // The directory of the files the operator reported touching, which for a
   // table scan is the table's. Unknown until it reports a file.
   filesDirectory?: string;
+  // What each stat that the planning of its plan node reported adds up to,
+  // by the stat's name. A stat whose value is a number stands for that many,
+  // and any other for one. Planning happens before the dataflow runs, so
+  // these are of the whole run and not of a section of it. On the first of
+  // a plan node's operators, and on a plan node's operators merged into one.
+  planningStatTotals?: Map<string, number>;
 };
 
 // One worker's counters for a dataflow as of one moment. They are totals
@@ -101,14 +135,41 @@ export type RecordedDataflow = {
   finishedAtMsByWorker: Map<number, number>;
   // Oldest first.
   customStats: RecordedCustomStat[];
+  // The same dataflow with the operators created for each plan node merged
+  // into one. Absent when the server did not describe the statement's plan,
+  // and on a merged dataflow itself.
+  mergedByPlanNode?: PlanNodeMerge;
+};
+
+// A dataflow with the operators created for each plan node merged into one,
+// which holds what those operators did together. An operator that no plan
+// node stands for stays an operator of its own.
+export type PlanNodeMerge = {
+  dataflow: RecordedDataflow;
+  // Where each operator of the dataflow as the server described it went: the
+  // index of the merged operator that holds it.
+  mergedIndexOfOperator: number[];
+  // Whether the rows each of those operators sends count as rows of its
+  // merged operator. They do unless another operator of the same plan node
+  // takes them: a join's node holds the operators that prepare its build
+  // side as well as its probe, and only the probe's rows leave the node.
+  sendsRowsOutOfPlanNode: boolean[];
 };
 
 export type Recording = {
+  // The nodes of the statement's plan, by their ids. Absent when the server
+  // did not describe the plan.
+  planNodes?: RecordedPlanNode[];
   // In the order they ran.
   dataflows: RecordedDataflow[];
+  // The same dataflows, by the ids the server tells them apart by.
+  dataflowsById: Map<number, RecordedDataflow>;
   // How many row groups the statement's planning ruled out by their
   // statistics, by the directory of their file.
   rowGroupsPrunedInPlanning: Map<string, number>;
+  // What each planning stat adds up to, by the id of the plan node it was
+  // reported for and then by the stat's name.
+  planningStatTotalsByPlanNode: Map<number, Map<string, number>>;
   // How far into the run the backend's reports have got: the time of its
   // latest report or of its clock, whichever came last. Everything the
   // server reported before then is in the recording.
@@ -116,7 +177,24 @@ export type Recording = {
 };
 
 export function createRecording(): Recording {
-  return { dataflows: [], rowGroupsPrunedInPlanning: new Map(), reportedUntilMs: 0 };
+  return {
+    dataflows: [],
+    dataflowsById: new Map(),
+    rowGroupsPrunedInPlanning: new Map(),
+    planningStatTotalsByPlanNode: new Map(),
+    reportedUntilMs: 0,
+  };
+}
+
+// The totals of the planning stats reported for plan node `planNode`, which
+// later planning stats for the node are added to.
+function readPlanningStatTotals(recording: Recording, planNode: number): Map<string, number> {
+  let totals = recording.planningStatTotalsByPlanNode.get(planNode);
+  if (!totals) {
+    totals = new Map();
+    recording.planningStatTotalsByPlanNode.set(planNode, totals);
+  }
+  return totals;
 }
 
 // The directory a file is in, from the location a scan names it by:
@@ -138,35 +216,61 @@ export function recordLiveStats(recording: Recording, atMs: number, message: Liv
       const prunedSoFar = recording.rowGroupsPrunedInPlanning.get(directory) ?? 0;
       recording.rowGroupsPrunedInPlanning.set(directory, prunedSoFar + 1);
     }
+    if (message.plan_node !== null) {
+      const totals = readPlanningStatTotals(recording, message.plan_node);
+      const reported = typeof message.value === "number" ? message.value : 1;
+      totals.set(message.name, (totals.get(message.name) ?? 0) + reported);
+    }
+    return;
+  }
+  if (message.type === "plan_description") {
+    recording.planNodes = message.nodes.map((node) => ({ description: node.description, inputs: node.inputs }));
     return;
   }
   if (message.type === "operators_description") {
-    recording.dataflows.push({
-      startedAtMs: atMs,
-      operators: message.operators.map((operator) => ({
+    const isFirstOfPlanNode = (planNode: number, operatorIndex: number) =>
+      message.operators.findIndex((other) => other.plan_node === planNode) === operatorIndex;
+    const operators = message.operators.map(
+      (operator, operatorIndex): RecordedOperator => ({
         name: operator.name,
+        tag: `#${operatorIndex}`,
+        planNode: operator.plan_node ?? undefined,
+        planningStatTotals:
+          operator.plan_node !== null && isFirstOfPlanNode(operator.plan_node, operatorIndex)
+            ? readPlanningStatTotals(recording, operator.plan_node)
+            : undefined,
         inputs: operator.inputs,
         sideInputs: operator.side_inputs,
         countsRowsSent: false,
-      })),
-      snapshotsByWorker: new Map(),
-      finishedAtMsByWorker: new Map(),
-      customStats: [],
-    });
+      }),
+    );
+    const dataflow = createDataflow(atMs, operators);
+    if (recording.planNodes) {
+      dataflow.mergedByPlanNode = mergeOperatorsByPlanNode(atMs, message.operators, recording.planNodes);
+      for (const merged of dataflow.mergedByPlanNode.dataflow.operators) {
+        if (merged.planNode !== undefined) {
+          merged.planningStatTotals = readPlanningStatTotals(recording, merged.planNode);
+        }
+      }
+    }
+    recording.dataflows.push(dataflow);
+    recording.dataflowsById.set(message.dataflow, dataflow);
     return;
   }
 
-  // The server describes a dataflow before it sends anything else about it.
-  const dataflow = recording.dataflows[recording.dataflows.length - 1];
+  const dataflow = recording.dataflowsById.get(message.dataflow);
+  if (!dataflow) {
+    throw new Error(`the server reported on dataflow ${message.dataflow} before describing its operators`);
+  }
+  const merge = dataflow.mergedByPlanNode;
   if (message.type === "custom_stat") {
-    dataflow.customStats.push({
-      atMs,
-      worker: message.worker,
-      operator: message.operator,
-      name: message.name,
-    });
-    const operator = dataflow.operators[message.operator];
-    operator.filesDirectory ??= readFilesDirectory(message.value);
+    const filesDirectory = readFilesDirectory(message.value);
+    const recordCustomStat = (reportedIn: RecordedDataflow, operator: number) => {
+      reportedIn.customStats.push({ atMs, worker: message.worker, operator, name: message.name });
+      reportedIn.operators[operator].filesDirectory ??= filesDirectory;
+    };
+    recordCustomStat(dataflow, message.operator);
+    if (merge) recordCustomStat(merge.dataflow, merge.mergedIndexOfOperator[message.operator]);
     return;
   }
 
@@ -183,20 +287,137 @@ export function recordLiveStats(recording: Recording, atMs: number, message: Liv
     if (counters.rows_sent !== null) {
       dataflow.operators[counters.operator].countsRowsSent = true;
       rowsSent[counters.operator] = counters.rows_sent ?? 0;
+      if (merge?.sendsRowsOutOfPlanNode[counters.operator]) {
+        merge.dataflow.operators[merge.mergedIndexOfOperator[counters.operator]].countsRowsSent = true;
+      }
     }
     if (IO_COUNTER_NAMES.some((name) => counters[name] !== undefined)) {
       io.push(counters);
     }
   }
-  let snapshots = dataflow.snapshotsByWorker.get(message.worker);
+  const snapshot: WorkerSnapshot = {
+    atMs,
+    cpuUs,
+    rowsSent,
+    totalCpuUs,
+    unattributedCpuUs: message.unattributed_cpu_us,
+    io,
+  };
+  addWorkerSnapshot(dataflow, message.worker, snapshot, message.finished);
+  if (merge) {
+    addWorkerSnapshot(merge.dataflow, message.worker, mergeSnapshotByPlanNode(merge, snapshot), message.finished);
+  }
+}
+
+function createDataflow(startedAtMs: number, operators: RecordedOperator[]): RecordedDataflow {
+  return { startedAtMs, operators, snapshotsByWorker: new Map(), finishedAtMsByWorker: new Map(), customStats: [] };
+}
+
+// Adds what one worker reported about the dataflow, and whether that was its
+// last report.
+function addWorkerSnapshot(dataflow: RecordedDataflow, worker: number, snapshot: WorkerSnapshot, isLast: boolean) {
+  let snapshots = dataflow.snapshotsByWorker.get(worker);
   if (!snapshots) {
     snapshots = [];
-    dataflow.snapshotsByWorker.set(message.worker, snapshots);
+    dataflow.snapshotsByWorker.set(worker, snapshots);
   }
-  snapshots.push({ atMs, cpuUs, rowsSent, totalCpuUs, unattributedCpuUs: message.unattributed_cpu_us, io });
-  if (message.finished) {
-    dataflow.finishedAtMsByWorker.set(message.worker, atMs);
+  snapshots.push(snapshot);
+  if (isLast) {
+    dataflow.finishedAtMsByWorker.set(worker, snapshot.atMs);
   }
+}
+
+// The dataflow the server described with `operators`, with the operators
+// created for each of `planNodes` merged into one. The merged operators are
+// in the order their first operators are in. One reads another where any of
+// its operators reads any of the other's.
+function mergeOperatorsByPlanNode(
+  startedAtMs: number,
+  operators: WireOperatorDescription[],
+  planNodes: RecordedPlanNode[],
+): PlanNodeMerge {
+  const merged: RecordedOperator[] = [];
+  // Where each plan node's operators went, and which operators they are.
+  const mergedByPlanNode = new Map<number, { mergedIndex: number; operators: number[] }>();
+  const mergedIndexOfOperator = operators.map((operator, operatorIndex) => {
+    const planNode = operator.plan_node;
+    if (planNode === null) {
+      merged.push({ name: operator.name, tag: "", inputs: [], sideInputs: [], countsRowsSent: false });
+      return merged.length - 1;
+    }
+    const existing = mergedByPlanNode.get(planNode);
+    if (existing) {
+      existing.operators.push(operatorIndex);
+      return existing.mergedIndex;
+    }
+    const mergedOperators = [operatorIndex];
+    mergedByPlanNode.set(planNode, { mergedIndex: merged.length, operators: mergedOperators });
+    merged.push({
+      name: planNodes[planNode].description,
+      tag: `#${planNode}`,
+      planNode,
+      mergedOperators,
+      inputs: [],
+      sideInputs: [],
+      countsRowsSent: false,
+    });
+    return merged.length - 1;
+  });
+
+  // Every input is added before any side input, so that a merged operator
+  // that both reads another and uses its result is drawn as reading it.
+  const addReads = (pickRead: (operator: WireOperatorDescription) => number[], isSideInput: boolean) => {
+    operators.forEach((operator, operatorIndex) => {
+      const readerIndex = mergedIndexOfOperator[operatorIndex];
+      const reader = merged[readerIndex];
+      for (const read of pickRead(operator)) {
+        const readIndex = mergedIndexOfOperator[read];
+        if (readIndex === readerIndex || reader.inputs.includes(readIndex) || reader.sideInputs.includes(readIndex)) {
+          continue;
+        }
+        (isSideInput ? reader.sideInputs : reader.inputs).push(readIndex);
+      }
+    });
+  };
+  addReads((operator) => operator.inputs, false);
+  addReads((operator) => operator.side_inputs, true);
+
+  const sendsRowsOutOfPlanNode = operators.map((_, operatorIndex) =>
+    operators.every(
+      (reader, readerIndex) =>
+        mergedIndexOfOperator[readerIndex] !== mergedIndexOfOperator[operatorIndex] ||
+        !(reader.inputs.includes(operatorIndex) || reader.side_inputs.includes(operatorIndex)),
+    ),
+  );
+  return { dataflow: createDataflow(startedAtMs, merged), mergedIndexOfOperator, sendsRowsOutOfPlanNode };
+}
+
+// What a worker reported about a dataflow's operators, as a report about the
+// dataflow merged by plan node: each merged operator has the CPU time and IO
+// of its operators together, and the rows of those that send theirs out of
+// the plan node.
+function mergeSnapshotByPlanNode(merge: PlanNodeMerge, snapshot: WorkerSnapshot): WorkerSnapshot {
+  const mergedCount = merge.dataflow.operators.length;
+  const cpuUs = new Float64Array(mergedCount);
+  const rowsSent = new Float64Array(mergedCount);
+  merge.mergedIndexOfOperator.forEach((mergedIndex, operator) => {
+    cpuUs[mergedIndex] += snapshot.cpuUs[operator];
+    if (merge.sendsRowsOutOfPlanNode[operator]) rowsSent[mergedIndex] += snapshot.rowsSent[operator];
+  });
+  const ioByMergedIndex = new Map<number, WireOperatorCounters>();
+  for (const counters of snapshot.io) {
+    const mergedIndex = merge.mergedIndexOfOperator[counters.operator];
+    let mergedCounters = ioByMergedIndex.get(mergedIndex);
+    if (!mergedCounters) {
+      mergedCounters = { operator: mergedIndex };
+      ioByMergedIndex.set(mergedIndex, mergedCounters);
+    }
+    for (const name of IO_COUNTER_NAMES) {
+      const counter = counters[name];
+      if (counter !== undefined) mergedCounters[name] = (mergedCounters[name] ?? 0) + counter;
+    }
+  }
+  return { ...snapshot, cpuUs, rowsSent, io: [...ioByMergedIndex.values()] };
 }
 
 // The index of the last of `items`, which are ordered by `atMs`, that is not
@@ -313,7 +534,10 @@ function sumReportedIoAt(dataflow: RecordedDataflow, workers: ReadonlySet<number
 // reports. A report says how much CPU time the worker had used and how many
 // rows it had sent by then, not when, so what one report adds to the one
 // before is spread evenly over the stretch before it, up to
-// `REPORT_SPREAD_MS` long.
+// `REPORT_SPREAD_MS` long. A worker's first report is spread no further back
+// than the dataflow's start: nothing of it was done before then, and a
+// stretch reaching back before the run would put part of the report outside
+// the run, where no section counts it.
 type CounterEstimate = {
   // The worker's latest report by that moment, if it had made one.
   reported?: WorkerSnapshot;
@@ -324,12 +548,12 @@ type CounterEstimate = {
   shareOfNext: number;
 };
 
-function estimateCountersAt(snapshots: WorkerSnapshot[], atMs: number): CounterEstimate {
+function estimateCountersAt(dataflow: RecordedDataflow, snapshots: WorkerSnapshot[], atMs: number): CounterEstimate {
   const reportedIndex = findLastIndexAt(snapshots, atMs);
   const reported: WorkerSnapshot | undefined = snapshots[reportedIndex];
   const next: WorkerSnapshot | undefined = snapshots[reportedIndex + 1];
   if (!next) return { reported, shareOfNext: 0 };
-  const spreadStartMs = Math.max(reported ? reported.atMs : -Infinity, next.atMs - REPORT_SPREAD_MS);
+  const spreadStartMs = Math.max(reported ? reported.atMs : dataflow.startedAtMs, next.atMs - REPORT_SPREAD_MS);
   const shareOfNext = Math.max(0, (atMs - spreadStartMs) / (next.atMs - spreadStartMs));
   return { reported, next, shareOfNext };
 }
@@ -343,10 +567,15 @@ function readEstimatedCounter(estimate: CounterEstimate, read: (snapshot: Worker
 
 // How much one worker's counter grew during `section`: the CPU time it used
 // or the rows it sent then. `read` picks the counter out of a report.
-function measureGrowthIn(snapshots: WorkerSnapshot[], section: Section, read: (snapshot: WorkerSnapshot) => number) {
+function measureGrowthIn(
+  dataflow: RecordedDataflow,
+  snapshots: WorkerSnapshot[],
+  section: Section,
+  read: (snapshot: WorkerSnapshot) => number,
+) {
   return (
-    readEstimatedCounter(estimateCountersAt(snapshots, section.endMs), read) -
-    readEstimatedCounter(estimateCountersAt(snapshots, section.startMs), read)
+    readEstimatedCounter(estimateCountersAt(dataflow, snapshots, section.endMs), read) -
+    readEstimatedCounter(estimateCountersAt(dataflow, snapshots, section.startMs), read)
   );
 }
 
@@ -368,10 +597,10 @@ function sumSectionTotals(
   let unattributedCpuUs = 0;
   for (const [worker, snapshots] of dataflow.snapshotsByWorker) {
     if (!workers.has(worker)) continue;
-    unattributedCpuUs += measureGrowthIn(snapshots, section, (snapshot) => snapshot.unattributedCpuUs);
+    unattributedCpuUs += measureGrowthIn(dataflow, snapshots, section, (snapshot) => snapshot.unattributedCpuUs);
     operators.forEach((totals, operator) => {
-      totals.cpuUs += measureGrowthIn(snapshots, section, (snapshot) => snapshot.cpuUs[operator]);
-      totals.rowsSent += measureGrowthIn(snapshots, section, (snapshot) => snapshot.rowsSent[operator]);
+      totals.cpuUs += measureGrowthIn(dataflow, snapshots, section, (snapshot) => snapshot.cpuUs[operator]);
+      totals.rowsSent += measureGrowthIn(dataflow, snapshots, section, (snapshot) => snapshot.rowsSent[operator]);
     });
   }
   return { operators, unattributedCpuUs };
@@ -460,7 +689,7 @@ export function readDataflowState(
       rowsPerSecond: inRateSection.operators[operator].rowsSent / (rateUs / 1_000_000),
       ioBytesPerSecond: sumIoBytes(inRateSection.operators[operator]) / (rateUs / 1_000_000),
       coresBusyByWorker: workerSnapshots.map(
-        (snapshots) => measureGrowthIn(snapshots, rateSection, (snapshot) => snapshot.cpuUs[operator]) / rateUs,
+        (snapshots) => measureGrowthIn(dataflow, snapshots, rateSection, (snapshot) => snapshot.cpuUs[operator]) / rateUs,
       ),
       customStatCounts: customStatCounts[operator],
     }),
@@ -478,7 +707,7 @@ export function readDataflowState(
     unattributedCpuUs: inSection.unattributedCpuUs,
     coresBusy: (sumOperatorsCpuUs(inRateSection.operators) + inRateSection.unattributedCpuUs) / rateUs,
     coresBusyByWorker: workerSnapshots.map(
-      (snapshots) => measureGrowthIn(snapshots, rateSection, (snapshot) => snapshot.totalCpuUs) / rateUs,
+      (snapshots) => measureGrowthIn(dataflow, snapshots, rateSection, (snapshot) => snapshot.totalCpuUs) / rateUs,
     ),
     finishedWorkers,
   };
@@ -518,7 +747,7 @@ export function sampleCoresBusy(
       if (!lookedAtWorkers.has(worker)) continue;
       for (let edge = 0; edge <= sampleCount; edge += 1) {
         cpuUsAtEdge[edge] += readEstimatedCounter(
-          estimateCountersAt(snapshots, edge * sampleMs),
+          estimateCountersAt(dataflow, snapshots, edge * sampleMs),
           (snapshot) => snapshot.totalCpuUs,
         );
       }

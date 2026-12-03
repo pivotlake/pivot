@@ -173,6 +173,12 @@ impl std::fmt::Debug for LiveStatsSubscription {
 /// What a [`LiveStatsSubscription`] receives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveStatsMessage {
+    /// The nodes of the query's plan, sent once by whoever executes the plan,
+    /// before the plan is compiled and so before every other message. A
+    /// node's place in `nodes` is its id, which is what
+    /// [`OperatorDescription::plan_node_id`] and
+    /// [`PlanningStat::plan_node_id`] name it by.
+    PlanDescription { nodes: Vec<PlanNodeDescription> },
     /// One stat the query's planning reported, sent the moment it was
     /// reported, so before the `OperatorsDescription` of the dataflow that
     /// planning leads to.
@@ -194,6 +200,16 @@ pub enum LiveStatsMessage {
     Statistics(WorkerDataFlowStats),
     /// One stat an operator reported, sent the moment it was reported.
     CustomStat(CustomStat),
+}
+
+/// One node of a query's plan, as [`LiveStatsMessage::PlanDescription`]
+/// describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanNodeDescription {
+    /// The node as `EXPLAIN` prints it on its line of the plan.
+    pub description: String,
+    /// The ids of the nodes whose rows this node reads.
+    pub inputs: Vec<Identifier>,
 }
 
 /// One operator of a dataflow, as
@@ -249,11 +265,28 @@ pub struct OperatorStats {
 
 impl LiveStatsMessage {
     /// This message as JSON, the form a client receives it in. Its `type` is
-    /// `planning_stat`, `operators_description`, `statistics` or
-    /// `custom_stat`. Durations are whole microseconds, in the fields whose
+    /// `plan_description`, `planning_stat`, `operators_description`,
+    /// `statistics` or `custom_stat`. Durations are whole microseconds, in the fields whose
     /// names end in `_us`.
     pub fn to_json(&self) -> serde_json::Value {
         match self {
+            LiveStatsMessage::PlanDescription { nodes } => {
+                let nodes: Vec<serde_json::Value> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(plan_node_id, node)| {
+                        serde_json::json!({
+                            "plan_node": plan_node_id,
+                            "description": node.description,
+                            "inputs": node.inputs,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "type": "plan_description",
+                    "nodes": nodes,
+                })
+            }
             LiveStatsMessage::PlanningStat(stat) => serde_json::json!({
                 "type": "planning_stat",
                 "plan_node": stat.plan_node_id,
