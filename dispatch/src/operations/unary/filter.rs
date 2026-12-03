@@ -14,6 +14,13 @@
 //! is the consumer's call, carried as a [`RowDelivery`]: an operator that acts
 //! on early rows needs them as soon as they are selected, and for it each
 //! input batch's survivors are gathered out of that batch and sent at once.
+//!
+//! A scan may leave the rows a table format deleted in its batches, with a
+//! last column marking the rows left live (see [`with_live_rows`]), for a
+//! filter right above it, whose conditions cannot fail on any row, to drop: the filter takes the column off, selects
+//! by its own conditions, and keeps of their survivors those the column
+//! marks, so the deleted rows go with the filter's own copy of its survivors
+//! rather than with a copy of every live row before it.
 
 use crate::RECORD_BATCH_SIZE;
 use crate::api::OperatorBuildContext;
@@ -26,6 +33,42 @@ use crate::operations::unary::{Unary, UnaryFactory};
 use crate::operations::{Built, BuiltUnary};
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::{BooleanBuffer, Buffer};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use std::sync::{Arc, LazyLock};
+
+/// The name of the column a scan appends to mark the rows of a batch left
+/// live, when it leaves the rows a table format deleted for the filter above
+/// it to drop.
+pub const LIVE_ROWS_FIELD_NAME: &str = "__pivot_live_rows";
+
+static LIVE_ROWS_FIELD: LazyLock<FieldRef> =
+    LazyLock::new(|| Arc::new(Field::new(LIVE_ROWS_FIELD_NAME, DataType::Boolean, false)));
+
+/// `schema` with the live-rows column after its own, for every batch a scan
+/// marks with [`with_live_rows`] to share.
+pub fn schema_with_live_rows(schema: &Schema) -> SchemaRef {
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .cloned()
+        .chain([LIVE_ROWS_FIELD.clone()])
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// `batch` with `live`, one bit per row set for the rows left live, as its
+/// last column, under `schema` (from [`schema_with_live_rows`]).
+pub fn with_live_rows(batch: RecordBatch, live: BooleanBuffer, schema: SchemaRef) -> RecordBatch {
+    let (_, mut columns, row_count) = batch.into_parts();
+    debug_assert_eq!(live.len(), row_count);
+    columns.push(Arc::new(BooleanArray::new(live, None)));
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )
+    .expect("the schema is the batch's with the live-rows column")
+}
 
 /// The row positions a filter mask keeps: true bits, with a null mask entry
 /// dropping the row (Arrow's filter semantics).
@@ -113,6 +156,7 @@ where
             allocator: SlabAllocator::new(false),
             accumulator: None,
             scratch: SelectionScratch::default(),
+            schema_without_live_rows: None,
         })
     }
 }
@@ -137,6 +181,10 @@ where
     accumulator: Option<BatchAccumulator>,
     /// Lent to the closure for the selection of each batch.
     scratch: SelectionScratch,
+    /// The schema of the last batch that came with a live-rows column, and
+    /// that schema without it, so the column is taken off without a schema
+    /// built per batch.
+    schema_without_live_rows: Option<(SchemaRef, SchemaRef)>,
 }
 
 impl<F> Filter<F>
@@ -259,6 +307,82 @@ where
         Ok(())
     }
 
+    /// `batch` without its live-rows column, and the rows that column marks
+    /// live; `batch` as it is, and no rows, when it has none.
+    fn take_live_rows(&mut self, batch: RecordBatch) -> (RecordBatch, Option<BooleanBuffer>) {
+        let schema = batch.schema();
+        let Some(last) = schema.fields().last() else {
+            return (batch, None);
+        };
+        if last.name() != LIVE_ROWS_FIELD_NAME {
+            return (batch, None);
+        }
+        let without = match &self.schema_without_live_rows {
+            Some((with, without)) if Arc::ptr_eq(with, &schema) => without.clone(),
+            _ => {
+                let fields = &schema.fields()[..schema.fields().len() - 1];
+                let without = Arc::new(Schema::new_with_metadata(
+                    fields.to_vec(),
+                    schema.metadata().clone(),
+                ));
+                self.schema_without_live_rows = Some((schema.clone(), without.clone()));
+                without
+            }
+        };
+        let (_, mut columns, row_count) = batch.into_parts();
+        let live = columns
+            .pop()
+            .expect("the live-rows column is the last")
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("the live-rows column is boolean")
+            .values()
+            .clone();
+        let batch = RecordBatch::try_new_with_options(
+            without,
+            columns,
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )
+        .expect("the batch's own columns match its schema");
+        (batch, Some(live))
+    }
+
+    /// `selection`, of a batch of `rows` rows, less the rows `live` leaves
+    /// out.
+    fn keep_live_rows(
+        &mut self,
+        selection: RowSelection,
+        live: &BooleanBuffer,
+        rows: usize,
+    ) -> RowSelection {
+        match selection {
+            RowSelection::All if live.count_set_bits() == rows => RowSelection::All,
+            RowSelection::All => {
+                let chunks = live.bit_chunks();
+                self.scratch.mask_words.clear();
+                self.scratch.mask_words.extend(chunks.iter());
+                if chunks.remainder_len() > 0 {
+                    self.scratch.mask_words.push(chunks.remainder_bits());
+                }
+                RowSelection::Mask
+            }
+            RowSelection::Mask => {
+                let chunks = live.bit_chunks();
+                let live_words = chunks.iter().chain([chunks.remainder_bits()]);
+                for (word, live_word) in self.scratch.mask_words.iter_mut().zip(live_words) {
+                    *word &= live_word;
+                }
+                RowSelection::Mask
+            }
+            RowSelection::Indices => {
+                self.scratch
+                    .positions
+                    .retain(|&position| live.value(position as usize));
+                RowSelection::Indices
+            }
+        }
+    }
+
     /// The accumulator coalesces into a fixed schema, but consecutive batches
     /// need not share one: a variant column shredded differently file to file
     /// arrives as a different struct type each time. When the schema changes,
@@ -297,10 +421,15 @@ where
         _io: &mut crate::io::OperatorIO,
     ) -> unary::Result<()> {
         self.scratch.positions.clear();
+        let (batch, live) = self.take_live_rows(batch);
         let selection = (self.func)(&batch, &mut self.allocator, &mut self.scratch)?;
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        let selection = match &live {
+            Some(live) => self.keep_live_rows(selection, live, batch.num_rows()),
+            None => selection,
+        };
         match selection {
             // Pass-through, so flows that depend on prompt delivery (e.g. a
             // downstream LIMIT cancelling upstream) see every batch as soon
@@ -384,6 +513,60 @@ mod tests {
             .unwrap()
             .values()
             .to_vec()
+    }
+
+    /// `batch` with the rows `live` names marked live.
+    fn with_live(batch: RecordBatch, live: impl Fn(usize) -> bool) -> RecordBatch {
+        let marks = BooleanBuffer::collect_bool(batch.num_rows(), live);
+        let schema = schema_with_live_rows(&batch.schema());
+        with_live_rows(batch, marks, schema)
+    }
+
+    #[test]
+    fn rows_left_unmarked_live_are_dropped_whichever_way_the_rows_are_selected() {
+        init_test_free_pool(4);
+        let values: Vec<i32> = (0..100).collect();
+        let marked = || vec![with_live(batch(&values), |row| row % 3 != 0)];
+        let every_row = filter_operator(
+            |_: &RecordBatch, _: &mut SlabAllocator, _: &mut SelectionScratch| {
+                Ok(RowSelection::All)
+            },
+        );
+        let even_by_mask = filter_operator(
+            |b: &RecordBatch, _: &mut SlabAllocator, scratch: &mut SelectionScratch| {
+                select_by_mask(scratch, b.num_rows(), |row| row % 2 == 0)
+            },
+        );
+        let even_by_index = filter_operator(
+            |b: &RecordBatch, _: &mut SlabAllocator, scratch: &mut SelectionScratch| {
+                scratch
+                    .positions
+                    .extend((0..b.num_rows() as u32).filter(|row| row % 2 == 0));
+                Ok(RowSelection::Indices)
+            },
+        );
+
+        let all = run_unary_to_completion(every_row, marked());
+        let by_mask = run_unary_to_completion(even_by_mask, marked());
+        let by_index = run_unary_to_completion(even_by_index, marked());
+
+        let live: Vec<i32> = values.iter().copied().filter(|v| v % 3 != 0).collect();
+        let even_live: Vec<i32> = live.iter().copied().filter(|v| v % 2 == 0).collect();
+        assert_eq!(all.iter().flat_map(i32_col).collect::<Vec<_>>(), live);
+        assert_eq!(
+            by_mask.iter().flat_map(i32_col).collect::<Vec<_>>(),
+            even_live
+        );
+        assert_eq!(
+            by_index.iter().flat_map(i32_col).collect::<Vec<_>>(),
+            even_live
+        );
+        assert!(
+            all.iter()
+                .chain(&by_mask)
+                .chain(&by_index)
+                .all(|b| b.num_columns() == 1)
+        );
     }
 
     #[test]
