@@ -79,6 +79,7 @@ use crate::types::columns::TableColumns;
 use crate::types::deletes::{
     DeleteSource, DeleteSourceError, DeletedPositionsCollector, ScannedDeleteFile,
 };
+use crate::types::deletion_bitmap::DeletionBitmapBuilder;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata};
 use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
@@ -93,7 +94,6 @@ use dispatch::io::{
 };
 use dispatch::memory::memory_ctx;
 use dispatch::{SharedWorkQueueReceiver, SharedWorkQueueSender};
-use roaring::RoaringTreemap;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -274,10 +274,10 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         let read_ahead_charge =
             io.charge_read_ahead(self.read_medium, delete_bytes + row_group_bytes);
         let files_awaiting_deletes = self.files_awaiting_deletes().clone();
-        let deleted = deletes
-            .read_positions()
-            .map(|read| RoaringTreemap::clone(read))
-            .unwrap_or_default();
+        let deleted = DeletionBitmapBuilder::new(deletes.stored_row_count());
+        if let Some(read) = deletes.read_positions() {
+            deleted.add_bitmap(read).map_err(crate::op_err)?;
+        }
         // Whichever worker gathers the last position releases the file: this
         // one when that is a blob's, a decoder's when it is a Parquet file's.
         let collector = Arc::new(DeletedPositionsCollector::new(
@@ -340,8 +340,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     ) -> dispatch::UnaryResult<()> {
         let row_groups = match source {
             DeleteSource::Blob { decode, .. } => {
-                let positions = decode(&bytes).map_err(dispatch::UnaryError::Operator)?;
-                collector.add(positions);
+                decode(&bytes, collector.deleted()).map_err(dispatch::UnaryError::Operator)?;
                 Vec::new()
             }
             DeleteSource::ParquetFile {

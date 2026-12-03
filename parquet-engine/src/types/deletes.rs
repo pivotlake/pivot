@@ -14,6 +14,7 @@
 //! batch decoded from one goes to the collector, not to the scan's output.
 
 use crate::types::columns::TableColumns;
+use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
 use crate::types::projection::Projection;
 use arrow_array::RecordBatch;
 use object_storage::{DataFile, FileSlice};
@@ -25,15 +26,16 @@ use std::sync::{Arc, Mutex};
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
-/// Decodes the bytes of a [`DeleteSource::Blob`] into the positions they
-/// delete.
+/// Decodes the bytes of a [`DeleteSource::Blob`], adding the positions they
+/// delete to those collected so far.
 pub type DecodeDeletedPositions =
-    Arc<dyn Fn(&[u8]) -> Result<RoaringTreemap, DeleteError> + Send + Sync>;
+    Arc<dyn Fn(&[u8], &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a
-/// [`DeleteSource::ParquetFile`] delete to those collected so far.
+/// [`DeleteSource::ParquetFile`] delete to those collected so far, on any
+/// number of workers at once.
 pub type CollectDeletedPositions =
-    Arc<dyn Fn(&RecordBatch, &mut RoaringTreemap) -> Result<(), DeleteError> + Send + Sync>;
+    Arc<dyn Fn(&RecordBatch, &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
 
 /// A source of deleted positions the engine could not read: the object
 /// would not open, or is no Parquet file of the columns it is read by. What
@@ -81,7 +83,7 @@ impl DeleteSource {
 /// that may hold any.
 pub struct FileDeletes {
     /// The deleted positions already read, by position in the file.
-    read_positions: Option<Arc<RoaringTreemap>>,
+    read_positions: Option<Arc<DeletionBitmap>>,
     /// Where the rest are stored. A scan reads them when it reaches the file.
     unread_sources: Vec<DeleteSource>,
     /// How many of the file's rows are deleted in all, when the table's
@@ -101,7 +103,8 @@ impl FileDeletes {
         deleted_row_count: Option<u64>,
     ) -> Self {
         Self {
-            read_positions: read_positions.map(Arc::new),
+            read_positions: read_positions
+                .map(|positions| Arc::new(DeletionBitmap::from_treemap(&positions))),
             unread_sources,
             deleted_row_count,
             stored_row_count: 0,
@@ -119,8 +122,13 @@ impl FileDeletes {
     }
 
     /// The deleted positions already read.
-    pub fn read_positions(&self) -> Option<&Arc<RoaringTreemap>> {
+    pub fn read_positions(&self) -> Option<&Arc<DeletionBitmap>> {
         self.read_positions.as_ref()
+    }
+
+    /// How many rows the file stores, deleted ones included.
+    pub fn stored_row_count(&self) -> u64 {
+        self.stored_row_count
     }
 
     /// Where the positions still to be read are stored.
@@ -137,24 +145,24 @@ impl FileDeletes {
 
 /// Takes every position deleted from a data file, once a scan has gathered
 /// them all.
-pub type ReleaseDeletedPositions = Box<dyn FnOnce(RoaringTreemap) + Send>;
+pub type ReleaseDeletedPositions = Box<dyn FnOnce(DeletionBitmap) + Send>;
 
 /// The positions deleted from one data file as a scan gathers them from the
-/// file's sources, on whichever workers decode them.
+/// file's sources, on whichever workers decode them, each adding its own
+/// without waiting on the others.
 ///
 /// It starts from the positions planning read and counts the parts still to
 /// come: a source whose bytes are not back, and each row group of a Parquet
 /// source not decoded to its last row. Once none is left it hands every
 /// position gathered to what the scan releases the file's row groups with.
 pub struct DeletedPositionsCollector {
-    gathering: Mutex<Gathering>,
+    deleted: DeletionBitmapBuilder,
+    parts: Mutex<Parts>,
 }
 
-struct Gathering {
-    /// The positions gathered so far.
-    deleted: RoaringTreemap,
+struct Parts {
     /// How many parts are still to come.
-    parts_left: usize,
+    left: usize,
     /// What takes the positions once they are all gathered; `None` once it
     /// has.
     release: Option<ReleaseDeletedPositions>,
@@ -163,54 +171,46 @@ struct Gathering {
 impl DeletedPositionsCollector {
     /// A collector holding `deleted`, with `sources` sources still to be
     /// read, that hands every position to `release` once they are gathered.
-    pub fn new(deleted: RoaringTreemap, sources: usize, release: ReleaseDeletedPositions) -> Self {
+    pub fn new(
+        deleted: DeletionBitmapBuilder,
+        sources: usize,
+        release: ReleaseDeletedPositions,
+    ) -> Self {
         assert!(sources > 0, "positions are gathered from a source");
         Self {
-            gathering: Mutex::new(Gathering {
-                deleted,
-                parts_left: sources,
+            deleted,
+            parts: Mutex::new(Parts {
+                left: sources,
                 release: Some(release),
             }),
         }
     }
 
-    /// Add `positions` to those gathered so far.
-    pub fn add(&self, positions: RoaringTreemap) {
-        self.gathering.lock().unwrap().deleted |= positions;
-    }
-
-    /// Hand `collect` the positions gathered so far, for it to add to.
-    pub fn collect<E>(
-        &self,
-        collect: impl FnOnce(&mut RoaringTreemap) -> Result<(), E>,
-    ) -> Result<(), E> {
-        collect(&mut self.gathering.lock().unwrap().deleted)
+    /// The positions gathered so far, for a part to add its own to.
+    pub fn deleted(&self) -> &DeletionBitmapBuilder {
+        &self.deleted
     }
 
     /// Count `row_groups` more parts to come: the row groups a Parquet
     /// source turned out to hold, before any of them is sent to be decoded.
     pub fn expect_row_groups(&self, row_groups: usize) {
-        self.gathering.lock().unwrap().parts_left += row_groups;
+        self.parts.lock().unwrap().left += row_groups;
     }
 
     /// Count one part as gathered: a source read, or a row group decoded to
-    /// its last row. The last one releases the positions.
+    /// its last row. The last one releases the positions. A part adds its
+    /// positions before it counts as gathered, so the lock orders every
+    /// part's positions before the release.
     pub fn finish_part(&self) {
-        let gathered = {
-            let mut gathering = self.gathering.lock().unwrap();
-            gathering.parts_left -= 1;
-            (gathering.parts_left == 0).then(|| {
-                let release = gathering
-                    .release
-                    .take()
-                    .expect("positions are released once");
-                (release, std::mem::take(&mut gathering.deleted))
-            })
+        let release = {
+            let mut parts = self.parts.lock().unwrap();
+            parts.left -= 1;
+            (parts.left == 0).then(|| parts.release.take().expect("positions are released once"))
         };
         // Released outside the lock: releasing queues row groups and wakes
         // workers.
-        if let Some((release, deleted)) = gathered {
-            release(deleted);
+        if let Some(release) = release {
+            release(self.deleted.finish());
         }
     }
 }
@@ -250,8 +250,7 @@ impl ScannedDeleteFile {
     /// Add the positions the rows of `batch`, decoded from the file, delete
     /// to those gathered for the data file.
     pub fn collect(&self, batch: &RecordBatch) -> Result<(), DeleteError> {
-        self.collector
-            .collect(|deleted| (self.collect)(batch, deleted))
+        (self.collect)(batch, self.collector.deleted())
     }
 
     /// Count one of the file's row groups as decoded to its last row.

@@ -28,7 +28,7 @@ mod writer;
 
 use crate::types::columns::TableColumns;
 use crate::types::deletes::FileDeletes;
-use crate::types::metadata::{RowGroupMetadata, containers_covering};
+use crate::types::metadata::RowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{
@@ -72,10 +72,9 @@ impl FileRowGroups {
         let deletes = Arc::new(deletes);
         for row_group in &mut self.row_groups {
             let holds_none = deletes.is_read()
-                && deletes.read_positions().is_none_or(|deleted| {
-                    let positions = containers_covering(&row_group.file_positions());
-                    deleted.range_cardinality(positions) == 0
-                });
+                && deletes
+                    .read_positions()
+                    .is_none_or(|deleted| !deleted.any_deleted_in(row_group.file_positions()));
             if holds_none {
                 continue;
             }
@@ -281,17 +280,11 @@ mod tests {
     }
 
     #[test]
-    fn a_row_group_sharing_a_container_with_a_deleted_row_is_handed_none_of_its_own() {
-        let container = 1 << 16;
-        let mut file = file_of_row_groups(&[container + 10, container]);
+    fn a_row_group_sharing_a_word_with_a_deleted_row_is_handed_no_deletes() {
+        let mut file = file_of_row_groups(&[70, 64]);
 
-        file.mark_deletes(FileDeletes::from_positions(
-            [container as u64 + 5].into_iter().collect(),
-        ));
+        file.mark_deletes(FileDeletes::from_positions([65].into_iter().collect()));
 
-        assert_eq!(
-            deleted_per_row_group(&file),
-            vec![Some(vec![container as u32 + 5]), Some(vec![])]
-        );
+        assert_eq!(deleted_per_row_group(&file), vec![Some(vec![65]), None]);
     }
 }
