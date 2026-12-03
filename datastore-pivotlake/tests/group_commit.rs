@@ -174,7 +174,7 @@ fn commit_a_queued_compaction_alone_between_append_groups() {
             .map(|value| stage_insert(&db.datastore, value))
             .collect();
 
-        let (commits, compaction) = table.with_commit_turn(|| {
+        let (commits, compaction) = table.with_commit_lock(|| {
             let mut inserts = inserts.into_iter();
             let mut commits: Vec<_> = inserts.by_ref().take(2).map(start_commit).collect();
             table.wait_for_queued_commits(2);
@@ -213,7 +213,7 @@ fn give_snapshot_expiry_its_turn_between_append_groups() {
         .map(|value| stage_insert(&db.datastore, value))
         .collect();
 
-    let (commits, expiry) = table.with_commit_turn(|| {
+    let (commits, expiry) = table.with_commit_lock(|| {
         let mut inserts = inserts.into_iter();
         let mut commits: Vec<_> = inserts.by_ref().take(2).map(start_commit).collect();
         table.wait_for_queued_commits(2);

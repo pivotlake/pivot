@@ -267,14 +267,14 @@ async fn write_and_commit_merges(
     // The swap goes through the datastore's one in-process write path, under
     // the table's commit queue.
     let swap = {
-        let removed: Vec<RemovedFile<'_>> = inputs
+        let removed: Vec<RemovedFile> = inputs
             .iter()
             .map(|file| RemovedFile {
-                partition: &partition,
-                path: &file.file().path,
+                partition: partition.clone(),
+                path: file.file().path.clone(),
             })
             .collect();
-        datastore.commit_to_table(id, &removed, outputs.clone(), false)
+        datastore.commit_to_table(id, removed, outputs.clone(), false)
     };
     match swap.await {
         Ok(()) => all_written,

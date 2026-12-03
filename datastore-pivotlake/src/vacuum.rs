@@ -125,7 +125,7 @@ impl Vacuumer {
     ///
     /// Store list/get/delete and the metadata reads are synchronous
     /// (blocking HTTP for S3), so each step runs on the blocking pool; the
-    /// wait for a table's commit turn holds no thread.
+    /// wait for a table's commit lock holds no thread.
     pub async fn vacuum_all(&self, now_ms: u64) -> Result<()> {
         let mut first_error = None;
         for (name, table) in self.datastore.tables() {
@@ -170,7 +170,7 @@ impl Vacuumer {
         run_on_blocking_pool(move || {
             if let Some(expired) = expired {
                 // The deletions read manifests and delete objects, which no
-                // writer should wait for: the commit turn has ended, and
+                // writer should wait for: the commit lock is released, and
                 // `table` is at the version the expiry committed.
                 table.delete_snapshot_objects(&expired);
             }
@@ -179,24 +179,24 @@ impl Vacuumer {
         .await
     }
 
-    /// Expire the snapshots of the table `id` in a commit turn of its own,
+    /// Expire the snapshots of the table `id` under the table's commit lock,
     /// publish the version that wrote, and hand back the table at the
-    /// version the turn left it at with what the expiry dropped; `None`
+    /// version the expiry left it at with what the expiry dropped; `None`
     /// when no expiry committed.
     ///
-    /// The turn is taken every round, in the queue's order with every INSERT
+    /// The lock is taken every round, in the queue's order with every INSERT
     /// and merge. Most rounds find nothing expired, which the metadata of the
     /// version the datastore holds says with nothing read: such a round holds
-    /// the turn for that look alone.
+    /// the lock for that look alone.
     ///
-    /// An expiry is a commit like any other in-process write. In its turn it
-    /// works from the version the datastore holds then, which an INSERT may
-    /// have advanced while the turn was waited for; the format retries a
+    /// An expiry is a commit like any other in-process write. Under the lock
+    /// it works from the version the datastore holds then, which an INSERT
+    /// may have advanced while the lock was waited for; the format retries a
     /// race lost to another process inside.
     ///
-    /// The expiry runs on the blocking pool and owns the turn there, so the
-    /// turn ends when the expiry does, whether or not anything still waits
-    /// for it.
+    /// The expiry runs on the blocking pool and owns the lock there, so the
+    /// lock is released when the expiry ends, whether or not anything still
+    /// waits for it.
     async fn expire_table_snapshots(
         &self,
         id: Uuid,
@@ -207,13 +207,10 @@ impl Vacuumer {
                 .table_handle_by_id(&id)
                 .ok_or_else(|| Error::TableNotFound(id.to_string()))
         };
-        let turn = find_table(&self.datastore)?
-            .commit_queue()
-            .acquire_turn()
-            .await?;
+        let lock = find_table(&self.datastore)?.commit_queue().lock().await?;
         let datastore = Arc::clone(&self.datastore);
         run_on_blocking_pool(move || {
-            let _committing = turn;
+            let _lock = lock;
             let mut latest = find_table(&datastore)?;
             let expired = latest.expire_snapshots(now_ms)?;
             if expired.is_some() {

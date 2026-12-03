@@ -5,37 +5,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use object_storage::ObjectPath;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::table::TableFile;
-use crate::table_format::{PartitionHandle, RemovedFile};
+use crate::table_format::RemovedFile;
 use crate::{Error, Result};
 
 /// The files one caller asks a table's next version to remove and add.
 pub(crate) struct FileChanges {
-    pub removed: Vec<(PartitionHandle, ObjectPath)>,
+    pub removed: Vec<RemovedFile>,
     pub added: Vec<TableFile>,
     pub data_change: bool,
 }
 
 impl FileChanges {
-    pub(crate) fn new(
-        removed: &[RemovedFile<'_>],
-        added: Vec<TableFile>,
-        data_change: bool,
-    ) -> Self {
-        Self {
-            removed: removed
-                .iter()
-                .map(|file| (file.partition.clone(), file.path.clone()))
-                .collect(),
-            added,
-            data_change,
-        }
-    }
-
     fn is_mergeable(&self) -> bool {
         self.removed.is_empty() && self.data_change
     }
@@ -48,20 +32,23 @@ pub(crate) type GroupOutcome = Pin<Box<dyn Future<Output = Vec<Result<()>>> + Se
 pub(crate) type GroupCommitter = Box<dyn FnOnce(Vec<FileChanges>) -> GroupOutcome + Send>;
 
 enum Request {
-    Files {
+    /// File changes the queue commits for the caller.
+    Commit {
         changes: FileChanges,
         /// What commits the turn this request is the first of.
         committer: GroupCommitter,
         outcome: oneshot::Sender<Result<()>>,
     },
-    Exclusive {
-        turn: oneshot::Sender<CommitTurn>,
+    /// A turn the caller has to itself, doing its own work while it holds
+    /// the lock it is granted.
+    Lock {
+        granted: oneshot::Sender<CommitLock>,
     },
 }
 
 impl Request {
     fn is_mergeable(&self) -> bool {
-        matches!(self, Self::Files { changes, .. } if changes.is_mergeable())
+        matches!(self, Self::Commit { changes, .. } if changes.is_mergeable())
     }
 }
 
@@ -100,9 +87,10 @@ pub(crate) struct TableCommitQueue {
     pub(crate) state: Mutex<QueueState>,
 }
 
-/// Exclusive access until this turn is dropped.
-pub(crate) struct CommitTurn {
-    /// Dropped with the turn, which is what the queue waits for.
+/// Holds a table's commits to its holder alone: the queue starts no other
+/// turn until this lock is dropped.
+pub(crate) struct CommitLock {
+    /// Dropped with the lock, which is what the queue waits for.
     _released: oneshot::Sender<()>,
 }
 
@@ -132,7 +120,7 @@ impl TableCommitQueue {
         committer: GroupCommitter,
     ) -> Result<()> {
         let (outcome, received) = oneshot::channel();
-        self.enqueue(Request::Files {
+        self.enqueue(Request::Commit {
             changes,
             committer,
             outcome,
@@ -140,13 +128,15 @@ impl TableCommitQueue {
         received.await.unwrap_or(Err(Error::CommitTurnAbandoned))
     }
 
-    /// Wait for an unmerged turn for a metadata operation. The turn ends
-    /// when it is dropped.
+    /// Lock the table's commits for work the caller does itself, such as a
+    /// metadata operation. The lock is granted in the queue's order, in a
+    /// turn no other request shares, and that turn ends when the lock is
+    /// dropped.
     ///
     /// Called on a Tokio runtime, which runs the turn.
-    pub(crate) async fn acquire_turn(self: &Arc<Self>) -> Result<CommitTurn> {
-        let (turn, received) = oneshot::channel();
-        self.enqueue(Request::Exclusive { turn });
+    pub(crate) async fn lock(self: &Arc<Self>) -> Result<CommitLock> {
+        let (granted, received) = oneshot::channel();
+        self.enqueue(Request::Lock { granted });
         received.await.map_err(|_| Error::CommitTurnAbandoned)
     }
 
@@ -199,23 +189,23 @@ impl TableCommitQueue {
     }
 }
 
-/// Run the turn of `requests`: hand an exclusive request its turn and wait
-/// for it to be dropped, or commit the file requests together and send each
-/// its outcome. A caller that stopped waiting is not sent anything.
+/// Run the turn of `requests`: grant a lock request its lock and wait for
+/// it to be dropped, or commit the file changes of its commit requests
+/// together and send each its outcome. A caller that stopped waiting is not sent anything.
 async fn run_turn(mut requests: Vec<Request>) {
-    if matches!(requests[..], [Request::Exclusive { .. }]) {
-        let Some(Request::Exclusive { turn }) = requests.pop() else {
+    if matches!(requests[..], [Request::Lock { .. }]) {
+        let Some(Request::Lock { granted }) = requests.pop() else {
             unreachable!("matched just above")
         };
-        let (released, turn_dropped) = oneshot::channel();
-        // A caller that stopped waiting drops the turn it is sent.
-        if turn
-            .send(CommitTurn {
+        let (released, lock_dropped) = oneshot::channel();
+        // A caller that stopped waiting drops the lock it is sent.
+        if granted
+            .send(CommitLock {
                 _released: released,
             })
             .is_ok()
         {
-            let _ = turn_dropped.await;
+            let _ = lock_dropped.await;
         }
         return;
     }
@@ -223,13 +213,13 @@ async fn run_turn(mut requests: Vec<Request>) {
     let mut group_changes = Vec::with_capacity(requests.len());
     let mut outcomes = Vec::with_capacity(requests.len());
     for request in requests {
-        let Request::Files {
+        let Request::Commit {
             changes,
             committer,
             outcome,
         } = request
         else {
-            unreachable!("an exclusive request shares its turn with no other")
+            unreachable!("a lock request shares its turn with no other")
         };
         group_committer.get_or_insert(committer);
         group_changes.push(changes);

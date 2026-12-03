@@ -57,7 +57,7 @@ pub fn commit_together(
     transactions: Vec<Arc<dyn DatastoreTransaction>>,
 ) -> Vec<planner::catalog::Result<()>> {
     let table = hold_table(datastore);
-    let commits = table.with_commit_turn(|| {
+    let commits = table.with_commit_lock(|| {
         let commits: Vec<_> = transactions.into_iter().map(start_commit).collect();
         table.wait_for_queued_commits(commits.len());
         commits
