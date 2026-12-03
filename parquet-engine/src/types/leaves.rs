@@ -244,16 +244,6 @@ pub(crate) fn plan_leaves(reads: &[OutputRead]) -> LeafPlan {
     }
 }
 
-/// Returns the distinct file leaf indices needed for `projection`, in fetch
-/// order.
-pub(crate) fn projected_leaves(
-    fields: &Fields,
-    metadata: &QueryRowGroupMetadata,
-    projection: &Projection,
-) -> Vec<usize> {
-    plan_leaves(&resolve_output_reads(fields, metadata, projection)).file_leaves
-}
-
 /// Whether a binary variant fallback can only contribute SQL NULL to this cast.
 ///
 /// Physical nulls are absent values. A present canonical `[0x00]` value is JSON
