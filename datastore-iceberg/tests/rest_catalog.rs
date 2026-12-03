@@ -1269,6 +1269,39 @@ fn rows_spark_deleted_by_deletion_vector_are_not_read() {
     }
 }
 
+/// A filter whose condition fails on a value only a deleted row holds does
+/// not fail the query, while a filter that cannot fail sees the deleted rows
+/// dropped all the same.
+#[test]
+fn a_filter_that_would_fail_on_a_deleted_row_reads_the_rows_left() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_cast", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2, 3], &["10", "not a number", "30"], &[1.0, 2.0, 3.0]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let casting = "SELECT id FROM dv_cast.orders WHERE CAST(customer AS INTEGER) > 5 ORDER BY id";
+    let before_the_delete = harness.try_query(&catalog, &mut planner, casting);
+    harness.spark_sql(
+        "ALTER TABLE dv_cast.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM dv_cast.orders WHERE id = 2;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let cast = harness.query(&catalog, &mut planner, casting);
+    let compared = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_cast.orders WHERE amount > 0.5 ORDER BY id",
+    );
+
+    assert!(before_the_delete.is_err(), "{before_the_delete:?}");
+    assert_eq!(int64_column(&cast, 0), [Some(1), Some(3)]);
+    assert_eq!(int64_column(&compared, 0), [Some(1), Some(3)]);
+}
+
 /// An INSERT into a table Spark deleted from by deletion vector appends to
 /// it: the snapshot it adds lists the delete manifest as it was, so the
 /// deleted row stays deleted.

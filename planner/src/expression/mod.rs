@@ -198,6 +198,31 @@ impl Expression {
         }
     }
 
+    /// Whether evaluating this expression over any row cannot fail: column
+    /// reads and constants, and comparisons, range and list tests, NOT,
+    /// IS NULL and AND/OR over those. Anything else may fail on some value
+    /// (a cast, a function, a checked error), and is taken to.
+    pub fn never_fails(&self) -> bool {
+        match self {
+            Expression::Ref(_) | Expression::Constant(_) => true,
+            Expression::Compare(c) => c.left.never_fails() && c.right.never_fails(),
+            Expression::Between(b) => {
+                b.input.never_fails() && b.lower.never_fails() && b.upper.never_fails()
+            }
+            Expression::InList(l) => {
+                l.input.never_fails() && l.values.iter().all(Self::never_fails)
+            }
+            Expression::Conjunction(c) => c.children.iter().all(Self::never_fails),
+            Expression::Not(n) => n.input.never_fails(),
+            Expression::IsNull(n) => n.input.never_fails(),
+            Expression::AggregateFunc(_)
+            | Expression::Function(_)
+            | Expression::Case(_)
+            | Expression::MaybeError(_)
+            | Expression::Cast(_) => false,
+        }
+    }
+
     /// Collect the column indices this expression reads into `out`. Exact
     /// for every expression shape: columns are only ever read through `Ref`
     /// leaves, so visiting all children covers everything.

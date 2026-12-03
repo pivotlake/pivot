@@ -26,8 +26,8 @@ use dispatch::{
 
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
-    IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory, RowGroupBuffer,
-    RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
+    DeletedRowDelivery, IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory,
+    RowGroupBuffer, RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
 };
 
 /// Append the index → decompress → cut → decode stages onto a source of
@@ -37,6 +37,7 @@ pub(crate) fn read_parquet<OF>(
     projection: Projection,
     batch_size: usize,
     add_row_group_metadata: bool,
+    deleted_rows: DeletedRowDelivery,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Arc<AtomicUsize>,
 ) -> RecordBatchOperatorSpec
@@ -48,6 +49,7 @@ where
         projection,
         batch_size,
         add_row_group_metadata,
+        deleted_rows,
         eq_predicates,
         outstanding_row_groups,
     ))
@@ -60,6 +62,7 @@ fn decode_row_groups<OF>(
     projection: Projection,
     batch_size: usize,
     add_row_group_metadata: bool,
+    deleted_rows: DeletedRowDelivery,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Arc<AtomicUsize>,
 ) -> OperatorSpec<RecordBatch, impl OperatorFactory<RecordBatch> + 'static>
@@ -112,6 +115,7 @@ where
                 .map(|allocator| DecoderFactory {
                     batch_size,
                     add_row_group_metadata,
+                    deleted_rows,
                     allocator,
                 })
                 .collect(),
@@ -133,6 +137,7 @@ pub fn table_input(
         None,
         None,
         Arc::new(Vec::new()),
+        DeletedRowDelivery::Dropped,
     )
 }
 
@@ -153,12 +158,16 @@ pub fn table_input_with_filter(
         filter,
         None,
         Arc::new(Vec::new()),
+        DeletedRowDelivery::Dropped,
     )
 }
 
 /// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
 /// pushed-down equality predicates (the decoder pruning row groups by
 /// dictionary contents). Either can be inert (`None` / empty `Vec`).
+/// `deleted_rows` says what the scan does with the rows a table format
+/// deleted; a scan that emits no column drops them whatever it says.
+#[allow(clippy::too_many_arguments)]
 pub fn table_input_with_filter_and_eq_predicates(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -167,6 +176,7 @@ pub fn table_input_with_filter_and_eq_predicates(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    deleted_rows: DeletedRowDelivery,
 ) -> RecordBatchOperatorSpec {
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
@@ -213,6 +223,7 @@ pub fn table_input_with_filter_and_eq_predicates(
             projection,
             RECORD_BATCH_SIZE,
             false,
+            DeletedRowDelivery::Dropped,
             Arc::new(Vec::new()),
             outstanding_row_groups,
         );
@@ -247,6 +258,7 @@ pub fn table_input_with_filter_and_eq_predicates(
         projection,
         RECORD_BATCH_SIZE,
         add_row_group_metadata,
+        deleted_rows,
         eq_predicates,
         outstanding_row_groups,
     )
@@ -364,6 +376,7 @@ pub fn materialize(
         projection,
         RECORD_BATCH_SIZE,
         false,
+        DeletedRowDelivery::Dropped,
         Arc::new(Vec::new()),
         // The materializer path claims by explicit row-group requests, not the
         // injector, so this count is never consulted.

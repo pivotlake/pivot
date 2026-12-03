@@ -24,7 +24,9 @@ mod decompressor;
 pub use decompressor::{DecompressorFactory, Error as DecompressorError};
 
 pub(crate) mod decoding;
-pub use decoding::{ColumnDecoderError, DecoderFactory, ScanEqualityPredicate, WorkerAllocator};
+pub use decoding::{
+    ColumnDecoderError, DecoderFactory, DeletedRowDelivery, ScanEqualityPredicate, WorkerAllocator,
+};
 
 mod range_cutter;
 pub use range_cutter::{DecodeRange, RangeCutterFactory};

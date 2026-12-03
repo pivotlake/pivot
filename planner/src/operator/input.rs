@@ -84,29 +84,53 @@ impl Input {
         )
     }
 
+    /// `feeds_infallible_filter` says whether the scan's batches reach a
+    /// filter whose conditions cannot fail first, past what this input adds:
+    /// a table format's deleted rows may then be left for that filter to
+    /// drop.
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
+        feeds_infallible_filter: bool,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
-        let scan = self
-            .table
-            .compile_scan(
+        // The filter is first to see the scan's batches when this input adds
+        // nothing between them: no key-bitset filter, no projection of
+        // extracts, no placeholder column.
+        let into_filter = feeds_infallible_filter
+            && !self.emit_row_group_metadata
+            && self.key_bitset_filters.is_empty()
+            && extract_projection.is_none()
+            && !self.has_placeholder_columns();
+        let scan = if into_filter {
+            self.table
+                .compile_scan_into_filter(dispatcher, projection, dynamic_filters)
+        } else {
+            self.table.compile_scan(
                 dispatcher,
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
             )
-            .map_err(Error::TableScan)?;
+        }
+        .map_err(Error::TableScan)?;
         let scan = self.attach_key_bitset_filters(scan, slots);
         let scan = match extract_projection {
             Some(extract_projection) => extract_projection.compile(scan)?,
             None => scan,
         };
         Ok(self.add_placeholder_columns(scan))
+    }
+
+    /// Whether a placeholder is among `columns` (see
+    /// [`add_placeholder_columns`](Self::add_placeholder_columns)).
+    fn has_placeholder_columns(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| matches!(column, Expression::Ref(r) if r.column_idx == usize::MAX))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

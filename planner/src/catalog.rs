@@ -466,6 +466,22 @@ pub trait BoundTable: Debug + Send + Sync {
         emit_row_group_metadata: bool,
     ) -> Result<RecordBatchOperatorSpec>;
 
+    /// [`compile_scan`](BoundTable::compile_scan) for a scan whose batches a
+    /// filter sees first, one whose conditions cannot fail on any row, with
+    /// no row-group metadata asked for. A table whose
+    /// format deletes rows may leave them in its batches, marked as
+    /// [`dispatch::with_live_rows`] marks them: the filter drops them with
+    /// the rows its conditions drop, so they cost no copy of their own. The
+    /// default scans as `compile_scan` does.
+    fn compile_scan_into_filter(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        projection: Projection,
+        dynamic_filters: Vec<DynamicScanPredicate>,
+    ) -> Result<RecordBatchOperatorSpec> {
+        self.compile_scan(dispatcher, projection, dynamic_filters, false)
+    }
+
     /// Whether a scan of this table applies the variant field extracts carried
     /// in its [`Projection`].
     ///

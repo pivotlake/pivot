@@ -7,9 +7,9 @@
 //! repositions it, which costs a skip into the range's first page of every
 //! column.
 
-use crate::reading::decoding::ScanEqualityPredicate;
 use crate::reading::decoding::column_decoder::{ColumnDecoder, Error, Result, create_leaf_decoder};
 use crate::reading::decoding::leaf_decoders::LeafDecoder;
+use crate::reading::decoding::{DeletedRowDelivery, ScanEqualityPredicate};
 use crate::reading::range_cutter::row_group_pages::{DecodeRange, PageContent, StoredPage};
 use crate::reading::record_batch_metadata::{with_row_index, with_row_positions};
 use crate::types::filter_mask::FilterMask;
@@ -21,6 +21,7 @@ use arrow_array::{ArrayRef, RecordBatch, Scalar, UInt32Array};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{FieldRef, Fields, Schema, SchemaRef};
 use dispatch::memory::SlabAllocator;
+use dispatch::{schema_with_live_rows, with_live_rows};
 use std::cmp::min;
 use std::ops::Range;
 use std::sync::Arc;
@@ -52,6 +53,9 @@ pub(crate) struct DecodePlan {
     /// Output schema (projected). A pushed-down extract column carries the
     /// type the extract emits, not the variant it was read from.
     schema: SchemaRef,
+    /// The output schema with the column marking live rows after it, for a
+    /// batch whose deleted rows are left for the filter above.
+    schema_with_live_rows: SchemaRef,
     pub prunable: Vec<PrunableColumn>,
     /// The pushed-down equality constant each prunable leaf's decoder gets.
     eq_constants: Vec<(usize, Scalar<ArrayRef>)>,
@@ -108,6 +112,7 @@ impl DecodePlan {
                 .collect(),
             file_leaves: plan.file_leaves,
             column_decoders,
+            schema_with_live_rows: schema_with_live_rows(&Schema::new(output_fields.clone())),
             schema: Arc::new(Schema::new(output_fields)),
             prunable,
             eq_constants,
@@ -161,6 +166,8 @@ pub struct RowGroupDecoder {
     next_page: Vec<usize>,
     /// Whether to append row-group-id / row-index metadata columns.
     add_row_group_metadata: bool,
+    /// What the decoder does with the rows the table format deleted.
+    deleted_rows: DeletedRowDelivery,
     /// Whether emitted batches may drop rows that fail a pushed-down
     /// equality constant. The materializer path must not: it addresses rows
     /// by their position inside the row group, so every row has to stay in
@@ -176,6 +183,7 @@ impl RowGroupDecoder {
         range: &DecodeRange,
         batch_size: usize,
         add_row_group_metadata: bool,
+        deleted_rows: DeletedRowDelivery,
     ) -> Result<Self> {
         let metadata = range.metadata().clone();
         let plan = range.plan().clone();
@@ -198,6 +206,7 @@ impl RowGroupDecoder {
             live_in_range: None,
             ranges_left: range.ranges_left().clone(),
             add_row_group_metadata,
+            deleted_rows,
             filter_batches,
             metadata,
         })
@@ -344,7 +353,8 @@ impl RowGroupDecoder {
     /// Rows the table format deleted are dropped by the leaf decoders as
     /// they decode them, and a stretch of rows with some deleted reads past
     /// the batch size by as many, so the batch still leaves full: a batch
-    /// with none left carries no row.
+    /// with none left carries no row. Rows left for the filter above stay,
+    /// and a last column marks the live ones.
     pub fn try_read(&mut self, allocator: &mut SlabAllocator) -> Result<Option<RecordBatch>> {
         let rows_left = self.end_row - self.next_row;
         let available = self
@@ -353,9 +363,11 @@ impl RowGroupDecoder {
             .map(|leaf| leaf.available())
             .min()
             .unwrap();
-        let wanted = match &self.live_in_range {
-            Some(live) => count_rows_keeping(live, live.len() - rows_left, self.batch_size),
-            None => self.batch_size,
+        let wanted = match (&self.live_in_range, self.deleted_rows) {
+            (Some(live), DeletedRowDelivery::Dropped) => {
+                count_rows_keeping(live, live.len() - rows_left, self.batch_size)
+            }
+            _ => self.batch_size,
         };
         let size = min(min(wanted, rows_left), available);
         if size == 0 {
@@ -373,9 +385,9 @@ impl RowGroupDecoder {
         let decoded = self
             .leaf_decoders
             .iter_mut()
-            .map(|leaf| match &live {
-                Some(live) => leaf.read_live(allocator, live),
-                None => leaf.read(allocator, size),
+            .map(|leaf| match (&live, self.deleted_rows) {
+                (Some(live), DeletedRowDelivery::Dropped) => leaf.read_live(allocator, live),
+                _ => leaf.read(allocator, size),
             })
             .map(|read| read.map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
@@ -386,6 +398,12 @@ impl RowGroupDecoder {
             .map(|decoder| decoder.read(&decoded))
             .collect::<Result<Vec<_>>>()?;
         let record_batch = RecordBatch::try_new(self.plan.schema.clone(), columns)?;
+        let record_batch = match (live.clone(), self.deleted_rows) {
+            (Some(live), DeletedRowDelivery::MarkedForFilter) => {
+                with_live_rows(record_batch, live, self.plan.schema_with_live_rows.clone())
+            }
+            _ => record_batch,
+        };
         self.next_row += size;
         // Give each column carrying a pushed-down equality constant a
         // chance to drop rows that provably fail it, before the batch

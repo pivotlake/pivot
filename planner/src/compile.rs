@@ -305,11 +305,22 @@ impl PlanNode {
 
         let mut inputs = Vec::with_capacity(self.inputs.len());
         for input in &self.inputs {
-            inputs.push(input.compile(dispatcher, transaction, slots)?);
+            // A scan right below a filter feeds it its batches directly. The
+            // filter is handed rows a table format deleted only when its
+            // conditions cannot fail: one that fails on a value only a
+            // deleted row holds would fail a query that reads no such row.
+            let compiled = match (&self.operator, &input.operator) {
+                (crate::Operator::Filter(filter), crate::Operator::Input(scan)) => {
+                    let never_fails = filter.conditions.iter().all(Expression::never_fails);
+                    scan.compile(dispatcher, slots, never_fails)?
+                }
+                _ => input.compile(dispatcher, transaction, slots)?,
+            };
+            inputs.push(compiled);
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, false),
             crate::Operator::Values(o) => o.compile(dispatcher),
             crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),
