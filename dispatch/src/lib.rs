@@ -139,7 +139,8 @@ pub use operations::channels::{
 pub use operations::unary::test_utils;
 pub use operations::unary::{Error as UnaryError, Result as UnaryResult, copy_out};
 pub use operations::unary::{
-    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, batch_sort_indices,
+    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, RowComparer,
+    batch_sort_indices,
 };
 pub use operations::unary::{WindowFunction, WindowRowLimit, WindowSpec};
 pub use operations::{
