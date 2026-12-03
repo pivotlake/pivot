@@ -223,6 +223,16 @@ impl Plan {
         // What the caller adds to take the result belongs to no plan node.
         Ok(stamp_output_names(compiled, &self.output_names).for_plan_node(None))
     }
+
+    /// Every node of the plan, each at the place of its id (see
+    /// [`compile`](Self::compile)): what a query's live stats describe the
+    /// plan with, for whoever reads them to tell which node an operator was
+    /// created for.
+    pub fn describe_nodes(&self) -> Vec<dispatch::PlanNodeDescription> {
+        let mut nodes = Vec::new();
+        self.root.describe_into(&mut nodes);
+        nodes
+    }
 }
 
 /// Stamp DuckDB's client-facing result column names onto the compiled plan's

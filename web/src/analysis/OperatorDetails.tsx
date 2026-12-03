@@ -1,10 +1,18 @@
 import { formatBytes, formatCount, formatMicroseconds } from "../format";
-import { describeCoresBusy, formatShare, ROW_GROUP_STATS } from "./OperatorNode";
+import {
+  describeCoresBusy,
+  describeFilesSelected,
+  formatShare,
+  readScanSelection,
+  ROW_GROUP_STATS,
+} from "./OperatorNode";
 import {
   readOperatorByWorker,
   type OperatorState,
   type OperatorTotals,
   type RecordedDataflow,
+  type RecordedOperator,
+  type RecordedPlanNode,
   type Section,
 } from "./recording";
 
@@ -29,11 +37,20 @@ function sumIoBytes(totals: OperatorTotals): number {
 }
 
 // Everything known about one operator during the section shown: its figures
-// over the workers looked at, and then every worker's own.
+// over the workers looked at, and then every worker's own. For a plan node's
+// operators merged into one, the figures are of those operators together,
+// and the operators are listed.
 export function OperatorDetails(props: {
+  // The dataflow that is drawn, and the operator's index in it.
   dataflow: RecordedDataflow;
   operatorIndex: number;
   state: OperatorState;
+  // The nodes of the statement's plan, when the server described it.
+  planNodes?: RecordedPlanNode[];
+  // The operators merged into this one, each with the CPU time it used
+  // during the section over the workers looked at. Absent for an operator
+  // that is drawn as itself.
+  mergedOperators?: { operator: RecordedOperator; cpuUs: number }[];
   // The operator's part of the CPU time the workers looked at spent in the
   // dataflow, from 0 to 1.
   shareOfCpu: number;
@@ -46,12 +63,25 @@ export function OperatorDetails(props: {
   isLive: boolean;
   onClose: () => void;
 }) {
-  const { dataflow, operatorIndex, state, lookedAtWorkers, section, isLive } = props;
+  const { dataflow, operatorIndex, state, planNodes, mergedOperators, lookedAtWorkers, section, isLive } = props;
   const operator = dataflow.operators[operatorIndex];
   const { totals } = state;
   const byWorker = readOperatorByWorker(dataflow, operatorIndex, section);
   const hasIo = byWorker.some(({ totals: workerTotals }) => sumIoBytes(workerTotals) > 0);
   const coresBusy = describeCoresBusy(state, isLive);
+  const selection = readScanSelection(operator);
+  const filesSelected = describeFilesSelected(selection);
+  // What became of the row groups of the files the scan reads: ruled out
+  // when the statement was planned, or fetched, found in memory or ruled out as
+  // the scan ran.
+  const rowGroupLines: string[] = [];
+  if (selection.rowGroupsPrunedByStatistics) {
+    rowGroupLines.push(`${selection.rowGroupsPrunedByStatistics.toLocaleString()} pruned by statistics`);
+  }
+  for (const { name, label } of ROW_GROUP_STATS) {
+    const count = state.customStatCounts.get(name);
+    if (count) rowGroupLines.push(`${count.toLocaleString()} ${label}`);
+  }
   const otherStats = [...state.customStatCounts].filter(
     ([name]) => !ROW_GROUP_STATS.some((rowGroupStat) => rowGroupStat.name === name),
   );
@@ -59,8 +89,10 @@ export function OperatorDetails(props: {
   return (
     <aside className="operator-details">
       <div className="operator-details-heading">
-        <span className="operator-details-name">{operator.name}</span>
-        <span className="operator-index">#{operatorIndex}</span>
+        <span className="operator-details-name" title={operator.name}>
+          {operator.name}
+        </span>
+        <span className="operator-index">{operator.tag}</span>
         <button type="button" title="Close" onClick={props.onClose}>
           ×
         </button>
@@ -74,13 +106,27 @@ export function OperatorDetails(props: {
       </div>
 
       <dl className="operator-facts">
+        {mergedOperators && (
+          <>
+            <dt title="This node's line of the statement's plan, as EXPLAIN prints it">plan node</dt>
+            <dd>{operator.name}</dd>
+          </>
+        )}
+        {!mergedOperators && planNodes && operator.planNode !== undefined && (
+          <>
+            <dt title="The node of the statement's plan this operator was created for">plan node</dt>
+            <dd>
+              #{operator.planNode} {planNodes[operator.planNode].description}
+            </dd>
+          </>
+        )}
         {operator.sideInputs.map((sideInput) => (
           <div key={sideInput} className="operator-fact-pair">
             <dt title="An operator whose result this one uses without reading it as input, as a join's probe uses its build side">
               uses
             </dt>
             <dd>
-              the result of {dataflow.operators[sideInput].name} #{sideInput}
+              the result of {dataflow.operators[sideInput].name} {dataflow.operators[sideInput].tag}
             </dd>
           </div>
         ))}
@@ -120,17 +166,24 @@ export function OperatorDetails(props: {
           waitUs={totals.diskCacheWaitUs}
         />
         <IoFact label="disk" bytes={totals.diskBytes} requests={totals.diskRequests} waitUs={totals.diskWaitUs} />
-        {ROW_GROUP_STATS.map(({ name, label }) => {
-          const count = state.customStatCounts.get(name);
-          return count ? (
-            <div key={name} className="operator-fact-pair">
-              <dt>row groups</dt>
-              <dd>
-                {count.toLocaleString()} {label}
-              </dd>
-            </div>
-          ) : null;
-        })}
+        {filesSelected !== undefined && (
+          <>
+            <dt title="How many of the table's files the scan reads: those its filters could not rule out">
+              files read
+            </dt>
+            <dd>{filesSelected}</dd>
+          </>
+        )}
+        {rowGroupLines.length > 0 && (
+          <>
+            <dt title="What became of the row groups of the files the scan reads">row groups</dt>
+            <dd>
+              {rowGroupLines.map((line) => (
+                <div key={line}>{line}</div>
+              ))}
+            </dd>
+          </>
+        )}
         {otherStats.map(([name, count]) => (
           <div key={name} className="operator-fact-pair">
             <dt>{name}</dt>
@@ -138,6 +191,27 @@ export function OperatorDetails(props: {
           </div>
         ))}
       </dl>
+
+      {mergedOperators && (
+        <table className="operator-by-worker">
+          <thead>
+            <tr>
+              <th title="The operators the server created for this plan node">operator</th>
+              <th>cpu</th>
+            </tr>
+          </thead>
+          <tbody>
+            {mergedOperators.map(({ operator: mergedOperator, cpuUs }) => (
+              <tr key={mergedOperator.tag}>
+                <td>
+                  {mergedOperator.name} {mergedOperator.tag}
+                </td>
+                <td>{formatMicroseconds(cpuUs)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
 
       <table className="operator-by-worker">
         <thead>

@@ -16,7 +16,7 @@ use crate::operator::{
     Window, WindowRowLimit,
 };
 use crate::types::Type;
-use dispatch::{GroupLimit, RowDelivery};
+use dispatch::{GroupLimit, PlanNodeDescription, RowDelivery};
 use std::fmt;
 use thiserror::Error;
 
@@ -114,6 +114,23 @@ impl PlanNode {
     /// How many nodes the plan under this node holds, this node included.
     pub(crate) fn count_nodes(&self) -> usize {
         1 + self.inputs.iter().map(PlanNode::count_nodes).sum::<usize>()
+    }
+
+    /// Add this node and then the nodes under it to `nodes`, which holds
+    /// every node that comes before this one in the plan. A node is added
+    /// before its inputs and the inputs in order, so its place in `nodes` is
+    /// the id [`Plan::compile`] gives it.
+    pub(crate) fn describe_into(&self, nodes: &mut Vec<PlanNodeDescription>) {
+        let plan_node_id = nodes.len();
+        nodes.push(PlanNodeDescription {
+            description: self.operator.to_string(),
+            inputs: Vec::with_capacity(self.inputs.len()),
+        });
+        for input in &self.inputs {
+            let input_plan_node_id = nodes.len();
+            nodes[plan_node_id].inputs.push(input_plan_node_id);
+            input.describe_into(nodes);
+        }
     }
 
     fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, indent: usize) -> fmt::Result {

@@ -39,6 +39,9 @@ impl ExplainedStatementLiveStats {
     /// with the number as the value.
     pub fn record_message(&mut self, message: LiveStatsMessage) {
         match message {
+            // Nobody describes the plan to an `EXPLAIN ANALYZE`, which holds
+            // the plan itself.
+            LiveStatsMessage::PlanDescription { .. } => {}
             LiveStatsMessage::OperatorsDescription {
                 dataflow_id,
                 operators,

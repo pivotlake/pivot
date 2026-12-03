@@ -136,6 +136,35 @@ async fn a_dataflows_operators_and_their_inputs_are_described_before_any_workers
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_statements_plan_is_described_before_the_operators_created_for_its_nodes(
+    #[future] conn: Conn,
+) {
+    conn.simple_query("CREATE TABLE live_stats_planned (id BIGINT)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO live_stats_planned VALUES (1), (2)")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT id FROM live_stats_planned WHERE id > 1",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    assert_eq!(live_stats[0]["type"], "plan_description");
+    let plan_nodes = live_stats[0]["nodes"].as_array().unwrap();
+    assert_eq!(plan_nodes[0]["plan_node"], 0);
+    assert_eq!(plan_nodes[0]["inputs"], serde_json::json!([1]));
+    assert_eq!(plan_nodes.last().unwrap()["inputs"], serde_json::json!([]));
+    let scan_operator = &find_described_operators(&live_stats)[0];
+    assert_eq!(scan_operator["plan_node"], plan_nodes.len() - 1);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_group_by_is_described_by_its_own_name(#[future] conn: Conn) {
     conn.simple_query("CREATE TABLE live_stats_grouped (id BIGINT)")
         .await

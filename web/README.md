@@ -39,8 +39,8 @@ unless told otherwise.
 
 With the Analyze switch on, the backend runs the statement with the server's
 live stats (`SET live_stats_interval_ms = 100` on the query session): the
-server describes the operators of each dataflow the statement runs, and while
-it runs every worker reports, ten times a second, the CPU time, the IO and
+server describes the statement's plan and the operators of each dataflow the
+statement runs, each with the plan node it was created for, and while it runs every worker reports, ten times a second, the CPU time, the IO and
 the rows sent of every operator so far. The backend passes each report on to
 the page as it arrives, and the page keeps them all with the time they
 arrived.
@@ -65,9 +65,13 @@ and how many cores it is using: right now while the statement runs, and on
 average over the section afterwards. The shares add up to a little under
 100%, the rest being the time that belongs to no operator. An
 operator that reads files has a second line: the directory of the files (for
-a table scan, the table's), how much it read over HTTP, from the server's
-disk cache and from local disk, and how many row groups it read, found in
-memory or skipped. Along a row's bottom edge is one segment per worker, lit
+a table scan, the table's), how many of the table's files the scan reads, how
+much it read over HTTP, from the server's disk cache and from local disk, and
+how many row groups it fetched, found in memory or pruned, out of how many the
+files it reads hold. The row groups pruned are those the statement's planning
+ruled out by their statistics and those a dynamic filter or a dictionary
+ruled out as the scan ran; the details give each apart. What the planning
+reported is of the whole run, whatever section is shown. Along a row's bottom edge is one segment per worker, lit
 by how much of a core that worker spends in the operator. A row is outlined
 and tinted by how busy its operator is. Clicking a row opens the operator's
 details: the same figures in full, and every worker's own.
@@ -79,6 +83,22 @@ edge joins the build side's last operator to the probe, so a statement's
 joins hold its chains together as one graph. An edge is drawn in the accent
 where the operator it leaves worked, and while the statement runs it moves
 towards the reader, with the rows a second beside the count.
+
+**Graph.** The server creates several operators for most nodes of a
+statement's plan: a table scan is the operators that pick row groups, fetch
+them and decode them. The Graph buttons above the pipeline pick what a row
+stands for. With "plan nodes", which is how a pipeline is first drawn, every
+node of the plan is a row: its name is the node's line of
+the plan as `EXPLAIN` prints it, its index is the node's place in that plan
+counting from 0, and its figures are those of the operators created for it,
+together. Its rows are the ones that leave the node: what an operator sends
+to another operator of the same node is not counted. An edge joins two nodes
+where an operator of one reads an operator of the other. An operator that no
+plan node stands for, such as the one that takes the statement's result,
+stays a row of its own. A node's details list its operators with the CPU
+time of each. With "operators" every operator of the dataflow is a row, and
+an operator's details name its plan node. The page remembers which of the
+two was picked.
 
 **Workers.** The buttons above the pipeline pick the workers whose figures
 are added up: all of them, or the ones pressed. Pressing a worker while all

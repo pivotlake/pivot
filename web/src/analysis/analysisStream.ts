@@ -40,22 +40,43 @@ export type WireOperatorCounters = {
   disk_cache_us?: number;
 };
 
-// One message of the server's live stats about a running statement.
+// One operator of a dataflow, as the server describes it.
+export type WireOperatorDescription = {
+  operator: number;
+  name: string;
+  // The operators whose output it reads.
+  inputs: number[];
+  // The operators whose result it uses without reading it as input, as a
+  // join's probe uses the last operator of its build side.
+  side_inputs: number[];
+  // The node of the statement's plan it was created for. Null for an
+  // operator that no plan node stands for.
+  plan_node: number | null;
+};
+
+// One node of a statement's plan, as the server describes it.
+export type WirePlanNodeDescription = {
+  plan_node: number;
+  // The node's line of the plan, as `EXPLAIN` prints it.
+  description: string;
+  // The nodes whose rows it reads.
+  inputs: number[];
+};
+
+// One message of the server's live stats about a running statement. A
+// statement can run several dataflows, and `dataflow` says which of them a
+// message is about.
 export type LiveStatsMessage =
+  // The nodes of the statement's plan, sent before anything else.
+  | { type: "plan_description"; nodes: WirePlanNodeDescription[] }
   // Something the statement's planning decided, before any dataflow ran.
-  | { type: "planning_stat"; name: string; value: unknown }
-  // The operators of a dataflow that is about to run. For each: the operators
-  // whose output it reads (`inputs`), and the operators whose result it uses
-  // without reading it as input (`side_inputs`), as a join's probe uses the
-  // last operator of its build side. Every later message is about this
-  // dataflow, until the next description.
-  | {
-      type: "operators_description";
-      operators: { operator: number; name: string; inputs: number[]; side_inputs: number[] }[];
-    }
+  | { type: "planning_stat"; plan_node: number | null; name: string; value: unknown }
+  // The operators of a dataflow that is about to run.
+  | { type: "operators_description"; dataflow: number; operators: WireOperatorDescription[] }
   // One worker's counters for every operator, as of now.
   | {
       type: "statistics";
+      dataflow: number;
       worker: number;
       // Whether this is the worker's last message for the dataflow.
       finished: boolean;
@@ -63,7 +84,7 @@ export type LiveStatsMessage =
       operators: WireOperatorCounters[];
     }
   // Something one operator reported about its own work on one worker.
-  | { type: "custom_stat"; worker: number; operator: number; name: string; value: unknown };
+  | { type: "custom_stat"; dataflow: number; worker: number; operator: number; name: string; value: unknown };
 
 // One thing the backend says about an analyzed statement. Any number of
 // `liveStats` and `clock` come first, and exactly one `result` or `failed`

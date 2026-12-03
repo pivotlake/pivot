@@ -1687,6 +1687,11 @@ body {
   text-align: left;
 }
 
+/* A plan node's details hold two of these: its operators, then the workers. */
+.operator-by-worker + .operator-by-worker {
+  margin-top: 14px;
+}
+
 .operator-by-worker tr.is-not-looked-at td {
   color: var(--text-muted);
 }
