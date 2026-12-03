@@ -1,4 +1,5 @@
 use crate::GatherBarrier;
+use crate::arrays::take_pruning_view_buffers;
 use crate::memory::{MultiSlabBuffer, SlabAllocator, SlabVec};
 use crate::operations::channels::Sender;
 use crate::operations::unary::join::JoinBuildFilter;
@@ -173,7 +174,8 @@ fn column_extreme(batches: &[RecordBatch], column: usize, largest: bool) -> Opti
 }
 
 /// The extreme among one-element candidate arrays, itself a one-element
-/// array. `None` when there are no candidates.
+/// array listing only the data buffer its value lives in, however many
+/// buffers the candidates listed. `None` when there are no candidates.
 fn combine_extremes(candidates: Vec<ArrayRef>, largest: bool) -> Option<ArrayRef> {
     if candidates.is_empty() {
         return None;
@@ -186,7 +188,7 @@ fn combine_extremes(candidates: Vec<ArrayRef>, largest: bool) -> Option<ArrayRef
     let combined = concat(&refs).expect("extreme candidates share one type");
     let indices = sort_to_indices(&combined, Some(options), Some(1))
         .expect("join key columns support ordering");
-    Some(take(&combined, &indices, None).expect("a sort index is in bounds"))
+    Some(take_pruning_view_buffers(&combined, &indices).expect("a sort index is in bounds"))
 }
 
 impl<K: JoinKey, const TRACK_MATCHED_BUILD_ROWS: bool, O, Out> Consumer<RecordBatch, Out>
@@ -708,5 +710,41 @@ impl<K: Copy + Send, const TRACK_MATCHED_BUILD_ROWS: bool> Outputter<()>
         }
 
         Ok(OutputStatus::Working)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringViewArray;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::{DataType, Field, Schema};
+
+    #[test]
+    fn a_string_extreme_lists_only_the_buffer_it_lives_in() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            DataType::Utf8View,
+            false,
+        )]));
+        let batches: Vec<RecordBatch> = ["b", "a", "c"]
+            .iter()
+            .map(|tag| {
+                let column = StringViewArray::from_iter_values([
+                    format!("{tag}: a key long enough to live out of line"),
+                    format!("z{tag}: another key long enough to live out of line"),
+                ]);
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap()
+            })
+            .collect();
+
+        let smallest = column_extreme(&batches, 0, false).unwrap();
+
+        let smallest = smallest.as_string_view();
+        assert_eq!(
+            smallest.value(0),
+            "a: a key long enough to live out of line"
+        );
+        assert_eq!(smallest.data_buffers().len(), 1);
     }
 }

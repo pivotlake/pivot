@@ -2,6 +2,7 @@
 //! collected key match and discards the ones the predicate rejects, before
 //! any match is flagged or emitted.
 
+use crate::arrays;
 use crate::operations::unary;
 use crate::operations::unary::join::build_rows;
 use crate::operations::unary::join::row_arena::RowId;
@@ -121,7 +122,7 @@ impl ResidualFilter {
                     .iter()
                     .map(|batch| batch.column(column_idx).as_ref())
                     .collect();
-                columns.push(arrow::compute::interleave(&arrays, &locations)?);
+                columns.push(arrays::interleave(&arrays, &locations)?);
             }
         }
         let schema = self
