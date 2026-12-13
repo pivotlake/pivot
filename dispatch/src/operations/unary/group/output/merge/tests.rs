@@ -364,3 +364,36 @@ fn slot_range_merge_finer_than_table() {
         assert_eq!(counts[k], 2, "key {k} has the wrong count");
     }
 }
+
+/// A probe chain can fill every slot outside a partition's own slot range.
+/// The entries at the start of that range then sit on the same chain, and
+/// must still reach the partition's result once.
+#[test]
+fn probe_chain_filling_the_rest_of_the_table_is_merged_once() {
+    init_test_free_pool(64);
+    let arena = SharedArena::new(64);
+    let single_row_tables = make_worker_tables(&RandomState::new(), &arena, &[0]);
+    let count_of_one = single_row_tables[0].iter(0).next().unwrap().stored;
+    let mut allocator = SlabAllocator::new(true);
+    let mut source =
+        HashTable::<i32, CountValue>::new(&mut allocator, DEFAULT_CAPACITY, 0, &COUNT_CFG);
+    let slot_shift = u64::BITS - DEFAULT_CAPACITY.trailing_zeros();
+    let first_slot_of_second_half = DEFAULT_CAPACITY / 2;
+    for slot in 0..=first_slot_of_second_half {
+        let hash_placed_in_slot = ((slot as u64) << slot_shift) | 1;
+        source.prober().merge_from::<false, _>(
+            hash_placed_in_slot,
+            slot as i32,
+            count_of_one,
+            &COUNT_CFG,
+        );
+    }
+
+    let merged = merge_partition(1, &[], &[source], DEFAULT_CAPACITY, 2, &arena);
+
+    let counts: Vec<(i32, usize)> = merged
+        .iter(0)
+        .map(|entry| (*entry.key, entry.stored.sort_key(0) as usize))
+        .collect();
+    assert_eq!(counts, vec![(first_slot_of_second_half as i32, 1)]);
+}

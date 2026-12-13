@@ -106,13 +106,18 @@ fn merge_past_partition_bounds<const N: usize, S: StoredKey, V: AggregationValue
     cutoff: Option<TopKCutoff<'_>>,
 ) {
     let partition_shift = u64::BITS - partition_bits;
+    let start = (partition * slot_count) >> partition_bits;
     let end = ((partition + 1) * slot_count) >> partition_bits;
     let mask = slot_count - 1;
+    // A probe chain can run through every slot outside the nominal range and
+    // wrap back into it. The slots of the range are merged by the
+    // within-bounds scan, so the overflow scan stops where the range begins.
+    let slots_outside_range = slot_count - (end - start);
 
     for table in tables {
         let source_reader = table.reader::<N>();
         let mut i = end & mask;
-        loop {
+        for _ in 0..slots_outside_range {
             let entry = source_reader.view_at(i);
             let hash = entry.hash;
             if hash == 0 {
