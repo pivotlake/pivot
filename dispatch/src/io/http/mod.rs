@@ -1,10 +1,8 @@
 //! HTTP(S) reads as part of the per-core io_uring, driven by
 //! [`IORequester`](super::IORequester).
 //!
-//! Reads of [`Remote`](super::OpenFile::Remote) cache regions are served by
-//! issuing HTTP `Range` requests whose body lands directly in the pinned cache
-//! slot — exactly like a disk read, just over TLS instead of `pread`. The
-//! transport ([`HttpEngine`]) is ring-less: on Linux it submits its socket SQEs
+//! A remote range GET writes directly into a pinned cache slot or a slab
+//! supplied by the caller. On Linux [`HttpEngine`] submits its socket SQEs
 //! onto the *same* per-core io_uring the file reads use (see [`backend`]); on
 //! other platforms it falls back to synchronous `std::net` + rustls.
 //!
@@ -114,10 +112,8 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// One stretch of a remote range read's body, in the order the bytes arrive.
 #[derive(Clone)]
 pub(crate) enum BodyPart {
-    /// `len` bytes that go to `dest`: a pointer into a pinned cache slot, kept
-    /// alive by the pin of the
-    /// [`MissingExtent`](crate::memory::cache::MissingExtent) the
-    /// part fills.
+    /// The HTTP engine's owner holds the cache pin or direct read slab
+    /// backing these `len` bytes until the transport finishes.
     Kept { dest: *mut u8, len: usize },
     /// `len` bytes nobody asked for, lying between two ranges that were: read
     /// off the connection and dropped, so one request serves both ranges.
@@ -169,11 +165,9 @@ impl RemoteRead {
     }
 }
 
-// SAFETY: each kept part's `dest` points into a cache slot kept alive for the
-// read's whole lifetime by the originating block's `Arc<ReadBuffer>` pin; only
-// this read writes to `[dest, dest+len)` (currently-invalid sub-blocks), so
-// moving the descriptor into the engine is sound. Mirrors the file path's
-// PendingRead.
+// SAFETY: the HTTP engine's owner keeps each destination alive through
+// completion, including retries and cancellation. Only the active attempt
+// writes to it. Readers see the bytes only after the request succeeds.
 unsafe impl Send for RemoteRead {}
 
 /// Where the next bytes of a read's body go.

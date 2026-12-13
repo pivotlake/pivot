@@ -185,6 +185,12 @@ pub enum OpenFile {
     Remote(Arc<RemoteFile>),
 }
 
+impl From<LocalFile> for OpenFile {
+    fn from(file: LocalFile) -> Self {
+        Self::Local(file)
+    }
+}
+
 impl OpenFile {
     /// Where the file is, for telling a person which file this is: the path
     /// a local file was opened at, or a remote object's host and path. A
@@ -489,6 +495,9 @@ pub struct FsDirectReadRequest {
     pub file: LocalFile,
     pub offset: u64,
     pub slab: Slab,
+    /// The requested data ends here within the slab. A short read at EOF
+    /// can omit trailing alignment padding.
+    pub required_bytes: usize,
 }
 
 /// A filesystem operation issued by a dataflow operator. Reads and writes use
@@ -673,6 +682,8 @@ pub enum Completion {
     FsReadDirect(DataFlowRequest<FileRange>),
     FsWrite(DataFlowRequest<FsWriteRequest>),
     HttpGet(DataFlowRequest<HttpGetRequest>, RemoteReadTime),
+    /// The requested bytes are in the caller's slab, ready for the logical response.
+    HttpGetDirect(DataFlowRequest<FileRange>, RemoteReadTime),
     HttpUpload(DataFlowRequest<HttpUploadRequest>),
 }
 
