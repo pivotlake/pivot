@@ -1,10 +1,12 @@
 use crate::api::BuildContext;
 use crate::operations::channels::{
-    ChannelFactory, RootChannelFactory, Sender, StealableChannelFactory, mpsc_channel, stealable,
+    ChannelFactory, RootChannelFactory, Sender, SingleWorkerMpscFactory, StealableChannelFactory,
+    mpsc_channel, stealable, to_single_worker_mpsc,
 };
 use crate::operations::{
     ChannelInputSender, ChannelSourceFactory, DefaultUnaryFactory, Forward, InjectorSourceFactory,
-    MapFactory, RootUnaryOperatorFactory, UnaryFactory, UnaryOperatorFactory,
+    MapFactory, RootUnaryOperatorFactory, SingleWorkerUnaryFactory, UnaryFactory,
+    UnaryOperatorFactory,
 };
 use crate::{DataFlowBuilder, DataFlowDispatcher, DataFlowHandle, OperatorGraphBuilder};
 use arrow_array::RecordBatch;
@@ -151,6 +153,37 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
             })
             .collect();
         OperatorSpec::new(self.dispatcher, factories)
+    }
+
+    /// Append a stage that runs on `worker` only: every worker sends its
+    /// items to that worker, where the transform `unary` builds consumes
+    /// them all. The other workers' parts of the stage do nothing (see
+    /// [`SingleWorkerUnary`](crate::SingleWorkerUnary)).
+    ///
+    /// For a stage that has to see all its input in one place. The caller
+    /// names the worker, for example with
+    /// [`DataFlowDispatcher::next_worker`], so that it can tell others which
+    /// worker the stage is on.
+    #[allow(clippy::type_complexity)] // the fully-spelled builder factory type is the point
+    pub fn chain_on_single_worker<O2, UF>(
+        self,
+        worker: usize,
+        unary: UF,
+    ) -> OperatorSpec<
+        O2,
+        UnaryOperatorFactory<O, O2, SingleWorkerUnaryFactory<UF>, SingleWorkerMpscFactory<O>, OF>,
+    >
+    where
+        O: Send + 'static,
+        O2: Send + 'static,
+        UF: UnaryFactory<O, O2>,
+    {
+        let worker_count = self.factories.len();
+        let channels: Vec<_> = to_single_worker_mpsc::<O>(worker_count, worker)
+            .into_iter()
+            .collect();
+        let unaries = SingleWorkerUnaryFactory::create_for_workers(unary, worker_count, worker);
+        self.chain(channels, unaries)
     }
 
     /// Append a parallel 1→1 map stage: every item is transformed by `f` on
