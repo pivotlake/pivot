@@ -530,7 +530,6 @@ impl CatalogTable {
             column_keys,
             Arc::from(sort_by),
             inputs_are_sorted,
-            crate::compact::ROW_GROUP_ROWS,
             max_output_file_size,
         );
         let spec = parquet_engine::writing::upload::upload_files_spec(

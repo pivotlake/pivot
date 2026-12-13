@@ -258,9 +258,6 @@ pub(crate) mod sort_key;
 
 use execute::{MergeBatch, MergeKind, MergeOutcome, compact_batch};
 
-/// Rows per row group in a merged file.
-pub const ROW_GROUP_ROWS: usize = 128 * 1024;
-
 /// Default compacted-file size target. Files smaller than half this size enter
 /// small-file compaction; files at least half this size are full enough to
 /// enter layout optimization instead.

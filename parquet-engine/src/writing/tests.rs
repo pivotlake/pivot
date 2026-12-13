@@ -790,47 +790,48 @@ fn a_sort_key_orders_a_files_rows() {
     }
 }
 
-/// Compaction receives runs that are already sorted within their source files.
-/// It must merge overlapping runs globally, but must not need the INSERT stage
-/// that sorts each incoming batch first.
-#[test]
-fn compaction_merges_presorted_source_runs_into_one_sorted_file() {
+fn compact_sorted_keys(inputs: [Vec<i64>; 2]) -> Vec<Vec<u8>> {
     let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
-    let batches = [vec![1, 3, 5, 7], vec![2, 4, 6, 8]]
-        .into_iter()
-        .map(|keys| {
-            ColumnsItem(vec![("key", Arc::new(Int64Array::from(keys)) as ArrayRef)])
-                .into_batch()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
+    let batches = inputs.map(|keys| {
+        let column: ArrayRef = Arc::new(Int64Array::from(keys));
+        RecordBatch::try_from_iter([("key", column)]).unwrap()
+    });
     let schema = batches[0].schema();
     let input = values_input(dispatch.dispatcher(), batches).record_batches();
-
-    let files: Vec<Vec<u8>> = encode_compaction_batches_spec(
+    let files = encode_compaction_batches_spec(
         input,
         schema,
         None,
         Arc::from([]),
         Arc::from(["key".to_string()]),
         true,
-        3,
         usize::MAX,
     )
     .map_each(|file: AssembledFile| Ok(file.bytes.runs().flatten().copied().collect::<Vec<u8>>()))
     .collect()
     .unwrap();
     dispatch.exit();
+    files
+}
+
+#[test]
+fn compaction_merges_presorted_source_runs_into_one_sorted_file() {
+    let row_count = 128 * 1024 + 2;
+    let even_keys = (0..row_count).step_by(2).collect();
+    let odd_keys = (1..row_count).step_by(2).collect();
+
+    let files = compact_sorted_keys([even_keys, odd_keys]);
 
     assert_eq!(files.len(), 1);
-    let batch = read_back(&files[0]);
-    let keys = batch
+    let reader = SerializedFileReader::new(bytes::Bytes::copy_from_slice(&files[0])).unwrap();
+    assert_eq!(reader.num_row_groups(), 2);
+    assert_eq!(reader.metadata().row_group(0).num_rows(), 128 * 1024);
+    assert_eq!(reader.metadata().row_group(1).num_rows(), 2);
+    let rows = read_back(&files[0]);
+    let keys = rows
         .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .values();
-    assert_eq!(keys, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        .as_primitive::<arrow_array::types::Int64Type>();
+    assert!(keys.values().iter().copied().eq(0..row_count));
 }
 
 /// A small in-memory target produces several internally ordered files without
