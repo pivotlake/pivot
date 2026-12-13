@@ -440,17 +440,6 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
         let mut validity: Option<ValidityBuilder> = None;
 
         while builder.len() < size {
-            // A page whose kept rows are all decoded is left in place until
-            // the next read, so a reader that stops at the end of its rows
-            // can continue from the same cursor.
-            if self
-                .read_page
-                .as_ref()
-                .is_some_and(|read_page| read_page.remaining == 0)
-            {
-                self.read_page = None;
-                self.page_idx += 1;
-            }
             if self.read_page.is_none() {
                 match self.create_next_read_page()? {
                     Some(()) => {}
@@ -498,6 +487,13 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
                 if let Some(v) = &mut validity {
                     v.append_n(builder.len() - before, true);
                 }
+            }
+
+            // The next page may still be in flight. Release this one as
+            // soon as its last kept row has been copied into the builder.
+            if read_page.remaining == 0 {
+                self.read_page = None;
+                self.page_idx += 1;
             }
         }
 

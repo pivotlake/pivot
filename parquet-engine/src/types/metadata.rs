@@ -391,6 +391,16 @@ pub enum RowSelection {
     Indices(Arc<[u32]>),
 }
 
+/// One allocation per read, shared by its pages and decode ranges.
+/// A second read of the same row group gets independent state.
+#[derive(Default)]
+struct ReadRequest {
+    /// A dictionary ruled out the request, so decompression can stop.
+    pruned: AtomicBool,
+    /// The cutter has emitted the last range or pruned the request.
+    closed: AtomicBool,
+}
+
 /// Row-group metadata augmented with per-query filtering state.
 ///
 /// Wraps a shared [`RowGroupMetadata`] and the [`RowSelection`] describing
@@ -406,11 +416,7 @@ pub struct QueryRowGroupMetadata {
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
     pub row_group_index: usize,
-    /// Shared across every page of this row group: flipped once the row group
-    /// is pruned (a dictionary excludes a pushed-down equality constant), so
-    /// the decompressor skips the remaining, not-yet-touched pages instead of
-    /// decompressing them only to be discarded.
-    pruned: Arc<AtomicBool>,
+    request: Arc<ReadRequest>,
 }
 
 impl QueryRowGroupMetadata {
@@ -427,8 +433,23 @@ impl QueryRowGroupMetadata {
             selection,
             projection,
             row_group_index: index,
-            pruned: Arc::new(AtomicBool::new(false)),
+            request: Arc::default(),
         }
+    }
+
+    /// Identifies a read while it is alive. All clones share the allocation.
+    /// The cutter and decoder each hold a clone for as long as they use the
+    /// ID, so a reused address can never match an earlier read.
+    pub(crate) fn request_id(&self) -> usize {
+        Arc::as_ptr(&self.request).addr()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.request.closed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.request.closed.store(true, Ordering::Relaxed);
     }
 
     /// The rows read through this metadata.
@@ -444,13 +465,13 @@ impl QueryRowGroupMetadata {
     /// Whether this row group has been pruned (no row can match a pushed-down
     /// predicate), so its remaining pages need not be decompressed or decoded.
     pub fn is_pruned(&self) -> bool {
-        self.pruned.load(Ordering::Relaxed)
+        self.request.pruned.load(Ordering::Relaxed)
     }
 
     /// Mark this row group pruned. Visible (best-effort) to every page sharing
     /// this metadata — in particular to the decompressor handling later pages.
     pub fn mark_pruned(&self) {
-        self.pruned.store(true, Ordering::Relaxed);
+        self.request.pruned.store(true, Ordering::Relaxed);
     }
 
     /// Get the corresponding RowGroupMetadata from the table

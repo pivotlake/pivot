@@ -120,7 +120,7 @@ pub struct Decoder {
     allocator: Arc<WorkerAllocator>,
     /// The decoder of the range being decoded.
     active: Option<RowGroupDecoder>,
-    /// Decoders that finished a range, kept for the row group's next range.
+    /// Decoders kept for the next range of the same read request.
     idle: Vec<RowGroupDecoder>,
     add_row_group_metadata: bool,
     /// Accumulates the live rows of partially deleted batches until a full
@@ -283,11 +283,11 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         assert!(self.active.is_none(), "a decoder takes one range at a time");
-        let row_group_index = range.metadata().row_group_index;
+        let request_id = range.metadata().request_id();
         let mut decoder = match self
             .idle
             .iter()
-            .position(|idle| idle.row_group_index() == row_group_index)
+            .position(|idle| idle.request_id() == request_id)
         {
             Some(pos) => self.idle.swap_remove(pos),
             None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
@@ -716,6 +716,72 @@ pub(crate) mod tests {
 
         assert_eq!(extract_i32s(&batches[0], 0), [12, 13, 14, 15, 16, 17]);
         assert_eq!(row_index(&batches[0]).values(), &[12, 13, 14, 15, 16, 17]);
+    }
+
+    #[test]
+    fn a_second_read_of_the_same_rows_is_independent() {
+        init_test_free_pool(4);
+        let table = make_test_table(i32_schema(&["price"]), 3);
+        let read =
+            || crate::test_utils::first_row_group_metadata(&table, RowSelection::Range(1..3));
+        let page = |metadata| make_data_page(metadata, 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
+        let first = read();
+        let pages = vec![page(first.clone()), page(first), page(read())];
+
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), pages);
+        let batches = run_unary_to_completion(new_decoder(1024), ranges);
+
+        assert_eq!(batches.len(), 2);
+        assert_eq!(extract_i32s(&batches[0], 0), [20, 30]);
+        assert_eq!(extract_i32s(&batches[1], 0), [20, 30]);
+    }
+
+    #[test]
+    fn decoder_releases_a_consumed_page_before_the_next_range() {
+        init_test_free_pool(4);
+        let table = make_test_table(i32_schema(&["price"]), 20_000);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let mut pages = row_number_pages(&metadata, 20_000, 16_384);
+        let DecompressedPageType::Data(page) = &mut pages[0].data else {
+            unreachable!()
+        };
+        let bytes: Arc<[u8]> = Arc::from(page.data[0].as_ref());
+        let first_page = Arc::downgrade(&bytes);
+        page.data[0] = Bytes::from_owner(bytes);
+        let mut ranges = cut(pages);
+        let mut decoder = new_decoder(20_000);
+
+        let batches = dispatch::test_utils::feed_unary(&mut decoder, vec![ranges.remove(0)]);
+
+        assert_eq!(batches[0].num_rows(), 16_384);
+        assert!(first_page.upgrade().is_none());
+    }
+
+    #[test]
+    fn interleaved_projections_resume_their_own_decoder() {
+        init_test_free_pool(4);
+        let table = make_test_table(i32_schema(&["price", "tax"]), 20_000);
+        let read = |column| {
+            QueryRowGroupMetadata::new(
+                &table,
+                0,
+                RowSelection::All,
+                Arc::new(dispatch::Projection::columns([column])),
+            )
+        };
+        let mut prices = row_number_pages(&read(0), 20_000, 16_384);
+        let taxes = row_number_pages(&read(1), 20_000, 20_000);
+        prices.insert(1, taxes.into_iter().next().unwrap());
+
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), prices);
+        let batches = run_unary_to_completion(new_decoder(20_000), ranges);
+
+        let names: Vec<_> = batches
+            .iter()
+            .map(|batch| batch.schema_ref().field(0).name().as_str())
+            .collect();
+        assert_eq!(names, ["price", "tax", "tax", "price"]);
+        assert_eq!(extract_i32s(&batches[3], 0)[0], 16_384);
     }
 
     #[test]

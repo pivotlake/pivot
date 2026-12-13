@@ -210,6 +210,10 @@ impl RowGroupDecoder {
         })
     }
 
+    pub fn request_id(&self) -> usize {
+        self.metadata.request_id()
+    }
+
     pub fn row_group_index(&self) -> usize {
         self.metadata.row_group_index
     }
