@@ -30,7 +30,9 @@
 //! groups are queued once every position is gathered, by whichever worker
 //! gathers the last (see [`FilesAwaitingDeletes`]). The positions are held by
 //! those row groups alone, so a scan holds the positions of the files it is
-//! reading and of no other.
+//! reading and of no other. The row groups queued this way go to queues of
+//! their own (see [`ReleasedQueue`]), which the workers push to side by side
+//! and claim from before the queues filled when the scan was planned.
 
 use crate::types::deletes::FileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
@@ -187,17 +189,116 @@ pub enum NextRead {
 /// A queue per NUMA node.
 type NodeQueues<T> = Vec<Injector<T>>;
 
+/// A queue a scan's workers claim from.
+trait ClaimQueue<T> {
+    fn is_empty(&self) -> bool;
+
+    /// One attempt to take an item, which another worker at the queue may
+    /// defeat ([`Steal::Retry`]).
+    fn steal(&self) -> Steal<T>;
+}
+
+impl<T> ClaimQueue<T> for Injector<T> {
+    fn is_empty(&self) -> bool {
+        Injector::is_empty(self)
+    }
+
+    fn steal(&self) -> Steal<T> {
+        Injector::steal(self)
+    }
+}
+
+/// How many parts a [`ReleasedQueue`] is in.
+const RELEASED_QUEUE_PARTS: usize = 16;
+
+/// A queue that a scan's workers push to as well as claim from: the row
+/// groups of the files whose deleted positions the scan has read.
+///
+/// Many workers release files at the same moment, each pushing a file's row
+/// groups one after the other, and pushes to one [`Injector`] retry against
+/// one another until most of a push is retries. So the queue is in parts: a
+/// worker pushes to the part its index falls on, and a claim looks through
+/// the parts starting at the claiming worker's own.
+struct ReleasedQueue<T> {
+    parts: Box<[Injector<T>]>,
+    queued: QueuedCount,
+}
+
+/// How many items are in the parts of a [`ReleasedQueue`] or about to be
+/// pushed to one, for a claim to find the queue empty by one load. Every
+/// worker at the queue writes it, so it has cache lines to itself.
+#[repr(align(128))]
+struct QueuedCount(AtomicUsize);
+
+impl<T> ReleasedQueue<T> {
+    fn new() -> Self {
+        Self {
+            parts: (0..RELEASED_QUEUE_PARTS).map(|_| Injector::new()).collect(),
+            queued: QueuedCount(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The part the calling thread pushes to and claims from first.
+    fn own_part(&self) -> usize {
+        dispatch::worker::WORKER_IDX.get() % self.parts.len()
+    }
+
+    fn push(&self, item: T) {
+        // Counted before it is pushed, so the count is never below what the
+        // parts hold: a claim may look for an item that is not there yet,
+        // and never misses one that is.
+        self.queued.0.fetch_add(1, Ordering::Release);
+        self.parts[self.own_part()].push(item);
+    }
+}
+
+impl<T> ClaimQueue<T> for ReleasedQueue<T> {
+    fn is_empty(&self) -> bool {
+        self.queued.0.load(Ordering::Acquire) == 0
+    }
+
+    fn steal(&self) -> Steal<T> {
+        let first = self.own_part();
+        let mut lost_a_race = false;
+        for offset in 0..self.parts.len() {
+            let part = &self.parts[(first + offset) % self.parts.len()];
+            if part.is_empty() {
+                continue;
+            }
+            match part.steal() {
+                Steal::Success(item) => {
+                    self.queued.0.fetch_sub(1, Ordering::Release);
+                    return Steal::Success(item);
+                }
+                Steal::Retry => lost_a_race = true,
+                Steal::Empty => {}
+            }
+        }
+        if lost_a_race {
+            Steal::Retry
+        } else {
+            Steal::Empty
+        }
+    }
+}
+
 /// Everything a scan of one table still has to claim, shared by its workers.
 struct ScanQueues {
-    /// The row groups expected to be in memory, ready to be read.
+    /// The row groups expected to be in memory, ready to be read, that
+    /// waited for nothing when the scan started.
     in_memory: NodeQueues<QueryRowGroupMetadata>,
+    /// The row groups expected to be in memory whose file's deleted positions
+    /// have been read since the scan started, by node. They are claimed
+    /// before `in_memory`, as `released_reads` are before `reads`.
+    released_in_memory: Vec<ReleasedQueue<QueryRowGroupMetadata>>,
     /// The row groups expected to need a read and the files whose deleted
     /// positions are still to be read, in the order the scan claims them.
     reads: NodeQueues<NextRead>,
     /// The row groups expected to need a read whose file's deleted positions
-    /// have been read since the scan started. They are claimed before
-    /// `reads`: their positions are held from the moment they are read.
-    released_reads: NodeQueues<QueryRowGroupMetadata>,
+    /// have been read since the scan started, by node. They are claimed
+    /// before `reads`: their positions are held from the moment they are
+    /// read.
+    released_reads: Vec<ReleasedQueue<QueryRowGroupMetadata>>,
     /// The files whose deleted positions are still to be read that have a
     /// row group whose every page of the columns the scan reads was in the
     /// decompressed cache when the scan was planned. One small read makes
@@ -467,6 +568,16 @@ pub struct FilesAwaitingDeletes {
     queues: Arc<ScanQueues>,
 }
 
+impl ScanQueues {
+    /// Whether no row group expected to be in memory is left to claim for
+    /// now: one of a file whose deleted positions are still to be read is in
+    /// no queue yet.
+    fn has_no_in_memory_row_group(&self) -> bool {
+        self.in_memory.iter().all(|queue| queue.is_empty())
+            && self.released_in_memory.iter().all(|queue| queue.is_empty())
+    }
+}
+
 impl FilesAwaitingDeletes {
     /// Claim a file with a row group the decompressed cache held the scan's
     /// columns of when the scan was planned, less the row groups the
@@ -507,7 +618,7 @@ impl FilesAwaitingDeletes {
             let metadata = row_group.get_metadata();
             let node = affinity_node(metadata, node_count);
             if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
-                self.queues.in_memory[node].push(row_group);
+                self.queues.released_in_memory[node].push(row_group);
             } else {
                 self.queues.released_reads[node].push(row_group);
             }
@@ -649,8 +760,9 @@ pub fn create_scan_source(
 
     let queues = ScanQueues {
         in_memory: (0..node_count).map(|_| Injector::new()).collect(),
+        released_in_memory: (0..node_count).map(|_| ReleasedQueue::new()).collect(),
         reads: (0..node_count).map(|_| Injector::new()).collect(),
-        released_reads: (0..node_count).map(|_| Injector::new()).collect(),
+        released_reads: (0..node_count).map(|_| ReleasedQueue::new()).collect(),
         files_with_cached_row_groups: Injector::new(),
         unreleased_files: AtomicUsize::new(files.len()),
         next_delete_row_group_index: AtomicUsize::new(table.row_groups.len()),
@@ -748,7 +860,7 @@ impl RootChannelFactory<NextRead> for ReadInjectorFactory {
 /// next call retries.
 fn claim_one<T, C>(
     queues: &ScanQueues,
-    queue: &Injector<T>,
+    queue: &impl ClaimQueue<T>,
     admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<C>,
 ) -> Option<C> {
     // This pre-check is a plain load; once the queue drains (every pass
@@ -771,7 +883,7 @@ fn claim_one<T, C>(
 /// drained.
 fn claim_from_any_node<T, C>(
     queues: &ScanQueues,
-    node_queues: &NodeQueues<T>,
+    node_queues: &[impl ClaimQueue<T>],
     node: usize,
     mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<C>,
 ) -> Option<C> {
@@ -820,9 +932,24 @@ pub struct RowGroupInjector {
     custom_stat_sender: dispatch::CustomStatSender,
 }
 
+impl RowGroupInjector {
+    fn admit(
+        &self,
+        row_group: QueryRowGroupMetadata,
+        ticket: SpeculationTicket<'_>,
+    ) -> Option<QueryRowGroupMetadata> {
+        self.queues.admit_unless_pruned(
+            row_group,
+            ticket,
+            self.numa_node_idx,
+            &self.custom_stat_sender,
+        )
+    }
+}
+
 impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
     fn is_empty(&self) -> bool {
-        self.queues.in_memory.iter().all(|queue| queue.is_empty())
+        self.queues.has_no_in_memory_row_group()
     }
 
     /// Pull eagerly from this node's own queue. The injector is the *only*
@@ -832,13 +959,16 @@ impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
     /// has been removed; the next call advances).
     fn try_recv(&self) -> Option<QueryRowGroupMetadata> {
         let node = self.numa_node_idx;
+        let released = &self.queues.released_in_memory[node];
+        if !released.is_empty() {
+            return claim_one(&self.queues, released, |row_group, ticket| {
+                self.admit(row_group, ticket)
+            });
+        }
         claim_one(
             &self.queues,
             &self.queues.in_memory[node],
-            |row_group, ticket| {
-                self.queues
-                    .admit_unless_pruned(row_group, ticket, node, &self.custom_stat_sender)
-            },
+            |row_group, ticket| self.admit(row_group, ticket),
         )
     }
 
@@ -849,13 +979,18 @@ impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
         let node = self.numa_node_idx;
         claim_from_any_node(
             &self.queues,
-            &self.queues.in_memory,
+            &self.queues.released_in_memory,
             node,
-            |row_group, ticket| {
-                self.queues
-                    .admit_unless_pruned(row_group, ticket, node, &self.custom_stat_sender)
-            },
+            |row_group, ticket| self.admit(row_group, ticket),
         )
+        .or_else(|| {
+            claim_from_any_node(
+                &self.queues,
+                &self.queues.in_memory,
+                node,
+                |row_group, ticket| self.admit(row_group, ticket),
+            )
+        })
     }
 }
 
@@ -884,7 +1019,7 @@ impl ReadInjector {
                 .unreleased_files_with_cached_row_groups
                 .load(Ordering::Acquire)
                 > 0
-                || self.queues.in_memory.iter().any(|queue| !queue.is_empty()))
+                || !self.queues.has_no_in_memory_row_group())
     }
 
     /// Admit a claimed read: a row group unless it is pruned, a file unless
@@ -1217,6 +1352,66 @@ mod tests {
 
         assert_eq!(claimed, vec![vec![0], vec![1], vec![2]]);
         assert!(!files.has_unreleased_files());
+    }
+
+    #[test]
+    fn the_cached_row_groups_of_a_released_file_are_claimed_before_those_that_waited_for_nothing() {
+        let deletes = build_unread_deletes();
+        let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
+        for cached in [0, 2] {
+            table.row_groups[cached]
+                .live_decompressed_pages
+                .store(1, Ordering::Relaxed);
+        }
+        let (reads, files) = build_scan_source(&table, None, None);
+        let in_memory = RowGroupInjector {
+            queues: reads.queues.clone(),
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+        let file = files
+            .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
+            .unwrap();
+
+        files.release(file, &Arc::default());
+        let claimed_in_memory: Vec<usize> = std::iter::from_fn(|| in_memory.steal())
+            .map(|row_group| row_group.index())
+            .collect();
+        let claimed_reads = drain_reads(&reads);
+
+        assert_eq!(claimed_in_memory, vec![0, 2]);
+        assert_eq!(claimed_reads, vec![vec![1]]);
+        assert!(Receiver::is_empty(&in_memory) && Receiver::is_empty(&reads));
+    }
+
+    #[test]
+    fn a_released_queue_hands_out_once_each_item_that_workers_push_at_the_same_time() {
+        let queue = ReleasedQueue::new();
+
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let queue = &queue;
+                scope.spawn(move || {
+                    dispatch::worker::WORKER_IDX.set(worker * 7);
+                    for item in 0..500 {
+                        queue.push(worker * 1000 + item);
+                    }
+                });
+            }
+        });
+        let mut claimed = Vec::new();
+        while !queue.is_empty() {
+            if let Steal::Success(item) = queue.steal() {
+                claimed.push(item);
+            }
+        }
+
+        claimed.sort_unstable();
+        let pushed: Vec<usize> = (0..4)
+            .flat_map(|worker| (0..500).map(move |item| worker * 1000 + item))
+            .collect();
+        assert_eq!(claimed, pushed);
+        assert!(matches!(queue.steal(), Steal::Empty));
     }
 
     #[test]
