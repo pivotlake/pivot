@@ -179,6 +179,9 @@ pub fn encode_record_batches_spec(
     encode_files_spec(files)
 }
 
+/// Target number of rows in each output row group during compaction.
+pub const ROW_GROUP_ROWS: usize = 128 * 1024;
+
 /// Appends Parquet construction to a compaction scan. Every input batch already
 /// belongs to the selected partition and is ordered as it was in its source
 /// file, so the INSERT-only partition/sort/copy stage is skipped. All batches
@@ -190,7 +193,6 @@ pub fn encode_record_batches_spec(
 /// says whether every source file's rows are in the order of
 /// `sort_column_names`, ascending with NULLs first: the outputs are reported
 /// sorted by those columns only then.
-#[allow(clippy::too_many_arguments)] // one call per compaction merge; each piece is needed
 pub fn encode_compaction_batches_spec(
     spec: RecordBatchOperatorSpec,
     schema: SchemaRef,
@@ -198,7 +200,6 @@ pub fn encode_compaction_batches_spec(
     partition_column_names: Arc<[String]>,
     sort_column_names: Arc<[String]>,
     sources_are_sorted: bool,
-    target_rows_per_group: usize,
     max_file_size: usize,
 ) -> OperatorSpec<AssembledFile, impl OperatorFactory<AssembledFile> + 'static> {
     let spec = unshred_batches_spec(spec);
@@ -229,7 +230,7 @@ pub fn encode_compaction_batches_spec(
                 0,
                 order_by.into(),
                 sorted_by,
-                target_rows_per_group,
+                ROW_GROUP_ROWS,
                 usize::MAX,
                 Some(max_file_size),
                 topology,
