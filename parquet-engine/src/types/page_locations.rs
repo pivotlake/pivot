@@ -26,6 +26,68 @@ pub struct PageLocation {
     pub first_row: u32,
 }
 
+impl PageLocation {
+    /// The offset index lists pages in row order, starting at row zero.
+    pub(crate) fn containing_row(pages: &[Self], row: u32) -> Option<&Self> {
+        let end = pages.partition_point(|page| page.first_row <= row);
+        pages[..end].last()
+    }
+}
+
+/// Whole pages covering a contiguous range of input rows in one leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafPages {
+    /// The chunk's dictionary page, if it has one.
+    pub dictionary_page: Option<FileRange>,
+    /// The data pages that hold the rows. They are whole pages, next to
+    /// each other in the file. The first and the last may also hold rows
+    /// that are not wanted.
+    pub data_pages: FileRange,
+}
+
+impl LeafPages {
+    /// A partial read can skip data pages between the dictionary and the
+    /// first requested page. The indexer still receives them in file order.
+    pub(crate) fn file_ranges(&self) -> impl Iterator<Item = FileRange> {
+        let data = self.data_pages;
+        let ranges = match self.dictionary_page {
+            Some(page) if page.offset + page.len == data.offset => {
+                // A read starting at the first data page needs only one IO.
+                [None, Some(FileRange::new(page.offset, page.len + data.len))]
+            }
+            dictionary => [dictionary, Some(data)],
+        };
+        ranges.into_iter().flatten()
+    }
+
+    pub(crate) fn for_rows(
+        group: &crate::RowGroupMetadata,
+        leaf: usize,
+        rows: &Range<u32>,
+    ) -> Option<Self> {
+        let chunk = &group.columns[leaf];
+        if chunk.absent || chunk.pages.is_empty() || rows.is_empty() {
+            return None;
+        }
+
+        // The first page starts at zero. Find the pages containing the
+        // first and last requested rows, including any extra rows at either edge.
+        let pages = group.list_pages(leaf);
+        let first_data_page = PageLocation::containing_row(pages, rows.start)?;
+        let last_data_page = PageLocation::containing_row(pages, rows.end - 1)?;
+        let data_pages_end_offset = last_data_page.offset + last_data_page.compressed_size as u64;
+        Some(Self {
+            dictionary_page: chunk.dictionary_page_offset.map(|offset| {
+                FileRange::new(offset as usize, (chunk.data_page_offset - offset) as usize)
+            }),
+            data_pages: FileRange::new(
+                first_data_page.offset as usize,
+                (data_pages_end_offset - first_data_page.offset) as usize,
+            ),
+        })
+    }
+}
+
 /// The data pages of every column chunk of one file, as its offset indexes
 /// list them.
 #[derive(Debug, Default)]

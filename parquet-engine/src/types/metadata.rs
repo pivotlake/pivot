@@ -10,7 +10,7 @@
 
 use crate::thrift::general::CompressionCodec;
 use crate::types::leaves::{plan_leaves, resolve_output_reads};
-use crate::types::page_locations::PageLocation;
+use crate::types::page_locations::{LeafPages, PageLocation};
 use crate::types::table::ParquetTable;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
@@ -384,6 +384,8 @@ impl RowGroupMetadata {
 pub enum RowSelection {
     /// Every row of the row group.
     All,
+    /// Contiguous input positions within the row group, excluding the end.
+    Range(Range<u32>),
     /// The sorted row indices that survived predicate evaluation, shared
     /// by every page and range of the row group.
     Indices(Arc<[u32]>),
@@ -475,13 +477,25 @@ impl QueryRowGroupMetadata {
         plan_leaves(&reads).file_leaves
     }
 
+    /// With an offset index a contiguous selection only needs the pages
+    /// it overlaps. Otherwise read the full chunk and filter in the indexer.
+    pub fn selected_pages(&self, leaf: usize) -> Option<LeafPages> {
+        match self.selection() {
+            RowSelection::Range(rows) => LeafPages::for_rows(self.get_metadata(), leaf, rows),
+            _ => None,
+        }
+    }
+
     /// The compressed bytes of the chunks a read of the projection fetches.
     /// A nested column counts every leaf chunk under it, and a pushed
     /// extract counts the leaves it reads.
     pub fn compute_projected_bytes(&self) -> usize {
         self.projected_leaves()
             .iter()
-            .map(|&leaf| self.columns()[leaf].total_compressed_size as usize)
+            .map(|&leaf| match self.selected_pages(leaf) {
+                Some(pages) => pages.file_ranges().map(|range| range.len).sum(),
+                None => self.columns()[leaf].total_compressed_size as usize,
+            })
             .sum()
     }
 }

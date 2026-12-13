@@ -81,14 +81,21 @@ impl RowGroupRequest {
                 if meta.absent {
                     return ColumnReference::Absent;
                 }
-                let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset) as usize;
-                let len = meta.total_compressed_size as usize;
+                let cache = &memory_ctx().page_caches().decompressed;
+                let segments = match metadata_handle.selected_pages(leaf) {
+                    Some(pages) => pages
+                        .file_ranges()
+                        .flat_map(|range| cache.get_range(&open_file, range.offset, range.len))
+                        .collect(),
+                    None => {
+                        let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+                        let len = meta.total_compressed_size as usize;
+                        cache.get_range(&open_file, offset as usize, len)
+                    }
+                };
                 ColumnReference::InFile {
                     codec: meta.codec,
-                    parts: memory_ctx()
-                        .page_caches()
-                        .decompressed
-                        .get_range(&open_file, offset, len)
+                    parts: segments
                         .into_iter()
                         .map(|segment| match segment {
                             Segment::Cached {
