@@ -103,11 +103,9 @@ enum RangeSource {
     /// -----------------\[found=5\]\[missing=10\]\[found=3\]...
     ///        offset=321
     Cache(Vec<CacheLookup>),
-    /// The slab one direct read fills, here once that read has landed.
-    Direct {
-        physical_read_id: Identifier,
-        filled: Option<FrozenSlab>,
-    },
+    /// The transport owns the writable slab. Only a successful completion
+    /// of every range makes this view available to the operator.
+    Direct(Vec<(FrozenSlab, std::ops::Range<usize>)>),
 }
 
 /// A requested range: the offset in the file where it begins, and where its
@@ -125,9 +123,10 @@ impl RangeLookups {
                 RangeSource::Cache(lookups) => {
                     lookups.into_iter().map(CacheLookup::into_data).collect()
                 }
-                RangeSource::Direct { filled, .. } => vec![Bytes::from_owner(
-                    filled.expect("every direct read of a ready read has landed"),
-                )],
+                RangeSource::Direct(parts) => parts
+                    .into_iter()
+                    .map(|(slab, visible)| Bytes::from_owner(slab).slice(visible))
+                    .collect(),
             },
         }
     }
@@ -138,7 +137,7 @@ struct PendingRead {
     id: ReadRequestId,
     open_file: OpenFile,
     requested_range_lookups: Vec<RangeLookups>,
-    /// Number of physical cache fills this logical request still awaits.
+    /// Number of physical reads this logical request still awaits.
     remaining: usize,
 }
 
@@ -669,9 +668,8 @@ impl IORequester {
         }
     }
 
-    /// Read ranges of a local file around the compressed cache, into the
-    /// slabs the caller supplied, and track the read until every range has
-    /// landed. Each range is one physical read.
+    /// Track one destination slab per range. The transport keeps its own
+    /// handle until completion, even if the logical read is cancelled.
     pub fn request_read_direct(
         &mut self,
         data_flow_id: Identifier,
@@ -679,46 +677,92 @@ impl IORequester {
         request: PendingDirectReadRequest,
         stats: &mut StatsCollector,
     ) -> Result<()> {
+        let PendingDirectReadRequest { id, file, reads } = request;
+        let ranges = reads
+            .into_iter()
+            .map(|read| (FileRange::new(read.offset, read.slab.size()), [read]))
+            .collect();
+        self.request_direct_ranges(data_flow_id, operator_idx, id, file, ranges, stats)
+    }
+
+    pub(super) fn request_direct_ranges(
+        &mut self,
+        data_flow_id: Identifier,
+        operator_idx: Identifier,
+        id: ReadRequestId,
+        file: OpenFile,
+        reads: Vec<(FileRange, impl IntoIterator<Item = SlabRead>)>,
+        stats: &mut StatsCollector,
+    ) -> Result<()> {
         let route = RequestRoute {
             data_flow_id,
             operator_idx,
         };
-        let PendingDirectReadRequest { id, file, reads } = request;
-        let mut fs_requests = Vec::with_capacity(reads.len());
+        // Only alignment padding may extend beyond the file. Validate all
+        // requested remote bytes before registering any reads.
+        if let OpenFile::Remote(remote) = &file {
+            for (range, _) in &reads {
+                let available = remote.size().saturating_sub(range.offset as u64);
+                if range.len as u64 > available {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "direct read extends past the end of the remote object",
+                    )
+                    .into());
+                }
+            }
+        }
+
         let mut physical_read_ids = Vec::with_capacity(reads.len());
         let mut tracked = Vec::with_capacity(reads.len());
-        for SlabRead { offset, slab } in reads {
-            let physical_read_id = self.next_physical_read_id;
-            self.next_physical_read_id += 1;
-            physical_read_ids.push(physical_read_id);
-            tracked.push(RangeLookups {
-                offset,
-                source: RangeSource::Direct {
-                    physical_read_id,
-                    filled: None,
-                },
-            });
-            fs_requests.push(
-                DataFlowRequest::new(
-                    data_flow_id,
-                    operator_idx,
-                    FsRequest::ReadDirect(FsDirectReadRequest {
-                        file: file.clone(),
-                        offset: offset as u64,
-                        slab,
-                    }),
-                )
-                .with_pending_read_id(physical_read_id),
-            );
-        }
-        self.track_pending_read(
-            route,
-            id,
-            OpenFile::Local(file),
-            tracked,
-            &physical_read_ids,
-        );
+        let mut fs_requests = Vec::new();
+        let mut http_requests = Vec::new();
+        for (range, pieces) in reads {
+            let mut parts = Vec::new();
+            for read in pieces {
+                if read.slab.size() == 0 {
+                    continue;
+                }
+                // The first and last local slabs may include alignment padding.
+                let start = range.offset.saturating_sub(read.offset);
+                let consumed = read.offset.saturating_sub(range.offset);
+                let end = (start + (range.len - consumed)).min(read.slab.size());
+                parts.push((read.slab.shared_view(), start..end));
 
+                let physical_read_id = self.next_physical_read_id;
+                self.next_physical_read_id += 1;
+                physical_read_ids.push(physical_read_id);
+                let request = DataFlowRequest::new(data_flow_id, operator_idx, read)
+                    .with_pending_read_id(physical_read_id);
+                match &file {
+                    OpenFile::Local(file) => fs_requests.push(request.map(|read| {
+                        FsRequest::ReadDirect(FsDirectReadRequest {
+                            file: file.clone(),
+                            offset: read.offset as u64,
+                            slab: read.slab,
+                            required_bytes: end,
+                        })
+                    })),
+                    OpenFile::Remote(_) => http_requests.push(request),
+                }
+            }
+            tracked.push(RangeLookups {
+                offset: range.offset,
+                source: RangeSource::Direct(parts),
+            });
+        }
+        self.track_pending_read(route, id, file.clone(), tracked, &physical_read_ids);
+        if let OpenFile::Remote(remote) = file {
+            stats.stamp_issued(&mut http_requests);
+            let mut split = RemoteSplit::default();
+            for request in http_requests {
+                split.http_bytes += request.request.slab.size() as u64;
+                self.http.get_direct(remote.clone(), request);
+            }
+            split.http_requests = self.http.issue_registered_fetches(&mut self.backend)?;
+            stats.record_issued_remote(operator_idx, split);
+            return Ok(());
+        }
         stats.record_issued_disk(&mut fs_requests);
         let mut fs_queue = fs_requests.into_iter();
         while let Some(request) = fs_queue.next() {
@@ -728,33 +772,6 @@ impl IORequester {
             }
         }
         Ok(())
-    }
-
-    /// Hand the slab a direct read filled to the logical read waiting for
-    /// it. That read may have been cancelled or failed meanwhile, and then
-    /// the slab is simply dropped.
-    fn land_direct_read(&mut self, physical_read_id: Identifier, filled_slab: FrozenSlab) {
-        let Some(slot) = self
-            .physical_read_ids_to_pending_reads_indexes
-            .get(&physical_read_id)
-        else {
-            return;
-        };
-        let Some(pending) = self.pending_reads[*slot].as_mut() else {
-            return;
-        };
-        let filled = pending
-            .requested_range_lookups
-            .iter_mut()
-            .find_map(|range| match &mut range.source {
-                RangeSource::Direct {
-                    physical_read_id: id,
-                    filled,
-                } if *id == physical_read_id => Some(filled),
-                _ => None,
-            })
-            .expect("a tracked direct read has a range waiting for its slab");
-        *filled = Some(filled_slab);
     }
 
     fn insert_pending_read(&mut self, request: PendingRead) -> usize {
@@ -1253,7 +1270,7 @@ impl IORequester {
                 // Zero progress means the file ends before the range does.
                 if let FsRequest::ReadDirect(read) = &request.request {
                     let done = done + result.max(0) as usize;
-                    if result > 0 && done < read.slab.size() {
+                    if result > 0 && done < read.required_bytes {
                         self.submit_rest_of_direct_read(read, done)?;
                         self.pending_io_requests.insert(
                             self.next_id,
@@ -1275,7 +1292,9 @@ impl IORequester {
                     }
                     // A direct read asks for bytes its caller knows are in
                     // the file, so a file that ends short of them is an error.
-                    FsRequest::ReadDirect(read) if done + (result as usize) < read.slab.size() => {
+                    FsRequest::ReadDirect(read)
+                        if done + (result as usize) < read.required_bytes =>
+                    {
                         Some(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "direct read stopped short of the requested range",
@@ -1360,9 +1379,6 @@ impl IORequester {
                         }
                         FsRequest::ReadDirect(read) => {
                             let range = FileRange::new(read.offset as usize, read.slab.size());
-                            if let Some(id) = pending_read_id {
-                                self.land_direct_read(id, read.slab.freeze());
-                            }
                             Completion::FsReadDirect(DataFlowRequest {
                                 data_flow_id,
                                 operator_idx,
@@ -1416,7 +1432,7 @@ impl IORequester {
                         self.complete_pending_read(id);
                     }
                 }
-                Ok(Completion::FsReadDirect(request)) => {
+                Ok(Completion::FsReadDirect(request) | Completion::HttpGetDirect(request, _)) => {
                     if let Some(id) = request.pending_read_id {
                         self.complete_pending_read(id);
                     }
@@ -1673,23 +1689,156 @@ mod tests {
         }
     }
 
-    /// A direct read of `ranges`, each into a slab of its own.
+    fn slab_reads(ranges: &[FileRange]) -> Vec<SlabRead> {
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        ranges
+            .iter()
+            .map(|range| SlabRead {
+                offset: range.offset,
+                slab: allocator.get_slab_of_size(range.len, false),
+            })
+            .collect()
+    }
+
     fn pending_direct_read(
-        file: &crate::io::LocalFile,
+        file: impl Into<OpenFile>,
         ranges: &[FileRange],
     ) -> PendingDirectReadRequest {
-        let mut allocator = crate::memory::SlabAllocator::new(false);
         PendingDirectReadRequest {
             id: ReadRequestId(0),
-            file: file.clone(),
-            reads: ranges
-                .iter()
-                .map(|range| SlabRead {
-                    offset: range.offset,
-                    slab: allocator.get_slab_of_size(range.len, false),
-                })
-                .collect(),
+            file: file.into(),
+            reads: slab_reads(ranges),
         }
+    }
+
+    fn direct_read_ranges(file: OpenFile, ranges: &[FileRange]) -> Vec<ReadData> {
+        let mut operator = crate::io::TestOperatorIO::default();
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        operator
+            .io()
+            .read_direct_ranges(file, ranges.iter().copied(), &mut allocator)
+            .unwrap();
+        let mut response = None;
+        while response.is_none() {
+            operator.deliver_completed_reads(|read| response = Some(read));
+        }
+        response.unwrap().into_locations()
+    }
+
+    #[test]
+    fn unaligned_direct_read_across_buffers_ends_at_eof() {
+        init_test_free_pool(4);
+        let directory = tempfile::tempdir().unwrap();
+        let size = crate::memory::BUFFER_SIZE + 37;
+        let file = patterned_local_file(&directory, size);
+        let range = FileRange::new(17, size - 17);
+
+        let locations = direct_read_ranges(file, &[range]);
+
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].offset, 17);
+        assert_eq!(
+            locations[0].bytes.concat(),
+            (17..size).map(pattern).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn direct_remote_reads_return_the_requested_bytes_in_range_order() {
+        init_test_free_pool(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/object", listener.local_addr().unwrap())).unwrap();
+        let file = OpenFile::Remote(Arc::new(RemoteFile::open(url, None, 1000).unwrap()));
+        let server = thread::spawn(move || serve_one_range(&mut listener.accept().unwrap().0));
+        let ranges = [FileRange::new(37, 63), FileRange::new(100, 900)];
+
+        let locations = direct_read_ranges(file, &ranges);
+        server.join().unwrap();
+
+        assert_eq!(locations.len(), 2);
+        for (range, data) in ranges.iter().zip(locations) {
+            assert_eq!(data.offset, range.offset);
+            assert_eq!(
+                data.bytes.concat(),
+                (range.offset..range.offset + range.len)
+                    .map(pattern)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_gets_bypass_both_caches_even_on_a_repeat_read() {
+        init_test_free_pool(4);
+        let directory = tempfile::tempdir().unwrap();
+        let mut requester = requester_with(cache_in(&directory));
+        let (port, requests) = spawn_recording_server();
+        let file = remote_loc(port);
+        let ranges = [FileRange::new(37, 63), FileRange::new(100, 20)];
+
+        for _ in 0..2 {
+            let read = pending_direct_read(file.clone(), &ranges);
+            requester
+                .request_read_direct(1, 2, read, &mut disabled_stats())
+                .unwrap();
+            settle(&mut requester);
+        }
+
+        assert_eq!(*requests.lock().unwrap(), [(37, 119), (37, 119)]);
+    }
+
+    #[test]
+    fn cancelled_direct_get_keeps_its_slab_until_the_transport_finishes() {
+        use crate::memory::MemoryBlockState::{Free, Pinned};
+
+        init_test_free_pool(1);
+        let mut requester = IORequester::with_http_config(client_config());
+        let read = pending_direct_read(remote_loc(spawn_server(1)), &[FileRange::new(17, 300)]);
+        requester
+            .request_read_direct(1, 2, read, &mut disabled_stats())
+            .unwrap();
+
+        requester.cancel_dataflow(1);
+        let in_flight = memory_ctx().read_all_blocks();
+        settle(&mut requester);
+
+        assert_eq!(in_flight[0].state, Pinned);
+        assert_eq!(memory_ctx().read_all_blocks()[0].state, Free);
+    }
+
+    #[test]
+    fn a_direct_get_rejects_the_whole_request_if_one_range_crosses_eof() {
+        init_test_free_pool(2);
+        let mut requester = IORequester::with_http_config(client_config());
+        let ranges = [FileRange::new(10, 20), FileRange::new((1 << 20) - 1, 2)];
+        let read = pending_direct_read(remote_loc(1), &ranges);
+
+        let result = requester.request_read_direct(1, 2, read, &mut disabled_stats());
+
+        assert!(
+            matches!(result, Err(Error::IO(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        assert!(!requester.has_pending());
+    }
+
+    #[test]
+    fn a_truncated_direct_get_fails_every_joined_range() {
+        init_test_free_pool(2);
+        let mut requester = IORequester::with_http_config(client_config());
+        let file = remote_loc(spawn_truncating_server());
+        let read = pending_direct_read(file, &[FileRange::new(0, 256), FileRange::new(256, 256)]);
+        let mut results = Vec::new();
+
+        requester
+            .request_read_direct(1, 2, read, &mut disabled_stats())
+            .unwrap();
+        while requester.has_pending() {
+            requester.wait().unwrap();
+            results.extend(requester.completions().unwrap());
+        }
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.is_err()));
     }
 
     #[test]
@@ -1706,7 +1855,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &ranges),
+                pending_direct_read(file, &ranges),
                 &mut disabled_stats(),
             )
             .unwrap();
@@ -1750,7 +1899,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &[FileRange::new(500, 1000)]),
+                pending_direct_read(file, &[FileRange::new(500, 1000)]),
                 &mut disabled_stats(),
             )
             .unwrap();
@@ -1798,7 +1947,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &[FileRange::new(500, 1000)]),
+                pending_direct_read(file, &[FileRange::new(500, 1000)]),
                 &mut disabled_stats(),
             )
             .unwrap();
