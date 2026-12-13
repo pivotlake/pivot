@@ -428,34 +428,33 @@ impl CachedHttpEngine {
     /// and is not written back.
     ///
     /// Like a piece of [`get`](Self::get), the fetch goes out with
-    /// [`issue_registered_fetches`](Self::issue_registered_fetches). A range
-    /// reaching past the end of the object is refused here.
+    /// [`issue_registered_fetches`](Self::issue_registered_fetches). A request
+    /// the object has fewer bytes for than it requires is refused here.
     pub fn get_direct(
         &mut self,
         request: DataFlowRequest<HttpDirectGetRequest>,
     ) -> Result<RemoteSplit> {
-        let HttpDirectGetRequest {
-            remote,
-            offset,
-            slab,
-        } = &request.request;
-        let fetch = RemoteRead {
-            remote: remote.clone(),
-            offset: *offset,
-            parts: vec![BodyPart::Kept {
-                dest: slab.ptr,
-                len: slab.size(),
-            }],
-        };
-        if fetch.expected_body_len() < slab.size() {
+        let get = &request.request;
+        let bytes_in_object = get.count_bytes_in_object();
+        if bytes_in_object < get.required_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "direct read reaches past the end of the remote object",
+                "direct read requires bytes past the end of the remote object",
             )
             .into());
         }
+        // The transport ends the fetch at the end of the object, so a slab
+        // reaching past it is filled as far as the object goes.
+        let fetch = RemoteRead {
+            remote: get.remote.clone(),
+            offset: get.offset,
+            parts: vec![BodyPart::Kept {
+                dest: get.slab.ptr,
+                len: get.slab.size(),
+            }],
+        };
         let split = RemoteSplit {
-            http_bytes: slab.size() as u64,
+            http_bytes: bytes_in_object as u64,
             ..RemoteSplit::default()
         };
         let id = self.next_http_id;

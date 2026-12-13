@@ -185,7 +185,21 @@ pub enum OpenFile {
     Remote(Arc<RemoteFile>),
 }
 
+/// The block size a local file opened for direct I/O is read in.
+const DIRECT_IO_BLOCK_BYTES: usize = 4096;
+
 impl OpenFile {
+    /// The block size a direct read of this file is aligned to: its offset,
+    /// its slab's size and its slab's address are multiples of it. A local
+    /// file is opened for direct I/O, which reads whole blocks. A range of a
+    /// remote object is fetched as it is, so any byte will do.
+    pub fn direct_read_block_bytes(&self) -> usize {
+        match self {
+            OpenFile::Local(_) => DIRECT_IO_BLOCK_BYTES,
+            OpenFile::Remote(_) => 1,
+        }
+    }
+
     /// Where the file is, for telling a person which file this is: the path
     /// a local file was opened at, or a remote object's host and path. A
     /// remote object's query string is left out, as it can hold a signature.
@@ -480,7 +494,9 @@ pub struct FsWriteRequest {
 }
 
 /// A filesystem read that goes around the compressed cache: `slab.size()`
-/// bytes at `offset` of `file`, into a slab its issuer supplied. For bytes
+/// bytes at `offset` of `file`, into a slab its issuer supplied, of which
+/// `required_len` have to be in the file (see
+/// [`SlabRead`](crate::io::SlabRead)). For bytes
 /// only their writer reads back, such as a spill file's: a cache fill would
 /// widen the read to whole blocks and so into bytes that writes still in
 /// flight are changing, and would keep them. The request owns the slab while
@@ -489,6 +505,7 @@ pub struct FsDirectReadRequest {
     pub file: LocalFile,
     pub offset: u64,
     pub slab: Slab,
+    pub required_len: usize,
 }
 
 /// A filesystem operation issued by a dataflow operator. Reads and writes use
@@ -527,12 +544,22 @@ pub struct HttpGetRequest {
 
 /// An HTTP(S) range GET that goes around the compressed cache and the disk
 /// cache: `slab.size()` bytes at `offset` of `remote`, into a slab its issuer
-/// supplied. The request owns the slab while the GET is in flight, so its
-/// memory outlives a cancelled issuer.
+/// supplied, of which `required_len` have to be in the object (see
+/// [`SlabRead`](crate::io::SlabRead)). The request owns the slab while the GET
+/// is in flight, so its memory outlives a cancelled issuer.
 pub struct HttpDirectGetRequest {
     pub remote: Arc<RemoteFile>,
     pub offset: u64,
     pub slab: Slab,
+    pub required_len: usize,
+}
+
+impl HttpDirectGetRequest {
+    /// How many bytes the GET brings back: all of its slab, or as many as
+    /// the object has from `offset` on when it ends inside the slab's range.
+    pub fn count_bytes_in_object(&self) -> usize {
+        (self.slab.size() as u64).min(self.remote.size().saturating_sub(self.offset)) as usize
+    }
 }
 
 /// An object upload driven by the same per-worker HTTP connection pool and

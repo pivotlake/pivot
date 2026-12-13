@@ -7,10 +7,10 @@ use crate::io::{
     Completion, DataFlowRequest, FailedIO, FileRange, FsDirectReadRequest, FsReadRequest,
     FsRequest, FsWriteRequest, HttpDirectGetRequest, HttpGetRequest, HttpRequest,
     HttpUploadRequest, OpenFile, PendingDirectReadRequest, PendingReadRequest, PendingWriteRequest,
-    ReadData, ReadRequestId, ReadResponse, RemoteSplit, SlabRead,
+    ReadData, ReadRequestId, ReadResponse, RemoteSplit,
 };
 use crate::memory::cache::MissingExtent;
-use crate::memory::{CacheLookup, FrozenSlab, memory_ctx};
+use crate::memory::{CacheLookup, Slab, memory_ctx};
 use crate::stats::StatsCollector;
 use crate::worker::WORKER_IDX;
 use bytes::Bytes;
@@ -103,10 +103,11 @@ enum RangeSource {
     /// -----------------\[found=5\]\[missing=10\]\[found=3\]...
     ///        offset=321
     Cache(Vec<CacheLookup>),
-    /// The slab one direct read fills, here once that read has landed.
+    /// The bytes one direct read brought back, a view of the slab it filled,
+    /// here once that read has landed.
     Direct {
         physical_read_id: Identifier,
-        filled: Option<FrozenSlab>,
+        filled: Option<Bytes>,
     },
 }
 
@@ -125,9 +126,9 @@ impl RangeLookups {
                 RangeSource::Cache(lookups) => {
                     lookups.into_iter().map(CacheLookup::into_data).collect()
                 }
-                RangeSource::Direct { filled, .. } => vec![Bytes::from_owner(
-                    filled.expect("every direct read of a ready read has landed"),
-                )],
+                RangeSource::Direct { filled, .. } => {
+                    vec![filled.expect("every direct read of a ready read has landed")]
+                }
             },
         }
     }
@@ -708,14 +709,15 @@ impl IORequester {
         match file {
             OpenFile::Local(file) => {
                 let mut fs_requests: Vec<_> = reads
-                    .map(|(physical_read_id, SlabRead { offset, slab })| {
+                    .map(|(physical_read_id, read)| {
                         DataFlowRequest::new(
                             data_flow_id,
                             operator_idx,
                             FsRequest::ReadDirect(FsDirectReadRequest {
                                 file: file.clone(),
-                                offset: offset as u64,
-                                slab,
+                                offset: read.offset as u64,
+                                slab: read.slab,
+                                required_len: read.required_len,
                             }),
                         )
                         .with_pending_read_id(physical_read_id)
@@ -732,14 +734,15 @@ impl IORequester {
             }
             OpenFile::Remote(remote) => {
                 let mut http_requests: Vec<_> = reads
-                    .map(|(physical_read_id, SlabRead { offset, slab })| {
+                    .map(|(physical_read_id, read)| {
                         DataFlowRequest::new(
                             data_flow_id,
                             operator_idx,
                             HttpRequest::GetDirect(HttpDirectGetRequest {
                                 remote: remote.clone(),
-                                offset: offset as u64,
-                                slab,
+                                offset: read.offset as u64,
+                                slab: read.slab,
+                                required_len: read.required_len,
                             }),
                         )
                         .with_pending_read_id(physical_read_id)
@@ -771,10 +774,10 @@ impl IORequester {
         Ok(())
     }
 
-    /// Hand the slab a direct read filled to the logical read waiting for
-    /// it. That read may have been cancelled or failed meanwhile, and then
-    /// the slab is simply dropped.
-    fn land_direct_read(&mut self, physical_read_id: Identifier, filled_slab: FrozenSlab) {
+    /// Hand the first `bytes_read` bytes of the slab a direct read filled to
+    /// the logical read waiting for them. That read may have been cancelled or
+    /// failed meanwhile, and then the slab is simply dropped.
+    fn land_direct_read(&mut self, physical_read_id: Identifier, slab: Slab, bytes_read: usize) {
         let Some(slot) = self
             .physical_read_ids_to_pending_reads_indexes
             .get(&physical_read_id)
@@ -795,7 +798,7 @@ impl IORequester {
                 _ => None,
             })
             .expect("a tracked direct read has a range waiting for its slab");
-        *filled = Some(filled_slab);
+        *filled = Some(Bytes::from_owner(slab.freeze()).slice(..bytes_read));
     }
 
     fn insert_pending_read(&mut self, request: PendingRead) -> usize {
@@ -1296,12 +1299,13 @@ impl IORequester {
                         continue;
                     }
                 }
-                // A direct read may complete short as well, with the rest of
-                // its range still in the file; read on from where it stopped.
-                // Zero progress means the file ends before the range does.
+                // A direct read may complete short as well, with bytes it
+                // requires still in the file; read on from where it stopped.
+                // Zero progress means the file ends before those bytes do. A
+                // short read that has every required byte is complete.
                 if let FsRequest::ReadDirect(read) = &request.request {
                     let done = done + result.max(0) as usize;
-                    if result > 0 && done < read.slab.size() {
+                    if result > 0 && done < read.required_len {
                         self.submit_rest_of_direct_read(read, done)?;
                         self.pending_io_requests.insert(
                             self.next_id,
@@ -1321,12 +1325,12 @@ impl IORequester {
                     FsRequest::Read(_) | FsRequest::ReadDirect(_) if result < 0 => {
                         Some(std::io::Error::from_raw_os_error(-result))
                     }
-                    // A direct read asks for bytes its caller knows are in
+                    // A direct read requires bytes its caller knows are in
                     // the file, so a file that ends short of them is an error.
-                    FsRequest::ReadDirect(read) if done + (result as usize) < read.slab.size() => {
+                    FsRequest::ReadDirect(read) if done + (result as usize) < read.required_len => {
                         Some(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
-                            "direct read stopped short of the requested range",
+                            "direct read stopped short of the bytes it requires",
                         ))
                     }
                     // Cache fills are block-aligned, so a tail fill can
@@ -1407,9 +1411,10 @@ impl IORequester {
                             })
                         }
                         FsRequest::ReadDirect(read) => {
-                            let range = FileRange::new(read.offset as usize, read.slab.size());
+                            let bytes_read = done + result as usize;
+                            let range = FileRange::new(read.offset as usize, bytes_read);
                             if let Some(id) = pending_read_id {
-                                self.land_direct_read(id, read.slab.freeze());
+                                self.land_direct_read(id, read.slab, bytes_read);
                             }
                             Completion::FsReadDirect(DataFlowRequest {
                                 data_flow_id,
@@ -1457,9 +1462,10 @@ impl IORequester {
                 pending_read_id,
                 submitted_at,
             } = request;
-            let range = FileRange::new(get.offset as usize, get.slab.size());
+            let bytes_read = get.count_bytes_in_object();
+            let range = FileRange::new(get.offset as usize, bytes_read);
             if let Some(id) = pending_read_id {
-                self.land_direct_read(id, get.slab.freeze());
+                self.land_direct_read(id, get.slab, bytes_read);
             }
             out.push(Ok(Completion::HttpGetDirect(
                 DataFlowRequest {
@@ -1614,7 +1620,7 @@ mod tests {
     use crate::io::hardware_queues::HardwareQueue;
     use crate::io::{
         FileRange, HttpGetRequest, HttpUploadRequest, LocalFile, OpenFile, PendingReadRequest,
-        ReadRequestId, RemoteFile, open_direct_read,
+        ReadRequestId, RemoteFile, SlabRead, open_direct_read,
     };
     use crate::memory::cache::{CacheKey, DecompressedPageMeta, RingCache};
     use crate::memory::{init_test_free_pool, memory_ctx};
@@ -1760,6 +1766,7 @@ mod tests {
                 .map(|range| SlabRead {
                     offset: range.offset,
                     slab: allocator.get_slab_of_size(range.len, false),
+                    required_len: range.len,
                 })
                 .collect(),
         }
@@ -1896,6 +1903,81 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert!(failures[0].error.to_string().contains("stopped short"));
         assert!(requester.take_ready_reads().is_empty());
+    }
+
+    /// A direct read whose slab reaches past the end of `file`, which is
+    /// 1,000 bytes long: 1,000 bytes are asked for from offset 500, and
+    /// `required_len` of them are required.
+    fn pending_direct_read_past_the_end(
+        file: &OpenFile,
+        required_len: usize,
+    ) -> PendingDirectReadRequest {
+        let mut request = pending_direct_read(file, &[FileRange::new(500, 1000)]);
+        request.reads[0].required_len = required_len;
+        request
+    }
+
+    #[test]
+    fn a_direct_read_past_the_end_of_the_file_brings_back_the_bytes_the_file_has() {
+        init_test_free_pool(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        std::fs::write(&path, (0..1000).map(pattern).collect::<Vec<_>>()).unwrap();
+        let file =
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap());
+        let mut requester = IORequester::default();
+
+        requester
+            .request_read_direct(
+                1,
+                2,
+                pending_direct_read_past_the_end(&file, 400),
+                &mut disabled_stats(),
+            )
+            .unwrap();
+        let mut responses = Vec::new();
+        for _ in 0..100 {
+            if !responses.is_empty() {
+                break;
+            }
+            requester.wait().unwrap();
+            requester.completions().unwrap();
+            responses.extend(requester.take_ready_reads());
+        }
+
+        let bytes = responses.pop().unwrap().response.into_bytes();
+        assert_eq!(bytes, (500..1000).map(pattern).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_direct_read_past_the_end_of_a_remote_object_brings_back_the_bytes_the_object_has() {
+        init_test_free_pool(1);
+        let object_size = 1 << 20;
+        let object = remote_loc(spawn_clamping_server(object_size));
+        let mut request = pending_direct_read(&object, &[FileRange::new(object_size - 500, 1000)]);
+        request.reads[0].required_len = 400;
+        let mut requester = IORequester::with_http_config(client_config());
+
+        requester
+            .request_read_direct(1, 2, request, &mut disabled_stats())
+            .unwrap();
+        let mut responses = Vec::new();
+        for _ in 0..100 {
+            if !responses.is_empty() {
+                break;
+            }
+            requester.wait().unwrap();
+            requester.completions().unwrap();
+            responses.extend(requester.take_ready_reads());
+        }
+
+        let bytes = responses.pop().unwrap().response.into_bytes();
+        assert_eq!(
+            bytes,
+            (object_size - 500..object_size)
+                .map(pattern)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

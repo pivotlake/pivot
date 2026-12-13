@@ -122,11 +122,22 @@ pub struct PendingReadRequest {
     pub cache: CacheId,
 }
 
-/// One range of a direct read: the `slab.size()` bytes at `offset` of the
-/// file, read into `slab`.
+/// One range of a direct read. The file is asked for `slab.size()` bytes at
+/// `offset`, read into `slab`. The read succeeds once it has `required_len`
+/// of them.
+///
+/// `required_len` is smaller than `slab.size()` when the slab may reach past
+/// the end of the file. That happens with a file opened for direct I/O: it
+/// is read in whole blocks, and the block holding the last bytes wanted may
+/// end after the file does. A reader that knows all of the slab's bytes are
+/// in the file sets `required_len` to `slab.size()`.
+///
+/// The response's view of the slab holds the bytes that were read: at least
+/// `required_len`, and all of the slab unless the file ended inside it.
 pub struct SlabRead {
     pub offset: usize,
     pub slab: Slab,
+    pub required_len: usize,
 }
 
 /// A logical read of a file around every cache, into slabs the reader

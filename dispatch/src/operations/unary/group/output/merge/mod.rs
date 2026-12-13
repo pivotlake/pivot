@@ -91,6 +91,7 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> RunningPartitionMerge<K, V> 
                             SPILL_BLOCK_SIZE,
                             false,
                         ),
+                        required_len: stretch.range.len,
                     })
                     .collect();
                 let read = io.read_direct(OpenFile::Local(on_disk.file), reads)?;
