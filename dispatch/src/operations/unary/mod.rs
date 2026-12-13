@@ -125,6 +125,8 @@ pub enum Error {
     Arrow(#[from] ArrowError),
     #[error("{0}")]
     Channel(#[from] super::channels::Error),
+    #[error("channel input queue full")]
+    ChannelInputFull,
     #[error("{0}")]
     OrderByLimit(#[from] order_by_limit::Error),
     #[error("{0}")]
@@ -135,6 +137,14 @@ pub enum Error {
     /// reader, now in `catalog`). Such operators map their own error into this.
     #[error("{0}")]
     Operator(Box<dyn std::error::Error + Send + Sync>),
+}
+
+// Operators using `?` give up the rejected item. Callers that retry can
+// still recover it by handling ChannelInputFull directly at the send site.
+impl<T> From<super::ChannelInputFull<T>> for Error {
+    fn from(_: super::ChannelInputFull<T>) -> Self {
+        Self::ChannelInputFull
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
