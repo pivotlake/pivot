@@ -84,6 +84,9 @@ pub use map::MapFactory;
 mod default_unary_factory;
 pub use default_unary_factory::DefaultUnaryFactory;
 
+mod single_worker;
+pub use single_worker::{SingleWorkerUnary, SingleWorkerUnaryFactory};
+
 mod copy_out;
 mod fake_operator;
 mod join;
@@ -141,6 +144,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// `I` is the input type (read from the upstream channel), `O` is the output type
 /// (written to the downstream channel). Most implementations are `RecordBatch -> RecordBatch`,
 /// but the parquet pipeline uses other types (e.g. `CompressedPage -> DecompressedPage`).
+///
+/// [`SingleWorkerUnary`] wraps a transform and passes every method on to it, so
+/// a method added here has to be added there as well.
 pub trait Unary<I, O> {
     /// The full type name of this transform, which live stats shorten and
     /// send as the name of the operator running it (see
