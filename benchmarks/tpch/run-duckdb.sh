@@ -55,6 +55,9 @@
 # The OS page cache is dropped once before each query (needs root, via sudo),
 # so iteration 1 is a true cold read; --no-drop-caches skips that.
 #
+# Every duckdb process runs with the soft limit on open files raised to the
+# hard limit.
+#
 # --sleep MS leaves a quiet gap before each query but the first (and, in
 # per-iteration mode, between a query's iterations), matching pivot-bench's
 # --sleep.
@@ -136,6 +139,11 @@ command -v duckdb >/dev/null 2>&1 || {
     echo "error: duckdb not found on PATH" >&2
     exit 1
 }
+
+# DuckDB runs a thread per core, and each holds files and connections of its
+# own, so on a machine with many cores the default soft limit on open files
+# runs out mid-query. Every duckdb process started below inherits this one.
+ulimit -S -n "$(ulimit -H -n)"
 
 flush_page_cache() {
     [[ "$drop_caches" == "1" ]] || return 0
