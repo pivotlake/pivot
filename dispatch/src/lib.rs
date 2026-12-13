@@ -303,6 +303,12 @@ impl DataFlowDispatcher {
         self.topology.total_workers()
     }
 
+    /// The wakers of the pool's workers, for code that has to wake a worker
+    /// by something other than sending to one of its channels.
+    pub fn waker_set(&self) -> WakerSet {
+        self.waker_set.clone()
+    }
+
     /// Choose the next worker for a stage that needs one arbitrary host.
     pub fn next_worker(&self) -> usize {
         self.next_worker.fetch_add(1, Ordering::Relaxed) % self.worker_count()
