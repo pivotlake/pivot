@@ -29,7 +29,7 @@ fn start_server_from_config(config_yaml: &str) -> u16 {
     let config_path = directory.path().join("pivot.yaml");
     std::fs::write(&config_path, config_yaml).unwrap();
 
-    thread::spawn(move || {
+    let server_thread = thread::spawn(move || {
         let _directory = directory;
         let dispatch = Dispatch::spin_up(workers, 32, None);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -61,7 +61,7 @@ fn start_server_from_config(config_yaml: &str) -> u16 {
         });
     });
 
-    wait_until_listening(bind);
+    wait_until_listening(bind, &server_thread);
     port
 }
 
