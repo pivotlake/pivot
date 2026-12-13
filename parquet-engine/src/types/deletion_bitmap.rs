@@ -5,13 +5,67 @@
 //! live, as a bit per row for the decoder. A bit per position answers each
 //! with word operations, whatever the density of the deletes, and a file's
 //! bitmap costs one bit per row it stores while the scan reads the file.
+//!
+//! A scan gathers a file's bitmap anew each time it reads the file, so the
+//! words of one it gathers are ring memory, which is already mapped: a bitmap
+//! is megabytes for a large file, and the heap hands memory of that size back
+//! to the operating system once freed, to be mapped again, a page fault at a
+//! time, for the next file.
 
 use arrow_buffer::{BooleanBuffer, Buffer};
+use dispatch::memory::{MultiSlabBuffer, SlabAllocator};
 use roaring::RoaringTreemap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WORD_BITS: u64 = u64::BITS as u64;
+
+/// The words of a bitmap, zero when none of their positions is deleted. They
+/// are atomic for the threads gathering the positions to set bits side by
+/// side, and are read once those are done.
+enum Words {
+    /// On the heap, for a bitmap gathered where there is no ring memory to
+    /// take: on a thread that is not a worker's.
+    Heap(Box<[AtomicU64]>),
+    /// In ring memory, over as many of its buffers as the words take. The
+    /// buffers go back to the ring when the words are dropped, which reaches
+    /// the memory context of the thread dropping them: the last holder of the
+    /// words has to drop them on a worker.
+    Ring {
+        words: MultiSlabBuffer<AtomicU64>,
+        count: usize,
+    },
+}
+
+impl Words {
+    fn count(&self) -> usize {
+        match self {
+            Words::Heap(words) => words.len(),
+            Words::Ring { count, .. } => *count,
+        }
+    }
+
+    /// Word `index`, which is one of the words.
+    fn at(&self, index: usize) -> &AtomicU64 {
+        match self {
+            Words::Heap(words) => &words[index],
+            Words::Ring { words, count } => {
+                assert!(index < *count, "word {index} of {count}");
+                &words[index]
+            }
+        }
+    }
+
+    /// Word `index`, zero past the last.
+    fn load(&self, index: u64) -> u64 {
+        if index < self.count() as u64 {
+            self.at(index as usize).load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+}
 
 /// A position a table format names as deleted that no row of the data file
 /// has.
@@ -24,9 +78,29 @@ pub struct PositionOutsideFile {
 
 /// The positions deleted from a data file, a bit set per deleted position.
 /// A position past the last word is not deleted.
-#[derive(Debug, Default)]
+///
+/// One [gathered in ring memory](DeletionBitmapBuilder::new_in_ring_memory)
+/// holds that memory until it is dropped, and its last holder has to drop it
+/// on a worker.
 pub struct DeletionBitmap {
-    words: Box<[u64]>,
+    words: Arc<Words>,
+}
+
+impl Default for DeletionBitmap {
+    fn default() -> Self {
+        Self {
+            words: Arc::new(Words::Heap(Box::default())),
+        }
+    }
+}
+
+impl std::fmt::Debug for DeletionBitmap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeletionBitmap")
+            .field("positions", &(self.words.count() as u64 * WORD_BITS))
+            .finish()
+    }
 }
 
 impl DeletionBitmap {
@@ -44,7 +118,7 @@ impl DeletionBitmap {
 
     /// Whether `position` is deleted.
     pub fn is_deleted(&self, position: u64) -> bool {
-        self.word(position / WORD_BITS) >> (position % WORD_BITS) & 1 == 1
+        self.words.load(position / WORD_BITS) >> (position % WORD_BITS) & 1 == 1
     }
 
     /// How many of `positions` are deleted.
@@ -81,37 +155,39 @@ impl DeletionBitmap {
         let len = (positions.end - positions.start) as usize;
         let shift = positions.start % WORD_BITS;
         let first_word = positions.start / WORD_BITS;
-        let words: Vec<u64> = (0..len.div_ceil(WORD_BITS as usize) as u64)
-            .map(|index| {
-                let word = first_word + index;
-                let deleted = if shift == 0 {
-                    self.word(word)
-                } else {
-                    self.word(word) >> shift | self.word(word + 1) << (WORD_BITS - shift)
-                };
-                !deleted
-            })
-            .collect();
+        let word_count = len.div_ceil(WORD_BITS as usize) as u64;
+        let words: Vec<u64> = if shift == 0 {
+            (0..word_count)
+                .map(|index| !self.words.load(first_word + index))
+                .collect()
+        } else {
+            // Each word of the range is the end of one of the bitmap's words
+            // and the start of the next, which is loaded once for both.
+            let mut low = self.words.load(first_word);
+            (1..=word_count)
+                .map(|index| {
+                    let high = self.words.load(first_word + index);
+                    let deleted = low >> shift | high << (WORD_BITS - shift);
+                    low = high;
+                    !deleted
+                })
+                .collect()
+        };
         BooleanBuffer::new(Buffer::from_vec(words), 0, len)
-    }
-
-    /// Word `index`, all live past the last.
-    fn word(&self, index: u64) -> u64 {
-        self.words.get(index as usize).copied().unwrap_or(0)
     }
 
     /// The words covering `positions`, with the bits outside it cleared.
     fn masked_words(&self, positions: Range<u64>) -> impl Iterator<Item = u64> + '_ {
-        let end = positions.end.min(self.words.len() as u64 * WORD_BITS);
+        let end = positions.end.min(self.words.count() as u64 * WORD_BITS);
         let words = if end > positions.start {
-            &self.words[(positions.start / WORD_BITS) as usize..end.div_ceil(WORD_BITS) as usize]
+            positions.start / WORD_BITS..end.div_ceil(WORD_BITS)
         } else {
-            &[]
+            0..0
         };
-        let last_index = words.len().saturating_sub(1);
-        words.iter().enumerate().map(move |(index, &word)| {
-            let mut word = word;
-            if index == 0 {
+        let (first_index, last_index) = (words.start, words.end.saturating_sub(1));
+        words.map(move |index| {
+            let mut word = self.words.load(index);
+            if index == first_index {
                 word &= u64::MAX << (positions.start % WORD_BITS);
             }
             if index == last_index && !end.is_multiple_of(WORD_BITS) {
@@ -125,17 +201,43 @@ impl DeletionBitmap {
 /// The deleted positions of a data file of a known row count as they are
 /// gathered, on any number of threads at once.
 pub struct DeletionBitmapBuilder {
-    words: Box<[AtomicU64]>,
+    words: Arc<Words>,
     row_count: u64,
 }
 
 impl DeletionBitmapBuilder {
-    /// A builder for a data file of `row_count` rows, with none deleted.
+    /// A builder for a data file of `row_count` rows, with none deleted,
+    /// whose bitmap is held on the heap: for a thread that is not a worker's,
+    /// which has no ring memory to take.
     pub fn new(row_count: u64) -> Self {
         let words = std::iter::repeat_with(|| AtomicU64::new(0))
-            .take(row_count.div_ceil(WORD_BITS) as usize)
+            .take(Self::count_words(row_count))
             .collect();
-        Self { words, row_count }
+        Self {
+            words: Arc::new(Words::Heap(words)),
+            row_count,
+        }
+    }
+
+    /// A builder for a data file of `row_count` rows, with none deleted,
+    /// whose bitmap is held in ring memory carved by `allocator`, on a
+    /// worker. The bitmap of a file of more rows than one of the ring's
+    /// buffers has bits takes as many buffers as it needs.
+    pub fn new_in_ring_memory(row_count: u64, allocator: &mut SlabAllocator) -> Self {
+        let count = Self::count_words(row_count);
+        let words = Words::Ring {
+            words: allocator.create_multi_slab_buffer(count, true),
+            count,
+        };
+        Self {
+            words: Arc::new(words),
+            row_count,
+        }
+    }
+
+    /// How many words hold a bit per row of a file of `row_count` rows.
+    fn count_words(row_count: u64) -> usize {
+        row_count.div_ceil(WORD_BITS) as usize
     }
 
     /// Mark `positions` deleted, in any order.
@@ -234,7 +336,7 @@ impl DeletionBitmapBuilder {
 
     /// Mark every position `deleted` holds deleted.
     pub fn add_bitmap(&self, deleted: &DeletionBitmap) -> Result<(), PositionOutsideFile> {
-        let held_bits = deleted.words.len() as u64 * WORD_BITS;
+        let held_bits = deleted.words.count() as u64 * WORD_BITS;
         if let Some(position) = deleted
             .deleted_positions_in(self.row_count..held_bits)
             .next()
@@ -244,20 +346,17 @@ impl DeletionBitmapBuilder {
                 row_count: self.row_count,
             });
         }
-        for (index, &bits) in deleted.words.iter().enumerate().take(self.words.len()) {
-            self.set_bits(index, bits);
+        for index in 0..deleted.words.count().min(self.words.count()) {
+            self.set_bits(index, deleted.words.load(index as u64));
         }
         Ok(())
     }
 
-    /// The positions gathered, once no thread adds to them any longer.
+    /// The positions gathered, once no thread adds to them any longer. The
+    /// bitmap reads the words this builder gathered them in.
     pub fn finish(&self) -> DeletionBitmap {
         DeletionBitmap {
-            words: self
-                .words
-                .iter()
-                .map(|word| word.load(Ordering::Relaxed))
-                .collect(),
+            words: self.words.clone(),
         }
     }
 
@@ -270,7 +369,7 @@ impl DeletionBitmapBuilder {
 
     fn set_bits(&self, index: usize, bits: u64) {
         if bits != 0 {
-            self.words[index].fetch_or(bits, Ordering::Relaxed);
+            self.words.at(index).fetch_or(bits, Ordering::Relaxed);
         }
     }
 }
@@ -278,9 +377,18 @@ impl DeletionBitmapBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dispatch::memory::{BUFFER_SIZE, init_test_free_pool, memory_ctx};
+
+    /// How many positions the words of one of the ring's buffers hold.
+    const POSITIONS_PER_BUFFER: u64 = BUFFER_SIZE as u64 * 8;
 
     fn bitmap_of(positions: &[u64]) -> DeletionBitmap {
         DeletionBitmap::from_treemap(&positions.iter().copied().collect())
+    }
+
+    /// Take every buffer the ring has free.
+    fn take_free_buffers() -> Vec<usize> {
+        std::iter::from_fn(|| memory_ctx().pop_free_idx(false)).collect()
     }
 
     #[test]
@@ -390,5 +498,106 @@ mod tests {
         assert_eq!(range.position, 100);
         assert_eq!(word.position, 104);
         assert_eq!(in_last_word.position, 100);
+    }
+
+    #[test]
+    fn a_bitmap_in_ring_memory_holds_positions_on_both_sides_of_a_buffers_end() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let row_count = POSITIONS_PER_BUFFER + 300;
+        let builder = DeletionBitmapBuilder::new_in_ring_memory(row_count, &mut allocator);
+        let last_of_first_buffer = POSITIONS_PER_BUFFER - 1;
+        let words_per_buffer = (POSITIONS_PER_BUFFER / WORD_BITS) as usize;
+        let two_words: Vec<u8> = [1u64 << 62, 1 << 2]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        builder
+            .add_positions(&[5, last_of_first_buffer as i64, POSITIONS_PER_BUFFER as i64])
+            .unwrap();
+        builder
+            .add_range(POSITIONS_PER_BUFFER - 70..POSITIONS_PER_BUFFER - 67)
+            .unwrap();
+        builder
+            .add_range(POSITIONS_PER_BUFFER + 100..POSITIONS_PER_BUFFER + 103)
+            .unwrap();
+        builder.add_words(words_per_buffer - 1, &two_words).unwrap();
+        builder.add_ascending_positions([row_count - 1]).unwrap();
+        let bitmap = builder.finish();
+
+        let deleted: Vec<u64> = bitmap.deleted_positions_in(6..row_count).collect();
+        let live = bitmap.live_rows_in(POSITIONS_PER_BUFFER - 3..POSITIONS_PER_BUFFER + 4);
+        let live: Vec<bool> = live.iter().collect();
+        assert_eq!(
+            deleted,
+            [
+                POSITIONS_PER_BUFFER - 70,
+                POSITIONS_PER_BUFFER - 69,
+                POSITIONS_PER_BUFFER - 68,
+                POSITIONS_PER_BUFFER - 2,
+                POSITIONS_PER_BUFFER - 1,
+                POSITIONS_PER_BUFFER,
+                POSITIONS_PER_BUFFER + 2,
+                POSITIONS_PER_BUFFER + 100,
+                POSITIONS_PER_BUFFER + 101,
+                POSITIONS_PER_BUFFER + 102,
+                row_count - 1,
+            ]
+        );
+        assert_eq!(live, [true, false, false, false, true, false, true]);
+        assert_eq!(bitmap.count_deleted_in(0..row_count), 12);
+        assert!(!bitmap.any_deleted_in(POSITIONS_PER_BUFFER + 3..POSITIONS_PER_BUFFER + 100));
+    }
+
+    #[test]
+    fn a_bitmap_in_ring_memory_some_other_data_was_in_starts_with_no_position_deleted() {
+        init_test_free_pool(1);
+        let mut allocator = SlabAllocator::new(false);
+        allocator
+            .get_slab_of_size(4096, false)
+            .as_mut_slice()
+            .fill(0xFF);
+
+        let builder = DeletionBitmapBuilder::new_in_ring_memory(20_000, &mut allocator);
+
+        assert!(!builder.finish().any_deleted_in(0..20_000));
+    }
+
+    #[test]
+    fn a_builder_in_ring_memory_takes_positions_from_several_threads_and_refuses_one_outside() {
+        init_test_free_pool(2);
+        let mut allocator = SlabAllocator::new(true);
+        let builder = DeletionBitmapBuilder::new_in_ring_memory(1000, &mut allocator);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| builder.add_positions(&[900, 1, 65]).unwrap());
+            scope.spawn(|| builder.add_positions(&[2, 999]).unwrap());
+        });
+        let outside = builder.add_positions(&[1000]).unwrap_err();
+
+        let deleted: Vec<u64> = builder.finish().deleted_positions_in(0..1000).collect();
+        assert_eq!(deleted, [1, 2, 65, 900, 999]);
+        assert_eq!(outside.position, 1000);
+    }
+
+    #[test]
+    fn the_ring_has_every_buffer_of_a_bitmap_back_once_nothing_holds_the_bitmap() {
+        init_test_free_pool(4);
+        let mut allocator = SlabAllocator::new(true);
+        let builder =
+            DeletionBitmapBuilder::new_in_ring_memory(POSITIONS_PER_BUFFER + 300, &mut allocator);
+        let bitmap = builder.finish();
+        drop(allocator);
+
+        drop(builder);
+        let free_while_the_bitmap_is_held = take_free_buffers();
+        for &buffer in &free_while_the_bitmap_is_held {
+            memory_ctx().push_free_idx(buffer, false);
+        }
+        drop(bitmap);
+
+        assert_eq!(free_while_the_bitmap_is_held.len(), 2);
+        assert_eq!(take_free_buffers().len(), 4);
     }
 }

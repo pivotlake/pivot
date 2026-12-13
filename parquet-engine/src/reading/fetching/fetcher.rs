@@ -92,7 +92,7 @@ use dispatch::WorkStatus;
 use dispatch::io::{
     OpenFile, OperatorIO, ReadAheadCharge, ReadData, ReadMedium, ReadRequestId, ReadResponse,
 };
-use dispatch::memory::memory_ctx;
+use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{SharedWorkQueueReceiver, SharedWorkQueueSender};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -137,6 +137,10 @@ pub struct RowGroupFetcher<ReadsReceiver: Receiver<NextRead>> {
     /// The row groups whose reads are back, oldest first, waiting to be sent
     /// on until no in-memory row group is left.
     fetched_row_groups: VecDeque<RowGroupBuffer>,
+    /// Carves the ring memory each file's deleted positions are gathered in.
+    /// It takes its first buffer for the first file with any: a scan of
+    /// files with no deletes holds none.
+    deleted_positions_allocator: Option<SlabAllocator>,
     /// What this fetcher reports each row group it reads or finds in memory
     /// through. It sends nothing for a query without live stats.
     custom_stat_sender: dispatch::CustomStatSender,
@@ -164,6 +168,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             files_awaiting_deletes,
             in_flight: HashMap::new(),
             fetched_row_groups: VecDeque::new(),
+            deleted_positions_allocator: None,
             custom_stat_sender,
         }
     }
@@ -274,7 +279,11 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         let read_ahead_charge =
             io.charge_read_ahead(self.read_medium, delete_bytes + row_group_bytes);
         let files_awaiting_deletes = self.files_awaiting_deletes().clone();
-        let deleted = DeletionBitmapBuilder::new(deletes.stored_row_count());
+        let allocator = self
+            .deleted_positions_allocator
+            .get_or_insert_with(|| SlabAllocator::new(true));
+        let deleted =
+            DeletionBitmapBuilder::new_in_ring_memory(deletes.stored_row_count(), allocator);
         if let Some(read) = deletes.read_positions() {
             deleted.add_bitmap(read).map_err(crate::op_err)?;
         }
