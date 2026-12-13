@@ -60,7 +60,7 @@ fn shutdown_signal_drains_all_worker_threads() {
                 .await
         })
     });
-    wait_until_listening(bind);
+    wait_until_listening(bind, &server_thread);
     shutdown_tx.send(()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);

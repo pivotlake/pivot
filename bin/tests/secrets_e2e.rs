@@ -43,7 +43,7 @@ fn start_server_from_config(config_yaml: &str) -> u16 {
     let config_path = directory.path().join("pivot.yaml");
     std::fs::write(&config_path, config_yaml).unwrap();
 
-    thread::spawn(move || {
+    let server_thread = thread::spawn(move || {
         // The config file is read on this thread, so its directory has to
         // outlive the read rather than the caller's statement.
         let _directory = directory;
@@ -77,7 +77,7 @@ fn start_server_from_config(config_yaml: &str) -> u16 {
         });
     });
 
-    wait_until_listening(bind);
+    wait_until_listening(bind, &server_thread);
     port
 }
 

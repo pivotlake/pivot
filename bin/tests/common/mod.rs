@@ -77,15 +77,23 @@ pub fn pick_free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-pub fn wait_until_listening(addr: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
+/// Wait for the server that `server_thread` runs to accept connections on
+/// `addr`. Starting takes many seconds on a machine busy with other test
+/// runs, so the wait is long, and it ends early when the server thread ended
+/// without listening.
+pub fn wait_until_listening<T>(addr: SocketAddr, server_thread: &thread::JoinHandle<T>) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while TcpStream::connect(addr).is_err() {
+        assert!(
+            !server_thread.is_finished(),
+            "the server thread ended before listening on {addr}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "server failed to start listening on {addr}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("server failed to start listening on {addr}");
 }
 
 /// Tests share a single server (dispatch is process-global). They also touch a
@@ -163,7 +171,7 @@ where
     let workers = core_affinity::get_core_ids().unwrap().len().clamp(1, 4);
     let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
-    thread::spawn(move || {
+    let server_thread = thread::spawn(move || {
         let dispatch = Dispatch::spin_up(workers, ring_slots, None);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -183,7 +191,7 @@ where
         });
     });
 
-    wait_until_listening(bind);
+    wait_until_listening(bind, &server_thread);
     port
 }
 

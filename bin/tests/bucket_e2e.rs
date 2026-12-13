@@ -34,7 +34,7 @@ fn start_server_on(root: &str) -> u16 {
     let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let workers = core_affinity::get_core_ids().unwrap().len().clamp(1, 4);
     let root = root.to_string();
-    thread::spawn(move || {
+    let server_thread = thread::spawn(move || {
         let dispatch = Dispatch::spin_up(workers, 32, None);
         let datastore: Arc<dyn Datastore> =
             PivotlakeDatastore::open(&root, dispatch.dispatcher()).unwrap();
@@ -55,7 +55,7 @@ fn start_server_on(root: &str) -> u16 {
             let _ = server.serve(Box::pin(std::future::pending::<()>())).await;
         });
     });
-    wait_until_listening(bind);
+    wait_until_listening(bind, &server_thread);
     port
 }
 

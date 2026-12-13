@@ -262,25 +262,25 @@ fn a_worker_sends_its_counters_while_the_dataflow_is_still_running() {
     let (input, source) = channel_input::<i64>(&subscribed, 16, Box::new(|| {}));
     let handle = source.map_each(Ok).execute();
 
-    // Two items an interval apart: whichever worker takes the second one has
-    // counters that are due by then.
-    assert!(input.try_send(7).is_ok());
-    std::thread::sleep(INTERVAL * 20);
-    assert!(input.try_send(8).is_ok());
-    let statistics = std::iter::repeat_with(|| {
-        live_stats
-            .recv_timeout(Duration::from_secs(30))
-            .expect("a worker sends its counters before the dataflow ends")
-    })
-    .find_map(|message| match message {
-        LiveStatsMessage::Statistics(worker) => Some(worker),
-        _ => None,
-    })
-    .unwrap();
+    // A worker's counters come due an interval after it built the dataflow,
+    // so an item goes in every few intervals until a worker takes one with
+    // its counters due.
+    let mut sent_items = Vec::new();
+    let statistics = (0..)
+        .find_map(|item| {
+            if input.try_send(item).is_ok() {
+                sent_items.push(item);
+            }
+            match live_stats.recv_timeout(INTERVAL * 20) {
+                Ok(LiveStatsMessage::Statistics(worker)) => Some(worker),
+                _ => None,
+            }
+        })
+        .unwrap();
 
     assert!(!statistics.finished);
     input.close();
     let mut items = handle.collect().unwrap();
     items.sort_unstable();
-    assert_eq!(items, vec![7, 8]);
+    assert_eq!(items, sent_items);
 }
