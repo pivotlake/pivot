@@ -90,8 +90,11 @@ pub use types::leaves::{
     ShreddedScalarPath, first_leaf, leaf_count, leaf_fields, variant_shredded_leaves,
     variant_value_leaf_is_semantically_null,
 };
-pub use types::metadata::{ColumnStatistics, RowGroupMetadata};
+pub use types::metadata::{
+    ColumnStatistics, QueryRowGroupMetadata, RowGroupMetadata, RowSelection,
+};
 pub use types::page::{CompressedPage, DecompressedPage};
+pub use types::page_locations::LeafPages;
 pub use types::requests::RowGroupBuffer;
 pub use types::table::{
     Error as ParquetTableError, ParquetTable, is_variant_field, variant_extension_metadata,

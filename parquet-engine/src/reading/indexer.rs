@@ -29,6 +29,7 @@ use crate::thrift::parquet_thrift::{ParquetError, ThriftReadInputProtocol};
 use crate::types::filter_mask::FilterMask;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::page::CompressedPage;
+use crate::types::page_locations::PageLocation;
 use crate::types::requests::{CachedColumnChunk, ColumnBuffer, RowGroupBuffer};
 use bytes::Bytes;
 use dispatch::DefaultUnaryFactory;
@@ -96,13 +97,15 @@ impl ColumnPageBuilder {
         payload: PagePayload,
     ) -> CompressedPage {
         let (page_idx, row_offset) = self.cursor.advance(&header);
-        // A whole row group carries no mask; the materializer's row groups
-        // mask down to their surviving rows.
+        // Masks use absolute input positions. Only boundary pages of a
+        // contiguous range need a mask when the offset index is available.
         let filter_mask = (header.r#type == PageType::DATA_PAGE)
             .then(|| {
                 let page_end = row_offset + header.data_page_num_values() as u32;
                 match self.query_row_group_metadata.selection() {
                     RowSelection::All => None,
+                    RowSelection::Range(rows) => (row_offset < rows.start || page_end > rows.end)
+                        .then(|| FilterMask::for_row_range(row_offset, page_end, rows)),
                     RowSelection::Indices(indices) => {
                         Some(FilterMask::new(row_offset, page_end, indices))
                     }
@@ -184,6 +187,7 @@ fn build_column_pages(
     col_idx: usize,
     query_row_group_metadata: QueryRowGroupMetadata,
     column: ColumnBuffer,
+    first_row: u32,
     worker_id: usize,
 ) -> Result<Vec<CompressedPage>, ParquetError> {
     let (codec, parts) = match column {
@@ -226,7 +230,10 @@ fn build_column_pages(
         codec,
         query_row_group_metadata,
         worker_id,
-        cursor: PageCursor::default(),
+        cursor: PageCursor {
+            data_page_idx: 0,
+            row_offset: first_row,
+        },
     };
     let mut pages = Vec::with_capacity(128);
     for part in parts {
@@ -257,12 +264,35 @@ impl Unary<RowGroupBuffer, CompressedPage> for Indexer {
         sender: &mut dyn Sender<CompressedPage>,
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
+        // The buffer is in projection order. Only partial reads need to
+        // look up the corresponding file leaf in the offset index.
+        let metadata = &buffer.metadata;
+        let group = metadata.get_metadata();
+        let partial_read = match metadata.selection() {
+            RowSelection::Range(rows) if !rows.is_empty() => {
+                Some((metadata.projected_leaves(), rows.start))
+            }
+            _ => None,
+        };
         let mut pages_per_column: Vec<_> = buffer
             .columns
             .into_iter()
             .enumerate()
             .map(|(col_idx, column)| {
-                build_column_pages(col_idx, buffer.metadata.clone(), column, buffer.worker_id)
+                // Without an offset index the reader fetched the whole chunk.
+                let first_row = partial_read
+                    .as_ref()
+                    .and_then(|(leaves, start)| {
+                        PageLocation::containing_row(group.list_pages(leaves[col_idx]), *start)
+                    })
+                    .map_or(0, |page| page.first_row);
+                build_column_pages(
+                    col_idx,
+                    metadata.clone(),
+                    column,
+                    first_row,
+                    buffer.worker_id,
+                )
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(crate::op_err)?;
@@ -395,6 +425,42 @@ mod tests {
             worker_id: 0,
             read_ahead_charge: None,
         }
+    }
+
+    fn table_with_two_price_pages() -> std::sync::Arc<crate::types::table::ParquetTable> {
+        use crate::reading::decoding::tests::{i32_schema, make_test_table};
+        use std::sync::Arc;
+
+        let mut table = make_test_table(i32_schema(&["key", "price"]), 15);
+        let groups = &mut Arc::get_mut(&mut table).unwrap().row_groups;
+        let group = Arc::get_mut(&mut groups[0]).unwrap();
+        group.columns[1].pages = 0..2;
+        group.page_locations = [0, 10]
+            .map(|first_row| PageLocation {
+                offset: u64::from(first_row),
+                compressed_size: 10,
+                first_row,
+            })
+            .into();
+        table
+    }
+
+    #[test]
+    fn a_partial_read_masks_only_the_rows_outside_the_requested_range() {
+        let table = table_with_two_price_pages();
+        let parts = make_column_buffer(&[(data_page_header(5, 1), vec![0])]);
+        let mut buffer = make_row_group_buffer(vec![parts], RowSelection::All);
+        buffer.metadata = QueryRowGroupMetadata::new(
+            &table,
+            0,
+            RowSelection::Range(12..14),
+            std::sync::Arc::new(dispatch::Projection::columns([1])),
+        );
+
+        let pages = run_unary(Indexer::default(), vec![buffer]);
+
+        assert_eq!(pages[0].first_row, 10);
+        assert_eq!(pages[0].filter_mask.as_ref().unwrap().rows(), 2);
     }
 
     /// Single data page → 1 CompressedPage with correct column_idx, page_idx, and payload.

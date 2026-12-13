@@ -695,6 +695,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn range_selection_preserves_absolute_input_positions_across_pages() {
+        init_test_free_pool(4);
+        let table = make_test_table(i32_schema(&["price"]), 20);
+        let metadata =
+            crate::test_utils::first_row_group_metadata(&table, RowSelection::Range(12..18));
+        let first = make_data_page(
+            metadata.clone(),
+            0,
+            encode_i32s(&[10, 11, 12, 13, 14]),
+            5,
+            0,
+            10,
+        );
+        let last = make_data_page(metadata, 0, encode_i32s(&[15, 16, 17, 18, 19]), 5, 1, 15);
+        let decoder = Decoder::new(1024, true, Arc::new(WorkerAllocator::new()));
+
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![last, first]);
+        let batches = run_unary_to_completion(decoder, ranges);
+
+        assert_eq!(extract_i32s(&batches[0], 0), [12, 13, 14, 15, 16, 17]);
+        assert_eq!(row_index(&batches[0]).values(), &[12, 13, 14, 15, 16, 17]);
+    }
+
+    #[test]
     fn a_single_page_decodes_to_one_batch() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 5);
