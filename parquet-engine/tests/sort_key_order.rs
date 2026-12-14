@@ -1106,3 +1106,21 @@ fn promotes_a_field_from_the_fallback_beside_a_shared_field() {
 
     assert_eq!(read_leaf::<Int64Type>(scores, 2).1, [9, 7]);
 }
+
+#[test]
+fn preserves_the_depth_of_empty_objects_in_shredded_variants() {
+    use parquet::data_type::Int64Type;
+    let rows = [
+        r#"{"a":{"b":{"c":1}}}"#,
+        r#"{"a":{"b":{}}}"#,
+        r#"{"a":{}}"#,
+        "{}",
+    ];
+    let (_directory, table) = variant_table(&[&rows]);
+
+    let columns = encoded_columns(&table, None);
+    let deepest = columns[&(0, 1)].last().unwrap();
+
+    // Each present object adds one definition level, even when empty.
+    assert_eq!(read_leaf::<Int64Type>(deepest, 4).0, [4, 3, 2, 1]);
+}
