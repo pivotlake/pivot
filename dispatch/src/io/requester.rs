@@ -553,7 +553,11 @@ impl IORequester {
                 let mut request = DataFlowRequest::new(
                     data_flow_id,
                     operator_idx,
-                    HttpRequest::Upload(HttpUploadRequest { remote, data }),
+                    HttpRequest::Upload(HttpUploadRequest {
+                        remote,
+                        data,
+                        etag: Default::default(),
+                    }),
                 );
                 stats.stamp_issued(std::slice::from_mut(&mut request));
                 let split = self.submit_http_request_to_backend(request)?;
@@ -2276,6 +2280,7 @@ mod tests {
             7,
             11,
             HttpRequest::Upload(HttpUploadRequest {
+                etag: Default::default(),
                 remote,
                 data: data.clone(),
             }),
@@ -2337,6 +2342,7 @@ mod tests {
         let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
         let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
         let upload = HttpRequest::Upload(HttpUploadRequest {
+            etag: Default::default(),
             remote,
             data: data.clone(),
         });
@@ -2397,6 +2403,7 @@ mod tests {
         let mut requester = IORequester::default();
         let upload_and_wait = |requester: &mut IORequester| {
             let upload = HttpRequest::Upload(HttpUploadRequest {
+                etag: Default::default(),
                 remote: remote.clone(),
                 data: data.clone(),
             });

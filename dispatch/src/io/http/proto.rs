@@ -147,13 +147,19 @@ pub fn parse_get_response_head(buf: &[u8], expected_len: usize) -> Result<HeadPa
 /// `Content-Length` (e.g. a chunked body) still completes the upload, but its
 /// body cannot be tracked by the identity decoder, so the head is marked
 /// non-reusable and the transport closes the connection instead of pooling it.
-pub fn parse_upload_response_head(buf: &[u8]) -> Result<HeadParse, ProtoError> {
+pub fn parse_upload_response_head(
+    buf: &[u8],
+    etag: &std::sync::OnceLock<String>,
+) -> Result<HeadParse, ProtoError> {
     let head = match http1::parse_response_head(buf)? {
         http1::HeadStatus::Incomplete => return Ok(HeadParse::Incomplete),
         http1::HeadStatus::Complete(head) => head,
     };
     if !(200..300).contains(&head.status) {
         return Err(ProtoError::UnexpectedUploadStatus(head.status));
+    }
+    if let Some(value) = head.etag {
+        etag.get_or_init(|| value.to_owned());
     }
     Ok(HeadParse::Complete(ResponseHead {
         head_len: head.head_len,
@@ -230,7 +236,9 @@ mod tests {
     fn upload_response_with_content_length_is_reusable() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}\r\n";
 
-        let HeadParse::Complete(head) = parse_upload_response_head(raw).unwrap() else {
+        let HeadParse::Complete(head) =
+            parse_upload_response_head(raw, &Default::default()).unwrap()
+        else {
             panic!("expected complete head");
         };
 
@@ -242,7 +250,9 @@ mod tests {
     fn upload_response_without_content_length_is_not_reusable() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
 
-        let HeadParse::Complete(head) = parse_upload_response_head(raw).unwrap() else {
+        let HeadParse::Complete(head) =
+            parse_upload_response_head(raw, &Default::default()).unwrap()
+        else {
             panic!("expected complete head");
         };
 

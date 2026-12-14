@@ -37,7 +37,9 @@ pub enum Http1Error {
 
 /// A parsed response head.
 #[derive(Debug, Clone, Copy)]
-pub struct ParsedHead {
+pub struct ParsedHead<'a> {
+    /// Storage version returned by a successful PUT.
+    pub etag: Option<&'a str>,
     /// Byte length of the head including the terminating `\r\n\r\n`; the body
     /// begins at this offset in the parsed buffer.
     pub head_len: usize,
@@ -48,16 +50,16 @@ pub struct ParsedHead {
 }
 
 /// Outcome of parsing a (possibly incomplete) response head.
-pub enum HeadStatus {
+pub enum HeadStatus<'a> {
     /// The head hasn't fully arrived; feed more bytes and retry.
     Incomplete,
-    Complete(ParsedHead),
+    Complete(ParsedHead<'a>),
 }
 
 /// Parse a response head from `buf`. Imposes no status/length *policy* — the
 /// caller ([`super::proto`]) decides what's acceptable — and returns
 /// [`HeadStatus::Incomplete`] until the blank-line terminator has arrived.
-pub fn parse_response_head(buf: &[u8]) -> Result<HeadStatus, Http1Error> {
+pub fn parse_response_head(buf: &[u8]) -> Result<HeadStatus<'_>, Http1Error> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut resp = httparse::Response::new(&mut headers);
     let head_len = match resp.parse(buf)? {
@@ -81,7 +83,13 @@ pub fn parse_response_head(buf: &[u8]) -> Result<HeadStatus, Http1Error> {
         None => None,
     };
 
+    let etag = resp
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("etag"))
+        .and_then(|header| std::str::from_utf8(header.value).ok());
     Ok(HeadStatus::Complete(ParsedHead {
+        etag,
         head_len,
         status,
         content_length,
@@ -160,7 +168,7 @@ impl BodyDecoder {
 mod tests {
     use super::*;
 
-    fn parse(buf: &[u8]) -> ParsedHead {
+    fn parse(buf: &[u8]) -> ParsedHead<'_> {
         match parse_response_head(buf).unwrap() {
             HeadStatus::Complete(h) => h,
             HeadStatus::Incomplete => panic!("expected complete head"),
