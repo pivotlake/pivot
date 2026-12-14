@@ -25,6 +25,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 crossbeam-deque = { workspace = true }
+crossbeam-queue = { workspace = true }
+indexmap = "2"
 uuid = { version = "1", features = ["v4"] }
 ahash = { workspace = true }
 # The custom stats a scan reports about its row groups for live stats.
