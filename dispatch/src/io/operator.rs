@@ -326,6 +326,45 @@ impl<'a> OperatorIO<'a> {
         Ok(id)
     }
 
+    /// Send a POST and return the body that will be ready when the operator
+    /// receives its HTTP completion. One reply belongs to exactly one request.
+    pub fn post(
+        &mut self,
+        remote: super::RemoteFile,
+        data: FileBytes,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        self.http_request(remote, data, super::HttpWrite::Post)
+    }
+
+    /// Send a DELETE on the worker's existing HTTP connections.
+    pub fn delete(
+        &mut self,
+        remote: super::RemoteFile,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        self.http_request(remote, FileBytes::new(), super::HttpWrite::Delete)
+    }
+
+    fn http_request(
+        &mut self,
+        remote: super::RemoteFile,
+        data: FileBytes,
+        method: impl FnOnce(crossbeam_channel::Sender<Vec<u8>>) -> super::HttpWrite,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        let (sender, response) = crossbeam_channel::bounded(1);
+        let request = super::HttpUploadRequest {
+            remote: Arc::new(remote),
+            data: Arc::new(data),
+            write: method(sender),
+        };
+        self.requester.borrow_mut().request_http_write(
+            self.data_flow_id,
+            self.operator_idx,
+            request,
+            self.stats,
+        )?;
+        Ok(response)
+    }
+
     /// Write spilled `data` to `open_file` at `offset`. Like
     /// [`write`](Self::write), except the id is marked as a spill so the
     /// worker completes it instead of the operator.

@@ -595,11 +595,7 @@ impl CachedHttpEngine {
     ) -> Result<()> {
         let id = self.next_http_id;
         self.next_http_id += 1;
-        let upload = RemoteUpload {
-            etag: request.request.etag.clone(),
-            remote: request.request.remote.clone(),
-            data: request.request.data.clone(),
-        };
+        let upload = request.request.clone();
         self.start_upload(backend, id, upload)?;
         self.http_uploads.insert(id, request);
         Ok(())
