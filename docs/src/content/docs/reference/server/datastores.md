@@ -89,9 +89,9 @@ datastores:
 | `location` | Required | Where the datastore's tables are stored. See the table below. |
 | `default` | `false` | Whether this is the [default datastore](#default-datastore). |
 | `compact` | `true` | Run background compaction. See [Compaction](#compaction). |
-| `compact_bytes` | `64m` | The target size of a compacted file. |
-| `compact_merge_bytes` | 1.3 × `compact_bytes` | How many bytes of small files trigger a merge. |
-| `compact_min_files` | `100` | How many small files may trigger a merge even below `compact_merge_bytes`. |
+| `compact_bytes` | `1g` | The target size of a compacted file. |
+| `compact_merge_bytes` | 5 × `compact_bytes` | Maximum total input size for one small-file merge. |
+| `compact_min_files` | `2` | Minimum number of small files in a merge. |
 | `compact_parallelism` | `1` | How many merges run at once. |
 | `vacuum` | `true` | Run background vacuum. See [Vacuum](#vacuum). |
 
@@ -375,10 +375,9 @@ into files of about `compact_bytes`, and re-sorts files whose sort-key ranges
 overlap within a partition, so that queries read fewer files and skip more of
 them.
 
-A file smaller than half of `compact_bytes` is a small file. Small files are
-merged once their total size reaches `compact_merge_bytes`, or earlier once
-there are `compact_min_files` of them and they are close enough in size to be
-worth merging.
+Files smaller than half of `compact_bytes` qualify for small-file compaction.
+With the defaults, each candidate is smaller than 512 MiB. A merge takes
+at least two files and at most 5 GiB of input.
 
 Each merge holds its input rows in memory until its output is written. Raise
 `compact_parallelism` only on a server with memory to spare.

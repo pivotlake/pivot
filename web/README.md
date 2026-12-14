@@ -143,8 +143,7 @@ sizes go into this, so `src/compaction.ts` applies the server's own rule
 routine round would start.
 
 The server does not report a datastore's compaction settings, so the backend
-is told them: `--compact-bytes` and `--compact-min-files`, which default to
-the server's own defaults (64 MiB and 100).
+accepts `--compact-bytes` (default 1 GiB) and `--compact-min-files` (default 100).
 
 ## Large files
 

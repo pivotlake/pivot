@@ -261,7 +261,7 @@ use execute::{MergeBatch, MergeKind, MergeOutcome, compact_batch};
 /// Default compacted-file size target. Files smaller than half this size enter
 /// small-file compaction; files at least half this size are full enough to
 /// enter layout optimization instead.
-pub const DEFAULT_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_COMPACT_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Default for how many times the desired output size the inputs of one
 /// small-file merge may hold. A merge writes as many output files as its

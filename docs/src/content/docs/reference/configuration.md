@@ -70,9 +70,9 @@ datastores:
     location: /var/lib/pivot/datastores/<name>
     default: true               # on exactly one datastore
     # compact: true
-    # compact_bytes: 64m
-    # compact_merge_bytes: <1.3 x compact_bytes>
-    # compact_min_files: 100
+    # compact_bytes: 1g
+    # compact_merge_bytes: <5 x compact_bytes>
+    # compact_min_files: 2
     # compact_parallelism: 1
     # vacuum: true
   <name>:
