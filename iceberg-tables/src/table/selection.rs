@@ -126,15 +126,22 @@ impl Table {
         let partition_slices = reader.load_slices(&partitions)?;
 
         let mut files = Vec::new();
+        let mut uris_spelled_otherwise = Vec::new();
+        let mut sequence_numbers = Vec::new();
         let mut nulls = SelectedNulls::new(self);
         for slice in partition_slices.iter().flatten() {
             let is_selected = selector.select_files(slice);
             nulls.observe(&slice.files, &is_selected);
             for position in is_selected.set_indices() {
-                files.push(self.location.locate_file_at_path(
+                let file = self.location.locate_file_at_path(
                     &ObjectPath::new(slice.files.path(position)),
                     slice.files.size(position),
-                )?);
+                )?;
+                let file_uri = slice.files.file_uri(position);
+                uris_spelled_otherwise
+                    .push((file_uri != file.file.path.as_str()).then(|| file_uri.to_string()));
+                files.push(file);
+                sequence_numbers.push(slice.files.commit_sequence(position));
             }
         }
         tracing::debug!(
@@ -145,6 +152,8 @@ impl Table {
         );
         Ok(SelectedFiles {
             files,
+            uris_spelled_otherwise,
+            sequence_numbers,
             read_parts: reader.read_parts,
             nullability: nulls.into_nullability(),
         })
