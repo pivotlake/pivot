@@ -64,10 +64,9 @@ pub enum CachedColumnChunk {
 }
 
 impl RowGroupRequest {
-    /// Build a request for all projected columns in the given row group: each
-    /// chunk is looked up in the decompressed cache, the pages it holds are
-    /// taken, pinned, and the stretches between them become ranges to read.
-    pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
+    /// A cached scan reads only gaps between resident pages. A direct
+    /// scan requests the same file ranges without consulting the cache.
+    pub fn from(metadata_handle: QueryRowGroupMetadata, use_page_cache: bool) -> Self {
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf
@@ -81,23 +80,15 @@ impl RowGroupRequest {
                 if meta.absent {
                     return ColumnReference::Absent;
                 }
-                let cache = &memory_ctx().page_caches().decompressed;
-                let segments = match metadata_handle.selected_pages(leaf) {
-                    Some(pages) => pages
-                        .file_ranges()
-                        .flat_map(|range| cache.get_range(&open_file, range.offset, range.len))
-                        .collect(),
-                    None => {
-                        let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
-                        let len = meta.total_compressed_size as usize;
-                        cache.get_range(&open_file, offset as usize, len)
+                let mut parts = Vec::new();
+                let mut request_range = |range: FileRange| {
+                    if !use_page_cache {
+                        parts.push(ColumnChunkReference::ToRead(range));
+                        return;
                     }
-                };
-                ColumnReference::InFile {
-                    codec: meta.codec,
-                    parts: segments
-                        .into_iter()
-                        .map(|segment| match segment {
+                    let cache = &memory_ctx().page_caches().decompressed;
+                    for segment in cache.get_range(&open_file, range.offset, range.len) {
+                        parts.push(match segment {
                             Segment::Cached {
                                 offset,
                                 span,
@@ -111,8 +102,21 @@ impl RowGroupRequest {
                             Segment::Gap { offset, len } => {
                                 ColumnChunkReference::ToRead(FileRange::new(offset, len))
                             }
-                        })
-                        .collect(),
+                        });
+                    }
+                };
+                if let Some(pages) = metadata_handle.selected_pages(leaf) {
+                    pages.file_ranges().for_each(request_range);
+                } else {
+                    let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+                    request_range(FileRange::new(
+                        offset as usize,
+                        meta.total_compressed_size as usize,
+                    ));
+                }
+                ColumnReference::InFile {
+                    codec: meta.codec,
+                    parts,
                 }
             })
             .collect();
