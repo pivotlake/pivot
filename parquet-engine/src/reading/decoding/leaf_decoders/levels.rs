@@ -27,7 +27,7 @@ pub struct Presence {
 }
 
 impl Presence {
-    fn with_capacity(rows: usize) -> Self {
+    pub(super) fn with_capacity(rows: usize) -> Self {
         Self {
             bytes: vec![0; rows.div_ceil(8)],
             len: 0,
@@ -85,6 +85,7 @@ pub fn decode_def_levels(
     position: &mut ReaderPosition,
     num_values: usize,
     max_def_level: i16,
+    parent: Option<&mut Presence>,
 ) -> Option<Presence> {
     let levels_start = *position;
     let byte_len = MultiBufferReader::new(data, position).read_u32_le() as usize;
@@ -106,6 +107,7 @@ pub fn decode_def_levels(
             byte_len,
             max_def_level,
             &mut presence,
+            parent,
         );
         (presence.count_present() < num_values).then_some(presence)
     };
@@ -317,6 +319,7 @@ fn decode_nested_levels(
     byte_len: usize,
     max_def_level: i16,
     presence: &mut Presence,
+    mut parent: Option<&mut Presence>,
 ) {
     let bit_width = bit_width_for(max_def_level);
     let max = max_def_level as u32;
@@ -331,6 +334,9 @@ fn decode_nested_levels(
             let count = ((header >> 1) as usize).min(num_values - len);
             let value = read_le(reader, bit_width.div_ceil(8) as usize, &mut bytes_read);
             presence.append_run(value == max, count);
+            if let Some(parent) = parent.as_deref_mut() {
+                parent.append_run(value >= max - 1, count);
+            }
             len += count;
         } else {
             // Bit-packed run: (header >> 1) groups of 8 `bit_width`-bit levels,
@@ -347,6 +353,9 @@ fn decode_nested_levels(
                 acc_bits -= bit_width;
                 if len < num_values {
                     presence.append_run(value == max, 1);
+                    if let Some(parent) = parent.as_deref_mut() {
+                        parent.append_run(value >= max - 1, 1);
+                    }
                     len += 1;
                 }
             }
@@ -446,7 +455,7 @@ mod tests {
         let data = vec![Bytes::from(page)];
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, num_values, max_def_level);
+        let presence = decode_def_levels(&data, &mut position, num_values, max_def_level, None);
 
         assert_eq!(position.offset, 4 + stream.len());
         presence.map(|presence| {
@@ -591,7 +600,7 @@ mod tests {
         }
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, num_values, 1);
+        let presence = decode_def_levels(&data, &mut position, num_values, 1, None);
 
         assert_eq!(
             bytes_between(&data, ReaderPosition::default(), position),
@@ -645,7 +654,7 @@ mod tests {
         let data = vec![Bytes::from(page)];
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, 93, 1).unwrap();
+        let presence = decode_def_levels(&data, &mut position, 93, 1, None).unwrap();
 
         assert_eq!(presence.count_present_in(0, 93), 90);
         assert_eq!(presence.count_present_in(68, 7), 4);

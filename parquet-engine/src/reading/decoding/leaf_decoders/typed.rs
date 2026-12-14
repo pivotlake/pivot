@@ -26,6 +26,7 @@ use crate::thrift::headers::DictionaryPageHeader;
 use crate::types::filter_mask::RunningFilterMask;
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::Bytes;
 use dispatch::arrays::ValidityBuilder;
 use dispatch::memory::{MultiBufferReader, ReaderPosition, SlabAllocator};
@@ -77,6 +78,7 @@ fn skip_run<L: LeafType>(decoder: &mut ValueDecoder<L>, n: usize) {
 /// bit per logical row, with a cursor at the next row to read.
 struct DefLevels {
     presence: Presence,
+    parent: Option<Presence>,
     pos: usize,
 }
 
@@ -140,6 +142,7 @@ impl<L: LeafType> ReadPage<L> {
         dict: Option<&D>,
         builder: &mut L::Builder,
         validity: &mut ValidityBuilder,
+        mut parent_validity: Option<&mut ValidityBuilder>,
         size: usize,
     ) where
         D: Dict<Builder = L::Builder, Item = <L::Builder as ArrayBuilder>::Element>,
@@ -166,6 +169,9 @@ impl<L: LeafType> ReadPage<L> {
                     builder.expand_present(run, present, def.presence.bytes(), def.pos);
                 }
                 validity.append_bits(def.presence.bytes(), def.pos, run);
+                if let (Some(parent), Some(bits)) = (&def.parent, parent_validity.as_deref_mut()) {
+                    bits.append_bits(parent.bytes(), def.pos, run);
+                }
                 kept_left -= run;
             } else if present > 0 {
                 skip_run(&mut self.decoder, present);
@@ -217,6 +223,9 @@ pub struct TypedLeafDecoder<L: LeafType> {
     page_idx: usize,
     /// Maximum definition level for this column (0 = non-nullable).
     max_def_level: i16,
+    /// Only one optional leaf per shredded object needs its parent's mask.
+    track_parent_validity: bool,
+    parent_validity: Option<NullBuffer>,
     /// The page currently being consumed, if any.
     read_page: Option<ReadPage<L>>,
     /// The dictionary, once built here or adopted from another reader of the
@@ -236,6 +245,8 @@ impl<L: LeafType> TypedLeafDecoder<L> {
             pages: Vec::new(),
             page_idx: 0,
             max_def_level,
+            track_parent_validity: false,
+            parent_validity: None,
             read_page: None,
             dict: None,
             eq_const: None,
@@ -317,8 +328,21 @@ impl<L: LeafType> TypedLeafDecoder<L> {
         // decode them (advancing `position` past them). An all-present page
         // yields `None` and decodes by the fast, non-null path below.
         let def_levels = if self.max_def_level > 0 {
-            decode_def_levels(&page.data, &mut position, num_values, self.max_def_level)
-                .map(|presence| DefLevels { presence, pos: 0 })
+            let mut parent = self
+                .track_parent_validity
+                .then(|| Presence::with_capacity(num_values));
+            decode_def_levels(
+                &page.data,
+                &mut position,
+                num_values,
+                self.max_def_level,
+                parent.as_mut(),
+            )
+            .map(|presence| DefLevels {
+                presence,
+                parent,
+                pos: 0,
+            })
         } else {
             None
         };
@@ -335,6 +359,14 @@ impl<L: LeafType> TypedLeafDecoder<L> {
 }
 
 impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
+    fn track_parent_validity(&mut self) {
+        self.track_parent_validity = self.max_def_level > 1;
+    }
+
+    fn parent_validity(&self) -> Option<&NullBuffer> {
+        self.parent_validity.as_ref()
+    }
+
     fn set_eq_constant(&mut self, value: &Scalar<ArrayRef>) {
         self.eq_const = L::ContiguousDict::eq_constant_from_scalar(value);
     }
@@ -438,6 +470,9 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
         // present (e.g. a variant's `value` leaf), never allocates a bitmap and
         // takes the same fast path as before.
         let mut validity: Option<ValidityBuilder> = None;
+        let mut parent_validity = self
+            .track_parent_validity
+            .then(|| ValidityBuilder::with_capacity(allocator, size));
 
         while builder.len() < size {
             if self.read_page.is_none() {
@@ -458,16 +493,25 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
                     vb
                 });
                 match self.dict.as_deref() {
-                    Some(DictStorage::Contiguous(d)) => {
-                        read_page.read_into_nullable(Some(d), &mut builder, v, remaining)
-                    }
-                    Some(DictStorage::Scattered(d)) => {
-                        read_page.read_into_nullable(Some(d), &mut builder, v, remaining)
-                    }
+                    Some(DictStorage::Contiguous(d)) => read_page.read_into_nullable(
+                        Some(d),
+                        &mut builder,
+                        v,
+                        parent_validity.as_mut(),
+                        remaining,
+                    ),
+                    Some(DictStorage::Scattered(d)) => read_page.read_into_nullable(
+                        Some(d),
+                        &mut builder,
+                        v,
+                        parent_validity.as_mut(),
+                        remaining,
+                    ),
                     None => read_page.read_into_nullable(
                         None::<&L::ContiguousDict>,
                         &mut builder,
                         v,
+                        parent_validity.as_mut(),
                         remaining,
                     ),
                 }
@@ -484,6 +528,9 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
                         read_page.read_into(None::<&L::ContiguousDict>, &mut builder, remaining)
                     }
                 }
+                if let Some(bits) = &mut parent_validity {
+                    bits.append_n(builder.len() - before, true);
+                }
                 if let Some(v) = &mut validity {
                     v.append_n(builder.len() - before, true);
                 }
@@ -497,6 +544,8 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
             }
         }
 
+        self.parent_validity = parent_validity
+            .map(|bits| NullBuffer::new(BooleanBuffer::new(bits.into_buffer(), 0, builder.len())));
         let null_buffer = validity.map(|v| v.into_buffer());
         Ok(builder.into_array(null_buffer))
     }
