@@ -47,7 +47,7 @@ pub(super) struct FetchOrder {
 pub(super) struct OutputRowGroupOrder {
     /// Global input row group and the rows it contributes to this output group.
     pub source_ranges: Vec<(u32, Range<u32>)>,
-    /// Index into source_ranges for each output row. Empty for a single source.
+    /// Index into source_ranges for each output row. Empty when fragments are already in output order.
     pub source_index_by_output_row: Arc<Vec<u32>>,
 }
 
@@ -112,6 +112,39 @@ impl PositionedColumnFetcher {
             next_non_key_column: 0,
             next_request_number: 0,
         }
+    }
+
+    /// With no sort keys, the row counts alone determine every output group.
+    /// Split input ranges at output boundaries without building per-row indices.
+    pub(super) fn request_in_input_order(mut self) -> dispatch::UnaryResult<()> {
+        let fetch_rows = rows_per_fetch(self.output_row_group_rows);
+        for input_group in 0..self.table.row_groups().len() {
+            let rows = self.table.row_groups()[input_group].num_rows as usize;
+            let mut first_row = 0;
+            while first_row < rows {
+                let room = self.output_row_group_rows
+                    - self.next_output_row as usize % self.output_row_group_rows;
+                let length = room.min(rows - first_row);
+                let end = first_row + length;
+                self.current_source_ranges
+                    .push((input_group as u32, first_row as u32..end as u32));
+                self.next_output_row += length as u64;
+                first_row = end;
+                if length == room {
+                    self.finish_output_group();
+                }
+                if (self.next_output_row as usize).is_multiple_of(fetch_rows) {
+                    self.queue_fetch()?;
+                }
+            }
+        }
+        self.finish_output_group();
+        self.queue_fetch()?;
+        while !self.fetches_to_request.is_empty() {
+            self.request_non_key_columns()?;
+        }
+        self.non_key_request_sender.close();
+        Ok(())
     }
 
     /// Record where each row of the current output group comes from.

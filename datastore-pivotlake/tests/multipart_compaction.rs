@@ -29,14 +29,19 @@ fn input(rows: usize) -> RecordBatch {
     .unwrap()
 }
 
-fn compact(store: Arc<dyn ObjectStore>, rows: &RecordBatch, target: usize) -> Vec<bytes::Bytes> {
+fn compact(
+    store: Arc<dyn ObjectStore>,
+    rows: &RecordBatch,
+    sort_keys: &[String],
+    target: usize,
+) -> Vec<bytes::Bytes> {
     let dispatcher = common::dispatch_with_buffers(4, 256);
     let (_directory, table) = common::parquet_table(&dispatcher, std::slice::from_ref(rows), false);
     let directory = ObjectPath::new("output");
     let files = compact_to_s3(
         &dispatcher,
         &table,
-        &["key".into()],
+        sort_keys,
         Arc::new(store.as_s3().unwrap().clone()),
         &directory,
         &TableColumns::by_name(Vec::new()),
@@ -79,7 +84,7 @@ fn multipart_round_trip_keeps_row_groups_contiguous() {
     let rows = input(2 * ROW_GROUP_ROWS + 1);
     let target_bytes = 20 * 1024 * 1024;
 
-    let files = compact(backend.store.into(), &rows, target_bytes);
+    let files = compact(backend.store.into(), &rows, &["key".into()], target_bytes);
     let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
     let reader =
         ParquetRecordBatchReaderBuilder::try_new_with_options(files[0].clone(), options).unwrap();
@@ -110,7 +115,7 @@ fn separate_files_preserve_sort_order() {
     )])
     .unwrap();
 
-    let files = compact(backend.store.into(), &rows, 1);
+    let files = compact(backend.store.into(), &rows, &["key".into()], 1);
 
     assert_eq!(files.len(), 2);
     let last = ParquetRecordBatchReaderBuilder::try_new(files[1].clone())
@@ -121,4 +126,23 @@ fn separate_files_preserve_sort_order() {
         .unwrap()
         .unwrap();
     assert_eq!(last, rows.slice(ROW_GROUP_ROWS, 1));
+}
+
+#[test]
+fn unkeyed_compaction_keeps_unsorted_rows_in_input_order() {
+    let Some(backend) = test_support::s3("compaction-unkeyed") else {
+        return;
+    };
+    let values: ArrayRef = Arc::new(Int64Array::from(vec![3, 1, 2]));
+    let rows = RecordBatch::try_from_iter([("value", values)]).unwrap();
+
+    let files = compact(backend.store.into(), &rows, &[], usize::MAX);
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(files[0].clone())
+        .unwrap()
+        .build()
+        .unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(reader.next().unwrap().unwrap(), rows);
+    assert!(reader.next().is_none());
 }

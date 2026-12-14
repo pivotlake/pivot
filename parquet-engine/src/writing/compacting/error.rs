@@ -7,6 +7,8 @@ use arrow_schema::ArrowError;
 pub enum SortKeyOrderError {
     #[error("resolving compaction sort column: {0}")]
     SortColumn(ArrowError),
+    #[error("duplicate compaction sort column: {0}")]
+    DuplicateSortColumn(String),
     #[error("output row group size must be between 1 and {maximum} rows, got {0}", maximum = super::super::ROW_GROUP_ROWS)]
     InvalidOutputRowGroupRows(usize),
     /// The table has deleted rows.
