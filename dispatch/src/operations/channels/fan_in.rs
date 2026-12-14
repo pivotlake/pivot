@@ -15,6 +15,14 @@ pub struct FanInChannelFactory<T> {
     receiver: MpscReceiver<T>,
 }
 
+impl<T> FanInChannelFactory<T> {
+    /// Earlier stages can send finished items directly to the same worker.
+    /// They must be upstream of the normal producer so they finish first.
+    pub fn sender(&self) -> MpscSender<T> {
+        self.sender.clone()
+    }
+}
+
 impl<T: Send + 'static> ChannelFactory<T> for FanInChannelFactory<T> {
     type Sender = MpscSender<T>;
     type Receiver = MpscReceiver<T>;

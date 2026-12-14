@@ -17,8 +17,6 @@ pub(super) struct ColumnAssembler {
 
 #[derive(Default)]
 struct IncompleteColumn {
-    /// Completion counters arrive with the first leaf, which can be any leaf.
-    column: Option<EncodedColumn>,
     /// Primitive leaves by schema position, including dictionary pages.
     leaves: BTreeMap<usize, EncodedLeaf>,
     /// Number of leaves in the top-level column. Zero until metadata arrives.
@@ -29,10 +27,10 @@ struct IncompleteColumn {
     pages: BTreeMap<(usize, usize), EncodedPage>,
 }
 
-impl Unary<ColumnPart<EncodedPage>, EncodedColumn> for ColumnAssembler {
+impl Unary<ColumnPart, EncodedColumn> for ColumnAssembler {
     fn consume(
         &mut self,
-        part: ColumnPart<EncodedPage>,
+        part: ColumnPart,
         output: &mut dyn Sender<EncodedColumn>,
         _: &mut OperatorIO,
     ) -> UnaryResult<()> {
@@ -51,11 +49,6 @@ impl Unary<ColumnPart<EncodedPage>, EncodedColumn> for ColumnAssembler {
                 incoming.expected_leaves = metadata.leaf_count;
                 incoming.expected_pages += metadata.expected_pages;
                 incoming.leaves.insert(metadata.leaf_index, metadata.leaf);
-                incoming.column.get_or_insert_with(|| EncodedColumn {
-                    row_group_index: metadata.row_group_index,
-                    column_index: metadata.column_index,
-                    leaves: Vec::new(),
-                });
             }
             ColumnPart::Page {
                 leaf_index,
@@ -69,14 +62,18 @@ impl Unary<ColumnPart<EncodedPage>, EncodedColumn> for ColumnAssembler {
 
         if incoming.leaves.len() == incoming.expected_leaves
             && incoming.pages.len() == incoming.expected_pages
-            && let Some(mut column) = incoming.column.take()
+            && incoming.expected_leaves != 0
         {
-            column.leaves = std::mem::take(&mut incoming.leaves).into_values().collect();
-            for ((leaf_index, _), page) in std::mem::take(&mut incoming.pages) {
-                column.leaves[leaf_index].data_pages.push(page);
+            let complete = self.columns.remove(&key).unwrap();
+            let mut leaves: Vec<_> = complete.leaves.into_values().collect();
+            for ((leaf_index, _), page) in complete.pages {
+                leaves[leaf_index].data_pages.push(page);
             }
-            self.columns.remove(&key);
-            output.send(column)?;
+            output.send(EncodedColumn {
+                row_group_index: key.0,
+                column_index: key.1,
+                leaves,
+            })?;
         }
         Ok(())
     }

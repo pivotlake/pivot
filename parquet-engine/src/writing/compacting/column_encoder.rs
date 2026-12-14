@@ -30,10 +30,26 @@ impl EncodedColumn {
     }
 }
 
-#[derive(Default)]
 pub(super) struct LeafEncoder {
+    assembler: dispatch::MpscSender<ColumnPart>,
     /// Allocate ring memory only on workers that receive an encoding job.
     allocator: Option<SlabAllocator>,
+}
+
+impl LeafEncoder {
+    pub(super) fn new(assembler: dispatch::MpscSender<ColumnPart>) -> Self {
+        Self {
+            assembler,
+            allocator: None,
+        }
+    }
+}
+
+impl dispatch::UnaryFactory<LeafJob, PageJob> for LeafEncoder {
+    type Unary = Self;
+    fn build_unary(self, _: &dispatch::OperatorBuildContext) -> dispatch::Built<Self> {
+        dispatch::Built::new(self)
+    }
 }
 
 /// Dictionary leaves arrive complete. Other leaves send their individual
@@ -50,7 +66,7 @@ pub(super) struct LeafMetadata {
     pub expected_pages: usize,
 }
 
-pub(super) enum ColumnPart<Page> {
+pub(super) enum ColumnPart {
     Metadata(Box<LeafMetadata>),
     Page {
         row_group_index: usize,
@@ -59,11 +75,19 @@ pub(super) enum ColumnPart<Page> {
         leaf_index: usize,
         /// Position within this leaf's data pages.
         page_index: usize,
-        page: Page,
+        page: EncodedPage,
     },
 }
 
-type PageJob = ColumnPart<Arc<LeafCutIntoPages<MergedValues>>>;
+pub(super) struct PageJob {
+    /// Global output group and top-level column in the destination schema.
+    row_group_index: usize,
+    column_index: usize,
+    /// Primitive leaf within the column, then data page within that leaf.
+    leaf_index: usize,
+    page_index: usize,
+    leaf: Arc<LeafCutIntoPages<MergedValues>>,
+}
 
 impl Unary<LeafJob, PageJob> for LeafEncoder {
     fn consume(
@@ -94,25 +118,26 @@ impl Unary<LeafJob, PageJob> for LeafEncoder {
             StartedLeafEncoding::CutIntoPages(leaf) => {
                 let leaf = Arc::new(leaf);
                 for page_index in 0..leaf.count_pages() {
-                    output.send(ColumnPart::Page {
+                    output.send(PageJob {
                         row_group_index,
                         column_index,
                         leaf_index,
                         page_index,
-                        page: leaf.clone(),
+                        leaf: leaf.clone(),
                     })?;
                 }
                 (leaf.assemble_leaf(Vec::new()), leaf.count_pages())
             }
         };
-        output.send(ColumnPart::Metadata(Box::new(LeafMetadata {
-            row_group_index,
-            column_index,
-            leaf_index,
-            leaf_count,
-            leaf,
-            expected_pages,
-        })))?;
+        self.assembler
+            .send(ColumnPart::Metadata(Box::new(LeafMetadata {
+                row_group_index,
+                column_index,
+                leaf_index,
+                leaf_count,
+                leaf,
+                expected_pages,
+            })))?;
         Ok(())
     }
 }
@@ -123,36 +148,24 @@ pub(super) struct PageEncoder {
     allocator: Option<SlabAllocator>,
 }
 
-impl Unary<PageJob, ColumnPart<EncodedPage>> for PageEncoder {
+impl Unary<PageJob, ColumnPart> for PageEncoder {
     fn consume(
         &mut self,
         job: PageJob,
-        output: &mut dyn Sender<ColumnPart<EncodedPage>>,
+        output: &mut dyn Sender<ColumnPart>,
         _: &mut OperatorIO,
     ) -> UnaryResult<()> {
-        let part = match job {
-            ColumnPart::Metadata(metadata) => ColumnPart::Metadata(metadata),
-            ColumnPart::Page {
-                row_group_index,
-                column_index,
-                leaf_index,
-                page_index,
-                page: leaf,
-            } => {
-                let allocator = self
-                    .allocator
-                    .get_or_insert_with(|| SlabAllocator::new(false));
-                let page = leaf.encode_page(page_index, allocator)?;
-                ColumnPart::Page {
-                    row_group_index,
-                    column_index,
-                    leaf_index,
-                    page_index,
-                    page,
-                }
-            }
-        };
-        output.send(part)?;
+        let allocator = self
+            .allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        let page = job.leaf.encode_page(job.page_index, allocator)?;
+        output.send(ColumnPart::Page {
+            row_group_index: job.row_group_index,
+            column_index: job.column_index,
+            leaf_index: job.leaf_index,
+            page_index: job.page_index,
+            page,
+        })?;
         Ok(())
     }
 }
