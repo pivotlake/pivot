@@ -12,7 +12,7 @@ use crate::io::{
 use crate::memory::cache::MissingExtent;
 use crate::memory::{CacheLookup, FrozenSlab, memory_ctx};
 use crate::stats::StatsCollector;
-use crate::worker::WORKER_IDX;
+use crate::worker::{IO_READS_THIS_TURN, WORKER_IDX};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
@@ -40,6 +40,15 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 /// registration submits through this requester immediately; the backend flushes
 /// each accepted operation to the kernel.
 pub const RING_SIZE: u32 = 64;
+
+/// Tiny reads can take thousands of requests to fill the byte budget.
+/// Give the worker a chance to release completed reads and run CPU work.
+const MAX_IO_READS_PER_TURN: usize = 32;
+
+/// A single socket completion can run a TLS handshake. Spread bursts of
+/// handshakes over multiple turns without reducing HTTP concurrency.
+#[cfg(target_os = "linux")]
+const MAX_SOCKET_COMPLETIONS_PER_TURN: usize = 32;
 
 /// Number of completion-queue entries in each worker's io_uring. It holds
 /// every completion the HTTP engine can have outstanding at its cap on
@@ -232,6 +241,9 @@ pub struct IORequester {
     /// Local-file operations accepted while their hardware queue was at
     /// capacity, submitted in order as slots free.
     fs_backlog: VecDeque<DataFlowRequest<FsRequest>>,
+    /// Socket results and operation tags drained from the ring in arrival order.
+    #[cfg(target_os = "linux")]
+    deferred_socket_events: VecDeque<(i32, u64)>,
     /// This worker's per-device hardware-queue counters, shared with every
     /// worker whose CPU submits into the same queue.
     fs_queues: WorkerHardwareQueues,
@@ -277,6 +289,8 @@ impl IORequester {
             ready_reads: Vec::new(),
             pending_io_requests: Default::default(),
             fs_backlog: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            deferred_socket_events: VecDeque::new(),
             fs_queues: WorkerHardwareQueues::new(),
             piggybacked_reads: Vec::new(),
             next_id: 0,
@@ -308,6 +322,8 @@ impl IORequester {
             ready_reads: Vec::new(),
             pending_io_requests: Default::default(),
             fs_backlog: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            deferred_socket_events: VecDeque::new(),
             fs_queues: WorkerHardwareQueues::new(),
             piggybacked_reads: Vec::new(),
             next_id: 0,
@@ -1089,8 +1105,17 @@ impl IORequester {
             || self.http.has_disk_pending()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_deferred_socket_events(&self) -> bool {
+        !self.deferred_socket_events.is_empty()
+    }
+
     /// Returns `true` if any HTTP operation is in flight.
     pub fn has_http_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.has_deferred_socket_events() {
+            return true;
+        }
         self.http.has_network_pending()
     }
 
@@ -1102,17 +1127,16 @@ impl IORequester {
         }
     }
 
-    /// Whether this worker has asked for less than its read-ahead budget for
-    /// `medium`, so its operators may issue more reads from it.
+    /// Whether this turn has room for another read from this medium.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {
-        self.read_ahead_budget(medium).has_room()
+        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+            && self.read_ahead_budget(medium).has_room()
     }
 
-    /// Whether this worker has asked for less than its read-ahead budget for
-    /// disks or for the network. With both budgets full, no operator can
-    /// issue another read.
+    /// Whether this turn has room for another disk or network read.
     pub fn has_any_read_ahead_room(&self) -> bool {
-        self.disk_read_ahead.has_room() || self.network_read_ahead.has_room()
+        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+            && (self.disk_read_ahead.has_room() || self.network_read_ahead.has_room())
     }
 
     /// Count `bytes` against this worker's read-ahead budget for `medium`
@@ -1122,6 +1146,7 @@ impl IORequester {
         medium: crate::io::ReadMedium,
         bytes: usize,
     ) -> crate::io::ReadAheadCharge {
+        IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
         self.read_ahead_budget(medium).charge(bytes)
     }
 
@@ -1215,14 +1240,22 @@ impl IORequester {
     pub fn collect_completions(&mut self) -> Result<()> {
         let raw = self.backend.completions()?;
 
-        // HTTP socket CQEs drive the engine first: they may submit follow-up SQEs
-        // and populate its completed/failed lists. On non-Linux the ring is
-        // disk-only (the engine runs synchronously), so there are none here.
+        // Drain the ring completely, including disk completions. Only the
+        // HTTP engine's work can carry over to the next worker turn.
         #[cfg(target_os = "linux")]
-        for &(result, ud) in &raw {
-            if (ud as u64) & HTTP_TAG != 0 {
+        {
+            for &(result, user_data) in &raw {
+                let tag = user_data as u64;
+                if tag & HTTP_TAG != 0 {
+                    self.deferred_socket_events.push_back((result, tag));
+                }
+            }
+            for _ in 0..MAX_SOCKET_COMPLETIONS_PER_TURN {
+                let Some((result, tag)) = self.deferred_socket_events.pop_front() else {
+                    break;
+                };
                 self.http
-                    .on_socket_completion(&mut self.backend, ud as u64, result)?;
+                    .on_socket_completion(&mut self.backend, tag, result)?;
             }
         }
 
@@ -1454,6 +1487,9 @@ impl IORequester {
     /// Linux both ride one ring, so a single `submit_and_wait` wakes on either.
     #[cfg(target_os = "linux")]
     pub fn wait(&mut self) -> Result<()> {
+        if self.has_deferred_socket_events() {
+            return Ok(());
+        }
         // Nothing registered may be left unissued across a wait: its
         // completion is what the wait would be for.
         self.http.issue_registered_fetches(&mut self.backend)?;
