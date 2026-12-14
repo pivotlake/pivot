@@ -12,8 +12,8 @@
 //! merge does), so the stage restamps every batch with one uniform schema.
 
 use crate::api::{BuildContext, OperatorFactory, OperatorGraphBuilder};
-use crate::operations::channels::{ChannelFactory, Sender, StealableChannelFactory};
-use crate::operations::unary::{self, Unary, UnaryOperator};
+use crate::operations::channels::{ChannelFactory, Sender};
+use crate::operations::unary::{self, Unary, UnaryFactory, UnaryOperator};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
@@ -99,47 +99,57 @@ impl Unary<RecordBatch, RecordBatch> for UnionAll {
     }
 }
 
-/// Builds a UNION ALL on one worker. It holds the chains that produce the
-/// rows and builds the stage they converge on.
-pub struct UnionAllFactory {
+impl UnaryFactory<RecordBatch, RecordBatch> for UnionAll {
+    type Unary = Self;
+    fn build_unary(self, _: &crate::OperatorBuildContext) -> crate::Built<Self> {
+        crate::Built::new(self)
+    }
+}
+
+/// Feed several record-batch streams into the same transform. The transform
+/// decides whether to keep the original schemas or normalize them for SQL.
+pub struct MergedInputsFactory<C, UF> {
     /// The head of each input chain, in input order.
     pub inputs: Vec<Box<dyn OperatorFactory<RecordBatch>>>,
     /// This worker's endpoint of the channel every input sends into.
-    pub channel_factory: StealableChannelFactory<RecordBatch>,
+    pub channel_factory: C,
     /// How many workers' converging stages have not finished yet.
     pub siblings_left: Arc<AtomicUsize>,
-    /// Whether each output column can hold NULLs.
-    pub nullable: Arc<Vec<bool>>,
+    pub transform: UF,
     /// The plan node the converging stage is created for (see
     /// [`OperatorDescription::plan_node_id`](crate::OperatorDescription::plan_node_id)).
     pub plan_node_id: Option<crate::Identifier>,
 }
 
-impl OperatorFactory<RecordBatch> for UnionAllFactory {
+impl<C, UF, O: 'static> OperatorFactory<O> for MergedInputsFactory<C, UF>
+where
+    C: ChannelFactory<RecordBatch>,
+    C::Sender: Clone,
+    UF: UnaryFactory<RecordBatch, O>,
+{
     /// Build the converging stage over the first input's chain, then every
     /// other input as a side graph feeding that same stage.
     fn build(
         self: Box<Self>,
-        sender: Box<dyn Sender<RecordBatch>>,
+        sender: Box<dyn Sender<O>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
         let (tx, rx) = self.channel_factory.build();
         let mut inputs = self.inputs.into_iter();
-        let first = inputs.next().expect("a UNION ALL has at least one input");
+        let first = inputs.next().expect("at least one input stream");
         let first_chain = first.build(Box::new(tx.clone()), context);
-        let operator_idx = context
-            .create_next_operator_context(self.plan_node_id)
-            .operator_idx;
-        let sender = context.count_rows_sent(operator_idx, sender);
+        let operator = context.create_next_operator_context(self.plan_node_id);
+        let sender = context.count_rows_sent(operator.operator_idx, sender);
+        let built = self.transform.build_unary(&operator);
         let mut graph = first_chain.with(
-            operator_idx,
+            operator.operator_idx,
             Box::new(UnaryOperator::new(
-                UnionAll::new(self.nullable),
+                built.inner,
                 rx,
                 sender,
                 self.siblings_left,
             )),
-            None,
+            built.evictor,
         );
         for input in inputs {
             let side = input.build(Box::new(tx.clone()), context);
