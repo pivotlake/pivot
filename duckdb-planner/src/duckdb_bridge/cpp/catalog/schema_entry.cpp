@@ -37,9 +37,40 @@ LogicalType logical_type_from(uint8_t type_id) {
 	return LogicalType(id);
 }
 
+// Build the type at `position` of a depth-first type tree, leaving `position`
+// after the last type nested in it.
+LogicalType logical_type_from_nodes(const rust::Vec<DuckDBTypeNode> &nodes, size_t &position) {
+	auto &node = nodes[position++];
+	switch (static_cast<LogicalTypeId>(node.duckdb_logical_type_id)) {
+	case LogicalTypeId::DECIMAL:
+		return LogicalType::DECIMAL(node.decimal_width, node.decimal_scale);
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(logical_type_from_nodes(nodes, position));
+	case LogicalTypeId::MAP: {
+		auto key = logical_type_from_nodes(nodes, position);
+		auto value = logical_type_from_nodes(nodes, position);
+		return LogicalType::MAP(std::move(key), std::move(value));
+	}
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> fields;
+		for (size_t i = 0; i < node.child_count; i++) {
+			std::string field_name(nodes[position].field_name);
+			fields.emplace_back(std::move(field_name), logical_type_from_nodes(nodes, position));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	default:
+		return logical_type_from(node.duckdb_logical_type_id);
+	}
+}
+
 // Materialize a column's type, completing a DECIMAL with the width and scale
-// Rust carried alongside the id.
+// Rust carried alongside the id, and a struct, list or map from its type tree.
 LogicalType logical_type_from_column(const DuckDBColumn &col) {
+	if (!col.nested_type.empty()) {
+		size_t position = 0;
+		return logical_type_from_nodes(col.nested_type, position);
+	}
 	if (static_cast<LogicalTypeId>(col.duckdb_logical_type_id) == LogicalTypeId::DECIMAL) {
 		return LogicalType::DECIMAL(col.decimal_width, col.decimal_scale);
 	}

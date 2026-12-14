@@ -27,6 +27,7 @@
 //!             duckdb_logical_type_id: LogicalTypeId::VARCHAR as u8,
 //!             decimal_width: 0,
 //!             decimal_scale: 0,
+//!             nested_type: Vec::new(),
 //!         }]
 //!     }
 //! }

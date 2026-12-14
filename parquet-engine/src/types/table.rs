@@ -358,6 +358,7 @@ pub(crate) fn row_groups_from_metadata(
             .iter()
             .enumerate()
             .map(|(leaf, source)| match source {
+                LeafSource::File(_) if *leaves[leaf].data_type() == REPEATED_LEAF_TYPE => None,
                 LeafSource::File(file_leaf) => decode_leaf_statistics(
                     std::mem::take(&mut leaf_stats[*file_leaf]),
                     leaves[leaf].data_type(),
@@ -844,7 +845,7 @@ fn schema_elements_to_arrow(
     let mut field_ids = Vec::new();
     for _ in 0..elements[0].num_children.unwrap_or(0) {
         field_ids.push(elements.get(cursor).and_then(|element| element.field_id));
-        let (field, next) = parse_schema_element(elements, cursor, 0, 0, &mut leaf_infos)?;
+        let (field, next) = parse_schema_element(elements, cursor, 0, 0, false, &mut leaf_infos)?;
         fields.push(field);
         cursor = next;
     }
@@ -865,6 +866,9 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 ///
 /// A declared VARCHAR may retype unannotated binary data as text. A declared
 /// VARIANT accepts any struct shape because shredding adds fields per file.
+///
+/// A declared type no scan reads (see [`Type::is_scannable`]) accepts
+/// whatever the file stores, including leaves the page decoder cannot read.
 ///
 /// Other declared types must match the file's storage type. Undeclared file
 /// fields are unchanged.
@@ -896,8 +900,8 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
             // timestamp column accepts any microsecond-timestamp leaf, and
             // also a bare INT64 one (which says nothing about its own unit),
             // re-labelling it to the declared type; that is how a file written
-            // by another engine, or by an older pivot, reads. Any other
-            // timestamp unit was rejected when the footer was read.
+            // by another engine, or by an older pivot, reads. A leaf in any
+            // other timestamp unit falls through to the mismatch below.
             if matches!(declared, Type::Timestamp | Type::TimestampTz)
                 && matches!(
                     file_type,
@@ -913,6 +917,9 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
             }
             let matches_declared = match declared {
                 Type::Variant => matches!(file_type, DataType::Struct(_)),
+                // No scan reads the column, so whatever the file stores for
+                // it is left as the file describes it.
+                unreadable if !unreadable.is_scannable() => true,
                 _ => *file_type == planner::types::physical_arrow_type(declared),
             };
             if matches_declared {
@@ -933,11 +940,18 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
 /// level contributed by ancestors (each optional ancestor adds one). Returns
 /// the Arrow field and the index just past this subtree, appending one entry
 /// per leaf to `leaf_infos` in depth-first (column-chunk) order.
+///
+/// A leaf at or under a REPEATED element (the LIST/MAP encodings) needs
+/// repetition-level decoding, which the page decoder does not do. It keeps
+/// its place among the leaves as a [`REPEATED_LEAF_TYPE`] field, so a file
+/// holding one still serves its other columns; `under_repeated` says an
+/// ancestor is REPEATED.
 fn parse_schema_element(
     elements: &[crate::thrift::footer::SchemaElement],
     idx: usize,
     parent_def: i16,
     depth: usize,
+    under_repeated: bool,
     leaf_infos: &mut Vec<LeafSchemaInfo>,
 ) -> Result<(Field, usize)> {
     use crate::thrift::footer::LogicalType;
@@ -955,15 +969,7 @@ fn parse_schema_element(
         )));
     }
     // repetition_type: 0=REQUIRED, 1=OPTIONAL, 2=REPEATED.
-    // REPEATED elements (the LIST/MAP encodings) need repetition-level
-    // decoding, which the page decoder doesn't do; accepting them here would
-    // silently misdecode their pages.
-    if elem.repetition_type == Some(2) {
-        return Err(Error::UnsupportedType(format!(
-            "repeated field '{}' (LIST/MAP columns are not supported)",
-            elem.name
-        )));
-    }
+    let under_repeated = under_repeated || elem.repetition_type == Some(2);
     let nullable = elem.repetition_type == Some(1);
     let def_level = parent_def + nullable as i16;
 
@@ -980,8 +986,14 @@ fn parse_schema_element(
             let mut children = Vec::with_capacity(n as usize);
             let mut cursor = idx + 1;
             for _ in 0..n {
-                let (child, next) =
-                    parse_schema_element(elements, cursor, def_level, depth + 1, leaf_infos)?;
+                let (child, next) = parse_schema_element(
+                    elements,
+                    cursor,
+                    def_level,
+                    depth + 1,
+                    under_repeated,
+                    leaf_infos,
+                )?;
                 children.push(child);
                 cursor = next;
             }
@@ -1000,11 +1012,20 @@ fn parse_schema_element(
                 def_level,
                 type_length: elem.type_length,
             });
-            let data_type = super::arrow_map::parquet_to_arrow(elem)?;
+            let data_type = if under_repeated {
+                REPEATED_LEAF_TYPE
+            } else {
+                super::arrow_map::parquet_to_arrow(elem)?
+            };
             Ok((Field::new(&elem.name, data_type, nullable), idx + 1))
         }
     }
 }
+
+/// The Arrow type standing for a file leaf at or under a REPEATED element. A
+/// leaf there cannot keep its own type: its pages carry repetition levels, so
+/// a decoder built for that type would misread them.
+pub const REPEATED_LEAF_TYPE: DataType = DataType::Null;
 
 /// The canonical Arrow extension type name for a Parquet variant. The reader
 /// stamps it onto a VARIANT group's field and the writer looks for it to decide
@@ -1398,11 +1419,10 @@ mod tests {
         }
     }
 
-    /// A REPEATED element (the LIST/MAP encoding) fails the load cleanly:
-    /// the page decoder has no repetition-level support, so accepting it
-    /// would silently misdecode.
+    /// The page decoder has no repetition-level support, so a leaf under a
+    /// REPEATED element (the LIST/MAP encoding) is kept as one no scan reads.
     #[test]
-    fn repeated_schema_elements_fail_the_load() {
+    fn a_leaf_under_a_repeated_element_is_unreadable() {
         let elements = vec![
             schema_element("root", None, Some(1), None),
             schema_element("tags", Some(1), Some(1), None),
@@ -1410,9 +1430,27 @@ mod tests {
             schema_element("element", Some(1), None, Some(2)),
         ];
 
-        let err = schema_elements_to_arrow(&elements).unwrap_err();
+        let (schema, _, leaf_infos) = schema_elements_to_arrow(&elements).unwrap();
 
-        assert!(err.to_string().contains("not supported"), "{err}");
+        let leaves = crate::types::leaves::leaf_fields(schema.fields());
+        assert_eq!(leaf_infos.len(), 1);
+        assert_eq!(*leaves[0].data_type(), REPEATED_LEAF_TYPE);
+    }
+
+    #[test]
+    fn a_declared_list_column_accepts_a_file_column_the_decoder_cannot_read() {
+        let elements = vec![
+            schema_element("root", None, Some(1), None),
+            schema_element("tags", Some(1), Some(1), None),
+            schema_element("list", Some(2), Some(1), None),
+            schema_element("element", Some(1), None, Some(2)),
+        ];
+        let (schema, _, _) = schema_elements_to_arrow(&elements).unwrap();
+        let declared = [column("tags", Type::List(Box::new(Type::Int64)))];
+
+        let reconciled = apply_declared_types(schema, &declared);
+
+        assert!(reconciled.is_ok(), "{reconciled:?}");
     }
 
     /// A group claiming more children than the footer holds is malformed and

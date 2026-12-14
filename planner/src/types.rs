@@ -106,6 +106,53 @@ pub enum Type {
     /// but no table stores one and no result returns one. The executor
     /// carries it as an arrow struct column with one child column per field.
     Struct(Vec<StructField>),
+    /// DuckDB `BLOB`: a byte string. A table may declare a column of it, but
+    /// no reader decodes one yet, so a query that reads the column is
+    /// refused at planning (see [`Type::is_scannable`]).
+    Binary,
+    /// DuckDB `TIME`: a time of day in microseconds. Declarable but not yet
+    /// read, like [`Type::Binary`].
+    Time,
+    /// DuckDB `TIMESTAMP_NS`: a timestamp counting nanoseconds since the
+    /// epoch. Declarable but not yet read, like [`Type::Binary`].
+    TimestampNs,
+    /// An instant counting nanoseconds since the epoch. DuckDB has no
+    /// nanosecond `TIMESTAMP WITH TIME ZONE`, so it binds as `TIMESTAMP_NS`:
+    /// the microsecond `TIMESTAMP WITH TIME ZONE` is a type queries read, and
+    /// a column bound as one would pass for readable. Declarable but not yet
+    /// read, like [`Type::Binary`].
+    TimestampTzNs,
+    /// DuckDB `UUID`. Declarable but not yet read, like [`Type::Binary`].
+    Uuid,
+    /// DuckDB `LIST`: any number of values of one type per row. Declarable
+    /// but not yet read, like [`Type::Binary`].
+    List(Box<Type>),
+    /// DuckDB `MAP`: any number of key and value pairs per row. Declarable
+    /// but not yet read, like [`Type::Binary`].
+    Map {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+}
+
+impl Type {
+    /// Whether a scan can read a stored column of this type. A table may
+    /// declare a column of any type, so that its other columns are served;
+    /// a query that reads a column a scan cannot decode is refused when it
+    /// is planned.
+    pub fn is_scannable(&self) -> bool {
+        !matches!(
+            self,
+            Type::Struct(_)
+                | Type::Binary
+                | Type::Time
+                | Type::TimestampNs
+                | Type::TimestampTzNs
+                | Type::Uuid
+                | Type::List(_)
+                | Type::Map { .. }
+        )
+    }
 }
 
 /// One field of a [`Type::Struct`].
@@ -148,6 +195,13 @@ impl fmt::Display for Type {
                     .collect();
                 return write!(f, "Struct({})", fields.join(", "));
             }
+            Type::Binary => "Binary",
+            Type::Time => "Time",
+            Type::TimestampNs => "TimestampNs",
+            Type::TimestampTzNs => "TimestampTzNs",
+            Type::Uuid => "Uuid",
+            Type::List(element) => return write!(f, "List({element})"),
+            Type::Map { key, value } => return write!(f, "Map({key}, {value})"),
         };
         f.write_str(name)
     }
@@ -285,6 +339,22 @@ pub fn logical_from_type(pivot_type: &Type) -> BoundLogicalType {
                     .collect(),
             ),
         },
+        Type::Binary => BoundLogicalType::plain(LogicalTypeId::BLOB),
+        Type::Time => BoundLogicalType::plain(LogicalTypeId::TIME),
+        Type::TimestampNs => BoundLogicalType::plain(LogicalTypeId::TIMESTAMP_NS),
+        Type::TimestampTzNs => BoundLogicalType::plain(LogicalTypeId::TIMESTAMP_NS),
+        Type::Uuid => BoundLogicalType::plain(LogicalTypeId::UUID),
+        Type::List(element) => BoundLogicalType {
+            id: LogicalTypeId::LIST,
+            extra: ExtraTypeInfo::List(Box::new(logical_from_type(element))),
+        },
+        Type::Map { key, value } => BoundLogicalType {
+            id: LogicalTypeId::MAP,
+            extra: ExtraTypeInfo::Map {
+                key: Box::new(logical_from_type(key)),
+                value: Box::new(logical_from_type(value)),
+            },
+        },
     }
 }
 
@@ -319,6 +389,15 @@ pub fn sql_type_name(pivot_type: &Type) -> String {
                 .map(|field| format!("{} {}", field.name, sql_type_name(&field.field_type)))
                 .collect();
             return format!("STRUCT({})", fields.join(", "));
+        }
+        Type::Binary => "BLOB",
+        Type::Time => "TIME",
+        Type::TimestampNs => "TIMESTAMP_NS",
+        Type::TimestampTzNs => "TIMESTAMP_NS",
+        Type::Uuid => "UUID",
+        Type::List(element) => return format!("{}[]", sql_type_name(element)),
+        Type::Map { key, value } => {
+            return format!("MAP({}, {})", sql_type_name(key), sql_type_name(value));
         }
     };
     name.to_string()
@@ -371,6 +450,30 @@ pub fn physical_arrow_type(pivot_type: &Type) -> DataType {
                     )
                 })
                 .collect(),
+        ),
+        Type::Binary => DataType::BinaryView,
+        Type::Time => DataType::Time64(TimeUnit::Microsecond),
+        Type::TimestampNs => DataType::Timestamp(TimeUnit::Nanosecond, None),
+        Type::TimestampTzNs => DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIMEZONE.into())),
+        Type::Uuid => DataType::FixedSizeBinary(16),
+        Type::List(element) => DataType::List(Arc::new(arrow_schema::Field::new(
+            "element",
+            physical_arrow_type(element),
+            true,
+        ))),
+        Type::Map { key, value } => DataType::Map(
+            Arc::new(arrow_schema::Field::new(
+                "key_value",
+                DataType::Struct(
+                    vec![
+                        arrow_schema::Field::new("key", physical_arrow_type(key), false),
+                        arrow_schema::Field::new("value", physical_arrow_type(value), true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
         ),
     }
 }
@@ -689,6 +792,32 @@ mod tests {
 
             assert_eq!(back, pivot_type);
         }
+    }
+
+    #[test]
+    fn a_nested_type_no_scan_reads_is_declared_to_duckdb_with_its_inner_types() {
+        let tags_by_label = Type::Map {
+            key: Box::new(Type::Utf8),
+            value: Box::new(Type::List(Box::new(Type::Uuid))),
+        };
+
+        let column = logical_from_type(&tags_by_label).to_duckdb_column("tags".to_string());
+
+        let nested_ids: Vec<u8> = column
+            .nested_type
+            .iter()
+            .map(|node| node.duckdb_logical_type_id)
+            .collect();
+        assert!(!tags_by_label.is_scannable());
+        assert_eq!(
+            nested_ids,
+            [
+                LogicalTypeId::MAP as u8,
+                LogicalTypeId::VARCHAR as u8,
+                LogicalTypeId::LIST as u8,
+                LogicalTypeId::UUID as u8
+            ]
+        );
     }
 
     #[test]

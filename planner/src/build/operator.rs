@@ -39,7 +39,9 @@ use crate::operator::{
     UnnestedList, Values, Window, WindowFunction,
 };
 use crate::plan::PlanNode;
-use crate::types::{Type, build_scalar_value, physical_arrow_type, type_from_logical};
+use crate::types::{
+    Type, build_scalar_value, physical_arrow_type, sql_type_name, type_from_logical,
+};
 
 impl Projection {
     pub(crate) fn from_handle(view: ProjectionView<'_>) -> Result<Projection, OperatorError> {
@@ -101,6 +103,7 @@ impl Insert {
         }
         let column_map = view.column_map()?;
         let table = bind_table(*view.take_table()?);
+        refuse_write_to_unreadable_columns(&table.columns())?;
         let column_list = build_column_list_projection(&column_map, &table.columns())?;
         Ok((Insert { table }, column_list))
     }
@@ -630,9 +633,12 @@ impl Input {
             }),
             None => None,
         };
+        let table = bind_table(*scan.take_table()?);
+        refuse_scan_of_unreadable_columns(&table.columns(), scan.storage_columns()?)?;
+        let output_columns = scan.output_columns()?;
         Ok(Input {
-            table: bind_table(*scan.take_table()?),
-            columns: build_scan_columns(scan.output_columns()?)?,
+            table,
+            columns: build_scan_columns(output_columns)?,
             dynamic_filters: scan
                 .dynamic_filters()?
                 .into_iter()
@@ -666,10 +672,15 @@ impl TableFunctionScan {
             )));
         }
         let bound_table = bind_table(*view.bound_table()?);
+        let output_columns = view.output_columns()?;
+        refuse_scan_of_unreadable_columns(
+            &bound_table.columns(),
+            output_columns.iter().map(|(column_idx, _, _)| *column_idx),
+        )?;
         Ok(TableFunctionScan::new(
             view.function_name()?,
             view.params()?,
-            build_scan_columns(view.output_columns()?)?,
+            build_scan_columns(output_columns)?,
             bound_table,
             view.dynamic_filters()?
                 .into_iter()
@@ -768,6 +779,7 @@ impl Compact {
 impl CopyFromStdin {
     pub(crate) fn from_handle(view: CopyFromStdinView<'_>) -> Result<CopyFromStdin, OperatorError> {
         let table = bind_table(*view.take_table()?);
+        refuse_write_to_unreadable_columns(&table.columns())?;
         let columns = view.column_indexes()?;
         // Formats are case-insensitive; canonicalize before interpreting.
         let format = view.format()?.map(|format| format.to_lowercase());
@@ -808,6 +820,57 @@ fn build_orders(keys: Vec<OrderKey<'_>>) -> Result<Vec<OrderByNode>, ExpressionE
             })
         })
         .collect()
+}
+
+/// Refuse a scan that reads a column of a type no scan decodes (see
+/// [`Type::is_scannable`]), naming the column. `read_columns` are positions
+/// in `table_columns`; a position past them is a virtual column, which is not
+/// a stored one.
+pub(super) fn refuse_scan_of_unreadable_columns(
+    table_columns: &[Column],
+    read_columns: impl IntoIterator<Item = usize>,
+) -> Result<(), OperatorError> {
+    for column_idx in read_columns {
+        let Some(column) = table_columns.get(column_idx) else {
+            continue;
+        };
+        if !column.col_type.is_scannable() {
+            return Err(OperatorError::Unsupported(format!(
+                "column \"{}\" has type {}, which Pivot cannot read yet; \
+                 the table's other columns can be queried",
+                column.name,
+                sql_type_name(&column.col_type)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an insert whose target table holds a column no writer encodes.
+/// This takes the insert's table, so it is only for an insert that is not
+/// going to be built.
+pub(super) fn refuse_insert_into_unwritable_table(
+    view: InsertView<'_>,
+) -> Result<(), OperatorError> {
+    let table = bind_table(*view.take_table()?);
+    refuse_write_to_unreadable_columns(&table.columns())
+}
+
+/// Refuse a statement that writes rows to a table holding a column of a type
+/// no writer encodes, naming the column.
+fn refuse_write_to_unreadable_columns(table_columns: &[Column]) -> Result<(), OperatorError> {
+    match table_columns
+        .iter()
+        .find(|column| !column.col_type.is_scannable())
+    {
+        Some(column) => Err(OperatorError::Unsupported(format!(
+            "cannot write to a table whose column \"{}\" has type {}, \
+             which Pivot cannot write yet",
+            column.name,
+            sql_type_name(&column.col_type)
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Resolve a bound catalog entry into the Pivot [`BoundTable`] it wraps.

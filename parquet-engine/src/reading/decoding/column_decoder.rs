@@ -16,6 +16,7 @@ use crate::reading::decoding::leaf_decoders::{
 };
 use crate::types::leaves::{OutputRead, reconstruct_column_from_leaves};
 use crate::types::metadata::ColumnChunkMeta;
+use crate::types::table::REPEATED_LEAF_TYPE;
 use arrow_array::types::{
     BinaryViewType, Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -34,6 +35,8 @@ use thiserror::Error;
 pub enum Error {
     #[error("Unsupported column type: {0:?}")]
     UnsupportedColumnType(DataType),
+    #[error("the column is stored as a LIST or MAP, which Pivot cannot read yet")]
+    RepeatedLeaf,
     #[error("{0}")]
     LeafDecoder(#[from] leaf_decoders::Error),
     #[error("{0}")]
@@ -278,7 +281,13 @@ pub fn create_leaf_decoder(
     data_type: &DataType,
     chunk: &ColumnChunkMeta,
 ) -> Result<Box<dyn LeafDecoder>> {
+    if *data_type == REPEATED_LEAF_TYPE {
+        return Err(Error::RepeatedLeaf);
+    }
     if chunk.absent {
+        if !AbsentLeafDecoder::supports(data_type) {
+            return Err(Error::UnsupportedColumnType(data_type.clone()));
+        }
         return Ok(Box::new(AbsentLeafDecoder::new(data_type.clone())));
     }
     let max_def_level = chunk.max_def_level;

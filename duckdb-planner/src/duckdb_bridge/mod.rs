@@ -28,11 +28,27 @@ pub mod ffi {
     /// Column definition for FFI, carrying the type as a `u8` discriminant
     /// because CXX cannot pass Rust enums across the bridge. When the type is
     /// `DECIMAL` the width and scale complete it; they are zero otherwise.
+    /// A struct, list or map carries its whole type in `nested_type`, which
+    /// is empty for every other type.
     struct DuckDBColumn {
         pub name: String,
         pub duckdb_logical_type_id: u8,
         pub decimal_width: u8,
         pub decimal_scale: u8,
+        pub nested_type: Vec<DuckDBTypeNode>,
+    }
+
+    /// One type of a struct, list or map column's type tree, which is listed
+    /// depth first: the `child_count` types after a node are its children,
+    /// each followed by its own. A struct's children are its fields and carry
+    /// their names; a list's child is its element; a map's are its key and
+    /// its value.
+    struct DuckDBTypeNode {
+        pub field_name: String,
+        pub duckdb_logical_type_id: u8,
+        pub decimal_width: u8,
+        pub decimal_scale: u8,
+        pub child_count: usize,
     }
 
     /// A DuckDB `LogicalType` read off a bound plan object: the

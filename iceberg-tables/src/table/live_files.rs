@@ -174,6 +174,10 @@ impl Table {
             let Some(pivot_type) = pivot_type else {
                 continue;
             };
+            // No scan reads a value of such a type, so none prunes by it.
+            if !pivot_type.is_scannable() {
+                continue;
+            }
             let scalar = match tuple.get(position) {
                 Some(Some(Literal::Primitive(literal))) => literal_to_scalar(literal, &pivot_type),
                 _ => Some(null_scalar(&pivot_type)),

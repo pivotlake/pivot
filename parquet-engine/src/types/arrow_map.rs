@@ -59,6 +59,7 @@ const FLOAT: i32 = Type::FLOAT as i32;
 const DOUBLE: i32 = Type::DOUBLE as i32;
 const BYTE_ARRAY: i32 = Type::BYTE_ARRAY as i32;
 const FIXED_LEN_BYTE_ARRAY: i32 = Type::FIXED_LEN_BYTE_ARRAY as i32;
+const INT96: i32 = Type::INT96 as i32;
 
 /// The fixed-length array width pivot writes a wide decimal with: the full 16
 /// bytes of the unscaled 128-bit integer, big-endian, per the Parquet spec.
@@ -187,6 +188,16 @@ pub fn parquet_to_arrow(elem: &SchemaElement) -> Result<DataType> {
                 Ok(DataType::BinaryView)
             }
         }
+        // The types below have no decoder. They are named as what they are,
+        // so the file's other columns load and a scan of one of these says
+        // which type it could not read.
+        FIXED_LEN_BYTE_ARRAY => match elem.type_length {
+            Some(length) => Ok(DataType::FixedSizeBinary(length)),
+            None => Err(Error::UnsupportedType(
+                "FIXED_LEN_BYTE_ARRAY without a type_length".to_string(),
+            )),
+        },
+        INT96 => Ok(DataType::Timestamp(TimeUnit::Nanosecond, None)),
         _ => Err(Error::UnsupportedType(format!(
             "Parquet physical type {pt}"
         ))),
@@ -290,13 +301,13 @@ fn int32_arrow(
     }
 }
 
-/// The arrow type of an INT64 leaf: a microsecond `TIMESTAMP` is
-/// `Timestamp(Microsecond)`, the one resolution a pivot timestamp counts in;
-/// otherwise a plain `Int64`.
+/// The arrow type of an INT64 leaf: a `TIMESTAMP` is `Timestamp` in the unit
+/// the file declares; otherwise a plain `Int64`.
 ///
-/// A file that declares any other unit errors rather than being read at a
-/// resolution it was not written in, which would misplace every value by the
-/// ratio between the two units.
+/// A pivot timestamp counts microseconds, and only that unit has a decoder. A
+/// file that declares another unit keeps it, so it is refused where it is
+/// read rather than read at a resolution it was not written in, which would
+/// misplace every value by the ratio between the two units.
 ///
 /// The annotation's `is_adjusted_to_utc` flag decides zone-ness: an adjusted
 /// column holds UTC instants (`TIMESTAMP WITH TIME ZONE`), an unadjusted one
@@ -311,19 +322,15 @@ fn int64_arrow(
         Some(LogicalType::Timestamp {
             unit,
             is_adjusted_to_utc,
-        }) => match unit {
-            ParquetTimeUnit::MICROS => Ok(if *is_adjusted_to_utc {
-                DataType::Timestamp(
-                    TimeUnit::Microsecond,
-                    Some(planner::types::UTC_TIMEZONE.into()),
-                )
-            } else {
-                DataType::Timestamp(TimeUnit::Microsecond, None)
-            }),
-            other => Err(Error::UnsupportedType(format!(
-                "TIMESTAMP column in {other:?}; pivot reads microsecond timestamps"
-            ))),
-        },
+        }) => {
+            let unit = match unit {
+                ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
+                ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
+                ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
+            };
+            let timezone = is_adjusted_to_utc.then(|| planner::types::UTC_TIMEZONE.into());
+            Ok(DataType::Timestamp(unit, timezone))
+        }
         Some(LogicalType::Integer {
             bit_width,
             is_signed,
@@ -340,8 +347,9 @@ fn int64_arrow(
                 TimeUnit::Microsecond,
                 Some(planner::types::UTC_TIMEZONE.into()),
             )),
-            Some(CONVERTED_TIMESTAMP_MILLIS) => Err(Error::UnsupportedType(
-                "TIMESTAMP_MILLIS column; pivot reads microsecond timestamps".to_string(),
+            Some(CONVERTED_TIMESTAMP_MILLIS) => Ok(DataType::Timestamp(
+                TimeUnit::Millisecond,
+                Some(planner::types::UTC_TIMEZONE.into()),
             )),
             Some(CONVERTED_UINT_64) => Ok(DataType::UInt64),
             _ => Ok(DataType::Int64),

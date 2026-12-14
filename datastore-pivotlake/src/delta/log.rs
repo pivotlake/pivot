@@ -1515,14 +1515,21 @@ fn delta_type(column: &str, data_type: &Type) -> Result<DeltaDataType, Error> {
         // type. Nothing is lost, as an interval only ever arises here as a
         // computed result (a timestamp difference), never as a stored column.
         //
-        // A struct exists only inside a query, so no table declares one.
+        // No statement creates a table with a column of a type no scan reads.
         Type::Interval
         | Type::Int128
         | Type::UInt8
         | Type::UInt16
         | Type::UInt32
         | Type::UInt64
-        | Type::Struct(_) => {
+        | Type::Struct(_)
+        | Type::Binary
+        | Type::Time
+        | Type::TimestampNs
+        | Type::TimestampTzNs
+        | Type::Uuid
+        | Type::List(_)
+        | Type::Map { .. } => {
             return Err(Error::UnsupportedType {
                 column: column.to_string(),
                 data_type: data_type.to_string(),

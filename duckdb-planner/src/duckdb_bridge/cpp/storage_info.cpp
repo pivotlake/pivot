@@ -24,6 +24,24 @@ ScalarFunctionCatalogEntry *PivotStorageInfo::AddScalarFunctionEntry(
 	return ptr;
 }
 
+// The names are compared in place: comparing two Rust strings is a call into Rust.
+static bool same_type_nodes(const rust::Vec<DuckDBTypeNode> &was, const rust::Vec<DuckDBTypeNode> &is) {
+	if (was.size() != is.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < is.size(); i++) {
+		bool same_field_name =
+		    was[i].field_name.size() == is[i].field_name.size() &&
+		    std::memcmp(was[i].field_name.data(), is[i].field_name.data(), is[i].field_name.size()) == 0;
+		if (!same_field_name || was[i].duckdb_logical_type_id != is[i].duckdb_logical_type_id ||
+		    was[i].decimal_width != is[i].decimal_width || was[i].decimal_scale != is[i].decimal_scale ||
+		    was[i].child_count != is[i].child_count) {
+			return false;
+		}
+	}
+	return true;
+}
+
 shared_ptr<const ColumnList> PivotStorageInfo::FindColumns(const std::string &key,
                                                            const rust::Vec<DuckDBColumn> &reported) const {
 	auto kept = table_columns.find(key);
@@ -36,7 +54,8 @@ shared_ptr<const ColumnList> PivotStorageInfo::FindColumns(const std::string &ke
 		// The names are compared in place: comparing two Rust strings is a call into Rust.
 		bool same_name = was.name.size() == is.name.size() &&
 		                 std::memcmp(was.name.data(), is.name.data(), is.name.size()) == 0;
-		if (!same_name || was.duckdb_logical_type_id != is.duckdb_logical_type_id ||
+		bool same_nested_type = same_type_nodes(was.nested_type, is.nested_type);
+		if (!same_name || !same_nested_type || was.duckdb_logical_type_id != is.duckdb_logical_type_id ||
 		    was.decimal_width != is.decimal_width || was.decimal_scale != is.decimal_scale) {
 			return nullptr;
 		}

@@ -16,18 +16,21 @@ impl DuckDBTable for UsersTable {
                 duckdb_logical_type_id: LogicalTypeId::INTEGER as u8,
                 decimal_width: 0,
                 decimal_scale: 0,
+                nested_type: Vec::new(),
             },
             DuckDBColumn {
                 name: "name".to_string(),
                 duckdb_logical_type_id: LogicalTypeId::VARCHAR as u8,
                 decimal_width: 0,
                 decimal_scale: 0,
+                nested_type: Vec::new(),
             },
             DuckDBColumn {
                 name: "age".to_string(),
                 duckdb_logical_type_id: LogicalTypeId::SMALLINT as u8,
                 decimal_width: 0,
                 decimal_scale: 0,
+                nested_type: Vec::new(),
             },
         ]
     }

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{ArrowPrimitiveType, Float64Type, Int64Type};
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, Scalar, StringArray, TimestampMicrosecondArray,
+    ArrayRef, Float64Array, Int64Array, RecordBatch, Scalar, StringArray,
+    TimestampMicrosecondArray, new_null_array,
 };
 use catalog::metastore::{DEFAULT_USER_NAME, Metastore, UserAuth};
 use catalog::{Datastore, PivotCatalog};
@@ -28,11 +29,12 @@ use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::{Predicate, Reference};
 use iceberg::spec::{
-    DataFile, DataFileFormat, Datum, FormatVersion, Literal, Manifest, ManifestContentType,
-    ManifestList, ManifestListWriter, ManifestWriterBuilder, NestedField, NestedFieldRef,
-    NullOrder, Operation, PartitionKey, PrimitiveLiteral, PrimitiveType, Schema, Snapshot,
-    SnapshotReference, SnapshotRetention, SortDirection, SortField, SortOrder, Struct, Summary,
-    Transform, Type, UnboundPartitionSpec, VariantType,
+    DataFile, DataFileFormat, Datum, FormatVersion, ListType, Literal, Manifest,
+    ManifestContentType, ManifestList, ManifestListWriter, ManifestWriterBuilder, MapType,
+    NestedField, NestedFieldRef, NullOrder, Operation, PartitionKey, PrimitiveLiteral,
+    PrimitiveType, Schema, Snapshot, SnapshotReference, SnapshotRetention, SortDirection,
+    SortField, SortOrder, Struct, StructType, Summary, Transform, Type, UnboundPartitionSpec,
+    VariantType,
 };
 use iceberg::table::Table as SpecTable;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -1799,24 +1801,138 @@ fn missing_tables_and_nested_namespaces_do_not_bind() {
     assert_eq!(int64_column(&present, 0), [Some(0)]);
 }
 
-#[test]
-fn a_column_pivot_cannot_represent_refuses_the_table_by_name() {
-    let Some(harness) = harness() else { return };
-    let tokens = schema(
+/// `id BIGINT NOT NULL` beside one column of every kind no scan reads: a
+/// list, a map, a struct, a uuid and a binary.
+fn unreadable_columns_schema() -> Schema {
+    // The ids are the ones a catalog assigns: the columns first, then the
+    // fields nested in them.
+    let string = || Type::Primitive(PrimitiveType::String);
+    let tags = ListType::new(Arc::new(NestedField::list_element(7, string(), true)));
+    let labels = MapType::new(
+        Arc::new(NestedField::map_key_element(8, string())),
+        Arc::new(NestedField::map_value_element(9, string(), true)),
+    );
+    let origin = StructType::new(vec![field(10, "city", PrimitiveType::String)]);
+    schema(
         0,
         vec![
             field(1, "id", PrimitiveType::Long),
-            field(2, "token", PrimitiveType::Uuid),
+            Arc::new(NestedField::optional(2, "tags", Type::List(tags))),
+            Arc::new(NestedField::optional(3, "labels", Type::Map(labels))),
+            Arc::new(NestedField::optional(4, "origin", Type::Struct(origin))),
+            field(5, "token", PrimitiveType::Uuid),
+            field(6, "payload", PrimitiveType::Binary),
         ],
-    );
-    let namespace = harness.namespace("odd", "tokens", tokens);
+    )
+}
+
+/// Rows of [`unreadable_columns_schema`] with the given ids, every other
+/// column NULL.
+fn rows_with_unreadable_columns(ids: &[i64]) -> RecordBatch {
+    let schema = Arc::new(schema_to_arrow_schema(&unreadable_columns_schema()).unwrap());
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids.to_vec()))];
+    for field in &schema.fields()[1..] {
+        columns.push(new_null_array(field.data_type(), ids.len()));
+    }
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+#[test]
+fn a_table_holding_columns_no_scan_reads_serves_its_other_columns() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("odd", "events", unreadable_columns_schema());
+    harness.append(&namespace, "events", rows_with_unreadable_columns(&[1, 2]));
     let (catalog, mut planner) = harness.pivot();
 
-    let error = harness.plan_error(&catalog, &mut planner, "SELECT id FROM odd.tokens");
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM odd.events ORDER BY id",
+    );
 
-    harness.drop_table(&namespace, "tokens");
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
 
-    assert!(error.contains("token") && error.contains("uuid"), "{error}");
+    assert_eq!(int64_column(&rows, 0), [Some(1), Some(2)]);
+}
+
+#[test]
+fn a_query_reading_a_column_no_scan_reads_is_refused_naming_it() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("odder", "events", unreadable_columns_schema());
+    let (catalog, mut planner) = harness.pivot();
+
+    let errors: Vec<String> = ["tags", "labels", "origin", "token", "payload"]
+        .iter()
+        .map(|column| format!("SELECT {column} FROM odder.events"))
+        .map(|sql| harness.plan_error(&catalog, &mut planner, &sql))
+        .collect();
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(
+        errors[0].contains("\"tags\" has type VARCHAR[]"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("\"labels\" has type MAP(VARCHAR, VARCHAR)"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[2].contains("\"origin\" has type STRUCT("),
+        "{errors:?}"
+    );
+    assert!(errors[3].contains("\"token\" has type UUID"), "{errors:?}");
+    assert!(
+        errors[4].contains("\"payload\" has type BLOB"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_column_no_scan_reads_is_named_under_a_limit_and_in_a_filter() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("oddly", "events", unreadable_columns_schema());
+    harness.append(&namespace, "events", rows_with_unreadable_columns(&[1, 2]));
+    let (catalog, mut planner) = harness.pivot();
+
+    let errors: Vec<String> = [
+        "SELECT tags FROM oddly.events ORDER BY id LIMIT 1",
+        "SELECT origin.city FROM oddly.events ORDER BY id LIMIT 1",
+        "SELECT id FROM oddly.events WHERE token IS NOT NULL",
+    ]
+    .iter()
+    .map(|sql| harness.plan_error(&catalog, &mut planner, sql))
+    .collect();
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(errors[0].contains("\"tags\" has type"), "{errors:?}");
+    assert!(errors[1].contains("\"origin\" has type"), "{errors:?}");
+    assert!(errors[2].contains("\"token\" has type"), "{errors:?}");
+}
+
+#[test]
+fn an_insert_into_a_table_holding_a_column_no_writer_encodes_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("oddest", "events", unreadable_columns_schema());
+    let (catalog, mut planner) = harness.pivot();
+
+    let error = harness.plan_error(
+        &catalog,
+        &mut planner,
+        "INSERT INTO oddest.events (id) VALUES (1)",
+    );
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(
+        error.contains("cannot write") && error.contains("tags"),
+        "{error}"
+    );
 }
 
 #[test]

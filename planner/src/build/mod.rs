@@ -140,11 +140,22 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         return build_delim_join(op, delim, ctx);
     }
 
-    let mut inputs = op
+    let inputs = op
         .children()?
         .into_iter()
         .map(|child| build_node(child, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>();
+    let mut inputs = match (inputs, &kind) {
+        (Ok(inputs), _) => inputs,
+        // A child that fails under an insert may only be failing to compute a
+        // value for a column the table cannot be written to; that is the
+        // error to report, by the column's name.
+        (Err(child_error), DuckOperator::Insert(insert)) => {
+            operator::refuse_insert_into_unwritable_table(*insert)?;
+            return Err(child_error);
+        }
+        (Err(child_error), _) => return Err(child_error),
+    };
 
     // DuckDB's optimizer pushes simple `column <op> constant` predicates down
     // into the scan itself (its `table_filters`), so the `Filter` operator that
@@ -193,12 +204,14 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::TableScan(scan) => {
             // The pushdown lift is a walk-level transform (it wraps the scan in a
             // Filter below), so it stays here rather than in `Input::from_handle`.
+            let input = Input::from_handle(scan, ctx)?;
             pushed_conditions = build_pushed_conditions(scan.pushed_conditions()?)?;
-            Operator::Input(Input::from_handle(scan, ctx)?)
+            Operator::Input(input)
         }
         DuckOperator::TableFunctionScan(view) => {
+            let table_function_scan = TableFunctionScan::from_handle(view, ctx)?;
             pushed_conditions = build_pushed_conditions(view.pushed_conditions()?)?;
-            Operator::TableFunctionScan(TableFunctionScan::from_handle(view, ctx)?)
+            Operator::TableFunctionScan(table_function_scan)
         }
         DuckOperator::CreateTable(c) => Operator::CreateTable(CreateTable::from_handle(c)?),
         DuckOperator::CreateSchema(c) => Operator::CreateSchema(CreateSchema::from_handle(c)?),
@@ -1484,18 +1497,7 @@ fn build_late_materialization(
     // field extract DuckDB pushed into the Get survives; fetching by bare
     // storage index would hand back the whole document column where the query
     // asked for a single field.
-    let columns = match op.child(0)?.operator()? {
-        DuckOperator::TableScan(wide_scan) => build_scan_columns(wide_scan.output_columns()?)?,
-        DuckOperator::TableFunctionScan(wide_scan) => {
-            build_scan_columns(wide_scan.output_columns()?)?
-        }
-        _ => {
-            return Err(OperatorError::Unsupported(
-                "late materialization without a Pivot-backed wide scan is not supported"
-                    .to_string(),
-            ));
-        }
-    };
+    let wide_scan = op.child(0)?.operator()?;
 
     // Child 1 is the narrow pipeline; translate it normally.
     let mut child = build_node(op.child(1)?, ctx)?;
@@ -1506,6 +1508,32 @@ fn build_late_materialization(
             "late materialization without a Pivot-backed narrow scan is not supported".to_string(),
         )
     })?;
+
+    // The wide Get reads columns the narrow scan does not, so it is checked
+    // for unreadable ones on its own.
+    let columns = match wide_scan {
+        DuckOperator::TableScan(wide_scan) => {
+            operator::refuse_scan_of_unreadable_columns(
+                &table.columns(),
+                wide_scan.storage_columns()?,
+            )?;
+            build_scan_columns(wide_scan.output_columns()?)?
+        }
+        DuckOperator::TableFunctionScan(wide_scan) => {
+            let output_columns = wide_scan.output_columns()?;
+            operator::refuse_scan_of_unreadable_columns(
+                &table.columns(),
+                output_columns.iter().map(|(column_idx, _, _)| *column_idx),
+            )?;
+            build_scan_columns(output_columns)?
+        }
+        _ => {
+            return Err(OperatorError::Unsupported(
+                "late materialization without a Pivot-backed wide scan is not supported"
+                    .to_string(),
+            ));
+        }
+    };
 
     Ok(PlanNode {
         name: "Materialize".to_string(),

@@ -579,6 +579,15 @@ pub struct DuckDBTableAdapter {
     pub table: Box<dyn BoundTable>,
 }
 
+impl DuckDBTableAdapter {
+    fn holds_unreadable_column(&self) -> bool {
+        self.table
+            .columns()
+            .iter()
+            .any(|column| !column.col_type.is_scannable())
+    }
+}
+
 impl DuckDBTable for DuckDBTableAdapter {
     fn clone_box(&self) -> Box<dyn DuckDBTable> {
         Box::new(DuckDBTableAdapter {
@@ -603,7 +612,13 @@ impl DuckDBTable for DuckDBTableAdapter {
         filter: Expr<'_>,
     ) -> duckdb_planner::catalog_provider::Result<bool> {
         // Translate the borrowed DuckDB filter expression into a Pivot one.
-        let filter = Expression::from_handle(filter)?;
+        let filter = match Expression::from_handle(filter) {
+            Ok(filter) => filter,
+            // A filter over a column no scan reads does not translate. It is
+            // kept above the scan, which refuses it by the column's name.
+            Err(_) if self.holds_unreadable_column() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         Ok(self.table.pushdown_filter(filter)?)
     }
 

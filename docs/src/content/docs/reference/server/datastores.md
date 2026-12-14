@@ -141,6 +141,13 @@ snapshot expiry and vacuum are the catalog's, not Pivot's. An `INSERT` into a
 format version 1 table is refused; a `NULL` in a column the table declares
 `required` fails the statement.
 
+A table is served whatever types its columns have. Columns of the types
+Pivot does not read yet (`list`, `map`, `struct`, `binary`, `fixed`, `uuid`,
+`time`, and the nanosecond timestamps) appear in the table's schema, and a
+query that reads one fails when it is planned, naming the column; queries
+over the table's other columns run as usual. An `INSERT` or `COPY` into a
+table with such a column is refused.
+
 Format version 3 deletion vectors are supported. A table carrying any other
 kind of delete file is refused rather than read with the deleted rows present.
 

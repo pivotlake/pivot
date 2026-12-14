@@ -25,6 +25,21 @@ impl AbsentLeafDecoder {
     pub fn new(data_type: DataType) -> Self {
         Self { data_type }
     }
+
+    /// Whether an all-NULL array of `data_type` can be laid out: a leaf type
+    /// that is fixed-width, boolean or bytes.
+    pub fn supports(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Utf8
+                | DataType::Binary
+                | DataType::LargeUtf8
+                | DataType::LargeBinary
+                | DataType::Utf8View
+                | DataType::BinaryView
+        ) || data_type.primitive_width().is_some()
+    }
 }
 
 impl LeafDecoder for AbsentLeafDecoder {
