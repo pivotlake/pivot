@@ -13,15 +13,10 @@
 //!
 //! ## Emission order
 //!
-//! Pages are expected to be emitted onto a **LIFO** channel, so the last page sent is the first one
-//! received.
-//! We exploit this by sending in reverse-priority order:
-//!
-//! 1. **Data pages** — interleaved across columns so the column with the fewest emitted rows
-//!    goes next. This lets the decoder produce `RecordBatch`es as early as possible, keeping
-//!    recently-decompressed pages hot in cache.
-//! 2. **Dictionary pages** — sent last so they arrive first, ensuring the decoder has the
-//!    dictionary before any RLE-dictionary-encoded data page.
+//! Non-key compaction uses a shared FIFO. Send dictionaries first and data
+//! pages in file order. Other scans use worker-local LIFO queues and send
+//! pages in reverse priority order. In both cases interleave columns by row
+//! count so the decoder can start as soon as the first rows are available.
 
 use crate::thrift::general::{CompressionCodec, Encoding, PageType};
 use crate::thrift::headers::{DataPageHeader, PageHeader};
@@ -37,11 +32,12 @@ use dispatch::Sender;
 use dispatch::Unary;
 use dispatch::memory::{MultiBufferReader, ReaderPosition};
 
-pub type IndexerFactory = DefaultUnaryFactory<Indexer>;
+pub type IndexerFactory = DefaultUnaryFactory<Indexer<false>>;
+pub(super) type FifoIndexerFactory = DefaultUnaryFactory<Indexer<true>>;
 
 /// Splits a [`RowGroupBuffer`] into individual [`CompressedPage`]s.
 #[derive(Default)]
-pub struct Indexer {}
+pub struct Indexer<const FIFO: bool> {}
 
 /// Running position while emitting one column's pages: how many data pages (and
 /// their rows) have been emitted so far. Threaded across all of a column's parts
@@ -254,10 +250,28 @@ fn build_column_pages(
             )),
         }
     }
+    // The range cutter waits for dictionaries because pages can arrive out
+    // of order. Here we still have the entire read and can detect a missing one.
+    if !pages
+        .iter()
+        .any(|page| page.header.r#type == PageType::DICTIONARY_PAGE)
+        && pages.iter().any(|page| {
+            page.header.data_page_header.as_ref().is_some_and(|header| {
+                matches!(
+                    header.encoding,
+                    Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+                )
+            })
+        })
+    {
+        return Err(ParquetError::General(format!(
+            "column {col_idx} contains dictionary-encoded data without a dictionary page"
+        )));
+    }
     Ok(pages)
 }
 
-impl Unary<RowGroupBuffer, CompressedPage> for Indexer {
+impl<const FIFO: bool> Unary<RowGroupBuffer, CompressedPage> for Indexer<FIFO> {
     fn consume(
         &mut self,
         buffer: RowGroupBuffer,
@@ -297,16 +311,7 @@ impl Unary<RowGroupBuffer, CompressedPage> for Indexer {
             .collect::<Result<Vec<_>, _>>()
             .map_err(crate::op_err)?;
 
-        // We want to send the pages out in an order that will be best for decoding. If we were to,
-        // for example, send all of column A pages and then only column B pages, we would be unable to
-        // send out record batches until AFTER we finished ALL of column A. This is horrible from a
-        // cache standpoint, as it means pages we touched for decompressing won't be in cache for
-        // the decoder.
-        // Therefore, we try to send out pages in "intelligently"- first we send out dict pages,
-        // and then we try sending out pages in an order where we will be able to send out record
-        // batches as soon as possible. We do this by always selecting pages from the column that
-        // has sent out the minimum amount of records so far
-        let dict_pages: Vec<_> = pages_per_column
+        let mut dict_pages: Vec<_> = pages_per_column
             .iter_mut()
             .flat_map(|pages| {
                 pages
@@ -317,6 +322,25 @@ impl Unary<RowGroupBuffer, CompressedPage> for Indexer {
             })
             .collect();
 
+        // Give dictionaries priority over the data pages that need them.
+        // FIFO takes the first page sent. A local LIFO worker takes the last.
+        if FIFO {
+            for dictionary in dict_pages.drain(..) {
+                sender.send(dictionary)?;
+            }
+            // The interleaving loop takes the last page of each column.
+            for pages in &mut pages_per_column {
+                pages.reverse();
+            }
+        }
+
+        // The decoder needs rows from every projected column to emit a batch.
+        // If we decompress all of A before starting B, the first pages of A
+        // may already be cold in the CPU cache by the time B is ready.
+        //
+        // Keep the columns roughly in sync by picking the one with the fewest
+        // values sent so far. Counting pages would let a column with many
+        // rows per page run far ahead of one with only a few.
         let mut rows_emitted = vec![0u64; pages_per_column.len()];
 
         while let Some(col) = (0..pages_per_column.len())
@@ -328,7 +352,7 @@ impl Unary<RowGroupBuffer, CompressedPage> for Indexer {
             sender.send(page)?;
         }
 
-        // We send the dict pages at the end, so they'll be received first (remember, we're LIFO!)
+        // Only LIFO queues still have dictionaries to send.
         for page in dict_pages {
             sender.send(page)?;
         }
@@ -457,7 +481,7 @@ mod tests {
             std::sync::Arc::new(dispatch::Projection::columns([1])),
         );
 
-        let pages = run_unary(Indexer::default(), vec![buffer]);
+        let pages = run_unary(Indexer::<true>::default(), vec![buffer]);
 
         assert_eq!(pages[0].first_row, 10);
         assert_eq!(pages[0].filter_mask.as_ref().unwrap().rows(), 2);
@@ -471,7 +495,7 @@ mod tests {
         let col = make_column_buffer(&[(header, payload.clone())]);
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 1);
         let page = &pages[0];
@@ -496,7 +520,7 @@ mod tests {
         let col = make_column_buffer(&pages);
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 3);
         let mut page_indices: Vec<usize> = pages.iter().map(|p| p.page_idx).collect();
@@ -507,6 +531,22 @@ mod tests {
             let data: Vec<u8> = page.data.iter().flat_map(|b| b.to_vec()).collect();
             assert_eq!(data, payloads[page.page_idx]);
         }
+    }
+
+    #[test]
+    fn fifo_sends_the_dictionary_then_data_pages_in_file_order() {
+        let column = make_column_buffer(&[
+            (dict_page_header(2, 1), vec![1]),
+            (data_page_header(5, 1), vec![2]),
+            (data_page_header(5, 1), vec![3]),
+        ]);
+        let buffer = make_row_group_buffer(vec![column], RowSelection::All);
+
+        let pages = run_unary(Indexer::<true>::default(), vec![buffer]);
+
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].header.r#type, PageType::DICTIONARY_PAGE);
+        assert_eq!([pages[1].page_idx, pages[2].page_idx], [0, 1]);
     }
 
     /// Dict page + 2 data pages → dict page sent last (LIFO: received first).
@@ -528,7 +568,7 @@ mod tests {
         ]);
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 3);
         assert_eq!(pages[0].header.r#type, PageType::DATA_PAGE);
@@ -543,7 +583,7 @@ mod tests {
         let col_b = make_column_buffer(&[(data_page_header(100, 2), vec![0xBB, 0xBB])]);
         let buffer = make_row_group_buffer(vec![col_a, col_b], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 2);
         let col_ids: Vec<usize> = pages.iter().map(|p| p.column_idx).collect();
@@ -562,7 +602,7 @@ mod tests {
         let col_b = make_column_buffer(&[(data_page_header(100, 1), vec![0xB0])]);
         let buffer = make_row_group_buffer(vec![col_a, col_b], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 3);
         let col_ids: Vec<usize> = pages.iter().map(|p| p.column_idx).collect();
@@ -578,7 +618,7 @@ mod tests {
         ]);
         let buffer = make_row_group_buffer(vec![col], RowSelection::Indices(vec![2, 5].into()));
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 2);
         let data_page = pages
@@ -599,7 +639,7 @@ mod tests {
         let col = make_column_buffer(&[(data_page_header(10, 2), vec![0xAA, 0xBB])]);
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 1);
         assert!(pages[0].filter_mask.is_none());
@@ -614,7 +654,7 @@ mod tests {
         ]);
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         let mut data_page_indices: Vec<usize> = pages
             .iter()
@@ -639,7 +679,7 @@ mod tests {
         }];
         let buffer = make_row_group_buffer(vec![col], RowSelection::All);
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].file_offset, 42);
@@ -663,7 +703,7 @@ mod tests {
         });
         let buffer = make_row_group_buffer(vec![parts], RowSelection::Indices(vec![15].into()));
 
-        let pages = run_unary(Indexer {}, vec![buffer]);
+        let pages = run_unary(Indexer::<false> {}, vec![buffer]);
 
         assert_eq!(pages.len(), 2);
         let mut by_idx: Vec<_> = pages.iter().collect();

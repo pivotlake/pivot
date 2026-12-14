@@ -32,7 +32,10 @@ pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
     io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
-    uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
+    /// Shared by the workers that release non-key reads in request order.
+    release_order: Option<std::sync::Arc<ReleaseOrder>>,
+    /// Only scans that probe the cache can discover unexpected misses.
+    cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
 }
 
 impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
@@ -46,7 +49,23 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             read_medium,
             reads_ahead_of_cpu_work,
             io_row_groups_receiver_factory,
-            uncached_row_groups_channel,
+            release_order: None,
+            cache_misses: Some(uncached_row_groups_channel),
+        }
+    }
+
+    /// Direct reads come exclusively from the I/O receiver.
+    pub(crate) fn direct(
+        read_medium: dispatch::io::ReadMedium,
+        requests: IoRowGroupsReceiverFactory,
+        release_order: Option<std::sync::Arc<ReleaseOrder>>,
+    ) -> Self {
+        Self {
+            read_medium,
+            reads_ahead_of_cpu_work: true,
+            io_row_groups_receiver_factory: requests,
+            release_order,
+            cache_misses: None,
         }
     }
 }
@@ -62,21 +81,21 @@ where
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        let (uncached_row_groups_sender, uncached_row_groups_receiver) =
-            dispatch::ChannelFactory::build(self.uncached_row_groups_channel);
         Built::new(RowGroupFetcher::new(
             self.read_medium,
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
             dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory, context),
-            uncached_row_groups_sender,
-            uncached_row_groups_receiver,
+            self.cache_misses.map(dispatch::ChannelFactory::build),
+            self.release_order,
             context.create_custom_stat_sender(),
         ))
     }
 }
 mod fetcher;
+mod release_order;
+pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::fetching::fetcher::RowGroupFetcher;

@@ -2067,6 +2067,7 @@ mod tests {
                 crate::types::metadata::RowSelection::All,
                 Arc::new(projection),
             ),
+            true,
         );
         let batch = scan(&table, vec![1]);
 
