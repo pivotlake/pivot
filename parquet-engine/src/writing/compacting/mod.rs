@@ -115,7 +115,6 @@ pub use error::SortKeyOrderError;
 pub use multipart::{MultipartError, compact_to_s3};
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dispatch::{
     ChannelInputSender, ChannelSourceFactory, DataFlowDispatcher, DefaultUnaryFactory,
@@ -191,7 +190,6 @@ fn encode_columns(
         sort_columns.push(index);
     }
     let sort_columns: Arc<[usize]> = sort_columns.into();
-    let outstanding_reads = Arc::new(AtomicUsize::new(0));
     let merge_inputs = (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table));
     let fetch_count = (table.total_rows() as usize).div_ceil(rows_per_fetch(output_row_group_rows));
     let fetch_orders = Arc::new(FetchOrderQueue::new(fetch_count.max(1)));
@@ -207,11 +205,8 @@ fn encode_columns(
         .filter(|column_index| !sort_columns.contains(column_index))
         .map(|column_index| Arc::new(dispatch::Projection::columns([column_index])))
         .collect();
-    let (requests, non_key_requests) = request_channel(
-        dispatcher,
-        ranges_per_column * non_key_projections.len(),
-        &outstanding_reads,
-    );
+    let (requests, non_key_requests) =
+        request_channel(dispatcher, ranges_per_column * non_key_projections.len());
 
     let fetcher = PositionedColumnFetcher::new(
         table.clone(),
@@ -228,7 +223,6 @@ fn encode_columns(
             files,
             file_index_by_row_group,
             &sort_columns,
-            &outstanding_reads,
         )?;
         Some(
             merged
@@ -243,7 +237,6 @@ fn encode_columns(
         dispatcher,
         table,
         non_key_requests,
-        outstanding_reads,
         true, // Release non-key reads close to their request order.
     );
 
@@ -287,10 +280,9 @@ fn merge_sort_keys(
     files: Vec<InputFile>,
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
-    outstanding_reads: &Arc<AtomicUsize>,
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
     let capacity = sort_key_group_target(files.len()).min(table.row_groups().len());
-    let (requests, source) = request_channel(dispatcher, capacity, outstanding_reads);
+    let (requests, source) = request_channel(dispatcher, capacity);
     let planner = SortKeyMergePlanner::start(
         table.clone(),
         files,
@@ -302,7 +294,7 @@ fn merge_sort_keys(
 
     let workers = dispatcher.worker_count();
     let planner_worker = dispatcher.next_worker();
-    let keys = compaction_scan(dispatcher, table, source, outstanding_reads.clone(), false);
+    let keys = compaction_scan(dispatcher, table, source, false);
     let (dispatcher, keys) = keys.into_parts();
     Ok(OperatorSpec::new(dispatcher, keys)
         .chain_on_single_worker(planner_worker, planner)
@@ -314,23 +306,14 @@ fn merge_sort_keys(
         ))
 }
 
-/// The last decoded range of each request releases the count taken on claim.
 fn request_channel(
     dispatcher: &DataFlowDispatcher,
     capacity: usize,
-    outstanding_reads: &Arc<AtomicUsize>,
 ) -> (
     ChannelInputSender<QueryRowGroupMetadata>,
     ChannelSourceFactory<QueryRowGroupMetadata>,
 ) {
-    let outstanding_reads = outstanding_reads.clone();
-    ChannelSourceFactory::new(
-        capacity.max(1),
-        Box::new(move || {
-            outstanding_reads.fetch_add(1, Ordering::Relaxed);
-        }),
-        dispatcher.waker_set(),
-    )
+    ChannelSourceFactory::new(capacity.max(1), Box::new(|| {}), dispatcher.waker_set())
 }
 
 fn validate_input(

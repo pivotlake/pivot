@@ -73,6 +73,7 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     read_allocator: Option<SlabAllocator>,
     /// The row groups expected to need a read.
     io_row_groups_receiver: IoRowGroupsReceiver,
+    use_page_cache: bool,
     /// Scans share unexpected cache misses. Direct reads bypass both caches.
     cache_misses: Option<CacheMissQueue>,
     /// The requests whose reads are on their way, each with what it counts
@@ -92,6 +93,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         read_medium: ReadMedium,
         reads_ahead_of_cpu_work: bool,
         io_row_groups_receiver: I,
+        use_page_cache: bool,
         cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
         custom_stat_sender: dispatch::CustomStatSender,
@@ -101,6 +103,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             reads_ahead_of_cpu_work,
             read_allocator: None,
             io_row_groups_receiver,
+            use_page_cache,
             cache_misses,
             in_flight: HashMap::new(),
             release_order,
@@ -140,8 +143,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
 
         let projected_bytes = row_group.compute_projected_bytes();
         let read_ahead_charge = io.charge_read_ahead(self.read_medium, projected_bytes);
-        let use_page_cache = self.cache_misses.is_some();
-        let request = RowGroupRequest::from(row_group, use_page_cache);
+        let request = RowGroupRequest::from(row_group, self.use_page_cache);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
                 request
@@ -164,7 +166,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
                 row_group
             });
             let file = request.open_file().clone();
-            let id = if use_page_cache {
+            let id = if self.use_page_cache {
                 io.read(
                     &memory_ctx().page_caches().compressed,
                     file,

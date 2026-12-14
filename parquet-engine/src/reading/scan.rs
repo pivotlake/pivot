@@ -36,7 +36,6 @@ pub(crate) fn compaction_scan(
     dispatcher: &DataFlowDispatcher,
     table: &ParquetTable,
     requests: dispatch::ChannelSourceFactory<QueryRowGroupMetadata>,
-    outstanding_reads: Arc<AtomicUsize>,
     prefer_request_order: bool,
 ) -> RecordBatchOperatorSpec {
     let workers = dispatcher.worker_count();
@@ -50,7 +49,7 @@ pub(crate) fn compaction_scan(
                 requests.clone(),
                 release_order.clone(),
             ),
-            NoCachedRowGroups,
+            (), // Direct scans only receive I/O requests.
             siblings_left.clone(),
             dispatcher.plan_node_id(),
         )
@@ -62,32 +61,8 @@ pub(crate) fn compaction_scan(
         prefer_request_order,
         true, // add_row_group_metadata
         Arc::new(Vec::new()),
-        outstanding_reads,
+        None,
     )
-}
-
-/// The fetcher's CPU input is only for expected cache hits. A direct scan
-/// has no such input and needs no queue for it.
-struct NoCachedRowGroups;
-
-impl dispatch::RootChannelFactory<QueryRowGroupMetadata> for NoCachedRowGroups {
-    type Receiver = Self;
-
-    fn build(self, _: &dispatch::OperatorBuildContext) -> Self {
-        self
-    }
-}
-
-impl dispatch::Receiver<QueryRowGroupMetadata> for NoCachedRowGroups {
-    fn is_empty(&self) -> bool {
-        true
-    }
-    fn try_recv(&self) -> Option<QueryRowGroupMetadata> {
-        None
-    }
-    fn steal(&self) -> Option<QueryRowGroupMetadata> {
-        None
-    }
 }
 
 /// Append the index → decompress → cut → decode stages onto a source of
@@ -98,7 +73,7 @@ fn read_parquet<OF>(
     prefer_request_order: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec
 where
     OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
@@ -144,7 +119,7 @@ fn decode_pages(
     use_page_cache: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec {
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
@@ -256,21 +231,15 @@ pub fn table_input_with_filter_and_eq_predicates(
     if projection.indices().is_empty() {
         return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
     }
-    // Counts the row groups the whole scan has claimed but not yet cut into
-    // decode ranges. The injector increments it on claim, the range cutters
-    // decrement it, and a Top-N scan throttles its claims against it while
-    // its boundary converges (see `RowGroupInjector`).
-    let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
     let reads_ahead_of_cpu_work = scan_order.is_none();
-    let (in_memory_injector, io_row_groups_injector) =
+    let (in_memory_injector, io_row_groups_injector, outstanding_row_groups) =
         RowGroupInjectorFactory::create_by_expected_need(
             table,
             projection.clone(),
             filter,
             scan_order,
-            outstanding_row_groups.clone(),
             dispatcher.topology().node_count,
         );
     let siblings = Arc::new(AtomicUsize::new(n));
@@ -371,8 +340,6 @@ pub fn materialize(
         false, // prefer_request_order
         false, // add_row_group_metadata
         Arc::new(Vec::new()),
-        // The materializer path claims by explicit row-group requests, not the
-        // injector, so this count is never consulted.
-        Arc::new(AtomicUsize::new(0)),
+        None,
     )
 }
