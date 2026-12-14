@@ -18,7 +18,7 @@ use arrow_array::{ArrayRef, RecordBatch, cast::AsArray, types::UInt32Type};
 /// Both scans feed one coordinator. A job becomes ready when all sources
 /// for that output group and column have arrived.
 pub(super) fn coordinate_columns(
-    sort_keys: OperatorSpec<RecordBatch, impl OperatorFactory<RecordBatch> + 'static>,
+    sort_keys: Option<dispatch::RecordBatchOperatorSpec>,
     other_columns: dispatch::RecordBatchOperatorSpec,
     coordinator_worker: usize,
     total_rows: usize,
@@ -27,37 +27,36 @@ pub(super) fn coordinate_columns(
     output_row_group_rows: usize,
     fetch_orders: Arc<FetchOrderQueue>,
 ) -> OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static> {
-    let (dispatcher, keys) = sort_keys.into_parts();
+    let (dispatcher, columns) = other_columns.into_parts();
     let workers = dispatcher.worker_count();
-    let (_, columns) = other_columns.into_parts();
+    let mut keys = sort_keys.map(|scan| scan.into_parts().1);
     let siblings_left = Arc::new(AtomicUsize::new(workers));
     let channels = fan_in(workers, coordinator_worker);
-    let coordinators =
-        keys.into_iter()
-            .zip(columns)
-            .zip(channels)
-            .map(|((sort_keys, other_columns), channel)| CoordinatorFactory {
-                sort_keys: Box::new(sort_keys),
-                other_columns,
-                channel,
-                siblings_left: siblings_left.clone(),
-                coordinator: ColumnCoordinator {
-                    total_rows,
-                    output_row_group_rows,
-                    shredding: shredding.clone(),
-                    sort_columns: sort_columns.clone(),
-                    fetch_orders: fetch_orders.clone(),
-                    active_fetches: Default::default(),
-                    sort_values: Default::default(),
-                },
-            });
+    let coordinators = columns
+        .into_iter()
+        .zip(channels)
+        .map(|(other_columns, channel)| CoordinatorFactory {
+            sort_keys: keys.as_mut().and_then(|heads| heads.pop_front()),
+            other_columns,
+            channel,
+            siblings_left: siblings_left.clone(),
+            coordinator: ColumnCoordinator {
+                total_rows,
+                output_row_group_rows,
+                shredding: shredding.clone(),
+                sort_columns: sort_columns.clone(),
+                fetch_orders: fetch_orders.clone(),
+                active_fetches: Default::default(),
+                sort_values: Default::default(),
+            },
+        });
     OperatorSpec::new(dispatcher, coordinators)
 }
 
 /// The two chains share a channel. Connecting both inputs in the graph
 /// keeps the coordinator alive until the slower chain also finishes.
 struct CoordinatorFactory {
-    sort_keys: Box<dyn OperatorFactory<RecordBatch>>,
+    sort_keys: Option<Box<dyn OperatorFactory<RecordBatch>>>,
     other_columns: Box<dyn OperatorFactory<RecordBatch>>,
     channel: FanInChannelFactory<RecordBatch>,
     /// Workers that have yet to drain their channel.
@@ -72,18 +71,22 @@ impl OperatorFactory<ColumnJob> for CoordinatorFactory {
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
         let (sender, receiver) = self.channel.build();
-        let keys = self.sort_keys.build(Box::new(sender.clone()), context);
+        let (main, side) = match self.sort_keys {
+            Some(keys) => (keys, Some(self.other_columns)),
+            None => (self.other_columns, None),
+        };
+        let input = main.build(Box::new(sender.clone()), context);
         let coordinator =
             UnaryOperator::new(self.coordinator, receiver, output, self.siblings_left);
-        // Dispatch assigns consecutive operator IDs to the main chain
-        // before building the second input as a side graph.
-        let graph = keys.with(
+        let graph = input.with(
             context.create_next_operator_context(None).operator_idx,
             Box::new(coordinator),
             None,
         );
-        let columns = self.other_columns.build(Box::new(sender), context);
-        graph.with_input_side_graph(columns)
+        match side {
+            Some(columns) => graph.with_input_side_graph(columns.build(Box::new(sender), context)),
+            None => graph,
+        }
     }
 }
 

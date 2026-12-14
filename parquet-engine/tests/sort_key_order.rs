@@ -351,6 +351,41 @@ fn requests_include_whole_pages_covering_the_range() {
 }
 
 #[test]
+fn without_sort_keys_compaction_preserves_input_order_across_files() {
+    let left = row_group(&[(Some(5), 10), (None, 20)]);
+    let right = row_group(&[(Some(1), 30)]);
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let (keys, values) = ordered_rows(&table, &[]);
+
+    assert_eq!(keys, [Some(5), None, Some(1)]);
+    assert_eq!(values, [10, 20, 30]);
+}
+
+#[test]
+fn rejects_repeated_sort_columns() {
+    let (_directory, table) = write_table(&[vec![row_group_of_keys([1])]]);
+    let keys = ["key".into(), "key".into()];
+
+    let result = encode_compaction_spec(test_dispatcher(), &table, &keys, None);
+
+    assert!(matches!(result, Err(SortKeyOrderError::DuplicateSortColumn(name)) if name == "key"));
+}
+
+#[test]
+fn without_sort_keys_a_fetch_can_split_an_input_group() {
+    let (_directory, table) = table_with_split_last_group(&["price"]);
+
+    let columns = encode_by(&table, &[], Some(OUTPUT_ROW_GROUP_ROWS));
+
+    let values = columns
+        .into_iter()
+        .filter(|((_, column), _)| *column == 1)
+        .flat_map(|(_, leaves)| read_leaf::<parquet::data_type::Int64Type>(&leaves[0], 0).1);
+    assert!(values.eq(0..ROWS_PER_FETCH as i64 + 4));
+}
+
+#[test]
 fn a_missing_dictionary_fails_the_read() {
     let (_directory, table) = write_table(&[vec![row_group_of_keys([1, 1, 1])]]);
     let mut group = table.row_groups()[0].as_ref().clone();
