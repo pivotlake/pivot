@@ -3,7 +3,7 @@
 use super::{Aggregate, aggregation_slots, needs_wide_accumulator};
 use crate::compile::Error;
 use crate::expression::{AggregateFunc, Expression};
-use crate::types::Type;
+use crate::types::{Type, physical_arrow_type};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
@@ -93,11 +93,7 @@ impl Aggregate {
             let Expression::Ref(column) = agg.argument.as_ref() else {
                 return Ok(None);
             };
-            // Only the integer/temporal columns the scan-based global path emits
-            // as Int64 are sound here: their stats cast losslessly to Int64.
-            // Float/decimal/boolean/Int128 would silently truncate, overflow, or
-            // rescale under that cast, so decline and let the ordinary scan-based
-            // path handle, or reject, them.
+            // Limit metadata evaluation to signed integers and temporal columns.
             match column.return_type {
                 Type::Int8
                 | Type::Int16
@@ -118,15 +114,17 @@ impl Aggregate {
                 return Ok(None);
             };
             let scalar = if is_min { min } else { max };
-            // Match the scan-based global MIN/MAX output type: a temporal column
-            // surfaces as its real Date32/Timestamp, every other column as Int64.
-            // Stats carry the column's physical storage int, which casts
-            // losslessly to the target. A cast failure is just another "can't
-            // answer from stats": fall back to the scan rather than failing.
-            let target =
-                super::temporal_output_type(&agg.column().return_type).unwrap_or(DataType::Int64);
-            let arr = scalar.into_inner();
-            let Ok(casted) = arrow::compute::cast(&arr, &target) else {
+            // The parent expression and the client both expect the aggregate's
+            // declared type, just as they do for a scan-based aggregate.
+            let target = physical_arrow_type(&agg.return_type);
+            // If a bound cannot be represented, scan instead of emitting NULL.
+            let options = arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            let Ok(casted) =
+                arrow::compute::cast_with_options(&scalar.into_inner(), &target, &options)
+            else {
                 return Ok(None);
             };
             fields.push(Field::new(if is_min { "min" } else { "max" }, target, true));

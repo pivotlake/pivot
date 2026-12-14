@@ -1200,6 +1200,31 @@ async fn global_min_max_answers_from_metadata(#[future] conn: Conn) {
     assert_eq!(rows, vec![vec![Some("1".into()), Some("3".into())]]);
 }
 
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn global_min_max_from_metadata_keeps_integer_widths(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE integer_extremes (a TINYINT, b SMALLINT, id INTEGER)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO integer_extremes VALUES (-4, -1024, -7), (6, 1024, 12)")
+        .await
+        .unwrap();
+
+    let row = conn
+        .query_one(
+            "SELECT MIN(a), MAX(b), MIN(id) + 1, MAX(id) FROM integer_extremes",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(row.get::<_, i16>(0), -4);
+    assert_eq!(row.get::<_, i16>(1), 1024);
+    assert_eq!(row.get::<_, i32>(2), -6);
+    assert_eq!(row.get::<_, i32>(3), 12);
+}
+
 /// The unfiltered global MIN/MAX short-circuits to parquet row-group stats and
 /// never reads a data page, so it leaves the compressed cache empty. Proven by
 /// clearing the cache (of any footer-load residue), running the aggregate, and
