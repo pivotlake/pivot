@@ -28,6 +28,8 @@
 //! dictionary instead looks each of its fields up in a byte-keyed map. See
 //! [`merge_routes_cheaper`].
 
+pub(super) mod fallback;
+
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -571,38 +573,49 @@ impl<V: ByteViewType> ByteViewColumn<V> {
     }
 
     fn append_value(&mut self, bytes: &[u8], allocator: &mut SlabAllocator) {
-        let view = if bytes.len() <= 12 {
-            make_view(bytes, 0, 0)
+        self.write_value(bytes.len(), allocator, |output| {
+            output.copy_from_slice(bytes)
+        });
+    }
+
+    /// Reserve the final location before writing, so an object can put its
+    /// header before its payload without shifting or copying either again.
+    fn write_value(
+        &mut self,
+        length: usize,
+        allocator: &mut SlabAllocator,
+        write: impl FnOnce(&mut [u8]),
+    ) {
+        let view = if length <= arrow_data::MAX_INLINE_VIEW_LEN as usize {
+            let mut inline = [0; arrow_data::MAX_INLINE_VIEW_LEN as usize];
+            write(&mut inline[..length]);
+            make_view(&inline[..length], 0, 0)
+        } else if length > BUFFER_SIZE {
+            // A value no slab can hold takes a block of its own on the heap.
+            self.seal_open_block();
+            let mut bytes = vec![0; length];
+            write(&mut bytes);
+            let view = make_view(&bytes, self.blocks.len() as u32, 0);
+            self.blocks.push(Buffer::from(bytes));
+            view
         } else {
-            let (block, offset) = self.copy_out_of_line(bytes, allocator);
-            make_view(bytes, block, offset)
+            let fits = self
+                .open_block
+                .as_ref()
+                .is_some_and(|(block, capacity)| capacity - block.len() >= length);
+            if !fits {
+                self.seal_open_block();
+                let capacity = VALUE_BLOCK_BYTES.max(length);
+                self.open_block = Some((SlabColumn::with_capacity(allocator, capacity), capacity));
+            }
+            let (block, _) = self.open_block.as_mut().expect("a block was just opened");
+            let offset = block.len();
+            let bytes = block.spare_mut(length);
+            write(bytes);
+            make_view(bytes, self.blocks.len() as u32, offset as u32)
         };
         self.views.push(view);
         self.validity.append(true);
-    }
-
-    /// Copy `bytes` into the open block, sealing it first when they do not
-    /// fit, and return where they landed.
-    fn copy_out_of_line(&mut self, bytes: &[u8], allocator: &mut SlabAllocator) -> (u32, u32) {
-        // A value no slab can hold takes a block of its own on the heap.
-        if bytes.len() > BUFFER_SIZE {
-            self.seal_open_block();
-            self.blocks.push(Buffer::from(bytes.to_vec()));
-            return ((self.blocks.len() - 1) as u32, 0);
-        }
-        let fits = self
-            .open_block
-            .as_ref()
-            .is_some_and(|(block, capacity)| capacity - block.len() >= bytes.len());
-        if !fits {
-            self.seal_open_block();
-            let capacity = VALUE_BLOCK_BYTES.max(bytes.len());
-            self.open_block = Some((SlabColumn::with_capacity(allocator, capacity), capacity));
-        }
-        let (block, _) = self.open_block.as_mut().expect("a block was just opened");
-        let offset = block.len();
-        block.spare_mut(bytes.len()).copy_from_slice(bytes);
-        (self.blocks.len() as u32, offset as u32)
     }
 
     fn seal_open_block(&mut self) {
