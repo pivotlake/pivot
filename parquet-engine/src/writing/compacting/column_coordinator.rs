@@ -9,7 +9,6 @@ use dispatch::{
     OperatorIO, OperatorSpec, Sender, Unary, UnaryOperator, UnaryResult, fan_in,
 };
 
-use super::SortKeyOrderError;
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
 use crate::op_err;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
@@ -22,14 +21,12 @@ pub(super) fn coordinate_columns(
     sort_keys: OperatorSpec<RecordBatch, impl OperatorFactory<RecordBatch> + 'static>,
     other_columns: dispatch::RecordBatchOperatorSpec,
     coordinator_worker: usize,
-    table: &crate::ParquetTable,
+    total_rows: usize,
+    shredding: Arc<FileShredding>,
     sort_columns: Arc<[usize]>,
     output_row_group_rows: usize,
     fetch_orders: Arc<FetchOrderQueue>,
-) -> Result<OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static>, SortKeyOrderError> {
-    let shredding =
-        super::shredding_plan::plan_compaction_shredding(sort_keys.dispatcher(), table)?;
-    let total_rows = table.total_rows() as usize;
+) -> OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static> {
     let (dispatcher, keys) = sort_keys.into_parts();
     let workers = dispatcher.worker_count();
     let (_, columns) = other_columns.into_parts();
@@ -54,7 +51,7 @@ pub(super) fn coordinate_columns(
                     sort_values: Default::default(),
                 },
             });
-    Ok(OperatorSpec::new(dispatcher, coordinators))
+    OperatorSpec::new(dispatcher, coordinators)
 }
 
 /// The two chains share a channel. Connecting both inputs in the graph

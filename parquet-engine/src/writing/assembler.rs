@@ -32,7 +32,7 @@ use super::types::{
     AssembledFile, EncodedLeaf, EncodedLeafChunk, FileId, RowGroupContext, RowGroupId,
 };
 
-const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+pub(super) const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 /// Parquet repetition type for a required (non-null) field.
 const REPETITION_REQUIRED: i32 = 0;
 /// Parquet repetition type for an optional (nullable) field — a field whose rows
@@ -153,7 +153,7 @@ impl Unary<EncodedLeafChunk, AssembledFile> for FileAssembler {
 }
 
 /// One column chunk as written into a row group's bytes.
-struct AssembledColumnChunk {
+pub(super) struct AssembledColumnChunk {
     /// The chunk's footer metadata.
     chunk: ColumnChunk,
     /// The location of each of the chunk's data pages, for its offset index.
@@ -315,43 +315,68 @@ fn build_file(
     let mut out = FileBytes::new();
     out.push_slab(run_of(PARQUET_MAGIC, allocator));
 
+    let mut metadata = Vec::with_capacity(groups.len());
+    for group in groups {
+        metadata.push((group.bytes.len(), group.columns));
+        out.append(group.bytes);
+    }
+    let (footer, metadata, page_locations) = file_trailer(schema, metadata, allocator)?;
+    out.append(footer);
+    Ok((out, metadata, page_locations))
+}
+
+impl AssembledColumnChunk {
+    /// Shift every physical offset together when a chunk moves from a part
+    /// to its row group, or from its row group to the final file.
+    pub(super) fn rebase(&mut self, base: usize) {
+        let base = base as i64;
+        self.chunk.file_offset += base;
+        if let Some(meta) = self.chunk.meta_data.as_mut() {
+            meta.data_page_offset += base;
+            if let Some(offset) = meta.dictionary_page_offset.as_mut() {
+                *offset += base;
+            }
+        }
+        for page in &mut self.page_locations {
+            page.offset += base;
+        }
+    }
+}
+
+/// Build the page indexes and footer from each row group's byte length and
+/// schema-ordered chunks. The body can already be in object storage.
+pub(super) fn file_trailer(
+    schema: &SchemaRef,
+    groups: Vec<(usize, Vec<AssembledColumnChunk>)>,
+    allocator: &mut SlabAllocator,
+) -> WriteResult<(FileBytes, FileMetaData, FilePageLocations)> {
+    let mut out = FileBytes::new();
     let mut row_groups = Vec::with_capacity(groups.len());
-    // The page locations of every column chunk, in the order the footer
-    // lists the chunks.
     let mut page_locations_per_chunk = Vec::new();
     let mut num_rows = 0i64;
-    for group in groups {
-        let base = out.len() as i64;
-        out.append(group.bytes);
-
+    let mut base = PARQUET_MAGIC.len();
+    for (byte_length, chunks) in groups {
         // Rebase each column's page offsets to the file, and tally the row
         // group's size and (from any column — all cover the same rows) row count.
         let mut total_byte_size = 0i64;
         let mut group_rows = 0i64;
-        let columns: Vec<ColumnChunk> = group
-            .columns
+        let columns: Vec<ColumnChunk> = chunks
             .into_iter()
-            .map(|column| {
+            .map(|mut column| {
+                column.rebase(base);
                 let AssembledColumnChunk {
-                    mut chunk,
-                    mut page_locations,
+                    chunk,
+                    page_locations,
                 } = column;
-                for page_location in &mut page_locations {
-                    page_location.offset += base;
-                }
                 page_locations_per_chunk.push(page_locations);
-                chunk.file_offset += base;
-                if let Some(meta) = chunk.meta_data.as_mut() {
-                    meta.data_page_offset += base;
-                    if let Some(dict_offset) = meta.dictionary_page_offset.as_mut() {
-                        *dict_offset += base;
-                    }
+                if let Some(meta) = &chunk.meta_data {
                     total_byte_size += meta.total_uncompressed_size;
                     group_rows = meta.num_values;
                 }
                 chunk
             })
             .collect();
+        base += byte_length;
         num_rows += group_rows;
         row_groups.push(RowGroup {
             columns,
@@ -362,6 +387,7 @@ fn build_file(
 
     let page_locations = write_offset_indexes(
         &mut out,
+        base,
         &mut row_groups,
         page_locations_per_chunk,
         allocator,
@@ -395,11 +421,11 @@ fn build_file(
 /// `row_groups`, in that order.
 fn write_offset_indexes(
     out: &mut FileBytes,
+    offset_indexes_start: usize,
     row_groups: &mut [RowGroup],
     page_locations_per_chunk: Vec<Vec<PageLocation>>,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<FilePageLocations> {
-    let offset_indexes_start = out.len();
     let mut offset_indexes = Vec::new();
     let mut written_page_locations = FilePageLocations::default();
     let chunks = row_groups
@@ -415,7 +441,9 @@ fn write_offset_indexes(
         chunk.offset_index_offset = Some((offset_indexes_start + offset_index_start) as i64);
         chunk.offset_index_length = Some((offset_indexes.len() - offset_index_start) as i32);
     }
-    out.push_slab(run_of(&offset_indexes, allocator));
+    for bytes in offset_indexes.chunks(dispatch::memory::BUFFER_SIZE) {
+        out.push_slab(run_of(bytes, allocator));
+    }
     Ok(written_page_locations)
 }
 
@@ -423,7 +451,10 @@ fn write_offset_indexes(
 /// by its data pages, contiguously. Returns the chunk metadata and the
 /// location of each data page, with offsets relative to `out` (rebased to the
 /// file by [`build_file`]).
-fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<AssembledColumnChunk> {
+pub(super) fn write_leaf_chunk(
+    out: &mut FileBytes,
+    leaf: EncodedLeaf,
+) -> WriteResult<AssembledColumnChunk> {
     if leaf.data_pages.is_empty() {
         return Err(WriteError::MissingPages {
             path: leaf.path.join("."),
@@ -596,13 +627,15 @@ fn write_footer(
     file_meta.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut footer))?;
     footer.extend_from_slice(&(footer.len() as u32).to_le_bytes());
     footer.extend_from_slice(PARQUET_MAGIC);
-    out.push_slab(run_of(&footer, allocator));
+    for bytes in footer.chunks(dispatch::memory::BUFFER_SIZE) {
+        out.push_slab(run_of(bytes, allocator));
+    }
     Ok(())
 }
 
 /// A run holding a copy of `bytes`, for the small pieces of a file that are not
 /// pages: the leading magic, the offset indexes, and the footer.
-fn run_of(bytes: &[u8], allocator: &mut SlabAllocator) -> Slab {
+pub(super) fn run_of(bytes: &[u8], allocator: &mut SlabAllocator) -> Slab {
     let mut run = allocator.get_slab_of_size(bytes.len(), false);
     run.as_mut_slice().copy_from_slice(bytes);
     run

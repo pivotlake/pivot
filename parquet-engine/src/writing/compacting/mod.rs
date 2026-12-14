@@ -69,6 +69,15 @@
 //!                                │      ColumnAssembler      │
 //!                                └───────────────────────────┘
 //!                                              │ complete columns
+//!                                              ▼
+//!                                ┌───────────────────────────┐
+//!                                │       PartAssembler       │
+//!                                └───────────────────────────┘
+//!                                              │ numbered S3 parts
+//!                                              ▼
+//!                                ┌───────────────────────────┐
+//!                                │  PartUploader (parallel)  │
+//!                                └───────────────────────────┘
 //! ```
 //!
 //! Before the merge, sample only variant columns to choose one output layout.
@@ -82,6 +91,11 @@
 //!
 //! The fetcher queues each non-key column in full without waiting for
 //! encoding. Workers claim reads as their read-ahead budgets allow.
+//!
+//! PartAssembler sends parts in row group order. It closes each file at
+//! the first complete group that brings the encoded body to the target
+//! size, unless the remainder is less than half a file. In that case it
+//! appends the remainder to the same file. Uploads can finish in any order.
 
 mod column_assembler;
 mod column_coordinator;
@@ -90,12 +104,15 @@ mod column_shredder;
 mod error;
 mod input_file;
 mod leaf_splitter;
+mod multipart;
+mod part_assembler;
 mod positioned_column_fetcher;
 mod shredding_plan;
 mod sort_key_merge;
 mod sort_key_merge_executor;
 
 pub use error::SortKeyOrderError;
+pub use multipart::{MultipartError, compact_to_s3};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,6 +158,26 @@ pub fn encode_compaction_spec(
 > {
     let output_row_group_rows = output_row_group_rows.unwrap_or(super::ROW_GROUP_ROWS);
     validate_input(table, output_row_group_rows)?;
+    let shredding = shredding_plan::plan_compaction_shredding(dispatcher, table)?;
+    encode_columns(
+        dispatcher,
+        table,
+        sort_column_names,
+        output_row_group_rows,
+        shredding,
+    )
+}
+
+fn encode_columns(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    sort_column_names: &[String],
+    output_row_group_rows: usize,
+    shredding: Arc<super::shredding::FileShredding>,
+) -> Result<
+    OperatorSpec<EncodedColumn, impl OperatorFactory<EncodedColumn> + 'static>,
+    SortKeyOrderError,
+> {
     let sort_columns: Arc<[usize]> = sort_column_names
         .iter()
         .map(|name| table.schema().index_of(name))
@@ -198,11 +235,12 @@ pub fn encode_compaction_spec(
         sort_keys,
         other_columns,
         coordinator_worker,
-        table,
+        table.total_rows() as usize,
+        shredding,
         sort_columns,
         output_row_group_rows,
         fetch_orders,
-    )?;
+    );
     let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
         encoding_queue(workers, coordinator_worker),
