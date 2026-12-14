@@ -1,94 +1,16 @@
 //! Collect Arrow fragments for one output row group and column at a time.
 //! The coordinator only slices batches where output groups meet.
+use dispatch::{
+    Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-
-use dispatch::{
-    BuildContext, ChannelFactory, FanInChannelFactory, OperatorFactory, OperatorGraphBuilder,
-    OperatorIO, OperatorSpec, Sender, Unary, UnaryOperator, UnaryResult, fan_in,
-};
 
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
 use crate::op_err;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::writing::shredding::FileShredding;
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray, types::UInt32Type};
-
-/// Both scans feed one coordinator. A job becomes ready when all sources
-/// for that output group and column have arrived.
-pub(super) fn coordinate_columns(
-    sort_keys: Option<dispatch::RecordBatchOperatorSpec>,
-    other_columns: dispatch::RecordBatchOperatorSpec,
-    coordinator_worker: usize,
-    total_rows: usize,
-    shredding: Arc<FileShredding>,
-    sort_columns: Arc<[usize]>,
-    output_row_group_rows: usize,
-    fetch_orders: Arc<FetchOrderQueue>,
-) -> OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static> {
-    let (dispatcher, columns) = other_columns.into_parts();
-    let workers = dispatcher.worker_count();
-    let mut keys = sort_keys.map(|scan| scan.into_parts().1);
-    let siblings_left = Arc::new(AtomicUsize::new(workers));
-    let channels = fan_in(workers, coordinator_worker);
-    let coordinators = columns
-        .into_iter()
-        .zip(channels)
-        .map(|(other_columns, channel)| CoordinatorFactory {
-            sort_keys: keys.as_mut().and_then(|heads| heads.pop_front()),
-            other_columns,
-            channel,
-            siblings_left: siblings_left.clone(),
-            coordinator: ColumnCoordinator {
-                total_rows,
-                output_row_group_rows,
-                shredding: shredding.clone(),
-                sort_columns: sort_columns.clone(),
-                fetch_orders: fetch_orders.clone(),
-                active_fetches: Default::default(),
-                sort_values: Default::default(),
-            },
-        });
-    OperatorSpec::new(dispatcher, coordinators)
-}
-
-/// The two chains share a channel. Connecting both inputs in the graph
-/// keeps the coordinator alive until the slower chain also finishes.
-struct CoordinatorFactory {
-    sort_keys: Option<Box<dyn OperatorFactory<RecordBatch>>>,
-    other_columns: Box<dyn OperatorFactory<RecordBatch>>,
-    channel: FanInChannelFactory<RecordBatch>,
-    /// Workers that have yet to drain their channel.
-    siblings_left: Arc<AtomicUsize>,
-    coordinator: ColumnCoordinator,
-}
-
-impl OperatorFactory<ColumnJob> for CoordinatorFactory {
-    fn build(
-        self: Box<Self>,
-        output: Box<dyn Sender<ColumnJob>>,
-        context: &mut BuildContext,
-    ) -> OperatorGraphBuilder {
-        let (sender, receiver) = self.channel.build();
-        let (main, side) = match self.sort_keys {
-            Some(keys) => (keys, Some(self.other_columns)),
-            None => (self.other_columns, None),
-        };
-        let input = main.build(Box::new(sender.clone()), context);
-        let coordinator =
-            UnaryOperator::new(self.coordinator, receiver, output, self.siblings_left);
-        let graph = input.with(
-            context.create_next_operator_context(None).operator_idx,
-            Box::new(coordinator),
-            None,
-        );
-        match side {
-            Some(columns) => graph.with_input_side_graph(columns.build(Box::new(sender), context)),
-            None => graph,
-        }
-    }
-}
 
 /// A complete column of one output row group, still in source order.
 pub(super) struct ColumnJob {
@@ -111,7 +33,9 @@ pub(super) struct ColumnPlan {
     pub source_index_by_output_row: Arc<Vec<u32>>,
 }
 
-struct ColumnCoordinator {
+pub(super) struct ColumnCoordinator {
+    /// Number of distinct non-key projections requested for each fetch.
+    non_key_column_count: usize,
     shredding: Arc<FileShredding>,
     /// Column indices that already arrive in output order.
     sort_columns: Arc<[usize]>,
@@ -188,7 +112,34 @@ impl ColumnInputs {
     }
 }
 
+impl UnaryFactory<RecordBatch, ColumnJob> for ColumnCoordinator {
+    type Unary = Self;
+    fn build_unary(self, _: &OperatorBuildContext) -> BuiltUnary<Self> {
+        Built::new(self)
+    }
+}
+
 impl ColumnCoordinator {
+    pub(super) fn new(
+        total_rows: usize,
+        output_row_group_rows: usize,
+        shredding: Arc<FileShredding>,
+        sort_columns: Arc<[usize]>,
+        non_key_column_count: usize,
+        fetch_orders: Arc<FetchOrderQueue>,
+    ) -> Self {
+        Self {
+            total_rows,
+            output_row_group_rows,
+            shredding,
+            sort_columns,
+            non_key_column_count,
+            fetch_orders,
+            active_fetches: Vec::new(),
+            sort_values: HashMap::new(),
+        }
+    }
+
     fn sort_column(
         &mut self,
         column_index: usize,
@@ -248,7 +199,7 @@ impl ColumnCoordinator {
                 order,
                 destinations,
                 columns: HashMap::new(),
-                columns_left: self.shredding.schema.fields().len() - self.sort_columns.len(),
+                columns_left: self.non_key_column_count,
             });
         }
     }

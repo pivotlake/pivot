@@ -59,7 +59,7 @@ pub mod in_memory;
 pub use in_memory::{Forward, InjectorSourceFactory};
 
 pub mod union_all;
-pub use union_all::UnionAllFactory;
+pub use union_all::{MergedInputsFactory, UnionAll};
 
 pub mod streamed;
 pub use streamed::{ChannelInputFull, ChannelInputSender, ChannelSourceFactory};

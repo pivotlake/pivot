@@ -205,8 +205,9 @@ fn encode_columns(
         .filter(|column_index| !sort_columns.contains(column_index))
         .map(|column_index| Arc::new(dispatch::Projection::columns([column_index])))
         .collect();
+    let non_key_column_count = non_key_projections.len();
     let (requests, non_key_requests) =
-        request_channel(dispatcher, ranges_per_column * non_key_projections.len());
+        request_channel(dispatcher, ranges_per_column * non_key_column_count);
 
     let fetcher = PositionedColumnFetcher::new(
         table.clone(),
@@ -241,16 +242,15 @@ fn encode_columns(
     );
 
     let coordinator_worker = dispatcher.next_worker();
-    let jobs = column_coordinator::coordinate_columns(
-        sort_keys,
-        other_columns,
-        coordinator_worker,
+    let coordinator = column_coordinator::ColumnCoordinator::new(
         table.total_rows() as usize,
+        output_row_group_rows,
         shredding,
         sort_columns,
-        output_row_group_rows,
+        non_key_column_count,
         fetch_orders,
     );
+    let jobs = other_columns.merge_on_single_worker(sort_keys, coordinator_worker, coordinator);
     let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
         encoding_queue(workers, coordinator_worker),

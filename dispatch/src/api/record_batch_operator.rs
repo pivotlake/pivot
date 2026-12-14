@@ -66,11 +66,12 @@ use crate::operations::{
     AggregateFactory, AggregationSlot, AggregationValue, CteFactory, CteScanFactory, Distinct,
     DynamicRowKey, F64Cell, FilterFactory, GroupFactory, GroupLimit, IntCell, JoinKey, JoinKind,
     JoinRecordBatchOperatorFactory, JoinSpec, KeyExtractor, LimitFactory, MapFactory,
-    NoOpNullaryFactory, NullaryFactory, NullaryOperatorFactory, OrderBy, OrderByFactory,
-    OrderByLimitFactory, PackedKey, RangeJoinSpec, SingleColumnKey, UnaryFactory,
-    UnaryOperatorFactory, UnionAllFactory, UnnestFactory, WideCell, WindowFactory, WindowSpec,
-    copy_out, create_join_factories, create_normalizing_join_factories,
-    create_normalizing_order_by_factories, create_range_join_factories,
+    MergedInputsFactory, NoOpNullaryFactory, NullaryFactory, NullaryOperatorFactory, OrderBy,
+    OrderByFactory, OrderByLimitFactory, PackedKey, RangeJoinSpec, SingleColumnKey,
+    SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory, UnionAll, UnnestFactory,
+    WideCell, WindowFactory, WindowSpec, copy_out, create_join_factories,
+    create_normalizing_join_factories, create_normalizing_order_by_factories,
+    create_range_join_factories,
 };
 use crate::{CpuAndIoCounters, DataFlowDispatcher, DataFlowHandle};
 pub const RECORD_BATCH_SIZE: usize = 8192;
@@ -333,52 +334,85 @@ impl RecordBatchOperatorSpec {
     /// `nullable` declares, per output column, whether any input can hold a
     /// NULL there, and is the nullability every output batch is stamped with.
     pub fn union_all(self, others: Vec<RecordBatchOperatorSpec>, nullable: Vec<bool>) -> Self {
-        let worker_count = self.worker_count();
-        for other in &others {
+        let workers = self.worker_count();
+        let nullable = Arc::new(nullable);
+        let channels = stealable(self.dispatcher.topology())
+            .into_iter()
+            .collect::<Vec<_>>();
+        let transforms = (0..workers).map(|_| UnionAll::new(nullable.clone()));
+        let (dispatcher, factories) = self.merge_inputs(others, channels, transforms).into_parts();
+        Self {
+            dispatcher,
+            factories: factories
+                .into_iter()
+                .map(|factory| Box::new(factory) as Box<dyn OperatorFactory<RecordBatch>>)
+                .collect(),
+            stream_ordered: false,
+        }
+    }
+
+    /// Feed every stream directly to one worker, retaining each batch's schema.
+    /// The transform finishes only after every input has drained.
+    pub fn merge_on_single_worker<O: 'static, UF: UnaryFactory<RecordBatch, O>>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        worker: usize,
+        transform: UF,
+    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+        let workers = self.worker_count();
+        self.merge_inputs(
+            others,
+            crate::fan_in(workers, worker),
+            SingleWorkerUnaryFactory::create_for_workers(transform, workers, worker),
+        )
+    }
+
+    fn merge_inputs<O: 'static, C, UF>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        channels: impl IntoIterator<Item = C>,
+        transforms: impl IntoIterator<Item = UF>,
+    ) -> OperatorSpec<O, MergedInputsFactory<C, UF>>
+    where
+        C: crate::ChannelFactory<RecordBatch>,
+        C::Sender: Clone,
+        UF: UnaryFactory<RecordBatch, O>,
+    {
+        let workers = self.worker_count();
+        let mut inputs_by_worker: Vec<_> =
+            self.factories.into_iter().map(|head| vec![head]).collect();
+        for other in others {
             assert_eq!(
-                worker_count,
+                workers,
                 other.worker_count(),
-                "UNION ALL inputs must use the same worker count"
+                "inputs must use the same worker count"
             );
             assert!(
                 self.dispatcher
                     .waker_set
                     .wakes_same_pool(&other.dispatcher.waker_set),
-                "UNION ALL inputs must use the same worker pool"
+                "inputs must use the same worker pool"
             );
-        }
-
-        let nullable = Arc::new(nullable);
-        let siblings_left = Arc::new(AtomicUsize::new(worker_count));
-        let plan_node_id = self.dispatcher.plan_node_id();
-        // Each worker gets a list of heads, this spec's first and then each
-        // other spec's in order.
-        let mut per_worker_inputs: Vec<Vec<Box<dyn OperatorFactory<RecordBatch>>>> =
-            self.factories.into_iter().map(|head| vec![head]).collect();
-        for other in others {
-            let (_, heads) = other.into_parts();
-            for (inputs, head) in per_worker_inputs.iter_mut().zip(heads) {
+            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
                 inputs.push(head);
             }
         }
-        let factories = per_worker_inputs
+        let siblings_left = Arc::new(AtomicUsize::new(workers));
+        let plan_node_id = self.dispatcher.plan_node_id();
+        let factories = inputs_by_worker
             .into_iter()
-            .zip(stealable::<RecordBatch>(self.dispatcher.topology()))
-            .map(|(inputs, channel_factory)| {
-                Box::new(UnionAllFactory {
+            .zip(channels)
+            .zip(transforms)
+            .map(
+                |((inputs, channel_factory), transform)| MergedInputsFactory {
                     inputs,
                     channel_factory,
+                    transform,
                     siblings_left: siblings_left.clone(),
-                    nullable: nullable.clone(),
                     plan_node_id,
-                }) as Box<dyn OperatorFactory<RecordBatch>>
-            })
-            .collect();
-        Self {
-            dispatcher: self.dispatcher,
-            factories,
-            stream_ordered: false,
-        }
+                },
+            );
+        OperatorSpec::new(self.dispatcher, factories)
     }
 
     /// Borrow the dispatcher this spec was built against.
