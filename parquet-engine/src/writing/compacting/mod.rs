@@ -46,6 +46,11 @@
 //!                                              │ one complete output group column
 //!                                              ▼
 //!                                ┌───────────────────────────┐
+//!                                │ ColumnShredder (parallel) │
+//!                                └───────────────────────────┘
+//!                                              │ fragments in the output layout
+//!                                              ▼
+//!                                ┌───────────────────────────┐
 //!                                │  LeafSplitter (parallel)  │
 //!                                └───────────────────────────┘
 //!                                              │ one leaf and shared row order
@@ -66,6 +71,9 @@
 //!                                              │ complete columns
 //! ```
 //!
+//! Before the merge, sample only variant columns to choose one output layout.
+//! ColumnShredder reshreds fragments whose layout differs from the plan.
+//!
 //! The fetcher publishes each fetch's order before issuing reads. The
 //! coordinator sends a column as soon as all its fragments arrive for an
 //! output row group. The splitter sends one job per primitive leaf.
@@ -78,10 +86,12 @@
 mod column_assembler;
 mod column_coordinator;
 mod column_encoder;
+mod column_shredder;
 mod error;
 mod input_file;
 mod leaf_splitter;
 mod positioned_column_fetcher;
+mod shredding_plan;
 mod sort_key_merge;
 mod sort_key_merge_executor;
 
@@ -194,7 +204,11 @@ pub fn encode_compaction_spec(
         fetch_orders,
     )?;
     let workers = dispatcher.worker_count();
-    let leaves = jobs.chain(
+    let aligned_columns = jobs.chain(
+        encoding_queue(workers, coordinator_worker),
+        DefaultUnaryFactory::<column_shredder::ColumnShredder>::create_for_workers(workers),
+    );
+    let leaves = aligned_columns.chain(
         encoding_queue(workers, coordinator_worker),
         DefaultUnaryFactory::<leaf_splitter::LeafSplitter>::create_for_workers(workers),
     );

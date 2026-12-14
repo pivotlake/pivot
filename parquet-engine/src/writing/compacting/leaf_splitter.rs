@@ -28,11 +28,12 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
         _: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let ColumnJob {
-            field,
+            shredding,
             fragments,
             plan,
         } = job;
-        let leaf_count = count_leaves(&field);
+        let field = shredding.schema.field(plan.column_index);
+        let leaf_count = count_leaves(field);
         if leaf_count == 0 {
             return Err(WriteError::Schema(format!(
                 "column {} has no primitive Parquet leaves",
@@ -52,7 +53,7 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
             } else {
                 arrow_cast::cast(&values, field.data_type())?
             };
-            for (leaf_index, leaf) in to_parquet_leaves(&field, &values)?.into_iter().enumerate() {
+            for (leaf_index, leaf) in to_parquet_leaves(field, &values)?.into_iter().enumerate() {
                 fragments_by_leaf[leaf_index].push(leaf);
             }
         }
