@@ -223,6 +223,7 @@ mod blocking_engine {
             // timeout; on any error, reconnect once and retry.
             Some(c) => match do_request(c, request) {
                 Ok(c) => c,
+                Err(error) if !request.can_retry() => return Err(error),
                 Err(_) => do_request(connect(client_config, request)?, request)?,
             },
             None => do_request(connect(client_config, request)?, request)?,
@@ -384,7 +385,7 @@ mod blocking_engine {
                 )));
             }
             acc.extend_from_slice(&chunk[..n]);
-            match proto::parse_upload_response_head(&acc, &upload.etag)? {
+            match proto::parse_write_response(&acc, &upload.write)? {
                 proto::HeadParse::Complete(head) => break head,
                 proto::HeadParse::Incomplete => continue,
             }
@@ -1185,9 +1186,7 @@ mod uring_engine {
         head_acc.extend_from_slice(chunk);
         let parsed = match request {
             RemoteRequest::Read(_) => proto::parse_get_response_head(head_acc, expected_body_len)?,
-            RemoteRequest::Upload(upload) => {
-                proto::parse_upload_response_head(head_acc, &upload.etag)?
-            }
+            RemoteRequest::Upload(upload) => proto::parse_write_response(head_acc, &upload.write)?,
         };
         if let proto::HeadParse::Complete(h) = parsed {
             *conn_reusable = h.reuse_connection;
@@ -1845,7 +1844,7 @@ mod uring_engine {
 
             // A request the store was too busy for waits before it goes
             // again.
-            if err.is_busy_store_answer() {
+            if request.can_retry() && err.is_busy_store_answer() {
                 if busy_store_retries < MAX_BUSY_STORE_RETRIES {
                     return self.wait_out_busy_store(
                         ring,
@@ -1863,7 +1862,7 @@ mod uring_engine {
                 return Ok(());
             }
 
-            if is_retryable(&err) && retries < MAX_HTTP_RETRIES {
+            if request.can_retry() && is_retryable(&err) && retries < MAX_HTTP_RETRIES {
                 return self.connect_or_await_address(
                     ring,
                     WaitingRequest {

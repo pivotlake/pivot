@@ -534,14 +534,45 @@ pub struct HttpGetRequest {
     pub block: MissingExtent,
 }
 
-/// An object upload driven by the same per-worker HTTP connection pool and
-/// io_uring as range GETs. Always a `PUT`. The body goes out run by run, like a
-/// filesystem write's.
+/// A write through the worker's HTTP pool. PUT streams the object and only
+/// keeps its ETag. POST and DELETE return a short response body to the caller.
+#[derive(Clone)]
+pub enum HttpWrite {
+    Put(Arc<std::sync::OnceLock<String>>),
+    Post(crossbeam_channel::Sender<Vec<u8>>),
+    Delete(crossbeam_channel::Sender<Vec<u8>>),
+}
+
+impl HttpWrite {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Put(_) => "PUT",
+            Self::Post(_) => "POST",
+            Self::Delete(_) => "DELETE",
+        }
+    }
+}
+
+/// The transport delivers the body before notifying the operator. If the
+/// dataflow is cancelled, its owner can still wait for the response or for
+/// the transport to drop its sender on failure.
+pub type HttpResponseBody = crossbeam_channel::Receiver<Vec<u8>>;
+
+#[derive(Clone)]
 pub struct HttpUploadRequest {
-    /// The response ETag, shared with the transport for this PUT only.
-    pub etag: Arc<std::sync::OnceLock<String>>,
+    pub write: HttpWrite,
     pub remote: Arc<RemoteFile>,
     pub data: Arc<FileBytes>,
+}
+
+impl HttpUploadRequest {
+    /// The store's entity tag on a completed PUT, if provided.
+    pub fn etag(&self) -> Option<&str> {
+        match &self.write {
+            HttpWrite::Put(etag) => etag.get().map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 /// An HTTP operation issued by a dataflow operator. GETs pass through the

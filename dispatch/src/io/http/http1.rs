@@ -6,22 +6,14 @@
 //! lets both backends share one implementation and lets it be unit-tested
 //! without a socket.
 //!
-//! The scope is deliberately exactly what a `Range` GET into a fixed cache slot
-//! needs: parse the response head (status + `Content-Length`) and decode an
-//! identity body straight into the slot. There is no request encoding (the
-//! request is a fixed `Range` GET, formatted in [`super::proto`]), no
-//! chunked/close-delimited framing, and no general method/status handling.
-//!
-//! (An earlier revision generalised this into a full sans-IO core — the typed
-//! `http` model, chunked decoding, request encoding — but nothing on the range
-//! path used it, so it was trimmed back to the live surface. Re-introduce those
-//! pieces alongside the first non-range consumer that needs them.)
+//! Range reads use identity framing. Small control responses can also use
+//! chunked framing, decoded separately from the range-read fast path.
 
 use thiserror::Error;
 
 /// Header slots for one parse. Range/object-store responses are small; this is
 /// generous headroom without an unbounded allocation.
-const MAX_HEADERS: usize = 64;
+pub(super) const MAX_HEADERS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum Http1Error {
@@ -38,6 +30,7 @@ pub enum Http1Error {
 /// A parsed response head.
 #[derive(Debug, Clone, Copy)]
 pub struct ParsedHead<'a> {
+    pub chunked: bool,
     /// Storage version returned by a successful PUT.
     pub etag: Option<&'a str>,
     /// Byte length of the head including the terminating `\r\n\r\n`; the body
@@ -88,7 +81,12 @@ pub fn parse_response_head(buf: &[u8]) -> Result<HeadStatus<'_>, Http1Error> {
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case("etag"))
         .and_then(|header| std::str::from_utf8(header.value).ok());
+    let chunked = resp.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("transfer-encoding")
+            && header.value.eq_ignore_ascii_case(b"chunked")
+    });
     Ok(HeadStatus::Complete(ParsedHead {
+        chunked,
         etag,
         head_len,
         status,
