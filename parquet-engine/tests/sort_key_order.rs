@@ -1,0 +1,918 @@
+//! Read back compacted Parquet pages to check the merge and the values it gathered.
+
+use std::fs::File;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray};
+use arrow_schema::{DataType, Field, Schema};
+use dispatch::io::FileRange;
+use dispatch::{DataFlowDispatcher, Dispatch, Projection};
+use object_storage::DataFile;
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::properties::WriterProperties;
+use parquet_engine::writing::ROW_GROUP_ROWS;
+use parquet_engine::writing::compacting::{SortKeyOrderError, encode_compaction_spec};
+use parquet_engine::{
+    ParquetTable, QueryRowGroupMetadata, RowSelection, TableColumns, load_file_row_groups,
+};
+use tempfile::TempDir;
+
+const OUTPUT_ROW_GROUP_ROWS: usize = 8;
+const ROWS_PER_FETCH: usize = 160 * OUTPUT_ROW_GROUP_ROWS;
+
+/// A pool of four workers shared by this file's tests, so that merges run
+/// on more than one worker.
+fn test_dispatcher() -> &'static DataFlowDispatcher {
+    static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+    DISPATCH
+        .get_or_init(|| Dispatch::spin_up(4, 256, None))
+        .dispatcher()
+}
+
+/// A row group with the columns `key` and `second_key`. Each entry of
+/// `keys` is one row.
+fn row_group(keys: &[(Option<i64>, i64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, true),
+        Field::new("second_key", DataType::Int64, false),
+    ]));
+    let first_keys: ArrayRef = Arc::new(Int64Array::from_iter(keys.iter().map(|key| key.0)));
+    let second_keys: ArrayRef =
+        Arc::new(Int64Array::from_iter_values(keys.iter().map(|key| key.1)));
+    RecordBatch::try_new(schema, vec![first_keys, second_keys]).unwrap()
+}
+
+/// Store the key as a payload too so tests can check the gathered values.
+fn row_group_of_keys(keys: impl IntoIterator<Item = i64>) -> RecordBatch {
+    let keys: Vec<(Option<i64>, i64)> = keys.into_iter().map(|key| (Some(key), key)).collect();
+    row_group(&keys)
+}
+
+/// Write each entry of `files` as one Parquet file with those row groups,
+/// as `properties` says, and open all the files as one table.
+fn write_table_with(
+    files: &[Vec<RecordBatch>],
+    properties: WriterProperties,
+) -> (TempDir, Arc<ParquetTable>) {
+    let directory = TempDir::new().unwrap();
+    let mut paths = Vec::new();
+    for (file, row_groups) in files.iter().enumerate() {
+        let path = directory.path().join(format!("input-{file}.parquet"));
+        let schema = row_groups[0].schema();
+        let properties = Some(properties.clone());
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), schema, properties).unwrap();
+        for row_group in row_groups {
+            writer.write(row_group).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        paths.push(path);
+    }
+    let table = ParquetTable::from_files(test_dispatcher(), &paths, &[]).unwrap();
+    (directory, Arc::new(table))
+}
+
+/// Write each entry of `files` as one Parquet file with those row groups,
+/// and open all the files as one table.
+fn write_table(files: &[Vec<RecordBatch>]) -> (TempDir, Arc<ParquetTable>) {
+    write_table_with(files, WriterProperties::default())
+}
+
+/// Read the nullable key and required payload in output row group order.
+fn ordered_rows(table: &Arc<ParquetTable>, sort_keys: &[&str]) -> (Vec<Option<i64>>, Vec<i64>) {
+    use parquet::data_type::Int64Type;
+    let columns = encode_by(table, sort_keys, None);
+    let mut keys = Vec::new();
+    let mut payload = Vec::new();
+    for ((_, column), leaves) in columns {
+        if column == 0 {
+            let (levels, values) = read_leaf::<Int64Type>(&leaves[0], 1);
+            let mut values = values.into_iter();
+            keys.extend(
+                levels
+                    .into_iter()
+                    .map(|level| (level == 1).then(|| values.next().unwrap())),
+            );
+        } else {
+            payload.extend(read_leaf::<Int64Type>(&leaves[0], 0).1);
+        }
+    }
+    (keys, payload)
+}
+
+#[test]
+fn overlapping_files_keep_values_with_their_keys() {
+    let left = row_group(&[(Some(1), 40), (Some(4), 30)]);
+    let right = row_group(&[(Some(2), 20), (Some(3), 10)]);
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let (keys, values) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, [1, 2, 3, 4].map(Some));
+    assert_eq!(values, [40, 20, 10, 30]);
+}
+
+#[test]
+fn overlap_can_start_in_a_later_row_group() {
+    let (_directory, table) = write_table(&[
+        vec![row_group_of_keys([1, 2]), row_group_of_keys([3, 6])],
+        vec![row_group_of_keys([4, 5])],
+    ]);
+
+    let (keys, values) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, [1, 2, 3, 4, 5, 6].map(Some));
+    assert_eq!(values, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn merges_overlapping_files_across_prefetch_refills() {
+    let even = (0..12)
+        .step_by(2)
+        .map(|key| row_group_of_keys([key]))
+        .collect();
+    let odd = (1..12)
+        .step_by(2)
+        .map(|key| row_group_of_keys([key]))
+        .collect();
+    let (_directory, table) = write_table(&[even, odd]);
+
+    let (keys, _) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, (0..12).map(Some).collect::<Vec<_>>());
+}
+
+#[test]
+fn merges_many_overlapping_files_across_prefetch_refills() {
+    let file_count = 12;
+    let files: Vec<_> = (0..file_count)
+        .map(|key| {
+            (0..3)
+                .map(|group| row_group_of_keys([key + group * file_count]))
+                .collect()
+        })
+        .collect();
+    let (_directory, table) = write_table(&files);
+
+    let (keys, _) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, (0..3 * file_count).map(Some).collect::<Vec<_>>());
+}
+
+#[test]
+fn disjoint_files_follow_key_order() {
+    let (_directory, table) = write_table(&[
+        vec![row_group_of_keys([7, 8]), row_group_of_keys([9])],
+        vec![row_group_of_keys([1, 2]), row_group_of_keys([3])],
+    ]);
+
+    let (keys, _) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, [1, 2, 3, 7, 8, 9].map(Some));
+}
+
+#[test]
+fn null_keys_sort_first() {
+    let (_directory, table) = write_table(&[
+        vec![row_group(&[(None, 0), (Some(5), 0)])],
+        vec![row_group(&[(Some(1), 0), (Some(2), 0)])],
+    ]);
+
+    let (keys, _) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, [None, Some(1), Some(2), Some(5)]);
+}
+
+#[test]
+fn second_key_breaks_ties() {
+    let (_directory, table) = write_table(&[
+        vec![row_group(&[(Some(1), 2), (Some(1), 5), (Some(2), 1)])],
+        vec![row_group(&[(Some(1), 3), (Some(1), 4), (Some(2), 0)])],
+    ]);
+
+    let (keys, second_keys) = ordered_rows(&table, &["key", "second_key"]);
+
+    assert_eq!(keys, [1, 1, 1, 1, 2, 2].map(Some));
+    assert_eq!(second_keys, [2, 3, 4, 5, 0, 1]);
+}
+
+#[test]
+fn equal_keys_preserve_row_positions_within_each_input_group() {
+    let left = row_group(&[(Some(1), 10), (Some(1), 11), (Some(2), 12)]);
+    let right = row_group(&[(Some(1), 20), (Some(1), 21), (Some(2), 22)]);
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let (_, values) = ordered_rows(&table, &["key"]);
+
+    assert!(
+        values
+            .iter()
+            .copied()
+            .filter(|&value| value < 20)
+            .eq(10..13)
+    );
+    assert!(
+        values
+            .iter()
+            .copied()
+            .filter(|&value| value >= 20)
+            .eq(20..23)
+    );
+}
+
+fn interleaved_files(file_count: i64, rows_per_file: i64) -> Vec<Vec<RecordBatch>> {
+    (0..file_count)
+        .map(|file| {
+            let keys: Vec<_> = (0..rows_per_file)
+                .map(|row| row * file_count + file)
+                .collect();
+            keys.chunks(7_000)
+                .map(|chunk| row_group_of_keys(chunk.iter().copied()))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn large_merge_preserves_key_order_across_batches() {
+    let (_directory, table) = write_table(&interleaved_files(7, 30_000));
+    let expected: Vec<_> = (0..210_000).map(Some).collect();
+
+    let (keys, _) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(keys, expected);
+}
+
+fn payload_values(table: &Arc<ParquetTable>) -> Vec<i64> {
+    encoded_columns(table, Some(OUTPUT_ROW_GROUP_ROWS))
+        .into_iter()
+        .filter(|((_, column), _)| *column == 1)
+        .flat_map(|(_, leaves)| read_leaf::<parquet::data_type::Int64Type>(&leaves[0], 0).1)
+        .collect()
+}
+
+#[test]
+fn gathers_across_files_when_the_second_file_contributes_first() {
+    let (_directory, table) = write_table(&[
+        vec![row_group_of_keys([2, 4]), row_group_of_keys([6])],
+        vec![row_group_of_keys([1, 3]), row_group_of_keys([5])],
+    ]);
+
+    let values = payload_values(&table);
+
+    assert_eq!(values, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn gathers_interleaved_inputs_across_the_fetch_boundary() {
+    // Leave room for eight rows from each file before the first fetch ends.
+    let prefix = row_group_of_keys(std::iter::repeat_n(-1, ROWS_PER_FETCH - 16));
+    let first_file = vec![prefix, row_group_of_keys((0..40).step_by(2))];
+    let second_file = vec![row_group_of_keys((1..40).step_by(2))];
+    let (_directory, table) = write_table(&[first_file, second_file]);
+
+    let values = payload_values(&table);
+
+    assert!(values[ROWS_PER_FETCH - 16..].iter().copied().eq(0..40));
+}
+
+/// The first fetch takes four rows of the final input group, ending inside its second page.
+fn table_with_split_last_group(non_key_columns: &[&str]) -> (TempDir, Arc<ParquetTable>) {
+    let group = |range: Range<i64>| {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(range));
+        let columns = std::iter::once("key").chain(non_key_columns.iter().copied());
+        RecordBatch::try_from_iter(columns.map(|name| (name, values.clone()))).unwrap()
+    };
+    let properties = WriterProperties::builder()
+        .set_write_batch_size(1)
+        .set_data_page_row_count_limit(3)
+        .build();
+    let split = ROWS_PER_FETCH as i64 - 4;
+    write_table_with(
+        &[vec![group(0..split), group(split..split + 8)]],
+        properties,
+    )
+}
+
+#[test]
+fn gathers_the_remainder_of_a_split_input_group() {
+    let (_directory, table) = table_with_split_last_group(&["price"]);
+
+    let values = payload_values(&table);
+
+    assert!(values.into_iter().eq(0..ROWS_PER_FETCH as i64 + 4));
+}
+
+fn page_span(pages: &[PageLocation]) -> FileRange {
+    let first = pages.first().unwrap();
+    let last = pages.last().unwrap();
+    let end = last.offset + last.compressed_page_size as i64;
+    FileRange::new(first.offset as usize, (end - first.offset) as usize)
+}
+
+fn last_group_page_locations(directory: &TempDir, leaf_index: usize) -> Vec<PageLocation> {
+    let file = File::open(directory.path().join("input-0.parquet")).unwrap();
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    reader.metadata().offset_index().unwrap().last().unwrap()[leaf_index]
+        .page_locations()
+        .to_vec()
+}
+
+fn requested_spans(table: &ParquetTable, group: usize, rows: Range<u32>) -> Vec<FileRange> {
+    let request = QueryRowGroupMetadata::new(
+        table,
+        group,
+        RowSelection::Range(rows),
+        Arc::new(Projection::columns([1])),
+    );
+    request
+        .projected_leaves()
+        .into_iter()
+        .map(|leaf| request.selected_pages(leaf).unwrap().data_pages)
+        .collect()
+}
+
+#[test]
+fn requests_include_whole_pages_covering_the_range() {
+    let (directory, table) = table_with_split_last_group(&["price"]);
+    let pages = last_group_page_locations(&directory, 1);
+
+    let first = requested_spans(&table, 1, 0..4);
+    let second = requested_spans(&table, 1, 4..8);
+
+    assert_eq!(first, [page_span(&pages[..2])]);
+    assert_eq!(second, [page_span(&pages[1..])]);
+}
+
+#[test]
+fn a_missing_dictionary_fails_the_read() {
+    let (_directory, table) = write_table(&[vec![row_group_of_keys([1, 1, 1])]]);
+    let mut group = table.row_groups()[0].as_ref().clone();
+    group.columns[1].dictionary_page_offset = None;
+    let input = Arc::new(ParquetTable::new(vec![Arc::new(group)]));
+    let scan = encode_compaction_spec(test_dispatcher(), &input, &["key".into()], None).unwrap();
+
+    let result = scan.map_each(|column| Ok(column.column_index)).collect();
+
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("without a dictionary page")
+    );
+}
+
+fn reverse_page_offsets(directory: &TempDir) -> std::path::PathBuf {
+    use parquet_engine::thrift::footer::OffsetIndex;
+    use parquet_engine::thrift::parquet_thrift::{
+        ReadThrift, ThriftCompactOutputProtocol, ThriftSliceInputProtocol, WriteThrift,
+    };
+
+    let path = directory.path().join("input-0.parquet");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap()).unwrap();
+    let column = reader.metadata().row_group(1).column(1);
+    let start = column.offset_index_offset().unwrap() as usize;
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut index =
+        OffsetIndex::read_thrift(&mut ThriftSliceInputProtocol::new(&bytes[start..])).unwrap();
+    let offsets: Vec<_> = index
+        .page_locations
+        .iter()
+        .rev()
+        .map(|page| page.offset)
+        .collect();
+    for (page, offset) in index.page_locations.iter_mut().zip(offsets) {
+        page.offset = offset;
+    }
+    index
+        .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut bytes[start..]))
+        .unwrap();
+    let corrupted = directory.path().join("bad-offsets.parquet");
+    std::fs::write(&corrupted, bytes).unwrap();
+    corrupted
+}
+
+#[test]
+fn rejects_backwards_page_offsets_when_opening_the_file() {
+    let (directory, _) = table_with_split_last_group(&["price"]);
+    let corrupted = reverse_page_offsets(&directory);
+
+    let result = ParquetTable::from_files(test_dispatcher(), &[corrupted], &[]);
+
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("invalid offset index page")
+    );
+}
+
+#[test]
+fn rejects_unknown_sort_columns() {
+    let (_directory, table) = write_table(&[vec![row_group_of_keys([1])]]);
+
+    let result = encode_compaction_spec(test_dispatcher(), &table, &["missing".into()], None);
+
+    assert!(matches!(result, Err(SortKeyOrderError::SortColumn(_))));
+}
+
+#[test]
+fn rejects_invalid_output_row_group_sizes() {
+    let (_directory, table) = write_table(&[vec![row_group_of_keys([1])]]);
+    let sizes = [0, ROW_GROUP_ROWS + 1];
+    let keys = ["key".into()];
+
+    let results =
+        sizes.map(|size| encode_compaction_spec(test_dispatcher(), &table, &keys, Some(size)));
+
+    for (size, result) in sizes.into_iter().zip(results) {
+        assert!(
+            matches!(result, Err(SortKeyOrderError::InvalidOutputRowGroupRows(rows)) if rows == size)
+        );
+    }
+}
+
+#[test]
+fn rejects_deleted_rows() {
+    let (directory, _) = write_table(&[vec![row_group_of_keys([1, 2, 3])]]);
+    let path = directory.path().join("input-0.parquet");
+    let file = DataFile::local(path.clone(), path.metadata().unwrap().len());
+    let mut files =
+        load_file_row_groups(test_dispatcher(), &[file], TableColumns::by_name([])).unwrap();
+    let mut input = files.pop().unwrap();
+    input.mark_deleted_rows([1].into_iter().collect());
+    let table = Arc::new(ParquetTable::new(input.row_groups));
+
+    let outcome = encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None);
+
+    assert!(matches!(outcome, Err(SortKeyOrderError::DeletedRows)));
+}
+
+#[test]
+fn rejects_missing_offset_indexes() {
+    let properties = WriterProperties::builder()
+        .set_offset_index_disabled(true)
+        .build();
+    let (_directory, table) = write_table_with(&[vec![row_group_of_keys([1, 2, 3])]], properties);
+
+    let outcome = encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None);
+
+    assert!(matches!(
+        outcome,
+        Err(SortKeyOrderError::MissingOffsetIndex)
+    ));
+}
+
+fn nested_rows() -> RecordBatch {
+    let keys = row_group_of_keys(0..19);
+    let pair = StructArray::from(keys.clone());
+    RecordBatch::try_from_iter([
+        ("key", keys.column(0).clone()),
+        ("pair", Arc::new(pair) as ArrayRef),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn partial_fetch_requests_both_leaves_of_a_nested_column() {
+    let (directory, table) = write_table(&[vec![nested_rows()]]);
+    let expected =
+        [1, 2].map(|leaf_index| page_span(&last_group_page_locations(&directory, leaf_index)));
+
+    let spans = requested_spans(&table, 0, 0..19);
+
+    assert_eq!(spans, expected);
+}
+
+fn rows_with_seven_non_key_columns() -> RecordBatch {
+    let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..16));
+    let names = [
+        "city", "region", "key", "price", "quantity", "tax", "discount", "total",
+    ];
+    RecordBatch::try_from_iter(names.map(|name| (name, values.clone()))).unwrap()
+}
+
+#[test]
+fn encodes_every_column_without_waiting_for_flushes() {
+    let (_directory, table) = write_table(&[vec![rows_with_seven_non_key_columns()]]);
+    let pipeline =
+        encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None).unwrap();
+
+    let mut columns = pipeline
+        .map_each(|column| Ok(column.column_index))
+        .collect()
+        .unwrap();
+    columns.sort_unstable();
+
+    assert_eq!(columns, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn compaction_reads_key_and_non_key_columns_even_when_cached() {
+    let properties = WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .build();
+    let (_directory, table) = write_table_with(&[vec![row_group_of_keys(0..1000)]], properties);
+    let query = || {
+        parquet_engine::table_input(
+            test_dispatcher(),
+            &table,
+            dispatch::Projection::columns([0, 1]),
+            false,
+        )
+    };
+    query().collect().unwrap();
+    let pipeline =
+        encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None).unwrap();
+
+    let (_, compaction) = pipeline
+        .map_each(|column| Ok(column.column_index))
+        .execute_with_stats()
+        .collect_with_stats()
+        .unwrap();
+    let (_, cached_query) = query().collect_with_stats().unwrap();
+
+    assert!(compaction.disk_requests >= 2);
+    assert_eq!(cached_query.disk_requests, 0);
+}
+
+#[test]
+fn compaction_decodes_successive_non_key_columns_across_files() {
+    let rows = rows_with_seven_non_key_columns();
+    let files = [vec![rows.clone()], vec![rows]];
+    let properties = WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .build();
+    let (_directory, table) = write_table_with(&files, properties);
+    let pipeline =
+        encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None).unwrap();
+
+    let mut completed = pipeline
+        .map_each(|column| Ok(column.column_index))
+        .collect()
+        .unwrap();
+    completed.sort_unstable();
+
+    assert_eq!(completed, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn compaction_decodes_both_leaves_of_a_nested_column() {
+    let (_directory, table) = write_table(&[vec![nested_rows()]]);
+    let pipeline =
+        encode_compaction_spec(test_dispatcher(), &table, &["key".into()], None).unwrap();
+
+    let mut completed = pipeline
+        .map_each(|column| Ok(column.column_index))
+        .collect()
+        .unwrap();
+    completed.sort_unstable();
+
+    assert_eq!(completed, [0, 1]);
+}
+
+#[test]
+fn compaction_completes_each_column_in_both_fetches() {
+    let (_directory, table) = table_with_split_last_group(&["price", "quantity", "tax"]);
+    let groups = (table.total_rows() as usize).div_ceil(OUTPUT_ROW_GROUP_ROWS);
+
+    let columns = encoded_columns(&table, Some(OUTPUT_ROW_GROUP_ROWS));
+
+    for group in 0..groups {
+        assert!((0..4).all(|column| columns.contains_key(&(group, column))));
+    }
+}
+
+#[test]
+fn compaction_finishes_when_every_column_is_a_sort_key() {
+    let (_directory, table) = write_table(&[vec![row_group_of_keys([1, 2, 3])]]);
+    let keys = ["second_key".into(), "key".into()];
+    let pipeline = encode_compaction_spec(test_dispatcher(), &table, &keys, None).unwrap();
+
+    let mut completed = pipeline
+        .map_each(|column| Ok(column.column_index))
+        .collect()
+        .unwrap();
+    completed.sort_unstable();
+
+    assert_eq!(completed, [0, 1]);
+}
+
+/// Encoded page streams for each leaf, addressed by output group and column.
+fn encoded_columns(
+    table: &Arc<ParquetTable>,
+    output_row_group_rows: Option<usize>,
+) -> std::collections::BTreeMap<(usize, usize), Vec<bytes::Bytes>> {
+    encode_by(table, &["key"], output_row_group_rows)
+}
+
+fn encode_by(
+    table: &Arc<ParquetTable>,
+    sort_keys: &[&str],
+    output_row_group_rows: Option<usize>,
+) -> std::collections::BTreeMap<(usize, usize), Vec<bytes::Bytes>> {
+    let names = sort_keys
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    encode_compaction_spec(test_dispatcher(), table, &names, output_row_group_rows)
+        .unwrap()
+        .map_each(|column| {
+            let position = (column.row_group_index, column.column_index);
+            let leaves = column
+                .pages()
+                .map(|pages| bytes::Bytes::from(pages.flatten().copied().collect::<Vec<_>>()))
+                .collect();
+            Ok((position, leaves))
+        })
+        .collect()
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+/// Read the emitted pages independently using parquet-rs.
+fn page_reader<T: parquet::data_type::DataType>(
+    bytes: &bytes::Bytes,
+    max_level: i16,
+) -> (
+    parquet::schema::types::ColumnDescPtr,
+    parquet::file::serialized_reader::SerializedPageReader<bytes::Bytes>,
+) {
+    use parquet::basic::Compression;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::serialized_reader::SerializedPageReader;
+    use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type};
+
+    let primitive = Type::primitive_type_builder("value", T::get_physical_type())
+        .build()
+        .unwrap();
+    let descriptor = Arc::new(ColumnDescriptor::new(
+        Arc::new(primitive),
+        max_level,
+        0,
+        ColumnPath::from("value"),
+    ));
+    let compression = match std::env::var("PIVOT_PAGE_CODEC").as_deref() {
+        Ok("lz4") => Compression::LZ4_RAW,
+        Ok("zstd") => Compression::ZSTD(Default::default()),
+        _ => Compression::SNAPPY,
+    };
+    let metadata = ColumnChunkMetaData::builder(descriptor.clone())
+        .set_total_compressed_size(bytes.len() as i64)
+        .set_compression(compression)
+        .build()
+        .unwrap();
+    let pages = SerializedPageReader::new(Arc::new(bytes.clone()), &metadata, ROW_GROUP_ROWS, None)
+        .unwrap();
+    (descriptor, pages)
+}
+
+fn read_leaf<T: parquet::data_type::DataType>(
+    bytes: &bytes::Bytes,
+    max_level: i16,
+) -> (Vec<i16>, Vec<T::T>) {
+    use parquet::column::reader::ColumnReaderImpl;
+    let (descriptor, pages) = page_reader::<T>(bytes, max_level);
+    let mut reader = ColumnReaderImpl::<T>::new(descriptor, Box::new(pages));
+    let mut levels = Vec::new();
+    let mut values = Vec::new();
+    reader
+        .read_records(ROW_GROUP_ROWS, Some(&mut levels), None, &mut values)
+        .unwrap();
+    (levels, values)
+}
+
+fn labelled_rows(keys: [i64; 2], labels: [Option<&str>; 2]) -> RecordBatch {
+    let keys: ArrayRef = Arc::new(Int64Array::from(keys.to_vec()));
+    let labels: ArrayRef = Arc::new(arrow_array::StringArray::from(labels.to_vec()));
+    let pair = StructArray::from(
+        RecordBatch::try_from_iter([("number", keys.clone()), ("label", labels.clone())]).unwrap(),
+    );
+    RecordBatch::try_from_iter([
+        ("key", keys),
+        ("label", labels),
+        ("pair", Arc::new(pair) as ArrayRef),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn encodes_nullable_strings_and_structs_in_key_order() {
+    use parquet::data_type::{ByteArrayType, Int64Type};
+    let first = labelled_rows([1, 3], [Some("one"), None]);
+    let second = labelled_rows([2, 4], [Some("two"), Some("a longer fourth label")]);
+    let (_directory, table) = write_table(&[vec![second], vec![first]]);
+
+    let columns = encoded_columns(&table, None);
+    let (levels, labels) = read_leaf::<ByteArrayType>(&columns[&(0, 1)][0], 1);
+    let pair = &columns[&(0, 2)];
+
+    assert_eq!(levels, [1, 1, 0, 1]);
+    assert_eq!(
+        labels
+            .iter()
+            .map(|value| value.as_utf8().unwrap())
+            .collect::<Vec<_>>(),
+        ["one", "two", "a longer fourth label"]
+    );
+    assert_eq!(read_leaf::<Int64Type>(&pair[0], 0).1, [1, 2, 3, 4]);
+    assert_eq!(read_leaf::<ByteArrayType>(&pair[1], 1), (levels, labels));
+}
+
+fn alternating_rows(start: i64) -> RecordBatch {
+    let keys = (start..ROW_GROUP_ROWS as i64 + 3).step_by(2);
+    row_group(&keys.map(|key| (Some(key), -key)).collect::<Vec<_>>())
+}
+
+#[test]
+fn encodes_interleaved_files_across_an_output_group_boundary() {
+    let files = [vec![alternating_rows(0)], vec![alternating_rows(1)]];
+    let (_directory, table) = write_table(&files);
+
+    let columns = encoded_columns(&table, None);
+
+    assert_eq!(columns.len(), 4);
+    for ((group, column), leaves) in columns {
+        let start = group * ROW_GROUP_ROWS;
+        let keys = (start as i64..ROW_GROUP_ROWS as i64 + 3).take(ROW_GROUP_ROWS);
+        let expected = keys.map(|key| if column == 0 { key } else { -key });
+        let (_, values) =
+            read_leaf::<parquet::data_type::Int64Type>(&leaves[0], i16::from(column == 0));
+        assert!(values.into_iter().eq(expected));
+    }
+}
+
+#[test]
+fn splits_decoded_columns_across_multiple_output_groups() {
+    use parquet::data_type::Int64Type;
+    let first = row_group(&[(Some(1), 10), (Some(6), 60)]);
+    let second = row_group(&[
+        (Some(2), 20),
+        (Some(3), 30),
+        (Some(4), 40),
+        (Some(5), 50),
+        (Some(7), 70),
+    ]);
+    let (_directory, table) = write_table(&[vec![first], vec![second]]);
+
+    let columns = encoded_columns(&table, Some(2));
+
+    let values = |group| read_leaf::<Int64Type>(&columns[&(group, 1)][0], 0).1;
+    assert_eq!(values(0), [10, 20]);
+    assert_eq!(values(1), [30, 40]);
+    assert_eq!(values(2), [50, 60]);
+    assert_eq!(values(3), [70]);
+}
+
+#[test]
+fn gathers_one_input_group_across_three_fetches() {
+    let rows = row_group_of_keys(0..(2 * ROWS_PER_FETCH + 1) as i64);
+    let (_directory, table) = write_table(&[vec![rows]]);
+
+    let values = payload_values(&table);
+
+    assert!(values.into_iter().eq(0..(2 * ROWS_PER_FETCH + 1) as i64));
+}
+
+#[test]
+fn compaction_completes_three_fetches() {
+    let rows = row_group_of_keys(0..(2 * ROWS_PER_FETCH + 1) as i64);
+    let (_directory, table) = write_table(&[vec![rows]]);
+    let groups = (table.total_rows() as usize).div_ceil(OUTPUT_ROW_GROUP_ROWS);
+
+    let columns = encoded_columns(&table, Some(OUTPUT_ROW_GROUP_ROWS));
+
+    for group in 0..groups {
+        assert!((0..2).all(|column| columns.contains_key(&(group, column))));
+    }
+}
+
+fn rows_with_long_labels(start: i64) -> RecordBatch {
+    let keys = (start..12_000).step_by(2);
+    let labels =
+        arrow_array::StringArray::from_iter_values(keys.clone().map(|key| format!("{key:0100}")));
+    let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(keys));
+    RecordBatch::try_from_iter([("key", numbers), ("label", Arc::new(labels) as ArrayRef)]).unwrap()
+}
+
+#[test]
+fn encoding_resumes_in_merge_order_across_data_pages() {
+    let files = [
+        vec![rows_with_long_labels(0)],
+        vec![rows_with_long_labels(1)],
+    ];
+    let (_directory, table) = write_table(&files);
+
+    let columns = encoded_columns(&table, None);
+    let (_, labels) = read_leaf::<parquet::data_type::ByteArrayType>(&columns[&(0, 1)][0], 0);
+
+    assert_eq!(labels.len(), 12_000);
+    for (key, label) in labels.iter().enumerate() {
+        assert_eq!(label.as_utf8().unwrap(), format!("{key:0100}"));
+    }
+}
+
+fn repeated_labels(start: i64, label: &str) -> RecordBatch {
+    let keys = Int64Array::from_iter_values((start..32).step_by(2));
+    let labels = arrow_array::StringArray::from(vec![label; 16]);
+    RecordBatch::try_from_iter([
+        ("key", Arc::new(keys) as ArrayRef),
+        ("label", Arc::new(labels) as ArrayRef),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn repeated_labels_round_trip_in_merged_order() {
+    let files = [
+        vec![repeated_labels(0, "left")],
+        vec![repeated_labels(1, "right")],
+    ];
+    let (_directory, table) = write_table(&files);
+
+    let columns = encoded_columns(&table, None);
+    let (_, labels) = read_leaf::<parquet::data_type::ByteArrayType>(&columns[&(0, 1)][0], 0);
+
+    let labels: Vec<_> = labels
+        .iter()
+        .map(|label| label.as_utf8().unwrap())
+        .collect();
+    assert_eq!(labels, ["left", "right"].repeat(16));
+}
+
+#[test]
+fn compaction_uses_dictionary_and_delta_pages() {
+    use parquet::basic::Encoding;
+    use parquet::data_type::{ByteArrayType, Int64Type};
+    let files = [
+        vec![repeated_labels(0, "left")],
+        vec![repeated_labels(1, "right")],
+    ];
+    let (_directory, table) = write_table(&files);
+
+    let columns = encoded_columns(&table, None);
+    let (_, mut keys) = page_reader::<Int64Type>(&columns[&(0, 0)][0], 0);
+    let (_, mut labels) = page_reader::<ByteArrayType>(&columns[&(0, 1)][0], 0);
+
+    assert_eq!(
+        keys.next().unwrap().unwrap().encoding(),
+        Encoding::DELTA_BINARY_PACKED
+    );
+    assert!(labels.next().unwrap().unwrap().is_dictionary_page());
+    assert_eq!(
+        labels.next().unwrap().unwrap().encoding(),
+        Encoding::RLE_DICTIONARY
+    );
+}
+
+fn rows_with_mixed_leaves(start: i64, side: &str) -> RecordBatch {
+    let rows = rows_with_long_labels(start);
+    let repeated: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![side; rows.num_rows()]));
+    let pair = RecordBatch::try_from_iter([("side", repeated), ("label", rows.column(1).clone())])
+        .unwrap();
+    let pair: ArrayRef = Arc::new(StructArray::from(pair));
+    RecordBatch::try_from_iter([("key", rows.column(0).clone()), ("pair", pair)]).unwrap()
+}
+
+#[test]
+fn assembles_dictionary_and_multi_page_leaves_in_schema_order() {
+    use parquet::data_type::ByteArrayType;
+    let left = rows_with_mixed_leaves(0, "left");
+    let right = rows_with_mixed_leaves(1, "right");
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let columns = encoded_columns(&table, None);
+    let pair = &columns[&(0, 1)];
+    let (_, sides) = read_leaf::<ByteArrayType>(&pair[0], 0);
+    let (_, labels) = read_leaf::<ByteArrayType>(&pair[1], 0);
+
+    assert_eq!((sides.len(), labels.len()), (12_000, 12_000));
+    for (key, (side, label)) in sides.iter().zip(labels).enumerate() {
+        assert_eq!(side.as_utf8().unwrap(), ["left", "right"][key % 2]);
+        assert_eq!(label.as_utf8().unwrap(), format!("{key:0100}"));
+    }
+}
+
+#[test]
+fn slices_nullable_leaves_at_output_group_boundaries() {
+    use parquet::data_type::ByteArrayType;
+    let left = labelled_rows([1, 3], [None, Some("third")]);
+    let right = labelled_rows([2, 4], [None, Some("fourth")]);
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let columns = encoded_columns(&table, Some(2));
+    let first = read_leaf::<ByteArrayType>(&columns[&(0, 2)][1], 1);
+    let (levels, labels) = read_leaf::<ByteArrayType>(&columns[&(1, 2)][1], 1);
+
+    assert_eq!(first, (vec![0, 0], vec![]));
+    assert_eq!(levels, [1, 1]);
+    assert_eq!(labels[0].as_utf8().unwrap(), "third");
+    assert_eq!(labels[1].as_utf8().unwrap(), "fourth");
+}
