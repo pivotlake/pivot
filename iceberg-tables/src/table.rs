@@ -158,29 +158,6 @@ pub(crate) struct SelectedFiles {
 }
 
 impl Table {
-    /// Load the table `name` at the version `metadata_store` holds current:
-    /// a cold open. `cache_slot` is the cache what is read of the table
-    /// is kept in and the id it is held under there: one id per table, the
-    /// same for every load of it.
-    pub fn load(
-        dispatcher: &DataFlowDispatcher,
-        metadata_store: Arc<dyn MetadataStore>,
-        location: TableLocation,
-        name: &SchemaQualifiedTableName,
-        cache_slot: TableCacheSlot,
-    ) -> Result<Table> {
-        let metadata_file = metadata_store.load_latest(name)?;
-        Self::at(
-            dispatcher,
-            metadata_store,
-            location,
-            name,
-            cache_slot,
-            metadata_file,
-            None,
-        )
-    }
-
     /// The table at the version `metadata_file` holds, its entries kept
     /// at `cache_slot`. The manifest list
     /// is read over the pool when `manifest_list_size` is known, else
@@ -272,13 +249,11 @@ impl Table {
         })
     }
 
-    /// The latest committed version, derived from this one, or `None` when
-    /// this one is still current. A table dropped and created again under
-    /// the name is refused ([`Error::TableRecreated`]) before anything of
-    /// it is read: it is another table, which the latest metadata tells by
-    /// its UUID.
-    pub fn refresh(&self) -> Result<Option<Table>> {
-        let latest = self.metadata_store.load_latest(&self.name)?;
+    /// Fetch the current version, returning `None` if unchanged. Check the
+    /// table UUID before reading the manifest list so a drop and recreate
+    /// returns [`Error::TableRecreated`].
+    pub async fn refresh(self: &Arc<Self>) -> Result<Option<Table>> {
+        let latest = self.metadata_store.load_latest(&self.name).await?;
         if latest.location == self.metadata_file.location {
             return Ok(None);
         }
@@ -287,15 +262,21 @@ impl Table {
                 table: self.name.to_string(),
             });
         }
-        Self::at(
-            &self.dispatcher,
-            Arc::clone(&self.metadata_store),
-            self.location.clone(),
-            &self.name,
-            self.cache_slot.clone(),
-            latest,
-            None,
-        )
+        // Loading the new version reads the manifest list synchronously.
+        let table = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            Self::at(
+                &table.dispatcher,
+                Arc::clone(&table.metadata_store),
+                table.location.clone(),
+                &table.name,
+                table.cache_slot.clone(),
+                latest,
+                None,
+            )
+        })
+        .await
+        .map_err(Error::RefreshTask)?
         .map(Some)
     }
 

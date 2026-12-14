@@ -61,12 +61,12 @@ pub fn build_table_ident(name: &SchemaQualifiedTableName) -> TableIdent {
     TableIdent::new(NamespaceIdent::new(name.schema.clone()), name.table.clone())
 }
 
-/// Where a table's metadata versions are found, read and written: one
-/// table's own directory, or a catalog service that keeps every table's.
+/// The directory or catalog service that keeps a table's metadata versions.
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
-    /// The latest metadata of the table `name` and where it is.
-    fn load_latest(&self, name: &SchemaQualifiedTableName) -> Result<MetadataFile>;
+    /// Fetch the table's current metadata. An unchanged version has the same
+    /// metadata file location, so a refresh can skip reading its manifest list.
+    async fn load_latest(&self, name: &SchemaQualifiedTableName) -> Result<MetadataFile>;
 
     /// Make `commit`, which a transaction built on `base`, the table's
     /// current version as the successor of `base`, and answer that version.

@@ -3,6 +3,7 @@
 //! its handle, committing to it, and seeing or touching an Iceberg table's
 //! metadata the way another process would.
 
+pub use crate::group_commit::test_support::{hold_commit_lock, wait_for_queued_commits};
 pub use object_storage::test_support::*;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use iceberg_tables::iceberg::spec::{
 use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableCacheSlot, TableMetadataCache,
 };
-use iceberg_tables::{MetadataStore, Partition, Table, TableLocation};
+use iceberg_tables::{Partition, Table, TableLocation};
 use object_storage::{FileRef, ObjectPath, ObjectStore, open_store};
 use parquet_engine::{FileStats, ParquetTable};
 use planner::catalog::SchemaQualifiedTableName;
@@ -29,7 +30,7 @@ use crate::iceberg::directory_metadata_store::{
     DirectoryMetadataStore, VERSION_HINT_FILE, metadata_location_version, parse_hint,
     parse_metadata_file_version,
 };
-use crate::table::TableFile;
+use crate::table::{TableFile, WrittenFiles};
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat};
 
@@ -88,25 +89,28 @@ impl PivotlakeDatastore {
     /// The current committed files of the table `name`, refreshed to its
     /// latest version first, so a commit by INSERT or compaction (in this
     /// process or another) is reflected. `None` if no such table exists.
-    pub fn table_files(&self, name: &SchemaQualifiedTableName) -> Result<Option<Vec<FileRef>>> {
-        let Some(mut table) = self.table_handle(name) else {
-            return Ok(None);
-        };
-        let _ = table.refresh();
-        Ok(Some(table.file_refs()?))
-    }
-
-    /// [`table_files`](Self::table_files), each partition's in the order
-    /// maintenance holds a partition's files in
-    /// ([`CatalogTable::file_refs_in_maintenance_order`]).
-    pub fn table_files_in_maintenance_order(
+    pub async fn table_files(
         &self,
         name: &SchemaQualifiedTableName,
     ) -> Result<Option<Vec<FileRef>>> {
         let Some(mut table) = self.table_handle(name) else {
             return Ok(None);
         };
-        let _ = table.refresh();
+        table.refresh().await?;
+        Ok(Some(table.file_refs()?))
+    }
+
+    /// [`table_files`](Self::table_files), each partition's in the order
+    /// maintenance holds a partition's files in
+    /// ([`CatalogTable::file_refs_in_maintenance_order`]).
+    pub async fn table_files_in_maintenance_order(
+        &self,
+        name: &SchemaQualifiedTableName,
+    ) -> Result<Option<Vec<FileRef>>> {
+        let Some(mut table) = self.table_handle(name) else {
+            return Ok(None);
+        };
+        table.refresh().await?;
         Ok(Some(table.file_refs_in_maintenance_order()?))
     }
 }
@@ -204,7 +208,7 @@ impl CatalogTable {
     }
 
     /// Write `bytes` as a new data file and commit it into the table.
-    pub fn append_data_file(
+    pub async fn append_data_file(
         &mut self,
         path: ObjectPath,
         bytes: &[u8],
@@ -224,17 +228,17 @@ impl CatalogTable {
             stats: None,
             sorted_by: Arc::default(),
         };
-        self.commit_entries(&[], &[entry], true)?;
+        self.commit_entries(&[], &[entry], true).await?;
         Ok(())
     }
 
     /// Atomically replace `removed` files with `added` files in one version.
-    pub fn replace_data_files(
+    pub async fn replace_data_files(
         &mut self,
         removed: &[ObjectPath],
         added: &[FileEntry],
     ) -> Result<()> {
-        self.commit_entries(removed, added, false)
+        self.commit_entries(removed, added, false).await
     }
 
     /// Commit bare `entries` whose footers are not yet in hand: read the
@@ -243,20 +247,24 @@ impl CatalogTable {
     /// stats recording those its footer holds. A writer of the datastore
     /// (INSERT, compaction) already holds the footers and commits with
     /// `commit_files`.
-    fn commit_entries(
+    async fn commit_entries(
         &mut self,
         removed: &[ObjectPath],
         added: &[FileEntry],
         data_change: bool,
     ) -> Result<()> {
         let footers = self.fetch_footers(added)?;
-        let added: Vec<TableFile> = added
+        let files = added
             .iter()
             .zip(footers)
             .map(|(entry, footer)| TableFile::new(entry.clone(), footer.row_groups))
             .collect();
+        let added = WrittenFiles {
+            layout: self.table.partition_layout(),
+            files,
+        };
         if removed.is_empty() {
-            return self.commit_files(&[], added, data_change);
+            return self.commit_files(&[], added, data_change).await;
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
         let removed: Vec<RemovedFile<'_>> = removed_partitions
@@ -264,7 +272,7 @@ impl CatalogTable {
             .zip(removed)
             .map(|(partition, path)| RemovedFile { partition, path })
             .collect();
-        self.commit_files(&removed, added, data_change)
+        self.commit_files(&removed, added, data_change).await
     }
 
     /// Read the footers of `entries`, files under this table's location that
@@ -315,11 +323,10 @@ fn open_directory_table_over(
     let name = SchemaQualifiedTableName::in_default_schema(table_directory);
     let location =
         TableLocation::in_datastore_store(&name, store, ObjectPath::new(table_directory))?;
-    let metadata_store: Arc<dyn MetadataStore> =
-        Arc::new(DirectoryMetadataStore::new(location.clone()));
+    let metadata_store = Arc::new(DirectoryMetadataStore::new(location.clone()));
     // The database knows a table it created by the UUID the table's
     // metadata carries.
-    let metadata_file = metadata_store.load_latest(&name)?;
+    let metadata_file = metadata_store.read_latest()?;
     let cache_slot = TableCacheSlot {
         cache: table_metadata_cache,
         table_id: metadata_file.metadata.uuid(),
@@ -340,21 +347,21 @@ fn open_directory_table_over(
 /// another process would: load the table's current version from the store
 /// and commit one version above it. `rows` is recorded as the file's row
 /// count; no column bounds are recorded.
-pub fn commit_external_append(
+pub async fn commit_external_append(
     root_uri: &str,
     table_directory: &str,
     file_name: &str,
     bytes: &[u8],
     rows: i64,
 ) -> Result<u64> {
-    commit_from_outside(root_uri, table_directory, &[], file_name, bytes, rows)
+    commit_from_outside(root_uri, table_directory, &[], file_name, bytes, rows).await
 }
 
 /// Commit, as one version of the Iceberg table at `table_directory`, the
 /// retirement of the live files named `removed` and the addition of `bytes`
 /// as `file_name` holding `rows` rows: what a rewrite of the table's files
 /// (compaction, a delete) commits. Returns the committed version.
-pub fn commit_external_replace(
+pub async fn commit_external_replace(
     root_uri: &str,
     table_directory: &str,
     removed: &[&str],
@@ -362,14 +369,14 @@ pub fn commit_external_replace(
     bytes: &[u8],
     rows: i64,
 ) -> Result<u64> {
-    commit_from_outside(root_uri, table_directory, removed, file_name, bytes, rows)
+    commit_from_outside(root_uri, table_directory, removed, file_name, bytes, rows).await
 }
 
 /// Commit, from outside the datastore, the retirement of the live files
 /// named `removed` and the addition of `bytes` as `file_name` holding
 /// `rows` rows, reloading and retrying when another writer commits first, as
 /// a writer in another process does. Returns the committed version.
-fn commit_from_outside(
+async fn commit_from_outside(
     root_uri: &str,
     table_directory: &str,
     removed: &[&str],
@@ -391,9 +398,9 @@ fn commit_from_outside(
     };
     for _ in 0..COMMIT_RETRIES {
         let removed_partitions = find_partitions_holding(&table, table_directory, &removed_paths)?;
-        let removed_files: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed_partitions
-            .iter()
-            .zip(&removed_paths)
+        let removed_files = removed_partitions
+            .into_iter()
+            .zip(removed_paths.iter().cloned())
             .map(|(partition, path)| iceberg_tables::commit::RemovedFile { partition, path })
             .collect();
         let added = AddedDataFile {
@@ -410,7 +417,7 @@ fn commit_from_outside(
             })),
             sort_order_id: None,
         };
-        let committed = table.commit(&removed_files, vec![added]);
+        let committed = Arc::new(table).commit(removed_files, vec![added]).await;
         match committed {
             Ok(Some(committed)) => {
                 return Ok(metadata_location_version(committed.metadata_location())?);

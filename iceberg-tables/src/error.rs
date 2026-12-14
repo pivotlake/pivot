@@ -11,6 +11,8 @@ pub enum Error {
     /// a version of it.
     #[error("Iceberg catalog: {0}")]
     Catalog(#[source] Box<iceberg::Error>),
+    #[error("Iceberg refresh task failed: {0}")]
+    RefreshTask(#[source] tokio::task::JoinError),
     #[error("metadata json: {0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]

@@ -39,8 +39,11 @@ users:
         let metastore =
             Arc::new(DiskMetastore::open(config, None, DEFAULT_REFRESH_INTERVAL).unwrap());
 
-        start_server_with_metastore(64, move |dispatch| {
-            let datastores = metastore.open_datastores(dispatch.dispatcher()).unwrap();
+        start_server_with_metastore(64, async move |dispatch| {
+            let datastores = metastore
+                .open_datastores(dispatch.dispatcher())
+                .await
+                .unwrap();
             let metastore: Arc<dyn Metastore> = metastore.clone();
             let catalog = Arc::new(
                 PivotCatalog::new(

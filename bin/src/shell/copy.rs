@@ -262,15 +262,13 @@ mod tests {
             .build()
             .unwrap();
         let instance = runtime
-            .block_on(async {
-                ShellInstance::open_with_resources(
-                    &ShellTarget::pivot(directory.to_str().unwrap()),
-                    1,
-                    32,
-                    None,
-                    datastore_pivotlake::DEFAULT_REFRESH_INTERVAL,
-                )
-            })
+            .block_on(ShellInstance::open_with_resources(
+                &ShellTarget::pivot(directory.to_str().unwrap()),
+                1,
+                32,
+                None,
+                datastore_pivotlake::DEFAULT_REFRESH_INTERVAL,
+            ))
             .unwrap();
         let executor = instance.executor();
         let result = runtime.block_on(async {

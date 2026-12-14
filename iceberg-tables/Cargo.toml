@@ -21,9 +21,8 @@ arrow-schema = { workspace = true }
 arrow-cast = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# The spec crate's transaction is async; it is driven to completion on the
-# ambient runtime or on one of this crate's own.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+# Storage calls that block run on the caller's blocking pool.
+tokio = { workspace = true, features = ["rt"] }
 roaring = { workspace = true }
 # A decimal bound stays exact when a table's description renders it as a
 # JSON number.
@@ -61,6 +60,7 @@ hashbrown = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 # Self-dependency to turn on `test-support` for this crate's own integration
 # tests.
 iceberg-tables = { path = ".", features = ["test-support"] }

@@ -46,7 +46,10 @@ fn start_server_from_config(config_yaml: &str) -> u16 {
                 )
                 .unwrap(),
             );
-            let datastores = metastore.open_datastores(dispatch.dispatcher()).unwrap();
+            let datastores = metastore
+                .open_datastores(dispatch.dispatcher())
+                .await
+                .unwrap();
             let default_name = metastore.default_datastore_name().to_string();
             let catalog = Arc::new(
                 PivotCatalog::new(datastores, default_name, metastore.clone())

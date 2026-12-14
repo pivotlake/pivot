@@ -536,8 +536,9 @@ fn trust_metastore() -> Arc<dyn Metastore> {
     #[derive(Debug)]
     struct TrustMetastore;
 
+    #[async_trait::async_trait]
     impl Metastore for TrustMetastore {
-        fn open_datastores(
+        async fn open_datastores(
             &self,
             _dispatcher: &dispatch::DataFlowDispatcher,
         ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {

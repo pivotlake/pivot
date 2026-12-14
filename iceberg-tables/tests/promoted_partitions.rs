@@ -122,7 +122,7 @@ fn write_entry(
 
 /// Make `v` of the fixture's table a `promoted_to` from now on, the way
 /// another tool promotes a column, and load the table at that version.
-fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType) -> Table {
+fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType) -> Arc<Table> {
     let fields = table.metadata().current_schema().as_struct().fields();
     let promoted_fields = fields.iter().map(|field| {
         let promoted_type = IcebergType::Primitive(promoted_to.clone());
@@ -141,21 +141,27 @@ fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType)
 /// A table partitioned by `v` holding `before.parquet` in the partition of
 /// the number `before`, written when `v` was narrow, and `after.parquet`
 /// in that of the number `after`, written once `v` was widened.
-fn write_across_promotion(promotion: &Promotion, before: i32, after: i32) -> (Fixture, Table) {
+async fn write_across_promotion(
+    promotion: &Promotion,
+    before: i32,
+    after: i32,
+) -> (Fixture, Arc<Table>) {
     let columns = [column("v", promotion.narrow_type.clone())];
-    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]);
+    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]).await;
     let narrow = (promotion.build_narrow)(before);
     let stored = (promotion.build_wide)(before);
     let written = append(
         &created,
         vec![write_entry(&fixture, "before", &narrow, &stored)],
-    );
+    )
+    .await;
     let promoted = promote_column(&fixture, &written, &promotion.promoted_to);
     let wide = (promotion.build_wide)(after);
     let table = append(
         &promoted,
         vec![write_entry(&fixture, "after", &wide, &wide)],
-    );
+    )
+    .await;
     (fixture, table)
 }
 
@@ -173,10 +179,10 @@ fn v_equals(promotion: &Promotion, value: ArrayRef) -> Vec<Expression> {
     })]
 }
 
-#[test]
-fn a_value_written_before_and_after_a_promotion_is_one_partition_a_scan_selects_whole() {
+#[tokio::test]
+async fn a_value_written_before_and_after_a_promotion_is_one_partition_a_scan_selects_whole() {
     for promotion in list_promotions() {
-        let (_fixture, table) = write_across_promotion(&promotion, 7, 7);
+        let (_fixture, table) = write_across_promotion(&promotion, 7, 7).await;
 
         let partitions = list_partitions(&table);
         let scanned = selected_sorted(&table, &[]);
@@ -188,10 +194,10 @@ fn a_value_written_before_and_after_a_promotion_is_one_partition_a_scan_selects_
     }
 }
 
-#[test]
-fn different_values_written_before_and_after_a_promotion_are_two_partitions() {
+#[tokio::test]
+async fn different_values_written_before_and_after_a_promotion_are_two_partitions() {
     for promotion in list_promotions() {
-        let (_fixture, table) = write_across_promotion(&promotion, 7, 9);
+        let (_fixture, table) = write_across_promotion(&promotion, 7, 9).await;
 
         let partitions = list_partitions(&table);
         let filtered = selected_sorted(&table, &v_equals(&promotion, (promotion.build_wide)(9)));
@@ -201,31 +207,33 @@ fn different_values_written_before_and_after_a_promotion_are_two_partitions() {
     }
 }
 
-#[test]
-fn a_float_and_the_double_of_the_same_decimal_digits_are_two_partitions() {
+#[tokio::test]
+async fn a_float_and_the_double_of_the_same_decimal_digits_are_two_partitions() {
     let columns = [column("v", Type::Float32)];
-    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]);
+    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]).await;
     let narrow: ArrayRef = Arc::new(Float32Array::from(vec![0.1f32]));
     let stored: ArrayRef = Arc::new(Float64Array::from(vec![f64::from(0.1f32)]));
     let written = append(
         &created,
         vec![write_entry(&fixture, "before", &narrow, &stored)],
-    );
+    )
+    .await;
     let promoted = promote_column(&fixture, &written, &PrimitiveType::Double);
     let wide: ArrayRef = Arc::new(Float64Array::from(vec![0.1f64]));
 
     let table = append(
         &promoted,
         vec![write_entry(&fixture, "after", &wide, &wide)],
-    );
+    )
+    .await;
 
     assert_eq!(list_partitions(&table).len(), 2);
 }
 
-#[test]
-fn a_file_written_before_a_promotion_is_found_with_its_partition_value_in_the_wide_type() {
+#[tokio::test]
+async fn a_file_written_before_a_promotion_is_found_with_its_partition_value_in_the_wide_type() {
     for promotion in list_promotions() {
-        let (_fixture, table) = write_across_promotion(&promotion, 7, 9);
+        let (_fixture, table) = write_across_promotion(&promotion, 7, 9).await;
         let partition = find_partition_holding(&table, "before.parquet");
 
         let found = table
@@ -238,19 +246,20 @@ fn a_file_written_before_a_promotion_is_found_with_its_partition_value_in_the_wi
     }
 }
 
-#[test]
-fn a_commit_replaces_the_file_written_before_a_promotion_in_its_partition() {
+#[tokio::test]
+async fn a_commit_replaces_the_file_written_before_a_promotion_in_its_partition() {
     // The spec crate's rewrite writes the manifest of a file it removes
     // again under the table's current schema, which holds a decimal of
     // fewer digits and neither an `int` under a `long` nor a `float` under
     // a `double`: the widening of a decimal is the one a commit replaces a
     // file across.
     let [_, _, promotion] = list_promotions();
-    let (fixture, table) = write_across_promotion(&promotion, 7, 7);
+    let (fixture, table) = write_across_promotion(&promotion, 7, 7).await;
     let wide = (promotion.build_wide)(7);
     let merged = write_entry(&fixture, "merged", &wide, &wide);
 
     let replaced = commit_replace(&table, &["before.parquet"], vec![merged])
+        .await
         .unwrap()
         .unwrap();
 
@@ -262,13 +271,13 @@ fn a_commit_replaces_the_file_written_before_a_promotion_in_its_partition() {
     );
 }
 
-#[test]
-fn the_partition_of_a_manifest_written_before_a_promotion_is_listed_with_no_manifest_read() {
+#[tokio::test]
+async fn the_partition_of_a_manifest_written_before_a_promotion_is_listed_with_no_manifest_read() {
     // A manifest-list entry names no partition of a float or a double,
     // whose NaNs its bounds leave out.
     let [integer, _, decimal] = list_promotions();
     for promotion in [integer, decimal] {
-        let (fixture, table) = write_across_promotion(&promotion, 7, 7);
+        let (fixture, table) = write_across_promotion(&promotion, 7, 7).await;
         fixture.delete_data_manifests(&table);
 
         let partitions = list_partitions(&table);
@@ -277,10 +286,10 @@ fn the_partition_of_a_manifest_written_before_a_promotion_is_listed_with_no_mani
     }
 }
 
-#[test]
-fn a_description_names_the_partition_of_files_written_before_and_after_a_promotion_alike() {
+#[tokio::test]
+async fn a_description_names_the_partition_of_files_written_before_and_after_a_promotion_alike() {
     let [promotion, _, _] = list_promotions();
-    let (_fixture, table) = write_across_promotion(&promotion, 7, 7);
+    let (_fixture, table) = write_across_promotion(&promotion, 7, 7).await;
 
     let description = describe(&table);
 

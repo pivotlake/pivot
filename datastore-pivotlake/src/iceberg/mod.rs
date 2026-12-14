@@ -53,8 +53,8 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -119,6 +119,7 @@ fn check_partition_by(
     }
 }
 
+#[async_trait::async_trait]
 impl TableFactory for IcebergTableFactory {
     /// Write the table's first metadata version, holding the adopted files as
     /// its first snapshot when there are any. A partition term Iceberg
@@ -127,7 +128,7 @@ impl TableFactory for IcebergTableFactory {
     /// partition, which its statistics prove of the partition columns; an
     /// Iceberg tuple has no "unknown" value, so one that does not is
     /// refused.
-    fn create_table(
+    async fn create_table(
         &self,
         directory: &ObjectPath,
         name: &SchemaQualifiedTableName,
@@ -157,8 +158,9 @@ impl TableFactory for IcebergTableFactory {
                 sort_by: &sort_by,
                 adopted: entries,
             },
-        )?;
-        Ok(Arc::new(IcebergTable::new(name.clone(), table)))
+        )
+        .await?;
+        Ok(Arc::new(IcebergTable::new(table)))
     }
 
     /// Find the table's current metadata version and read it and its
@@ -173,14 +175,18 @@ impl TableFactory for IcebergTableFactory {
     ) -> crate::Result<Arc<dyn Table>> {
         let location =
             TableLocation::in_datastore_store(name, self.store.clone(), directory.clone())?;
-        let table = iceberg_tables::Table::load(
+        let store = Arc::new(DirectoryMetadataStore::new(location.clone()));
+        let metadata = store.read_latest()?;
+        let table = iceberg_tables::Table::at(
             &self.dispatcher,
-            Arc::new(DirectoryMetadataStore::new(location.clone())),
+            store,
             location,
             name,
             self.locate_cache_slot(id),
+            metadata,
+            None,
         )?;
-        Ok(Arc::new(IcebergTable::new(name.clone(), table)))
+        Ok(Arc::new(IcebergTable::new(table)))
     }
 
     /// The parts of manifests and the footers the table metadata cache
@@ -221,15 +227,15 @@ fn adopted_entry(file: &TableFile, partition_by: &[String]) -> Result<AddedDataF
 
 /// One Iceberg table at one metadata version, as the format seam sees it.
 struct IcebergTable {
-    /// The qualified name the table is indexed under, for messages.
-    name: SchemaQualifiedTableName,
-    table: iceberg_tables::Table,
+    table: Arc<iceberg_tables::Table>,
 }
 
 impl IcebergTable {
     /// The table at the version `table` is at.
-    fn new(name: SchemaQualifiedTableName, table: iceberg_tables::Table) -> Self {
-        Self { name, table }
+    fn new(table: iceberg_tables::Table) -> Self {
+        Self {
+            table: Arc::new(table),
+        }
     }
 
     /// The entry a commit records for `file`, which a writer just uploaded:
@@ -247,11 +253,6 @@ impl IcebergTable {
                     .find_sort_order_id_of_rows_sorted_by(&file.entry.sorted_by),
             ),
         }
-    }
-
-    /// This table at the version `next`, which was derived from this one.
-    fn advanced_to(&self, next: iceberg_tables::Table) -> Self {
-        Self::new(self.name.clone(), next)
     }
 }
 
@@ -320,6 +321,7 @@ fn is_under_table_directory(path: &ObjectPath) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
+#[async_trait::async_trait]
 impl Table for IcebergTable {
     /// The number of the metadata file this version was loaded from.
     fn version(&self) -> u64 {
@@ -336,6 +338,10 @@ impl Table for IcebergTable {
     /// computed from a row by the field's transform.
     fn plan_partition_keys(&self) -> crate::Result<PartitionKeys> {
         Ok(self.table.plan_partition_keys()?)
+    }
+
+    fn partition_layout(&self) -> PartitionLayout {
+        PartitionLayout::IcebergSpec(self.table.metadata().default_partition_spec_id())
     }
 
     fn sort_by(&self) -> &[String] {
@@ -398,7 +404,7 @@ impl Table for IcebergTable {
             .collect();
         for (spec_id, partition_count) in left_out_per_spec {
             warn!(
-                table = %self.name,
+                table = %self.table.name(),
                 partition_spec_id = spec_id,
                 default_partition_spec_id = default_spec_id,
                 partitions = partition_count,
@@ -491,16 +497,16 @@ impl Table for IcebergTable {
 
     /// One short listing from the version held; of a newer version, its
     /// metadata file and its manifest list are read.
-    fn refresh(&self) -> crate::Result<Option<Arc<dyn Table>>> {
-        let Some(next) = self.table.refresh()? else {
+    async fn refresh(self: Arc<Self>) -> crate::Result<Option<Arc<dyn Table>>> {
+        let Some(next) = self.table.refresh().await? else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(self.advanced_to(next))))
+        Ok(Some(Arc::new(Self::new(next))))
     }
 
     /// The manifests the commit wrote are new to whoever keeps the table's
     /// files, who loads them through their parts.
-    fn commit(
+    async fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: &[TableFile],
@@ -512,17 +518,17 @@ impl Table for IcebergTable {
             .iter()
             .map(|file| self.build_uncommitted_entry(file))
             .collect();
-        let removed: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed
+        let removed = removed
             .iter()
             .map(|file| {
                 let IcebergPartition(partition) = file.partition.read_as();
                 iceberg_tables::commit::RemovedFile {
-                    partition,
-                    path: file.path,
+                    partition: Arc::clone(partition),
+                    path: file.path.clone(),
                 }
             })
             .collect();
-        let committed = self.table.commit(&removed, added_entries);
+        let committed = self.table.commit(removed, added_entries).await;
         let next = match committed {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(CommitOutcome::OutOfDate),
@@ -531,7 +537,7 @@ impl Table for IcebergTable {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(CommitOutcome::Committed(Arc::new(self.advanced_to(next))))
+        Ok(CommitOutcome::Committed(Arc::new(Self::new(next))))
     }
 
     /// The table's own retention property, or the default.
@@ -550,25 +556,24 @@ impl Table for IcebergTable {
     /// has a branch or a tag besides `main`, or a snapshot that is not an
     /// ancestor of the current one) is refused before anything is
     /// committed.
-    fn expire_snapshots(&self, now_ms: u64) -> crate::Result<Option<SnapshotExpiry>> {
+    async fn expire_snapshots(&self, now_ms: u64) -> crate::Result<Option<SnapshotExpiry>> {
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let mut refreshed: Option<IcebergTable> = None;
+        let mut table = Arc::clone(&self.table);
         for _ in 0..COMMIT_RETRIES {
-            let table: &IcebergTable = refreshed.as_ref().unwrap_or(self);
-            match table.table.expire_snapshots(now_ms)? {
+            match table.expire_snapshots(now_ms).await? {
                 ExpiryOutcome::NothingExpired => return Ok(None),
                 ExpiryOutcome::Expired(expiry) => {
                     return Ok(Some(SnapshotExpiry {
-                        table: Arc::new(table.advanced_to(expiry.table)),
+                        table: Arc::new(Self::new(expiry.table)),
                         expired: expiry.expired,
                     }));
                 }
                 ExpiryOutcome::OutOfDate => {}
             }
-            let Some(next) = table.table.refresh()? else {
+            let Some(next) = table.refresh().await? else {
                 return Ok(None);
             };
-            refreshed = Some(table.advanced_to(next));
+            table = Arc::new(next);
         }
         Ok(None)
     }
@@ -589,7 +594,7 @@ impl Table for IcebergTable {
             Ok(objects) => objects,
             Err(error) => {
                 warn!(
-                    table = %self.name,
+                    table = %self.table.name(),
                     error = %error,
                     "finding the objects of an expiry failed; they are left in place"
                 );
@@ -607,7 +612,7 @@ impl Table for IcebergTable {
         let forgotten = forgotten.and_then(|()| self.table.forget_manifests(&own_objects));
         if let Err(error) = forgotten {
             warn!(
-                table = %self.name,
+                table = %self.table.name(),
                 error = %error,
                 "dropping what the cache holds of an expiry's objects failed; they are left in place"
             );
@@ -618,12 +623,12 @@ impl Table for IcebergTable {
             match storage.delete_data_file(path) {
                 Ok(()) => deleted += 1,
                 Err(error) => {
-                    warn!(table = %self.name, object = %path, error = %error, "deleting an expired object failed; it is left in place");
+                    warn!(table = %self.table.name(), object = %path, error = %error, "deleting an expired object failed; it is left in place");
                 }
             }
         }
         info!(
-            table = %self.name,
+            table = %self.table.name(),
             snapshots = expired.snapshot_count(),
             objects = deleted,
             "expired snapshots and deleted what they left unused"
@@ -662,7 +667,7 @@ impl Table for IcebergTable {
         }
         if deleted > 0 {
             info!(
-                table = %self.name,
+                table = %self.table.name(),
                 metadata_files = deleted,
                 "deleted the previous metadata files past the retention window"
             );

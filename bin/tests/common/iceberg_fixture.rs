@@ -36,7 +36,7 @@ pub fn start_fixture(suite: &str) -> Option<Fixture> {
         .expect("the harness endpoint names its port");
     let image = GenericImage::new("apache/iceberg-rest-fixture", "1.9.1")
         .with_exposed_port(ContainerPort::Tcp(8181))
-        .with_wait_for(WaitFor::message_on_stdout("Started"))
+        .with_wait_for(WaitFor::message_on_stderr("Started Server@"))
         .with_env_var("CATALOG_WAREHOUSE", WAREHOUSE)
         .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
         .with_env_var(

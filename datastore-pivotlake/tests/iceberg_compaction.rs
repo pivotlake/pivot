@@ -321,7 +321,7 @@ fn record_with_cut_url_bounds(db: &Database, name: &str, column: &str) {
         .datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema(name))
         .unwrap();
-    table.refresh().unwrap();
+    db.runtime.block_on(table.refresh()).unwrap();
     let live = table.live_entries().unwrap();
     let table_path = db.table_path(name);
     let cut: Vec<FileEntry> = live
@@ -351,8 +351,12 @@ fn record_with_cut_url_bounds(db: &Database, name: &str, column: &str) {
         })
         .collect();
     let removed: Vec<ObjectPath> = live.into_iter().map(|entry| entry.file.path).collect();
-    table.replace_data_files(&removed, &cut).unwrap();
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(table.replace_data_files(&removed, &cut))
+        .unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
 }
 
 #[test]

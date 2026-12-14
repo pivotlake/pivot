@@ -100,6 +100,7 @@ pub(crate) struct PendingInsert {
     pub uploaded_files: UploadedFiles,
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingInsert {
     /// Commit the files as one append snapshot and publish the table at the
     /// committed version into the datastore's index, so the next query sees the
@@ -108,12 +109,12 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
     /// commit whose outcome is unknown may have succeeded, so its files stay.
     /// Once the commit has succeeded so has the statement: a version
     /// that cannot be entered now is seen at the next refresh.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
         let uploads = self.uploaded_files.take();
         if uploads.is_empty() {
             return Ok(());
         }
-        match self.commit_append(&uploads) {
+        match self.commit_append(&uploads).await {
             Ok(committed) => {
                 datastore.publish_entry(self.table.name(), TableEntry::of_version(&committed))
             }
@@ -126,7 +127,11 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
             }
             Err(error) => {
                 if !error.may_have_committed() {
-                    uploads.iter().for_each(UploadedFile::delete);
+                    tokio::task::spawn_blocking(move || {
+                        uploads.iter().for_each(UploadedFile::delete)
+                    })
+                    .await
+                    .expect("deleting uncommitted files panicked");
                 }
                 return Err(error.into());
             }
@@ -157,14 +162,14 @@ impl PendingInsert {
     /// it before anything of it is read: its files are elsewhere, and the
     /// INSERT's are not its own. A current schema Pivot cannot read refuses
     /// that refresh too.
-    fn commit_append(&self, files: &[UploadedFile]) -> Result<Table> {
+    async fn commit_append(&self, files: &[UploadedFile]) -> Result<Table> {
         let mut held = Arc::clone(&self.table);
         for _ in 0..COMMIT_RETRIES {
             let entries = self.build_entries(&held, files)?;
-            if let Some(committed) = held.commit(&[], entries)? {
+            if let Some(committed) = held.commit(Vec::new(), entries).await? {
                 return Ok(committed);
             }
-            if let Some(latest) = held.refresh()? {
+            if let Some(latest) = held.refresh().await? {
                 held = Arc::new(latest);
             }
         }

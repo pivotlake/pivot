@@ -51,15 +51,15 @@ fn columns_become_optional_fields_numbered_in_order() {
     assert_eq!(schema.highest_field_id(), 3);
 }
 
-#[test]
-fn a_created_table_declares_a_variant_column_as_one_variant_field() {
+#[tokio::test]
+async fn a_created_table_declares_a_variant_column_as_one_variant_field() {
     let columns = [
         column("tiny", Type::Int8),
         column("doc", Type::Variant),
         column("day", Type::Date),
     ];
 
-    let (_fixture, created) = create_table_of(&columns, &[], &[]);
+    let (_fixture, created) = create_table_of(&columns, &[], &[]).await;
 
     let metadata = serde_json::to_value(created.metadata()).unwrap();
     assert_eq!(
@@ -83,8 +83,8 @@ fn types_without_an_iceberg_form_are_refused_naming_the_column() {
     );
 }
 
-#[test]
-fn logical_types_round_trip_through_the_property() {
+#[tokio::test]
+async fn logical_types_round_trip_through_the_property() {
     let columns = [
         column("tiny", Type::Int8),
         column("plain", Type::Int64),
@@ -93,7 +93,7 @@ fn logical_types_round_trip_through_the_property() {
     let schema = build_schema(&columns).unwrap();
 
     let property = logical_types_property(&schema, &columns).unwrap();
-    let (fixture, created) = create_table_of(&columns, &[], &[]);
+    let (fixture, created) = create_table_of(&columns, &[], &[]).await;
     let loaded = load(&fixture);
 
     assert_eq!(property, r#"{"1":"Int8"}"#);
@@ -156,15 +156,15 @@ fn partition_terms_become_fields_with_their_transform_and_conventional_name() {
     );
 }
 
-#[test]
-fn a_loaded_table_spells_its_partition_fields_as_the_terms_that_made_them() {
+#[tokio::test]
+async fn a_loaded_table_spells_its_partition_fields_as_the_terms_that_made_them() {
     let columns = [
         column("id", Type::Int64),
         column("ts", Type::Timestamp),
         column("region", Type::Utf8),
     ];
     let terms = ["day(ts)", "bucket(8, id)", "region"].map(String::from);
-    let (fixture, _created) = create_table_of(&columns, &terms, &[]);
+    let (fixture, _created) = create_table_of(&columns, &terms, &[]).await;
 
     let loaded = load(&fixture);
     let keys = loaded.plan_partition_keys().unwrap();
@@ -174,8 +174,8 @@ fn a_loaded_table_spells_its_partition_fields_as_the_terms_that_made_them() {
     assert_eq!(keys.list_derived_keys(), ["ts_day", "id_bucket"]);
 }
 
-#[test]
-fn the_plural_time_transforms_are_the_singular_ones_and_are_shown_singular() {
+#[tokio::test]
+async fn the_plural_time_transforms_are_the_singular_ones_and_are_shown_singular() {
     let columns = [
         column("a", Type::Timestamp),
         column("b", Type::Date),
@@ -183,7 +183,7 @@ fn the_plural_time_transforms_are_the_singular_ones_and_are_shown_singular() {
         column("d", Type::Timestamp),
     ];
     let terms = ["years(a)", "months(b)", "DAYS(c)", "hours(d)"].map(String::from);
-    let (fixture, _created) = create_table_of(&columns, &terms, &[]);
+    let (fixture, _created) = create_table_of(&columns, &terms, &[]).await;
 
     let loaded = load(&fixture);
 

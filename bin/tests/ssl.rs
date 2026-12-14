@@ -45,7 +45,7 @@ fn server() -> &'static (u16, Vec<u8>) {
         std::fs::write(&config.key, issued.key_pair.serialize_pem()).unwrap();
         let acceptor = bin::server::tls::build_acceptor(&config).unwrap();
 
-        let port = start_server_with_tls(32, Some(acceptor), |dispatch| {
+        let port = start_server_with_tls(32, Some(acceptor), async |dispatch| {
             let data_dir = TempDir::new().unwrap();
             let datastore: Arc<dyn Datastore> =
                 PivotlakeDatastore::open(&data_dir.path().to_string_lossy(), dispatch.dispatcher())

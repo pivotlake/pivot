@@ -443,7 +443,9 @@ impl Harness {
     /// would, and publish the version that wrote.
     fn commit(&self, removed: &[ObjectPath], added: &[FileEntry]) {
         let mut table = self.find_table();
-        table.replace_data_files(removed, added).unwrap();
+        self.runtime
+            .block_on(table.replace_data_files(removed, added))
+            .unwrap();
         self.datastore.publish_table(table);
     }
 

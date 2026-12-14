@@ -728,13 +728,13 @@ impl Harness {
             properties,
             ..IcebergCatalogConfig::default()
         };
-        IcebergDatastore::open(
+        self.block_on(IcebergDatastore::open(
             &config,
             store_factory,
             self.dispatcher(),
             REFRESH_INTERVAL,
             TableMetadataCache::new(DEFAULT_TABLE_METADATA_CACHE_BYTES),
-        )
+        ))
         .expect("open the iceberg datastore")
     }
 
@@ -1061,8 +1061,9 @@ impl ExternalStoreFactory for NoStoreFactory {
 #[derive(Debug)]
 struct TrustMetastore;
 
+#[async_trait::async_trait]
 impl Metastore for TrustMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         _dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -5607,7 +5608,7 @@ fn a_query_after_a_refresh_of_an_unchanged_table_reads_no_manifest() {
 
     let first = harness.query(&catalog, &mut planner, sql);
     let first_reads = reads.take();
-    datastore.refresh().unwrap();
+    harness.block_on(datastore.refresh()).unwrap();
     let second = harness.query(&catalog, &mut planner, sql);
     let second_reads = reads.take();
 
@@ -5670,7 +5671,7 @@ fn a_table_created_again_under_its_name_is_read_from_its_own_manifests() {
     harness.drop_table(&namespace, "orders");
     harness.create_table(&namespace, "orders", orders_schema());
     harness.append(&namespace, "orders", orders(&[7], &["new"], &[7.0]));
-    datastore.refresh().unwrap();
+    harness.block_on(datastore.refresh()).unwrap();
     reads.take();
 
     let remade = harness.query(&catalog, &mut planner, sql);

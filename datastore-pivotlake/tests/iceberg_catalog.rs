@@ -385,9 +385,20 @@ fn a_refresh_sees_a_version_committed_from_outside() {
     let bytes = std::fs::read(db.table_path("events").join(&written[0])).unwrap();
     let directory = db.table_directory("events");
 
-    let version =
-        commit_external_append(&db.root_uri(), &directory, "external.parquet", &bytes, 1).unwrap();
-    let changed = db.datastore.refresh_from_store().unwrap();
+    let version = db
+        .runtime
+        .block_on(commit_external_append(
+            &db.root_uri(),
+            &directory,
+            "external.parquet",
+            &bytes,
+            1,
+        ))
+        .unwrap();
+    let changed = db
+        .runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     let count = db.execute("SELECT count(*) FROM events");
 
     assert_eq!(version, 3);

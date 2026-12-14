@@ -14,15 +14,13 @@ fn set_and_reset_hand_back_the_variable_name_and_value() {
         .build()
         .unwrap();
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot(directory.path().to_str().unwrap()),
-                1,
-                32,
-                None,
-                DEFAULT_REFRESH_INTERVAL,
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot(directory.path().to_str().unwrap()),
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
 
     let (set, reset) = runtime.block_on(async {

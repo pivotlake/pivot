@@ -10,8 +10,8 @@ fn bytes(count: u64) -> Option<MemoryBudget> {
     Some(MemoryBudget::Bytes(ByteSize::from_bytes(count)))
 }
 
-#[test]
-fn shell_limits_require_at_least_one_worker() {
+#[tokio::test]
+async fn shell_limits_require_at_least_one_worker() {
     let result = ShellInstance::open_with_limits(
         &ShellTarget::pivot("unused"),
         ShellLimits {
@@ -19,7 +19,8 @@ fn shell_limits_require_at_least_one_worker() {
             workers: Some(0),
             spill_directory: None,
         },
-    );
+    )
+    .await;
     let error = match result {
         Ok(_) => panic!("shell accepted zero workers"),
         Err(error) => error,
@@ -32,8 +33,8 @@ fn shell_limits_require_at_least_one_worker() {
     );
 }
 
-#[test]
-fn shell_limits_require_at_least_one_memory_slot() {
+#[tokio::test]
+async fn shell_limits_require_at_least_one_memory_slot() {
     let result = ShellInstance::open_with_limits(
         &ShellTarget::pivot("unused"),
         ShellLimits {
@@ -41,7 +42,8 @@ fn shell_limits_require_at_least_one_memory_slot() {
             workers: Some(1),
             spill_directory: None,
         },
-    );
+    )
+    .await;
     let error = match result {
         Ok(_) => panic!("shell accepted less than one pool slot"),
         Err(error) => error,
@@ -50,8 +52,8 @@ fn shell_limits_require_at_least_one_memory_slot() {
     assert!(error.to_string().contains("must be at least 2 MiB"));
 }
 
-#[test]
-fn shell_limits_reject_a_pool_larger_than_available_memory() {
+#[tokio::test]
+async fn shell_limits_reject_a_pool_larger_than_available_memory() {
     let result = ShellInstance::open_with_limits(
         &ShellTarget::pivot("unused"),
         ShellLimits {
@@ -59,7 +61,8 @@ fn shell_limits_reject_a_pool_larger_than_available_memory() {
             workers: Some(1),
             spill_directory: None,
         },
-    );
+    )
+    .await;
     let error = match result {
         Ok(_) => panic!("shell accepted a pool larger than available memory"),
         Err(error) => error,
@@ -80,16 +83,14 @@ fn a_table_can_be_created_in_a_relative_datastore_path() {
     let path = parent.path().join("data");
     let location = path.strip_prefix(&current_dir).unwrap().to_str().unwrap();
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_limits(
-                &ShellTarget::pivot(location),
-                ShellLimits {
-                    memory: bytes((BUFFER_SIZE * 32) as u64),
-                    workers: Some(1),
-                    spill_directory: None,
-                },
-            )
-        })
+        .block_on(ShellInstance::open_with_limits(
+            &ShellTarget::pivot(location),
+            ShellLimits {
+                memory: bytes((BUFFER_SIZE * 32) as u64),
+                workers: Some(1),
+                spill_directory: None,
+            },
+        ))
         .unwrap();
 
     let create = runtime.block_on(instance.executor().execute(
@@ -114,15 +115,13 @@ fn a_datastore_is_created_at_the_requested_path_and_persists() {
     let path = parent.path().join("data");
     let location = path.to_str().unwrap();
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot(location),
-                1,
-                32,
-                None,
-                DEFAULT_REFRESH_INTERVAL,
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot(location),
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
     let executor = instance.executor();
 
@@ -175,13 +174,13 @@ fn a_datastore_is_created_at_the_requested_path_and_persists() {
     assert_eq!((ids.value(0), names.value(0)), (1, "alice"));
     assert_eq!((ids.value(1), names.value(1)), (2, "bob"));
 
-    let error = match ShellInstance::open_with_resources(
+    let error = match runtime.block_on(ShellInstance::open_with_resources(
         &ShellTarget::pivot(location),
         1,
         32,
         None,
         DEFAULT_REFRESH_INTERVAL,
-    ) {
+    )) {
         Ok(_) => panic!("a second instance opened the locked datastore"),
         Err(error) => error,
     };
@@ -194,15 +193,13 @@ fn a_datastore_is_created_at_the_requested_path_and_persists() {
     assert!(path.join(".pivot.lock").is_file());
 
     let reopened = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot(location),
-                1,
-                32,
-                None,
-                DEFAULT_REFRESH_INTERVAL,
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot(location),
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
     let select = runtime.block_on(reopened.executor().execute(
         "SELECT id, name FROM people ORDER BY id".to_string(),
@@ -263,6 +260,7 @@ fn an_instance_opens_and_shuts_down_on_a_current_thread_runtime() {
             None,
             DEFAULT_REFRESH_INTERVAL,
         )
+        .await
         .unwrap();
         let created = instance
             .executor()

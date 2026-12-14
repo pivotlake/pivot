@@ -18,10 +18,11 @@ use planner::catalog::{Error as CatalogError, Result as CatalogResult};
 
 /// One durable effect a statement staged on its transaction against a
 /// datastore of type `D`.
+#[async_trait::async_trait]
 pub trait CommitAction<D>: Send {
-    /// Make the effect durable and visible. Blocking I/O: the commit runs
-    /// every action on the blocking pool.
-    fn apply(self: Box<Self>, datastore: &D) -> CatalogResult<()>;
+    /// Make the effect durable and visible. Offload synchronous I/O so
+    /// waiting for a commit never ties up a runtime worker.
+    async fn apply(self: Box<Self>, datastore: Arc<D>) -> CatalogResult<()>;
 
     /// Undo what the action put outside the catalog before its commit: a
     /// rolled-back or never-committed INSERT removes the files it uploaded.
@@ -63,7 +64,7 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
         Arc::clone(&self.actions)
     }
 
-    /// Apply every staged action in order on the blocking pool. A read-only
+    /// Apply every staged action in order in an independent task. A read-only
     /// transaction staged nothing and finishes inline. A failure stops the
     /// commit, keeps the effects applied before it, and discards the actions
     /// after it.
@@ -79,12 +80,20 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
         }
         let datastore = Arc::clone(&self.datastore);
         let actions = drain_injector(&self.actions);
-        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+        // Dropping a client's future detaches this task. A commit may
+        // already own other writers' files and must finish for them too.
+        tokio::spawn(async move {
             let mut actions = actions.into_iter();
             while let Some(action) = actions.next() {
-                if let Err(error) = action.apply(&datastore) {
-                    for unapplied in actions {
-                        unapplied.discard();
+                if let Err(error) = action.apply(Arc::clone(&datastore)).await {
+                    if actions.len() > 0 {
+                        tokio::task::spawn_blocking(move || {
+                            for unapplied in actions {
+                                unapplied.discard();
+                            }
+                        })
+                        .await
+                        .expect("discarding remaining actions panicked");
                     }
                     return Err(error);
                 }
@@ -92,7 +101,7 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
             Ok(())
         })
         .await
-        .map_err(|error| CatalogError::Other(format!("commit thread panicked: {error}").into()))?
+        .map_err(|error| CatalogError::Other(format!("commit task panicked: {error}").into()))?
     }
 
     /// Discard every staged action, removing what it already wrote. Blocking
@@ -165,8 +174,9 @@ mod tests {
         journal: Arc<Journal>,
     }
 
+    #[async_trait::async_trait]
     impl CommitAction<Journal> for Step {
-        fn apply(self: Box<Self>, journal: &Journal) -> CatalogResult<()> {
+        async fn apply(self: Box<Self>, journal: Arc<Journal>) -> CatalogResult<()> {
             if self.fails {
                 return Err(CatalogError::Other(format!("{} failed", self.name).into()));
             }
@@ -200,22 +210,15 @@ mod tests {
         }));
     }
 
-    fn commit(staged: &StagedCommit<Journal>) -> CatalogResult<()> {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(staged.commit())
-    }
-
-    #[test]
-    fn a_failing_action_keeps_the_ones_before_it_and_discards_the_ones_after() {
+    #[tokio::test]
+    async fn a_failing_action_keeps_the_ones_before_it_and_discards_the_ones_after() {
         let journal = Arc::new(Journal::default());
         let staged = StagedCommit::new(journal.clone());
         stage(&staged, &journal, "first", false);
         stage(&staged, &journal, "second", true);
         stage(&staged, &journal, "third", false);
 
-        let outcome = commit(&staged);
+        let outcome = staged.commit().await;
 
         assert!(outcome.unwrap_err().to_string().contains("second failed"));
         assert_eq!(journal.entries(), ["applied first", "discarded third"]);
@@ -232,12 +235,12 @@ mod tests {
         assert_eq!(journal.entries(), ["discarded unresolved"]);
     }
 
-    #[test]
-    fn a_second_commit_is_refused() {
+    #[tokio::test]
+    async fn a_second_commit_is_refused() {
         let staged = StagedCommit::new(Arc::new(Journal::default()));
-        commit(&staged).unwrap();
+        staged.commit().await.unwrap();
 
-        let outcome = commit(&staged);
+        let outcome = staged.commit().await;
 
         assert!(
             outcome

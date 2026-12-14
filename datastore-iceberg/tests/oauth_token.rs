@@ -102,7 +102,6 @@ fn refresh_succeeds_after_the_first_token_expires_and_after_the_renewed_one_does
         return;
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _runtime = runtime.enter();
     let dispatch = Dispatch::spin_up(1, 64, None);
     let config = IcebergCatalogConfig {
         uri,
@@ -114,19 +113,20 @@ fn refresh_succeeds_after_the_first_token_expires_and_after_the_renewed_one_does
         }),
         ..IcebergCatalogConfig::default()
     };
-    let datastore = IcebergDatastore::open(
-        &config,
-        Arc::new(NoStoreFactory),
-        dispatch.dispatcher(),
-        Duration::from_secs(3600),
-        TableMetadataCache::new(DEFAULT_TABLE_METADATA_CACHE_BYTES),
-    )
-    .expect("open the datastore");
+    let datastore = runtime
+        .block_on(IcebergDatastore::open(
+            &config,
+            Arc::new(NoStoreFactory),
+            dispatch.dispatcher(),
+            Duration::from_secs(3600),
+            TableMetadataCache::new(DEFAULT_TABLE_METADATA_CACHE_BYTES),
+        ))
+        .expect("open the datastore");
 
     thread::sleep(TOKEN_LIFETIME + Duration::from_secs(1));
-    let refreshed_once = datastore.refresh();
+    let refreshed_once = runtime.block_on(datastore.refresh());
     thread::sleep(TOKEN_LIFETIME + Duration::from_secs(1));
-    let refreshed_twice = datastore.refresh();
+    let refreshed_twice = runtime.block_on(datastore.refresh());
 
     refreshed_once.expect("refresh with a renewed token");
     refreshed_twice.expect("refresh with a token renewed again");

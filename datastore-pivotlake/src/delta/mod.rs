@@ -77,8 +77,8 @@ use self::partition::DeltaPartition;
 use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
 };
 use crate::{Error, Result};
 
@@ -184,6 +184,7 @@ fn check_partition_by(columns: &[Column], partition_by: &[String]) -> Result<()>
     Ok(())
 }
 
+#[async_trait::async_trait]
 impl TableFactory for DeltaTableFactory {
     /// Write Delta version 0 with its protocol, metadata and initial `Add`
     /// actions. A partition term that is not a declared column is refused
@@ -192,7 +193,7 @@ impl TableFactory for DeltaTableFactory {
     /// and prunes like a written file; one whose values vary is adopted
     /// without a tuple. The adopted files are held with the footers the
     /// caller read, so the log just written is not read back.
-    fn create_table(
+    async fn create_table(
         &self,
         directory: &ObjectPath,
         _name: &SchemaQualifiedTableName,
@@ -214,15 +215,21 @@ impl TableFactory for DeltaTableFactory {
         }
         let entries: Vec<FileEntry> = adopted.iter().map(|file| file.entry.clone()).collect();
         // Version 0's commit yields the snapshot the new table starts at.
-        let snapshot = log::initialize_table(
-            &self.engine,
-            self.store.as_ref(),
-            directory,
-            &columns,
-            &partition_by,
-            &sort_by,
-            &entries,
-        )?;
+        let factory = self.clone();
+        let location = directory.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            log::initialize_table(
+                &factory.engine,
+                factory.store.as_ref(),
+                &location,
+                &columns,
+                &partition_by,
+                &sort_by,
+                &entries,
+            )
+        })
+        .await
+        .expect("initializing a Delta table panicked")?;
         let shape = Arc::new(log::read_table_shape(&snapshot)?);
         // The adopted files are numbered from the first, in the order
         // given, as the log numbers them.
@@ -551,6 +558,7 @@ impl DeltaTable {
     }
 }
 
+#[async_trait::async_trait]
 impl Table for DeltaTable {
     fn version(&self) -> u64 {
         self.snapshot.version()
@@ -563,6 +571,10 @@ impl Table for DeltaTable {
     /// Every partition column is a key the rows carry.
     fn plan_partition_keys(&self) -> Result<PartitionKeys> {
         Ok(PartitionKeys::by_columns(&self.shape.partition_by))
+    }
+
+    fn partition_layout(&self) -> PartitionLayout {
+        PartitionLayout::DeltaColumns(self.shape.partition_by.clone())
     }
 
     fn sort_by(&self) -> &[String] {
@@ -697,21 +709,25 @@ impl Table for DeltaTable {
     /// new version, and the footers of the files this version does not hold.
     /// A footer that cannot be read fails the refresh, so no copy is handed
     /// back at a version whose files it does not hold.
-    fn refresh(&self) -> Result<Option<Arc<dyn Table>>> {
-        let factory = &self.factory;
-        let Some(snapshot) = log::advance_snapshot(&self.snapshot, &factory.engine)? else {
-            return Ok(None);
-        };
-        let shape = Arc::new(log::read_table_shape(&snapshot)?);
-        let refreshed = factory.read_version(&self.location, snapshot, shape, &self.files)?;
-        Ok(Some(Arc::new(refreshed)))
+    async fn refresh(self: Arc<Self>) -> Result<Option<Arc<dyn Table>>> {
+        tokio::task::spawn_blocking(move || {
+            let factory = &self.factory;
+            let Some(snapshot) = log::advance_snapshot(&self.snapshot, &factory.engine)? else {
+                return Ok(None);
+            };
+            let shape = Arc::new(log::read_table_shape(&snapshot)?);
+            let refreshed = factory.read_version(&self.location, snapshot, shape, &self.files)?;
+            Ok(Some(Arc::new(refreshed) as Arc<dyn Table>))
+        })
+        .await
+        .map_err(crate::Error::RefreshTask)?
     }
 
     /// The next version is this one's files less those removed, with those
     /// added, each standing after every file of this version among the
     /// table's commits, in the order given: the log is written and not
     /// read. It holds this version's records of the files that stay.
-    fn commit(
+    async fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: &[TableFile],
@@ -733,14 +749,20 @@ impl Table for DeltaTable {
         // after an earlier one's.
         let first_commit_sequence = now_ms.max(self.files.latest_commit_sequence + 1);
         let added_records = build_records(&self.shape, added.to_vec(), first_commit_sequence)?;
-        let Some(committed) = log::commit_file_changes(
-            &self.factory.engine,
-            &self.snapshot,
-            &removed_entries,
-            &added_entries,
-            data_change,
-            first_commit_sequence,
-        )?
+        let engine = self.factory.engine.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        let Some(committed) = tokio::task::spawn_blocking(move || {
+            log::commit_file_changes(
+                &engine,
+                &snapshot,
+                &removed_entries,
+                &added_entries,
+                data_change,
+                first_commit_sequence,
+            )
+        })
+        .await
+        .expect("Delta commit panicked")?
         else {
             return Ok(CommitOutcome::OutOfDate);
         };
@@ -769,7 +791,7 @@ impl Table for DeltaTable {
     /// A Delta table has nothing to expire here: its checkpoints are written
     /// on the commit path, and what a checkpoint supersedes is deleted by
     /// [`delete_expired_objects`](Self::delete_expired_objects).
-    fn expire_snapshots(&self, _now_ms: u64) -> Result<Option<SnapshotExpiry>> {
+    async fn expire_snapshots(&self, _now_ms: u64) -> Result<Option<SnapshotExpiry>> {
         Ok(None)
     }
 

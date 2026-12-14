@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::file_entry::{FileEntry, PartitionValues};
+use crate::group_commit::CommitLock;
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
+    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout, RemovedFile, Table,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -53,6 +54,13 @@ impl TableFile {
     pub(crate) fn file_ref(&self) -> &FileRef {
         &self.entry.file
     }
+}
+
+/// Files written under one partition layout. Keep that layout with the
+/// batch so a commit can check it again after refreshing the table.
+pub(crate) struct WrittenFiles {
+    pub(crate) layout: PartitionLayout,
+    pub(crate) files: Vec<TableFile>,
 }
 
 /// A table's own storage: the directory under the database root its data and
@@ -150,7 +158,7 @@ pub struct CatalogTable {
     /// already ensures correctness, but concurrent in-process writers can all
     /// start at `V` and race for `V + 1`, forcing every loser to reload and
     /// retry.
-    commit_lock: Arc<std::sync::Mutex<()>>,
+    commit_lock: Arc<CommitLock>,
 }
 
 impl CatalogTable {
@@ -171,14 +179,14 @@ impl CatalogTable {
 
     /// An owned handle to this table's
     /// [commit lock](field@Self::commit_lock).
-    pub(super) fn commit_lock(&self) -> Arc<std::sync::Mutex<()>> {
+    pub(super) fn commit_lock(&self) -> Arc<CommitLock> {
         self.commit_lock.clone()
     }
 
     /// Advance this copy to the latest committed version. Returns whether it
     /// advanced; `Ok(false)` means this copy was already current.
-    pub fn refresh(&mut self) -> crate::Result<bool> {
-        let Some(table) = self.table.refresh()? else {
+    pub async fn refresh(&mut self) -> crate::Result<bool> {
+        let Some(table) = Arc::clone(&self.table).refresh().await? else {
             return Ok(false);
         };
         self.table = table;
@@ -199,32 +207,35 @@ impl CatalogTable {
     /// normally handles contention from another process on a shared remote
     /// store.
     ///
-    /// Runs off the dispatch workers: the retry's `refresh` may drive a
-    /// dataflow that reads the table's metadata, and every commit path
-    /// commits from a blocking
-    /// thread, never a pinned worker (which would deadlock driving a dataflow
-    /// from inside one).
-    pub(crate) fn commit_files(
+    /// A retry reads metadata on a blocking worker while retaining its turn.
+    pub(crate) async fn commit_files(
         &mut self,
         removed: &[RemovedFile<'_>],
-        added: Vec<TableFile>,
+        added: WrittenFiles,
         data_change: bool,
     ) -> crate::Result<()> {
         loop {
-            match self.table.commit(removed, &added, data_change) {
+            // A refresh after losing a version race can change the meaning
+            // of the partition values even when the column types still fit.
+            if self.table.partition_layout() != added.layout {
+                return Err(Error::PartitionLayoutChanged {
+                    location: self.location().to_string(),
+                });
+            }
+            match self.table.commit(removed, &added.files, data_change).await {
                 Ok(CommitOutcome::Committed(committed)) => {
                     self.table = committed;
                     return Ok(());
                 }
                 Ok(CommitOutcome::OutOfDate) => {
-                    self.refresh()?;
+                    self.refresh().await?;
                 }
                 Ok(CommitOutcome::MissingFile(path)) => return Err(self.conflict_at(&path)),
                 Err(Error::Iceberg(
                     error @ iceberg_tables::Error::CommittedTableUnloaded { .. },
                 )) => {
                     tracing::warn!(error = %error, "a commit succeeded without its version loading; refreshing onto it");
-                    if let Err(refresh_error) = self.refresh() {
+                    if let Err(refresh_error) = self.refresh().await {
                         tracing::warn!(
                             error = %refresh_error,
                             "refreshing onto a committed version failed; the next refresh loads it"
@@ -251,11 +262,11 @@ impl CatalogTable {
     /// copy advances to it and what the expiry dropped is handed back, for
     /// the caller to [delete the objects of](Self::delete_snapshot_objects)
     /// once it has released the lock.
-    pub(crate) fn expire_snapshots(
+    pub(crate) async fn expire_snapshots(
         &mut self,
         now_ms: u64,
     ) -> crate::Result<Option<ExpiredSnapshots>> {
-        let Some(expiry) = self.table.expire_snapshots(now_ms)? else {
+        let Some(expiry) = self.table.expire_snapshots(now_ms).await? else {
             return Ok(None);
         };
         self.table = expiry.table;

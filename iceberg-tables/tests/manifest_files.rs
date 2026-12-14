@@ -39,14 +39,15 @@ fn list_files_per_manifest(table: &Table) -> Vec<Vec<String>> {
         .collect()
 }
 
-#[test]
-fn every_manifest_lists_the_files_its_commit_added() {
-    let (_fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("early", 10, 1, 2)]);
+#[tokio::test]
+async fn every_manifest_lists_the_files_its_commit_added() {
+    let (_fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("early", 10, 1, 2)]).await;
     let second = append(
         &first,
         vec![entry("late", 10, 3, 4), entry("later", 10, 5, 6)],
-    );
+    )
+    .await;
 
     let files = list_files_per_manifest(&second);
 
@@ -57,17 +58,18 @@ fn every_manifest_lists_the_files_its_commit_added() {
     );
 }
 
-#[test]
-fn a_manifests_files_come_by_partition_with_their_bounds_on_the_sort_key() {
+#[tokio::test]
+async fn a_manifests_files_come_by_partition_with_their_bounds_on_the_sort_key() {
     let by_v = ["v".to_string()];
-    let (_fixture, created) = create_table_laid_out_by(&by_v, &by_v);
+    let (_fixture, created) = create_table_laid_out_by(&by_v, &by_v).await;
     let written = append(
         &created,
         vec![
             partition_entry("nine", 9, 0),
             partition_entry("seven", 7, 0),
         ],
-    );
+    )
+    .await;
 
     let manifests = written
         .load_manifest_files(&written.list_data_manifest_paths())
@@ -87,8 +89,8 @@ fn a_manifests_files_come_by_partition_with_their_bounds_on_the_sort_key() {
     assert_eq!(ranges_per_partition, [vec![(7, 7)], vec![(9, 9)]]);
 }
 
-#[test]
-fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_type() {
+#[tokio::test]
+async fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_type() {
     let narrow_decimal = Decimal64Array::from(vec![-1234])
         .with_precision_and_scale(10, 2)
         .unwrap();
@@ -198,7 +200,7 @@ fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_type() {
         .zip(&held)
         .map(|(name, (_, value, _))| (name.clone(), Arc::clone(value)))
         .collect();
-    let (_fixture, created) = create_table_of(&columns, &[], &names);
+    let (_fixture, created) = create_table_of(&columns, &[], &names).await;
     let bounded = AddedDataFile {
         file: FileRef {
             path: ObjectPath::new("bounded.parquet"),
@@ -213,7 +215,7 @@ fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_type() {
         })),
         sort_order_id: None,
     };
-    let written = append(&created, vec![bounded]);
+    let written = append(&created, vec![bounded]).await;
 
     let manifests = written
         .load_manifest_files(&written.list_data_manifest_paths())
@@ -235,14 +237,15 @@ fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_type() {
     assert_eq!(stats.max_values, values);
 }
 
-#[test]
-fn a_rewritten_manifest_lists_the_files_it_carried_over_under_another_path() {
-    let (_fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn a_rewritten_manifest_lists_the_files_it_carried_over_under_another_path() {
+    let (_fixture, created) = create_table(&[]).await;
     let appended = append(
         &created,
         vec![entry("kept", 10, 1, 1), entry("replaced", 10, 2, 2)],
-    );
-    let rewritten = replace(&appended, &["replaced.parquet"], "merged");
+    )
+    .await;
+    let rewritten = replace(&appended, &["replaced.parquet"], "merged").await;
 
     let paths_before = appended.list_data_manifest_paths();
     let paths_after = rewritten.list_data_manifest_paths();
@@ -252,16 +255,17 @@ fn a_rewritten_manifest_lists_the_files_it_carried_over_under_another_path() {
     assert_eq!(files, [vec!["merged.parquet"], vec!["kept.parquet"]]);
 }
 
-#[test]
-fn the_files_of_a_manifest_a_scan_read_are_listed_with_no_manifest_read() {
-    let (fixture, created) = create_partitioned_table();
+#[tokio::test]
+async fn the_files_of_a_manifest_a_scan_read_are_listed_with_no_manifest_read() {
+    let (fixture, created) = create_partitioned_table().await;
     append(
         &created,
         vec![
             fixture.write_file("seven", 7),
             fixture.write_file("nine", 9),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     opened.select_scan(&[]).unwrap();
     fixture.delete_data_manifests(&opened);
@@ -271,11 +275,11 @@ fn the_files_of_a_manifest_a_scan_read_are_listed_with_no_manifest_read() {
     assert_eq!(files, [vec!["nine.parquet", "seven.parquet"]]);
 }
 
-#[test]
-fn the_files_of_a_manifest_a_version_does_not_list_are_refused() {
-    let (_fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("early", 10, 1, 2)]);
-    let rewritten = replace(&appended, &["early.parquet"], "merged");
+#[tokio::test]
+async fn the_files_of_a_manifest_a_version_does_not_list_are_refused() {
+    let (_fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("early", 10, 1, 2)]).await;
+    let rewritten = replace(&appended, &["early.parquet"], "merged").await;
 
     let files = rewritten.load_manifest_files(&appended.list_data_manifest_paths());
 

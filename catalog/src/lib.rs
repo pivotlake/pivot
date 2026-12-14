@@ -575,8 +575,9 @@ mod tests {
     #[derive(Debug)]
     struct TrustMetastore;
 
+    #[async_trait::async_trait]
     impl Metastore for TrustMetastore {
-        fn open_datastores(
+        async fn open_datastores(
             &self,
             _dispatcher: &DataFlowDispatcher,
         ) -> metastore::Result<HashMap<String, Arc<dyn Datastore>>> {

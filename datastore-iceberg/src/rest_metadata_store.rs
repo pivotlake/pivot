@@ -31,7 +31,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iceberg::table::Table as SpecTable;
 use iceberg::{Catalog, ErrorKind, TableCommit};
-use iceberg_tables::{MetadataFile, MetadataStore, block_on, build_table_ident};
+use iceberg_tables::{MetadataFile, MetadataStore, build_table_ident};
 use planner::catalog::SchemaQualifiedTableName;
 
 /// The versions of every table of a catalog as the catalog keeps them: what
@@ -49,10 +49,14 @@ impl RestMetadataStore {
 
 #[async_trait]
 impl MetadataStore for RestMetadataStore {
-    /// One load-table call; the catalog answers the same location for an
-    /// unchanged table.
-    fn load_latest(&self, name: &SchemaQualifiedTableName) -> iceberg_tables::Result<MetadataFile> {
-        let table = block_on(self.catalog.load_table(&build_table_ident(name)))
+    async fn load_latest(
+        &self,
+        name: &SchemaQualifiedTableName,
+    ) -> iceberg_tables::Result<MetadataFile> {
+        let table = self
+            .catalog
+            .load_table(&build_table_ident(name))
+            .await
             .map_err(|error| iceberg_tables::Error::Catalog(Box::new(error)))?;
         MetadataFile::try_from(&table)
     }

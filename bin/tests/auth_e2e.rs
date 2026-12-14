@@ -51,12 +51,13 @@ impl MutableMetastore {
     }
 }
 
+#[async_trait::async_trait]
 impl Metastore for MutableMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
-        self.inner.open_datastores(dispatcher)
+        self.inner.open_datastores(dispatcher).await
     }
 
     fn default_datastore_name(&self) -> &str {
@@ -99,9 +100,10 @@ fn authenticating_server() -> &'static AuthServer {
         });
 
         let server_metastore = metastore.clone();
-        let port = start_server_with_metastore(64, move |dispatch| {
+        let port = start_server_with_metastore(64, async move |dispatch| {
             let datastores = server_metastore
                 .open_datastores(dispatch.dispatcher())
+                .await
                 .unwrap();
             let metastore: Arc<dyn Metastore> = server_metastore.clone();
             let catalog = Arc::new(

@@ -21,7 +21,11 @@ const FORMATS: [TableFormat; 2] = [TableFormat::Delta, TableFormat::Iceberg];
 /// The files of the table `t`.
 fn list_files(database: &Database) -> Vec<FileRef> {
     let name = SchemaQualifiedTableName::in_default_schema("t");
-    database.datastore.table_files(&name).unwrap().unwrap()
+    database
+        .runtime
+        .block_on(database.datastore.table_files(&name))
+        .unwrap()
+        .unwrap()
 }
 
 /// The version the table `t` is at: one above for every commit.
@@ -305,15 +309,17 @@ fn a_commit_another_writer_conflicts_with_leaves_none_of_its_outputs() {
     let compacter = Compacter::start(&database, 6, false, 1);
     let table_path = database.table_path("t");
     let retired = list_files(&database).remove(0).path;
-    commit_external_replace(
-        &database.root_uri(),
-        &database.table_directory("t"),
-        &[retired.as_str()],
-        "outside.parquet",
-        &int_parquet_bytes(&[100]),
-        1,
-    )
-    .unwrap();
+    database
+        .runtime
+        .block_on(commit_external_replace(
+            &database.root_uri(),
+            &database.table_directory("t"),
+            &[retired.as_str()],
+            "outside.parquet",
+            &int_parquet_bytes(&[100]),
+            1,
+        ))
+        .unwrap();
     let names_before = list_parquet_names(&table_path);
 
     let round = compacter.run_round();

@@ -187,7 +187,6 @@ use crate::table_ddl::{
     widen_to_native_columns,
 };
 
-use iceberg_tables::block_on;
 use iceberg_tables::table_metadata_cache::TableCacheSlot;
 use iceberg_tables::{MetadataFile, MetadataStore, Table, TableLocation, check_partition_terms};
 
@@ -424,7 +423,7 @@ impl IcebergDatastore {
     /// [`start`](Datastore::start) is called. `table_metadata_cache` is the
     /// cache the caller made for the Iceberg tables of every datastore it
     /// opens: what a query reads of this catalog's tables is kept in it.
-    pub fn open(
+    pub async fn open(
         config: &IcebergCatalogConfig,
         store_factory: Arc<dyn ExternalStoreFactory>,
         dispatcher: &DataFlowDispatcher,
@@ -432,7 +431,7 @@ impl IcebergDatastore {
         table_metadata_cache: Arc<TableMetadataCache>,
     ) -> Result<Arc<Self>> {
         let file_io_factory = Arc::new(PivotStorageFactory::new(store_factory.clone()));
-        let catalog = Arc::new(config.build_client(file_io_factory)?);
+        let catalog = Arc::new(config.build_client(file_io_factory).await?);
         let datastore = Self {
             metadata_store: Arc::new(RestMetadataStore::new(catalog.clone())),
             catalog,
@@ -445,7 +444,7 @@ impl IcebergDatastore {
             stop_requested: watch::Sender::new(false),
             refresh_task: Mutex::new(None),
         };
-        datastore.refresh()?;
+        datastore.refresh().await?;
         Ok(Arc::new(datastore))
     }
 
@@ -453,8 +452,8 @@ impl IcebergDatastore {
     /// answer. A failure leaves the index as it was. A table this process
     /// committed to while the answer was in flight keeps the committed
     /// version, which is later than the answer's.
-    pub fn refresh(&self) -> Result<()> {
-        let mut fetched = self.fetch_index()?;
+    pub async fn refresh(&self) -> Result<()> {
+        let mut fetched = self.fetch_index().await?;
         let mut index = self.index.write().unwrap();
         for (schema, held_schema) in &index.schemas {
             let Some(fetched_schema) = fetched.schemas.get_mut(schema) else {
@@ -500,12 +499,16 @@ impl IcebergDatastore {
     /// The index as the catalog would have it now: a schema per top-level
     /// namespace, and every table of theirs. Namespaces nested below the top
     /// level are not schemas of this datastore and are not listed.
-    fn fetch_index(&self) -> Result<DatastoreIndex> {
+    async fn fetch_index(&self) -> Result<DatastoreIndex> {
         let previous = self.index();
         let mut index = DatastoreIndex::default();
-        let namespaces = block_on(self.catalog.list_namespaces(None)).map_err(Box::new)?;
+        let namespaces = self.catalog.list_namespaces(None).await.map_err(Box::new)?;
         for namespace in namespaces {
-            let listed = block_on(self.catalog.list_tables(&namespace)).map_err(Box::new)?;
+            let listed = self
+                .catalog
+                .list_tables(&namespace)
+                .await
+                .map_err(Box::new)?;
             // Listed under no parent, the namespace is a top-level one: a
             // single identifier, which is its schema name.
             let schema = namespace
@@ -515,10 +518,18 @@ impl IcebergDatastore {
             let mut tables = HashMap::new();
             for ident in listed {
                 let name = SchemaQualifiedTableName::new(schema.clone(), ident.name.clone());
-                let entry = match block_on(self.catalog.load_table(&ident)) {
-                    Ok(table) => self
-                        .build_table_entry(&name, table, previous.table_entry(&name))
-                        .map_err(|error| error.to_string()),
+                let entry = match self.catalog.load_table(&ident).await {
+                    Ok(table) => {
+                        // Opening a store and looking up the manifest list size can block.
+                        let previous = previous.table_entry(&name).cloned();
+                        let factory = Arc::clone(&self.store_factory);
+                        tokio::task::spawn_blocking(move || {
+                            Self::build_table_entry(&*factory, &name, table, previous.as_ref())
+                        })
+                        .await
+                        .expect("building the Iceberg table entry panicked")
+                        .map_err(|error| error.to_string())
+                    }
                     // A table dropped between the listing and its load is
                     // simply not there any more.
                     Err(error)
@@ -560,7 +571,7 @@ impl IcebergDatastore {
     /// so a query still reading the first keeps the ones it has.
     /// Nothing of the table is read.
     fn build_table_entry(
-        &self,
+        store_factory: &dyn ExternalStoreFactory,
         name: &SchemaQualifiedTableName,
         table: SpecTable,
         previous: Option<&Result<TableEntry, String>>,
@@ -582,11 +593,7 @@ impl IcebergDatastore {
             {
                 Arc::clone(&previous.store)
             }
-            _ => open_table_store(
-                storage_properties,
-                &metadata_file.location,
-                &*self.store_factory,
-            )?,
+            _ => open_table_store(storage_properties, &metadata_file.location, store_factory)?,
         };
         let path = table
             .metadata()
@@ -721,18 +728,12 @@ impl Datastore for IcebergDatastore {
                     _ = stop_requested.wait_for(|requested| *requested) => return,
                     _ = tick.tick() => {}
                 }
-                // The refresh blocks on catalog calls, so it runs off the
-                // reactor, and is awaited to its end whatever the stop
-                // request says meanwhile.
+                // A panic in one refresh must not stop future sweeps.
                 let refreshing = Arc::clone(&datastore);
-                match tokio::task::spawn_blocking(move || refreshing.refresh()).await {
+                match tokio::spawn(async move { refreshing.refresh().await }).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(error = %error, "Iceberg catalog refresh failed")
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "Iceberg catalog refresh panicked")
-                    }
+                    Ok(Err(error)) => tracing::warn!(%error, "Iceberg catalog refresh failed"),
+                    Err(error) => tracing::warn!(%error, "Iceberg catalog refresh panicked"),
                 }
             }
         }));
@@ -889,10 +890,7 @@ impl DatastoreTransaction for IcebergTransaction {
         }))
     }
 
-    /// Commit what the query staged, in the order it was staged. A read-only
-    /// transaction staged nothing and returns inline; a writing one commits its
-    /// changes on the blocking pool, since every step blocks on the catalog
-    /// or the store.
+    /// Apply staged changes in order. A read-only transaction finishes inline.
     async fn commit(&self) -> CatalogResult<()> {
         self.staged.commit().await
     }

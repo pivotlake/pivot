@@ -281,6 +281,51 @@ fn create_table_succeeds_with_valid_path() {
 }
 
 #[test]
+fn concurrent_iceberg_creates_can_adopt_files_with_one_blocking_thread() {
+    let (dir, columns) = three_row_table();
+    let database = TempDir::new().unwrap();
+    let datastore =
+        PivotlakeDatastore::open(database.path().to_str().unwrap(), &dispatcher()).unwrap();
+    let [first, second] = [(); 2].map(|()| {
+        let transaction = datastore.clone().begin_transaction();
+        let request = create_request("t", dir.path(), columns.clone());
+        transaction
+            .bind_create_table(request)
+            .unwrap()
+            .compile(&dispatcher())
+            .unwrap()
+            .collect()
+            .unwrap();
+        transaction
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+
+    let results = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(first.commit(), second.commit())
+        })
+        .await
+    });
+    runtime.shutdown_background();
+
+    let (first, second) = results.expect("table creation stalled");
+    let error = match (first, second) {
+        (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+        results => panic!("expected one winner, got {results:?}"),
+    };
+    assert!(error.to_string().contains("already exists"), "{error}");
+    let table = datastore
+        .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
+        .unwrap();
+    assert_eq!(table.count_stored_rows().unwrap(), 3);
+    assert_eq!(durable_datastore_entries(database.path()).len(), 1);
+}
+
+#[test]
 fn create_table_is_durable_and_visible_only_after_commit() {
     let (dir, columns) = three_row_table();
     let (database, datastore) = empty_datastore();
@@ -539,7 +584,9 @@ fn create_table_over_an_empty_adopt_directory_makes_an_empty_table() {
 
     assert!(current_parquet(&datastore, "t").row_groups().is_empty());
     run_sql(&datastore, "INSERT INTO t VALUES (1, 'one')");
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
     assert_eq!(
         common::extract_count(&run_sql(&datastore, "SELECT COUNT(*) FROM t")),
         1
@@ -916,7 +963,9 @@ fn append(datastore: &PivotlakeDatastore, name: &str, path: &Path) {
     let mut handle = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema(name))
         .expect("table exists");
-    handle.append_data_file(relative, &bytes, None).unwrap();
+    common::test_runtime()
+        .block_on(handle.append_data_file(relative, &bytes, None))
+        .unwrap();
     datastore.publish_table(handle);
 }
 
@@ -1004,7 +1053,9 @@ fn insert_rows_are_visible_after_a_refresh() {
 
     // An INSERT commits to the Delta log only; the background refresh brings the
     // new rows into the live set that later transactions bind against.
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT id, name FROM inserted ORDER BY id");
     let ids = rows
@@ -1053,7 +1104,9 @@ fn insert_with_a_column_list_reorders_values_and_nulls_the_rest() {
         &datastore,
         "INSERT INTO listed (name, id) VALUES ('two', 2), ('one', 1)",
     );
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     assert_eq!(common::extract_count(&inserted), 2);
     let rows = run_sql(&datastore, "SELECT name FROM listed ORDER BY id");
@@ -1068,13 +1121,17 @@ fn insert_select_with_a_column_list_reorders_the_selected_rows() {
     create_table(&datastore, empty_request("listed", column_list_table())).unwrap();
     create_table(&datastore, empty_request("source", column_list_table())).unwrap();
     run_sql(&datastore, "INSERT INTO source VALUES (1, 'one', 'first')");
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let inserted = run_sql(
         &datastore,
         "INSERT INTO listed (note, id) SELECT name, id FROM source",
     );
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     assert_eq!(common::extract_count(&inserted), 1);
     let rows = run_sql(&datastore, "SELECT note FROM listed");
@@ -1114,7 +1171,9 @@ fn unsigned_columns_insert_and_read_back() {
         "INSERT INTO unsigned VALUES (255, 65535, 4294967295, 18446744073709551615)",
     );
     assert_eq!(common::extract_count(&inserted), 1);
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT a, b, c, d FROM unsigned");
     let batch = &rows[0];
@@ -1155,7 +1214,9 @@ fn narrow_integer_columns_insert_and_read_back() {
         "INSERT INTO narrow VALUES (-128, -32768), (127, 32767)",
     );
     assert_eq!(common::extract_count(&inserted), 2);
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT tiny, small FROM narrow ORDER BY tiny");
     let batch = &rows[0];
@@ -1187,7 +1248,9 @@ fn timestamp_column_inserts_and_reads_back() {
          (TIMESTAMP '1969-12-31 23:59:58.5')",
     );
     assert_eq!(common::extract_count(&inserted), 2);
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT ts FROM events ORDER BY ts");
     assert_eq!(
@@ -1213,7 +1276,9 @@ fn timestamptz_column_inserts_and_reads_back_in_utc() {
          (TIMESTAMPTZ '1970-01-01 00:00:01+00')",
     );
     assert_eq!(common::extract_count(&inserted), 2);
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT occurred FROM events ORDER BY occurred");
     // 02:00:00.5+02 is 00:00:00.5 UTC on 2020-01-01.
@@ -1260,7 +1325,9 @@ fn unsigned_column_filters_on_unsigned_ordering() {
         &datastore,
         "INSERT INTO wide VALUES (1), (9223372036854775808), (18446744073709551615)",
     );
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(
         &datastore,
@@ -1303,7 +1370,9 @@ fn unsigned_partition_column_round_trips() {
     .unwrap();
 
     run_sql(&datastore, "INSERT INTO parts VALUES (200, 1), (201, 2)");
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     let rows = run_sql(&datastore, "SELECT id FROM parts WHERE bucket = 200");
     assert_eq!(rows[0].column(0).as_ref(), &Int32Array::from(vec![1]));
@@ -1351,13 +1420,17 @@ fn insert_files_reach_the_log_only_when_the_transaction_commits() {
 
     // Uncommitted: the files are uploaded but not in the Delta log, so a refresh
     // finds nothing and the rows stay invisible.
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
     let before_commit = run_sql(&datastore, "SELECT COUNT(*) FROM pending_insert");
     assert_eq!(common::extract_count(&before_commit), 0);
 
     // Committing writes the files to the log; the refresh then surfaces them.
     commit_transaction_blocking(transaction);
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
     let after_commit = run_sql(&datastore, "SELECT COUNT(*) FROM pending_insert");
     assert_eq!(common::extract_count(&after_commit), 2);
 
@@ -1374,7 +1447,9 @@ fn insert_files_reach_the_log_only_when_the_transaction_commits() {
 
     // The rolled-back INSERT never reached the log, so a refresh leaves the count
     // at the two committed rows.
-    datastore.refresh_from_store().unwrap();
+    common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
     let after_rollback = run_sql(&datastore, "SELECT COUNT(*) FROM pending_insert");
     assert_eq!(common::extract_count(&after_rollback), 2);
 }
@@ -1515,11 +1590,11 @@ fn replace_data_files_swaps_compacted_inputs_for_merged_output() {
     let mut loser = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
         .unwrap();
-    loser.refresh().unwrap();
+    common::test_runtime().block_on(loser.refresh()).unwrap();
     let mut winner = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
         .unwrap();
-    winner.refresh().unwrap();
+    common::test_runtime().block_on(winner.refresh()).unwrap();
     // The two inputs under the paths the table records them by: the adopted file
     // absolutely, the appended one relative to the table's own location.
     let removed: Vec<ObjectPath> = winner
@@ -1528,7 +1603,9 @@ fn replace_data_files_swaps_compacted_inputs_for_merged_output() {
         .into_iter()
         .map(|f| f.path)
         .collect();
-    winner.replace_data_files(&removed, &added).unwrap();
+    common::test_runtime()
+        .block_on(winner.replace_data_files(&removed, &added))
+        .unwrap();
     // The loser only discovers the inputs are gone after its CAS conflict +
     // refresh and returns a typed commit-conflict error.
     let loser_merged = write_ids(dir.path(), "merged-loser.parquet", &[10, 20, 30, 40]);
@@ -1538,7 +1615,8 @@ fn replace_data_files_swaps_compacted_inputs_for_merged_output() {
             size: std::fs::metadata(&loser_merged).unwrap().len(),
         },
     )];
-    let loser_result = loser.replace_data_files(&removed, &loser_added);
+    let loser_result =
+        common::test_runtime().block_on(loser.replace_data_files(&removed, &loser_added));
     assert!(
         matches!(
             &loser_result,
@@ -1570,8 +1648,8 @@ fn one_copy_commits_repeatedly_without_reloading_between_commits() {
     for id in 0..3 {
         let name = format!("extra{id}.parquet");
         let bytes = std::fs::read(write_ids(dir.path(), &name, &[id])).unwrap();
-        table
-            .append_data_file(ObjectPath::new(name), &bytes, None)
+        common::test_runtime()
+            .block_on(table.append_data_file(ObjectPath::new(name), &bytes, None))
             .unwrap();
     }
 
@@ -1606,11 +1684,14 @@ fn a_refresh_advances_a_copy_onto_another_copys_commit() {
         start,
         "the other copy's commit is not ours"
     );
-    assert!(reader.refresh().unwrap(), "the refresh advances us onto it");
+    assert!(
+        common::test_runtime().block_on(reader.refresh()).unwrap(),
+        "the refresh advances us onto it"
+    );
     assert_eq!(reader.version(), start + 1);
     assert_eq!(reader.file_refs().unwrap().len(), 2);
     assert!(
-        !reader.refresh().unwrap(),
+        !common::test_runtime().block_on(reader.refresh()).unwrap(),
         "a current copy does not advance"
     );
 }
@@ -1642,10 +1723,12 @@ fn a_refresh_that_cannot_read_the_new_files_leaves_the_copy_untouched() {
             size: std::fs::metadata(&removed_after_commit).unwrap().len(),
         },
     )];
-    writer.replace_data_files(&[], &added).unwrap();
+    common::test_runtime()
+        .block_on(writer.replace_data_files(&[], &added))
+        .unwrap();
     std::fs::remove_file(&removed_after_commit).unwrap();
 
-    assert!(reader.refresh().is_err());
+    assert!(common::test_runtime().block_on(reader.refresh()).is_err());
     assert_eq!(reader.version(), version, "the copy stays at its version");
     assert_eq!(
         reader.file_refs().unwrap().len(),
@@ -1675,7 +1758,10 @@ fn a_final_round_merges_small_files_into_one() {
 
     common::run_final_round(&datastore, &name).unwrap();
 
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let files = common::test_runtime()
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     assert_eq!(files.len(), 1, "the two inputs merge into one file");
     let parquet = current_parquet(&datastore, "t");
     assert_eq!(parquet.row_groups().len(), 1);
@@ -1777,10 +1863,13 @@ fn reopened_database_restores_appended_files_from_manifest() {
 /// The names of the files of the table `name`, in the order maintenance
 /// holds them.
 fn list_file_names_in_maintenance_order(datastore: &PivotlakeDatastore, name: &str) -> Vec<String> {
-    let files = datastore
-        .table_files_in_maintenance_order(&SchemaQualifiedTableName::in_default_schema(name))
-        .unwrap()
-        .unwrap();
+    let files =
+        common::test_runtime()
+            .block_on(datastore.table_files_in_maintenance_order(
+                &SchemaQualifiedTableName::in_default_schema(name),
+            ))
+            .unwrap()
+            .unwrap();
     files
         .iter()
         .map(|file| file.path.name().to_string())
@@ -1815,7 +1904,10 @@ fn a_delta_tables_files_are_listed_in_the_order_of_their_paths() {
 
     let list_paths = |datastore: &PivotlakeDatastore| -> Vec<String> {
         let name = SchemaQualifiedTableName::in_default_schema("t");
-        let files = datastore.table_files(&name).unwrap().unwrap();
+        let files = common::test_runtime()
+            .block_on(datastore.table_files(&name))
+            .unwrap()
+            .unwrap();
         files.iter().map(|file| file.path.to_string()).collect()
     };
     let listed = list_paths(&datastore);
@@ -1945,7 +2037,9 @@ fn unlogged_leftover_file_is_invisible_after_swap() {
             size: std::fs::metadata(&merged).unwrap().len(),
         },
     )];
-    table.replace_data_files(&inputs, &added).unwrap();
+    common::test_runtime()
+        .block_on(table.replace_data_files(&inputs, &added))
+        .unwrap();
 
     drop(table);
     drop(datastore);
@@ -2061,19 +2155,19 @@ fn table_partitioned_by_name() -> (TempDir, TempDir, Arc<PivotlakeDatastore>) {
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("p"))
         .unwrap();
-    table
-        .append_data_file(
+    common::test_runtime()
+        .block_on(table.append_data_file(
             ObjectPath::new("keep.parquet"),
             &std::fs::read(dir.path().join("keep.parquet")).unwrap(),
             Some(string_values("name", "keep")),
-        )
+        ))
         .unwrap();
-    table
-        .append_data_file(
+    common::test_runtime()
+        .block_on(table.append_data_file(
             ObjectPath::new("drop.parquet"),
             &std::fs::read(dir.path().join("drop.parquet")).unwrap(),
             Some(string_values("name", "drop")),
-        )
+        ))
         .unwrap();
     (dir, database, datastore)
 }
@@ -2108,7 +2202,7 @@ fn partition_filter_builds_only_the_matching_partitions_files() {
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("p"))
         .unwrap();
-    table.refresh().unwrap();
+    common::test_runtime().block_on(table.refresh()).unwrap();
     let kept = table.select_scan(&[name_eq("keep")]).unwrap();
 
     // Only the one-group `keep` file enters the scan view; the three-group
@@ -2123,7 +2217,7 @@ fn no_partition_filter_builds_every_partitions_files() {
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("p"))
         .unwrap();
-    table.refresh().unwrap();
+    common::test_runtime().block_on(table.refresh()).unwrap();
     let all = table.select_scan(&[]).unwrap();
 
     // Without a filter both files are in view: keep's 1 group + drop's 3.
@@ -2185,7 +2279,7 @@ fn create_over_partitioned_files_stamps_each_file_with_its_partition() {
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
         .unwrap();
-    table.refresh().unwrap();
+    common::test_runtime().block_on(table.refresh()).unwrap();
     let part_is_one = col_eq_filter(0, int_constant(1));
     let kept = table.select_scan(&[part_is_one]).unwrap();
 
@@ -2224,15 +2318,15 @@ fn file_level_stats_prune_drops_a_whole_file_out_of_range() {
         .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
         .unwrap();
     for name in ["low.parquet", "high.parquet"] {
-        table
-            .append_data_file(
+        common::test_runtime()
+            .block_on(table.append_data_file(
                 ObjectPath::new(name),
                 &std::fs::read(dir.path().join(name)).unwrap(),
                 None,
-            )
+            ))
             .unwrap();
     }
-    table.refresh().unwrap();
+    common::test_runtime().block_on(table.refresh()).unwrap();
 
     let id_below_fifty = constant_comparison(0, CompareType::Less, int_constant(50));
     let kept = table.select_scan(&[id_below_fifty]).unwrap();

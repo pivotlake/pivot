@@ -21,7 +21,7 @@ use iceberg::spec::{
 use iceberg_tables::commit::SnapshotExpiry;
 use iceberg_tables::maintenance::retention::DEFAULT_SNAPSHOT_RETENTION;
 use iceberg_tables::test_support::Faults;
-use iceberg_tables::{Error, Table, block_on};
+use iceberg_tables::{Error, Table};
 use object_storage::ObjectPath;
 use support::{
     Fixture, HOUR_MS, append, choose_next_snapshot_id, commit_manifests, create_table, entry,
@@ -33,8 +33,8 @@ use support::{
 const WINDOW_MS: i64 = DEFAULT_SNAPSHOT_RETENTION.as_millis() as i64;
 
 /// Expire every snapshot of `table` but its current one.
-fn expire_all_but_current(table: &Table) -> SnapshotExpiry {
-    expire_at(table, now_unix_ms() + 100 * HOUR_MS)
+async fn expire_all_but_current(table: &Table) -> SnapshotExpiry {
+    expire_at(table, now_unix_ms() + 100 * HOUR_MS).await
 }
 
 /// The table's names for the objects `expiry` leaves to delete for the
@@ -119,7 +119,7 @@ fn list_unreachable_objects(before: &Table, after: &Table) -> Vec<String> {
 /// Delete `objects`, as the table names them, from the fixture's store,
 /// the way a datastore deletes what an expiry leaves, and load the table
 /// from what is left.
-fn load_after_deleting(fixture: &Fixture, objects: &[String]) -> Table {
+fn load_after_deleting(fixture: &Fixture, objects: &[String]) -> Arc<Table> {
     let location = &fixture.location;
     for object in objects {
         let key = location.resolve_table_path(&ObjectPath::new(object.as_str()));
@@ -128,13 +128,13 @@ fn load_after_deleting(fixture: &Fixture, objects: &[String]) -> Table {
     load(fixture)
 }
 
-#[test]
-fn an_expiry_leaves_to_delete_what_only_its_snapshots_used() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    let compacted = replace(&appended, &["a.parquet"], "c");
+#[tokio::test]
+async fn an_expiry_leaves_to_delete_what_only_its_snapshots_used() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    let compacted = replace(&appended, &["a.parquet"], "c").await;
 
-    let expiry = expire_all_but_current(&compacted);
+    let expiry = expire_all_but_current(&compacted).await;
     let unreachable = list_unreachable_objects(&compacted, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -147,15 +147,15 @@ fn an_expiry_leaves_to_delete_what_only_its_snapshots_used() {
     assert_eq!(paths(&reloaded), ["b.parquet", "c.parquet"]);
 }
 
-#[test]
-fn an_expiry_of_the_snapshots_before_a_compaction_leaves_the_files_it_replaced() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    let compacted = replace(&appended, &["a.parquet"], "c");
+#[tokio::test]
+async fn an_expiry_of_the_snapshots_before_a_compaction_leaves_the_files_it_replaced() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    let compacted = replace(&appended, &["a.parquet"], "c").await;
     let window_start = pause_between_commits();
-    let table = append(&compacted, vec![entry("d", 1, 3, 3)]);
+    let table = append(&compacted, vec![entry("d", 1, 3, 3)]).await;
 
-    let expiry = expire_at(&table, window_start + WINDOW_MS);
+    let expiry = expire_at(&table, window_start + WINDOW_MS).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -169,16 +169,16 @@ fn an_expiry_of_the_snapshots_before_a_compaction_leaves_the_files_it_replaced()
     assert_eq!(paths(&reloaded), ["b.parquet", "c.parquet", "d.parquet"]);
 }
 
-#[test]
-fn an_expiry_of_several_snapshots_leaves_every_file_the_compactions_among_them_replaced() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    let table = replace(&table, &["a.parquet"], "c");
-    let table = append(&table, vec![entry("d", 1, 3, 3)]);
-    let table = replace(&table, &["b.parquet", "d.parquet"], "e");
-    let table = append(&table, vec![entry("f", 1, 4, 4)]);
+#[tokio::test]
+async fn an_expiry_of_several_snapshots_leaves_every_file_the_compactions_among_them_replaced() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    let table = replace(&table, &["a.parquet"], "c").await;
+    let table = append(&table, vec![entry("d", 1, 3, 3)]).await;
+    let table = replace(&table, &["b.parquet", "d.parquet"], "e").await;
+    let table = append(&table, vec![entry("f", 1, 4, 4)]).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -191,15 +191,15 @@ fn an_expiry_of_several_snapshots_leaves_every_file_the_compactions_among_them_r
     assert_eq!(paths(&reloaded), ["c.parquet", "e.parquet", "f.parquet"]);
 }
 
-#[test]
-fn an_expiry_leaves_the_manifests_merged_away_since_and_no_data_file() {
-    let (fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 1, 1, 1)]);
-    let second = append(&first, vec![entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn an_expiry_leaves_the_manifests_merged_away_since_and_no_data_file() {
+    let (fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let second = append(&first, vec![entry("b", 1, 2, 2)]).await;
     let merging = lower_manifest_merge_threshold(&fixture);
-    let table = append(&merging, vec![entry("c", 1, 3, 3)]);
+    let table = append(&merging, vec![entry("c", 1, 3, 3)]).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -214,15 +214,15 @@ fn an_expiry_leaves_the_manifests_merged_away_since_and_no_data_file() {
     assert_eq!(paths(&reloaded), ["a.parquet", "b.parquet", "c.parquet"]);
 }
 
-#[test]
-fn an_expiry_leaves_a_replaced_file_whose_removal_record_a_later_commit_merged_away() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    replace(&appended, &["a.parquet"], "c");
+#[tokio::test]
+async fn an_expiry_leaves_a_replaced_file_whose_removal_record_a_later_commit_merged_away() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    replace(&appended, &["a.parquet"], "c").await;
     let merging = lower_manifest_merge_threshold(&fixture);
-    let table = append(&merging, vec![entry("d", 1, 3, 3)]);
+    let table = append(&merging, vec![entry("d", 1, 3, 3)]).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -233,15 +233,15 @@ fn an_expiry_leaves_a_replaced_file_whose_removal_record_a_later_commit_merged_a
     assert_eq!(paths(&reloaded), ["b.parquet", "c.parquet", "d.parquet"]);
 }
 
-#[test]
-fn an_expiry_leaves_a_replaced_file_whose_removal_record_its_own_commit_merged() {
-    let (fixture, created) = create_table(&[]);
-    append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn an_expiry_leaves_a_replaced_file_whose_removal_record_its_own_commit_merged() {
+    let (fixture, created) = create_table(&[]).await;
+    append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
     let merging = lower_manifest_merge_threshold(&fixture);
-    let compacted = replace(&merging, &["a.parquet"], "c");
-    let table = append(&compacted, vec![entry("d", 1, 3, 3)]);
+    let compacted = replace(&merging, &["a.parquet"], "c").await;
+    let table = append(&compacted, vec![entry("d", 1, 3, 3)]).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -252,13 +252,13 @@ fn an_expiry_leaves_a_replaced_file_whose_removal_record_its_own_commit_merged()
     assert_eq!(paths(&reloaded), ["b.parquet", "c.parquet", "d.parquet"]);
 }
 
-#[test]
-fn an_expiry_leaves_what_a_retained_snapshot_shares_with_an_expired_one() {
-    let (_fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 1, 1, 1)]);
-    let second = append(&first, vec![entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn an_expiry_leaves_what_a_retained_snapshot_shares_with_an_expired_one() {
+    let (_fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let second = append(&first, vec![entry("b", 1, 2, 2)]).await;
 
-    let objects = list_expired_snapshot_objects(&expire_all_but_current(&second));
+    let objects = list_expired_snapshot_objects(&expire_all_but_current(&second).await);
 
     let first_list = first.metadata().current_snapshot().unwrap().manifest_list();
     assert_eq!(
@@ -272,14 +272,14 @@ fn an_expiry_leaves_what_a_retained_snapshot_shares_with_an_expired_one() {
     );
 }
 
-#[test]
-fn an_expiry_of_appends_leaves_their_manifest_lists_and_no_metadata_file_or_data_file() {
-    let (fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 1, 1, 1)]);
-    let second = append(&first, vec![entry("b", 1, 2, 2)]);
-    let table = append(&second, vec![entry("c", 1, 3, 3)]);
+#[tokio::test]
+async fn an_expiry_of_appends_leaves_their_manifest_lists_and_no_metadata_file_or_data_file() {
+    let (fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let second = append(&first, vec![entry("b", 1, 2, 2)]).await;
+    let table = append(&second, vec![entry("c", 1, 3, 3)]).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_objects(&expiry);
     let reloaded = load_after_deleting(&fixture, &objects);
@@ -292,12 +292,12 @@ fn an_expiry_of_appends_leaves_their_manifest_lists_and_no_metadata_file_or_data
     assert_eq!(paths(&reloaded), ["a.parquet", "b.parquet", "c.parquet"]);
 }
 
-#[test]
-fn the_objects_of_an_expiry_are_refused_to_a_table_that_gained_a_tag() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
-    let expiry = expire_all_but_current(&table);
+#[tokio::test]
+async fn the_objects_of_an_expiry_are_refused_to_a_table_that_gained_a_tag() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
+    let expiry = expire_all_but_current(&table).await;
     let tagged = with_tag_on_current_snapshot(&fixture, &expiry.table);
 
     let refused = tagged.collect_expired_objects(&expiry.expired).err();
@@ -305,19 +305,20 @@ fn the_objects_of_an_expiry_are_refused_to_a_table_that_gained_a_tag() {
     assert!(refused.as_ref().is_some_and(is_non_linear_history_error));
 }
 
-#[test]
-fn the_objects_of_an_expiry_are_found_from_its_snapshots_and_the_oldest_kept_one_alone() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    let compacted = replace(&appended, &["a.parquet"], "c");
+#[tokio::test]
+async fn the_objects_of_an_expiry_are_found_from_its_snapshots_and_the_oldest_kept_one_alone() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    let compacted = replace(&appended, &["a.parquet"], "c").await;
     let window_start = pause_between_commits();
-    let later = append(&compacted, vec![entry("d", 1, 3, 3)]);
-    let latest = append(&later, vec![entry("e", 1, 4, 4)]);
+    let later = append(&compacted, vec![entry("d", 1, 3, 3)]).await;
+    let latest = append(&later, vec![entry("e", 1, 4, 4)]).await;
     let faults = Arc::new(Faults::default());
     let expiry = expire_at(
         &load_over_faulty_store(&fixture, &faults),
         window_start + WINDOW_MS,
-    );
+    )
+    .await;
     let manifests_without_a_removal = appended
         .manifest_list()
         .data_manifests()
@@ -340,13 +341,13 @@ fn the_objects_of_an_expiry_are_found_from_its_snapshots_and_the_oldest_kept_one
     assert_eq!(list_data_files(&objects), ["a.parquet"]);
 }
 
-#[test]
-fn an_expiry_whose_manifest_list_cannot_be_read_leaves_nothing_to_delete() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    replace(&appended, &["a.parquet"], "c");
+#[tokio::test]
+async fn an_expiry_whose_manifest_list_cannot_be_read_leaves_nothing_to_delete() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    replace(&appended, &["a.parquet"], "c").await;
     let faults = Arc::new(Faults::default());
-    let expiry = expire_all_but_current(&load_over_faulty_store(&fixture, &faults));
+    let expiry = expire_all_but_current(&load_over_faulty_store(&fixture, &faults)).await;
     faults.fail_gets.store(true, Ordering::SeqCst);
 
     let collected = expiry.table.collect_expired_objects(&expiry.expired);
@@ -354,12 +355,12 @@ fn an_expiry_whose_manifest_list_cannot_be_read_leaves_nothing_to_delete() {
     assert!(collected.is_err());
 }
 
-#[test]
-fn an_expiry_whose_removal_record_cannot_be_read_leaves_nothing_to_delete() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
-    let compacted = replace(&appended, &["a.parquet"], "c");
-    let expiry = expire_all_but_current(&compacted);
+#[tokio::test]
+async fn an_expiry_whose_removal_record_cannot_be_read_leaves_nothing_to_delete() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
+    let compacted = replace(&appended, &["a.parquet"], "c").await;
+    let expiry = expire_all_but_current(&compacted).await;
     let recording_manifest = compacted
         .manifest_list()
         .data_manifests()
@@ -400,7 +401,7 @@ fn build_deletion_vector(fixture: &Fixture, puffin: &str, data_file: &str) -> Da
 /// when there is a `kept_for`, the vector of that data file as added by
 /// it. What a writer of deletion vectors records when it replaces one
 /// vector of a Puffin file, which may hold several.
-fn write_deletion_vector_manifest(
+async fn write_deletion_vector_manifest(
     fixture: &Fixture,
     table: &Table,
     puffin: &str,
@@ -411,34 +412,32 @@ fn write_deletion_vector_manifest(
     let parent = metadata.current_snapshot().unwrap();
     let location = &fixture.location;
     let file_io = location.build_file_io();
-    block_on(async {
-        let output = file_io
-            .new_output(location.build_metadata_uri("deletion-vectors-m0.avro"))
-            .unwrap();
-        let mut writer = ManifestWriterBuilder::new(
-            output,
-            Some(choose_next_snapshot_id(table)),
-            metadata.current_schema().clone(),
-            metadata.default_partition_spec().as_ref().clone(),
+    let output = file_io
+        .new_output(location.build_metadata_uri("deletion-vectors-m0.avro"))
+        .unwrap();
+    let mut writer = ManifestWriterBuilder::new(
+        output,
+        Some(choose_next_snapshot_id(table)),
+        metadata.current_schema().clone(),
+        metadata.default_partition_spec().as_ref().clone(),
+    )
+    .build_v3_deletes();
+    writer
+        .add_delete_file(
+            build_deletion_vector(fixture, puffin, replaced_for),
+            parent.sequence_number(),
+            Some(parent.sequence_number()),
         )
-        .build_v3_deletes();
+        .unwrap();
+    if let Some(kept_for) = kept_for {
         writer
-            .add_delete_file(
-                build_deletion_vector(fixture, puffin, replaced_for),
-                parent.sequence_number(),
-                Some(parent.sequence_number()),
+            .add_file(
+                build_deletion_vector(fixture, puffin, kept_for),
+                metadata.last_sequence_number() + 1,
             )
             .unwrap();
-        if let Some(kept_for) = kept_for {
-            writer
-                .add_file(
-                    build_deletion_vector(fixture, puffin, kept_for),
-                    metadata.last_sequence_number() + 1,
-                )
-                .unwrap();
-        }
-        writer.write_manifest_file().await.unwrap()
-    })
+    }
+    writer.write_manifest_file().await.unwrap()
 }
 
 /// Every manifest the current snapshot of `table` names, as its manifest
@@ -452,25 +451,27 @@ fn read_listed_manifests(table: &Table) -> Vec<ManifestFile> {
         .to_vec()
 }
 
-#[test]
-fn an_expiry_leaves_the_puffin_file_of_a_removed_deletion_vector_in_place() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn an_expiry_leaves_the_puffin_file_of_a_removed_deletion_vector_in_place() {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1), entry("b", 1, 2, 2)]).await;
     let delete_manifest = write_deletion_vector_manifest(
         &fixture,
         &appended,
         "vectors.puffin",
         "a.parquet",
         Some("b.parquet"),
-    );
+    )
+    .await;
     let carried = appended.manifest_list().data_manifests().cloned();
     let table = commit_manifests(
         &fixture,
         &appended,
         carried.chain([delete_manifest]).collect(),
-    );
+    )
+    .await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
 
@@ -483,21 +484,24 @@ fn an_expiry_leaves_the_puffin_file_of_a_removed_deletion_vector_in_place() {
     assert_eq!(objects, unreachable);
 }
 
-#[test]
-fn an_expiry_leaves_a_delete_manifest_without_a_live_file_that_the_oldest_kept_snapshot_names() {
-    let (fixture, created) = create_table(&[]);
-    let appended = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn an_expiry_leaves_a_delete_manifest_without_a_live_file_that_the_oldest_kept_snapshot_names()
+ {
+    let (fixture, created) = create_table(&[]).await;
+    let appended = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let delete_manifest =
-        write_deletion_vector_manifest(&fixture, &appended, "vectors.puffin", "a.parquet", None);
+        write_deletion_vector_manifest(&fixture, &appended, "vectors.puffin", "a.parquet", None)
+            .await;
     let carried = appended.manifest_list().data_manifests().cloned();
     let removing = commit_manifests(
         &fixture,
         &appended,
         carried.chain([delete_manifest]).collect(),
-    );
-    let table = commit_manifests(&fixture, &removing, read_listed_manifests(&removing));
+    )
+    .await;
+    let table = commit_manifests(&fixture, &removing, read_listed_manifests(&removing)).await;
 
-    let expiry = expire_all_but_current(&table);
+    let expiry = expire_all_but_current(&table).await;
     let unreachable = list_unreachable_objects(&table, &expiry.table);
     let objects = list_expired_snapshot_objects(&expiry);
 
@@ -513,12 +517,12 @@ fn an_expiry_leaves_a_delete_manifest_without_a_live_file_that_the_oldest_kept_s
     assert_eq!(objects, unreachable);
 }
 
-#[test]
-fn an_expiry_is_refused_a_manifest_that_the_current_snapshot_lists_again() {
-    let (fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn an_expiry_is_refused_a_manifest_that_the_current_snapshot_lists_again() {
+    let (fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let merging = lower_manifest_merge_threshold(&fixture);
-    let merged = append(&merging, vec![entry("b", 1, 2, 2)]);
+    let merged = append(&merging, vec![entry("b", 1, 2, 2)]).await;
     let window_start = pause_between_commits();
     let listed_again = first.manifest_list().data_manifests().next().unwrap();
     let kept = merged.manifest_list().data_manifests().cloned();
@@ -526,8 +530,9 @@ fn an_expiry_is_refused_a_manifest_that_the_current_snapshot_lists_again() {
         &fixture,
         &merged,
         kept.chain([listed_again.clone()]).collect(),
-    );
-    let expiry = expire_at(&table, window_start + WINDOW_MS);
+    )
+    .await;
+    let expiry = expire_at(&table, window_start + WINDOW_MS).await;
 
     let refused = expiry.table.collect_expired_objects(&expiry.expired).err();
 

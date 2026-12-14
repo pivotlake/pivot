@@ -319,43 +319,53 @@ impl DiskMetastore {
         Ok(())
     }
 
-    fn build_datastores(
+    async fn build_datastores(
         &self,
         dispatcher: &DataFlowDispatcher,
     ) -> Result<HashMap<String, Arc<dyn Datastore>>> {
-        let metastore_config = self.metastore_config.read().unwrap();
-        self.server_config
-            .datastores
-            .iter()
-            .chain(metastore_config.datastores.iter())
-            .map(|(name, config)| {
-                let datastore: Arc<dyn Datastore> = match config {
-                    DatastoreConfig::Pivotlake(config) => {
-                        let store = config.open_store(name, &self.secrets)?;
+        let configured = self.metastore_config.read().unwrap().datastores.clone();
+        let mut datastores = HashMap::new();
+        for (name, config) in self.server_config.datastores.iter().chain(&configured) {
+            let datastore: Arc<dyn Datastore> = match config {
+                DatastoreConfig::Pivotlake(config) => {
+                    let config = config.clone();
+                    let name = name.clone();
+                    let secrets = Arc::clone(&self.secrets);
+                    let dispatcher = dispatcher.clone();
+                    let cache = Arc::clone(&self.table_metadata_cache);
+                    let refresh_interval = self.refresh_interval;
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let store = config.open_store(&name, &secrets)?;
                         let maintenance = MaintenanceConfig {
-                            refresh_interval: self.refresh_interval,
+                            refresh_interval,
                             compaction: config.compaction(),
                             vacuum: config.vacuum(),
                         };
-                        PivotlakeDatastore::from_store(
+                        Ok(PivotlakeDatastore::from_store(
                             store,
-                            dispatcher,
+                            &dispatcher,
                             Some(maintenance),
                             config.table_format,
-                            Arc::clone(&self.table_metadata_cache),
-                        )?
-                    }
-                    DatastoreConfig::Iceberg(config) => IcebergDatastore::open(
+                            cache,
+                        )?)
+                    })
+                    .await
+                    .expect("opening the Pivotlake datastore panicked")?
+                }
+                DatastoreConfig::Iceberg(config) => {
+                    IcebergDatastore::open(
                         &config.catalog_config(name, &self.secrets)?,
                         self.external_store_factory(),
                         dispatcher,
                         self.refresh_interval,
                         Arc::clone(&self.table_metadata_cache),
-                    )?,
-                };
-                Ok((name.clone(), datastore))
-            })
-            .collect()
+                    )
+                    .await?
+                }
+            };
+            datastores.insert(name.clone(), datastore);
+        }
+        Ok(datastores)
     }
 }
 
@@ -402,12 +412,14 @@ fn find_default_datastore(
     defaults.pop().ok_or(Error::MissingDefault)
 }
 
+#[async_trait::async_trait]
 impl Metastore for DiskMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
         self.build_datastores(dispatcher)
+            .await
             .map_err(|error| Box::new(error) as catalog::metastore::Error)
     }
 

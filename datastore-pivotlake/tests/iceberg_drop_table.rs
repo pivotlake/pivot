@@ -13,8 +13,10 @@ use parquet_engine::RowGroupMetadata;
 use planner::catalog::SchemaQualifiedTableName;
 
 fn vacuum(db: &Database, now_ms: u64) {
-    Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone()))
-        .vacuum_all(now_ms)
+    db.runtime
+        .block_on(
+            Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())).vacuum_all(now_ms),
+        )
         .unwrap();
 }
 
@@ -150,7 +152,10 @@ fn refresh_removes_a_table_another_process_dropped() {
     index["version"] = (index["version"].as_u64().unwrap() + 1).into();
     std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
 
-    let changed = db.datastore.refresh_from_store().unwrap();
+    let changed = db
+        .runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
 
     assert!(changed);
     assert!(!db.datastore.contains_table(&name));

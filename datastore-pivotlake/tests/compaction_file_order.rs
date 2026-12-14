@@ -20,13 +20,19 @@ const FORMATS: [TableFormat; 2] = [TableFormat::Delta, TableFormat::Iceberg];
 /// The files of the table `t`, in the order the table lists them.
 fn list_files(database: &Database) -> Vec<FileRef> {
     let name = SchemaQualifiedTableName::in_default_schema("t");
-    database.datastore.table_files(&name).unwrap().unwrap()
+    database
+        .runtime
+        .block_on(database.datastore.table_files(&name))
+        .unwrap()
+        .unwrap()
 }
 
 /// The files of the table `t`, in the order maintenance holds them.
 fn list_files_in_order(database: &Database) -> Vec<ObjectPath> {
     let name = SchemaQualifiedTableName::in_default_schema("t");
-    let files = database.datastore.table_files_in_maintenance_order(&name);
+    let files = database
+        .runtime
+        .block_on(database.datastore.table_files_in_maintenance_order(&name));
     let files = files.unwrap().unwrap();
     files.into_iter().map(|file| file.path).collect()
 }
@@ -255,7 +261,7 @@ fn a_small_file_merge_takes_the_files_next_to_each_other_on_the_sort_key() {
 
         let name = SchemaQualifiedTableName::in_default_schema("t");
         let mut table = database.datastore.table_handle(&name).unwrap();
-        table.refresh().unwrap();
+        database.runtime.block_on(table.refresh()).unwrap();
         let entries = table.live_entries().unwrap();
         let mut id_ranges: Vec<(i64, i64)> = entries
             .iter()

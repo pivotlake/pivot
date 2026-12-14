@@ -3731,6 +3731,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "metastore-disk"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "catalog",
  "datastore-iceberg",
@@ -3743,6 +3744,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

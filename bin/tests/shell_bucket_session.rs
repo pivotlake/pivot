@@ -41,15 +41,13 @@ fn write_then_reopen(location: &str) -> Vec<i64> {
         .unwrap();
 
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot(location),
-                1,
-                32,
-                None,
-                DEFAULT_REFRESH_INTERVAL,
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot(location),
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
     assert_eq!(instance.location(), location);
     runtime.block_on(async {
@@ -67,15 +65,13 @@ fn write_then_reopen(location: &str) -> Vec<i64> {
     runtime.block_on(instance.shutdown());
 
     let reopened = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot(location),
-                1,
-                32,
-                None,
-                DEFAULT_REFRESH_INTERVAL,
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot(location),
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
     let output = runtime
         .block_on(reopened.executor().execute(

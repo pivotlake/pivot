@@ -3,11 +3,6 @@
 //! that client's token current. A catalog AWS serves takes AWS signatures
 //! instead: [`crate::aws`] tells such a catalog by its host and signs its
 //! requests.
-//!
-//! The Iceberg REST client is async. Every caller of this datastore runs on a
-//! blocking thread (a query is planned on the blocking pool), so each catalog
-//! call blocks on the ambient runtime, or on a runtime of the table crate's
-//! own when there is none (a sync test, a standalone tool).
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -20,7 +15,6 @@ use iceberg::{CatalogBuilder, ErrorKind};
 use iceberg_catalog_rest::{
     AuthManager, AuthSession, HttpClient, HttpRequest, RestCatalog, RestCatalogBuilder,
 };
-use iceberg_tables::block_on;
 use object_storage::S3Auth;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -109,7 +103,7 @@ impl IcebergCatalogConfig {
     /// `storage_factory` builds the file IO of every table the client loads,
     /// which a commit writes its manifests through; a query never uses it,
     /// every file it reads going through Pivot's ring.
-    pub(crate) fn build_client(
+    pub(crate) async fn build_client(
         &self,
         storage_factory: Arc<dyn StorageFactory>,
     ) -> Result<RestCatalog> {
@@ -148,8 +142,10 @@ impl IcebergCatalogConfig {
             }
             None => {}
         }
-        // `load` captures the current runtime before returning its future.
-        let catalog = block_on(builder.load(CATALOG_NAME, properties)).map_err(Box::new)?;
+        let catalog = builder
+            .load(CATALOG_NAME, properties)
+            .await
+            .map_err(Box::new)?;
         Ok(catalog)
     }
 }

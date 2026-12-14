@@ -113,10 +113,10 @@ pub fn lock_serial() -> MutexGuard<'static, ()> {
 /// at most once per test binary.
 pub fn start_server<F>(ring_slots: usize, build_catalog: F) -> u16
 where
-    F: FnOnce(&Dispatch) -> CatalogFixture + Send + 'static,
+    F: AsyncFnOnce(&Dispatch) -> CatalogFixture + Send + 'static,
 {
-    start_server_with_metastore(ring_slots, |dispatch| {
-        (build_catalog(dispatch), pivot_metastore())
+    start_server_with_metastore(ring_slots, async |dispatch| {
+        (build_catalog(dispatch).await, pivot_metastore())
     })
 }
 
@@ -127,8 +127,9 @@ pub fn pivot_metastore() -> Arc<dyn Metastore> {
     #[derive(Debug)]
     struct PivotMetastore;
 
+    #[async_trait::async_trait]
     impl Metastore for PivotMetastore {
-        fn open_datastores(
+        async fn open_datastores(
             &self,
             _dispatcher: &DataFlowDispatcher,
         ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -151,7 +152,7 @@ pub fn pivot_metastore() -> Arc<dyn Metastore> {
 /// server should consult for every login.
 pub fn start_server_with_metastore<F>(ring_slots: usize, build_catalog: F) -> u16
 where
-    F: FnOnce(&Dispatch) -> (CatalogFixture, Arc<dyn Metastore>) + Send + 'static,
+    F: AsyncFnOnce(&Dispatch) -> (CatalogFixture, Arc<dyn Metastore>) + Send + 'static,
 {
     start_server_with_tls(ring_slots, None, build_catalog)
 }
@@ -165,7 +166,7 @@ pub fn start_server_with_tls<F>(
     build_catalog: F,
 ) -> u16
 where
-    F: FnOnce(&Dispatch) -> (CatalogFixture, Arc<dyn Metastore>) + Send + 'static,
+    F: AsyncFnOnce(&Dispatch) -> (CatalogFixture, Arc<dyn Metastore>) + Send + 'static,
 {
     let port = pick_free_port();
     let workers = core_affinity::get_core_ids().unwrap().len().clamp(1, 4);
@@ -180,7 +181,7 @@ where
         rt.block_on(async move {
             // Build the datastores inside the runtime: a datastore that
             // self-manages maintenance spawns its tasks onto the ambient runtime.
-            let (CatalogFixture { catalog, data_dirs }, metastore) = build_catalog(&dispatch);
+            let (CatalogFixture { catalog, data_dirs }, metastore) = build_catalog(&dispatch).await;
             let mut server = Server::new(bind, dispatch, catalog, metastore).unwrap();
             if let Some(acceptor) = tls {
                 server = server.with_tls(acceptor);
@@ -238,7 +239,7 @@ pub fn server_port() -> u16 {
     *PORT.get_or_init(|| {
         let data_dir = TempDir::new().unwrap();
         DATA_DIR.set(data_dir.path().to_path_buf()).unwrap();
-        start_server(256, move |dispatch| {
+        start_server(256, async move |dispatch| {
             let datastore: Arc<dyn Datastore> = PivotlakeDatastore::open_with_format(
                 &data_dir.path().to_string_lossy(),
                 dispatch.dispatcher(),

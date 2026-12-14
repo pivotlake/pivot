@@ -7,20 +7,21 @@
 mod iceberg_support;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use catalog::datastore::DatastoreTransaction as _;
 use datastore_pivotlake::test_support::{
-    commit_external_append, hinted_version, live_data_file_names, logged_metadata_versions,
-    metadata_versions, set_table_property,
+    commit_external_append, hinted_version, hold_commit_lock, live_data_file_names,
+    logged_metadata_versions, metadata_versions, set_table_property, wait_for_queued_commits,
 };
 use datastore_pivotlake::{
     CatalogTable, DEFAULT_VACUUM_POLL, Error, PivotlakeDatastore, TableFormat, Vacuumer,
 };
 use iceberg_support::{
     Database, FIVE_HOURS_MS, append_version, collect_i64s, int_batch, int_parquet_bytes, names_in,
-    now_ms, parquet_files_in, shared_dispatcher, single_i64,
+    now_ms, parquet_files_in, shared_dispatcher, single_i64, try_insert_rows,
 };
 use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableMetadataCache,
@@ -31,6 +32,7 @@ use object_storage::{
 };
 use planner::catalog::SchemaQualifiedTableName;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 /// A database in a directory of its own, read and written through a store
 /// that counts its requests and fails the ones the faults name.
@@ -66,6 +68,8 @@ struct RacingCommit {
 struct RacingWriterStore {
     inner: Arc<dyn ObjectStore>,
     racing_commit: Mutex<Option<RacingCommit>>,
+    pause_manifest_write: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    panic_reading_manifest_list: AtomicBool,
 }
 
 impl ObjectStore for RacingWriterStore {
@@ -74,6 +78,13 @@ impl ObjectStore for RacingWriterStore {
     }
 
     fn get(&self, key: &ObjectPath) -> object_storage::Result<Option<Vec<u8>>> {
+        if key.as_str().ends_with(".avro")
+            && self
+                .panic_reading_manifest_list
+                .swap(false, Ordering::SeqCst)
+        {
+            panic!("injected panic loading the committed snapshot");
+        }
         self.inner.get(key)
     }
 
@@ -89,14 +100,15 @@ impl ObjectStore for RacingWriterStore {
             .unwrap()
             .take_if(|commit| key.as_str().ends_with(&commit.after_metadata_file));
         if let Some(commit) = racing_commit {
-            commit_external_append(
-                &commit.root_uri,
-                &commit.table_directory,
-                &commit.data_file,
-                &int_parquet_bytes(&[commit.value]),
-                1,
-            )
-            .unwrap();
+            tokio::runtime::Handle::current()
+                .block_on(commit_external_append(
+                    &commit.root_uri,
+                    &commit.table_directory,
+                    &commit.data_file,
+                    &int_parquet_bytes(&[commit.value]),
+                    1,
+                ))
+                .unwrap();
         }
         Ok(())
     }
@@ -106,6 +118,14 @@ impl ObjectStore for RacingWriterStore {
         key: &ObjectPath,
         apply: &mut dyn FnMut(Option<Vec<u8>>) -> Option<Vec<u8>>,
     ) -> object_storage::Result<()> {
+        if key.as_str() == "_pivot_manifest.json"
+            && let Some((started, resume)) = self.pause_manifest_write.lock().unwrap().take()
+        {
+            started.send(()).unwrap();
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the insert should finish while the manifest write is pending");
+        }
         self.inner.update(key, apply)
     }
 
@@ -150,10 +170,30 @@ fn open_database_with_racing_writer() -> (TempDir, Arc<RacingWriterStore>, Datab
     let store = Arc::new(RacingWriterStore {
         inner: Arc::new(LocalStore::new(directory.path()).unwrap()),
         racing_commit: Mutex::default(),
+        pause_manifest_write: Mutex::default(),
+        panic_reading_manifest_list: AtomicBool::default(),
     });
     let root = directory.path().to_string_lossy().into_owned();
     let db = Database::over_store(root, Arc::clone(&store) as Arc<dyn ObjectStore>);
     (directory, store, db)
+}
+
+#[test]
+fn insert_commits_while_create_schema_waits_for_the_store() {
+    let (_dir, store, mut db) = open_database_with_racing_writer();
+    db.execute("CREATE TABLE t (value BIGINT)");
+    let insert = iceberg_support::stage_insert(&db.datastore, "t", vec![int_batch(&[42])]);
+    let (started, writing) = oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    *store.pause_manifest_write.lock().unwrap() = Some((started, paused));
+    let committed = db.runtime.spawn(async move {
+        writing.await.unwrap();
+        insert.commit().await.unwrap();
+        resume.send(()).unwrap();
+    });
+    db.execute("CREATE SCHEMA analytics");
+    db.runtime.block_on(committed).unwrap();
+    assert_eq!(single_i64(&db.execute("SELECT value FROM t")), 42);
 }
 
 /// The copy of the table `name` the datastore of `db` holds now.
@@ -206,8 +246,8 @@ fn vacuum_from_another_process(db: &Database, now_ms: u64) {
         TableMetadataCache::new(DEFAULT_TABLE_METADATA_CACHE_BYTES),
     )
     .unwrap();
-    Vacuumer::new(DEFAULT_VACUUM_POLL, other_process)
-        .vacuum_all(now_ms)
+    db.runtime
+        .block_on(Vacuumer::new(DEFAULT_VACUUM_POLL, other_process).vacuum_all(now_ms))
         .unwrap();
 }
 
@@ -321,7 +361,9 @@ fn an_insert_whose_write_landed_behind_a_lost_answer_keeps_its_files_and_says_so
         .try_execute("INSERT INTO t VALUES (1)")
         .expect_err("the insert's outcome is unknown");
     let held_after_insert = hold_table(&db, "t").version();
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     let rows = db.execute("SELECT value FROM t");
 
     assert!(
@@ -346,6 +388,35 @@ fn an_insert_whose_write_landed_behind_a_lost_answer_keeps_its_files_and_says_so
 }
 
 #[test]
+fn a_lost_group_commit_reply_preserves_every_writers_files() {
+    let (_directory, faults, mut db) = open_faulty_database();
+    db.execute("CREATE TABLE t (value BIGINT)");
+    let table = hold_table(&db, "t");
+    faults.lost_put_answers.store(1, Ordering::SeqCst);
+
+    let errors = std::thread::scope(|scope| {
+        let paused = db.runtime.block_on(hold_commit_lock(&table));
+        let writers = [1, 2].map(|value| {
+            let datastore = &db.datastore;
+            scope.spawn(move || try_insert_rows(datastore, "t", vec![int_batch(&[value])]))
+        });
+        wait_for_queued_commits(&table, 2);
+        drop(paused);
+        writers.map(|writer| writer.join().unwrap().unwrap_err().to_string())
+    });
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (3)");
+    let rows = db.execute("SELECT value FROM t ORDER BY value");
+
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[0].contains("outcome is unknown"), "{errors:?}");
+    assert_eq!(hold_table(&db, "t").version(), 3);
+    assert_eq!(collect_i64s(&rows, 0), [1, 2, 3]);
+}
+
+#[test]
 fn a_commit_whose_write_never_answers_keeps_its_objects_and_says_so() {
     let (directory, faults, mut db) = open_faulty_database();
     db.execute("CREATE TABLE t (value BIGINT)");
@@ -353,8 +424,13 @@ fn a_commit_whose_write_never_answers_keeps_its_objects_and_says_so() {
     let mut table = hold_table(&db, "t");
     faults.fail_metadata_puts.store(true, Ordering::SeqCst);
 
-    let error = table
-        .append_data_file(ObjectPath::new("a.parquet"), &int_parquet_bytes(&[1]), None)
+    let error = db
+        .runtime
+        .block_on(table.append_data_file(
+            ObjectPath::new("a.parquet"),
+            &int_parquet_bytes(&[1]),
+            None,
+        ))
         .expect_err("the commit's outcome is unknown");
 
     assert!(error.may_have_committed());
@@ -413,7 +489,9 @@ fn an_insert_whose_version_cannot_be_loaded_succeeds_and_keeps_its_file() {
     db.execute("INSERT INTO t VALUES (1)");
     let held_after_insert = hold_table(&db, "t").version();
     faults.fail_gets.store(false, Ordering::SeqCst);
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     let count = db.execute("SELECT count(*) FROM t");
 
     assert_eq!(held_after_insert, 1);
@@ -455,7 +533,7 @@ fn an_unchanged_table_is_reported_unchanged_with_one_listing_and_no_read() {
     let mut table = hold_table(&db, "t");
     faults.take_requests();
 
-    let advanced = table.refresh().unwrap();
+    let advanced = db.runtime.block_on(table.refresh()).unwrap();
 
     let requests = faults.take_requests();
     assert!(!advanced);
@@ -469,17 +547,19 @@ fn a_version_committed_through_another_store_is_found_by_reading_only_it() {
     db.execute("CREATE TABLE t (value BIGINT)");
     let table_directory = db.table_directory("t");
     let mut table = hold_table(&db, "t");
-    let committed = commit_external_append(
-        &db.root_uri(),
-        &table_directory,
-        "a.parquet",
-        &int_parquet_bytes(&[1]),
-        1,
-    )
-    .unwrap();
+    let committed = db
+        .runtime
+        .block_on(commit_external_append(
+            &db.root_uri(),
+            &table_directory,
+            "a.parquet",
+            &int_parquet_bytes(&[1]),
+            1,
+        ))
+        .unwrap();
     faults.take_requests();
 
-    let advanced = table.refresh().unwrap();
+    let advanced = db.runtime.block_on(table.refresh()).unwrap();
 
     let requests = faults.take_requests();
     assert!(advanced);
@@ -497,8 +577,8 @@ fn tables_sharing_a_store_refresh_to_the_latest_version_from_wherever_they_are()
     db.execute("INSERT INTO t VALUES (1)");
     let mut latest = hold_table(&db, "t");
 
-    let advanced = pinned.refresh().unwrap();
-    let advanced_again = latest.refresh().unwrap();
+    let advanced = db.runtime.block_on(pinned.refresh()).unwrap();
+    let advanced_again = db.runtime.block_on(latest.refresh()).unwrap();
 
     assert!(advanced);
     assert_eq!(pinned.version(), latest.version());
@@ -514,7 +594,7 @@ fn the_version_a_store_committed_is_its_latest_without_a_read() {
     db.execute("INSERT INTO t VALUES (1)");
     faults.take_requests();
 
-    let advanced = held_before.refresh().unwrap();
+    let advanced = db.runtime.block_on(held_before.refresh()).unwrap();
 
     let requests = faults.take_requests();
     assert!(advanced);
@@ -532,18 +612,20 @@ fn a_store_whose_latest_seen_version_was_deleted_finds_the_current_one() {
     let directory = db.table_directory("t");
     let mut table = hold_table(&db, "t");
     let seen = table.version();
-    let committed = commit_external_append(
-        &db.root_uri(),
-        &directory,
-        "a.parquet",
-        &int_parquet_bytes(&[1]),
-        1,
-    )
-    .unwrap();
+    let committed = db
+        .runtime
+        .block_on(commit_external_append(
+            &db.root_uri(),
+            &directory,
+            "a.parquet",
+            &int_parquet_bytes(&[1]),
+            1,
+        ))
+        .unwrap();
     let seen_file = format!("metadata/v{seen:020}.metadata.json");
     std::fs::remove_file(db.table_path("t").join(seen_file)).unwrap();
 
-    let advanced = table.refresh().unwrap();
+    let advanced = db.runtime.block_on(table.refresh()).unwrap();
 
     assert_eq!(seen, 1);
     assert!(advanced);
@@ -577,7 +659,9 @@ fn a_commit_caps_the_metadata_log_at_the_tables_previous_versions_max() {
     let directory = db.table_directory("t");
     let cap_property = "write.metadata.previous-versions-max";
     set_table_property(&db.root_uri(), &directory, cap_property, "3").unwrap();
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
 
     for value in 0..5 {
         db.insert_rows("t", vec![int_batch(&[value])]);
@@ -598,8 +682,12 @@ fn an_expiry_whose_outcome_is_unknown_hands_back_no_metadata_file_to_delete() {
     let table_directory = db.table_directory("t");
     faults.fail_metadata_puts.store(true, Ordering::SeqCst);
 
-    let error = Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())
-        .vacuum_all(now_ms() + FIVE_HOURS_MS)
+    let error = db
+        .runtime
+        .block_on(
+            Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())
+                .vacuum_all(now_ms() + FIVE_HOURS_MS),
+        )
         .expect_err("the expiry's outcome is unknown");
 
     assert!(error.may_have_committed());
@@ -617,7 +705,9 @@ fn a_writer_whose_base_outlived_the_window_loses_after_its_successor_is_deleted(
     let window_property = "history.expire.max-snapshot-age-ms";
     set_table_property(&root, &directory, window_property, "1").unwrap();
     // The datastore holds version 2 from here on: a stale writer's base.
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     append_version(&db, &directory, "a.parquet");
     append_version(&db, &directory, "b.parquet");
     std::thread::sleep(Duration::from_millis(5));
@@ -645,7 +735,9 @@ fn a_commit_on_a_base_that_outlived_the_window_stands_when_another_writer_commit
     set_table_property(&root, &directory, window_property, "1").unwrap();
     // The datastore holds version 2, which is older than the window by the
     // time it commits on it.
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     *store.racing_commit.lock().unwrap() = Some(RacingCommit {
         after_metadata_file: format!("v{:020}.metadata.json", 3),
@@ -656,7 +748,9 @@ fn a_commit_on_a_base_that_outlived_the_window_stands_when_another_writer_commit
     });
 
     let inserted = db.try_execute("INSERT INTO t VALUES (1)");
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
     let rows = db.execute("SELECT value FROM t");
 
     assert_eq!(inserted.map(|_| ()), Ok(()));
@@ -756,4 +850,30 @@ fn a_table_that_wrote_its_hint_holds_no_file_named_version_hint_text() {
     let names = names_in(&metadata_dir);
     assert!(names.contains(&"pivot-version-hint.text".to_string()));
     assert!(!names.contains(&"version-hint.text".to_string()));
+}
+
+#[test]
+fn a_panic_after_publication_preserves_the_group_and_allows_the_next_insert() {
+    let (_directory, store, mut db) = open_database_with_racing_writer();
+    db.execute("CREATE TABLE t (value BIGINT)");
+    let table = hold_table(&db, "t");
+    store
+        .panic_reading_manifest_list
+        .store(true, Ordering::SeqCst);
+
+    let errors = std::thread::scope(|scope| {
+        let paused = db.runtime.block_on(hold_commit_lock(&table));
+        let first = scope.spawn(|| try_insert_rows(&db.datastore, "t", vec![int_batch(&[1])]));
+        wait_for_queued_commits(&table, 1);
+        let second = scope.spawn(|| try_insert_rows(&db.datastore, "t", vec![int_batch(&[2])]));
+        wait_for_queued_commits(&table, 2);
+        drop(paused);
+        [first, second].map(|writer| writer.join().unwrap().unwrap_err().to_string())
+    });
+    db.execute("INSERT INTO t VALUES (3)");
+    let rows = db.execute("SELECT value FROM t ORDER BY value");
+
+    assert!(errors[0].contains("panicked"), "{errors:?}");
+    assert!(errors[1].contains("outcome is unknown"), "{errors:?}");
+    assert_eq!(collect_i64s(&rows, 0), [1, 2, 3]);
 }

@@ -275,13 +275,17 @@ fn vacuum_reclaims_a_dropped_tables_storage_only_after_retention() {
     drop_table(&datastore, &dispatch, drop_request("t", false)).unwrap();
     let vacuumer = Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, datastore.clone()));
 
-    vacuumer.vacuum_all(now_ms()).unwrap();
+    common::test_runtime()
+        .block_on(vacuumer.vacuum_all(now_ms()))
+        .unwrap();
     assert!(
         table_dir.exists(),
         "within the retention window the dropped table's storage is kept"
     );
 
-    vacuumer.vacuum_all(now_ms() + FIVE_HOURS_MS).unwrap();
+    common::test_runtime()
+        .block_on(vacuumer.vacuum_all(now_ms() + FIVE_HOURS_MS))
+        .unwrap();
     assert!(
         !table_dir.exists(),
         "past the retention window the dropped table's storage is deleted"
@@ -327,7 +331,9 @@ fn refresh_removes_a_table_another_process_dropped() {
     manifest["version"] = (manifest["version"].as_u64().unwrap() + 1).into();
     std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
-    let changed = datastore.refresh_from_store().unwrap();
+    let changed = common::test_runtime()
+        .block_on(datastore.refresh_from_store())
+        .unwrap();
 
     assert!(changed);
     assert!(!datastore.contains_table(&name));

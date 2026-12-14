@@ -78,7 +78,7 @@ pub(crate) async fn run_shell(
         .into());
     }
 
-    let mut session = Session::open(&target, limits)?;
+    let mut session = Session::open(&target, limits).await?;
     let result = if interactive {
         run_prompt(&mut session).await
     } else {
@@ -190,8 +190,9 @@ struct Session {
 
 impl Session {
     /// Open the datastore (behind the opening spinner) into a fresh session.
-    fn open(target: &ShellTarget, limits: ShellLimits) -> Result<Self, Error> {
-        let instance = show_opening_progress(|| ShellInstance::open_with_limits(target, limits))
+    async fn open(target: &ShellTarget, limits: ShellLimits) -> Result<Self, Error> {
+        let instance = show_opening_progress(ShellInstance::open_with_limits(target, limits))
+            .await
             .map_err(Error::Open)?;
         Ok(Self {
             instance,
@@ -604,16 +605,14 @@ mod tests {
             .build()
             .unwrap();
         let mut session = runtime
-            .block_on(async {
-                Session::open(
-                    &ShellTarget::pivot(directory.path().to_str().unwrap()),
-                    ShellLimits {
-                        memory: Some("64m".parse().unwrap()),
-                        workers: Some(1),
-                        spill_directory: None,
-                    },
-                )
-            })
+            .block_on(Session::open(
+                &ShellTarget::pivot(directory.path().to_str().unwrap()),
+                ShellLimits {
+                    memory: Some("64m".parse().unwrap()),
+                    workers: Some(1),
+                    spill_directory: None,
+                },
+            ))
             .unwrap();
 
         let on_after_set = runtime.block_on(async {

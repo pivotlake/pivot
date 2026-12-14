@@ -62,8 +62,9 @@ enum ResourceLimitError {
 #[derive(Debug)]
 struct EphemeralMetastore;
 
+#[async_trait::async_trait]
 impl Metastore for EphemeralMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         _dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -151,13 +152,13 @@ impl ShellInstance {
     /// `location` is a local directory, or an object-store URI
     /// (`s3://bucket/prefix`, `gs://bucket/prefix`) whose credentials come
     /// from the environment.
-    pub fn open(location: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_with_limits(&ShellTarget::pivot(location), ShellLimits::default())
+    pub async fn open(location: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_limits(&ShellTarget::pivot(location), ShellLimits::default()).await
     }
 
     /// Open `target` with optional production resource limits. Values omitted
     /// from `limits` use the same defaults as [`open`](Self::open).
-    pub fn open_with_limits(
+    pub async fn open_with_limits(
         target: &ShellTarget,
         limits: ShellLimits,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -203,6 +204,7 @@ impl ShellInstance {
             spill_directory,
             DEFAULT_REFRESH_INTERVAL,
         )
+        .await
     }
 
     /// Open `target` with an explicit dispatch shape, spill directory and
@@ -217,20 +219,23 @@ impl ShellInstance {
     /// not it. The sweep spawns onto the ambient tokio runtime, of either
     /// flavor, so call this from within one, and keep that runtime for as
     /// long as the instance is used.
-    pub fn open_with_resources(
+    pub async fn open_with_resources(
         target: &ShellTarget,
         workers: usize,
         buffers: usize,
         spill_directory: Option<SpillDirectory>,
         refresh_interval: Duration,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let dispatch = DispatchOwner::new(Dispatch::spin_up_with_spill_directory(
-            workers,
-            buffers,
-            None,
-            spill_directory,
-        ));
-        let datastore = open_datastore(target, dispatch.dispatcher(), refresh_interval)?;
+        let dispatch = tokio::task::spawn_blocking(move || {
+            DispatchOwner::new(Dispatch::spin_up_with_spill_directory(
+                workers,
+                buffers,
+                None,
+                spill_directory,
+            ))
+        })
+        .await?;
+        let datastore = open_datastore(target, dispatch.dispatcher(), refresh_interval).await?;
         let metastore: Arc<dyn Metastore> = Arc::new(EphemeralMetastore);
         let catalog = Arc::new(
             PivotCatalog::new(
@@ -311,7 +316,7 @@ impl Drop for ShellInstance {
 /// a REST-catalog Iceberg datastore reads its tables' files through the
 /// process's own credential policy, the same one the `AWS_*` and `GOOGLE_*`
 /// variables set for a datastore in a bucket.
-fn open_datastore(
+async fn open_datastore(
     target: &ShellTarget,
     dispatcher: &DataFlowDispatcher,
     refresh_interval: Duration,
@@ -322,19 +327,26 @@ fn open_datastore(
             location,
             table_format,
         } => {
-            let store: Arc<dyn ObjectStore> = open_store(location)?.into();
-            let maintenance = MaintenanceConfig {
-                refresh_interval,
-                compaction: None,
-                vacuum: None,
-            };
-            Ok(PivotlakeDatastore::from_store(
-                store,
-                dispatcher,
-                Some(maintenance),
-                *table_format,
-                table_metadata_cache,
-            )?)
+            let location = location.clone();
+            let table_format = *table_format;
+            let dispatcher = dispatcher.clone();
+            let datastore = tokio::task::spawn_blocking(move || {
+                let store: Arc<dyn ObjectStore> = open_store(&location)?.into();
+                let maintenance = MaintenanceConfig {
+                    refresh_interval,
+                    compaction: None,
+                    vacuum: None,
+                };
+                PivotlakeDatastore::from_store(
+                    store,
+                    &dispatcher,
+                    Some(maintenance),
+                    table_format,
+                    table_metadata_cache,
+                )
+            })
+            .await??;
+            Ok(datastore)
         }
         ShellTarget::Iceberg(config) => Ok(IcebergDatastore::open(
             config,
@@ -342,7 +354,8 @@ fn open_datastore(
             dispatcher,
             refresh_interval,
             table_metadata_cache,
-        )?),
+        )
+        .await?),
     }
 }
 

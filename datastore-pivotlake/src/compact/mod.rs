@@ -698,7 +698,7 @@ impl CompacterActor {
                 Err(Error::CommitConflict { file, .. }) => {
                     // The merge's outputs are already deleted; have the table
                     // refreshed to see what the conflicting writer left.
-                    let table = match self.refresh_published_table(id) {
+                    let table = match self.refresh_published_table(id).await {
                         Ok(table) => table,
                         Err(error) => {
                             drain_merges(&mut in_flight).await;
@@ -746,8 +746,8 @@ impl CompacterActor {
 
     /// Have the datastore refresh the table `id` from storage and publish
     /// it, and hand back the published copy.
-    fn refresh_published_table(&self, id: Uuid) -> Result<CatalogTable> {
-        self.datastore.refresh_table_from_store(&id)?;
+    async fn refresh_published_table(&self, id: Uuid) -> Result<CatalogTable> {
+        self.datastore.refresh_table_from_store(&id).await?;
         self.find_published_table(id)
     }
 

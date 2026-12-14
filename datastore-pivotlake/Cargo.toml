@@ -21,8 +21,7 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# `DatastoreTransaction::commit` is async: this datastore self-offloads a
-# writing commit to the blocking pool and finishes a read-only one inline.
+# Transactions await their turn to commit and the format's write.
 async-trait = "0.1"
 # A datastore self-manages its background maintenance (periodic refresh,
 # compaction, vacuum), spawning tasks onto the ambient runtime and driving merge
@@ -61,9 +60,7 @@ test-support = ["object-storage/test-support", "iceberg-tables/test-support"]
 # Self-dependency to turn on `test-support` for this crate's own integration
 # tests (so they can use `datastore_pivotlake::test_support`).
 datastore-pivotlake = { path = ".", features = ["test-support"] }
-# `PivotCatalog::commit_transaction` is async (a commit that wrote files hops to
-# the blocking pool), so the tests block on it with a current-thread runtime; the
-# compaction tests drive a full sweep on a multi-thread runtime.
+# Tests drive commits and compaction on both current-thread and multi-thread runtimes.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 # `test-util` exposes dispatch's single-operator test harness for the Parquet
 # reader unit/integration tests.

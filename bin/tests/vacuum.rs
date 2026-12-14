@@ -37,6 +37,7 @@ async fn vacuum_expires_an_iceberg_tables_snapshots_and_deletes_only_what_they_u
         None,
         DEFAULT_REFRESH_INTERVAL,
     )
+    .await
     .unwrap();
     let executor = instance.executor();
     for sql in [
@@ -52,7 +53,9 @@ async fn vacuum_expires_an_iceberg_tables_snapshots_and_deletes_only_what_they_u
     let table_directory = table_dir.file_name().unwrap().to_str().unwrap();
     let retired = live_data_file_names(root, table_directory).unwrap()[0].clone();
     let bytes = fs::read(table_dir.join(&retired)).unwrap();
-    commit_external_replace(root, table_directory, &[&retired], "b.parquet", &bytes, 1).unwrap();
+    commit_external_replace(root, table_directory, &[&retired], "b.parquet", &bytes, 1)
+        .await
+        .unwrap();
     let window = "history.expire.max-snapshot-age-ms";
     set_table_property(root, table_directory, window, "1").unwrap();
     std::thread::sleep(Duration::from_millis(5));
@@ -102,6 +105,7 @@ async fn vacuum_in_shell_reclaims_expired_files_and_dropped_tables() {
         None,
         DEFAULT_REFRESH_INTERVAL,
     )
+    .await
     .unwrap();
     let executor = instance.executor();
     for sql in [
@@ -193,6 +197,7 @@ async fn vacuum_reports_unsupported_forms_and_cleanup_errors() {
         None,
         DEFAULT_REFRESH_INTERVAL,
     )
+    .await
     .unwrap();
     let executor = instance.executor();
     executor

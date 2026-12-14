@@ -23,8 +23,9 @@ pub fn trust_metastore() -> Arc<dyn Metastore> {
     #[derive(Debug)]
     struct TrustMetastore;
 
+    #[async_trait::async_trait]
     impl Metastore for TrustMetastore {
-        fn open_datastores(
+        async fn open_datastores(
             &self,
             _dispatcher: &DataFlowDispatcher,
         ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -136,10 +137,13 @@ pub fn shared_dispatcher(workers: usize, buffers: usize) -> DataFlowDispatcher {
 pub fn commit_datastore_transaction(
     transaction: Arc<dyn DatastoreTransaction>,
 ) -> CatalogResult<()> {
+    test_runtime().block_on(transaction.commit())
+}
+
+pub fn test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(transaction.commit())
 }
 
 pub fn parquet_table(
@@ -186,7 +190,9 @@ pub fn current_parquet(
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema(name))
         .expect("table exists");
-    table.refresh().expect("manifest reload");
+    test_runtime()
+        .block_on(table.refresh())
+        .expect("manifest reload");
     table.select_scan(&[]).expect("select scan")
 }
 

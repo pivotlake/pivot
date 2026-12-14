@@ -19,12 +19,10 @@ async-trait = "0.1"
 # The signature a catalog served by AWS takes on every request.
 aws-sigv4 = "1"
 tracing = { workspace = true }
-# The REST catalog client is async: catalog calls block on the ambient runtime
-# from the blocking pool, or on a runtime of this crate's own when there is
-# none; the background refresh is a timer task on the ambient runtime.
+# Catalog requests and periodic refresh run on the caller's runtime.
 # `sync` for the lock an OAuth2 session renews its token under; `macros` for
 # the refresh task's wait on its tick or its stop signal, whichever is first.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 # The catalog client builds each table's file IO from a storage factory of
 # this crate's over Pivot's stores. The crate's storage traits are
 # object-safe through typetag, which asks every implementation to serialize.

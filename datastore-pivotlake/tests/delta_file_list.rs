@@ -49,7 +49,11 @@ fn reopen(db: Database) -> Database {
 /// How many files the table `name` holds.
 fn count_files(db: &Database, name: &str) -> usize {
     let name = SchemaQualifiedTableName::in_default_schema(name);
-    db.datastore.table_files(&name).unwrap().unwrap().len()
+    db.runtime
+        .block_on(db.datastore.table_files(&name))
+        .unwrap()
+        .unwrap()
+        .len()
 }
 
 #[test]
@@ -116,8 +120,12 @@ fn a_table_of_more_partitions_than_fit_any_group_is_scanned_and_compacted_whole(
     reopened.compact("t", true);
 
     let files = reopened
-        .datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("t"))
+        .runtime
+        .block_on(
+            reopened
+                .datastore
+                .table_files(&SchemaQualifiedTableName::in_default_schema("t")),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(files.len() as i64, PARTITIONS);

@@ -56,14 +56,14 @@ fn entry_in(name: &str, rows: i64, partition: PartitionValues) -> AddedDataFile 
     }
 }
 
-#[test]
-fn an_entry_round_trips_through_a_manifest_record() {
+#[tokio::test]
+async fn an_entry_round_trips_through_a_manifest_record() {
     let columns = [
         column("id", Type::UInt64),
         column("name", Type::Utf8),
         column("day", Type::Date),
     ];
-    let (fixture, created) = create_table_of(&columns, &["day".to_string()], &[]);
+    let (fixture, created) = create_table_of(&columns, &["day".to_string()], &[]).await;
     let on_day = |day: i32| {
         PartitionValues::from([("day".to_string(), scalar(Date32Array::from(vec![day])))])
     };
@@ -91,12 +91,13 @@ fn an_entry_round_trips_through_a_manifest_record() {
         )),
         sort_order_id: None,
     };
-    let hundred_rows_before = append(&created, vec![entry_in("pivot-0", 100, on_day(19_999))]);
+    let hundred_rows_before =
+        append(&created, vec![entry_in("pivot-0", 100, on_day(19_999))]).await;
 
     let data_file = entry
         .create_data_file(created.metadata(), created.location())
         .unwrap();
-    append(&hundred_rows_before, vec![entry.clone()]);
+    append(&hundred_rows_before, vec![entry.clone()]).await;
     let loaded = load(&fixture);
     let read = live_entry(&loaded, "pivot-1.parquet");
 
@@ -124,16 +125,18 @@ fn an_entry_round_trips_through_a_manifest_record() {
     assert_eq!(read_commit_sequence(&loaded, "pivot-1.parquet"), 2);
 }
 
-#[test]
-fn an_existing_entry_keeps_its_own_numbers() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn an_existing_entry_keeps_its_own_numbers() {
+    let (fixture, created) = create_table(&[]).await;
     let table = append(
         &created,
         vec![entry("a", 10, 1, 10), entry("b", 10, 11, 20)],
-    );
-    let table = append(&table, vec![entry("c", 10, 21, 30)]);
+    )
+    .await;
+    let table = append(&table, vec![entry("c", 10, 21, 30)]).await;
 
     commit_replace(&table, &["a.parquet"], vec![entry("d", 10, 1, 10)])
+        .await
         .unwrap()
         .expect("no other writer");
     let loaded = load(&fixture);
@@ -145,10 +148,10 @@ fn an_existing_entry_keeps_its_own_numbers() {
     assert!(live_entry(&loaded, "b.parquet").partition.is_none());
 }
 
-#[test]
-fn a_null_partition_value_round_trips_as_a_null_scalar() {
+#[tokio::test]
+async fn a_null_partition_value_round_trips_as_a_null_scalar() {
     let columns = [column("name", Type::Utf8)];
-    let (fixture, created) = create_table_of(&columns, &["name".to_string()], &[]);
+    let (fixture, created) = create_table_of(&columns, &["name".to_string()], &[]).await;
     let no_name = Scalar::new(arrow_array::new_null_array(
         &planner::types::physical_arrow_type(&Type::Utf8),
         1,
@@ -162,7 +165,7 @@ fn a_null_partition_value_round_trips_as_a_null_scalar() {
     let data_file = entry
         .create_data_file(created.metadata(), created.location())
         .unwrap();
-    append(&created, vec![entry]);
+    append(&created, vec![entry]).await;
     let read = live_entry(&load(&fixture), "pivot-1.parquet")
         .partition
         .unwrap();
@@ -174,9 +177,9 @@ fn a_null_partition_value_round_trips_as_a_null_scalar() {
 /// A derived partition value (a day of a timestamp) is recorded in the
 /// type its transform produces, keyed by the field's name, and reads back
 /// as a scalar of that type.
-#[test]
-fn a_derived_partition_value_is_recorded_in_its_transforms_type() {
-    let (fixture, _created) = create_table_of(&[column("at", Type::Timestamp)], &[], &[]);
+#[tokio::test]
+async fn a_derived_partition_value_is_recorded_in_its_transforms_type() {
+    let (fixture, _created) = create_table_of(&[column("at", Type::Timestamp)], &[], &[]).await;
     let table = repartition(&fixture, &[("at", "at_day", Transform::Day)]);
     let entry = entry_in(
         "pivot-1",
@@ -190,7 +193,7 @@ fn a_derived_partition_value_is_recorded_in_its_transforms_type() {
     let data_file = entry
         .create_data_file(table.metadata(), table.location())
         .unwrap();
-    append(&table, vec![entry]);
+    append(&table, vec![entry]).await;
     let read = live_entry(&load(&fixture), "pivot-1.parquet")
         .partition
         .unwrap();
@@ -203,18 +206,18 @@ fn a_derived_partition_value_is_recorded_in_its_transforms_type() {
     assert_eq!(day.as_primitive::<Date32Type>().value(0), 19_723);
 }
 
-#[test]
-fn a_file_of_an_earlier_partition_spec_reads_its_tuple_by_that_specs_fields() {
+#[tokio::test]
+async fn a_file_of_an_earlier_partition_spec_reads_its_tuple_by_that_specs_fields() {
     let columns = [column("v", Type::Int64), column("at", Type::Timestamp)];
-    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]);
+    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]).await;
     let seven = PartitionValues::from([("v".to_string(), scalar(Int64Array::from(vec![7])))]);
-    append(&created, vec![entry_in("by-value", 1, seven)]);
+    append(&created, vec![entry_in("by-value", 1, seven)]).await;
     let repartitioned = repartition(&fixture, &[("at", "at_day", Transform::Day)]);
     let new_years_day = PartitionValues::from([(
         "at_day".to_string(),
         scalar(Date32Array::from(vec![19_723])),
     )]);
-    let written = append(&repartitioned, vec![entry_in("by-day", 1, new_years_day)]);
+    let written = append(&repartitioned, vec![entry_in("by-day", 1, new_years_day)]).await;
 
     let by_value = live_entry(&written, "by-value.parquet");
     let by_day = live_entry(&written, "by-day.parquet");
@@ -237,9 +240,9 @@ fn a_file_of_an_earlier_partition_spec_reads_its_tuple_by_that_specs_fields() {
     );
 }
 
-#[test]
-fn a_day_partition_is_shown_by_its_fields_name_and_its_date() {
-    let (fixture, _created) = create_table_of(&[column("at", Type::Timestamp)], &[], &[]);
+#[tokio::test]
+async fn a_day_partition_is_shown_by_its_fields_name_and_its_date() {
+    let (fixture, _created) = create_table_of(&[column("at", Type::Timestamp)], &[], &[]).await;
     let table = repartition(&fixture, &[("at", "at_day", Transform::Day)]);
     let write_on_day = |name: &str, day: Option<i32>| {
         let on_day = scalar(Date32Array::from(vec![day]));
@@ -252,7 +255,8 @@ fn a_day_partition_is_shown_by_its_fields_name_and_its_date() {
             write_on_day("new-years-day", Some(19_723)),
             write_on_day("unknown-day", None),
         ],
-    );
+    )
+    .await;
 
     let description = describe(&written);
 
@@ -271,8 +275,8 @@ fn a_day_partition_is_shown_by_its_fields_name_and_its_date() {
     );
 }
 
-#[test]
-fn a_partition_holds_the_tuple_its_file_was_recorded_with() {
+#[tokio::test]
+async fn a_partition_holds_the_tuple_its_file_was_recorded_with() {
     let columns = [
         column("flag", Type::Boolean),
         column("count", Type::Int64),
@@ -280,7 +284,7 @@ fn a_partition_holds_the_tuple_its_file_was_recorded_with() {
         column("ratio", Type::Float64),
     ];
     let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
-    let (_fixture, created) = create_table_of(&columns, &names, &[]);
+    let (_fixture, created) = create_table_of(&columns, &names, &[]).await;
     let tuple = PartitionValues::from([
         ("flag".to_string(), scalar(BooleanArray::from(vec![true]))),
         ("count".to_string(), scalar(Int64Array::from(vec![-7]))),
@@ -293,7 +297,7 @@ fn a_partition_holds_the_tuple_its_file_was_recorded_with() {
             scalar(Float64Array::from(vec![None::<f64>])),
         ),
     ]);
-    let written = append(&created, vec![entry_in("a", 1, tuple)]);
+    let written = append(&created, vec![entry_in("a", 1, tuple)]).await;
 
     let partition = list_partitions(&written).remove(0);
 
@@ -308,11 +312,11 @@ fn a_partition_holds_the_tuple_its_file_was_recorded_with() {
     );
 }
 
-#[test]
-fn partition_tuples_order_as_their_values_do() {
+#[tokio::test]
+async fn partition_tuples_order_as_their_values_do() {
     let columns = [column("number", Type::Int32), column("text", Type::Utf8)];
     let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
-    let (_fixture, created) = create_table_of(&columns, &names, &[]);
+    let (_fixture, created) = create_table_of(&columns, &names, &[]).await;
     let int = |value: i32| Some(Literal::int(value));
     let text = |value: &str| Some(Literal::string(value));
     let entry_of = |position: usize, number: Option<i32>, word: &str| {
@@ -337,7 +341,7 @@ fn partition_tuples_order_as_their_values_do() {
     .map(|(position, (number, word))| entry_of(position, number, word))
     .collect();
 
-    let written = append(&created, entries);
+    let written = append(&created, entries).await;
 
     let tuples: Vec<Vec<Option<Literal>>> = list_partitions(&written)
         .iter()
@@ -355,17 +359,17 @@ fn partition_tuples_order_as_their_values_do() {
     );
 }
 
-#[test]
-fn partitions_are_listed_in_the_order_of_their_values() {
+#[tokio::test]
+async fn partitions_are_listed_in_the_order_of_their_values() {
     let columns = [column("ratio", Type::Float64)];
-    let (_fixture, created) = create_table_of(&columns, &["ratio".to_string()], &[]);
+    let (_fixture, created) = create_table_of(&columns, &["ratio".to_string()], &[]).await;
     let ratios = [Some(2.0), Some(0.0), None, Some(-0.0), Some(-1.5)];
     let entries = ratios.into_iter().enumerate().map(|(position, ratio)| {
         let ratio = scalar(Float64Array::from(vec![ratio]));
         let tuple = PartitionValues::from([("ratio".to_string(), ratio)]);
         entry_in(&format!("file-{position}"), 1, tuple)
     });
-    let written = append(&created, entries.collect());
+    let written = append(&created, entries.collect()).await;
     let listed = list_partitions(&written);
 
     let mut by_value = listed.clone();
@@ -599,10 +603,10 @@ fn build_page_entry(columns: &[&str]) -> AddedDataFile {
     }
 }
 
-#[test]
-fn a_sort_columns_long_string_bounds_are_recorded_whole() {
+#[tokio::test]
+async fn a_sort_columns_long_string_bounds_are_recorded_whole() {
     let columns = [column("url", Type::Utf8)];
-    let (_fixture, table) = create_table_of(&columns, &[], &["url".to_string()]);
+    let (_fixture, table) = create_table_of(&columns, &[], &["url".to_string()]).await;
     let entry = build_page_entry(&["url"]);
 
     let data_file = entry
@@ -613,10 +617,10 @@ fn a_sort_columns_long_string_bounds_are_recorded_whole() {
     assert_eq!(data_file.upper_bounds()[&1], Datum::string(LAST_PAGE));
 }
 
-#[test]
-fn a_long_string_bound_of_a_column_outside_the_sort_order_is_cut() {
+#[tokio::test]
+async fn a_long_string_bound_of_a_column_outside_the_sort_order_is_cut() {
     let columns = [column("url", Type::Utf8), column("referrer", Type::Utf8)];
-    let (_fixture, table) = create_table_of(&columns, &[], &["url".to_string()]);
+    let (_fixture, table) = create_table_of(&columns, &[], &["url".to_string()]).await;
     let entry = build_page_entry(&["referrer"]);
 
     let data_file = entry
@@ -635,13 +639,13 @@ fn a_long_string_bound_of_a_column_outside_the_sort_order_is_cut() {
     );
 }
 
-#[test]
-fn every_sort_column_reads_its_long_string_bounds_back_whole_from_a_manifest() {
+#[tokio::test]
+async fn every_sort_column_reads_its_long_string_bounds_back_whole_from_a_manifest() {
     let columns = [column("site", Type::Utf8), column("url", Type::Utf8)];
     let sort_by = ["site".to_string(), "url".to_string()];
-    let (fixture, created) = create_table_of(&columns, &[], &sort_by);
+    let (fixture, created) = create_table_of(&columns, &[], &sort_by).await;
 
-    append(&created, vec![build_page_entry(&["site", "url"])]);
+    append(&created, vec![build_page_entry(&["site", "url"])]).await;
     let read = live_entry(&load(&fixture), "pivot-1.parquet")
         .stats
         .unwrap();

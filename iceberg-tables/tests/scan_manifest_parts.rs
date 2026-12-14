@@ -56,16 +56,17 @@ fn entry_of_v_and_w(name: &str, v: i64, w: i64) -> AddedDataFile {
     }
 }
 
-#[test]
-fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
-    let (fixture, created) = create_partitioned_table();
+#[tokio::test]
+async fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
+    let (fixture, created) = create_partitioned_table().await;
     append(
         &created,
         vec![
             fixture.write_file("seven", 7),
             fixture.write_file("nine", 9),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     selected(&opened, &[]);
     fixture.delete_data_manifests(&opened);
@@ -75,16 +76,17 @@ fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
     assert_eq!(files, ["seven.parquet", "nine.parquet"]);
 }
 
-#[test]
-fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held() {
-    let (fixture, created) = create_partitioned_table();
+#[tokio::test]
+async fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held() {
+    let (fixture, created) = create_partitioned_table().await;
     append(
         &created,
         vec![
             fixture.write_file("seven", 7),
             fixture.write_file("nine", 9),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     selected(&opened, &v_equals(7));
     fixture.delete_data_manifests(&opened);
@@ -94,17 +96,18 @@ fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held()
     assert_eq!(files, ["nine.parquet"]);
 }
 
-#[test]
-fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
+#[tokio::test]
+async fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
     let columns = [column("v", Type::Int64), column("w", Type::Int64)];
-    let (fixture, created) = create_table_of(&columns, &[], &[]);
+    let (fixture, created) = create_table_of(&columns, &[], &[]).await;
     append(
         &created,
         vec![
             entry_of_v_and_w("low", 1, 10),
             entry_of_v_and_w("high", 2, 20),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     opened.select_scan(&v_equals(5)).unwrap();
     fixture.delete_data_manifests(&opened);
@@ -114,10 +117,10 @@ fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
     assert!(selection.row_groups.row_groups().is_empty());
 }
 
-#[test]
-fn a_version_under_another_partition_spec_scans_through_the_parts_an_earlier_one_read() {
-    let (fixture, created) = create_partitioned_table();
-    let written = append(&created, vec![fixture.write_file("seven", 7)]);
+#[tokio::test]
+async fn a_version_under_another_partition_spec_scans_through_the_parts_an_earlier_one_read() {
+    let (fixture, created) = create_partitioned_table().await;
+    let written = append(&created, vec![fixture.write_file("seven", 7)]).await;
     written.select_scan(&[]).unwrap();
     let repartitioned = repartition(&fixture, &[("v", "v_bucket", Transform::Bucket(4))]);
     fixture.delete_data_manifests(&repartitioned);
@@ -135,11 +138,11 @@ fn list_manifest_paths(table: &Table) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others_held() {
-    let (fixture, created) = create_partitioned_table();
-    let first = append(&created, vec![fixture.write_file("seven", 7)]);
-    let second = append(&first, vec![fixture.write_file("nine", 9)]);
+#[tokio::test]
+async fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others_held() {
+    let (fixture, created) = create_partitioned_table().await;
+    let first = append(&created, vec![fixture.write_file("seven", 7)]).await;
+    let second = append(&first, vec![fixture.write_file("nine", 9)]).await;
     selected(&second, &[]);
     let manifests = list_manifest_paths(&second);
     let forgotten = fixture.location.find_path_for_uri(&manifests[0]).unwrap();
@@ -152,10 +155,10 @@ fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others
     assert!(!second.list_cached_manifest_parts(&manifests[1]).is_empty());
 }
 
-#[test]
-fn a_forgotten_manifest_is_read_again() {
-    let (fixture, created) = create_partitioned_table();
-    let written = append(&created, vec![fixture.write_file("seven", 7)]);
+#[tokio::test]
+async fn a_forgotten_manifest_is_read_again() {
+    let (fixture, created) = create_partitioned_table().await;
+    let written = append(&created, vec![fixture.write_file("seven", 7)]).await;
     written.select_scan(&[]).unwrap();
     let manifests = list_manifest_paths(&written);
     let forgotten = fixture.location.find_path_for_uri(&manifests[0]).unwrap();

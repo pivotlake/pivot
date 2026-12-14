@@ -18,6 +18,12 @@ use std::path::Path;
 
 const RING_BUFFERS: usize = 64 * 1024 * 1024 / BUFFER_SIZE;
 
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+}
+
 /// Write `values` as a small SNAPPY Parquet file (single Int64 `Timestamp`
 /// column) into `dir` under `file_name`. A table created over `dir` picks it
 /// up as a small input for the compacter to merge.
@@ -166,11 +172,7 @@ fn create_table(
         .unwrap()
         .collect()
         .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(transaction.commit())
-        .unwrap();
+    test_runtime().block_on(transaction.commit()).unwrap();
 }
 
 fn create_wide_sorted_table(
@@ -223,11 +225,7 @@ fn create_wide_sorted_table(
         .unwrap()
         .collect()
         .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(transaction.commit())
-        .unwrap();
+    test_runtime().block_on(transaction.commit()).unwrap();
 }
 
 /// Create an empty table partitioned by its `Partition` column.
@@ -265,11 +263,7 @@ fn create_partitioned_table(
         .unwrap()
         .collect()
         .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(transaction.commit())
-        .unwrap();
+    test_runtime().block_on(transaction.commit()).unwrap();
 }
 
 fn partition_value(value: i64) -> crate::file_entry::PartitionValues {
@@ -286,7 +280,9 @@ fn fresh_parquet(datastore: &PivotlakeDatastore, name: &str) -> Arc<ParquetTable
     let mut table = datastore
         .table_handle(&SchemaQualifiedTableName::in_default_schema(name))
         .expect("table exists");
-    table.refresh().expect("refresh the table");
+    test_runtime()
+        .block_on(table.refresh())
+        .expect("refresh the table");
     table.select_scan(&[]).expect("select scan")
 }
 
@@ -421,12 +417,19 @@ fn a_round_keeps_merging_until_no_pair_overlaps() {
         true,
     );
     let name = SchemaQualifiedTableName::in_default_schema("events");
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let runtime = test_runtime();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     let target = files.iter().map(|file| file.size).min().unwrap();
 
     run_one_sweep_with_pair_layout(target, datastore.clone());
 
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     assert!(
         files.iter().all(|file| !matches!(
             file.path.name(),
@@ -470,12 +473,19 @@ fn concurrent_merges_never_share_an_input() {
         true,
     );
     let name = SchemaQualifiedTableName::in_default_schema("events");
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let runtime = test_runtime();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     let target = files.iter().map(|file| file.size).min().unwrap();
 
     run_one_sweep_with(target, 3, 2, datastore.clone());
 
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     assert!(
         files
             .iter()
@@ -505,18 +515,19 @@ fn final_command_bypasses_small_file_guards() {
     create_partitioned_table(&datastore, dispatch.dispatcher(), "events");
     let name = SchemaQualifiedTableName::in_default_schema("events");
     let mut table = datastore.table_handle(&name).unwrap();
+    let runtime = test_runtime();
     for (file, partition) in [("a", 1), ("b", 1), ("c", 2), ("d", 2)] {
         let file = format!("{file}.parquet");
         write_partitioned_parquet_file(encoded.path(), &file, vec![partition], partition);
-        table
-            .append_data_file(
+        runtime
+            .block_on(table.append_data_file(
                 ObjectPath::new(&file),
                 &std::fs::read(encoded.path().join(&file)).unwrap(),
                 Some(partition_value(partition)),
-            )
+            ))
             .unwrap();
     }
-    datastore.refresh_from_store().unwrap();
+    runtime.block_on(datastore.refresh_from_store()).unwrap();
     let table = datastore.table_handle(&name).unwrap();
     let target = table
         .file_refs()
@@ -677,43 +688,26 @@ fn compaction_merges_registered_files_and_swaps_datastore() {
         Some(Path::new("events")),
         false,
     );
-    assert_eq!(
-        datastore
-            .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
-            .unwrap()
-            .unwrap()
-            .len(),
-        6
-    );
+    let name = SchemaQualifiedTableName::in_default_schema("events");
+    let runtime = test_runtime();
+    let inputs = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inputs.len(), 6);
+    let total = inputs.iter().map(|file| file.size).sum();
 
-    let total: u64 = datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
-        .unwrap()
-        .unwrap()
-        .iter()
-        .map(|f| f.size)
-        .sum();
     run_one_sweep(total, datastore.clone());
 
-    assert_eq!(
-        datastore
-            .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
-            .unwrap()
-            .unwrap()
-            .len(),
-        1
-    );
+    let outputs = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].path.as_str().starts_with("pivot-"));
     let parquet = fresh_parquet(&datastore, "events");
     assert_eq!(parquet.row_groups().len(), 1);
     assert_eq!(parquet.row_groups()[0].num_rows, 15);
-    assert!(
-        datastore
-            .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
-            .unwrap()
-            .unwrap()
-            .iter()
-            .all(|f| f.path.as_str().starts_with("pivot-"))
-    );
 
     dispatch.exit();
 }
@@ -799,11 +793,18 @@ fn layout_optimization_merges_the_highest_overlap_large_pair() {
         true,
     );
     let name = SchemaQualifiedTableName::in_default_schema("events");
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let runtime = test_runtime();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     let target = files.iter().map(|file| file.size).min().unwrap();
     run_one_sweep_with_pair_layout(target, datastore.clone());
 
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let files = runtime
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     assert_eq!(files.len(), 2);
     assert!(
         files.iter().any(|file| file.path.name() == "c.parquet"),
@@ -1307,6 +1308,7 @@ fn compaction_preserves_partitioned_table_metadata_and_rows() {
     ];
     let name = SchemaQualifiedTableName::in_default_schema("events");
     let mut table = datastore.table_handle(&name).unwrap();
+    let runtime = test_runtime();
     for (file_name, value) in inputs {
         write_partitioned_parquet_file(
             encoded.path(),
@@ -1314,17 +1316,17 @@ fn compaction_preserves_partitioned_table_metadata_and_rows() {
             vec![value * 10, value * 10 + 1],
             value,
         );
-        table
-            .append_data_file(
+        runtime
+            .block_on(table.append_data_file(
                 ObjectPath::new(file_name),
                 &std::fs::read(encoded.path().join(file_name)).unwrap(),
                 Some(partition_value(value)),
-            )
+            ))
             .unwrap();
     }
     let before_version = table.version();
     assert_eq!(table.file_refs().unwrap().len(), 4);
-    assert!(datastore.refresh_from_store().unwrap());
+    assert!(runtime.block_on(datastore.refresh_from_store()).unwrap());
 
     let target = table
         .file_refs()
@@ -1363,7 +1365,7 @@ fn compaction_preserves_partitioned_table_metadata_and_rows() {
     // Reload from Delta rather than trusting the in-memory swap. Exactly one
     // output per partition remains, and every original row is still present.
     let mut reloaded = datastore.table_handle(&name).unwrap();
-    reloaded.refresh().unwrap();
+    runtime.block_on(reloaded.refresh()).unwrap();
     assert_eq!(reloaded.file_refs().unwrap().len(), 2);
     let partitions = reloaded.file_partitions().unwrap();
     assert_eq!(partitions.len(), 2);
@@ -1464,24 +1466,22 @@ fn compaction_works_on_store_relative_tables() {
         Some(Path::new("events")),
         false,
     );
-    let table_dir = db.path().join(
-        datastore
-            .table_handle(&SchemaQualifiedTableName::in_default_schema("events"))
-            .unwrap()
-            .location(),
-    );
-
-    let target = datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
+    let name = SchemaQualifiedTableName::in_default_schema("events");
+    let table_dir = db
+        .path()
+        .join(datastore.table_handle(&name).unwrap().location());
+    let runtime = test_runtime();
+    let inputs = runtime
+        .block_on(datastore.table_files(&name))
         .unwrap()
-        .unwrap()
+        .unwrap();
+    let target = inputs
         .iter()
-        .map(|f| f.size)
+        .map(|file| file.size)
         .max()
         .unwrap()
         .saturating_mul(2)
         .saturating_add(1);
-    let name = SchemaQualifiedTableName::in_default_schema("events");
     run_command(
         CompacterSizes::defaults(target),
         datastore.clone(),
@@ -1491,8 +1491,8 @@ fn compaction_works_on_store_relative_tables() {
 
     // One merged object replaced the two inputs, in the store and in the
     // datastore's table view.
-    let files = datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("events"))
+    let files = runtime
+        .block_on(datastore.table_files(&name))
         .unwrap()
         .unwrap();
     assert_eq!(files.len(), 1);
@@ -1608,8 +1608,11 @@ fn a_round_forgets_the_partition_its_table_no_longer_has_a_file_in() {
         .into_iter()
         .map(|file| file.path)
         .collect();
-    table.replace_data_files(&files, &[]).unwrap();
-    datastore.refresh_from_store().unwrap();
+    let runtime = test_runtime();
+    runtime
+        .block_on(table.replace_data_files(&files, &[]))
+        .unwrap();
+    runtime.block_on(datastore.refresh_from_store()).unwrap();
 
     run_round(&mut actor, &name, CompactionPass::Routine);
 
@@ -1685,7 +1688,10 @@ fn a_compacter_stopped_while_it_writes_a_group_commits_its_merges_and_starts_no_
     assert!(matches!(round, Err(Error::CompacterStopped)));
     // Every merge of the first group left one output, and the five
     // files of the merge after them stay.
-    let files = datastore.table_files(&name).unwrap().unwrap();
+    let files = test_runtime()
+        .block_on(datastore.table_files(&name))
+        .unwrap()
+        .unwrap();
     assert_eq!(files.len(), MAX_SMALL_FILE_MERGES_PER_COMMIT + 5);
     dispatch.exit();
 }

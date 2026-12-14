@@ -124,15 +124,22 @@ fn a_table_is_written_read_and_appended_to_from_outside_on_every_backend() {
         db.insert_rows("events", vec![int_batch(&[1, 2, 3])]);
         let directory = db.table_directory("events");
 
-        let version = commit_external_append(
-            &backend.root,
-            &directory,
-            "external.parquet",
-            &int_parquet_bytes(&[4]),
-            1,
-        )
-        .unwrap();
-        assert!(db.datastore.refresh_from_store().unwrap(), "{name}");
+        let version = db
+            .runtime
+            .block_on(commit_external_append(
+                &backend.root,
+                &directory,
+                "external.parquet",
+                &int_parquet_bytes(&[4]),
+                1,
+            ))
+            .unwrap();
+        assert!(
+            db.runtime
+                .block_on(db.datastore.refresh_from_store())
+                .unwrap(),
+            "{name}"
+        );
         let total = db.execute("SELECT CAST(sum(value) AS BIGINT) FROM events");
         let rows = db.execute("SELECT value FROM events ORDER BY value");
 
@@ -167,22 +174,26 @@ fn an_insert_racing_an_external_commit_lands_on_top_of_it() {
         // The external writer loads version 1 and commits version 2 while
         // the in-process insert, also from version 1, commits concurrently:
         // one of them loses the conditional create and commits on top.
+        let runtime = db.runtime.handle().clone();
         let external = std::thread::spawn({
             let directory = directory.clone();
             move || {
-                commit_external_append(
-                    &root,
-                    &directory,
-                    "external.parquet",
-                    &int_parquet_bytes(&[9]),
-                    1,
-                )
-                .unwrap()
+                runtime
+                    .block_on(commit_external_append(
+                        &root,
+                        &directory,
+                        "external.parquet",
+                        &int_parquet_bytes(&[9]),
+                        1,
+                    ))
+                    .unwrap()
             }
         });
         db.insert_rows("events", vec![int_batch(&[1])]);
         external.join().unwrap();
-        db.datastore.refresh_from_store().unwrap();
+        db.runtime
+            .block_on(db.datastore.refresh_from_store())
+            .unwrap();
 
         let rows = db.execute("SELECT value FROM events ORDER BY value");
         assert_eq!(collect_i64s(&rows, 0), [1, 9], "{name}");

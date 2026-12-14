@@ -33,13 +33,9 @@
 //!   ([`types::partitioning`]), and the dataflow that writes the files
 //!   ([`io::sink`]).
 //!
-//! What differs is only where a table's metadata versions are kept and how
-//! a new version is made current: that is the [`MetadataStore`] seam, which
-//! each datastore implements over what keeps its tables' versions, a
-//! directory of numbered metadata files or a catalog service. This crate
-//! names no store: a table is created, loaded, refreshed and committed to
-//! through the one it is handed, and whatever only one kind of store needs
-//! lives with the datastore that has it.
+//! Each datastore implements [`MetadataStore`] to fetch and publish metadata
+//! versions in its directory or catalog. [`Table::refresh`], creation and
+//! commits run on the caller's Tokio runtime.
 
 pub mod commit;
 mod describe;
@@ -58,7 +54,6 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use files::partition::Partition;
-pub use io::runtime::block_on;
 pub use maintenance::compaction_input::CompactionInput;
 pub use metadata::layout::{TableLocation, split_location};
 pub use metadata::metadata_store::{MetadataFile, MetadataStore, build_table_ident};

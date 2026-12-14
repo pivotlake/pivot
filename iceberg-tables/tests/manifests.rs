@@ -16,7 +16,6 @@ use iceberg::spec::{
     Snapshot, SortOrder, Summary, TableMetadata, TableMetadataBuilder,
     Transform as IcebergTransform, Type, UnboundPartitionSpec,
 };
-use iceberg_tables::block_on;
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::test_support::ManifestList;
 use object_storage::{FileRef, ObjectPath};
@@ -166,16 +165,16 @@ fn evolved_table_at(table_uri: &str, manifest_list_uri: &str) -> TableMetadata {
 
 /// The manifest list of `manifests` as the table `metadata` describes
 /// reads it: written the way a commit writes one, and parsed.
-fn list_manifests(metadata: &TableMetadata, manifests: Vec<ManifestFile>) -> ManifestList {
+async fn list_manifests(metadata: &TableMetadata, manifests: Vec<ManifestFile>) -> ManifestList {
     let file_io = FileIO::new_with_memory();
-    let bytes = block_on(async {
+    let bytes = {
         let output = file_io.new_output(MANIFEST_LIST).unwrap();
         let mut writer = ManifestListWriter::v2(output.writer().await.unwrap(), 1, None, 1);
         writer.add_manifests(manifests.into_iter()).unwrap();
         writer.close().await.unwrap();
         let input = file_io.new_input(MANIFEST_LIST).unwrap();
         input.read().await.unwrap()
-    });
+    };
     ManifestList::parse("table", metadata, &bytes).unwrap()
 }
 
@@ -183,7 +182,7 @@ fn list_manifests(metadata: &TableMetadata, manifests: Vec<ManifestFile>) -> Man
 /// `manifests`, delete manifests of [`evolved_table`] of which only those
 /// `is_written` accepts by their place in the list exist, each holding no
 /// delete: a scan that reads one of the others fails.
-fn scan_listing_delete_manifests(
+async fn scan_listing_delete_manifests(
     manifests: &[ManifestFile],
     is_written: &dyn Fn(usize) -> bool,
     filters: &[Expression],
@@ -195,7 +194,7 @@ fn scan_listing_delete_manifests(
         &location.build_metadata_uri("snap-1.avro"),
     );
     let file_io = FileIO::new_with_memory();
-    let empty_manifest = block_on(async {
+    let empty_manifest = {
         let output = file_io.new_output("memory:///empty.avro").unwrap();
         let schema = metadata.current_schema().clone();
         let spec = metadata.default_partition_spec().as_ref().clone();
@@ -207,7 +206,7 @@ fn scan_listing_delete_manifests(
             .unwrap();
         let input = file_io.new_input("memory:///empty.avro").unwrap();
         input.read().await.unwrap()
-    });
+    };
     let listed = manifests.iter().enumerate().map(|(position, manifest)| {
         if is_written(position) {
             let key = location.metadata_key(&manifest.manifest_path);
@@ -219,7 +218,7 @@ fn scan_listing_delete_manifests(
             ..manifest.clone()
         }
     });
-    let list = block_on(async {
+    let list = {
         let output = file_io.new_output(MANIFEST_LIST).unwrap();
         let mut writer = ManifestListWriter::v2(output.writer().await.unwrap(), 1, None, 1);
         writer.add_manifests(listed).unwrap();
@@ -230,7 +229,7 @@ fn scan_listing_delete_manifests(
             .read()
             .await
             .unwrap()
-    });
+    };
     let list_key = location.metadata_key("snap-1.avro");
     location.store().put(&list_key, &list).unwrap();
 
@@ -248,8 +247,8 @@ fn before_day_18263() -> Vec<Expression> {
     )
 }
 
-#[test]
-fn a_delete_manifest_is_pruned_by_the_partition_summaries_of_its_own_spec() {
+#[tokio::test]
+async fn a_delete_manifest_is_pruned_by_the_partition_summaries_of_its_own_spec() {
     let integer = |value: i32| summary(Some(value.to_le_bytes().to_vec()));
     let region = || summary(Some(b"west".to_vec()));
     // Day 18263 is 2020-01-02, in month 600.
@@ -263,21 +262,26 @@ fn a_delete_manifest_is_pruned_by_the_partition_summaries_of_its_own_spec() {
         delete_manifest_entry(0, 6, Some(vec![region(), summary(None)])),
     ];
     let kept = [0, 3, 4, 5];
-    let scan = |is_written: &dyn Fn(usize) -> bool, filters: &[Expression]| {
-        scan_listing_delete_manifests(&manifests, is_written, filters)
+    let scan = async |is_written: &dyn Fn(usize) -> bool, filters: &[Expression]| {
+        scan_listing_delete_manifests(&manifests, is_written, filters).await
     };
 
-    let with_the_kept_alone = scan(&|row| kept.contains(&row), &before_day_18263());
-    let without_one_kept = kept.map(|missing| scan(&|row| row != missing, &before_day_18263()));
-    let unfiltered = scan(&|row| kept.contains(&row), &[]);
+    let with_the_kept_alone = scan(&|row| kept.contains(&row), &before_day_18263()).await;
+    let unfiltered = scan(&|row| kept.contains(&row), &[]).await;
 
     assert!(with_the_kept_alone.is_ok());
-    assert!(without_one_kept.iter().all(|scan| scan.is_err()));
+    for missing in kept {
+        assert!(
+            scan(&|row| row != missing, &before_day_18263())
+                .await
+                .is_err()
+        );
+    }
     assert!(unfiltered.is_err());
 }
 
-#[test]
-fn delete_manifests_are_listed_apart_from_data_manifests() {
+#[tokio::test]
+async fn delete_manifests_are_listed_apart_from_data_manifests() {
     let metadata = evolved_table();
     let integer = |value: i32| summary(Some(value.to_le_bytes().to_vec()));
     let deletes_of_day_18263 = delete_manifest_entry(1, 1, Some(vec![integer(18_263)]));
@@ -288,34 +292,34 @@ fn delete_manifests_are_listed_apart_from_data_manifests() {
         deletes_of_day_18262,
     ];
 
-    let list = list_manifests(&metadata, manifests);
+    let list = list_manifests(&metadata, manifests).await;
 
     assert_eq!(list.data_manifests().count(), 1);
     assert_eq!(list.delete_manifests().count(), 2);
     assert_eq!(list.count_rows(), Some(3));
 }
 
-#[test]
-fn a_delete_manifest_of_a_spec_the_table_does_not_list_is_kept() {
+#[tokio::test]
+async fn a_delete_manifest_of_a_spec_the_table_does_not_list_is_kept() {
     let day = |value: i32| summary(Some(value.to_le_bytes().to_vec()));
     let manifests = vec![
         delete_manifest_entry(1, 0, Some(vec![day(18_264)])),
         delete_manifest_entry(99, 1, Some(vec![day(18_264)])),
     ];
-    let scan = |is_written: &dyn Fn(usize) -> bool| {
-        scan_listing_delete_manifests(&manifests, is_written, &before_day_18263())
+    let scan = async |is_written: &dyn Fn(usize) -> bool| {
+        scan_listing_delete_manifests(&manifests, is_written, &before_day_18263()).await
     };
 
-    let with_the_unlisted_spec_alone = scan(&|row| row == 1);
-    let without_it = scan(&|row| row != 1);
+    let with_the_unlisted_spec_alone = scan(&|row| row == 1).await;
+    let without_it = scan(&|row| row != 1).await;
 
     assert!(with_the_unlisted_spec_alone.is_ok());
     assert!(without_it.is_err());
 }
 
-#[test]
-fn only_live_files_are_selected() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn only_live_files_are_selected() {
+    let (fixture, created) = create_table(&[]).await;
     let write =
         |name: &str, value: i64| fixture.write_data_file(entry(name, 10, value, value), value);
     let appended = append(
@@ -325,10 +329,12 @@ fn only_live_files_are_selected() {
             write("existing", 1),
             write("other", 2),
         ],
-    );
+    )
+    .await;
     let added = vec![write("added", 1)];
 
     let replaced = commit_replace(&appended, &["deleted.parquet"], added)
+        .await
         .unwrap()
         .expect("no other writer");
     let unfiltered = selected_sorted(&replaced, &[]);
@@ -343,13 +349,13 @@ fn only_live_files_are_selected() {
     assert_eq!(ones, ["added.parquet", "existing.parquet"]);
 }
 
-#[test]
-fn a_file_without_rows_is_scanned_to_no_row() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn a_file_without_rows_is_scanned_to_no_row() {
+    let (fixture, created) = create_table(&[]).await;
     let full = fixture.write_data_file(entry("full", 10, 1, 1), 1);
     let empty = fixture.write_empty_data_file(entry("empty", 0, 1, 1));
-    let only_empty = append(&created, vec![empty]);
-    let with_full = append(&only_empty, vec![full]);
+    let only_empty = append(&created, vec![empty]).await;
+    let with_full = append(&only_empty, vec![full]).await;
 
     let rows_of_only_empty = only_empty.select_scan(&[]).unwrap().row_groups.total_rows();
     let rows_with_full = with_full.select_scan(&[]).unwrap().row_groups.total_rows();
@@ -407,14 +413,15 @@ fn id_compared(compare_type: CompareType, value: i64) -> Vec<Expression> {
     })]
 }
 
-#[test]
-fn files_of_several_schemas_are_each_read_as_their_own_schema_recorded_them() {
-    let (fixture, created) = create_table_of(&[column("other", PivotType::Int64)], &[], &[]);
+#[tokio::test]
+async fn files_of_several_schemas_are_each_read_as_their_own_schema_recorded_them() {
+    let (fixture, created) = create_table_of(&[column("other", PivotType::Int64)], &[], &[]).await;
     let one: ArrayRef = Arc::new(Int64Array::from(vec![1]));
     append(
         &created,
         vec![entry_holding("without-the-column", "other", one)],
-    );
+    )
+    .await;
     let with_narrow_id = publish_changed(&fixture, |builder| {
         let narrow = schema_with_id(PrimitiveType::Int);
         builder
@@ -430,7 +437,8 @@ fn files_of_several_schemas_are_each_read_as_their_own_schema_recorded_them() {
     append(
         &with_narrow_id,
         vec![narrow("narrow-three", 3), narrow("narrow-nine", 9)],
-    );
+    )
+    .await;
     let with_wide_id = publish_changed(&fixture, |builder| {
         let wide = schema_with_id(PrimitiveType::Long);
         builder
@@ -446,7 +454,8 @@ fn files_of_several_schemas_are_each_read_as_their_own_schema_recorded_them() {
     let written = append(
         &with_wide_id,
         vec![wide("wide-three", 3), wide("wide-nine", 9)],
-    );
+    )
+    .await;
 
     let above_four = selected_sorted(&written, &id_compared(CompareType::Greater, 4));
     let below_four = selected_sorted(&written, &id_compared(CompareType::Less, 4));
@@ -455,12 +464,12 @@ fn files_of_several_schemas_are_each_read_as_their_own_schema_recorded_them() {
     assert_eq!(below_four, ["narrow-three.parquet", "wide-three.parquet"]);
 }
 
-#[test]
-fn a_bound_recorded_before_its_sort_column_was_widened_reads_as_its_value() {
+#[tokio::test]
+async fn a_bound_recorded_before_its_sort_column_was_widened_reads_as_its_value() {
     let columns = [column("id", PivotType::Int32)];
-    let (fixture, created) = create_table_of(&columns, &[], &["id".to_string()]);
+    let (fixture, created) = create_table_of(&columns, &[], &["id".to_string()]).await;
     let twenty: ArrayRef = Arc::new(Int32Array::from(vec![20]));
-    append(&created, vec![entry_holding("narrow-twenty", "id", twenty)]);
+    append(&created, vec![entry_holding("narrow-twenty", "id", twenty)]).await;
     let widened = publish_changed(&fixture, |builder| {
         let wide_id = NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long));
         let wide = Schema::builder().with_fields(vec![Arc::new(wide_id)]);
@@ -476,7 +485,8 @@ fn a_bound_recorded_before_its_sort_column_was_widened_reads_as_its_value() {
     let table = append(
         &widened,
         vec![wide("wide-thirty", 30), wide("wide-ten", 10)],
-    );
+    )
+    .await;
 
     let manifests = table
         .load_manifest_files(&table.list_data_manifest_paths())

@@ -280,7 +280,9 @@ fn a_refresh_picks_up_a_schema_another_process_created() {
     create_schema(&dispatch, &datastore, "analytics").unwrap();
     assert!(!other_process.contains_schema("analytics"));
 
-    let changed = other_process.refresh_from_store().unwrap();
+    let changed = common::test_runtime()
+        .block_on(other_process.refresh_from_store())
+        .unwrap();
 
     assert!(changed, "the refresh found a schema it did not hold");
     assert!(other_process.contains_schema("analytics"));
