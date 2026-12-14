@@ -16,6 +16,7 @@ use crate::reading::decoding::leaf_decoders::{
 };
 use crate::types::leaves::{OutputRead, reconstruct_column_from_leaves};
 use crate::types::metadata::ColumnChunkMeta;
+use crate::types::table::unshredded_variant_fields;
 use arrow_array::types::{
     BinaryViewType, Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -80,14 +81,6 @@ impl OutputTransform {
             }),
         }
     }
-}
-
-/// The canonical unshredded layout an all-NULL variant column uses.
-fn unshredded_variant_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("metadata", DataType::BinaryView, false),
-        Field::new("value", DataType::BinaryView, true),
-    ])
 }
 
 /// An all-NULL variant column over the decoded `metadata` blobs.

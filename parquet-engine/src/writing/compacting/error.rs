@@ -25,6 +25,10 @@ pub enum SortKeyOrderError {
     /// Two footer bounds of the first sort column could not be compared.
     #[error("comparing footer bounds of the first sort column: {0}")]
     BoundComparison(#[from] ArrowError),
+    #[error("sampling variant columns for compaction: {0}")]
+    SampleVariants(#[from] dispatch::DataFlowError),
+    #[error("planning variant shredding: {0}")]
+    PlanShredding(dispatch::UnaryError),
     #[error("incompatible input schemas for compaction: {0}")]
     IncompatibleSchemas(ArrowError),
     #[error(transparent)]

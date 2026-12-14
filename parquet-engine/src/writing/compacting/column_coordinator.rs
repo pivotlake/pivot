@@ -13,8 +13,8 @@ use super::SortKeyOrderError;
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
 use crate::op_err;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
+use crate::writing::shredding::FileShredding;
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray, types::UInt32Type};
-use arrow_schema::{FieldRef, SchemaRef};
 
 /// Both scans feed one coordinator. A job becomes ready when all sources
 /// for that output group and column have arrived.
@@ -27,7 +27,8 @@ pub(super) fn coordinate_columns(
     output_row_group_rows: usize,
     fetch_orders: Arc<FetchOrderQueue>,
 ) -> Result<OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static>, SortKeyOrderError> {
-    let schema = output_schema(table)?;
+    let shredding =
+        super::shredding_plan::plan_compaction_shredding(sort_keys.dispatcher(), table)?;
     let total_rows = table.total_rows() as usize;
     let (dispatcher, keys) = sort_keys.into_parts();
     let workers = dispatcher.worker_count();
@@ -46,7 +47,7 @@ pub(super) fn coordinate_columns(
                 coordinator: ColumnCoordinator {
                     total_rows,
                     output_row_group_rows,
-                    schema: schema.clone(),
+                    shredding: shredding.clone(),
                     sort_columns: sort_columns.clone(),
                     fetch_orders: fetch_orders.clone(),
                     active_fetches: Default::default(),
@@ -54,20 +55,6 @@ pub(super) fn coordinate_columns(
                 },
             });
     Ok(OperatorSpec::new(dispatcher, coordinators))
-}
-
-/// A struct child can be nullable in only some files. Every encoder needs
-/// the same definition levels, so merge the input schemas once.
-fn output_schema(table: &crate::ParquetTable) -> Result<SchemaRef, SortKeyOrderError> {
-    let mut schemas: Vec<_> = table
-        .row_groups()
-        .iter()
-        .map(|group| &group.schema)
-        .collect();
-    schemas.dedup_by(|left, right| Arc::ptr_eq(left, right));
-    arrow_schema::Schema::try_merge(schemas.into_iter().map(|schema| schema.as_ref().clone()))
-        .map(Arc::new)
-        .map_err(SortKeyOrderError::IncompatibleSchemas)
 }
 
 /// The two chains share a channel. Connecting both inputs in the graph
@@ -105,8 +92,8 @@ impl OperatorFactory<ColumnJob> for CoordinatorFactory {
 
 /// A complete column of one output row group, still in source order.
 pub(super) struct ColumnJob {
-    /// Merged field, including the nullability of nested children across files.
-    pub field: FieldRef,
+    /// Output schema and variant layouts shared by all output groups.
+    pub shredding: Arc<FileShredding>,
     /// Fragments grouped by source, in input row order within each source.
     pub fragments: Vec<ArrayRef>,
     pub plan: ColumnPlan,
@@ -125,7 +112,7 @@ pub(super) struct ColumnPlan {
 }
 
 struct ColumnCoordinator {
-    schema: SchemaRef,
+    shredding: Arc<FileShredding>,
     /// Column indices that already arrive in output order.
     sort_columns: Arc<[usize]>,
     /// Rows across all input files, including the last partial group.
@@ -216,7 +203,7 @@ impl ColumnCoordinator {
             || column.received == self.total_rows
         {
             output.send(ColumnJob {
-                field: self.schema.fields()[column_index].clone(),
+                shredding: self.shredding.clone(),
                 fragments: std::mem::take(&mut column.fragments),
                 plan: ColumnPlan {
                     row_group_index,
@@ -261,7 +248,7 @@ impl ColumnCoordinator {
                 order,
                 destinations,
                 columns: HashMap::new(),
-                columns_left: self.schema.fields().len() - self.sort_columns.len(),
+                columns_left: self.shredding.schema.fields().len() - self.sort_columns.len(),
             });
         }
     }
@@ -274,7 +261,10 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
         output: &mut dyn Sender<ColumnJob>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
-        let column_index = self.schema.index_of(batch.schema_ref().field(0).name())?;
+        let column_index = self
+            .shredding
+            .schema
+            .index_of(batch.schema_ref().field(0).name())?;
         let values = batch.column(0);
         if self.sort_columns.contains(&column_index) {
             return self.sort_column(column_index, values.clone(), output);
@@ -314,7 +304,7 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
                 let group = &groups[group_index];
                 let (fragments, first_fragment_by_source) = column.take_group(group)?;
                 output.send(ColumnJob {
-                    field: self.schema.fields()[column_index].clone(),
+                    shredding: self.shredding.clone(),
                     fragments,
                     plan: ColumnPlan {
                         row_group_index: fetch.order.first_output_group + group_index,
