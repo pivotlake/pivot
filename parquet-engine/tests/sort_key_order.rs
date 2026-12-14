@@ -1,5 +1,8 @@
 //! Read back compacted Parquet pages to check the merge and the values it gathered.
 
+#[path = "sort_key_order/fallback.rs"]
+mod fallback;
+
 use std::fs::File;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
