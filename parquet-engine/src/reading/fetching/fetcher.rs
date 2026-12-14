@@ -245,17 +245,14 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
         Ok(())
     }
 
-    /// The worker's CPU turn with no in-memory row group to take. Ask for the
-    /// next read while the budget has room. Otherwise send on a row group
-    /// whose read is back.
+    /// Once no in-memory row group is left, start another read if the budget
+    /// allows and pass on a completed row group in the same turn.
     fn run(
         &mut self,
         sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
-        if let WorkStatus::Ran = self.issue_next_read(io)? {
-            return Ok(WorkStatus::Ran);
-        }
+        let read_status = self.issue_next_read(io)?;
         match self.next_ready_read() {
             Some(row_group_buffer) => {
                 let request_number = row_group_buffer.metadata.request_number;
@@ -265,7 +262,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
                 }
                 Ok(WorkStatus::Ran)
             }
-            None => Ok(WorkStatus::Pending),
+            None => Ok(read_status),
         }
     }
 
