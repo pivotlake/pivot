@@ -21,7 +21,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal64Array, Decimal128Array, PrimitiveArray, Scalar,
     TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use dispatch::DataFlowDispatcher;
 use object_storage::DataFile;
 use planner::catalog::Column;
@@ -1038,6 +1038,14 @@ pub fn variant_extension_metadata() -> std::collections::HashMap<String, String>
         (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
     ]
     .into()
+}
+
+/// The canonical unshredded layout of a variant column.
+pub(crate) fn unshredded_variant_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("metadata", DataType::BinaryView, false),
+        Field::new("value", DataType::BinaryView, true),
+    ])
 }
 
 /// Whether `field` is a variant column — a struct carrying the Arrow variant

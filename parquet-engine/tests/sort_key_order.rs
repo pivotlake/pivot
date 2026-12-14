@@ -916,3 +916,110 @@ fn slices_nullable_leaves_at_output_group_boundaries() {
     assert_eq!(labels[0].as_utf8().unwrap(), "third");
     assert_eq!(labels[1].as_utf8().unwrap(), "fourth");
 }
+
+/// Encode each input separately so its documents determine its typed paths.
+fn variant_table(files: &[&[&str]]) -> (TempDir, Arc<ParquetTable>) {
+    use parquet_engine::writing::{Partitioning, encode_record_batches_spec};
+    let directory = TempDir::new().unwrap();
+    let mut paths = Vec::new();
+    for (file, documents) in files.iter().enumerate() {
+        let json: ArrayRef = Arc::new(arrow_array::StringArray::from_iter_values(
+            documents.iter().copied(),
+        ));
+        let variants = parquet_variant_compute::json_to_variant(&json).unwrap();
+        let keys = Int64Array::from_iter_values(
+            (0..documents.len()).map(|row| (row * files.len() + file) as i64),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            variants.field("attrs"),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(keys), Arc::new(variants.into_inner())],
+        )
+        .unwrap();
+        let input = dispatch::values_input(test_dispatcher(), vec![batch]).record_batches();
+        let encoded = encode_record_batches_spec(
+            input,
+            schema,
+            Partitioning::by_columns(&[]),
+            Arc::from([]),
+            ROW_GROUP_ROWS,
+            usize::MAX,
+        )
+        .map_each(|file| Ok(file.bytes.runs().flatten().copied().collect::<Vec<u8>>()))
+        .collect()
+        .unwrap();
+        let path = directory.path().join(format!("variants-{file}.parquet"));
+        std::fs::write(&path, &encoded[0]).unwrap();
+        paths.push(path);
+    }
+    let table = ParquetTable::from_files(test_dispatcher(), &paths, &[]).unwrap();
+    (directory, Arc::new(table))
+}
+
+#[test]
+fn conflicting_variant_types_keep_the_outlier_in_the_fallback() {
+    use parquet::data_type::{ByteArrayType, Int64Type};
+    let integers = [r#"{"id":1}"#, r#"{"id":3}"#];
+    let strings = [r#"{"id":"two"}"#];
+    let (_directory, table) = variant_table(&[&integers, &strings]);
+
+    let columns = encoded_columns(&table, None);
+    let [metadata, _, fallback, typed] = columns[&(0, 1)].as_slice() else {
+        panic!("expected one typed path")
+    };
+    let metadata = read_leaf::<ByteArrayType>(metadata, 0).1;
+    let (levels, values) = read_leaf::<Int64Type>(typed, 2);
+    let fallback = read_leaf::<ByteArrayType>(fallback, 2).1;
+
+    assert_eq!(levels, [2, 1, 2]);
+    assert_eq!(values, [1, 3]);
+    assert_eq!(
+        parquet_variant::Variant::try_new(metadata[1].data(), fallback[0].data())
+            .unwrap()
+            .as_string(),
+        Some("two")
+    );
+}
+
+#[test]
+fn reshreds_interleaved_documents_across_record_batches() {
+    use parquet::data_type::Int64Type;
+    let rows = dispatch::RECORD_BATCH_SIZE + 1;
+    let left = vec![r#"{"left":1}"#; rows];
+    let right = vec![r#"{"right":2}"#; rows];
+    let (_directory, table) = variant_table(&[&left, &right]);
+
+    let columns = encoded_columns(&table, None);
+    let [_, _, _, left, _, right] = columns[&(0, 1)].as_slice() else {
+        panic!("expected two typed paths")
+    };
+    let (left_levels, left_values) = read_leaf::<Int64Type>(left, 2);
+    let (right_levels, right_values) = read_leaf::<Int64Type>(right, 2);
+
+    assert_eq!(left_levels, [2, 1].repeat(rows));
+    assert_eq!(right_levels, [1, 2].repeat(rows));
+    assert_eq!(left_values, vec![1; rows]);
+    assert_eq!(right_values, vec![2; rows]);
+}
+
+#[test]
+fn rare_typed_path_returns_to_the_plain_document() {
+    use parquet::data_type::ByteArrayType;
+    let (_directory, table) = variant_table(&[&[r#"{"id":"rare"}"#], &["{}"; 20]]);
+
+    let columns = encoded_columns(&table, None);
+    let [metadata, documents] = columns[&(0, 1)].as_slice() else {
+        panic!("expected plain variant documents")
+    };
+    let metadata = read_leaf::<ByteArrayType>(metadata, 0).1;
+    let documents = read_leaf::<ByteArrayType>(documents, 1).1;
+    let first = parquet_variant::Variant::try_new(metadata[0].data(), documents[0].data()).unwrap();
+
+    assert_eq!(
+        first.as_object().unwrap().get("id").unwrap().as_string(),
+        Some("rare")
+    );
+}
