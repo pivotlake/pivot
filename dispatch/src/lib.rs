@@ -140,7 +140,8 @@ pub use operations::channels::{
 pub use operations::unary::test_utils;
 pub use operations::unary::{Error as UnaryError, Result as UnaryResult, copy_out};
 pub use operations::unary::{
-    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, batch_sort_indices,
+    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, RowComparer,
+    batch_sort_indices,
 };
 pub use operations::unary::{WindowFunction, WindowRowLimit, WindowSpec};
 pub use operations::{
@@ -152,9 +153,10 @@ pub use operations::{
     StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, WideSum,
 };
 pub use operations::{
-    ChannelInputFull, ChannelInputSender, Consumer, DefaultUnaryFactory, MapFactory, OutputStatus,
-    Outputter, PipelineBreaker, RootUnaryOperatorFactory, SingleWorkerUnary,
-    SingleWorkerUnaryFactory, Unary, UnaryFactory, UnaryOperator, UnaryOperatorFactory,
+    ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,
+    MapFactory, OutputStatus, Outputter, PipelineBreaker, RootUnaryOperatorFactory,
+    SingleWorkerUnary, SingleWorkerUnaryFactory, Unary, UnaryFactory, UnaryOperator,
+    UnaryOperatorFactory,
 };
 
 // `max_background_threads` is capped well below its default (one per core):
@@ -326,6 +328,12 @@ impl DataFlowDispatcher {
     /// worker.
     pub fn worker_count(&self) -> usize {
         self.topology.total_workers()
+    }
+
+    /// The wakers of the pool's workers, for code that has to wake a worker
+    /// by something other than sending to one of its channels.
+    pub fn waker_set(&self) -> WakerSet {
+        self.waker_set.clone()
     }
 
     /// Choose the next worker for a stage that needs one arbitrary host.
