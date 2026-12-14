@@ -119,7 +119,7 @@ fn list_unreachable_objects(before: &Table, after: &Table) -> Vec<String> {
 /// Delete `objects`, as the table names them, from the fixture's store,
 /// the way a datastore deletes what an expiry leaves, and load the table
 /// from what is left.
-fn load_after_deleting(fixture: &Fixture, objects: &[String]) -> Table {
+fn load_after_deleting(fixture: &Fixture, objects: &[String]) -> Arc<Table> {
     let location = &fixture.location;
     for object in objects {
         let key = location.resolve_table_path(&ObjectPath::new(object.as_str()));

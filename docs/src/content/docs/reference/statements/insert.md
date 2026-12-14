@@ -5,7 +5,9 @@ sidebar:
   order: 2
 ---
 
-`INSERT` appends rows to an existing table. Each statement commits individually.
+`INSERT` appends rows to an existing table.
+Concurrent inserts into the same `pivotlake` table can share a
+[group commit](/docs/reference/statements/transactions/#group-commit).
 
 ## Example
 

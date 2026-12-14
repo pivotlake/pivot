@@ -204,7 +204,7 @@ fn int_partition_entry(name: &str, value: i32) -> AddedDataFile {
 
 /// Make every column of `table` a long from now on, the way another tool
 /// promotes a column, and load the table at that version.
-fn promote_columns_to_long(fixture: &Fixture, table: &Table) -> Table {
+fn promote_columns_to_long(fixture: &Fixture, table: &Table) -> Arc<Table> {
     let fields = table.metadata().current_schema().as_struct().fields();
     let promoted_fields = fields.iter().map(|field| {
         let long = IcebergType::Primitive(PrimitiveType::Long);
@@ -283,7 +283,11 @@ fn manifests_of_two_specs_holding_the_same_value_list_a_partition_of_each() {
 /// writer other than Pivot does, one manifest that adds a file of
 /// ten rows to the partition of each of `values`, NULL as `None`. The
 /// files are named `file-0.parquet` on, in the order of the values.
-fn commit_double_partitions(fixture: &Fixture, table: &Table, values: &[Option<f64>]) -> Table {
+fn commit_double_partitions(
+    fixture: &Fixture,
+    table: &Table,
+    values: &[Option<f64>],
+) -> Arc<Table> {
     let metadata = table.metadata();
     let location = &fixture.location;
     let file_io = location.build_file_io();
@@ -412,7 +416,7 @@ const DAY_MICROS: i64 = 86_400_000_000;
 
 /// A table of the `Int64` column `v` and the `Timestamp` column `at`,
 /// partitioned by `fields`.
-fn create_events_table(fields: &[SpecField]) -> (Fixture, Table) {
+fn create_events_table(fields: &[SpecField]) -> (Fixture, Arc<Table>) {
     let columns = [column("v", Type::Int64), column("at", Type::Timestamp)];
     let (fixture, _created) = create_table_of(&columns, &[], &[]);
     let table = repartition(&fixture, fields);
@@ -533,7 +537,7 @@ fn parse_instant(instant: &str) -> i64 {
 /// by the unit and in the partition the unit's start has. No file records
 /// bounds of `at`, so a scan filtered on `at` selects every file of the
 /// partitions it keeps.
-fn create_table_of_units(transform: Transform, units: &[&str]) -> (Fixture, Table) {
+fn create_table_of_units(transform: Transform, units: &[&str]) -> (Fixture, Arc<Table>) {
     let fields = [("at", "at_unit", transform)];
     let (fixture, created) = create_events_table(&fields);
     let files = units.iter().map(|unit| {

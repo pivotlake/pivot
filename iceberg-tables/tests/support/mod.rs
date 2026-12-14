@@ -24,7 +24,7 @@ use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableCacheSlot, TableMetadataCache,
 };
 use iceberg_tables::test_support::{Faults, FaultyStore, MemoryMetadataStore};
-use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
+use iceberg_tables::{Error, MetadataFile, Table, TableLocation, block_on};
 use object_storage::{DataFileLocation, FileRef, LocalStore, ObjectPath, ObjectStore};
 use parquet::arrow::ArrowWriter;
 use parquet_engine::{FileStats, PartitionValues};
@@ -151,7 +151,7 @@ impl Fixture {
     /// A table partitioned by `v`, created in this directory under an id
     /// in the fixture's cache, a UUID and a metadata store of its own: what a table created after
     /// a drop of the one the directory held is.
-    pub fn create_table_again(&self) -> Table {
+    pub fn create_table_again(&self) -> Arc<Table> {
         Table::create(
             &test_pool(),
             MemoryMetadataStore::new(self.location.clone()),
@@ -170,6 +170,7 @@ impl Fixture {
             },
         )
         .unwrap()
+        .into()
     }
 
     /// Delete the data manifests of `table` from the store.
@@ -244,11 +245,14 @@ pub fn columns() -> Vec<Column> {
     vec![column("v", Type::Int64)]
 }
 
-pub fn create_table(partition_by: &[String]) -> (Fixture, Table) {
+pub fn create_table(partition_by: &[String]) -> (Fixture, Arc<Table>) {
     create_table_laid_out_by(partition_by, &[])
 }
 
-pub fn create_table_laid_out_by(partition_by: &[String], sort_by: &[String]) -> (Fixture, Table) {
+pub fn create_table_laid_out_by(
+    partition_by: &[String],
+    sort_by: &[String],
+) -> (Fixture, Arc<Table>) {
     create_table_of(&columns(), partition_by, sort_by)
 }
 
@@ -258,7 +262,7 @@ pub fn create_table_of(
     columns: &[Column],
     partition_by: &[String],
     sort_by: &[String],
-) -> (Fixture, Table) {
+) -> (Fixture, Arc<Table>) {
     let fixture = Fixture::new();
     let table = Table::create(
         &test_pool(),
@@ -275,7 +279,7 @@ pub fn create_table_of(
         },
     )
     .unwrap();
-    (fixture, table)
+    (fixture, Arc::new(table))
 }
 
 /// A partition field: its source column, its name, and its transform.
@@ -283,7 +287,7 @@ pub type SpecField = (&'static str, &'static str, Transform);
 
 /// Make `fields` the spec the table of `fixture` is written under from now
 /// on, and load the table at that version.
-pub fn repartition(fixture: &Fixture, fields: &[SpecField]) -> Table {
+pub fn repartition(fixture: &Fixture, fields: &[SpecField]) -> Arc<Table> {
     let current = load(fixture);
     let schema = current.metadata().current_schema();
     publish_changed(fixture, |builder| {
@@ -311,12 +315,12 @@ pub fn describe(table: &Table) -> DatastoreTableMetadata {
 }
 
 /// The table partitioned by its column `v`.
-pub fn create_partitioned_table() -> (Fixture, Table) {
+pub fn create_partitioned_table() -> (Fixture, Arc<Table>) {
     create_table(&["v".to_string()])
 }
 
 /// The table as another copy loads it.
-pub fn load(fixture: &Fixture) -> Table {
+pub fn load(fixture: &Fixture) -> Arc<Table> {
     Table::load(
         &test_pool(),
         fixture.metadata_store.clone(),
@@ -325,6 +329,7 @@ pub fn load(fixture: &Fixture) -> Table {
         fixture.cache_slot.clone(),
     )
     .unwrap()
+    .into()
 }
 
 /// The fixture's table location over a store that fails the way `faults`
@@ -344,7 +349,7 @@ pub fn open_faulty_location(fixture: &Fixture, faults: &Arc<Faults>) -> TableLoc
 
 /// The fixture's table as a writer loads it whose store fails the way
 /// `faults` says, and counts the whole objects read from it.
-pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Table {
+pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Arc<Table> {
     let location = open_faulty_location(fixture, faults);
     Table::load(
         &test_pool(),
@@ -354,6 +359,7 @@ pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Table 
         fixture.cache_slot.clone(),
     )
     .unwrap()
+    .into()
 }
 
 /// The table after `change` to its current metadata is published as
@@ -361,12 +367,12 @@ pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Table 
 pub fn publish_changed(
     fixture: &Fixture,
     change: impl FnOnce(TableMetadataBuilder) -> TableMetadataBuilder,
-) -> Table {
+) -> Arc<Table> {
     fixture.metadata_store.publish_changed(change);
     load(fixture)
 }
 
-pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Table {
+pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Arc<Table> {
     publish_changed(fixture, |builder| {
         builder
             .set_properties(HashMap::from([(
@@ -378,7 +384,7 @@ pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Table {
 }
 
 /// `table` with the tag `release` on its current snapshot.
-pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{SnapshotReference, SnapshotRetention};
     let tagged_snapshot_id = table.metadata().current_snapshot_id().unwrap();
     publish_changed(fixture, |builder| {
@@ -397,7 +403,7 @@ pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
 }
 
 /// `table` with a second branch, `audit`, on its current snapshot.
-pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{SnapshotReference, SnapshotRetention};
     let branched_snapshot_id = table.metadata().current_snapshot_id().unwrap();
     publish_changed(fixture, |builder| {
@@ -420,7 +426,7 @@ pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Tabl
 /// `table` with one more snapshot that no reference points at: a child of
 /// its current snapshot that was written and never made current, naming
 /// the current snapshot's manifest list.
-pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{Operation, Snapshot, Summary};
     let metadata = table.metadata();
     let current = metadata.current_snapshot().unwrap();
@@ -442,7 +448,7 @@ pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Table {
 
 /// The fixture's table set to merge its data manifests into one as soon
 /// as a commit lists two of them.
-pub fn lower_manifest_merge_threshold(fixture: &Fixture) -> Table {
+pub fn lower_manifest_merge_threshold(fixture: &Fixture) -> Arc<Table> {
     publish_changed(fixture, |builder| {
         builder
             .set_properties(HashMap::from([(
@@ -496,11 +502,11 @@ pub fn partition_entry(name: &str, value: i64, nulls: i64) -> AddedDataFile {
     entry
 }
 
-pub fn append(table: &Table, entries: Vec<AddedDataFile>) -> Table {
-    table
-        .commit(&[], entries)
+pub fn append(table: &Arc<Table>, entries: Vec<AddedDataFile>) -> Arc<Table> {
+    block_on(table.commit(Vec::new(), entries))
         .unwrap()
         .expect("no other writer")
+        .into()
 }
 
 /// The partition the live file of `table` at `path` sits in.
@@ -521,29 +527,27 @@ pub fn find_partition_holding(table: &Table, path: &str) -> Arc<iceberg_tables::
 /// Commit to `table` the replacement of its live files at `removed`, each
 /// in the partition that holds it, by `added`.
 pub fn commit_replace(
-    table: &Table,
+    table: &Arc<Table>,
     removed: &[&str],
     added: Vec<AddedDataFile>,
 ) -> iceberg_tables::Result<Option<Table>> {
-    let partitions: Vec<Arc<iceberg_tables::Partition>> = removed
+    let removed = removed
         .iter()
-        .map(|path| find_partition_holding(table, path))
+        .map(|path| RemovedFile {
+            partition: find_partition_holding(table, path),
+            path: ObjectPath::new(*path),
+        })
         .collect();
-    let paths: Vec<ObjectPath> = removed.iter().map(|path| ObjectPath::new(*path)).collect();
-    let removed: Vec<RemovedFile<'_>> = partitions
-        .iter()
-        .zip(&paths)
-        .map(|(partition, path)| RemovedFile { partition, path })
-        .collect();
-    table.commit(&removed, added)
+    block_on(table.commit(removed, added))
 }
 
 /// `table` after a commit that replaces its live files at `removed` with
 /// one file named `added`, as a compaction does.
-pub fn replace(table: &Table, removed: &[&str], added: &str) -> Table {
+pub fn replace(table: &Arc<Table>, removed: &[&str], added: &str) -> Arc<Table> {
     commit_replace(table, removed, vec![entry(added, 1, 1, 1)])
         .unwrap()
         .expect("no other writer")
+        .into()
 }
 
 /// The id of the first row of the live file of `table` at `path`, as the
@@ -719,7 +723,11 @@ pub fn choose_next_snapshot_id(table: &Table) -> i64 {
 /// its manifest list naming `manifests`, the way a writer other than Pivot
 /// commits one: the list is written with the spec crate's writer, and the
 /// snapshot made the head of `main`.
-pub fn commit_manifests(fixture: &Fixture, table: &Table, manifests: Vec<ManifestFile>) -> Table {
+pub fn commit_manifests(
+    fixture: &Fixture,
+    table: &Table,
+    manifests: Vec<ManifestFile>,
+) -> Arc<Table> {
     let metadata = table.metadata();
     let parent_id = metadata.current_snapshot_id();
     let snapshot_id = choose_next_snapshot_id(table);

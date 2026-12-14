@@ -66,7 +66,7 @@ fn footers_loaded_for_named_files_are_kept_for_the_next_plan() {
 
 /// The table of `fixture` once another tool has added the column `added`
 /// to the schema of `table`, its current version.
-fn add_a_column(fixture: &Fixture, table: &Table) -> Table {
+fn add_a_column(fixture: &Fixture, table: &Table) -> Arc<Table> {
     let schema = table.metadata().current_schema();
     let added = NestedField::optional(
         schema.highest_field_id() + 1,

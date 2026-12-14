@@ -120,10 +120,9 @@ impl TableCreation<'_> {
 }
 
 /// A live file a commit removes, and the partition it sits in.
-#[derive(Clone, Copy)]
-pub struct RemovedFile<'a> {
-    pub partition: &'a Arc<Partition>,
-    pub path: &'a ObjectPath,
+pub struct RemovedFile {
+    pub partition: Arc<Partition>,
+    pub path: ObjectPath,
 }
 
 impl Table {
@@ -144,7 +143,7 @@ impl Table {
         creation: TableCreation<'_>,
     ) -> Result<Table> {
         let metadata = Arc::new(creation.build_metadata(&location)?);
-        let unpublished = Table::from_manifest_list(
+        let unpublished = Arc::new(Table::from_manifest_list(
             dispatcher,
             metadata_store,
             location,
@@ -156,9 +155,9 @@ impl Table {
             }),
             ManifestList::empty(&metadata),
             None,
-        )?;
+        )?);
         let created = if creation.adopted.is_empty() {
-            unpublished.commit_transaction(|transaction| {
+            block_on(unpublished.commit_transaction(|transaction| {
                 // A transaction with no action commits nothing, so the one
                 // that publishes a table without files states the
                 // document's properties again, which changes none.
@@ -170,9 +169,9 @@ impl Table {
                         |properties, (key, value)| properties.set(key.clone(), value.clone()),
                     )
                     .apply(transaction)
-            })?
+            }))?
         } else {
-            unpublished.commit(&[], creation.adopted)?
+            block_on(unpublished.commit(Vec::new(), creation.adopted))?
         };
         created.ok_or_else(|| Error::TableAlreadyInitialized {
             table: table_name.to_string(),
@@ -198,48 +197,22 @@ impl Table {
     /// file sits in that file's partition, which only the fields of the
     /// default spec can hold. A replace is refused, too, in a table that
     /// carries delete files ([`Error::DeleteFiles`]).
-    pub fn commit(
-        &self,
-        removed: &[RemovedFile<'_>],
+    ///
+    /// A rewrite looks up its inputs in the manifests on a blocking worker.
+    /// An append needs no such lookup.
+    pub async fn commit(
+        self: &Arc<Self>,
+        removed: Vec<RemovedFile>,
         added: Vec<AddedDataFile>,
     ) -> Result<Option<Table>> {
-        let removed_entries = self.find_removed_entries(removed)?;
-        // An append lists the delete manifests as they are. A replace is
-        // refused: compacting a table that carries deletion vectors is not
-        // supported yet (https://github.com/pivotlake/pivot/issues/95).
-        if !removed.is_empty()
-            && let Some(manifest) = self.manifest_list().delete_manifests().next()
-        {
-            return Err(Error::DeleteFiles {
-                table: self.name().to_string(),
-                manifest: manifest.manifest_path.clone(),
-            });
-        }
-        // A version 1 table's manifests have no sequence numbers, and Pivot
-        // commits to none.
-        let format_version = self.metadata().format_version();
-        if format_version < FormatVersion::V2 {
-            return Err(Error::UnsupportedFormatVersion {
-                table: self.name().to_string(),
-                version: format_version as u8,
-            });
-        }
-        let default_spec_id = self.metadata().default_partition_spec_id();
-        let of_another_spec = removed
-            .iter()
-            .find(|file| file.partition.spec_id() != default_spec_id);
-        if let Some(file) = of_another_spec {
-            return Err(Error::ReplacedFileOfAnotherPartitionSpec {
-                table: self.name().to_string(),
-                file: file.path.to_string(),
-                spec_id: file.partition.spec_id(),
-                default_spec_id,
-            });
-        }
-        let removed = removed_entries
-            .iter()
-            .map(|entry| entry.name_for_rewrite(self.location()))
-            .collect::<Result<Vec<(DataFile, Arc<str>)>>>()?;
+        let removed = if removed.is_empty() {
+            self.prepare_removals(&[])?
+        } else {
+            let table = Arc::clone(self);
+            tokio::task::spawn_blocking(move || table.prepare_removals(&removed))
+                .await
+                .expect("looking up rewrite inputs panicked")?
+        };
         let added = added
             .iter()
             .map(|entry| entry.create_data_file(self.metadata(), self.location()))
@@ -275,6 +248,47 @@ impl Table {
             }
             rewrite.apply(transaction)
         })
+        .await
+    }
+
+    fn prepare_removals(&self, removed: &[RemovedFile]) -> Result<Vec<(DataFile, Arc<str>)>> {
+        let removed_entries = self.find_removed_entries(removed)?;
+        // An append lists the delete manifests as they are. A replace is
+        // refused: compacting a table that carries deletion vectors is not
+        // supported yet (https://github.com/pivotlake/pivot/issues/95).
+        if !removed.is_empty()
+            && let Some(manifest) = self.manifest_list().delete_manifests().next()
+        {
+            return Err(Error::DeleteFiles {
+                table: self.name().to_string(),
+                manifest: manifest.manifest_path.clone(),
+            });
+        }
+        // A version 1 table's manifests have no sequence numbers, and Pivot
+        // commits to none.
+        let format_version = self.metadata().format_version();
+        if format_version < FormatVersion::V2 {
+            return Err(Error::UnsupportedFormatVersion {
+                table: self.name().to_string(),
+                version: format_version as u8,
+            });
+        }
+        let default_spec_id = self.metadata().default_partition_spec_id();
+        let of_another_spec = removed
+            .iter()
+            .find(|file| file.partition.spec_id() != default_spec_id);
+        if let Some(file) = of_another_spec {
+            return Err(Error::ReplacedFileOfAnotherPartitionSpec {
+                table: self.name().to_string(),
+                file: file.path.to_string(),
+                spec_id: file.partition.spec_id(),
+                default_spec_id,
+            });
+        }
+        removed_entries
+            .iter()
+            .map(|entry| entry.name_for_rewrite(self.location()))
+            .collect()
     }
 
     /// The live files `removed` names, which a commit is to remove, each
@@ -285,7 +299,7 @@ impl Table {
     /// such in the order given.
     fn find_removed_entries<'a>(
         &self,
-        removed: &[RemovedFile<'a>],
+        removed: &'a [RemovedFile],
     ) -> Result<Vec<RemovedEntry<'a>>> {
         let mut partitions: Vec<(&Arc<Partition>, Vec<usize>)> = Vec::new();
         let mut partition_positions: HashMap<&Partition, usize> = HashMap::new();
@@ -293,7 +307,7 @@ impl Table {
             let partition_position = *partition_positions
                 .entry(file.partition.as_ref())
                 .or_insert_with(|| {
-                    partitions.push((file.partition, Vec::new()));
+                    partitions.push((&file.partition, Vec::new()));
                     partitions.len() - 1
                 });
             partitions[partition_position].1.push(removed_position);
@@ -317,7 +331,7 @@ impl Table {
                 file: file.path.to_string(),
             })?;
             Ok(RemovedEntry {
-                partition: file.partition,
+                partition: &file.partition,
                 listed,
             })
         });
@@ -344,21 +358,28 @@ impl Table {
     /// the commit leaves open whether it did ([`Error::may_have_committed`])
     /// and hands back nothing to delete by.
     pub fn expire_snapshots(&self, now_ms: i64) -> Result<ExpiryOutcome> {
+        block_on(self.expire_snapshots_async(now_ms))
+    }
+
+    /// As [`Self::expire_snapshots`], awaiting the metadata write directly.
+    pub async fn expire_snapshots_async(&self, now_ms: i64) -> Result<ExpiryOutcome> {
         let expired_snapshot_ids = self.expired_snapshot_ids(now_ms)?;
         if expired_snapshot_ids.is_empty() {
             return Ok(ExpiryOutcome::NothingExpired);
         }
-        let committed = self.commit_transaction(|transaction| {
-            // Which snapshots expire is decided by
-            // `Table::expired_snapshot_ids`, so the spec crate's own
-            // selection by age is switched off with a cutoff nothing is
-            // older than.
-            transaction
-                .expire_snapshots()
-                .expire_snapshot_ids(expired_snapshot_ids)
-                .expire_older_than_ms(i64::MIN)
-                .apply(transaction)
-        })?;
+        let committed = self
+            .commit_transaction(|transaction| {
+                // Which snapshots expire is decided by
+                // `Table::expired_snapshot_ids`, so the spec crate's own
+                // selection by age is switched off with a cutoff nothing is
+                // older than.
+                transaction
+                    .expire_snapshots()
+                    .expire_snapshot_ids(expired_snapshot_ids)
+                    .expire_older_than_ms(i64::MIN)
+                    .apply(transaction)
+            })
+            .await?;
         let Some(table) = committed else {
             return Ok(ExpiryOutcome::OutOfDate);
         };
@@ -393,7 +414,7 @@ impl Table {
     /// ([`Error::may_have_committed`]); when the store refused the commit
     /// outright, as a catalog does for a table that was dropped, they stay
     /// in the table's directory, named by no metadata.
-    fn commit_transaction(
+    async fn commit_transaction(
         &self,
         build_transaction: impl FnOnce(Transaction) -> iceberg::Result<Transaction>,
     ) -> Result<Option<Table>> {
@@ -409,21 +430,19 @@ impl Table {
             "" => base,
             location => base.metadata_location(location),
         };
-        let committed = block_on(async {
-            let base = base
-                .runtime(Runtime::try_current().map_err(Error::spec)?)
-                .build()
-                .map_err(Error::spec)?;
-            let transaction = build_transaction(Transaction::new(&base)).map_err(Error::spec)?;
-            let catalog = CommitCatalog {
-                metadata_store: Arc::clone(self.metadata_store()),
-                base,
-            };
-            transaction
-                .commit(&catalog)
-                .await
-                .map_err(|error| Error::Catalog(Box::new(error)))
-        });
+        let base = base
+            .runtime(Runtime::try_current().map_err(Error::spec)?)
+            .build()
+            .map_err(Error::spec)?;
+        let transaction = build_transaction(Transaction::new(&base)).map_err(Error::spec)?;
+        let catalog = CommitCatalog {
+            metadata_store: Arc::clone(self.metadata_store()),
+            base,
+        };
+        let committed = transaction
+            .commit(&catalog)
+            .await
+            .map_err(|error| Error::Catalog(Box::new(error)));
         let committed = match committed {
             Ok(committed) => committed,
             Err(Error::Catalog(error)) if error.kind() == ErrorKind::CatalogCommitConflicts => {
@@ -437,6 +456,7 @@ impl Table {
             Err(error) => return Err(error),
         };
         self.load_committed(&committed)
+            .await
             .map(Some)
             .map_err(|error| Error::CommittedTableUnloaded {
                 table: self.name().to_string(),
@@ -450,7 +470,7 @@ impl Table {
     /// snapshot it added names is read whole from the table's store, which
     /// tells its length. No manifest is read: the parts of the manifests
     /// the commit wrote are read when something first asks for them.
-    fn load_committed(&self, committed: &SpecTable) -> Result<Table> {
+    async fn load_committed(&self, committed: &SpecTable) -> Result<Table> {
         let metadata_file = MetadataFile::try_from(committed)?;
         let metadata = &metadata_file.metadata;
         let held_manifest_list = self
@@ -463,13 +483,19 @@ impl Table {
                 (self.manifest_list().clone(), self.manifest_list_size())
             }
             Some(snapshot) => {
-                let bytes = self
-                    .location()
-                    .read_object_at_uri(snapshot.manifest_list())?;
-                (
-                    ManifestList::parse(&self.name().to_string(), metadata, &bytes)?,
-                    Some(bytes.len() as u64),
-                )
+                let location = self.location().clone();
+                let path = snapshot.manifest_list().to_owned();
+                let metadata = Arc::clone(metadata);
+                let name = self.name().to_string();
+                tokio::task::spawn_blocking(move || {
+                    let bytes = location.read_object_at_uri(&path)?;
+                    Ok::<_, Error>((
+                        ManifestList::parse(&name, &metadata, &bytes)?,
+                        Some(bytes.len() as u64),
+                    ))
+                })
+                .await
+                .expect("loading a committed manifest list panicked")?
             }
         };
         Table::from_manifest_list(

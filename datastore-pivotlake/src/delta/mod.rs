@@ -77,8 +77,8 @@ use self::partition::DeltaPartition;
 use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
 };
 use crate::{Error, Result};
 
@@ -551,6 +551,7 @@ impl DeltaTable {
     }
 }
 
+#[async_trait::async_trait]
 impl Table for DeltaTable {
     fn version(&self) -> u64 {
         self.snapshot.version()
@@ -563,6 +564,10 @@ impl Table for DeltaTable {
     /// Every partition column is a key the rows carry.
     fn plan_partition_keys(&self) -> Result<PartitionKeys> {
         Ok(PartitionKeys::by_columns(&self.shape.partition_by))
+    }
+
+    fn partition_layout(&self) -> PartitionLayout {
+        PartitionLayout::DeltaColumns(self.shape.partition_by.clone())
     }
 
     fn sort_by(&self) -> &[String] {
@@ -711,7 +716,7 @@ impl Table for DeltaTable {
     /// added, each standing after every file of this version among the
     /// table's commits, in the order given: the log is written and not
     /// read. It holds this version's records of the files that stay.
-    fn commit(
+    async fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: &[TableFile],
@@ -733,14 +738,20 @@ impl Table for DeltaTable {
         // after an earlier one's.
         let first_commit_sequence = now_ms.max(self.files.latest_commit_sequence + 1);
         let added_records = build_records(&self.shape, added.to_vec(), first_commit_sequence)?;
-        let Some(committed) = log::commit_file_changes(
-            &self.factory.engine,
-            &self.snapshot,
-            &removed_entries,
-            &added_entries,
-            data_change,
-            first_commit_sequence,
-        )?
+        let engine = self.factory.engine.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        let Some(committed) = tokio::task::spawn_blocking(move || {
+            log::commit_file_changes(
+                &engine,
+                &snapshot,
+                &removed_entries,
+                &added_entries,
+                data_change,
+                first_commit_sequence,
+            )
+        })
+        .await
+        .expect("Delta commit panicked")?
         else {
             return Ok(CommitOutcome::OutOfDate);
         };
@@ -769,7 +780,7 @@ impl Table for DeltaTable {
     /// A Delta table has nothing to expire here: its checkpoints are written
     /// on the commit path, and what a checkpoint supersedes is deleted by
     /// [`delete_expired_objects`](Self::delete_expired_objects).
-    fn expire_snapshots(&self, _now_ms: u64) -> Result<Option<SnapshotExpiry>> {
+    async fn expire_snapshots(&self, _now_ms: u64) -> Result<Option<SnapshotExpiry>> {
         Ok(None)
     }
 

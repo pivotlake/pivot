@@ -122,7 +122,7 @@ fn write_entry(
 
 /// Make `v` of the fixture's table a `promoted_to` from now on, the way
 /// another tool promotes a column, and load the table at that version.
-fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType) -> Table {
+fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType) -> Arc<Table> {
     let fields = table.metadata().current_schema().as_struct().fields();
     let promoted_fields = fields.iter().map(|field| {
         let promoted_type = IcebergType::Primitive(promoted_to.clone());
@@ -141,7 +141,7 @@ fn promote_column(fixture: &Fixture, table: &Table, promoted_to: &PrimitiveType)
 /// A table partitioned by `v` holding `before.parquet` in the partition of
 /// the number `before`, written when `v` was narrow, and `after.parquet`
 /// in that of the number `after`, written once `v` was widened.
-fn write_across_promotion(promotion: &Promotion, before: i32, after: i32) -> (Fixture, Table) {
+fn write_across_promotion(promotion: &Promotion, before: i32, after: i32) -> (Fixture, Arc<Table>) {
     let columns = [column("v", promotion.narrow_type.clone())];
     let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]);
     let narrow = (promotion.build_narrow)(before);

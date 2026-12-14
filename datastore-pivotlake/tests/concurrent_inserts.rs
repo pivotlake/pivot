@@ -1,6 +1,6 @@
 //! Several clients INSERTing into one table at once. Each statement runs in its
 //! own transaction, and each transaction froze the table at whatever version it
-//! began at; the commits still have to line up one log version after another.
+//! began at. INSERTs waiting together share a log version.
 
 mod common;
 
@@ -95,21 +95,45 @@ fn count_committed_rows(datastore: &PivotlakeDatastore) -> i64 {
         .sum()
 }
 
-/// Eight clients INSERT at once. Every commit appends one version on top of the
-/// one the previous commit produced, so all eight commit: eight versions above the
-/// CREATE, with every row present.
+/// Let the writers race through successive groups without fixing which
+/// INSERTs land together. Each client must see its own commits published.
 #[test]
 fn parallel_inserts_into_one_table_all_land() {
     let (_database, datastore) = open_datastore_with_empty_table();
 
     std::thread::scope(|scope| {
         for id in 0..8 {
-            let datastore = datastore.clone();
-            scope.spawn(move || insert_row(&datastore, id));
+            let datastore = &datastore;
+            scope.spawn(move || {
+                for round in 0..3 {
+                    let before = published_version(datastore);
+                    insert_row(datastore, round * 8 + id);
+                    assert!(published_version(datastore) > before);
+                }
+            });
         }
     });
 
-    assert_eq!(published_version(&datastore), 8, "one version per INSERT");
+    assert_eq!(count_committed_rows(&datastore), 24);
+}
+
+#[test]
+fn waiting_inserts_share_one_delta_version() {
+    let (_database, datastore) = open_datastore_with_empty_table();
+    let table = datastore
+        .table_handle(&SchemaQualifiedTableName::in_default_schema(TABLE))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let _paused = table.pause_commits();
+        for id in 0..8 {
+            let datastore = &datastore;
+            scope.spawn(move || insert_row(datastore, id));
+        }
+        table.wait_for_queued_commits(8);
+    });
+
+    assert_eq!(published_version(&datastore), 1);
     assert_eq!(count_committed_rows(&datastore), 8);
 }
 

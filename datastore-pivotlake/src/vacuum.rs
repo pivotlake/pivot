@@ -102,12 +102,9 @@ impl Vacuumer {
                 _ = stop.wait_until_raised() => return,
                 _ = tick.tick() => {}
             }
-            // Store list/get/delete and the metadata reads are synchronous
-            // (blocking HTTP for S3), so the round runs off the reactor,
-            // where it would carry on even with nothing waiting for it: it
-            // is awaited to its end.
             let vacuumer = Arc::clone(&self);
-            match tokio::task::spawn_blocking(move || vacuumer.vacuum_all(now_unix_ms())).await {
+            match tokio::spawn(async move { vacuumer.vacuum_all_async(now_unix_ms()).await }).await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => warn!(error = %error, "vacuum sweep failed"),
                 Err(error) => warn!(error = %error, "vacuum sweep panicked"),
@@ -124,9 +121,13 @@ impl Vacuumer {
     /// failures and returns the first error, so a manual round can report
     /// incomplete cleanup.
     pub fn vacuum_all(&self, now_ms: u64) -> Result<()> {
+        iceberg_tables::block_on(self.vacuum_all_async(now_ms))
+    }
+
+    pub(crate) async fn vacuum_all_async(&self, now_ms: u64) -> Result<()> {
         let mut first_error = None;
         for (name, table) in self.datastore.tables() {
-            if let Err(error) = self.vacuum_table(&name, table.id(), now_ms) {
+            if let Err(error) = self.vacuum_table(name.clone(), table.id(), now_ms).await {
                 warn!(table = %name, error = %error, "vacuum: table cleanup failed");
                 first_error.get_or_insert(error);
             }
@@ -134,7 +135,11 @@ impl Vacuumer {
         // Dropped tables are no longer in the live set above; their storage is
         // reclaimed off the manifest's tombstones once each retention window
         // has passed.
-        match self.datastore.reclaim_dropped_tables(now_ms) {
+        let datastore = Arc::clone(&self.datastore);
+        match tokio::task::spawn_blocking(move || datastore.reclaim_dropped_tables(now_ms))
+            .await
+            .expect("reclaiming dropped tables panicked")
+        {
             Ok(reclaimed) if reclaimed > 0 => {
                 info!(tables = reclaimed, "reclaimed dropped tables' storage");
             }
@@ -153,19 +158,30 @@ impl Vacuumer {
     /// the version that wrote, then delete what the expired snapshots left
     /// unused and whatever else the format retires. A table its format
     /// refuses to expire fails here before anything is committed or deleted.
-    fn vacuum_table(&self, name: &SchemaQualifiedTableName, id: Uuid, now_ms: u64) -> Result<()> {
-        self.datastore.refresh_table_from_store(&id)?;
+    async fn vacuum_table(
+        &self,
+        name: SchemaQualifiedTableName,
+        id: Uuid,
+        now_ms: u64,
+    ) -> Result<()> {
+        let datastore = Arc::clone(&self.datastore);
+        tokio::task::spawn_blocking(move || datastore.refresh_table_from_store(&id))
+            .await
+            .expect("refreshing a table for vacuum panicked")?;
         let mut table = self
             .datastore
             .table_handle_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
-        if let Some(expired) = self.expire_table_snapshots(&mut table, now_ms)? {
-            // The deletions read manifests and delete objects, which no
-            // writer should wait for: the lock is released by now, and
-            // `table` is at the version the expiry committed.
-            table.delete_snapshot_objects(&expired);
-        }
-        table.delete_expired_objects(name, now_ms)
+        let expired = self.expire_table_snapshots(&mut table, now_ms).await?;
+        // Deletion can overlap subsequent commits.
+        tokio::task::spawn_blocking(move || {
+            if let Some(expired) = expired {
+                table.delete_snapshot_objects(&expired);
+            }
+            table.delete_expired_objects(&name, now_ms)
+        })
+        .await
+        .expect("deleting expired objects panicked")
     }
 
     /// Expire the snapshots of `table` under its commit lock, publish the
@@ -181,18 +197,18 @@ impl Vacuumer {
     /// lock it works from the version the datastore holds then, which an
     /// INSERT may have advanced since `table` was read; the format retries
     /// a race lost to another process inside.
-    fn expire_table_snapshots(
+    async fn expire_table_snapshots(
         &self,
         table: &mut CatalogTable,
         now_ms: u64,
     ) -> Result<Option<ExpiredSnapshots>> {
         let commit_lock = table.commit_lock();
-        let _committing = commit_lock.lock().unwrap();
+        let _committing = commit_lock.acquire_exclusive().await;
         let mut latest = self
             .datastore
             .table_handle_by_id(&table.id())
             .ok_or_else(|| Error::TableNotFound(table.id().to_string()))?;
-        let expired = latest.expire_snapshots(now_ms)?;
+        let expired = latest.expire_snapshots(now_ms).await?;
         if expired.is_some() {
             self.datastore.publish_table(latest.clone());
         }

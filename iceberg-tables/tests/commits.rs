@@ -114,13 +114,16 @@ fn appends_commit_at_successive_versions_with_contiguous_row_ids() {
     assert_eq!(loaded.metadata().snapshots().len(), 2);
 }
 
-#[test]
-fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
     let (fixture, created) = create_table(&[]);
     let after_a = append(&created, vec![entry("a", 1, 1, 1)]);
     let objects_before = avro_objects(&fixture.location);
 
-    let lost = created.commit(&[], vec![entry("b", 1, 2, 2)]).unwrap();
+    let lost = created
+        .commit(Vec::new(), vec![entry("b", 1, 2, 2)])
+        .await
+        .unwrap();
 
     assert!(lost.is_none());
     assert_eq!(fixture.metadata_store.count_versions(), 2);
@@ -128,14 +131,17 @@ fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
     assert_eq!(paths(&after_a), ["a.parquet"]);
 }
 
-#[test]
-fn a_committed_version_is_loaded_with_one_read_of_the_store() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_version_is_loaded_with_one_read_of_the_store() {
     let (fixture, _created) = create_table(&[]);
     let faults = Arc::new(Faults::default());
     let table = load_over_faulty_store(&fixture, &faults);
     faults.take_requests();
 
-    let committed = table.commit(&[], vec![entry("a", 1, 1, 1)]).unwrap();
+    let committed = table
+        .commit(Vec::new(), vec![entry("a", 1, 1, 1)])
+        .await
+        .unwrap();
     let requests = faults.take_requests();
 
     let committed = committed.expect("the commit succeeded");
@@ -146,15 +152,18 @@ fn a_committed_version_is_loaded_with_one_read_of_the_store() {
     assert_eq!(avro_objects(&fixture.location), 2);
 }
 
-#[test]
-fn a_commit_whose_manifest_list_cannot_be_read_back_stands_with_its_objects() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_whose_manifest_list_cannot_be_read_back_stands_with_its_objects() {
     use std::sync::atomic::Ordering;
     let (fixture, _created) = create_table(&[]);
     let faults = Arc::new(Faults::default());
     let table = load_over_faulty_store(&fixture, &faults);
     faults.fail_gets.store(true, Ordering::SeqCst);
 
-    let unloaded = table.commit(&[], vec![entry("a", 1, 1, 1)]).err();
+    let unloaded = table
+        .commit(Vec::new(), vec![entry("a", 1, 1, 1)])
+        .await
+        .err();
 
     let error = unloaded.expect("the committed version could not be loaded");
     assert!(matches!(error, Error::CommittedTableUnloaded { .. }));
@@ -258,21 +267,20 @@ fn a_replace_of_a_file_written_under_an_earlier_partition_spec_is_refused() {
     assert_eq!(paths(&load(&fixture)), ["by-value.parquet"]);
 }
 
-#[test]
-fn a_replace_of_a_file_its_partition_does_not_hold_is_refused() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_of_a_file_its_partition_does_not_hold_is_refused() {
     let (fixture, created) = create_table(&[]);
     let table = append(&created, vec![entry("a", 1, 1, 1)]);
     let partition = find_partition_holding(&table, "a.parquet");
-    let paths_removed = [
-        ObjectPath::new("a.parquet"),
-        ObjectPath::new("gone.parquet"),
-    ];
-    let removed = paths_removed.each_ref().map(|path| RemovedFile {
-        partition: &partition,
-        path,
-    });
+    let removed = ["a.parquet", "gone.parquet"]
+        .into_iter()
+        .map(|path| RemovedFile {
+            partition: Arc::clone(&partition),
+            path: ObjectPath::new(path),
+        })
+        .collect();
 
-    let refused = table.commit(&removed, vec![entry("b", 1, 1, 1)]).err();
+    let refused = table.commit(removed, vec![entry("b", 1, 1, 1)]).await.err();
 
     assert!(matches!(
         refused,
@@ -378,8 +386,8 @@ fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
     assert_eq!(requests.listings, 0);
 }
 
-#[test]
-fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
     let (fixture, _created) = create_table(&[]);
     let faults = Arc::new(Faults::default());
     let mut table = load_over_faulty_store(&fixture, &faults);
@@ -392,12 +400,14 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
     }
     let partition = find_partition_holding(&table, "f00.parquet");
     let replaced = RemovedFile {
-        partition: &partition,
-        path: &ObjectPath::new("f00.parquet"),
+        partition,
+        path: ObjectPath::new("f00.parquet"),
     };
     faults.take_requests();
 
-    let rewritten = table.commit(&[replaced], vec![entry("merged", 10, 0, 0)]);
+    let rewritten = table
+        .commit(vec![replaced], vec![entry("merged", 10, 0, 0)])
+        .await;
     let requests = faults.take_requests();
 
     assert_eq!(count_manifests(&table), manifests as usize);

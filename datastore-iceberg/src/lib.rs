@@ -889,10 +889,7 @@ impl DatastoreTransaction for IcebergTransaction {
         }))
     }
 
-    /// Commit what the query staged, in the order it was staged. A read-only
-    /// transaction staged nothing and returns inline; a writing one commits its
-    /// changes on the blocking pool, since every step blocks on the catalog
-    /// or the store.
+    /// Apply staged changes in order. A read-only transaction finishes inline.
     async fn commit(&self) -> CatalogResult<()> {
         self.staged.commit().await
     }

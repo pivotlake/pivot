@@ -52,6 +52,7 @@
 mod binding;
 mod compact;
 mod delta;
+mod group_commit;
 mod iceberg;
 mod insert_sink;
 mod local_lock;
@@ -105,9 +106,8 @@ use planner::catalog::{
     TableRevision,
 };
 pub use table::CatalogTable;
-use table::TableFile;
-use table::TableStorage;
-use table_format::RemovedFile;
+use table::{TableFile, TableStorage, WrittenFiles};
+use table_format::{PartitionLayout, RemovedFile};
 use thiserror::Error as ThisError;
 
 /// `WITH (with_pre_existing_parquets = 'dir')`: a directory of Parquet files the new
@@ -185,6 +185,14 @@ pub enum Error {
     Load(#[from] DataFlowError),
     #[error("running a compaction merge: {0}")]
     Merge(#[source] DataFlowError),
+    #[error(transparent)]
+    GroupCommit(Arc<Error>),
+    #[error("the group writer panicked and the commit outcome is unknown")]
+    CommitterPanicked,
+    #[error(
+        "the partition layout of the table at `{location}` changed during the write. Retry the statement"
+    )]
+    PartitionLayoutChanged { location: String },
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]
     CommitConflict { location: String, file: String },
     #[error(
@@ -214,7 +222,12 @@ impl Error {
     /// unknown. The table may then reference the files the commit wrote, so
     /// none may be deleted.
     pub fn may_have_committed(&self) -> bool {
-        matches!(self, Self::Iceberg(error) if error.may_have_committed())
+        match self {
+            Self::Iceberg(error) => error.may_have_committed(),
+            Self::GroupCommit(error) => error.may_have_committed(),
+            Self::CommitterPanicked => true,
+            _ => false,
+        }
     }
 }
 
@@ -366,7 +379,7 @@ fn preload_small_database(tables: &[(SchemaQualifiedTableName, Arc<dyn table_for
 ///
 /// `CREATE TABLE` compiles to a dataflow that reads every data file's footer
 /// **once** (in parallel over the worker pool) and stages the materialized table
-/// on its transaction. The transaction's blocking commit initializes the table,
+/// on its transaction. The transaction's commit initializes the table,
 /// records it in the database index, and publishes the entry in this shared map.
 /// After that, a table evolves by log commits through
 /// `commit_to_table`: a writer (INSERT, compaction)
@@ -376,8 +389,7 @@ fn preload_small_database(tables: &[(SchemaQualifiedTableName, Arc<dyn table_for
 /// version, so a commit by another process on a shared remote store becomes
 /// visible to the next query.
 ///
-/// Cloneable (every field is an `Arc`, a `String`, or the shared dispatcher
-/// handle), so a commit that writes can hand a clone to the blocking pool.
+/// Clones share the table index, dispatcher and maintenance tasks.
 #[derive(Clone)]
 pub struct PivotlakeDatastore {
     /// The in-memory schema and table sets. The lock guards the *index* (add on
@@ -409,9 +421,7 @@ pub struct PivotlakeDatastore {
     maintenance: Option<crate::MaintenanceConfig>,
     /// The maintenance tasks this datastore spawned, the compaction actor
     /// among them, so [`stop`](Datastore::stop) can stop them on shutdown and
-    /// wait for them before the worker pool is torn down. Behind an `Arc` so
-    /// the datastore stays `Clone` (a writing commit hands a clone to the
-    /// blocking pool).
+    /// wait for them before the worker pool is torn down.
     maintenance_tasks: Arc<MaintenanceTasks>,
     /// Handle to the one compaction actor serving both timer ticks and explicit
     /// commands. Created lazily by maintenance startup or the first command,
@@ -760,40 +770,36 @@ impl PivotlakeDatastore {
     /// Publish a committed [`CatalogTable`] copy into the shared map, so its
     /// new version is visible to the next transaction immediately (rather than
     /// after the next background refresh). INSERT and compaction call this
-    /// right after their commit. A copy at or behind the map's current version
-    /// is dropped (`false`); a newer one replaces it.
+    /// right after their commit. Only advance a table that is still live.
+    /// A concurrent DROP must leave the old id unreachable.
     pub fn publish_table(&self, table: CatalogTable) -> bool {
         let mut index = self.tables_index.write().unwrap();
         match index.get_table_by_id(&table.id()) {
-            Some(existing) if existing.version() >= table.version() => false,
-            _ => {
+            Some(existing) if existing.version() < table.version() => {
                 index.replace_table(table);
                 true
             }
+            _ => false,
         }
     }
 
-    /// In one commit for table `id`, add every file in `added` and remove
+    /// For table `id`, add every file in `added` and remove
     /// every path in `removed`. `data_change` is `true` for a logical change such
     /// as INSERT, or `false` for a compaction rearrangement that incremental log
-    /// readers can skip.
+    /// readers can skip. Consecutive appends written for the same partition
+    /// layout share one version and outcome. A replacement commits separately.
     ///
     /// This is the sole in-process write path and uses the
     /// [commit-lock protocol](field@CatalogTable::commit_lock). A caller's
     /// [`CatalogTable`] copy is a read view, never a commit base.
-    pub(crate) fn commit_to_table(
+    pub(crate) async fn commit_to_table(
         &self,
         id: Uuid,
         removed: &[RemovedFile<'_>],
-        added: Vec<TableFile>,
+        added: WrittenFiles,
         data_change: bool,
     ) -> Result<()> {
-        // Look the table up twice on purpose: this first lookup takes nothing
-        // but the lock, because a copy read before the lock would be the version
-        // the previous holder is about to supersede. The index guard is a
-        // temporary in this statement, so it is released at the semicolon,
-        // before the blocking log write; that only type-checks because
-        // `commit_lock` hands back an owned `Arc` rather than a reference.
+        // Take only the lock handle now. Read the commit base on our turn.
         let commit_lock = self
             .tables_index
             .read()
@@ -801,14 +807,22 @@ impl PivotlakeDatastore {
             .get_table_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?
             .commit_lock();
-        let _committing = commit_lock.lock().unwrap();
-
-        let mut table = self
-            .table_handle_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
-        table.commit_files(removed, added, data_change)?;
-        self.publish_table(table);
-        Ok(())
+        let commit = |added| async move {
+            let mut table = self
+                .table_handle_by_id(&id)
+                .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
+            // Losing a version race can refresh the table even if the new
+            // layout rejects this write. A retry needs that refreshed layout.
+            let result = table.commit_files(removed, added, data_change).await;
+            self.publish_table(table);
+            result
+        };
+        if data_change && removed.is_empty() {
+            commit_lock.append(added, commit).await
+        } else {
+            let _committing = commit_lock.acquire_exclusive().await;
+            commit(added).await
+        }
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
@@ -1243,22 +1257,30 @@ impl PivotlakeTransaction {
     }
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingSchemaCreation {
     /// Record the schema in the database manifest and publish it into the live
     /// schema set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_schema_creation(*self)?)
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        tokio::task::spawn_blocking(move || datastore.finalize_schema_creation(*self))
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Ok(())
     }
 
     /// A schema creation writes nothing before its commit.
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
     /// Initialize the table's Delta log, register it in the database manifest
     /// and publish it into the live table set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_table_creation(*self)?)
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        tokio::task::spawn_blocking(move || datastore.finalize_table_creation(*self))
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Ok(())
     }
 
     /// A table creation writes nothing before its commit: the log is
@@ -1266,16 +1288,21 @@ impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
     /// Unregister the table from the database manifest and the live table set.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
-        Ok(datastore.finalize_table_drop(*self)?)
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        tokio::task::spawn_blocking(move || datastore.finalize_table_drop(*self))
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Ok(())
     }
 
     /// A table drop writes nothing before its commit.
     fn discard(self: Box<Self>) {}
 }
 
+#[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingInsert {
     /// Append every file the INSERT uploaded to its table as one version,
     /// through [`PivotlakeDatastore::commit_to_table`]. The transaction's frozen
@@ -1284,7 +1311,7 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
     /// that committed since. A commit that did not succeed removes the files it
     /// wrote, as a discard does: nothing names them. A commit whose outcome
     /// is unknown may have succeeded, so its files stay.
-    fn apply(self: Box<Self>, datastore: &PivotlakeDatastore) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
         let uploaded = self.uploaded_files.take();
         if uploaded.is_empty() {
             return Ok(());
@@ -1304,11 +1331,19 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
                 TableFile::new(entry, uploaded.row_groups.clone())
             })
             .collect();
-        let committed = datastore.commit_to_table(self.table_id, &[], files, true);
+        let added = WrittenFiles {
+            layout: self.layout,
+            files,
+        };
+        let committed = datastore
+            .commit_to_table(self.table_id, &[], added, true)
+            .await;
         if let Err(error) = &committed
             && !error.may_have_committed()
         {
-            uploaded.iter().for_each(UploadedFile::delete);
+            tokio::task::spawn_blocking(move || uploaded.iter().for_each(UploadedFile::delete))
+                .await
+                .expect("deleting uncommitted files panicked");
         }
         committed?;
         Ok(())
@@ -1482,6 +1517,7 @@ pub(crate) struct PendingTableCreation {
 /// removes them without the table.
 pub(crate) struct PendingInsert {
     pub(crate) table_id: Uuid,
+    layout: PartitionLayout,
     pub(crate) uploaded_files: UploadedFiles,
 }
 
@@ -1591,9 +1627,14 @@ impl DatastoreTransaction for PivotlakeTransaction {
 
     async fn vacuum(&self) -> CatalogResult<()> {
         let datastore = self.datastore.clone();
-        tokio::task::spawn_blocking(move || {
-            datastore.refresh_from_store()?;
-            Vacuumer::new(DEFAULT_VACUUM_POLL, datastore).vacuum_all(vacuum::now_unix_ms())
+        tokio::spawn(async move {
+            let to_refresh = Arc::clone(&datastore);
+            tokio::task::spawn_blocking(move || to_refresh.refresh_from_store())
+                .await
+                .expect("refreshing the datastore for vacuum panicked")?;
+            Vacuumer::new(DEFAULT_VACUUM_POLL, datastore)
+                .vacuum_all_async(vacuum::now_unix_ms())
+                .await
         })
         .await
         .map_err(|error| CatalogError::Other(Box::new(error)))??;

@@ -61,6 +61,7 @@ hashbrown = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 # Self-dependency to turn on `test-support` for this crate's own integration
 # tests.
 iceberg-tables = { path = ".", features = ["test-support"] }

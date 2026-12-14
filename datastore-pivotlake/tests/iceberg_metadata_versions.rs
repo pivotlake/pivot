@@ -7,7 +7,7 @@
 mod iceberg_support;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use datastore_pivotlake::{
 };
 use iceberg_support::{
     Database, FIVE_HOURS_MS, append_version, collect_i64s, int_batch, int_parquet_bytes, names_in,
-    now_ms, parquet_files_in, shared_dispatcher, single_i64,
+    now_ms, parquet_files_in, shared_dispatcher, single_i64, try_insert_rows,
 };
 use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableMetadataCache,
@@ -66,6 +66,7 @@ struct RacingCommit {
 struct RacingWriterStore {
     inner: Arc<dyn ObjectStore>,
     racing_commit: Mutex<Option<RacingCommit>>,
+    panic_reading_manifest_list: AtomicBool,
 }
 
 impl ObjectStore for RacingWriterStore {
@@ -74,6 +75,13 @@ impl ObjectStore for RacingWriterStore {
     }
 
     fn get(&self, key: &ObjectPath) -> object_storage::Result<Option<Vec<u8>>> {
+        if key.as_str().ends_with(".avro")
+            && self
+                .panic_reading_manifest_list
+                .swap(false, Ordering::SeqCst)
+        {
+            panic!("injected panic loading the committed snapshot");
+        }
         self.inner.get(key)
     }
 
@@ -150,6 +158,7 @@ fn open_database_with_racing_writer() -> (TempDir, Arc<RacingWriterStore>, Datab
     let store = Arc::new(RacingWriterStore {
         inner: Arc::new(LocalStore::new(directory.path()).unwrap()),
         racing_commit: Mutex::default(),
+        panic_reading_manifest_list: AtomicBool::default(),
     });
     let root = directory.path().to_string_lossy().into_owned();
     let db = Database::over_store(root, Arc::clone(&store) as Arc<dyn ObjectStore>);
@@ -343,6 +352,33 @@ fn an_insert_whose_write_landed_behind_a_lost_answer_keeps_its_files_and_says_so
         1
     );
     assert_eq!(collect_i64s(&rows, 0), [1]);
+}
+
+#[test]
+fn a_lost_group_commit_reply_preserves_every_writers_files() {
+    let (_directory, faults, mut db) = open_faulty_database();
+    db.execute("CREATE TABLE t (value BIGINT)");
+    let table = hold_table(&db, "t");
+    faults.lost_put_answers.store(1, Ordering::SeqCst);
+
+    let errors = std::thread::scope(|scope| {
+        let paused = table.pause_commits();
+        let writers = [1, 2].map(|value| {
+            let datastore = &db.datastore;
+            scope.spawn(move || try_insert_rows(datastore, "t", vec![int_batch(&[value])]))
+        });
+        table.wait_for_queued_commits(2);
+        drop(paused);
+        writers.map(|writer| writer.join().unwrap().unwrap_err().to_string())
+    });
+    db.datastore.refresh_from_store().unwrap();
+    db.execute("INSERT INTO t VALUES (3)");
+    let rows = db.execute("SELECT value FROM t ORDER BY value");
+
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[0].contains("outcome is unknown"), "{errors:?}");
+    assert_eq!(hold_table(&db, "t").version(), 3);
+    assert_eq!(collect_i64s(&rows, 0), [1, 2, 3]);
 }
 
 #[test]
@@ -756,4 +792,30 @@ fn a_table_that_wrote_its_hint_holds_no_file_named_version_hint_text() {
     let names = names_in(&metadata_dir);
     assert!(names.contains(&"pivot-version-hint.text".to_string()));
     assert!(!names.contains(&"version-hint.text".to_string()));
+}
+
+#[test]
+fn a_panic_after_publication_preserves_the_group_and_allows_the_next_insert() {
+    let (_directory, store, mut db) = open_database_with_racing_writer();
+    db.execute("CREATE TABLE t (value BIGINT)");
+    let table = hold_table(&db, "t");
+    store
+        .panic_reading_manifest_list
+        .store(true, Ordering::SeqCst);
+
+    let errors = std::thread::scope(|scope| {
+        let paused = table.pause_commits();
+        let first = scope.spawn(|| try_insert_rows(&db.datastore, "t", vec![int_batch(&[1])]));
+        table.wait_for_queued_commits(1);
+        let second = scope.spawn(|| try_insert_rows(&db.datastore, "t", vec![int_batch(&[2])]));
+        table.wait_for_queued_commits(2);
+        drop(paused);
+        [first, second].map(|writer| writer.join().unwrap().unwrap_err().to_string())
+    });
+    db.execute("INSERT INTO t VALUES (3)");
+    let rows = db.execute("SELECT value FROM t ORDER BY value");
+
+    assert!(errors[0].contains("panicked"), "{errors:?}");
+    assert!(errors[1].contains("outcome is unknown"), "{errors:?}");
+    assert_eq!(collect_i64s(&rows, 0), [1, 2, 3]);
 }

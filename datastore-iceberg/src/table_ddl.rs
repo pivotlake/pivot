@@ -8,16 +8,18 @@
 //! value of it ([`widen_to_native_columns`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use catalog::{CommitAction, CommitQueue};
 use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent};
 use iceberg_catalog_rest::RestCatalog;
+use iceberg_tables::build_table_ident;
 use iceberg_tables::types::schema::{build_partition_spec, build_schema, build_sort_order};
-use iceberg_tables::{block_on, build_table_ident};
 use planner::catalog::{
-    Column, Result as CatalogResult, SchemaQualifiedTableName, TableCreation, TableDrop,
+    Column, Error as CatalogError, Result as CatalogResult, SchemaQualifiedTableName,
+    TableCreation, TableDrop,
 };
 use planner::types::{Type, sql_type_name};
 
@@ -73,7 +75,7 @@ impl PendingTableCreation {
     /// terms `partition_by` (each a column or a transform of one) and sorted
     /// by the columns `sort_by`. The catalog assigns the location and the
     /// field ids.
-    fn create_in(&self, catalog: &RestCatalog) -> Result<()> {
+    async fn create_in(&self, catalog: &RestCatalog) -> Result<()> {
         let schema = build_schema(&self.columns)?;
         let partition_spec = build_partition_spec(&schema, &self.partition_by)?;
         let sort_order = build_sort_order(&schema, &self.sort_by)?;
@@ -91,22 +93,29 @@ impl PendingTableCreation {
             .format_version(FormatVersion::V3)
             .build();
         let namespace = NamespaceIdent::new(self.name.schema.clone());
-        block_on(catalog.create_table(&namespace, creation)).map_err(Box::new)?;
+        catalog
+            .create_table(&namespace, creation)
+            .await
+            .map_err(Box::new)?;
         Ok(())
     }
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableCreation {
     /// Register the table through the catalog, then refresh the index, which
     /// is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        match self.create_in(&datastore.catalog) {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        match self.create_in(&datastore.catalog).await {
             Ok(()) => {}
             Err(Error::Catalog(error))
                 if self.if_not_exists && error.kind() == ErrorKind::TableAlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(datastore.refresh()?)
+        tokio::task::spawn_blocking(move || datastore.refresh())
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Ok(())
     }
 
     /// A table creation writes nothing before its commit.
@@ -126,8 +135,8 @@ impl PendingTableDrop {
     /// Drop the table from `catalog`, leaving its files where they are,
     /// as `DROP TABLE` without `PURGE` does everywhere. With `IF EXISTS`, a
     /// table that is already gone is a success.
-    fn drop_from(&self, catalog: &RestCatalog) -> Result<()> {
-        match block_on(catalog.drop_table(&build_table_ident(&self.name))) {
+    async fn drop_from(&self, catalog: &RestCatalog) -> Result<()> {
+        match catalog.drop_table(&build_table_ident(&self.name)).await {
             Ok(()) => Ok(()),
             Err(error) if self.if_exists && error.kind() == ErrorKind::TableNotFound => Ok(()),
             Err(error) => Err(Error::Catalog(Box::new(error))),
@@ -135,12 +144,16 @@ impl PendingTableDrop {
     }
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableDrop {
     /// Unregister the table through the catalog, leaving its files, then
     /// refresh the index, which is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        self.drop_from(&datastore.catalog)?;
-        Ok(datastore.refresh()?)
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        self.drop_from(&datastore.catalog).await?;
+        tokio::task::spawn_blocking(move || datastore.refresh())
+            .await
+            .map_err(|error| CatalogError::Other(Box::new(error)))??;
+        Ok(())
     }
 
     /// A table drop writes nothing before its commit.

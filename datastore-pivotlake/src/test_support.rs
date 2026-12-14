@@ -29,7 +29,7 @@ use crate::iceberg::directory_metadata_store::{
     DirectoryMetadataStore, VERSION_HINT_FILE, metadata_location_version, parse_hint,
     parse_metadata_file_version,
 };
-use crate::table::TableFile;
+use crate::table::{TableFile, WrittenFiles};
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat};
 
@@ -250,13 +250,17 @@ impl CatalogTable {
         data_change: bool,
     ) -> Result<()> {
         let footers = self.fetch_footers(added)?;
-        let added: Vec<TableFile> = added
+        let files = added
             .iter()
             .zip(footers)
             .map(|(entry, footer)| TableFile::new(entry.clone(), footer.row_groups))
             .collect();
+        let added = WrittenFiles {
+            layout: self.table.partition_layout(),
+            files,
+        };
         if removed.is_empty() {
-            return self.commit_files(&[], added, data_change);
+            return iceberg_tables::block_on(self.commit_files(&[], added, data_change));
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
         let removed: Vec<RemovedFile<'_>> = removed_partitions
@@ -264,7 +268,7 @@ impl CatalogTable {
             .zip(removed)
             .map(|(partition, path)| RemovedFile { partition, path })
             .collect();
-        self.commit_files(&removed, added, data_change)
+        iceberg_tables::block_on(self.commit_files(&removed, added, data_change))
     }
 
     /// Read the footers of `entries`, files under this table's location that
@@ -391,9 +395,9 @@ fn commit_from_outside(
     };
     for _ in 0..COMMIT_RETRIES {
         let removed_partitions = find_partitions_holding(&table, table_directory, &removed_paths)?;
-        let removed_files: Vec<iceberg_tables::commit::RemovedFile<'_>> = removed_partitions
-            .iter()
-            .zip(&removed_paths)
+        let removed_files = removed_partitions
+            .into_iter()
+            .zip(removed_paths.iter().cloned())
             .map(|(partition, path)| iceberg_tables::commit::RemovedFile { partition, path })
             .collect();
         let added = AddedDataFile {
@@ -410,7 +414,8 @@ fn commit_from_outside(
             })),
             sort_order_id: None,
         };
-        let committed = table.commit(&removed_files, vec![added]);
+        let committed =
+            iceberg_tables::block_on(Arc::new(table).commit(removed_files, vec![added]));
         match committed {
             Ok(Some(committed)) => {
                 return Ok(metadata_location_version(committed.metadata_location())?);

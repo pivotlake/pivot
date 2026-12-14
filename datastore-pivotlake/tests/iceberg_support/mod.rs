@@ -384,6 +384,28 @@ impl Database {
 /// runs: what a test uses to run several inserts at once from several
 /// threads, which one planner cannot.
 pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec<RecordBatch>) {
+    try_insert_rows(datastore, name, batches).unwrap();
+}
+
+/// Like `insert_rows`, returning the outcome of the transaction's commit.
+pub fn try_insert_rows(
+    datastore: &Arc<PivotlakeDatastore>,
+    name: &str,
+    batches: Vec<RecordBatch>,
+) -> planner::catalog::Result<()> {
+    let transaction = stage_insert(datastore, name, batches);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(transaction.commit())
+}
+
+/// Stage an insert so the test can choose when and where its commit runs.
+pub fn stage_insert(
+    datastore: &Arc<PivotlakeDatastore>,
+    name: &str,
+    batches: Vec<RecordBatch>,
+) -> Arc<datastore_pivotlake::PivotlakeTransaction> {
     let transaction = Arc::clone(datastore).begin_transaction();
     let table = transaction
         .bind_table(
@@ -399,11 +421,7 @@ pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec
         .unwrap()
         .collect()
         .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(transaction.commit())
-        .unwrap();
+    transaction
 }
 
 /// Every value of the `Int64` column `column` across `batches`, in order.

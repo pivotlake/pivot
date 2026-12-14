@@ -286,9 +286,18 @@ pub(crate) trait TableFactory: Send + Sync {
     fn forget_cached_table(&self, id: Uuid);
 }
 
+/// The meaning of the partition tuple a writer stored with its files.
+/// Only files written for the same layout can share a commit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PartitionLayout {
+    IcebergSpec(i32),
+    DeltaColumns(Vec<String>),
+}
+
 /// One table at one committed version, as its format holds it. Immutable: a
 /// refresh or a commit hands back the next version as a new value, so a
 /// copy handed to a query never changes under it.
+#[async_trait::async_trait]
 pub(crate) trait Table: Send + Sync {
     /// The committed version this value is at: monotonic per table, so a
     /// published copy is newer than the catalog's exactly when its version is
@@ -300,6 +309,7 @@ pub(crate) trait Table: Send + Sync {
     /// `CREATE TABLE` spells it: which of them the rows carry as columns,
     /// and how the others are computed from a row.
     fn plan_partition_keys(&self) -> Result<PartitionKeys>;
+    fn partition_layout(&self) -> PartitionLayout;
     fn sort_by(&self) -> &[String];
 
     /// What names the manifests the live files of this version come in, in
@@ -375,7 +385,7 @@ pub(crate) trait Table: Send + Sync {
     /// for a rearrangement (compaction) that leaves the table's rows as
     /// they were. Nothing is committed when this version does not hold one
     /// of `removed` in its partition.
-    fn commit(
+    async fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: &[TableFile],
@@ -392,7 +402,7 @@ pub(crate) trait Table: Send + Sync {
     /// nothing. A table the format
     /// does not expire, as an Iceberg table with a branch or a tag besides
     /// `main`, is refused with an error before anything is committed.
-    fn expire_snapshots(&self, now_ms: u64) -> Result<Option<SnapshotExpiry>>;
+    async fn expire_snapshots(&self, now_ms: u64) -> Result<Option<SnapshotExpiry>>;
     /// Delete, through `storage`, what the snapshots `expired` left unused
     /// in this version, the one their expiry committed, logging
     /// what it could not delete: it fails nothing. It reads manifests and

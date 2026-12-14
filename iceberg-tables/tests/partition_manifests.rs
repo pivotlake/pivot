@@ -22,7 +22,7 @@ use support::{
 /// entry admits the partition 2, of which it holds none; the one before it
 /// holds files of the partitions 2 and 3; the oldest holds one file, of the
 /// partition 2, which its entry names.
-fn create_table_of_three_manifests() -> (Fixture, Table) {
+fn create_table_of_three_manifests() -> (Fixture, Arc<Table>) {
     let (fixture, created) = create_partitioned_table();
     let oldest = append(&created, vec![fixture.write_file("two-a", 2)]);
     let middle = append(
