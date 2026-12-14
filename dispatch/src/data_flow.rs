@@ -794,8 +794,8 @@ impl DataFlow {
         })
     }
 
-    /// Have the operators that issue reads issue them until the worker's
-    /// read-ahead budgets, for disks and for the network, are both full.
+    /// Ask operators for reads until the worker reaches its read limit
+    /// for this turn or fills both read-ahead byte budgets.
     /// They are asked in the order CPU work visits them. Each one is asked
     /// again until it issues nothing, because it has no more to issue or the
     /// budget it draws on is full, and then the next one is asked. Returns
