@@ -135,6 +135,9 @@ impl DecodePlan {
         for (leaf, constant) in &self.eq_constants {
             leaf_decoders[*leaf].set_eq_constant(constant);
         }
+        for column in &self.column_decoders {
+            column.track_object_validity(&mut leaf_decoders);
+        }
         Ok(leaf_decoders)
     }
 }
@@ -379,7 +382,7 @@ impl RowGroupDecoder {
                 .plan
                 .column_decoders
                 .iter()
-                .map(|decoder| decoder.read(&decoded))
+                .map(|decoder| decoder.read(&decoded, &self.leaf_decoders))
                 .collect::<Result<Vec<_>>>()?;
             let record_batch = RecordBatch::try_new(self.plan.schema.clone(), columns)?;
             let first_row = self.next_row;

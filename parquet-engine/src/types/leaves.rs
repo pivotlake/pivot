@@ -531,7 +531,7 @@ fn find_child_leaf_offset<'a>(field: &'a FieldRef, name: &str) -> Option<(usize,
 /// the inverse of [`leaf_fields`].
 pub(crate) fn reconstruct_column_from_leaves(
     field: &FieldRef,
-    leaf_arrays: &mut impl Iterator<Item = ArrayRef>,
+    leaf_arrays: &mut impl Iterator<Item = (ArrayRef, Option<NullBuffer>)>,
 ) -> ArrayRef {
     /// Tracks the fields and arrays of a struct that is being reconstructed.
     ///
@@ -544,6 +544,7 @@ pub(crate) fn reconstruct_column_from_leaves(
         /// A required struct cannot have a mask because its parent interprets
         /// child nulls as evidence that the parent is null.
         nullable: bool,
+        validity: Option<NullBuffer>,
     }
     impl PartialStruct {
         fn start(fields: &Fields, nullable: bool) -> Self {
@@ -551,6 +552,7 @@ pub(crate) fn reconstruct_column_from_leaves(
                 fields: fields.clone(),
                 arrays: Vec::with_capacity(fields.len()),
                 nullable,
+                validity: None,
             }
         }
         fn get_next_unfilled_field(&self) -> Option<&FieldRef> {
@@ -558,19 +560,11 @@ pub(crate) fn reconstruct_column_from_leaves(
         }
         /// Finishes this partial struct and reconstructs its null buffer.
         ///
-        /// Parquet stores only leaf arrays, so a struct's own null buffer is
-        /// not available directly. A null in a non-nullable child must come
-        /// from the struct or one of its ancestors, so combining those child
-        /// null buffers recovers the mask that makes their nulls valid.
-        ///
-        /// If no non-nullable child provides a mask and this struct is
-        /// nullable, its nulls are inferred from rows where every child is
-        /// absent. Shredded variant `typed_value` structs rely on this fallback
-        /// to distinguish rows that have a value from rows that do not. The
-        /// fallback is not applied to a non-nullable struct, since absent
-        /// nullable children do not make a required struct null.
+        /// Prefer the parent validity recorded from definition levels.
+        /// Required children also reveal their parent's nulls. Only infer
+        /// from optional children if neither source supplied a mask.
         fn finish_struct_array(self) -> ArrayRef {
-            let mut nulls: Option<NullBuffer> = None;
+            let mut nulls = self.validity;
             for (field, array) in self.fields.iter().zip(&self.arrays) {
                 if !field.is_nullable() {
                     nulls = NullBuffer::union(nulls.as_ref(), array.nulls());
@@ -587,7 +581,8 @@ pub(crate) fn reconstruct_column_from_leaves(
         // A primitive column is exactly the next decoded leaf array.
         return leaf_arrays
             .next()
-            .expect("one decoded leaf array per leaf field");
+            .expect("one decoded leaf array per leaf field")
+            .0;
     };
     // A stack of open structs supports arbitrarily deep schemas. The bottom
     // entry is the column itself and closes by returning.
@@ -603,15 +598,22 @@ pub(crate) fn reconstruct_column_from_leaves(
                     open_structs.push(PartialStruct::start(children, field.is_nullable()))
                 }
                 // A primitive field owns exactly the next decoded leaf array.
-                _ => open_structs
-                    .last_mut()
-                    .expect("just inspected")
-                    .arrays
-                    .push(
-                        leaf_arrays
-                            .next()
-                            .expect("one decoded leaf array per leaf field"),
-                    ),
+                _ => {
+                    let (array, validity) = leaf_arrays
+                        .next()
+                        .expect("one decoded leaf array per leaf field");
+                    if validity.is_some()
+                        && let Some(parent) =
+                            open_structs.iter_mut().rev().find(|parent| parent.nullable)
+                    {
+                        parent.validity = validity;
+                    }
+                    open_structs
+                        .last_mut()
+                        .expect("just inspected")
+                        .arrays
+                        .push(array);
+                }
             },
             // A complete struct is added to its parent as one array. Completing
             // the column's own struct produces the reconstructed column.
@@ -738,7 +740,7 @@ mod tests {
             ("b", DataType::Int64),
         ]));
         // Row 0 has only `a`, row 1 only `b`, row 2 neither.
-        let mut leaves = vec![
+        let leaves = vec![
             Arc::new(BinaryViewArray::from(vec![Some(&b"m"[..]); 3])) as ArrayRef,
             Arc::new(BinaryViewArray::from(vec![None::<&[u8]>; 3])) as ArrayRef,
             Arc::new(BinaryViewArray::from(vec![None::<&[u8]>; 3])) as ArrayRef,
@@ -748,7 +750,7 @@ mod tests {
         ]
         .into_iter();
 
-        let column = reconstruct_column_from_leaves(&field, &mut leaves);
+        let column = reconstruct_column_from_leaves(&field, &mut leaves.map(|array| (array, None)));
 
         let variant = column.as_any().downcast_ref::<StructArray>().unwrap();
         let typed_value = variant.column(2);
@@ -767,7 +769,7 @@ mod tests {
             ("a", DataType::Int64),
             ("b", DataType::Int64),
         ]));
-        let mut leaves = vec![
+        let leaves = vec![
             Arc::new(BinaryViewArray::from(vec![Some(&b"m"[..]); 2])) as ArrayRef,
             Arc::new(BinaryViewArray::from(vec![None::<&[u8]>; 2])) as ArrayRef,
             Arc::new(BinaryViewArray::from(vec![None::<&[u8]>; 2])) as ArrayRef,
@@ -777,7 +779,7 @@ mod tests {
         ]
         .into_iter();
 
-        let column = reconstruct_column_from_leaves(&field, &mut leaves);
+        let column = reconstruct_column_from_leaves(&field, &mut leaves.map(|array| (array, None)));
 
         // Every row has `a`; none has `b`. Both rows are still present.
         assert_eq!(column.null_count(), 0);
