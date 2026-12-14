@@ -28,7 +28,7 @@ use super::rle;
 /// Target uncompressed size of one data page. Matches Parquet's usual ~1 MiB
 /// data page size: large enough to amortize per-page overhead and compress
 /// well, small enough to be a useful unit of parallel work.
-const TARGET_PAGE_SIZE: usize = 1024 * 1024;
+pub(super) const TARGET_PAGE_SIZE: usize = 1024 * 1024;
 
 /// Bytes a PLAIN-encoded BYTE_ARRAY value spends before its data: a little-endian
 /// `u32` length prefix (matches the BYTE_ARRAY encoding in [`plain`](super::plain)).
@@ -37,13 +37,14 @@ const BYTE_ARRAY_LEN_PREFIX: usize = size_of::<u32>();
 
 /// One page's extent, in rows and in stored values. The two differ only for a
 /// leaf with absent rows, which spend a definition level but no value.
+#[derive(Clone)]
 pub(super) struct PageRange {
     pub(super) rows: Range<usize>,
     pub(super) values: Range<usize>,
 }
 
 /// Cut a leaf into ~[`TARGET_PAGE_SIZE`] pages of contiguous rows.
-pub(super) fn page_ranges(leaf: &Leaf) -> WriteResult<Vec<PageRange>> {
+pub(super) fn page_ranges(leaf: &Leaf<impl super::ColumnValues>) -> WriteResult<Vec<PageRange>> {
     page_ranges_of_size(leaf, TARGET_PAGE_SIZE)
 }
 
@@ -52,19 +53,28 @@ pub(super) fn page_ranges(leaf: &Leaf) -> WriteResult<Vec<PageRange>> {
 /// is what a shredded path's unused `value` fallback looks like.
 ///
 /// The page is measured in bits, since a boolean's PLAIN form is one.
-fn page_ranges_of_size(leaf: &Leaf, target: usize) -> WriteResult<Vec<PageRange>> {
+fn page_ranges_of_size(
+    leaf: &Leaf<impl super::ColumnValues>,
+    target: usize,
+) -> WriteResult<Vec<PageRange>> {
     let rows = leaf.rows();
     if rows == 0 {
         return Ok(Vec::new());
     }
-    let sizes = PlainSizes::new(&leaf.values)?;
+    let sizes = leaf
+        .values
+        .fragments()
+        .iter()
+        .map(PlainSizes::new)
+        .collect::<WriteResult<Vec<_>>>()?;
     let target_bits = target * 8;
 
     let mut ranges = Vec::new();
     let (mut row_start, mut value_start, mut value, mut page_bits) = (0, 0, 0, 0usize);
     for row in 0..rows {
         if leaf.is_present(row) {
-            page_bits += sizes.bits_at(value);
+            let (fragment, offset) = leaf.values.position(value);
+            page_bits += sizes[fragment].bits_at(offset);
             value += 1;
         }
         if page_bits >= target_bits {
