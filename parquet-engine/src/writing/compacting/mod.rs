@@ -56,17 +56,17 @@
 //!                                              │ one leaf and shared row order
 //!                                              ▼
 //!                                ┌───────────────────────────┐
-//!                                │   LeafEncoder (parallel)  │
-//!                                └───────────────────────────┘
-//!                                              │ leaf metadata and page jobs
-//!                                              ▼
-//!                                ┌───────────────────────────┐
-//!                                │   PageEncoder (parallel)  │
-//!                                └───────────────────────────┘
-//!                                              │ pages in completion order
-//!                                              ▼
-//!                                ┌───────────────────────────┐
-//!                                │      ColumnAssembler      │
+//!                                │   LeafEncoder (parallel)  ├───────────────┐
+//!                                └───────────────────────────┘               │
+//!                                              │ page jobs                   │ leaf metadata
+//!                                              ▼                             │
+//!                                ┌───────────────────────────┐               │
+//!                                │   PageEncoder (parallel)  │               │
+//!                                └───────────────────────────┘               │
+//!                                              │ pages in completion order   │
+//!                                              ▼                             │
+//!                                ┌───────────────────────────┐               │
+//!                                │      ColumnAssembler      │◀──────────────┘
 //!                                └───────────────────────────┘
 //!                                              │ complete columns
 //!                                              ▼
@@ -265,17 +265,28 @@ fn encode_columns(
         encoding_queue(workers, coordinator_worker),
         DefaultUnaryFactory::<leaf_splitter::LeafSplitter>::create_for_workers(workers),
     );
+    // The assembler receives metadata and encoded pages on one channel.
+    // Leaf encoders finish before the page encoders, so the existing finish
+    // barrier covers both senders.
+    let assembler_inputs = dispatch::fan_in(workers, coordinator_worker);
     let pages = leaves.chain(
         encoding_queue(workers, coordinator_worker),
-        DefaultUnaryFactory::<LeafEncoder>::create_for_workers(workers),
+        assembler_inputs
+            .iter()
+            .map(|input| LeafEncoder::new(input.sender()))
+            .collect(),
     );
     let encoded_pages = pages.chain(
         encoding_queue(workers, coordinator_worker),
         DefaultUnaryFactory::<PageEncoder>::create_for_workers(workers),
     );
-    Ok(encoded_pages.chain_on_single_worker(
-        coordinator_worker,
-        DefaultUnaryFactory::<ColumnAssembler>::new(),
+    Ok(encoded_pages.chain(
+        assembler_inputs,
+        dispatch::SingleWorkerUnaryFactory::create_for_workers(
+            DefaultUnaryFactory::<ColumnAssembler>::new(),
+            workers,
+            coordinator_worker,
+        ),
     ))
 }
 
