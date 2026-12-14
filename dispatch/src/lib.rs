@@ -160,10 +160,19 @@ pub use operations::{
 // `max_background_threads` is capped well below its default (one per core):
 // jemalloc's purger threads are unpinned, and on a box fully occupied by
 // pinned workers every wakeup of an unpinned thread preempts a worker.
+#[cfg(target_os = "linux")]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static MALLOC_CONF: &[u8] = b"percpu_arena:percpu,oversize_threshold:0,\
 muzzy_decay_ms:5000,dirty_decay_ms:10000,\
 lg_extent_max_active_fit:8,background_thread:true,max_background_threads:2\0";
+
+// jemalloc has background threads only on Linux. Asking for them anywhere
+// else fails its initialization, after which every allocation fails.
+#[cfg(not(target_os = "linux"))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: &[u8] = b"percpu_arena:percpu,oversize_threshold:0,\
+muzzy_decay_ms:5000,dirty_decay_ms:10000,\
+lg_extent_max_active_fit:8\0";
 
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
