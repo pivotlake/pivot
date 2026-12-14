@@ -596,6 +596,7 @@ impl CachedHttpEngine {
         let id = self.next_http_id;
         self.next_http_id += 1;
         let upload = RemoteUpload {
+            etag: request.request.etag.clone(),
             remote: request.request.remote.clone(),
             data: request.request.data.clone(),
         };
