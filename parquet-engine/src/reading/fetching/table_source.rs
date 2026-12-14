@@ -231,9 +231,8 @@ impl RowGroupInjectorFactory {
         projection: Projection,
         filter: Option<RowGroupFilter>,
         scan_order: Option<ScanOrder>,
-        outstanding_row_groups: Arc<AtomicUsize>,
         node_count: usize,
-    ) -> (Self, Self) {
+    ) -> (Self, Self, Option<Arc<AtomicUsize>>) {
         let in_memory_queues: RowGroupQueues =
             Arc::new((0..node_count).map(|_| Injector::new()).collect());
         let io_row_group_queues: RowGroupQueues =
@@ -251,7 +250,7 @@ impl RowGroupInjectorFactory {
             .collect();
         let speculation = scan_order.map(|_| {
             Arc::new(SpeculationGate {
-                outstanding: outstanding_row_groups,
+                outstanding: Arc::new(AtomicUsize::new(0)),
                 admitted_claims: AtomicUsize::new(0),
                 remaining: AtomicUsize::new(row_groups.len()),
             })
@@ -278,13 +277,14 @@ impl RowGroupInjectorFactory {
             filter: filter.clone(),
             speculation: speculation.clone(),
         };
+        let outstanding = speculation.as_ref().map(|gate| gate.outstanding.clone());
         let io_row_groups = Self {
             row_group_queues: io_row_group_queues,
             queues_claimed_first,
             filter,
             speculation,
         };
-        (in_memory_row_groups, io_row_groups)
+        (in_memory_row_groups, io_row_groups, outstanding)
     }
 }
 

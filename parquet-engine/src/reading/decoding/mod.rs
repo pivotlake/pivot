@@ -560,7 +560,7 @@ pub(crate) mod tests {
     pub(crate) fn new_cutter(eq_predicates: Vec<ScanEqualityPredicate>) -> RangeCutter {
         RangeCutter::new(
             Arc::new(eq_predicates),
-            Arc::new(AtomicUsize::new(usize::MAX / 2)),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         )

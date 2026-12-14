@@ -8,7 +8,6 @@ use crate::{ParquetTable, QueryRowGroupMetadata, RowSelection};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use dispatch::{DataFlowDispatcher, Projection};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 const SHREDDING_SAMPLE_ROW_GROUPS: usize = 8;
 
@@ -57,8 +56,7 @@ fn sample_variants(
         .map(|(_, group)| group.num_rows as usize)
         .sum();
     let mut positions = shredding::sample_rows(rows).peekable();
-    let outstanding = Arc::new(AtomicUsize::new(0));
-    let (requests, source) = request_channel(dispatcher, count, &outstanding);
+    let (requests, source) = request_channel(dispatcher, count);
     let mut group_start = 0;
     for (index, group) in selected {
         let group_end = group_start + group.num_rows as usize;
@@ -80,7 +78,7 @@ fn sample_variants(
             .map_err(dispatch::UnaryError::from)?;
     }
     requests.close();
-    let scan = compaction_scan(dispatcher, table, source, outstanding, false);
+    let scan = compaction_scan(dispatcher, table, source, false);
     Ok(crate::writing::unshred_batches_spec(scan).collect()?)
 }
 
