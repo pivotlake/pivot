@@ -185,6 +185,8 @@ pub enum Error {
     Load(#[from] DataFlowError),
     #[error("running a compaction merge: {0}")]
     Merge(#[source] DataFlowError),
+    #[error("writing a multipart compaction: {0}")]
+    MultipartCompaction(#[from] parquet_engine::writing::compacting::MultipartError),
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]
     CommitConflict { location: String, file: String },
     #[error(

@@ -437,13 +437,6 @@ impl CatalogTable {
             .flatten()
             .collect();
         let parquet = Arc::new(ParquetTable::new(row_groups));
-        let columns = parquet.schema().fields().len();
-        let scan = parquet_engine::table_input(
-            &self.dispatcher,
-            &parquet,
-            Projection::all(columns),
-            false,
-        );
         // The selector guarantees that all inputs share one partition, whose
         // tuple the table records for each of them.
         let input_partition = input_entries
@@ -481,6 +474,51 @@ impl CatalogTable {
             && input_entries
                 .iter()
                 .all(|input| input.sorted_by.as_ref() == sort_by);
+        let max_output_file_size = usize::try_from(max_output_file_size).unwrap_or(usize::MAX);
+        // Only merge inputs known to be sorted. Adopted files can have a
+        // table sort key without being sorted themselves. Keep the regular
+        // scan for deletes, missing page indexes and field-id remapping.
+        if inputs_are_sorted
+            && let Some(store) = self.storage.store.as_s3()
+            && self.table.field_ids().is_none()
+            && parquet.row_groups().iter().all(|group| {
+                group.deleted_rows.is_none()
+                    && group
+                        .columns
+                        .iter()
+                        .all(|column| column.absent || !column.pages.is_empty())
+            })
+        {
+            let files = parquet_engine::writing::compacting::compact_to_s3(
+                &self.dispatcher,
+                &parquet,
+                sort_by,
+                Arc::new(store.clone()),
+                &self.storage.location,
+                &parquet_engine::TableColumns::by_name(self.columns()),
+                max_output_file_size,
+            )?;
+            return Ok(files
+                .into_iter()
+                .map(|output| {
+                    let entry = FileEntry {
+                        file: output.file,
+                        partition: input_partition.clone(),
+                        stats: None,
+                        sorted_by: Arc::from(sort_by),
+                    };
+                    TableFile::new(entry, output.row_groups)
+                })
+                .collect());
+        }
+
+        let columns = parquet.schema().fields().len();
+        let scan = parquet_engine::table_input(
+            &self.dispatcher,
+            &parquet,
+            Projection::all(columns),
+            false,
+        );
         // A format that resolves columns by field id gets its outputs stamped
         // with the declared schema: the inputs are reassembled to the declared
         // shape (an adopted file may carry no field ids, and a variant column
@@ -509,7 +547,6 @@ impl CatalogTable {
                 (projected, schema)
             }
         };
-        let max_output_file_size = usize::try_from(max_output_file_size).unwrap_or(usize::MAX);
         // Merged files sit flat in the table's directory.
         let uploaded_files = UploadedFiles::new();
         let encoded = parquet_engine::writing::encode_compaction_batches_spec(
