@@ -24,6 +24,8 @@ tracing = { workspace = true }
 # Storage calls that block run on the caller's blocking pool.
 tokio = { workspace = true, features = ["rt"] }
 roaring = { workspace = true }
+# Checking a deletion vector blob read straight into a scan.
+crc32fast = { workspace = true }
 # A decimal bound stays exact when a table's description renders it as a
 # JSON number.
 serde_json = { workspace = true, features = ["raw_value"] }
