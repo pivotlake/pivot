@@ -1,4 +1,4 @@
-//! Read compacted S3 objects back through an independent Parquet reader.
+//! Read compacted objects back through an independent Parquet reader.
 
 mod common;
 
@@ -7,7 +7,7 @@ use object_storage::{ObjectPath, ObjectStore, test_support};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet_engine::TableColumns;
-use parquet_engine::writing::{ROW_GROUP_ROWS, compacting::compact_to_s3};
+use parquet_engine::writing::{ROW_GROUP_ROWS, compacting::compact_to_object_store};
 use std::sync::Arc;
 
 /// Give every full row group just over one part of hard-to-compress bytes.
@@ -38,11 +38,11 @@ fn compact(
     let dispatcher = common::dispatch_with_buffers(4, 256);
     let (_directory, table) = common::parquet_table(&dispatcher, std::slice::from_ref(rows), false);
     let directory = ObjectPath::new("output");
-    let files = compact_to_s3(
+    let files = compact_to_object_store(
         &dispatcher,
         &table,
         sort_keys,
-        Arc::new(store.as_s3().unwrap().clone()),
+        store.clone(),
         &directory,
         &TableColumns::by_name(Vec::new()),
         target,

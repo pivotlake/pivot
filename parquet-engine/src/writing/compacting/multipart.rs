@@ -1,5 +1,5 @@
-//! The assembler opens each S3 upload as its first row group arrives. Workers
-//! upload parts concurrently. The caller completes the files in parallel.
+//! Create, upload and complete files on dispatch's HTTP engine. The caller
+//! publishes the results in file order only after every completion succeeds.
 
 use super::part_assembler::PartAssembler;
 use super::{SortKeyOrderError, encode_columns, shredding_plan, validate_input};
@@ -8,15 +8,15 @@ use crate::types::page_locations::FilePageLocations;
 use crate::writing::ROW_GROUP_ROWS;
 use crate::{FileRowGroups, ParquetTable, TableColumns, op_err};
 use crossbeam_queue::SegQueue;
-use dispatch::io::{HttpUploadRequest, OpenFile};
-use dispatch::memory::FileBytes;
+use dispatch::io::{HttpResponseBody, HttpUploadRequest, OpenFile, RemoteFile};
+use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 use dispatch::{
     DataFlowDispatcher, DefaultUnaryFactory, OperatorIO, Sender, Unary, UnaryResult,
     shared_work_queue,
 };
-use object_storage::{FileRef, ObjectPath, ObjectStore, S3Store, StoreError};
+use object_storage::{FileRef, MultipartUpload, ObjectPath, ObjectStore, StoreError};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MultipartError {
@@ -28,17 +28,17 @@ pub enum MultipartError {
     Pipeline(#[from] dispatch::DataFlowError),
     #[error(transparent)]
     Footer(#[from] crate::ParquetTableError),
-    #[error("missing footer for {0}")]
-    MissingFooter(String),
+    #[error("missing multipart completion for an output file")]
+    MissingCompletion,
 }
 
 /// Compact sorted files into contiguous output row groups. The returned
 /// files are stored but remain unpublished until the caller commits them.
-pub fn compact_to_s3(
+pub fn compact_to_object_store(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     sort_columns: &[String],
-    store: Arc<S3Store>,
+    store: Arc<dyn ObjectStore>,
     directory: &ObjectPath,
     declared_columns: &TableColumns,
     target_file_bytes: usize,
@@ -62,122 +62,166 @@ pub fn compact_to_s3(
         directory.clone(),
         opened_uploads.clone(),
     );
-    let receipts = columns
+    let completed = columns
         .chain_on_single_worker(dispatcher.next_worker(), assembler)
         .chain(
             shared_work_queue::<Part>(workers).into_iter().collect(),
             DefaultUnaryFactory::<PartUploader>::create_for_workers(workers),
         )
+        .chain_on_single_worker(
+            dispatcher.next_worker(),
+            DefaultUnaryFactory::<MultipartCompleter>::new(),
+        )
         .collect();
 
-    // An upload can be open before its first part finishes. Keep all of them
-    // for cleanup even if the dataflow failed before returning any receipts.
     let uploads: Vec<_> = std::iter::from_fn(|| opened_uploads.pop()).collect();
     let outcome = (|| {
-        let receipts = receipts?;
-        let mut files: Vec<_> = (0..uploads.len())
-            .map(|_| UploadedParts::default())
-            .collect();
-        for receipt in receipts {
-            let file = &mut files[receipt.file_index];
-            file.etags.insert(receipt.number, receipt.etag);
-            file.size_bytes += receipt.size_bytes;
-            if receipt.trailer.is_some() {
-                file.trailer = receipt.trailer;
-            }
+        let mut completed = completed?;
+        completed.sort_unstable_by_key(|file| file.upload.file_index);
+        if completed.len() != uploads.len() {
+            return Err(MultipartError::MissingCompletion);
         }
-        parallel_upload_requests(workers, uploads.iter().zip(files), |(upload, file)| {
-            let trailer = file
-                .trailer
-                .ok_or_else(|| MultipartError::MissingFooter(upload.key.as_str().to_owned()))?;
-            store.complete_multipart_upload(&upload.key, &upload.id, &file.etags)?;
-            Ok(crate::file_row_groups_from_metadata(
-                FileRef {
-                    path: upload.path.clone(),
-                    size: file.size_bytes,
-                },
-                store.source(&upload.key)?,
-                trailer.metadata,
-                trailer.page_locations,
-                declared_columns,
-            )?)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, MultipartError>>()
+        completed
+            .into_iter()
+            .map(|file| {
+                Ok(crate::file_row_groups_from_metadata(
+                    FileRef {
+                        path: file.upload.path.clone(),
+                        size: file.size_bytes,
+                    },
+                    store.source(&file.upload.key)?,
+                    file.trailer.metadata,
+                    file.trailer.page_locations,
+                    declared_columns,
+                )?)
+            })
+            .collect::<Result<Vec<_>, MultipartError>>()
     })();
 
     if outcome.is_err() {
-        // A failed completion can already have created an object. All keys
-        // here are unique to this attempt and none have been published.
-        parallel_upload_requests(workers, uploads.into_iter(), |upload| {
-            if let Err(error) = store.abort_multipart_upload(&upload.key, &upload.id) {
-                tracing::warn!(%error,key=%upload.key.as_str(),"could not abort compaction upload");
-            }
-            if let Err(error) = store.delete(&upload.key) {
-                tracing::warn!(%error,key=%upload.key.as_str(),"could not remove uncommitted compaction file");
-            }
-        });
+        for upload in uploads {
+            upload.cleanup(dispatcher, store.as_ref());
+        }
     }
     outcome
 }
 
-/// S3 completion and cleanup calls block. Run them off the dispatch workers,
-/// with one result slot per output file so completion order cannot reorder files.
-fn parallel_upload_requests<Input: Send, Output: Send>(
-    workers: usize,
-    files: impl ExactSizeIterator<Item = Input>,
-    request: impl Fn(Input) -> Output + Sync,
-) -> Vec<Output> {
-    if files.len() <= 1 || workers == 1 {
-        return files.map(request).collect();
-    }
-    let concurrency = workers.min(files.len());
-    let mut results: Vec<_> = (0..files.len()).map(|_| None).collect();
-    let requests = SegQueue::new();
-    for pair in files.zip(&mut results) {
-        requests.push(pair);
-    }
-    std::thread::scope(|scope| {
-        for _ in 0..concurrency {
-            scope.spawn(|| {
-                while let Some((file, result)) = requests.pop() {
-                    *result = Some(request(file));
-                }
-            });
-        }
-    });
-    drop(requests);
-    results.into_iter().map(Option::unwrap).collect()
-}
-
 pub(super) struct Upload {
-    store: Arc<S3Store>,
+    target: MultipartUpload,
     /// Path relative to the table directory.
     path: ObjectPath,
-    /// Full store key used by every request for this file.
+    /// Full store key, unique to this compaction attempt.
     key: ObjectPath,
-    /// S3 upload ID shared by every part of this object.
-    id: String,
-    /// Position of the object in sorted output order.
+    /// Position of this output file in merged row order.
     file_index: usize,
+    /// A cancelled operator may never receive its HTTP callback. The caller
+    /// still needs the upload ID and must wait for any final POST before deleting.
+    creation: HttpResponseBody,
+    id: OnceLock<String>,
+    completion: OnceLock<HttpResponseBody>,
 }
 
 impl Upload {
     pub(super) fn begin(
-        store: Arc<S3Store>,
+        store: &dyn ObjectStore,
         directory: &ObjectPath,
         file_index: usize,
-    ) -> Result<Arc<Self>, StoreError> {
+        io: &mut OperatorIO,
+    ) -> UnaryResult<Arc<Self>> {
         let path = ObjectPath::new(format!("pivot-{}.parquet", uuid::Uuid::new_v4()));
         let key = directory.resolve(&path);
-        let id = store.create_multipart_upload(&key)?;
+        let target = MultipartUpload::new(store, &key).map_err(op_err)?;
+        let creation = io.post(target.create().map_err(op_err)?, FileBytes::new())?;
         Ok(Arc::new(Self {
-            store,
+            target,
             path,
             key,
-            id,
             file_index,
+            creation,
+            id: OnceLock::new(),
+            completion: OnceLock::new(),
         }))
+    }
+
+    pub(super) fn accept_creation(&self) -> UnaryResult<()> {
+        let body = self.creation.try_recv().map_err(op_err)?;
+        let id = MultipartUpload::upload_id(&body).map_err(op_err)?;
+        self.id
+            .set(id)
+            .map_err(|_| op_err(std::io::Error::other("duplicate upload ID")))?;
+        Ok(())
+    }
+
+    fn id(&self) -> &str {
+        self.id
+            .get()
+            .expect("parts are only emitted after creation")
+    }
+
+    /// Called off the workers after the original flow has stopped. A request
+    /// can still land on the ring after cancellation. Its response channel
+    /// closes on transport failure, even if its operator no longer exists.
+    fn cleanup(&self, dispatcher: &DataFlowDispatcher, store: &dyn ObjectStore) {
+        let id = self.id.get().cloned().or_else(|| {
+            self.creation
+                .recv()
+                .ok()
+                .and_then(|body| MultipartUpload::upload_id(&body).ok())
+        });
+        let Some(id) = id else { return };
+        if let Some(completion) = self.completion.get() {
+            let _ = completion.recv();
+        }
+        if let Err(error) = self.abort(dispatcher, &id) {
+            tracing::warn!(%error,key=%self.key.as_str(),"could not abort compaction upload");
+        }
+        if let Err(error) = store.delete(&self.key) {
+            tracing::warn!(%error,key=%self.key.as_str(),"could not remove uncommitted compaction file");
+        }
+    }
+
+    fn abort(&self, dispatcher: &DataFlowDispatcher, id: &str) -> Result<(), MultipartError> {
+        let request = self.target.abort(id)?;
+        dispatch::values_input(dispatcher, vec![request])
+            .chain_on_single_worker(
+                dispatcher.next_worker(),
+                DefaultUnaryFactory::<AbortUpload>::new(),
+            )
+            .collect()?;
+        Ok(())
+    }
+}
+
+/// Each abort gets its own flow so one failed DELETE cannot cancel cleanup
+/// of the remaining files.
+#[derive(Default)]
+struct AbortUpload {
+    in_flight: bool,
+}
+
+impl Unary<RemoteFile, ()> for AbortUpload {
+    fn consume(
+        &mut self,
+        request: RemoteFile,
+        _: &mut dyn Sender<()>,
+        io: &mut OperatorIO,
+    ) -> UnaryResult<()> {
+        io.delete(request)?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    fn process_http_upload_response(
+        &mut self,
+        _: &mut dyn Sender<()>,
+        _: HttpUploadRequest,
+    ) -> UnaryResult<()> {
+        self.in_flight = false;
+        Ok(())
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.in_flight
     }
 }
 
@@ -188,15 +232,17 @@ pub(super) struct FileTrailer {
 
 #[derive(Default)]
 struct UploadedParts {
-    /// Entity tags in S3 part number order.
+    /// Entity tags in part number order.
     etags: BTreeMap<usize, String>,
+    /// The trailer's part number tells us how many receipts to wait for.
+    part_count: Option<usize>,
     size_bytes: u64,
     trailer: Option<FileTrailer>,
 }
 
 pub(super) struct Part {
     upload: Arc<Upload>,
-    /// One-based S3 part number.
+    /// One-based part number.
     number: usize,
     bytes: Arc<FileBytes>,
     /// Only the last part carries the metadata used to publish this file.
@@ -215,9 +261,8 @@ impl Part {
 }
 
 struct Receipt {
-    /// Position of the object in sorted output order.
-    file_index: usize,
-    /// One-based S3 part number.
+    upload: Arc<Upload>,
+    /// One-based part number.
     number: usize,
     size_bytes: u64,
     etag: String,
@@ -239,13 +284,8 @@ impl Unary<Part, Receipt> for PartUploader {
     ) -> UnaryResult<()> {
         let upload = &part.upload;
         let remote = upload
-            .store
-            .upload_part(
-                &upload.key,
-                &upload.id,
-                part.number,
-                part.bytes.len() as u64,
-            )
+            .target
+            .part(upload.id(), part.number, part.bytes.len() as u64)
             .map_err(op_err)?;
         io.write(OpenFile::Remote(Arc::new(remote)), part.bytes.clone())?;
         self.in_flight
@@ -261,13 +301,13 @@ impl Unary<Part, Receipt> for PartUploader {
         let part = self
             .in_flight
             .remove(&(Arc::as_ptr(&request.data) as usize))
-            .ok_or_else(|| op_err(std::io::Error::other("unknown S3 upload completion")))?;
+            .ok_or_else(|| op_err(std::io::Error::other("unknown part upload completion")))?;
         let etag = request
             .etag()
             .map(str::to_owned)
-            .ok_or_else(|| op_err(std::io::Error::other("S3 UploadPart returned no ETag")))?;
+            .ok_or_else(|| op_err(std::io::Error::other("UploadPart returned no ETag")))?;
         output.send(Receipt {
-            file_index: part.upload.file_index,
+            upload: part.upload,
             number: part.number,
             size_bytes: part.bytes.len() as u64,
             etag,
@@ -278,5 +318,101 @@ impl Unary<Part, Receipt> for PartUploader {
 
     fn has_pending_work(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+}
+
+struct CompletedFile {
+    upload: Arc<Upload>,
+    size_bytes: u64,
+    trailer: FileTrailer,
+}
+
+#[derive(Default)]
+struct MultipartCompleter {
+    /// Receipts grouped by the output file's position in sorted order.
+    files: HashMap<usize, UploadedParts>,
+    /// Files waiting for their final POST, keyed by the exact URL path and query.
+    completing: HashMap<String, CompletedFile>,
+    allocator: Option<SlabAllocator>,
+}
+
+impl Unary<Receipt, CompletedFile> for MultipartCompleter {
+    fn consume(
+        &mut self,
+        receipt: Receipt,
+        _: &mut dyn Sender<CompletedFile>,
+        io: &mut OperatorIO,
+    ) -> UnaryResult<()> {
+        let upload = receipt.upload;
+        let file = self.files.entry(upload.file_index).or_default();
+        file.etags.insert(receipt.number, receipt.etag);
+        file.size_bytes += receipt.size_bytes;
+        if receipt.trailer.is_some() {
+            file.part_count = Some(receipt.number);
+            file.trailer = receipt.trailer;
+        }
+        if file.part_count != Some(file.etags.len()) {
+            return Ok(());
+        }
+
+        let file = self.files.remove(&upload.file_index).unwrap();
+        let (remote, body) = upload
+            .target
+            .complete(upload.id(), &file.etags)
+            .map_err(op_err)?;
+        let target = remote.request_target().to_owned();
+        let allocator = self
+            .allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        let mut bytes = FileBytes::new();
+        for chunk in body.as_bytes().chunks(BUFFER_SIZE) {
+            bytes.push_slab(crate::writing::assembler::run_of(chunk, allocator));
+        }
+        let response = io.post(remote, bytes)?;
+        upload
+            .completion
+            .set(response)
+            .map_err(|_| op_err(std::io::Error::other("duplicate completion request")))?;
+        self.completing.insert(
+            target,
+            CompletedFile {
+                upload,
+                size_bytes: file.size_bytes,
+                trailer: file.trailer.expect("the last part carries the trailer"),
+            },
+        );
+        Ok(())
+    }
+
+    fn process_http_upload_response(
+        &mut self,
+        output: &mut dyn Sender<CompletedFile>,
+        request: HttpUploadRequest,
+    ) -> UnaryResult<()> {
+        let file = self
+            .completing
+            .remove(request.remote.request_target())
+            .ok_or_else(|| op_err(std::io::Error::other("unknown multipart completion")))?;
+        let response = file
+            .upload
+            .completion
+            .get()
+            .unwrap()
+            .try_recv()
+            .map_err(op_err)?;
+        MultipartUpload::check_completion(&response).map_err(op_err)?;
+        output.send(file)?;
+        Ok(())
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.completing.is_empty()
+    }
+
+    fn finish(&mut self, _: &mut dyn Sender<CompletedFile>) -> UnaryResult<bool> {
+        if !self.files.is_empty() {
+            return Err(op_err(std::io::Error::other("missing multipart receipts")));
+        }
+        Ok(true)
     }
 }

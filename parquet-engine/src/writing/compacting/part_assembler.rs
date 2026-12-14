@@ -16,7 +16,8 @@ use dispatch::memory::{FileBytes, SlabAllocator};
 use dispatch::{
     Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
 };
-use object_storage::{ObjectPath, S3Store};
+use dispatch::{WorkStatus, io::HttpUploadRequest};
+use object_storage::{ObjectPath, ObjectStore};
 
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PART_NUMBER: usize = 10_000;
@@ -54,7 +55,7 @@ struct OutputFile {
     upload: Arc<Upload>,
     /// Bytes left after sending full parts, possibly spanning row groups.
     partial_part: FileBytes,
-    /// S3 part numbers start at one within each file.
+    /// Part numbers start at one within each file.
     next_part_number: usize,
     /// Compressed size of completed row groups, excluding the file trailer.
     body_bytes: usize,
@@ -81,9 +82,10 @@ impl OutputFile {
         while self.partial_part.len() >= PART_BYTES {
             // Reserve the final part for any remaining bytes and the footer.
             if self.next_part_number == MAX_PART_NUMBER {
-                return Err(
-                    WriteError::Schema("compacted file exceeds S3 part limit".into()).into(),
-                );
+                return Err(WriteError::Schema(
+                    "compacted file exceeds multipart upload part limit".into(),
+                )
+                .into());
             }
             let remainder = self.partial_part.split_off(PART_BYTES);
             let bytes = std::mem::replace(&mut self.partial_part, remainder);
@@ -121,10 +123,12 @@ pub(super) struct PartAssembler {
     buffered_bytes: usize,
     /// Compressed row group bytes to aim for before considering a split.
     target_file_bytes: usize,
-    store: Arc<S3Store>,
+    store: Arc<dyn ObjectStore>,
     directory: ObjectPath,
     /// The caller drains these in file order after the dataflow ends, even on error.
     opened_uploads: Arc<SegQueue<Arc<Upload>>>,
+    /// The assembler can keep accepting columns until the store returns an ID.
+    opening: Option<Arc<Upload>>,
     current_file: Option<OutputFile>,
     allocator: Option<SlabAllocator>,
 }
@@ -134,7 +138,7 @@ impl PartAssembler {
         schema: SchemaRef,
         group_count: usize,
         target_file_bytes: usize,
-        store: Arc<S3Store>,
+        store: Arc<dyn ObjectStore>,
         directory: ObjectPath,
         opened_uploads: Arc<SegQueue<Arc<Upload>>>,
     ) -> Self {
@@ -147,9 +151,33 @@ impl PartAssembler {
             store,
             directory,
             opened_uploads,
+            opening: None,
             current_file: None,
             allocator: None,
         }
+    }
+
+    fn needs_upload(&self) -> bool {
+        self.current_file.is_none()
+            && self
+                .groups
+                .get(self.next_group)
+                .is_some_and(|group| !group.buffered.is_empty())
+    }
+
+    fn start_upload(&mut self, io: &mut OperatorIO) -> UnaryResult<WorkStatus> {
+        if self.opening.is_some() || !self.needs_upload() {
+            return Ok(WorkStatus::Pending);
+        }
+        let upload = Upload::begin(
+            self.store.as_ref(),
+            &self.directory,
+            self.opened_uploads.len(),
+            io,
+        )?;
+        self.opened_uploads.push(upload.clone());
+        self.opening = Some(upload);
+        Ok(WorkStatus::Ran)
     }
 
     /// Later groups may already be complete. Drain them until we reach one
@@ -185,18 +213,8 @@ impl PartAssembler {
                 // At end of input a smaller tail stays in the current file.
             }
 
-            let file = match &mut self.current_file {
-                Some(file) => file,
-                None => {
-                    let upload = Upload::begin(
-                        self.store.clone(),
-                        &self.directory,
-                        self.opened_uploads.len(),
-                    )
-                    .map_err(crate::op_err)?;
-                    self.opened_uploads.push(upload.clone());
-                    self.current_file.insert(OutputFile::new(upload, allocator))
-                }
+            let Some(file) = &mut self.current_file else {
+                break;
             };
             self.buffered_bytes -= group.buffered.len();
             file.append(std::mem::take(&mut group.buffered), output)?;
@@ -228,11 +246,40 @@ impl Unary<EncodedColumn, Part> for PartAssembler {
         &mut self,
         column: EncodedColumn,
         output: &mut dyn Sender<Part>,
-        _: &mut OperatorIO,
+        io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let index = column.row_group_index;
         self.buffered_bytes += self.groups[index].append(column)?;
+        self.send_ready_parts(output, false)?;
+        self.start_upload(io)?;
+        Ok(())
+    }
+
+    fn process_http_upload_response(
+        &mut self,
+        output: &mut dyn Sender<Part>,
+        _: HttpUploadRequest,
+    ) -> UnaryResult<()> {
+        let upload = self
+            .opening
+            .take()
+            .ok_or_else(|| crate::op_err(std::io::Error::other("unexpected upload creation")))?;
+        upload.accept_creation()?;
+        let allocator = self
+            .allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        self.current_file = Some(OutputFile::new(upload, allocator));
         self.send_ready_parts(output, false)
+    }
+
+    // A creation callback can drain a whole file and reach the next one.
+    // Only a CPU turn has the I/O handle needed to start another request.
+    fn run(&mut self, _: &mut dyn Sender<Part>, io: &mut OperatorIO) -> UnaryResult<WorkStatus> {
+        self.start_upload(io)
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.opening.is_some() || self.needs_upload()
     }
 
     fn finish(&mut self, output: &mut dyn Sender<Part>) -> UnaryResult<bool> {
