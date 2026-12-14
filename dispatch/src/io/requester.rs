@@ -549,22 +549,32 @@ impl IORequester {
                 stats.record_issued_disk(std::slice::from_mut(&mut request));
                 self.submit_fs_request_to_backend(request)
             }
-            OpenFile::Remote(remote) => {
-                let mut request = DataFlowRequest::new(
-                    data_flow_id,
-                    operator_idx,
-                    HttpRequest::Upload(HttpUploadRequest {
-                        remote,
-                        data,
-                        etag: Default::default(),
-                    }),
-                );
-                stats.stamp_issued(std::slice::from_mut(&mut request));
-                let split = self.submit_http_request_to_backend(request)?;
-                stats.record_issued_remote(operator_idx, split);
-                Ok(())
-            }
+            OpenFile::Remote(remote) => self.request_http_write(
+                data_flow_id,
+                operator_idx,
+                HttpUploadRequest {
+                    remote,
+                    data,
+                    write: crate::io::HttpWrite::Put(Default::default()),
+                },
+                stats,
+            ),
         }
+    }
+
+    pub(super) fn request_http_write(
+        &mut self,
+        data_flow_id: Identifier,
+        operator_idx: Identifier,
+        upload: HttpUploadRequest,
+        stats: &mut StatsCollector,
+    ) -> Result<()> {
+        let mut request =
+            DataFlowRequest::new(data_flow_id, operator_idx, HttpRequest::Upload(upload));
+        stats.stamp_issued(std::slice::from_mut(&mut request));
+        let split = self.submit_http_request_to_backend(request)?;
+        stats.record_issued_remote(operator_idx, split);
+        Ok(())
     }
 
     pub(crate) fn take_ready_reads(&mut self) -> Vec<RoutedReadResponse> {
@@ -2280,7 +2290,7 @@ mod tests {
             7,
             11,
             HttpRequest::Upload(HttpUploadRequest {
-                etag: Default::default(),
+                write: crate::io::HttpWrite::Put(Default::default()),
                 remote,
                 data: data.clone(),
             }),
@@ -2342,7 +2352,7 @@ mod tests {
         let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
         let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
         let upload = HttpRequest::Upload(HttpUploadRequest {
-            etag: Default::default(),
+            write: crate::io::HttpWrite::Put(Default::default()),
             remote,
             data: data.clone(),
         });
@@ -2403,7 +2413,7 @@ mod tests {
         let mut requester = IORequester::default();
         let upload_and_wait = |requester: &mut IORequester| {
             let upload = HttpRequest::Upload(HttpUploadRequest {
-                etag: Default::default(),
+                write: crate::io::HttpWrite::Put(Default::default()),
                 remote: remote.clone(),
                 data: data.clone(),
             });

@@ -12,8 +12,8 @@
 //! tracks which dataflow each in-flight request belongs to and commits the block
 //! once its body has fully landed.
 
+pub(crate) use crate::io::HttpUploadRequest as RemoteUpload;
 use crate::io::RemoteFile;
-use crate::memory::FileBytes;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -232,17 +232,6 @@ impl BodyCursor {
     }
 }
 
-/// A whole-object upload. The body is reference counted so the operator-owned
-/// bytes remain stable while socket SQEs point into them, and is held as runs so
-/// it can live on the ring; the transport sends one run at a time.
-#[derive(Clone)]
-pub(crate) struct RemoteUpload {
-    /// The response ETag, shared with the transport for this PUT only.
-    pub etag: Arc<std::sync::OnceLock<String>>,
-    pub remote: Arc<RemoteFile>,
-    pub data: Arc<FileBytes>,
-}
-
 #[derive(Clone)]
 pub(crate) enum RemoteRequest {
     Read(RemoteRead),
@@ -255,6 +244,12 @@ impl RemoteRequest {
             Self::Read(r) => &r.remote,
             Self::Upload(r) => &r.remote,
         }
+    }
+
+    /// A POST may have created a new upload even if we lost its response.
+    /// Replaying that request would leave the first upload unaccounted for.
+    pub fn can_retry(&self) -> bool {
+        !matches!(self, Self::Upload(request) if matches!(request.write, crate::io::HttpWrite::Post(_)))
     }
 
     /// The parts a read's body is made of. An upload's response body has none:
@@ -279,10 +274,11 @@ impl RemoteRequest {
                 &remote.authenticate("GET")?,
             ),
             Self::Upload(upload) => proto::build_upload(
+                upload.write.method(),
                 remote.host_header(),
                 remote.request_target(),
                 upload.data.len(),
-                &remote.authenticate("PUT")?,
+                &remote.authenticate(upload.write.method())?,
             ),
         })
     }

@@ -22,15 +22,23 @@ pub enum ProtoError {
     BodyLengthMismatch { got: u64, want: usize },
     #[error("unexpected upload status {0} (expected a 2xx response)")]
     UnexpectedUploadStatus(u16),
+    #[error("invalid HTTP response framing")]
+    InvalidFraming,
+    #[error("HTTP control response exceeds the size limit")]
+    ResponseTooLarge,
 }
 
-/// Build a whole-object upload request. Always a `PUT` (the only upload method
-/// pivot uses). `auth` holds the headers that authenticate the request, none
-/// for a URL that needs no header.
-pub fn build_upload(host: &str, target: &str, len: usize, auth: &[(String, String)]) -> Vec<u8> {
+/// Build a PUT, POST or DELETE with the headers signed for that method.
+pub fn build_upload(
+    method: &str,
+    host: &str,
+    target: &str,
+    len: usize,
+    auth: &[(String, String)],
+) -> Vec<u8> {
     let auth = format_header_lines(auth);
     format!(
-        "PUT {target} HTTP/1.1\r\n\
+        "{method} {target} HTTP/1.1\r\n\
          Host: {host}\r\n\
          {auth}\
          Content-Type: application/octet-stream\r\n\
@@ -139,6 +147,95 @@ pub fn parse_get_response_head(buf: &[u8], expected_len: usize) -> Result<HeadPa
         content_length,
         reuse_connection: true,
     }))
+}
+
+/// A complete XML reply is normally a few hundred bytes. Bound both
+/// headers and body before buffering them, including chunk framing.
+const MAX_CONTROL_RESPONSE_BYTES: usize = 1024 * 1024;
+
+pub fn parse_write_response(
+    buf: &[u8],
+    write: &crate::io::HttpWrite,
+) -> Result<HeadParse, ProtoError> {
+    use crate::io::HttpWrite;
+    let reply = match write {
+        HttpWrite::Put(etag) => return parse_upload_response_head(buf, etag),
+        HttpWrite::Post(reply) | HttpWrite::Delete(reply) => reply,
+    };
+    if buf.len() > MAX_CONTROL_RESPONSE_BYTES {
+        return Err(ProtoError::ResponseTooLarge);
+    }
+    let http1::HeadStatus::Complete(head) = http1::parse_response_head(buf)? else {
+        return Ok(HeadParse::Incomplete);
+    };
+    if !(200..300).contains(&head.status) {
+        return Err(ProtoError::UnexpectedUploadStatus(head.status));
+    }
+    let bytes = &buf[head.head_len..];
+    let body = if head.status == 204 {
+        Vec::new()
+    } else if head.chunked {
+        let Some(body) = decode_chunks(bytes)? else {
+            return Ok(HeadParse::Incomplete);
+        };
+        body
+    } else {
+        let length = head.content_length.ok_or(ProtoError::InvalidFraming)?;
+        if length > MAX_CONTROL_RESPONSE_BYTES as u64 {
+            return Err(ProtoError::ResponseTooLarge);
+        }
+        if bytes.len() < length as usize {
+            return Ok(HeadParse::Incomplete);
+        }
+        if bytes.len() != length as usize {
+            return Err(ProtoError::InvalidFraming);
+        }
+        bytes.to_vec()
+    };
+    // A cancelled dataflow can have dropped its receiver already.
+    let _ = reply.try_send(body);
+    Ok(HeadParse::Complete(ResponseHead {
+        head_len: buf.len(),
+        content_length: 0,
+        reuse_connection: true,
+    }))
+}
+
+/// A storage service may send whitespace chunks while committing a file,
+/// followed by the actual XML result. Wait for the final chunk and trailers.
+fn decode_chunks(mut bytes: &[u8]) -> Result<Option<Vec<u8>>, ProtoError> {
+    let mut body = Vec::new();
+    loop {
+        let httparse::Status::Complete((header_len, size)) =
+            httparse::parse_chunk_size(bytes).map_err(|_| ProtoError::InvalidFraming)?
+        else {
+            return Ok(None);
+        };
+        bytes = &bytes[header_len..];
+        if size == 0 {
+            let mut trailers = [httparse::EMPTY_HEADER; http1::MAX_HEADERS];
+            return match httparse::parse_headers(bytes, &mut trailers)
+                .map_err(|_| ProtoError::InvalidFraming)?
+            {
+                httparse::Status::Complete((consumed, _)) if consumed == bytes.len() => {
+                    Ok(Some(body))
+                }
+                httparse::Status::Complete(_) => Err(ProtoError::InvalidFraming),
+                httparse::Status::Partial => Ok(None),
+            };
+        }
+        if size > MAX_CONTROL_RESPONSE_BYTES as u64 {
+            return Err(ProtoError::ResponseTooLarge);
+        }
+        let size = size as usize;
+        if bytes.len() < size + 2 {
+            return Ok(None);
+        }
+        body.extend_from_slice(&bytes[..size]);
+        bytes = bytes[size..]
+            .strip_prefix(b"\r\n")
+            .ok_or(ProtoError::InvalidFraming)?;
+    }
 }
 
 /// Parse a successful upload response. Upload APIs commonly return either an

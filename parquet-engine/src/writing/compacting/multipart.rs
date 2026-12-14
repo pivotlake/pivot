@@ -263,9 +263,8 @@ impl Unary<Part, Receipt> for PartUploader {
             .remove(&(Arc::as_ptr(&request.data) as usize))
             .ok_or_else(|| op_err(std::io::Error::other("unknown S3 upload completion")))?;
         let etag = request
-            .etag
-            .get()
-            .cloned()
+            .etag()
+            .map(str::to_owned)
             .ok_or_else(|| op_err(std::io::Error::other("S3 UploadPart returned no ETag")))?;
         output.send(Receipt {
             file_index: part.upload.file_index,
