@@ -105,6 +105,24 @@ pub trait Receiver<I> {
     fn steal(&self) -> Option<I>;
 }
 
+/// A root driven entirely by its own I/O has no upstream channel.
+impl<T> RootChannelFactory<T> for () {
+    type Receiver = ();
+    fn build(self, _: &crate::OperatorBuildContext) {}
+}
+
+impl<T> Receiver<T> for () {
+    fn is_empty(&self) -> bool {
+        true
+    }
+    fn try_recv(&self) -> Option<T> {
+        None
+    }
+    fn steal(&self) -> Option<T> {
+        None
+    }
+}
+
 impl<T> Sender<T> for Injector<T> {
     fn send(&mut self, item: T) -> Result<()> {
         self.push(item);

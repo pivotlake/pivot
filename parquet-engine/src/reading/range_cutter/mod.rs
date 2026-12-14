@@ -38,7 +38,7 @@ pub struct RangeCutterFactory {
     /// unarmed Top-N scan against it. A row group counts until its last
     /// range is decoded, on whichever worker; one that is pruned or empty
     /// is released here.
-    pub outstanding_row_groups: Arc<AtomicUsize>,
+    pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -78,13 +78,13 @@ pub struct RangeCutter {
     /// Reads still waiting for pages, keyed by request ID. One input
     /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
 
 impl RangeCutter {
     pub fn new(
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-        outstanding_row_groups: Arc<AtomicUsize>,
+        outstanding_row_groups: Option<Arc<AtomicUsize>>,
         allocator: Arc<WorkerAllocator>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
@@ -105,8 +105,10 @@ impl RangeCutter {
             .remove(&request_id)
             .expect("a request is closed once");
         open.pages.metadata().mark_closed();
-        if open.pages.range_count() == 0 || open.pages.metadata().is_pruned() {
-            self.outstanding_row_groups.fetch_sub(1, Ordering::Relaxed);
+        if let Some(outstanding) = &self.outstanding_row_groups
+            && (open.pages.range_count() == 0 || open.pages.metadata().is_pruned())
+        {
+            outstanding.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -369,7 +371,7 @@ mod tests {
         let outstanding = Arc::new(AtomicUsize::new(1));
         let cutter = RangeCutter::new(
             Arc::new(Vec::new()),
-            outstanding.clone(),
+            Some(outstanding.clone()),
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -391,7 +393,7 @@ mod tests {
         let dict = i32_dict_page(metadata.clone(), &[10, 20]);
         let cutter = RangeCutter::new(
             Arc::new(vec![i32_eq_predicate(5)]),
-            Arc::new(AtomicUsize::new(1)),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );

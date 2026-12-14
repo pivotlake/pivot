@@ -34,6 +34,7 @@ pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
     /// Shared by the workers that release non-key reads in request order.
     release_order: Option<std::sync::Arc<ReleaseOrder>>,
+    use_page_cache: bool,
     /// Only scans that probe the cache can discover unexpected misses.
     cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
 }
@@ -50,6 +51,7 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             reads_ahead_of_cpu_work,
             io_row_groups_receiver_factory,
             release_order: None,
+            use_page_cache: true,
             cache_misses: Some(uncached_row_groups_channel),
         }
     }
@@ -65,6 +67,7 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             reads_ahead_of_cpu_work: true,
             io_row_groups_receiver_factory: requests,
             release_order,
+            use_page_cache: false,
             cache_misses: None,
         }
     }
@@ -87,6 +90,7 @@ where
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
             dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory, context),
+            self.use_page_cache,
             self.cache_misses.map(dispatch::ChannelFactory::build),
             self.release_order,
             context.create_custom_stat_sender(),
