@@ -490,7 +490,7 @@ impl CatalogTable {
         // table sort key without being sorted themselves. Keep the regular
         // scan for deletes, missing page indexes and field-id remapping.
         if (sort_by.is_empty() || inputs_are_sorted)
-            && let Some(store) = self.storage.store.as_s3()
+            && self.storage.store.supports_multipart()
             && self.table.field_ids().is_none()
             && parquet.row_groups().iter().all(|group| {
                 group.deleted_rows.is_none()
@@ -500,11 +500,11 @@ impl CatalogTable {
                         .all(|column| column.absent || !column.pages.is_empty())
             })
         {
-            let files = parquet_engine::writing::compacting::compact_to_s3(
+            let files = parquet_engine::writing::compacting::compact_to_object_store(
                 &self.dispatcher,
                 &parquet,
                 sort_by,
-                Arc::new(store.clone()),
+                self.storage.store.clone(),
                 &self.storage.location,
                 &parquet_engine::TableColumns::by_name(self.columns()),
                 max_output_file_size,

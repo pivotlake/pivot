@@ -73,10 +73,15 @@
 //!                                ┌───────────────────────────┐
 //!                                │       PartAssembler       │
 //!                                └───────────────────────────┘
-//!                                              │ numbered S3 parts
+//!                                              │ numbered upload parts
 //!                                              ▼
 //!                                ┌───────────────────────────┐
 //!                                │  PartUploader (parallel)  │
+//!                                └───────────────────────────┘
+//!                                              │ part receipts
+//!                                              ▼
+//!                                ┌───────────────────────────┐
+//!                                │    MultipartCompleter     │
 //!                                └───────────────────────────┘
 //! ```
 //!
@@ -112,7 +117,7 @@ mod sort_key_merge;
 mod sort_key_merge_executor;
 
 pub use error::SortKeyOrderError;
-pub use multipart::{MultipartError, compact_to_s3};
+pub use multipart::{MultipartError, compact_to_object_store};
 
 use std::sync::Arc;
 

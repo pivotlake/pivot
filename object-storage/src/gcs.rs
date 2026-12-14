@@ -22,12 +22,8 @@
 //! ([`ObjectStore::renew_credentials`]), which a file opened before the
 //! renewal is then read on with.
 //!
-//! Reads and writes address the same object through different APIs, because the
-//! ring speaks one method per direction. A read is a `GET` of the JSON API's
-//! `?alt=media` URL; an upload is a `PUT`, which the JSON API's upload endpoint
-//! does not accept (it takes a `POST`), so a write addresses the object through
-//! the XML API instead — `PUT <endpoint>/<bucket>/<object>`, the same bytes at
-//! the same object name.
+//! Dispatch reads through the JSON media URL and writes through the XML
+//! endpoint, which accepts both whole objects and multipart uploads.
 
 use super::{
     DataFileLocation, DirectoryListing, FileRef, ListedObject, ObjectPath, ObjectStore,
@@ -315,6 +311,10 @@ fn find_token_provider(
 }
 
 impl ObjectStore for GcsStore {
+    fn supports_multipart(&self) -> bool {
+        true
+    }
+
     fn describe(&self) -> String {
         format!("gs://{}/{}", self.bucket, self.prefix)
     }
@@ -702,6 +702,24 @@ mod tests {
         GcsToken {
             token: token.to_string(),
         }
+    }
+
+    #[test]
+    fn multipart_requests_use_the_current_token_and_xml_object_path() {
+        let store = GcsStore::with_token("gs://lake/root", handed_token("first")).unwrap();
+        let upload = crate::MultipartUpload::new(&store, &ObjectPath::new("a b/file")).unwrap();
+
+        store.renew_credentials(&StoreCredentials::Gcs(handed_token("second")));
+        let request = upload.part("a+b/c=", 2, 42).unwrap();
+
+        assert_eq!(
+            request.request_target(),
+            "/lake/root/a%20b/file?partNumber=2&uploadId=a%2Bb%2Fc%3D"
+        );
+        assert_eq!(
+            request.authenticate("PUT").unwrap(),
+            [("Authorization".to_string(), "Bearer second".to_string())]
+        );
     }
 
     #[test]
