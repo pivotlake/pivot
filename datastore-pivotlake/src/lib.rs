@@ -193,6 +193,8 @@ pub enum Error {
         "the partition layout of the table at `{location}` changed during the write. Retry the statement"
     )]
     PartitionLayoutChanged { location: String },
+    #[error("writing a multipart compaction: {0}")]
+    MultipartCompaction(#[from] parquet_engine::writing::compacting::MultipartError),
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]
     CommitConflict { location: String, file: String },
     #[error(

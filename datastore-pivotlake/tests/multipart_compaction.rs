@@ -1,0 +1,124 @@
+//! Read compacted S3 objects back through an independent Parquet reader.
+
+mod common;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, builder::BinaryBuilder};
+use object_storage::{ObjectPath, ObjectStore, test_support};
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::file::metadata::PageIndexPolicy;
+use parquet_engine::TableColumns;
+use parquet_engine::writing::{ROW_GROUP_ROWS, compacting::compact_to_s3};
+use std::sync::Arc;
+
+/// Give every full row group just over one part of hard-to-compress bytes.
+fn input(rows: usize) -> RecordBatch {
+    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+    const PAYLOAD_BYTES: usize = 144;
+    let mut payload = BinaryBuilder::with_capacity(rows, rows * PAYLOAD_BYTES);
+    for _ in 0..rows {
+        let mut bytes = [0; PAYLOAD_BYTES];
+        for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
+            chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        }
+        payload.append_value(bytes);
+    }
+    RecordBatch::try_from_iter([
+        ("key", keys),
+        ("payload", Arc::new(payload.finish()) as ArrayRef),
+    ])
+    .unwrap()
+}
+
+fn compact(store: Arc<dyn ObjectStore>, rows: &RecordBatch, target: usize) -> Vec<bytes::Bytes> {
+    let dispatcher = common::dispatch_with_buffers(4, 256);
+    let (_directory, table) = common::parquet_table(&dispatcher, std::slice::from_ref(rows), false);
+    let directory = ObjectPath::new("output");
+    let files = compact_to_s3(
+        &dispatcher,
+        &table,
+        &["key".into()],
+        Arc::new(store.as_s3().unwrap().clone()),
+        &directory,
+        &TableColumns::by_name(Vec::new()),
+        target,
+    )
+    .unwrap();
+    files
+        .into_iter()
+        .map(|file| {
+            store
+                .get(&directory.resolve(&file.file.path))
+                .unwrap()
+                .unwrap()
+                .into()
+        })
+        .collect()
+}
+
+fn assert_contiguous(metadata: &parquet::file::metadata::ParquetMetaData) {
+    let mut end = b"PAR1".len() as u64;
+    for group in metadata.row_groups() {
+        let mut ranges: Vec<_> = group
+            .columns()
+            .iter()
+            .map(|column| column.byte_range())
+            .collect();
+        ranges.sort_unstable();
+        for (offset, length) in ranges {
+            assert_eq!(offset, end);
+            end += length;
+        }
+    }
+}
+
+#[test]
+fn multipart_round_trip_keeps_row_groups_contiguous() {
+    let Some(backend) = test_support::s3("compaction-parts") else {
+        return;
+    };
+    let rows = input(2 * ROW_GROUP_ROWS + 1);
+    let target_bytes = 20 * 1024 * 1024;
+
+    let files = compact(backend.store.into(), &rows, target_bytes);
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(files[0].clone(), options).unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert!(files[0].len() >= target_bytes);
+    assert_eq!(reader.metadata().num_row_groups(), 3);
+    assert_contiguous(reader.metadata());
+    let batches = reader
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        arrow_select::concat::concat_batches(&rows.schema(), &batches).unwrap(),
+        rows
+    );
+}
+
+#[test]
+fn separate_files_preserve_sort_order() {
+    let Some(backend) = test_support::s3("compaction-files") else {
+        return;
+    };
+    let rows = RecordBatch::try_from_iter([(
+        "key",
+        Arc::new(Int64Array::from_iter_values(0..=ROW_GROUP_ROWS as i64)) as ArrayRef,
+    )])
+    .unwrap();
+
+    let files = compact(backend.store.into(), &rows, 1);
+
+    assert_eq!(files.len(), 2);
+    let last = ParquetRecordBatchReaderBuilder::try_new(files[1].clone())
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(last, rows.slice(ROW_GROUP_ROWS, 1));
+}
