@@ -237,6 +237,8 @@ impl BodyCursor {
 /// it can live on the ring; the transport sends one run at a time.
 #[derive(Clone)]
 pub(crate) struct RemoteUpload {
+    /// The response ETag, shared with the transport for this PUT only.
+    pub etag: Arc<std::sync::OnceLock<String>>,
     pub remote: Arc<RemoteFile>,
     pub data: Arc<FileBytes>,
 }

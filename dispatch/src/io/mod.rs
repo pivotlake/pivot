@@ -538,6 +538,8 @@ pub struct HttpGetRequest {
 /// io_uring as range GETs. Always a `PUT`. The body goes out run by run, like a
 /// filesystem write's.
 pub struct HttpUploadRequest {
+    /// The response ETag, shared with the transport for this PUT only.
+    pub etag: Arc<std::sync::OnceLock<String>>,
     pub remote: Arc<RemoteFile>,
     pub data: Arc<FileBytes>,
 }

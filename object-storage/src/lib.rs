@@ -215,6 +215,11 @@ impl DataFile {
 /// A flat key→bytes object store rooted at one database. [`ObjectPath`] keys are
 /// relative to that root, e.g. `_pivot_manifest.json` or `events/a.parquet`.
 pub trait ObjectStore: Debug + Send + Sync {
+    /// S3 stores can accept multipart uploads of a single output file.
+    fn as_s3(&self) -> Option<&S3Store> {
+        None
+    }
+
     /// The filesystem directory backing this store, or `None` for a remote
     /// store. The datastore layer uses this to enforce exclusive ownership of
     /// local roots without putting that policy in the storage adapter itself.
