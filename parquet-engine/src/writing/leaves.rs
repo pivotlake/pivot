@@ -32,17 +32,18 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BooleanArray};
 use arrow_schema::{DataType, Field};
 
+use super::encoder::ColumnValues;
 use super::error::{WriteError, WriteResult};
 
 /// One primitive leaf of a column, ready to encode.
-pub(super) struct Leaf {
+pub(super) struct Leaf<Values = ArrayRef> {
     /// The leaf's path from the top-level column down, e.g. `["attrs",
     /// "typed_value", "user", "typed_value"]` — the column chunk's
     /// `path_in_schema` in the footer.
     pub(super) path: Vec<String>,
     /// The present rows' values, in order and with the absent rows dropped —
     /// exactly the values Parquet stores.
-    pub(super) values: ArrayRef,
+    pub(super) values: Values,
     /// One level per row of the column (not per stored value). `None` when
     /// nothing on the path is nullable, which is the flat, required case: every
     /// row is present, so the pages carry no level section at all.
@@ -52,14 +53,14 @@ pub(super) struct Leaf {
     pub(super) max_def_level: i16,
 }
 
-impl Leaf {
+impl<Values: ColumnValues> Leaf<Values> {
     /// Rows this leaf spans, absent ones included. Parquet counts a page's
     /// values in rows rather than in stored values, because the definition
     /// levels cover every row.
     pub(super) fn rows(&self) -> usize {
         match &self.def_levels {
             Some(levels) => levels.len(),
-            None => self.values.len(),
+            None => self.values.value_count(),
         }
     }
 
