@@ -80,6 +80,8 @@ use thiserror::Error;
 use tracing::{debug, instrument, warn};
 
 thread_local! {
+    /// Logical read-ahead requests claimed across all scans this worker turn.
+    pub(crate) static IO_READS_THIS_TURN: Cell<usize> = const { Cell::new(0) };
     /// This worker's global index, dense across all NUMA node groups
     /// (`0..NUM_WORKERS`, node 0's workers first).
     pub static WORKER_IDX: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -332,12 +334,9 @@ impl Worker {
         }
     }
 
-    /// While this worker has asked for less than its read-ahead budget for
-    /// disks or for the network, have each dataflow issue reads until both
-    /// budgets are full. It runs ahead of the
-    /// CPU work and whether or not there is any: what the worker asks for now
-    /// is what it has to work on once a read's time has passed, so a worker
-    /// that asked only when it ran out of work would then sit waiting.
+    /// Before CPU work, ask dataflows for reads until both byte budgets
+    /// are full or this turn reaches its read limit. Starting reads while
+    /// there is still CPU work hides the time spent waiting for data.
     ///
     /// The dataflows share the worker's budget, so each pass starts from the
     /// next one in turn: when room opens for one read at a time, the same
@@ -408,6 +407,13 @@ impl Worker {
         let completions = {
             let mut io = self.io.borrow_mut();
             io.collect_completions()?;
+            // If we hit the socket completion limit, skip work stealing at
+            // the end of this turn so we can process the next batch sooner.
+            // IORequester::wait already prevents sleeping with events queued.
+            #[cfg(target_os = "linux")]
+            if io.has_deferred_socket_events() {
+                self.did_work_last_iteration = true;
+            }
             // Spill writes were issued by the memory context's spiller, not by
             // an operator, so they are counted off there. A worker with no
             // spill directory issues none.
@@ -697,6 +703,7 @@ impl Worker {
             // LIMIT's scan issues no further reads.
             self.cancel_upstream_in_dataflows();
 
+            IO_READS_THIS_TURN.set(0);
             self.process_io_completions()?;
 
             #[cfg(target_os = "linux")]
