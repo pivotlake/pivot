@@ -145,7 +145,8 @@ fn encoding_queue<T: Send>(
 }
 
 /// Merge the sort keys, gather the other columns and encode each output group.
-/// Inputs must be sorted ascending, nulls first. Equal keys may appear in any order.
+/// Without sort keys, preserve input row group order. Otherwise inputs must be
+/// sorted ascending, nulls first. Equal keys may appear in any order.
 /// Full output groups default to [`super::ROW_GROUP_ROWS`] rows.
 pub fn encode_compaction_spec(
     dispatcher: &DataFlowDispatcher,
@@ -178,21 +179,29 @@ fn encode_columns(
     OperatorSpec<EncodedColumn, impl OperatorFactory<EncodedColumn> + 'static>,
     SortKeyOrderError,
 > {
-    let sort_columns: Arc<[usize]> = sort_column_names
-        .iter()
-        .map(|name| table.schema().index_of(name))
-        .collect::<Result<_, _>>()
-        .map_err(SortKeyOrderError::SortColumn)?;
-
+    let mut sort_columns = Vec::with_capacity(sort_column_names.len());
+    for name in sort_column_names {
+        let index = table
+            .schema()
+            .index_of(name)
+            .map_err(SortKeyOrderError::SortColumn)?;
+        if sort_columns.contains(&index) {
+            return Err(SortKeyOrderError::DuplicateSortColumn(name.clone()));
+        }
+        sort_columns.push(index);
+    }
+    let sort_columns: Arc<[usize]> = sort_columns.into();
     let outstanding_reads = Arc::new(AtomicUsize::new(0));
-    let (files, file_index_by_row_group) = InputFile::list_files_of(table);
+    let merge_inputs = (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table));
     let fetch_count = (table.total_rows() as usize).div_ceil(rows_per_fetch(output_row_group_rows));
     let fetch_orders = Arc::new(FetchOrderQueue::new(fetch_count.max(1)));
 
     // Reserve enough requests even if the entire merge finishes before any
     // reads are claimed. Within each file, groups contribute in order, so
     // each fetch boundary can split at most one group per file.
-    let extra_ranges = fetch_count.saturating_sub(1) * files.len();
+    // Without a merge the table is one consecutive input stream.
+    let input_streams = merge_inputs.as_ref().map_or(1, |(files, _)| files.len());
+    let extra_ranges = fetch_count.saturating_sub(1) * input_streams;
     let ranges_per_column = table.row_groups().len() + extra_ranges;
     let non_key_projections: Vec<_> = (0..table.schema().fields().len())
         .filter(|column_index| !sort_columns.contains(column_index))
@@ -204,15 +213,6 @@ fn encode_columns(
         &outstanding_reads,
     );
 
-    let merged_keys = merge_sort_keys(
-        dispatcher,
-        table,
-        files,
-        file_index_by_row_group,
-        &sort_columns,
-        &outstanding_reads,
-    )?;
-    let fetcher_worker = dispatcher.next_worker();
     let fetcher = PositionedColumnFetcher::new(
         table.clone(),
         output_row_group_rows,
@@ -221,7 +221,24 @@ fn encode_columns(
         requests,
     );
 
-    let sort_keys = merged_keys.chain_on_single_worker(fetcher_worker, fetcher);
+    let sort_keys = if let Some((files, file_index_by_row_group)) = merge_inputs {
+        let merged = merge_sort_keys(
+            dispatcher,
+            table,
+            files,
+            file_index_by_row_group,
+            &sort_columns,
+            &outstanding_reads,
+        )?;
+        Some(
+            merged
+                .chain_on_single_worker(dispatcher.next_worker(), fetcher)
+                .record_batches(),
+        )
+    } else {
+        fetcher.request_in_input_order()?;
+        None
+    };
     let other_columns = compaction_scan(
         dispatcher,
         table,

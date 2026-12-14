@@ -486,10 +486,10 @@ impl CatalogTable {
                 .iter()
                 .all(|input| input.sorted_by.as_ref() == sort_by);
         let max_output_file_size = usize::try_from(max_output_file_size).unwrap_or(usize::MAX);
-        // Only merge inputs known to be sorted. Adopted files can have a
+        // Unkeyed tables can concatenate inputs. Adopted files can have a
         // table sort key without being sorted themselves. Keep the regular
         // scan for deletes, missing page indexes and field-id remapping.
-        if inputs_are_sorted
+        if (sort_by.is_empty() || inputs_are_sorted)
             && let Some(store) = self.storage.store.as_s3()
             && self.table.field_ids().is_none()
             && parquet.row_groups().iter().all(|group| {
