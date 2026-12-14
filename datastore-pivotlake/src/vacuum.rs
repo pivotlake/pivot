@@ -187,7 +187,7 @@ impl Vacuumer {
         now_ms: u64,
     ) -> Result<Option<ExpiredSnapshots>> {
         let commit_lock = table.commit_lock();
-        let _committing = commit_lock.lock().unwrap();
+        let _committing = commit_lock.acquire_exclusive();
         let mut latest = self
             .datastore
             .table_handle_by_id(&table.id())

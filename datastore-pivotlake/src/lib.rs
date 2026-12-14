@@ -52,6 +52,7 @@
 mod binding;
 mod compact;
 mod delta;
+mod group_commit;
 mod iceberg;
 mod insert_sink;
 mod local_lock;
@@ -105,9 +106,8 @@ use planner::catalog::{
     TableRevision,
 };
 pub use table::CatalogTable;
-use table::TableFile;
-use table::TableStorage;
-use table_format::RemovedFile;
+use table::{TableFile, TableStorage, WrittenFiles};
+use table_format::{PartitionLayout, RemovedFile};
 use thiserror::Error as ThisError;
 
 /// `WITH (with_pre_existing_parquets = 'dir')`: a directory of Parquet files the new
@@ -185,6 +185,14 @@ pub enum Error {
     Load(#[from] DataFlowError),
     #[error("running a compaction merge: {0}")]
     Merge(#[source] DataFlowError),
+    #[error(transparent)]
+    GroupCommit(Arc<Error>),
+    #[error("the group writer panicked and the commit outcome is unknown")]
+    CommitterPanicked,
+    #[error(
+        "the partition layout of the table at `{location}` changed during the write. Retry the statement"
+    )]
+    PartitionLayoutChanged { location: String },
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]
     CommitConflict { location: String, file: String },
     #[error(
@@ -214,7 +222,12 @@ impl Error {
     /// unknown. The table may then reference the files the commit wrote, so
     /// none may be deleted.
     pub fn may_have_committed(&self) -> bool {
-        matches!(self, Self::Iceberg(error) if error.may_have_committed())
+        match self {
+            Self::Iceberg(error) => error.may_have_committed(),
+            Self::GroupCommit(error) => error.may_have_committed(),
+            Self::CommitterPanicked => true,
+            _ => false,
+        }
     }
 }
 
@@ -760,23 +773,24 @@ impl PivotlakeDatastore {
     /// Publish a committed [`CatalogTable`] copy into the shared map, so its
     /// new version is visible to the next transaction immediately (rather than
     /// after the next background refresh). INSERT and compaction call this
-    /// right after their commit. A copy at or behind the map's current version
-    /// is dropped (`false`); a newer one replaces it.
+    /// right after their commit. Only advance a table that is still live.
+    /// A concurrent DROP must leave the old id unreachable.
     pub fn publish_table(&self, table: CatalogTable) -> bool {
         let mut index = self.tables_index.write().unwrap();
         match index.get_table_by_id(&table.id()) {
-            Some(existing) if existing.version() >= table.version() => false,
-            _ => {
+            Some(existing) if existing.version() < table.version() => {
                 index.replace_table(table);
                 true
             }
+            _ => false,
         }
     }
 
-    /// In one commit for table `id`, add every file in `added` and remove
+    /// For table `id`, add every file in `added` and remove
     /// every path in `removed`. `data_change` is `true` for a logical change such
     /// as INSERT, or `false` for a compaction rearrangement that incremental log
-    /// readers can skip.
+    /// readers can skip. Consecutive appends written for the same partition
+    /// layout share one version and outcome. A replacement commits separately.
     ///
     /// This is the sole in-process write path and uses the
     /// [commit-lock protocol](field@CatalogTable::commit_lock). A caller's
@@ -785,30 +799,38 @@ impl PivotlakeDatastore {
         &self,
         id: Uuid,
         removed: &[RemovedFile<'_>],
-        added: Vec<TableFile>,
+        added: WrittenFiles,
         data_change: bool,
     ) -> Result<()> {
-        // Look the table up twice on purpose: this first lookup takes nothing
-        // but the lock, because a copy read before the lock would be the version
-        // the previous holder is about to supersede. The index guard is a
-        // temporary in this statement, so it is released at the semicolon,
-        // before the blocking log write; that only type-checks because
-        // `commit_lock` hands back an owned `Arc` rather than a reference.
-        let commit_lock = self
-            .tables_index
-            .read()
-            .unwrap()
-            .get_table_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?
-            .commit_lock();
-        let _committing = commit_lock.lock().unwrap();
-
-        let mut table = self
+        // Read the commit base again after taking our turn.
+        let table = self
             .table_handle_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
-        table.commit_files(removed, added, data_change)?;
-        self.publish_table(table);
-        Ok(())
+        let commit_lock = table.commit_lock();
+        let commit = |added| {
+            let mut table = self
+                .table_handle_by_id(&id)
+                .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
+            // Losing a version race can refresh the table even if the new
+            // layout rejects this write. A retry needs that refreshed layout.
+            let result = table.commit_files(removed, added, data_change);
+            self.publish_table(table);
+            result
+        };
+        if data_change && removed.is_empty() {
+            // A lone writer can rely on the format's normal validation.
+            // Only check files in advance when they might join other writers.
+            if let Some(_turn) = commit_lock.take_if_idle() {
+                return commit(added);
+            }
+            table.check_layout(&added.layout)?;
+            table.table.check_partitions(&added.files)?;
+            drop(table);
+            commit_lock.append(added, commit)
+        } else {
+            let _committing = commit_lock.acquire_exclusive();
+            commit(added)
+        }
     }
 
     /// Persist one table creation staged by a completed footer-fetch dataflow:
@@ -1304,7 +1326,11 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
                 TableFile::new(entry, uploaded.row_groups.clone())
             })
             .collect();
-        let committed = datastore.commit_to_table(self.table_id, &[], files, true);
+        let added = WrittenFiles {
+            layout: self.layout,
+            files,
+        };
+        let committed = datastore.commit_to_table(self.table_id, &[], added, true);
         if let Err(error) = &committed
             && !error.may_have_committed()
         {
@@ -1482,6 +1508,7 @@ pub(crate) struct PendingTableCreation {
 /// removes them without the table.
 pub(crate) struct PendingInsert {
     pub(crate) table_id: Uuid,
+    layout: PartitionLayout,
     pub(crate) uploaded_files: UploadedFiles,
 }
 

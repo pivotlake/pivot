@@ -6,20 +6,30 @@
 
 mod iceberg_support;
 
-use arrow_array::Datum as _;
+use std::sync::Arc;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
+use arrow_array::{Datum as _, Int64Array, RecordBatch};
 use datastore_pivotlake::test_support::{
     commit_external_replace, live_data_file_names, live_data_file_partitions, metadata_versions,
 };
-use iceberg_support::{Database, collect_i64s, int_parquet_bytes};
+use iceberg_support::{
+    Database, collect_i64s, int_parquet_bytes, parquet_files_in, try_insert_rows,
+};
 use iceberg_tables::iceberg::spec::{TableMetadata, Transform, UnboundPartitionSpec};
+use planner::catalog::SchemaQualifiedTableName;
 
 /// Make the identity of `column` the partition spec the table `name` of
 /// `db` is written under from now on, by publishing its next metadata
 /// version the way another tool alters a table, and bring the datastore to
 /// that version.
 fn repartition_by(db: &Database, name: &str, column: &str) {
+    publish_partition_spec(db, name, column);
+    db.datastore.refresh_from_store().unwrap();
+}
+
+fn publish_partition_spec(db: &Database, name: &str, column: &str) {
     let metadata_dir = db.table_path(name).join("metadata");
     let versions = metadata_versions(&db.root_uri(), &db.table_directory(name)).unwrap();
     let current_version = *versions.last().unwrap();
@@ -42,7 +52,6 @@ fn repartition_by(db: &Database, name: &str, column: &str) {
         .metadata;
     let next_file = metadata_dir.join(format!("v{:020}.metadata.json", current_version + 1));
     std::fs::write(next_file, serde_json::to_vec(&repartitioned).unwrap()).unwrap();
-    db.datastore.refresh_from_store().unwrap();
 }
 
 /// The partition values of every live file of the table `name` of `db`,
@@ -133,4 +142,58 @@ fn a_commit_that_replaces_a_file_of_an_earlier_partition_spec_is_refused() {
     );
     let live = live_data_file_names(&db.root_uri(), &directory).unwrap();
     assert_eq!(live, written_by_p);
+}
+
+#[test]
+fn incompatible_queued_insert_does_not_fail_the_current_writers() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (ts BIGINT, p BIGINT) PARTITIONED BY (p)");
+    let table = db
+        .datastore
+        .table_handle(&SchemaQualifiedTableName::in_default_schema("t"))
+        .unwrap();
+    let insert = |ts: i64| {
+        let batch = RecordBatch::try_from_iter([
+            ("ts", Arc::new(Int64Array::from(vec![ts])) as _),
+            ("p", Arc::new(Int64Array::from(vec![1])) as _),
+        ])
+        .unwrap();
+        try_insert_rows(&db.datastore, "t", vec![batch])
+    };
+
+    let error = std::thread::scope(|scope| {
+        let paused = table.pause_commits();
+        let stale = scope.spawn(|| insert(10));
+        table.wait_for_queued_commits(1);
+        repartition_by(&db, "t", "ts");
+        scope.spawn(|| insert(20).unwrap());
+        scope.spawn(|| insert(30).unwrap());
+        table.wait_for_queued_commits(3);
+        drop(paused);
+        stale.join().unwrap().unwrap_err()
+    });
+
+    assert!(error.to_string().contains("partition layout"), "{error}");
+    assert_eq!(parquet_files_in(&db.table_path("t")).len(), 2);
+    assert_eq!(
+        metadata_versions(&db.root_uri(), &db.table_directory("t")).unwrap(),
+        [1, 2, 3]
+    );
+    let rows = db.execute("SELECT ts FROM t ORDER BY ts");
+    assert_eq!(collect_i64s(&rows, 0), [20, 30]);
+}
+
+#[test]
+fn losing_a_commit_race_rechecks_the_partition_layout() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (ts BIGINT, p BIGINT) PARTITIONED BY (p)");
+    publish_partition_spec(&db, "t", "ts");
+
+    let error = db.try_execute("INSERT INTO t VALUES (10, 1)").unwrap_err();
+
+    assert!(error.contains("partition layout"), "{error}");
+    assert!(parquet_files_in(&db.table_path("t")).is_empty());
+    db.execute("INSERT INTO t VALUES (10, 1)");
+    let rows = db.execute("SELECT ts FROM t WHERE ts = 10");
+    assert_eq!(collect_i64s(&rows, 0), [10]);
 }

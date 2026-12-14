@@ -77,8 +77,8 @@ use self::partition::DeltaPartition;
 use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
 };
 use crate::{Error, Result};
 
@@ -563,6 +563,21 @@ impl Table for DeltaTable {
     /// Every partition column is a key the rows carry.
     fn plan_partition_keys(&self) -> Result<PartitionKeys> {
         Ok(PartitionKeys::by_columns(&self.shape.partition_by))
+    }
+
+    fn partition_layout(&self) -> PartitionLayout {
+        PartitionLayout::DeltaColumns(self.shape.partition_by.clone())
+    }
+
+    fn check_partitions(&self, files: &[TableFile]) -> Result<()> {
+        if !self.shape.partition_by.is_empty() {
+            let namer =
+                partition::PartitionNamer::new(&self.shape.columns, &self.shape.partition_by)?;
+            for file in files {
+                namer.name_partition(file.entry.partition.as_ref())?;
+            }
+        }
+        Ok(())
     }
 
     fn sort_by(&self) -> &[String] {

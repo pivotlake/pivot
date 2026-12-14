@@ -384,6 +384,15 @@ impl Database {
 /// runs: what a test uses to run several inserts at once from several
 /// threads, which one planner cannot.
 pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec<RecordBatch>) {
+    try_insert_rows(datastore, name, batches).unwrap();
+}
+
+/// Like `insert_rows`, returning the outcome of the transaction's commit.
+pub fn try_insert_rows(
+    datastore: &Arc<PivotlakeDatastore>,
+    name: &str,
+    batches: Vec<RecordBatch>,
+) -> planner::catalog::Result<()> {
     let transaction = Arc::clone(datastore).begin_transaction();
     let table = transaction
         .bind_table(
@@ -403,7 +412,6 @@ pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec
         .build()
         .unwrap()
         .block_on(transaction.commit())
-        .unwrap();
 }
 
 /// Every value of the `Int64` column `column` across `batches`, in order.

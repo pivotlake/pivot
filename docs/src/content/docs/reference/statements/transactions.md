@@ -5,7 +5,7 @@ sidebar:
   order: 12
 ---
 
-Pivot commits each statement individually. `BEGIN`, `COMMIT`, and `ROLLBACK`
+Each statement runs in its own transaction. `BEGIN`, `COMMIT`, and `ROLLBACK`
 are accepted for driver compatibility, but they do not group statements into
 a transaction.
 
@@ -21,6 +21,21 @@ BEGIN;
 COMMIT;
 ROLLBACK;
 ```
+
+## Group commit
+
+On a `pivotlake` table, an `INSERT` or `COPY` commits immediately if the table
+is idle. While a commit is in progress, consecutive appends using the same
+partition layout queue up together. The server publishes each group in one
+Iceberg snapshot or Delta Lake version. All writers in the group share that
+commit's outcome.
+
+Maintenance takes its own turn in the queue. Appends that arrive after a
+maintenance request wait for it to finish. If the table's partition layout
+changes before an append commits, retry that statement with the new layout.
+
+Grouping is automatic and local to one server. It does not combine writes
+to different tables or change the behavior of `BEGIN` or `ROLLBACK`.
 
 ## Driver compatibility
 

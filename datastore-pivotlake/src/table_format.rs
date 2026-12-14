@@ -286,6 +286,14 @@ pub(crate) trait TableFactory: Send + Sync {
     fn forget_cached_table(&self, id: Uuid);
 }
 
+/// The meaning of the partition tuple a writer stored with its files.
+/// Only files written for the same layout can share a commit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PartitionLayout {
+    IcebergSpec(i32),
+    DeltaColumns(Vec<String>),
+}
+
 /// One table at one committed version, as its format holds it. Immutable: a
 /// refresh or a commit hands back the next version as a new value, so a
 /// copy handed to a query never changes under it.
@@ -300,6 +308,10 @@ pub(crate) trait Table: Send + Sync {
     /// `CREATE TABLE` spells it: which of them the rows carry as columns,
     /// and how the others are computed from a row.
     fn plan_partition_keys(&self) -> Result<PartitionKeys>;
+    fn partition_layout(&self) -> PartitionLayout;
+    /// Check one writer's partition values before combining its files with
+    /// another writer's. This is an in-memory conversion only.
+    fn check_partitions(&self, files: &[TableFile]) -> Result<()>;
     fn sort_by(&self) -> &[String];
 
     /// What names the manifests the live files of this version come in, in

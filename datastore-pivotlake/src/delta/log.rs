@@ -77,6 +77,8 @@ pub enum Error {
     DeletionVector(String),
     #[error("cannot format Delta partition value for `{column}`: {message}")]
     PartitionFormat { column: String, message: String },
+    #[error("file statistics for `{0}` have different Arrow types")]
+    MixedBoundTypes(String),
 }
 
 /// How Delta serializes timestamp partition values (and how Delta Kernel
@@ -226,7 +228,20 @@ pub(crate) fn commit_file_changes(
         .with_data_change(data_change);
 
     if !added.is_empty() {
-        txn.add_files(add_files_metadata(added, first_commit_sequence)?);
+        match add_files_metadata(added, first_commit_sequence) {
+            Ok(batch) => txn.add_files(batch),
+            // Each Arrow batch needs one type per column. Delta stores stats
+            // per file, so we can still publish all files in one transaction.
+            Err(Error::MixedBoundTypes(_)) => {
+                for (index, file) in added.iter().enumerate() {
+                    txn.add_files(add_files_metadata(
+                        std::slice::from_ref(file),
+                        first_commit_sequence + index as u64,
+                    )?);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     stage_removals(&mut txn, removed)?;
 
@@ -595,13 +610,16 @@ fn concat_column(arrays: Vec<ArrayRef>) -> Result<ArrayRef, Error> {
 /// records none. Empty structs when nothing is bounded. Sorted column order gives
 /// the batch one stable schema.
 fn build_bounds_stats(entries: &[FileEntry]) -> Result<(ArrayRef, ArrayRef), Error> {
-    // A column's type comes from any entry that records it (all agree). One pass
-    // into a BTreeMap yields the column union, each type, and a stable order.
+    // Collect the column union in a stable order and check that the files
+    // can be encoded in a single Arrow batch.
     let mut types: std::collections::BTreeMap<&str, &ArrowDataType> = Default::default();
     for entry in entries {
         if let Some(stats) = &entry.stats {
             for (name, value) in &stats.min_values {
-                types.entry(name).or_insert_with(|| value.data_type());
+                let bound_type = value.data_type();
+                if *types.entry(name).or_insert(bound_type) != bound_type {
+                    return Err(Error::MixedBoundTypes(name.clone()));
+                }
             }
         }
     }
@@ -1787,6 +1805,47 @@ mod tests {
         assert_eq!(min.value(0), 10);
         assert_eq!(max.value(0), 20);
         assert_eq!(stats.null_counts["value"], 1);
+    }
+
+    #[test]
+    fn different_bound_types_share_one_log_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = create_test_table(dir.path());
+        let file = |path: &str, value: ArrayRef| {
+            let mut entry = FileEntry::new(FileRef {
+                path: ObjectPath::new(path),
+                size: 123,
+            });
+            entry.stats = Some(Arc::new(parquet_engine::FileStats {
+                num_records: Some(1),
+                min_values: HashMap::from([("value".to_string(), value.clone())]),
+                max_values: HashMap::from([("value".to_string(), value)]),
+                null_counts: HashMap::new(),
+            }));
+            entry
+        };
+        let files = [
+            file("a.parquet", Arc::new(Int32Array::from(vec![1]))),
+            file("b.parquet", Arc::new(Int64Array::from(vec![2]))),
+        ];
+        let committed = commit_file_changes(&table.engine, &table.snapshot, &[], &files, true, 1)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(committed.version(), 1);
+        let mut values = load_entries(&table.uri, &table.engine)
+            .into_iter()
+            .map(|file| {
+                let stats = file.stats.unwrap();
+                stats.min_values["value"]
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, [1, 2]);
     }
 
     /// Everything a test needs to drive one table's log the way the catalog does:

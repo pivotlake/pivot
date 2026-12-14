@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::file_entry::{FileEntry, PartitionValues};
+use crate::group_commit::CommitLock;
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, RemovedFile, Table,
+    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout, RemovedFile, Table,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -53,6 +54,13 @@ impl TableFile {
     pub(crate) fn file_ref(&self) -> &FileRef {
         &self.entry.file
     }
+}
+
+/// Files written under one partition layout. Keep that layout with the
+/// batch so a commit can check it again after refreshing the table.
+pub(crate) struct WrittenFiles {
+    pub(crate) layout: PartitionLayout,
+    pub(crate) files: Vec<TableFile>,
 }
 
 /// A table's own storage: the directory under the database root its data and
@@ -150,7 +158,7 @@ pub struct CatalogTable {
     /// already ensures correctness, but concurrent in-process writers can all
     /// start at `V` and race for `V + 1`, forcing every loser to reload and
     /// retry.
-    commit_lock: Arc<std::sync::Mutex<()>>,
+    commit_lock: Arc<CommitLock>,
 }
 
 impl CatalogTable {
@@ -171,8 +179,14 @@ impl CatalogTable {
 
     /// An owned handle to this table's
     /// [commit lock](field@Self::commit_lock).
-    pub(super) fn commit_lock(&self) -> Arc<std::sync::Mutex<()>> {
+    pub(super) fn commit_lock(&self) -> Arc<CommitLock> {
         self.commit_lock.clone()
+    }
+
+    /// Hold off writes while a test queues INSERTs against this table.
+    #[cfg(feature = "test-support")]
+    pub fn pause_commits(&self) -> impl Drop + '_ {
+        self.commit_lock.acquire_exclusive()
     }
 
     /// Advance this copy to the latest committed version. Returns whether it
@@ -183,6 +197,15 @@ impl CatalogTable {
         };
         self.table = table;
         Ok(true)
+    }
+
+    pub(super) fn check_layout(&self, layout: &PartitionLayout) -> crate::Result<()> {
+        if self.table.partition_layout() != *layout {
+            return Err(Error::PartitionLayoutChanged {
+                location: self.location().to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Commit file changes against this copy's version. An attempt whose
@@ -207,11 +230,14 @@ impl CatalogTable {
     pub(crate) fn commit_files(
         &mut self,
         removed: &[RemovedFile<'_>],
-        added: Vec<TableFile>,
+        added: WrittenFiles,
         data_change: bool,
     ) -> crate::Result<()> {
         loop {
-            match self.table.commit(removed, &added, data_change) {
+            // A refresh after losing a version race can change the meaning
+            // of the partition values even when the column types still fit.
+            self.check_layout(&added.layout)?;
+            match self.table.commit(removed, &added.files, data_change) {
                 Ok(CommitOutcome::Committed(committed)) => {
                     self.table = committed;
                     return Ok(());

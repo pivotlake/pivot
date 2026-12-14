@@ -189,7 +189,7 @@ impl AddedDataFile {
     /// there. A partitioned table's entry must carry a tuple: an Iceberg
     /// tuple has no "unknown" value, and an all-null tuple would make every
     /// other reader prune the file wrongly.
-    fn build_partition_struct(&self, metadata: &TableMetadata) -> Result<Struct> {
+    pub fn build_partition_struct(&self, metadata: &TableMetadata) -> Result<Struct> {
         let fields = metadata.default_partition_spec().fields();
         if fields.is_empty() {
             return Ok(Struct::empty());

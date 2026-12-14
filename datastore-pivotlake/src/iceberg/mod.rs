@@ -53,8 +53,8 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, RemovedFile,
-    SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
+    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -336,6 +336,21 @@ impl Table for IcebergTable {
     /// computed from a row by the field's transform.
     fn plan_partition_keys(&self) -> crate::Result<PartitionKeys> {
         Ok(self.table.plan_partition_keys()?)
+    }
+
+    fn partition_layout(&self) -> PartitionLayout {
+        PartitionLayout::IcebergSpec(self.table.metadata().default_partition_spec_id())
+    }
+
+    fn check_partitions(&self, files: &[TableFile]) -> crate::Result<()> {
+        let metadata = self.table.metadata();
+        if !metadata.default_partition_spec().fields().is_empty() {
+            for file in files {
+                self.build_uncommitted_entry(file)
+                    .build_partition_struct(metadata)?;
+            }
+        }
+        Ok(())
     }
 
     fn sort_by(&self) -> &[String] {

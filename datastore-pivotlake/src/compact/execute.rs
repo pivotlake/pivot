@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::MergeSelection;
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
-use crate::{CatalogTable, Error, PivotlakeDatastore, Result, TableFile};
+use crate::{CatalogTable, Error, PivotlakeDatastore, Result, TableFile, WrittenFiles};
 
 /// The files the merges of one commit rewrite, all of one partition.
 pub(super) struct MergeBatch {
@@ -267,7 +267,11 @@ fn write_and_commit_merges(
         .collect();
     // The swap goes through the datastore's one in-process write path, under
     // the table's commit lock.
-    let committed = datastore.commit_to_table(id, &removed, outputs.clone(), false);
+    let added = WrittenFiles {
+        layout: table.table.partition_layout(),
+        files: outputs.clone(),
+    };
+    let committed = datastore.commit_to_table(id, &removed, added, false);
     if let Err(error) = &committed
         && !error.may_have_committed()
     {

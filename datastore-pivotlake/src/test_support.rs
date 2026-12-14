@@ -29,7 +29,7 @@ use crate::iceberg::directory_metadata_store::{
     DirectoryMetadataStore, VERSION_HINT_FILE, metadata_location_version, parse_hint,
     parse_metadata_file_version,
 };
-use crate::table::TableFile;
+use crate::table::{TableFile, WrittenFiles};
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat};
 
@@ -250,11 +250,15 @@ impl CatalogTable {
         data_change: bool,
     ) -> Result<()> {
         let footers = self.fetch_footers(added)?;
-        let added: Vec<TableFile> = added
+        let files = added
             .iter()
             .zip(footers)
             .map(|(entry, footer)| TableFile::new(entry.clone(), footer.row_groups))
             .collect();
+        let added = WrittenFiles {
+            layout: self.table.partition_layout(),
+            files,
+        };
         if removed.is_empty() {
             return self.commit_files(&[], added, data_change);
         }
