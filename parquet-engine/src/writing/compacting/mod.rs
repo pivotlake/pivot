@@ -81,7 +81,7 @@
 //! ```
 //!
 //! Before the merge, sample only variant columns to choose one output layout.
-//! ColumnShredder reshreds fragments whose layout differs from the plan.
+//! ColumnShredder reuses matching variant paths and converts the rest.
 //!
 //! The fetcher publishes each fetch's order before issuing reads. The
 //! coordinator sends a column as soon as all its fragments arrive for an

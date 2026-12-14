@@ -468,6 +468,11 @@ impl FallbackColumn {
     }
 }
 
+/// Other writers can omit the binary fallback when every value is typed.
+pub(super) fn empty_fallback(rows: usize, allocator: &mut SlabAllocator) -> ArrayRef {
+    Arc::new(SharedNullColumn::new(rows).all_null(allocator))
+}
+
 /// The one all-null fallback array every position without fallbacks shares:
 /// a zeroed views buffer and an all-null bitmap, built on first use.
 struct SharedNullColumn {
