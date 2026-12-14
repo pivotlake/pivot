@@ -128,7 +128,7 @@ pub use column_encoder::EncodedColumn;
 use column_encoder::{LeafEncoder, PageEncoder};
 use input_file::InputFile;
 use positioned_column_fetcher::{FetchOrderQueue, PositionedColumnFetcher, rows_per_fetch};
-use sort_key_merge::{SortKeyMergeJob, SortKeyMergePlanner, sort_key_group_target};
+use sort_key_merge::{SORT_KEY_GROUPS_PER_FILE, SortKeyMergeJob, SortKeyMergePlanner};
 use sort_key_merge_executor::{MergedRows, SortKeyMergeExecutor};
 
 /// Keep the coordinator free to drain decoded fragments and assemble pages.
@@ -281,7 +281,7 @@ fn merge_sort_keys(
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
-    let capacity = sort_key_group_target(files.len()).min(table.row_groups().len());
+    let capacity = (SORT_KEY_GROUPS_PER_FILE * files.len()).min(table.row_groups().len());
     let (requests, source) = request_channel(dispatcher, capacity);
     let planner = SortKeyMergePlanner::start(
         table.clone(),

@@ -75,13 +75,8 @@ use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
-/// Shared budget for sort-key row groups, including reads in flight.
-/// Allow room for each file's current and next group. Active files can
-/// use spare slots from other files.
-pub(super) fn sort_key_group_target(file_count: usize) -> usize {
-    const SORT_KEY_GROUPS_PER_FILE: usize = 2;
-    SORT_KEY_GROUPS_PER_FILE * file_count
-}
+/// Keep the current group and one successor for each active file.
+pub(super) const SORT_KEY_GROUPS_PER_FILE: usize = 2;
 
 /// All tasks in a merge share the output position of its first row.
 pub(super) enum SortKeyMergeJob {
@@ -271,13 +266,9 @@ impl SortKeyMergePlanner {
             ))
         };
 
-        // Reserve a slot even for a file that starts later. Otherwise reads
-        // ahead of the merge could prevent us from requesting a required key.
-        let mut spare_slots = sort_key_group_target(self.files.len());
-        let mut active_files = Vec::new();
+        // Ask every overlapping file for its required keys before reading ahead.
         for file in &mut self.files {
             if file.needs_keys() {
-                spare_slots = spare_slots.saturating_sub(file.groups_in_flight().max(1));
                 if let Some(key) = &upper_bound_for_loading
                     && !file.next_row_group_starts_before(first_sort_column, key)?
                 {
@@ -291,25 +282,16 @@ impl SortKeyMergePlanner {
                 } else {
                     waiting_for_keys = true;
                 }
-            } else {
-                spare_slots = spare_slots.saturating_sub(file.groups_in_flight());
-            }
-            if file.can_prefetch() {
-                active_files.push(file);
             }
         }
 
-        // Send required reads first, then balance spare slots across active
-        // files. A short file leaves the rest of its share for longer files.
-        for _ in 0..spare_slots {
-            let Some(file) = active_files
-                .iter_mut()
-                .filter(|file| file.can_prefetch())
-                .min_by_key(|file| file.groups_in_flight())
-            else {
-                break;
-            };
-            request(file)?;
+        // Files with no keys in flight have not reached the merge yet or are done.
+        for file in &mut self.files {
+            if (1..SORT_KEY_GROUPS_PER_FILE).contains(&file.groups_in_flight())
+                && file.can_prefetch()
+            {
+                request(file)?;
+            }
         }
         if loaded_keys {
             self.update_current_max_sort_key()?;
