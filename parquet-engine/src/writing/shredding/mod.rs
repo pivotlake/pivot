@@ -30,13 +30,14 @@
 //!   stage, one slice of a row group's variant column at a time. The rewrite
 //!   is the heavy half: it parallelizes across workers there, and slicing it
 //!   keeps any one worker turn short.
-//! - Compaction uses [`plan_shredding_from_sample`] once. Each splitter
-//!   uses [`unshred_column`] and [`shred_column`] only for fragments
-//!   whose input layout differs from the output layout.
+//! - Compaction uses [`plan_shredding_from_sample`] once. [`convert_layout`]
+//!   keeps matching paths and rewrites the differences in each fragment.
 
+mod convert;
 mod infer;
 mod shred;
 
+pub(super) use convert::convert_layout;
 pub(super) use infer::sample_rows;
 
 use std::sync::Arc;

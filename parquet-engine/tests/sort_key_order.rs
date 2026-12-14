@@ -1059,3 +1059,51 @@ fn rare_typed_path_returns_to_the_plain_document() {
         Some("rare")
     );
 }
+
+#[test]
+fn keeps_shared_nested_fields_when_a_sibling_returns_to_the_fallback() {
+    use parquet::data_type::{ByteArrayType, Int64Type};
+    let first = [r#"{"user":{"id":1,"old":7}}"#];
+    let others = [r#"{"user":{"id":2,"new":9}}"#; 20];
+    let (_directory, table) = variant_table(&[&first, &others]);
+
+    let columns = encoded_columns(&table, None);
+    let [metadata, _, fallback, _, ids, _, added] = columns[&(0, 1)].as_slice() else {
+        panic!("expected two typed fields inside user")
+    };
+    let metadata = read_leaf::<ByteArrayType>(metadata, 0).1;
+    let objects = read_leaf::<ByteArrayType>(fallback, 2).1;
+    let first_user =
+        parquet_variant::Variant::try_new(metadata[0].data(), objects[0].data()).unwrap();
+
+    assert_eq!(
+        first_user
+            .as_object()
+            .unwrap()
+            .get("old")
+            .unwrap()
+            .as_int64(),
+        Some(7)
+    );
+    assert_eq!(
+        read_leaf::<Int64Type>(ids, 3).1,
+        [&[1][..], &[2; 20]].concat()
+    );
+    assert_eq!(read_leaf::<Int64Type>(added, 3).1, [9; 20]);
+}
+
+#[test]
+fn promotes_a_field_from_the_fallback_beside_a_shared_field() {
+    use parquet::data_type::Int64Type;
+    let mut first = vec![r#"{"id":1}"#; 20];
+    first.push(r#"{"id":2,"score":7}"#);
+    let second = [r#"{"id":3,"score":9}"#];
+    let (_directory, table) = variant_table(&[&first, &second]);
+
+    let columns = encoded_columns(&table, None);
+    let [_, _, _, _, _, scores] = columns[&(0, 1)].as_slice() else {
+        panic!("expected id and score")
+    };
+
+    assert_eq!(read_leaf::<Int64Type>(scores, 2).1, [9, 7]);
+}

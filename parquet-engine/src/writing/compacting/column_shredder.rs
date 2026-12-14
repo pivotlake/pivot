@@ -1,7 +1,7 @@
 //! Align variant fragments with the compaction layout before splitting leaves.
 
 use super::column_coordinator::ColumnJob;
-use crate::writing::shredding::{shred_column, unshred_column};
+use crate::writing::shredding::convert_layout;
 use dispatch::memory::SlabAllocator;
 use dispatch::{OperatorIO, RECORD_BATCH_SIZE, Sender, Unary, UnaryResult, WorkStatus};
 
@@ -11,7 +11,7 @@ pub(super) struct ColumnShredder {
     column_in_progress: Option<ColumnJob>,
     /// First fragment in the column that has yet to be checked against the layout.
     next_fragment_index: usize,
-    /// Allocate slabs only on workers that actually rewrite documents.
+    /// Reuse slab space across fragments on this worker.
     allocator: Option<SlabAllocator>,
 }
 
@@ -68,9 +68,6 @@ impl ColumnShredder {
         // next rewrite would take this turn past that many rows.
         for index in self.next_fragment_index..column.fragments.len() {
             let fragment = &mut column.fragments[index];
-            if fragment.data_type() == field.data_type() {
-                continue;
-            }
             if rows_rewritten > 0 && rows_rewritten + fragment.len() > RECORD_BATCH_SIZE {
                 self.next_fragment_index = index;
                 self.column_in_progress = Some(column);
@@ -81,11 +78,7 @@ impl ColumnShredder {
             let allocator = self
                 .allocator
                 .get_or_insert_with(|| SlabAllocator::new(false));
-            let plain = unshred_column(fragment, allocator)?;
-            *fragment = match layout {
-                Some(layout) => shred_column(&plain, layout, allocator)?,
-                None => plain,
-            };
+            *fragment = convert_layout(fragment, field.data_type(), layout.as_deref(), allocator)?;
         }
         output.send(column)?;
         Ok(())
