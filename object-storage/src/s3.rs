@@ -514,8 +514,8 @@ fn is_redirect(response: &ureq::Response) -> bool {
 }
 
 impl ObjectStore for S3Store {
-    fn as_s3(&self) -> Option<&S3Store> {
-        Some(self)
+    fn supports_multipart(&self) -> bool {
+        true
     }
 
     fn describe(&self) -> String {
@@ -920,105 +920,6 @@ struct Contents {
     last_modified: String,
 }
 
-/// S3 accepts numbered parts in any arrival order. Completion lists the
-/// part numbers and their returned entity tags in the final byte order.
-impl S3Store {
-    pub fn create_multipart_upload(&self, key: &ObjectPath) -> Result<String> {
-        let url = format!("{}?uploads=", self.url_for(&object_key(&self.prefix, key)));
-        let response = self.multipart_post(&url, &[])?;
-        #[derive(serde::Deserialize)]
-        struct CreatedUpload {
-            #[serde(rename = "UploadId")]
-            upload_id: String,
-        }
-        let created: CreatedUpload = quick_xml::de::from_str(&response)
-            .map_err(|error| StoreError::Http(format!("CreateMultipartUpload: {error}")))?;
-        Ok(created.upload_id)
-    }
-
-    /// The ring signs the full request target, including both query parameters.
-    pub fn upload_part(
-        &self,
-        key: &ObjectPath,
-        upload_id: &str,
-        part_number: usize,
-        size: u64,
-    ) -> Result<dispatch::io::RemoteFile> {
-        let DataFileLocation::Remote { mut url, auth } = self.remote_location(key)? else {
-            unreachable!("S3 locations are remote")
-        };
-        url.set_query(Some(&format!(
-            "partNumber={part_number}&uploadId={}",
-            percent_encode(upload_id)
-        )));
-        dispatch::io::RemoteFile::open(url, auth, size)
-            .map_err(|error| StoreError::Http(format!("opening S3 part: {error}")))
-    }
-
-    pub fn complete_multipart_upload(
-        &self,
-        key: &ObjectPath,
-        upload_id: &str,
-        parts: &std::collections::BTreeMap<usize, String>,
-    ) -> Result<()> {
-        use std::fmt::Write;
-        let mut body = String::from("<CompleteMultipartUpload>");
-        for (number, etag) in parts {
-            write!(
-                body,
-                "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
-                quick_xml::escape::escape(etag.as_str())
-            )
-            .unwrap();
-        }
-        body.push_str("</CompleteMultipartUpload>");
-        let response = self.multipart_post(&self.multipart_url(key, upload_id), body.as_bytes())?;
-        // S3 can report failure in the XML body after sending HTTP 200.
-        #[derive(serde::Deserialize)]
-        struct CompletedUpload {
-            #[serde(rename = "ETag")]
-            _etag: String,
-        }
-        quick_xml::de::from_str::<CompletedUpload>(&response).map_err(|error| {
-            StoreError::Http(format!("CompleteMultipartUpload: {error}: {response}"))
-        })?;
-        Ok(())
-    }
-
-    pub fn abort_multipart_upload(&self, key: &ObjectPath, upload_id: &str) -> Result<()> {
-        let url = self.multipart_url(key, upload_id);
-        let headers = self.sign("DELETE", &url, &[], &[])?;
-        match Self::apply(self.agent.delete(&url), &headers).call() {
-            Ok(response) if is_redirect(&response) => {
-                Err(self.explain_redirect("AbortMultipartUpload", &response))
-            }
-            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(error) => Err(self.explain_failure("DELETE", &url, error)),
-        }
-    }
-
-    fn multipart_url(&self, key: &ObjectPath, upload_id: &str) -> String {
-        format!(
-            "{}?uploadId={}",
-            self.url_for(&object_key(&self.prefix, key)),
-            percent_encode(upload_id)
-        )
-    }
-
-    fn multipart_post(&self, url: &str, body: &[u8]) -> Result<String> {
-        let headers = self.sign("POST", url, &[], body)?;
-        let response = Self::apply(self.agent.post(url), &headers)
-            .send_bytes(body)
-            .map_err(|error| self.explain_failure("POST", url, error))?;
-        if is_redirect(&response) {
-            return Err(self.explain_redirect("POST", &response));
-        }
-        response
-            .into_string()
-            .map_err(|error| StoreError::Http(format!("reading S3 response: {error}")))
-    }
-}
-
 /// Split an `s3://bucket/prefix` (or `s3a://…`) URI into its bucket and
 /// in-bucket prefix (empty when the URI names only a bucket).
 fn parse_s3_uri(uri: &str) -> Result<(&str, &str)> {
@@ -1097,28 +998,6 @@ mod tests {
             request
         });
         (endpoint, handle)
-    }
-
-    #[test]
-    fn a_multipart_error_inside_http_success_fails_completion() {
-        let body = "<Error><Code>InvalidPart</Code></Error>";
-        let (endpoint, request) = serve_once(format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ));
-        let store =
-            S3Store::anonymous_with_options("s3://bucket", "us-east-1", Some(endpoint)).unwrap();
-        let parts = [(1, "tag".to_string())].into();
-
-        let result = store.complete_multipart_upload(&ObjectPath::new("file"), "upload", &parts);
-
-        assert!(result.unwrap_err().to_string().contains("InvalidPart"));
-        assert!(
-            request
-                .join()
-                .unwrap()
-                .starts_with("POST /bucket/file?uploadId=upload ")
-        );
     }
 
     #[test]
