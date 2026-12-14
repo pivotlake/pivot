@@ -8,7 +8,10 @@ use arrow_schema::{DataType, Field, Fields};
 use dispatch::memory::SlabAllocator;
 use indexmap::IndexMap;
 
-use super::{shred::empty_fallback, shred_column, unshred_column};
+use super::{
+    shred::{empty_fallback, fallback},
+    shred_column, unshred_column,
+};
 use crate::writing::error::{WriteError, WriteResult};
 
 /// The layout describes the chosen logical types. The output schema also
@@ -19,10 +22,20 @@ pub(in crate::writing) fn convert_layout(
     layout: Option<&DataType>,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<ArrayRef> {
+    let document = input.as_struct();
     let Some(layout) = layout else {
+        if let Some(object) = typed_object(document)
+            && fallback::supports(object)
+        {
+            let value = fallback::plain_object(document, document, object, allocator)?;
+            return Ok(Arc::new(StructArray::try_new(
+                fields(output_type)?.clone(),
+                vec![document["metadata"].clone(), value],
+                document.nulls().cloned(),
+            )?));
+        }
         return unshred_column(input, allocator);
     };
-    let document = input.as_struct();
     let Some(object) = typed_object(document) else {
         // A plain document or a scalar typed by another writer has no
         // object fields that we can carry over as columns.
@@ -115,8 +128,13 @@ fn convert_object(
             removed_columns,
             object.nulls().cloned(),
         )?;
-        let partial = partial_document(document, fallback, Some(removed))?;
-        fallback = unshred_column(&partial, allocator)?.as_struct()["value"].clone();
+        fallback = if fallback::supports(&removed) {
+            fallback::merge(document, fallback, &removed, allocator)?
+        } else {
+            // Other writers can use types outside our shredder's repertoire.
+            let partial = partial_document(document, fallback, Some(removed))?;
+            unshred_column(&partial, allocator)?.as_struct()["value"].clone()
+        };
     }
 
     if !added.is_empty() {
