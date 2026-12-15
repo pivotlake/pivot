@@ -63,7 +63,7 @@ const MIN_PRESENCE: f64 = 0.05;
 /// The set is deliberately narrow, and every integer width unifies to `Int64`
 /// (every float to `Float64`), so a path holding a mix of widths still shreds
 /// into one leaf instead of splitting its rows across the fallback.
-fn shred_data_type(value: &Variant) -> Option<DataType> {
+pub(super) fn shred_data_type(value: &Variant) -> Option<DataType> {
     match value {
         Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
             Some(DataType::Int64)

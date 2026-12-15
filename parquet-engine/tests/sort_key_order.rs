@@ -1310,3 +1310,37 @@ fn nullable_labels_keep_every_definition_level_across_pages() {
     assert_eq!(levels, vec![1; 12_000]);
     assert_eq!(labels.len(), levels.len());
 }
+
+fn compacted_outlier(majority: &str, outlier: &str) -> String {
+    use parquet::data_type::ByteArrayType;
+    let (_directory, table) = variant_table(&[&[majority; 2], &[outlier]]);
+    let columns = encoded_columns(&table, None);
+    let [metadata, _, fallback, _] = columns[&(0, 1)].as_slice() else {
+        panic!("expected one typed path")
+    };
+    let metadata = read_leaf::<ByteArrayType>(metadata, 0).1;
+    let fallback = read_leaf::<ByteArrayType>(fallback, 2).1;
+    let value = parquet_variant::Variant::try_new(metadata[1].data(), fallback[0].data()).unwrap();
+    use parquet_variant_json::VariantToJson;
+    value.to_json_string().unwrap()
+}
+
+#[test]
+fn integer_variant_paths_preserve_other_types() {
+    let majority = r#"{"id":1}"#;
+
+    let float = compacted_outlier(majority, r#"{"id":1.75}"#);
+    let boolean = compacted_outlier(majority, r#"{"id":true}"#);
+
+    assert_eq!(float, "1.75");
+    assert_eq!(boolean, "true");
+}
+
+#[test]
+fn floating_variant_paths_preserve_large_integers() {
+    let integer = r#"{"id":9007199254740993}"#;
+
+    let result = compacted_outlier(r#"{"id":1.75}"#, integer);
+
+    assert_eq!(result, "9007199254740993");
+}
