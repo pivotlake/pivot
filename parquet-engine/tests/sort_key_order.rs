@@ -1381,3 +1381,67 @@ fn floating_variant_paths_preserve_large_integers() {
 
     assert_eq!(result, "9007199254740993");
 }
+
+#[test]
+fn overlapping_float_keys_include_nan_outside_footer_bounds() {
+    let rows = |keys| {
+        let keys: ArrayRef = Arc::new(arrow_array::Float64Array::from_iter_values(keys));
+        RecordBatch::try_from_iter([("key", keys)]).unwrap()
+    };
+    let (_directory, table) = write_table(&[vec![rows(vec![1., f64::NAN])], vec![rows(vec![2.])]]);
+
+    let columns = encoded_columns(&table, None);
+    let (_, keys) = read_leaf::<parquet::data_type::DoubleType>(&columns[&(0, 0)][0], 0);
+
+    assert_eq!(&keys[..2], &[1., 2.]);
+    assert!(keys[2].is_nan());
+}
+
+#[test]
+fn overlapping_files_may_disagree_on_sort_key_nullability() {
+    let rows = |keys: Vec<Option<i64>>, nullable| {
+        let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+        RecordBatch::try_from_iter_with_nullable([("key", keys, nullable)]).unwrap()
+    };
+    let required = rows(vec![Some(1), Some(3)], false);
+    let optional = rows(vec![None, Some(2)], true);
+    let (_directory, table) = write_table(&[vec![required], vec![optional]]);
+
+    let columns = encoded_columns(&table, None);
+    let (levels, keys) = read_leaf::<parquet::data_type::Int64Type>(&columns[&(0, 0)][0], 1);
+
+    assert_eq!(keys, [1, 2, 3]);
+    assert_eq!(levels, [0, 1, 1, 1]);
+}
+
+fn files_with_reordered_columns() -> (TempDir, Arc<ParquetTable>) {
+    let column = |name, values: Vec<i64>| (name, Arc::new(Int64Array::from(values)) as ArrayRef);
+    let first =
+        RecordBatch::try_from_iter([column("key", vec![1, 5]), column("tag", vec![20, 40])])
+            .unwrap();
+    let second =
+        RecordBatch::try_from_iter([column("tag", vec![2, 4]), column("key", vec![3, 6])]).unwrap();
+    write_table(&[vec![first], vec![second]])
+}
+
+#[test]
+fn reordered_columns_use_the_correct_sort_keys_and_payloads() {
+    let (_directory, table) = files_with_reordered_columns();
+
+    let columns = encoded_columns(&table, None);
+    let (_, keys) = read_leaf::<parquet::data_type::Int64Type>(&columns[&(0, 0)][0], 0);
+    let (_, tags) = read_leaf::<parquet::data_type::Int64Type>(&columns[&(0, 1)][0], 0);
+
+    assert_eq!(keys, [1, 3, 5, 6]);
+    assert_eq!(tags, [20, 2, 40, 4]);
+}
+
+#[test]
+fn reordered_sort_columns_follow_the_declared_key_order() {
+    let (_directory, table) = files_with_reordered_columns();
+
+    let columns = encode_by(&table, &["key", "tag"], None);
+    let (_, keys) = read_leaf::<parquet::data_type::Int64Type>(&columns[&(0, 0)][0], 0);
+
+    assert_eq!(keys, [1, 3, 5, 6]);
+}
