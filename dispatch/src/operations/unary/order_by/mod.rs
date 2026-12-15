@@ -50,7 +50,6 @@ use crate::operations::unary::{
 };
 use crate::waker::waker_set;
 
-use batch_sort::sort_chunked_row_positions;
 use keys::{KeyOrdering, KeyedRow, Packed, PackedKeyPrefix, RunRow};
 pub(crate) use run_sample::RunSampler;
 
@@ -81,8 +80,10 @@ pub struct ChunkedRowSorter<'chunks> {
     /// they can be (see [`PackedKeyPrefix`]). The sort then compares those
     /// packed keys and reads the key columns once per row.
     packed_key_prefix: Option<PackedKeyPrefix<'chunks>>,
-    /// Scratch space reused from sort to sort.
+    /// Scratch space reused from sort to sort: the entries a sort packs, and
+    /// the list it moves them to and from.
     keyed_rows: KeyedRowsByKeyWidth,
+    spare_rows: KeyedRowsByKeyWidth,
 }
 
 /// The entries a sort moves around, kept from sort to sort so their memory
@@ -108,6 +109,7 @@ impl<'chunks> ChunkedRowSorter<'chunks> {
             ordering: KeyOrdering::try_new(order_by, chunks, chunks)?,
             packed_key_prefix: PackedKeyPrefix::try_new(order_by, chunks),
             keyed_rows: KeyedRowsByKeyWidth::default(),
+            spare_rows: KeyedRowsByKeyWidth::default(),
         })
     }
 
@@ -173,31 +175,51 @@ impl<'chunks> ChunkedRowSorter<'chunks> {
 
     fn sort_rows(&mut self, rows: &mut [(u32, u32)], sorted_run_lengths: Option<&[usize]>) {
         let Some(packed_key_prefix) = &self.packed_key_prefix else {
-            sort_chunked_row_positions(&self.ordering, rows, sorted_run_lengths.is_some());
+            let ordering = &self.ordering;
+            let compare = |&left: &(u32, u32), &right: &(u32, u32)| {
+                ordering.compare(left.into(), right.into())
+            };
+            match sorted_run_lengths {
+                Some(_) => rows.sort_by(compare),
+                None => rows.sort_unstable_by(compare),
+            }
             return;
         };
         let column_bits = packed_key_prefix.plan_column_bits(rows);
         let ordering = &self.ordering;
         let keyed_rows = &mut self.keyed_rows;
+        let spare_rows = &mut self.spare_rows;
         macro_rules! sort_with_keys_in {
-            ($scratch:expr) => {
-                KeyedRow::sort_positions(
-                    $scratch,
-                    packed_key_prefix,
-                    &column_bits,
-                    ordering,
-                    rows,
-                    sorted_run_lengths,
-                )
-            };
+            ($width:ident) => {{
+                let keyed_rows = &mut keyed_rows.$width;
+                let packed_keys = packed_key_prefix.pack_rows(&column_bits, rows, keyed_rows);
+                match sorted_run_lengths {
+                    None => KeyedRow::sort_packed_rows(
+                        keyed_rows,
+                        &packed_keys,
+                        ordering,
+                        &mut spare_rows.$width,
+                    ),
+                    Some(run_lengths) => KeyedRow::merge_sorted_stretches(
+                        keyed_rows,
+                        packed_keys.order_the_rows,
+                        run_lengths,
+                        ordering,
+                        &mut spare_rows.$width,
+                    ),
+                }
+                for (position, keyed_row) in rows.iter_mut().zip(keyed_rows.iter()) {
+                    *position = (keyed_row.chunk, keyed_row.row);
+                }
+            }};
         }
         // One arm per key width, so the sort is compiled for each.
         match column_bits.iter().sum::<u32>() {
-            0..=32 => sort_with_keys_in!(&mut keyed_rows.bits32),
-            33..=64 => sort_with_keys_in!(&mut keyed_rows.bits64),
-            65..=128 => sort_with_keys_in!(&mut keyed_rows.bits128),
-            129..=192 => sort_with_keys_in!(&mut keyed_rows.bits192),
-            _ => sort_with_keys_in!(&mut keyed_rows.bits256),
+            0..=32 => sort_with_keys_in!(bits32),
+            33..=64 => sort_with_keys_in!(bits64),
+            65..=128 => sort_with_keys_in!(bits128),
+            129..=192 => sort_with_keys_in!(bits192),
+            _ => sort_with_keys_in!(bits256),
         }
     }
 }
@@ -1320,6 +1342,23 @@ mod tests {
         .unwrap()
     }
 
+    fn sort_positions(order_by: &[OrderBy], batches: &[RecordBatch], positions: &mut [(u32, u32)]) {
+        let mut sorter = ChunkedRowSorter::try_new(order_by, batches).unwrap();
+        sorter.sort(positions);
+    }
+
+    /// Orders `positions`, which are stretches of `stretch_lengths` rows
+    /// that are each in key order already.
+    fn merge_sorted_positions(
+        order_by: &[OrderBy],
+        batches: &[RecordBatch],
+        positions: &mut [(u32, u32)],
+        stretch_lengths: &[usize],
+    ) {
+        let mut sorter = ChunkedRowSorter::try_new(order_by, batches).unwrap();
+        sorter.merge_sorted_runs(positions, stretch_lengths);
+    }
+
     /// Every `(batch, row)` position of two batches of two rows.
     fn positions_of_two_batches_of_two_rows() -> Vec<(u32, u32)> {
         vec![(0, 0), (0, 1), (1, 0), (1, 1)]
@@ -1335,9 +1374,7 @@ mod tests {
             [OrderBy::new(0, true, false), OrderBy::new(1, false, false)];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&descending_day_then_amount, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&descending_day_then_amount, &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
     }
@@ -1355,9 +1392,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&day_then_amount_then_name, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&day_then_amount_then_name, &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
     }
@@ -1376,9 +1411,12 @@ mod tests {
         ];
         let mut positions = vec![(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)];
 
-        ChunkedRowSorter::try_new(&day_then_amount_then_name, &batches)
-            .unwrap()
-            .merge_sorted_runs(&mut positions, &[2, 2, 1]);
+        merge_sorted_positions(
+            &day_then_amount_then_name,
+            &batches,
+            &mut positions,
+            &[2, 2, 1],
+        );
 
         assert_eq!(positions, vec![(1, 0), (0, 0), (2, 0), (1, 1), (0, 1)]);
     }
@@ -1395,9 +1433,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&name_then_day(), &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&name_then_day(), &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 1), (1, 0), (0, 0), (0, 1)]);
     }
@@ -1410,9 +1446,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&name_then_day(), &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&name_then_day(), &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 0), (0, 1), (0, 0), (1, 1)]);
     }
@@ -1428,9 +1462,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&name_then_day(), &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&name_then_day(), &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 0), (0, 1), (1, 1), (0, 0)]);
     }
@@ -1443,9 +1475,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&name_then_day(), &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&name_then_day(), &batches, &mut positions);
 
         assert_eq!(positions, vec![(0, 1), (1, 1), (1, 0), (0, 0)]);
     }
@@ -1459,9 +1489,7 @@ mod tests {
         let descending_name = [OrderBy::new(2, true, false)];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&descending_name, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&descending_name, &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 1), (0, 1), (0, 0), (1, 0)]);
     }
@@ -1502,9 +1530,7 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&all_three_ascending, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&all_three_ascending, &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 1), (0, 1), (1, 0), (0, 0)]);
     }
@@ -1563,9 +1589,7 @@ mod tests {
             [OrderBy::new(0, false, false), OrderBy::new(1, true, false)];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&tiny_then_descending_small, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&tiny_then_descending_small, &batches, &mut positions);
 
         assert_eq!(positions, vec![(0, 1), (0, 0), (1, 1), (1, 0)]);
     }
@@ -1579,9 +1603,7 @@ mod tests {
         let descending_day = [OrderBy::new(0, true, false)];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&descending_day, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&descending_day, &batches, &mut positions);
 
         assert_eq!(positions, vec![(0, 1), (1, 0), (0, 0), (1, 1)]);
     }
@@ -1613,10 +1635,249 @@ mod tests {
         ];
         let mut positions = positions_of_two_batches_of_two_rows();
 
-        ChunkedRowSorter::try_new(&all_three_ascending, &batches)
-            .unwrap()
-            .sort(&mut positions);
+        sort_positions(&all_three_ascending, &batches, &mut positions);
 
         assert_eq!(positions, vec![(1, 1), (0, 1), (1, 0), (0, 0)]);
+    }
+
+    /// A batch of 64-bit integer columns, each given as its rows' values.
+    fn integer_columns_batch(columns: &[&[i64]]) -> RecordBatch {
+        let fields: Vec<Field> = (0..columns.len())
+            .map(|column| Field::new(format!("column_{column}"), DataType::Int64, false))
+            .collect();
+        let arrays = columns
+            .iter()
+            .map(|values| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef)
+            .collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    /// The positions of the first `row_count` rows of one batch, in row order.
+    fn positions_of_one_batch(row_count: u32) -> Vec<(u32, u32)> {
+        (0..row_count).map(|row| (0, row)).collect()
+    }
+
+    #[test]
+    fn two_thousand_shuffled_row_positions_sort_by_a_64_bit_key() {
+        // Every number below 2,000 once, in a scattered order.
+        let numbers: Vec<i64> = (0..2000).map(|row| row * 7919 % 2000).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(2000);
+
+        sort_positions(&[OrderBy::new(0, false, false)], &batches, &mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        assert_eq!(sorted_numbers, (0..2000).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn stretches_of_seven_keys_that_differ_in_five_bytes_merge_with_equal_rows_in_the_order_given()
+    {
+        // 300 stretches that each hold the same seven numbers in order.
+        let numbers: Vec<i64> = (0..300)
+            .flat_map(|_| (1..=7).map(|number| number * 0x01_0101_0101))
+            .collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(300 * 7);
+
+        merge_sorted_positions(
+            &[OrderBy::new(0, false, false)],
+            &batches,
+            &mut positions,
+            &[7; 300],
+        );
+
+        let each_number_stretch_by_stretch: Vec<(u32, u32)> = (0..7)
+            .flat_map(|number| (0..300).map(move |stretch| (0, stretch * 7 + number)))
+            .collect();
+        assert_eq!(positions, each_number_stretch_by_stretch);
+    }
+
+    #[test]
+    fn row_positions_whose_keys_take_one_value_more_than_a_byte_holds_come_out_in_key_order() {
+        // 256 numbers that differ in two bytes, over and over in a scattered
+        // order, and a 257th in the last row.
+        let mut numbers: Vec<i64> = (0..2999).map(|row| row * 7919 % 256 * 0x0101).collect();
+        numbers.push(256 * 0x0101);
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(3000);
+
+        sort_positions(&[OrderBy::new(0, false, false)], &batches, &mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        let mut expected = numbers.clone();
+        expected.sort_unstable();
+        assert_eq!(sorted_numbers, expected);
+    }
+
+    #[test]
+    fn shuffled_row_positions_sort_by_two_keys_that_differ_in_nine_bytes() {
+        // The first key differs in six bytes. The second differs in its fifth
+        // byte and in its lowest two.
+        let first_keys: Vec<i64> = (0..3000).map(|row| row % 50 * 0x0101_0101_0101).collect();
+        let second_keys: Vec<i64> = (0..3000)
+            .map(|row| ((row % 7) << 32) | (row * 7919 % 3000))
+            .collect();
+        let batches = [integer_columns_batch(&[&first_keys, &second_keys])];
+        let both_ascending = [OrderBy::new(0, false, false), OrderBy::new(1, false, false)];
+        let mut positions = positions_of_one_batch(3000);
+
+        sort_positions(&both_ascending, &batches, &mut positions);
+
+        let sorted_keys: Vec<(i64, i64)> = positions
+            .iter()
+            .map(|&(_, row)| (first_keys[row as usize], second_keys[row as usize]))
+            .collect();
+        let mut expected_keys: Vec<(i64, i64)> = first_keys.into_iter().zip(second_keys).collect();
+        expected_keys.sort();
+        assert_eq!(sorted_keys, expected_keys);
+    }
+
+    #[test]
+    fn two_thousand_long_strings_that_start_the_same_sort_by_their_endings() {
+        let names: Vec<String> = (0..2000)
+            .map(|row| format!("a name that starts the same way {:04}", row * 7919 % 2000))
+            .collect();
+        let rows: Vec<(i32, i64, &str)> = names.iter().map(|name| (0, 0, name.as_str())).collect();
+        let batches = [day_amount_name_batch(&rows)];
+        let mut positions = positions_of_one_batch(2000);
+
+        sort_positions(&[OrderBy::new(2, false, false)], &batches, &mut positions);
+
+        let sorted_names: Vec<&String> = positions
+            .iter()
+            .map(|&(_, row)| &names[row as usize])
+            .collect();
+        let mut expected_names: Vec<&String> = names.iter().collect();
+        expected_names.sort();
+        assert_eq!(sorted_names, expected_names);
+    }
+
+    #[test]
+    fn rows_that_tie_on_a_day_and_a_long_string_sort_by_the_key_after_the_string() {
+        // Four days. Every name is longer than a packed key holds and is
+        // held by two rows of the same day, with different amounts.
+        let names: Vec<String> = (0..2000)
+            .map(|row| format!("a name that starts the same way {:03}", row * 7919 % 1000))
+            .collect();
+        let rows: Vec<(i32, i64, &str)> = (0..2000)
+            .map(|row| {
+                (
+                    (row % 4) as i32,
+                    (row * 31 % 2000) as i64,
+                    names[row].as_str(),
+                )
+            })
+            .collect();
+        let batches = [day_amount_name_batch(&rows)];
+        let day_then_name_then_amount = [
+            OrderBy::new(0, false, false),
+            OrderBy::new(2, false, false),
+            OrderBy::new(1, false, false),
+        ];
+        let mut positions = positions_of_one_batch(2000);
+
+        sort_positions(&day_then_name_then_amount, &batches, &mut positions);
+
+        let key_of = |&(day, amount, name): &(i32, i64, &str)| (day, name.to_string(), amount);
+        let sorted_keys: Vec<(i32, String, i64)> = positions
+            .iter()
+            .map(|&(_, row)| key_of(&rows[row as usize]))
+            .collect();
+        let mut expected_keys: Vec<(i32, String, i64)> = rows.iter().map(key_of).collect();
+        expected_keys.sort();
+        assert_eq!(sorted_keys, expected_keys);
+    }
+
+    #[test]
+    fn many_short_sorted_stretches_merge_with_equal_rows_in_the_order_given() {
+        // 64 stretches that each hold the numbers 0 to 31.
+        let numbers: Vec<i64> = (0..64).flat_map(|_| 0..32).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(64 * 32);
+
+        merge_sorted_positions(
+            &[OrderBy::new(0, false, false)],
+            &batches,
+            &mut positions,
+            &[32; 64],
+        );
+
+        let each_number_stretch_by_stretch: Vec<(u32, u32)> = (0..32)
+            .flat_map(|number| (0..64).map(move |stretch| (0, stretch * 32 + number)))
+            .collect();
+        assert_eq!(positions, each_number_stretch_by_stretch);
+    }
+
+    #[test]
+    fn a_long_sorted_stretch_merges_with_many_short_ones() {
+        // One stretch of the 3,000 lowest even numbers, then 128 stretches
+        // of 16 odd numbers each, whose numbers interleave.
+        let even_numbers = (0..3000).map(|row| 2 * row);
+        let odd_numbers =
+            (0..128).flat_map(|stretch| (0..16).map(move |row| 2 * (stretch + 128 * row) + 1));
+        let numbers: Vec<i64> = even_numbers.chain(odd_numbers).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(numbers.len() as u32);
+        let mut stretch_lengths = vec![3000];
+        stretch_lengths.extend([16; 128]);
+
+        merge_sorted_positions(
+            &[OrderBy::new(0, false, false)],
+            &batches,
+            &mut positions,
+            &stretch_lengths,
+        );
+
+        let merged_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        let mut expected_numbers = numbers.clone();
+        expected_numbers.sort();
+        assert_eq!(merged_numbers, expected_numbers);
+    }
+
+    #[test]
+    fn row_positions_in_reverse_key_order_come_out_in_key_order() {
+        // Every number from 1,999 down to 0, each held by four rows.
+        let numbers: Vec<i64> = (0..8000).rev().map(|row| row / 4).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(8000);
+
+        sort_positions(&[OrderBy::new(0, false, false)], &batches, &mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        let expected_numbers: Vec<i64> = (0..8000).map(|row| row / 4).collect();
+        assert_eq!(sorted_numbers, expected_numbers);
+    }
+
+    #[test]
+    fn long_runs_in_and_against_key_order_sort_with_the_scattered_rows_between_them() {
+        // A run of even numbers going up, then scattered numbers, then a
+        // run of odd numbers going down. Every number below 6,000 once.
+        let rising_evens = (0..2000).map(|row| 2 * row);
+        let scattered = (0..2000).map(|row| 4000 + row * 7919 % 2000);
+        let falling_odds = (0..2000).rev().map(|row| 2 * row + 1);
+        let numbers: Vec<i64> = rising_evens.chain(scattered).chain(falling_odds).collect();
+        let batches = [integer_columns_batch(&[&numbers])];
+        let mut positions = positions_of_one_batch(6000);
+
+        sort_positions(&[OrderBy::new(0, false, false)], &batches, &mut positions);
+
+        let sorted_numbers: Vec<i64> = positions
+            .iter()
+            .map(|&(_, row)| numbers[row as usize])
+            .collect();
+        assert_eq!(sorted_numbers, (0..6000).collect::<Vec<i64>>());
     }
 }
