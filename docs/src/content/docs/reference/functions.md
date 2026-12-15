@@ -16,7 +16,7 @@ counts, sums, averages, and other summaries: `avg`, `count`, `first`, `min`,
 
 [Window functions](/docs/reference/functions/window/) compute a value for each
 row from the other rows of its partition: `row_number`, `rank`, `dense_rank`,
-`percent_rank`, `lag`, `lead`, and a running `sum`.
+`percent_rank`, `lag`, `lead`, `max`, and `sum`.
 
 ## Scalar functions
 

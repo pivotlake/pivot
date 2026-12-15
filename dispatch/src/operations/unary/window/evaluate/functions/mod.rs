@@ -20,6 +20,7 @@ mod lag_lead;
 mod percent_rank;
 mod rank;
 mod row_number;
+mod running_max;
 mod running_sum;
 
 use arrow_array::{ArrayRef, RecordBatch};
@@ -33,6 +34,14 @@ use percent_rank::PercentRankEvaluator;
 use rank::RankEvaluator;
 use row_number::RowNumberEvaluator;
 use running_sum::RunningSumEvaluator;
+
+/// End of a window frame starting at the partition's first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameEnd {
+    CurrentRow,
+    ThroughTies,
+    Partition,
+}
 
 /// A window function the operator can compute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +64,8 @@ pub enum WindowFunction {
     Lag { column: usize, offset: u64 },
     /// `lead(column, offset)`: as [`Lag`](Self::Lag), `offset` rows later.
     Lead { column: usize, offset: u64 },
+    /// Greatest non-null argument through the end of the frame.
+    Max { column: usize, end: FrameEnd },
     /// `sum(column)` over the rows from the partition's first row up to the
     /// current one. With `through_tie_group` the sum also includes the rows
     /// after the current one that tie with it on the order keys, which is
@@ -106,6 +117,7 @@ impl WindowFunction {
             WindowFunction::Lag { .. } => "lag",
             WindowFunction::Lead { .. } => "lead",
             WindowFunction::RunningSum { .. } => "sum",
+            WindowFunction::Max { .. } => "max",
         }
     }
 
@@ -122,7 +134,9 @@ impl WindowFunction {
                 (DataType::Int64, false)
             }
             WindowFunction::PercentRank => (DataType::Float64, false),
-            WindowFunction::Lag { column, .. } | WindowFunction::Lead { column, .. } => {
+            WindowFunction::Max { column, .. }
+            | WindowFunction::Lag { column, .. }
+            | WindowFunction::Lead { column, .. } => {
                 (input_schema.field(column).data_type().clone(), true)
             }
             WindowFunction::RunningSum { column, .. } => {
@@ -160,6 +174,7 @@ impl WindowFunction {
     pub fn needs_tie_groups(self) -> bool {
         match self {
             WindowFunction::Rank | WindowFunction::DenseRank | WindowFunction::PercentRank => true,
+            WindowFunction::Max { end, .. } => end == FrameEnd::ThroughTies,
             WindowFunction::RunningSum {
                 through_tie_group, ..
             } => through_tie_group,
@@ -186,6 +201,9 @@ impl WindowFunction {
             }
             WindowFunction::Lead { column, offset } => {
                 Box::new(LagLeadEvaluator::new(batches, column, offset, true))
+            }
+            WindowFunction::Max { column, end } => {
+                Box::new(running_max::RunningMax::new(batches, column, end))
             }
             WindowFunction::RunningSum {
                 column,

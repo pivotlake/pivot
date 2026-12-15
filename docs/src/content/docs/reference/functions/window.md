@@ -24,6 +24,7 @@ the order of rows within a partition is unspecified.
 | [percent_rank](#percent_rank) | The rank scaled to run from 0 to 1. |
 | [lag](#lag-and-lead) | A value from an earlier row of the partition. |
 | [lead](#lag-and-lead) | A value from a later row of the partition. |
+| [max](#max) | Greatest non-null value in the frame. |
 | [sum](#sum) | The total of a value over the rows up to the current one. |
 
 `row_number`, `rank` and `dense_rank` return a `BIGINT` that starts at 1 in
@@ -92,6 +93,23 @@ SELECT team, score,
 FROM scores;
 ```
 
+## max
+
+`max(expression)` returns the greatest non-null value in the frame, or
+`NULL` when the entire frame is null. It keeps the type of `expression`.
+
+```sql
+SELECT team, played_at, score,
+       max(score) OVER (PARTITION BY team) AS team_best,
+       max(score) OVER (PARTITION BY team ORDER BY played_at) AS best_so_far
+FROM scores;
+```
+
+The default ordered frame includes all rows tied on the order keys.
+Use `ROWS UNBOUNDED PRECEDING` to stop at the current row or
+`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` to include
+the entire partition even with an ordering.
+
 ## sum
 
 ```sql
@@ -135,9 +153,9 @@ on a subquery that selects the function.
 
 ## Compatibility
 
-`lag` and `lead` do not take `IGNORE NULLS`. `sum` is the
-only aggregate that takes an `OVER` clause, without `DISTINCT` or `FILTER`,
-and only with a frame that starts at the partition's first row and ends at
-the current row. Other window functions, such as `first_value` and `ntile`,
+`lag` and `lead` do not take `IGNORE NULLS`. Window aggregates support
+`sum` and `max` without `DISTINCT` or `FILTER`. Their frames start at
+the partition's first row and end at the current row or its last peer.
+`max` also accepts an explicit end of `UNBOUNDED FOLLOWING`. Other window functions, such as `first_value` and `ntile`,
 are not supported. Window functions cannot be computed over a query that
 selects a `VARIANT` column.

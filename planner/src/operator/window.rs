@@ -42,6 +42,7 @@ impl fmt::Display for Window {
                 | WindowFunction::Lead { column, offset } => {
                     format!("{}(#{column}, {offset})", function.sql_name())
                 }
+                WindowFunction::Max { column, .. } => format!("max(#{column})"),
                 WindowFunction::RunningSum { column, .. } => format!("sum(#{column})"),
                 _ => format!("{}()", function.sql_name()),
             })
@@ -93,9 +94,9 @@ impl Window {
                     Ok(Type::Int64)
                 }
                 WindowFunction::PercentRank => Ok(Type::Float64),
-                WindowFunction::Lag { column, .. } | WindowFunction::Lead { column, .. } => {
-                    Ok(input_types[*column].clone())
-                }
+                WindowFunction::Max { column, .. }
+                | WindowFunction::Lag { column, .. }
+                | WindowFunction::Lead { column, .. } => Ok(input_types[*column].clone()),
                 WindowFunction::RunningSum { column, .. } => match &input_types[*column] {
                     Type::Int8
                     | Type::Int16
@@ -130,6 +131,7 @@ impl Window {
                     function,
                     WindowFunction::Lag { .. }
                         | WindowFunction::Lead { .. }
+                        | WindowFunction::Max { .. }
                         | WindowFunction::RunningSum { .. }
                 )
             })
@@ -439,6 +441,29 @@ mod tests {
                 expected_values(30, "20", "null"),
             ]
         );
+    }
+
+    #[rstest]
+    fn window_max_respects_partitions_and_nulls(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT max(CASE WHEN a > 1 THEN b END) OVER (PARTITION BY a < 4 ORDER BY a) AS running, max(b) OVER (PARTITION BY a < 4) AS highest FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert!(rows[0]["running"].is_null());
+        assert_eq!(rows[1]["running"], 20);
+        assert_eq!(rows[0]["highest"], 30);
+        assert_eq!(rows[3]["highest"], 50);
+    }
+
+    #[rstest]
+    fn window_max_includes_peers_and_explicit_following_rows(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT max(a) OVER (ORDER BY a > 2) AS peers, max(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS all_rows FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows[0]["peers"], 2);
+        assert_eq!(rows[2]["peers"], 5);
+        assert_eq!(rows[0]["all_rows"], 5);
     }
 
     #[rstest]

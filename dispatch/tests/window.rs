@@ -420,3 +420,27 @@ fn a_string_in_the_middle_of_the_order_key_orders_rows_before_the_next_key() {
         vec![(10, 1), (20, 3), (30, 2), (40, 4)]
     );
 }
+
+#[test]
+fn running_and_partition_max_gather_across_batches() {
+    let input = (0..50_000)
+        .map(|score| (Some(1), score))
+        .collect::<Vec<_>>();
+    let spec = per_team_by_score(vec![
+        WindowFunction::Max {
+            column: SCORE,
+            end: dispatch::FrameEnd::CurrentRow,
+        },
+        WindowFunction::Max {
+            column: SCORE,
+            end: dispatch::FrameEnd::Partition,
+        },
+    ]);
+
+    let rows = run_window(spec, 2, split_into_batches(&input));
+
+    assert_eq!(rows.len(), input.len());
+    for (score, values) in rows.iter().enumerate() {
+        assert_eq!(values, &row(&[1, score as i64, score as i64, 49_999]));
+    }
+}

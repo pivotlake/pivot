@@ -114,7 +114,7 @@ pub use order_by::{
 };
 pub use order_by_limit::{OrderBy, OrderByLimitFactory};
 pub use unnest::UnnestFactory;
-pub use window::{WindowFactory, WindowFunction, WindowRowLimit, WindowSpec};
+pub use window::{FrameEnd, WindowFactory, WindowFunction, WindowRowLimit, WindowSpec};
 
 #[derive(Debug, Error)]
 pub enum Error {

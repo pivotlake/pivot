@@ -648,6 +648,8 @@ pub enum RunningFrame {
     /// default frame: the frame ends at the last row that ties with the
     /// current row on the order keys.
     ThroughTies,
+    /// The frame includes every row of the partition.
+    WholePartition,
 }
 
 /// One window expression of a [`Window`]: a function and the `OVER` clause it
@@ -711,12 +713,13 @@ impl<'plan> WindowExpr<'plan> {
         Ok(ffi::expr_window_is_distinct_or_filtered(self.raw)?)
     }
 
-    /// The frame, when it runs from the partition's first row to the current
-    /// row and excludes nothing. `None` for any other frame.
+    /// The frame, when it runs from the partition's first row
+    /// and excludes nothing. `None` for any other frame.
     pub fn running_frame(self) -> Result<Option<RunningFrame>> {
         Ok(match ffi::expr_window_running_frame(self.raw)? {
             1 => Some(RunningFrame::ThroughCurrentRow),
             2 => Some(RunningFrame::ThroughTies),
+            3 => Some(RunningFrame::WholePartition),
             _ => None,
         })
     }
