@@ -349,6 +349,75 @@ mod tests {
     }
 
     #[rstest]
+    fn lead_uses_the_current_rows_default_only_outside_the_partition(
+        mut testing_planner: TestingPlanner,
+    ) {
+        let sql = "SELECT lead(CASE WHEN a <> 2 THEN a END, 1, b) OVER (ORDER BY a) AS v FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert!(rows[0]["v"].is_null());
+        assert_eq!(rows[1]["v"], 3);
+        assert_eq!(rows[4]["v"], 50);
+    }
+
+    #[rstest]
+    fn offset_defaults_only_cast_rows_outside_the_partition(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT lead(x, 1, CAST(d AS INT)) OVER (ORDER BY x) AS next_value,
+                   lag(x, 1, CAST(d AS INT)) OVER (ORDER BY x DESC) AS previous_value
+                   FROM (VALUES (1,'bad'),(2,'9')) t(x,d) ORDER BY x";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(
+            rows[0],
+            serde_json::json!({"next_value":2,"previous_value":2})
+        );
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"next_value":9,"previous_value":9})
+        );
+    }
+
+    #[rstest]
+    fn qualify_keeps_preceding_values_for_lag_and_running_sum(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT lag(a) OVER (ORDER BY a) AS prior,
+                   sum(a) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING)::BIGINT AS total
+                   FROM example_table QUALIFY row_number() OVER (ORDER BY a) <= 2 ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert!(rows[0]["prior"].is_null());
+        assert_eq!(rows[1], serde_json::json!({"prior":1,"total":3}));
+    }
+
+    #[rstest]
+    fn lead_can_read_past_a_qualify_cutoff(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT lead(a, 1, -1) OVER (ORDER BY a) AS following_value FROM example_table QUALIFY row_number() OVER (ORDER BY a) = 1";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"following_value":2})]);
+    }
+
+    #[rstest]
+    fn lead_defaults_at_each_partition_end(mut testing_planner: TestingPlanner) {
+        add_scores_table(&testing_planner);
+
+        let rows = run(
+            &mut testing_planner,
+            "SELECT lead(score, 1, -1) OVER (PARTITION BY team ORDER BY score) AS v FROM scores ORDER BY v",
+        );
+
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["v"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [-1, -1, 7, 20, 20, 30]
+        );
+    }
+
+    #[rstest]
     fn lag_and_lead_read_other_rows_of_the_partition(mut testing_planner: TestingPlanner) {
         add_scores_table(&testing_planner);
 
