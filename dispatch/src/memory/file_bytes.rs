@@ -6,9 +6,8 @@
 //! it is only written out in order. So a file is kept as the runs it was
 //! produced in, each one a slab, and the writer walks them.
 //!
-//! That is what lets the assembler stop copying. A page is written into a slab
-//! once by the encoder, and every stage after that moves the slab rather than
-//! its bytes.
+//! That is what lets the assembler stop copying. The encoder writes each page
+//! into one or more slabs. Later stages move the slabs without copying bytes.
 //!
 //! The two questions the I/O layer asks are the reason this is a type rather
 //! than a bare `Vec<Slab>`: how many bytes there are in total, and which bytes

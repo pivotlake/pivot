@@ -183,3 +183,29 @@ fn multipart_compaction_preserves_sampled_variant_documents() {
         assert_eq!(bytes, expected.as_bytes());
     }
 }
+
+#[test]
+fn compaction_preserves_a_binary_value_spanning_three_ring_buffers() {
+    let Some(backend) = test_support::s3("compaction-large-value") else {
+        return;
+    };
+    let mut bytes = vec![0; 2 * dispatch::BUFFER_SIZE + 1024];
+    for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    let payload: ArrayRef = Arc::new(arrow_array::BinaryArray::from_iter_values([
+        bytes.as_slice(),
+        b"tail",
+    ]));
+    let rows = RecordBatch::try_from_iter([("payload", payload)]).unwrap();
+
+    let files = compact(backend.store.into(), &rows, &[], usize::MAX);
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(files[0].clone())
+        .unwrap()
+        .build()
+        .unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(reader.next().unwrap().unwrap(), rows);
+    assert!(reader.next().is_none());
+}

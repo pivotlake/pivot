@@ -13,7 +13,7 @@ use crate::thrift::footer::Statistics;
 use crate::thrift::general::Encoding;
 use arrow_array::ArrayRef;
 use arrow_schema::SchemaRef;
-use dispatch::memory::{FileBytes, Slab};
+use dispatch::memory::FileBytes;
 use dispatch::{
     Identifier, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, NodeIdOutput, OrderBy,
     WorkerIdOutput,
@@ -240,7 +240,8 @@ pub(crate) struct EncodedPage {
     pub(crate) num_rows: i64,
     pub(crate) uncompressed_size: usize,
     pub(crate) header_len: usize,
-    pub(crate) bytes: Slab,
+    /// Header and body in file order. A large page can span several ring buffers.
+    pub(crate) bytes: FileBytes,
 }
 
 /// Encoded pages and footer data for one primitive Parquet leaf.
