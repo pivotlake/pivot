@@ -193,6 +193,45 @@ fn null_keys_sort_first() {
 }
 
 #[test]
+fn a_column_that_is_null_in_every_file_stays_null() {
+    let (_directory, table) = write_table(&[
+        vec![row_group(&[(None, 1), (None, 3)])],
+        vec![row_group(&[(None, 2), (None, 4)])],
+    ]);
+
+    let (values, second_keys) = ordered_rows(&table, &["second_key"]);
+
+    assert_eq!(values, [None; 4]);
+    assert_eq!(second_keys, [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_file_of_nulls_interleaves_with_a_file_of_values() {
+    let (_directory, table) = write_table(&[
+        vec![row_group(&[(None, 1), (None, 3)])],
+        vec![row_group(&[(Some(20), 2), (Some(40), 4)])],
+    ]);
+
+    let (values, second_keys) = ordered_rows(&table, &["second_key"]);
+
+    assert_eq!(values, [None, Some(20), None, Some(40)]);
+    assert_eq!(second_keys, [1, 2, 3, 4]);
+}
+
+#[test]
+fn nulls_and_values_of_one_file_keep_their_rows() {
+    let (_directory, table) = write_table(&[
+        vec![row_group(&[(Some(10), 1), (None, 3), (Some(50), 5)])],
+        vec![row_group(&[(None, 2), (Some(40), 4)])],
+    ]);
+
+    let (values, second_keys) = ordered_rows(&table, &["second_key"]);
+
+    assert_eq!(values, [Some(10), None, None, Some(40), Some(50)]);
+    assert_eq!(second_keys, [1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn second_key_breaks_ties() {
     let (_directory, table) = write_table(&[
         vec![row_group(&[(Some(1), 2), (Some(1), 5), (Some(2), 1)])],
