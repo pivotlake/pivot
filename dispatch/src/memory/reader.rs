@@ -13,7 +13,6 @@
 
 use bytes::Bytes;
 use std::io::Read;
-use std::ptr::copy_nonoverlapping;
 
 /// Saved position within a [`MultiBufferReader`].
 ///
@@ -81,47 +80,29 @@ impl<'a, 'b> MultiBufferReader<'a, 'b> {
         prior + self.position.offset
     }
 
+    /// Take up to `limit` bytes from the next nonempty part of the stream.
+    /// A single Parquet value can span any number of ring buffers.
+    #[inline]
+    fn take_chunk(&mut self, limit: usize) -> &'a [u8] {
+        while self.remaining_in_cur() == 0 {
+            if self.position.buffer_index + 1 >= self.buffers.len() {
+                return &[];
+            }
+            self.advance_buffer();
+        }
+        let start = self.position.offset;
+        self.position.offset += self.remaining_in_cur().min(limit);
+        &self.cur[start..self.position.offset]
+    }
+
     /// Read exactly `N` bytes into a fixed-size array, crossing buffer
     /// boundaries if needed.
     #[inline(always)]
     pub fn read_fixed_slice<const N: usize>(&mut self) -> [u8; N] {
-        let mut slice: [u8; N] = [0u8; N];
-
-        let copy_from_cur = std::cmp::min(self.remaining_in_cur(), N);
-        unsafe {
-            copy_nonoverlapping(
-                self.current_slice().as_ptr(),
-                slice.as_mut_ptr(),
-                copy_from_cur,
-            )
-        };
-        self.position.offset += copy_from_cur;
-
-        let remaining = N - copy_from_cur;
-        if remaining > 0 {
-            self.advance_buffer();
-            slice[copy_from_cur..].copy_from_slice(&self.current_slice()[..remaining]);
-            self.position.offset = remaining;
-        }
-        slice
-    }
-
-    /// Read `s.len()` bytes into the provided slice, crossing buffer
-    /// boundaries if needed.
-    #[inline(always)]
-    fn read_into_unfixed_slice(&mut self, s: &mut [u8]) {
-        let copy_from_cur = std::cmp::min(self.remaining_in_cur(), s.len());
-        unsafe {
-            copy_nonoverlapping(self.current_slice().as_ptr(), s.as_mut_ptr(), copy_from_cur)
-        };
-        self.position.offset += copy_from_cur;
-
-        let remaining = s.len() - copy_from_cur;
-        if remaining > 0 {
-            self.advance_buffer();
-            s[copy_from_cur..].copy_from_slice(&self.current_slice()[..remaining]);
-            self.position.offset = remaining;
-        }
+        let mut bytes = [0; N];
+        self.read_exact(&mut bytes)
+            .expect("truncated fixed-width value");
+        bytes
     }
 
     /// Extract `size` bytes as zero-copy [`Bytes`] slices.
@@ -193,13 +174,13 @@ impl<'a, 'b> MultiBufferReader<'a, 'b> {
 
     /// Read `len` bytes into a new `Vec`, crossing buffer boundaries if needed.
     pub fn read_bytes(&mut self, len: usize) -> Vec<u8> {
-        let mut buffer = Box::new_uninit_slice(len);
-        // SAFETY: read_into_unfixed_slice writes exactly `len` bytes,
-        // and u8 has no invalid bit patterns.
-        self.read_into_unfixed_slice(unsafe {
-            &mut *(buffer.as_mut() as *mut [std::mem::MaybeUninit<u8>] as *mut [u8])
-        });
-        unsafe { buffer.assume_init() }.into_vec()
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            let chunk = self.take_chunk(len - bytes.len());
+            assert!(!chunk.is_empty(), "truncated byte value");
+            bytes.extend_from_slice(chunk);
+        }
+        bytes
     }
 
     /// Read an unsigned LEB128 varint.
@@ -225,15 +206,57 @@ impl<'a, 'b> MultiBufferReader<'a, 'b> {
 }
 
 impl<'a, 'b> Read for MultiBufferReader<'a, 'b> {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.read_into_unfixed_slice(buf);
-        Ok(buf.len())
+        let mut written = 0;
+        while written < buf.len() {
+            let chunk = self.take_chunk(buf.len() - written);
+            if chunk.is_empty() {
+                break;
+            }
+            buf[written..written + chunk.len()].copy_from_slice(chunk);
+            written += chunk.len();
+        }
+        Ok(written)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_spanning_several_buffers_leaves_the_next_byte_unread() {
+        let buffers = [
+            Bytes::from_static(b"ab"),
+            Bytes::new(),
+            Bytes::from_static(b"cd"),
+            Bytes::from_static(b"ef"),
+        ];
+        let mut position = ReaderPosition::default();
+        let mut reader = MultiBufferReader::new(&buffers, &mut position);
+        reader.skip(1);
+
+        let value = reader.read_bytes(4);
+
+        assert_eq!(value, b"bcde");
+        assert_eq!(reader.read_u8(), b'f');
+    }
+
+    #[test]
+    fn a_length_prefix_can_span_more_than_two_buffers() {
+        let buffers = [
+            Bytes::from_static(&[1]),
+            Bytes::from_static(&[2]),
+            Bytes::from_static(&[3, 4]),
+        ];
+        let mut position = ReaderPosition::default();
+        let mut reader = MultiBufferReader::new(&buffers, &mut position);
+
+        let length = reader.read_u32_le();
+
+        assert_eq!(length, u32::from_le_bytes([1, 2, 3, 4]));
+    }
 
     #[test]
     fn test_single_buffer() {
