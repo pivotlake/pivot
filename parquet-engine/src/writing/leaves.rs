@@ -144,10 +144,15 @@ impl Defined {
             .filter(|_| !self.every_row_is_defined);
         let levels: Arc<[i16]> = match (absent_above, nulls) {
             (None, None) => std::iter::repeat_n(max, values.len()).collect(),
-            (None, Some(nulls)) => nulls
-                .iter()
-                .map(|is_valid| if is_valid { max } else { self.max })
-                .collect(),
+            (None, Some(nulls)) => {
+                // Null and non-null rows mostly come in stretches, and a
+                // stretch is filled at once.
+                let mut levels = vec![self.max; values.len()];
+                for (start, end) in nulls.valid_slices() {
+                    levels[start..end].fill(max);
+                }
+                levels.into()
+            }
             (Some(levels), None) => levels
                 .iter()
                 .map(|&level| if level < self.max { level } else { max })
