@@ -145,7 +145,8 @@ impl<'b> OperationReader<'b> {
         on_u128: fn(U128Reader<'b>) -> Self,
     ) -> Self {
         match batch.column(column).data_type() {
-            DataType::Int16
+            DataType::UInt16
+            | DataType::Int16
             | DataType::Int32
             | DataType::Int64
             | DataType::Decimal64(_, _)

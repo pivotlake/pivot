@@ -457,7 +457,7 @@ fn canonical_input_type(result_type: &Type) -> Option<Type> {
         Type::Date => Some(Type::Date),
         Type::Timestamp => Some(Type::Timestamp),
         Type::TimestampTz => Some(Type::TimestampTz),
-        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Some(Type::Int64),
+        Type::UInt16 | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Some(Type::Int64),
         // A computed float aggregate argument (`SUM(a * b)`) materialises as the
         // Float64 the float readers consume.
         Type::Float32 | Type::Float64 => Some(Type::Float64),
@@ -902,6 +902,32 @@ mod tests {
     use arrow_schema::DataType;
     use rstest::rstest;
     use std::sync::Arc;
+
+    #[rstest]
+    fn grouped_unsigned_smallint(mut testing_planner: TestingPlanner) {
+        testing_planner.add_table(
+            "measurements",
+            &[
+                ("k", Type::Int32, Arc::new(Int32Array::from(vec![1, 1, 1]))),
+                (
+                    "v",
+                    Type::UInt16,
+                    Arc::new(arrow_array::UInt16Array::from(vec![
+                        Some(65535),
+                        None,
+                        Some(2),
+                    ])),
+                ),
+            ],
+        );
+
+        let rows = run(
+            &mut testing_planner,
+            "SELECT sum(v) AS total, min(v) AS lo, max(v) AS hi FROM measurements GROUP BY k",
+        );
+
+        assert_eq!(rows, [serde_json::json!({"total":65537,"lo":2,"hi":65535})]);
+    }
 
     #[rstest]
     fn grouped_aggregates_over_double_are_float64(mut testing_planner: TestingPlanner) {
