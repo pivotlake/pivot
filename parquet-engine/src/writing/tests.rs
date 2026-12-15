@@ -1398,3 +1398,20 @@ fn recurring_integer_keys_keep_their_indices_after_many_collisions() {
     );
     assert_eq!(read_back(&files[0]).column(0).as_ref(), &keys);
 }
+
+#[test]
+fn absent_children_keep_their_parents_validity() {
+    use arrow_array::StructArray;
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let children: ArrayRef = Arc::new(Int64Array::new_null(4));
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![false, true, true, false].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    assert_eq!(read_back(&files[0]).column(0).as_struct(), &parent);
+}
