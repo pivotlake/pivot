@@ -341,7 +341,7 @@ impl PositionedColumnFetcher {
                 &self.table,
                 row_group,
                 RowSelection::Range(input_rows.clone()),
-                projection.clone(),
+                super::input_projection(&self.table, row_group, projection)?,
             );
             request.request_number = self.next_request_number;
             self.non_key_request_sender.try_send(request)?;

@@ -238,6 +238,7 @@ fn encode_columns(
             files,
             file_index_by_row_group,
             &sort_columns,
+            &layout.declared_schema,
         )?;
         Some(
             merged
@@ -305,6 +306,7 @@ fn merge_sort_keys(
     files: Vec<InputFile>,
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
+    schema: &arrow_schema::Schema,
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
     let capacity = (SortKeyMergePlanner::count_key_groups_per_file(files.len()) * files.len())
         .min(table.row_groups().len());
@@ -314,6 +316,11 @@ fn merge_sort_keys(
         files,
         file_index_by_row_group,
         sort_columns,
+        crate::reading::record_batch_metadata::schema_with_positions(
+            schema
+                .project(sort_columns)
+                .map_err(SortKeyOrderError::SortColumn)?,
+        ),
         requests,
         dispatcher.topology(),
     )?;
@@ -330,6 +337,31 @@ fn merge_sort_keys(
                 .collect(),
             DefaultUnaryFactory::<SortKeyMergeExecutor>::create_for_workers(workers),
         ))
+}
+
+/// Projections use the first file's column order. Keep that logical order
+/// in the decoded batch even when a file stores its columns differently.
+fn input_projection(
+    table: &ParquetTable,
+    group: usize,
+    projection: &Arc<dispatch::Projection>,
+) -> Result<Arc<dispatch::Projection>, arrow_schema::ArrowError> {
+    let schema = &table.row_groups()[group].schema;
+    let name = |index| table.schema().field(index).name();
+    if projection.indices().iter().all(|&index| {
+        schema
+            .fields()
+            .get(index)
+            .is_some_and(|field| field.name() == name(index))
+    }) {
+        return Ok(projection.clone());
+    }
+    let indices = projection
+        .indices()
+        .iter()
+        .map(|&index| schema.index_of(name(index)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::new(dispatch::Projection::columns(indices)))
 }
 
 fn request_channel(

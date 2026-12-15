@@ -158,7 +158,8 @@ fn sample_variants(
                 table,
                 index,
                 RowSelection::Indices(indices.into()),
-                projection.clone(),
+                super::input_projection(table, index, &projection)
+                    .map_err(SortKeyOrderError::IncompatibleSchemas)?,
             ))
             .map_err(dispatch::UnaryError::from)?;
     }

@@ -109,6 +109,8 @@ pub(super) struct SortKeyMergePlanner {
     /// The sort columns, in sort order: what every request asks the scan
     /// to read.
     sort_columns: Arc<Projection>,
+    /// Shared nullability for keys gathered from files with different schemas.
+    key_schema: arrow_schema::SchemaRef,
     /// Sends the scan a request for the sort columns of one row group.
     sort_key_requests: ChannelInputSender<QueryRowGroupMetadata>,
     /// The sort order: every sort column, ascending, NULLs first. The sort
@@ -143,6 +145,7 @@ impl SortKeyMergePlanner {
         files: Vec<InputFile>,
         file_index_by_row_group: Vec<usize>,
         sort_columns: &[usize],
+        key_schema: arrow_schema::SchemaRef,
         sort_key_requests: ChannelInputSender<QueryRowGroupMetadata>,
         topology: Topology,
     ) -> dispatch::UnaryResult<Self> {
@@ -151,6 +154,7 @@ impl SortKeyMergePlanner {
             key_groups_per_file: Self::count_key_groups_per_file(files.len()),
             files,
             file_index_by_row_group,
+            key_schema,
             sort_columns: Arc::new(Projection::columns(sort_columns.iter().copied())),
             sort_key_requests,
             order_by: (0..sort_columns.len())
@@ -262,25 +266,22 @@ impl SortKeyMergePlanner {
     fn request_overlapping_row_groups(&mut self) -> dispatch::UnaryResult<bool> {
         // A row group is needed if it may start at or before this value of
         // the first sort column.
-        let first_sort_column = *self
-            .sort_columns
-            .column_indices
-            .first()
-            .expect("a merge by sort keys has a sort column");
+        let first_sort_column = self.key_schema.field(0).name();
         let upper_bound_for_loading = match &self.current_max_sort_key {
             Some(max_sort_key) => Some(Scalar::new(max_sort_key.column(0).clone())),
             None => self.find_end_of_first_row_group(first_sort_column)?,
         };
         let mut waiting_for_keys = false;
         let mut loaded_keys = false;
-        let request = |file: &mut InputFile| {
+        let request = |file: &mut InputFile| -> dispatch::UnaryResult<()> {
             let row_group = file.request_next_group();
             self.sort_key_requests.try_send(QueryRowGroupMetadata::new(
                 &self.table,
                 row_group,
                 RowSelection::All,
-                self.sort_columns.clone(),
-            ))
+                super::input_projection(&self.table, row_group, &self.sort_columns)?,
+            ))?;
+            Ok(())
         };
 
         // Ask every overlapping file for its required keys before reading ahead.
@@ -327,7 +328,7 @@ impl SortKeyMergePlanner {
     /// group's footer has no end.
     fn find_end_of_first_row_group(
         &self,
-        first_sort_column: usize,
+        first_sort_column: &str,
     ) -> Result<Option<Scalar<ArrayRef>>, ArrowError> {
         let mut loadable_files = self.files.iter().filter(|file| file.needs_keys());
         let Some(mut first) = loadable_files.next() else {
@@ -358,6 +359,9 @@ impl Unary<RecordBatch, SortKeyMergeJob> for SortKeyMergePlanner {
         sender: &mut dyn Sender<SortKeyMergeJob>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
+        // The merge uses one schema for every output batch, including
+        // batches that mix required keys and NULLs from an optional key.
+        let keys = keys.with_schema(self.key_schema.clone())?;
         if !self.store_arrived_keys(keys) {
             return Ok(());
         }

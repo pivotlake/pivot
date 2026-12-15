@@ -81,14 +81,28 @@ impl InputFile {
         !self.row_groups.is_empty() && !self.has_loaded_keys()
     }
 
+    /// Parquet bounds omit NaNs, but the merge includes them in its total
+    /// order. Neither end of a floating-point range can rule out overlap.
+    fn sort_key_statistics(
+        &self,
+        name: &str,
+    ) -> Option<crate::types::metadata::ColumnStatistics<'_>> {
+        let group = &self.row_groups[0].metadata;
+        let (column, field) = group.schema.fields().find(name)?;
+        if field.data_type().is_floating() {
+            return None;
+        }
+        group.column_statistics(column)
+    }
+
     /// Where the next row group starts: the footer's smallest value of
     /// table column `column`.
     ///
     /// Returns `None` if the row group may start anywhere: the footer has
     /// no such value, or does not say the column is free of NULLs. NULLs
     /// sort first, and the footer's smallest value does not count them.
-    fn find_next_row_group_start(&self, column: usize) -> Option<Scalar<ArrayRef>> {
-        let statistics = self.row_groups[0].metadata.column_statistics(column)?;
+    fn find_next_row_group_start(&self, column: &str) -> Option<Scalar<ArrayRef>> {
+        let statistics = self.sort_key_statistics(column)?;
         match statistics.null_count {
             Some(0) => statistics.min(),
             _ => None,
@@ -100,7 +114,7 @@ impl InputFile {
     /// starts after `key`.
     pub(super) fn next_row_group_starts_before(
         &self,
-        column: usize,
+        column: &str,
         key: &Scalar<ArrayRef>,
     ) -> Result<bool, ArrowError> {
         let Some(start) = self.find_next_row_group_start(column) else {
@@ -118,7 +132,7 @@ impl InputFile {
     pub(super) fn starts_before_other_file(
         &self,
         other: &InputFile,
-        column: usize,
+        column: &str,
     ) -> Result<bool, ArrowError> {
         let start = self.find_next_row_group_start(column);
         let other_start = other.find_next_row_group_start(column);
@@ -133,8 +147,8 @@ impl InputFile {
 
     /// Where the next row group ends: the footer's largest value of table
     /// column `column`. `None` if the footer has none.
-    pub(super) fn find_next_row_group_end(&self, column: usize) -> Option<Scalar<ArrayRef>> {
-        let statistics = self.row_groups[0].metadata.column_statistics(column)?;
+    pub(super) fn find_next_row_group_end(&self, column: &str) -> Option<Scalar<ArrayRef>> {
+        let statistics = self.sort_key_statistics(column)?;
         statistics.max()
     }
 
