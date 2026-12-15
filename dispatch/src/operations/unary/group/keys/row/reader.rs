@@ -6,14 +6,14 @@ use crate::cpu_features::multitarget_kernel;
 use ahash::RandomState;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal64Type, Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
-    UInt16Type, UInt32Type, UInt64Type,
+    Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef, PrimitiveArray, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
 
 /// Generates [`ColumnEncoder`] (the encode-side per-column binder) and its
-/// methods from the shared `int_key_types!` list, so its integer arms stay in
+/// methods from the shared `primitive_key_types!` list, so its integer arms stay in
 /// lockstep with the decode side. The `Str` arm is spelled out because it is
 /// genuinely different (a `u32` length prefix, not a fixed-width value); the
 /// `Dec64`/`Dec128` arms because a decimal carries a precision/scale the
@@ -66,6 +66,16 @@ macro_rules! define_column_encoder {
                 // bytes (a const-width copy, see the type doc). A decimal appends its
                 // raw unscaled integer's bytes at its width; every value of a column
                 // shares its scale, so byte equality is value equality.
+                // SQL groups the two zeros together and every NaN together.
+                macro_rules! canonical {
+                    (Float32, $value:expr) => { canonical!(float, $value, f32) };
+                    (Float64, $value:expr) => { canonical!(float, $value, f64) };
+                    (float, $value:expr, $ty:ty) => {{
+                        let value = $value;
+                        if value == 0.0 { 0.0 } else if value.is_nan() { <$ty>::NAN } else { value }
+                    }};
+                    ($integer:ident, $value:expr) => { $value };
+                }
                 macro_rules! le {
                     ($a:expr) => {
                         out.extend_from_slice(&$a.value_unchecked(idx).to_le_bytes())
@@ -73,7 +83,10 @@ macro_rules! define_column_encoder {
                 }
                 unsafe {
                     match self {
-                        $( ColumnEncoder::$variant(a) => le!(a), )+
+                        $( ColumnEncoder::$variant(a) => {
+                            let value = canonical!($dt, a.value_unchecked(idx));
+                            out.extend_from_slice(&value.to_le_bytes());
+                        }, )+
                         ColumnEncoder::Dec64(a) => le!(a),
                         ColumnEncoder::Dec128(a) => le!(a),
                         ColumnEncoder::Str(a) => {
@@ -98,7 +111,7 @@ macro_rules! define_column_encoder {
     };
 }
 
-int_key_types!(define_column_encoder);
+primitive_key_types!(define_column_encoder);
 
 /// Per-worker reusable encode buffers. Cleared and refilled by
 /// [`RowReader::encode_and_hash`] each batch; the capacity persists across

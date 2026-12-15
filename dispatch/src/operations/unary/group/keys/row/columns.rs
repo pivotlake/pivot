@@ -8,8 +8,8 @@ use crate::operations::unary::group::keys::{ArenaKey, KeyColumnBuilder};
 use arrow_array::builder::make_view;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal64Type, Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
-    UInt16Type, UInt32Type, UInt64Type,
+    Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{ArrayRef, StringViewArray};
 use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
@@ -26,7 +26,7 @@ macro_rules! pop_le {
 }
 
 /// Generates [`FieldBuilder`] (the decode-side column builder) and its three
-/// methods from the shared `int_key_types!` list, so its integer arms can't
+/// methods from the shared `primitive_key_types!` list, so its integer arms can't
 /// drift from the encode side. The `Str` arm is spelled out in each method
 /// because it is genuinely different (length handling, zero-copy arena views);
 /// the `Dec64`/`Dec128` arms because they must carry, and stamp back on, the
@@ -187,7 +187,7 @@ macro_rules! define_field_builder {
     };
 }
 
-int_key_types!(define_field_builder);
+primitive_key_types!(define_field_builder);
 
 /// Emits the decoded key columns of a row-key GROUP BY result.
 ///

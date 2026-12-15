@@ -29,7 +29,7 @@ impl Aggregate {
         distinct: &NumericAggregate,
         nullability: &[bool],
     ) -> Result<RecordBatchOperatorSpec, Error> {
-        // Reject a type no extractor can group (a float), naming the column,
+        // Reject a type no extractor can group, naming the column,
         // as `compile_resolved` does for a GROUP BY key.
         let column = distinct.column();
         if !is_groupable_key_type(&column.return_type) {
@@ -171,6 +171,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::float("COUNT(DISTINCT f)", 3)]
     #[case::date("COUNT(DISTINCT d)", 3)]
     #[case::decimal("COUNT(DISTINCT price)", 3)]
     #[case::wide_decimal("COUNT(DISTINCT wide_price)", 3)]
@@ -192,21 +193,6 @@ mod tests {
         );
 
         assert_eq!(rows[0]["n"].as_i64(), Some(expected));
-    }
-
-    #[rstest]
-    fn global_count_distinct_over_float_is_rejected(mut testing_planner: TestingPlanner) {
-        add_events_table(&testing_planner);
-
-        let error = compile_expecting_error(
-            &mut testing_planner,
-            "SELECT COUNT(DISTINCT f) AS n FROM events",
-        );
-
-        assert!(
-            error.contains("\"f\"") && error.contains("Float64"),
-            "{error}"
-        );
     }
 
     #[rstest]
