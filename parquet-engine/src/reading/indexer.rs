@@ -183,7 +183,7 @@ fn build_column_pages(
     col_idx: usize,
     query_row_group_metadata: QueryRowGroupMetadata,
     column: ColumnBuffer,
-    first_row: u32,
+    indexed_pages: &[PageLocation],
     worker_id: usize,
 ) -> Result<Vec<CompressedPage>, ParquetError> {
     let (codec, parts) = match column {
@@ -228,7 +228,7 @@ fn build_column_pages(
         worker_id,
         cursor: PageCursor {
             data_page_idx: 0,
-            row_offset: first_row,
+            row_offset: indexed_pages.first().map_or(0, |page| page.first_row),
         },
     };
     let mut pages = Vec::with_capacity(128);
@@ -248,6 +248,27 @@ fn build_column_pages(
                 *header,
                 PagePayload::Decompressed(data),
             )),
+        }
+    }
+    // The index determines where a partial read starts and stops. A wrong
+    // boundary can shift every value after it or leave the decoder waiting
+    // for a row we never requested. Check even the last page of this read
+    // against the next index entry, which may lie outside the read.
+    if !indexed_pages.is_empty() {
+        let group_rows = builder.query_row_group_metadata.num_rows();
+        for page in pages
+            .iter()
+            .filter(|page| page.header.r#type == PageType::DATA_PAGE)
+        {
+            let expected_end = indexed_pages
+                .get(page.page_idx + 1)
+                .map_or(group_rows, |next| i64::from(next.first_row));
+            let end = i64::from(page.first_row) + i64::from(page.header.data_page_num_values());
+            if end != expected_end || end > group_rows {
+                return Err(ParquetError::General(format!(
+                    "column {col_idx} offset index expects page to end at row {expected_end}, header gives {end}"
+                )));
+            }
         }
     }
     // The range cutter waits for dictionaries because pages can arrive out
@@ -294,17 +315,18 @@ impl<const FIFO: bool> Unary<RowGroupBuffer, CompressedPage> for Indexer<FIFO> {
             .enumerate()
             .map(|(col_idx, column)| {
                 // Without an offset index the reader fetched the whole chunk.
-                let first_row = partial_read
-                    .as_ref()
-                    .and_then(|(leaves, start)| {
-                        PageLocation::containing_row(group.list_pages(leaves[col_idx]), *start)
-                    })
-                    .map_or(0, |page| page.first_row);
+                let indexed_pages = partial_read.as_ref().map_or(&[][..], |(leaves, start)| {
+                    let pages = group.list_pages(leaves[col_idx]);
+                    let first = pages
+                        .partition_point(|page| page.first_row <= *start)
+                        .saturating_sub(1);
+                    &pages[first..]
+                });
                 build_column_pages(
                     col_idx,
                     metadata.clone(),
                     column,
-                    first_row,
+                    indexed_pages,
                     buffer.worker_id,
                 )
             })
