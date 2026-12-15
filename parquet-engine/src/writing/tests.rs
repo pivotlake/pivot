@@ -1237,6 +1237,26 @@ fn equal_values_in_separate_copies_share_a_dictionary_entry() {
     assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
 }
 
+/// Stretches of null and non-null rows read back whether they are longer than
+/// the block their levels are compared in or change inside one.
+#[test]
+fn long_and_short_stretches_of_nulls_read_back() {
+    let values: Vec<Option<i64>> = (0..1_000)
+        .map(|row| (row % 100 < 70 || row % 7 == 0).then_some(row))
+        .collect();
+    let column: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("value", column)])], 100_000);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(values)
+    );
+}
+
 /// A date column that falls out of the dictionary still writes: every step of
 /// the encode path has to know the type, not just the value encoders, and a
 /// small row group is enough to tip a column of few distinct dates out.
