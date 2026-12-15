@@ -134,7 +134,8 @@ pub use operations::channels::{
     Receiver, ReturnToWorkerMpscFactory, RootChannelFactory, SharedWorkQueueChannelFactory,
     SharedWorkQueueReceiver, SharedWorkQueueSender, StealableChannelFactory, WorkerAwareSender,
     WorkerIdOutput, fan_in, mpsc_channel, node_work_queue, return_to_worker_mpsc,
-    shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
+    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
+    to_single_worker_mpsc,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use operations::unary::test_utils;
