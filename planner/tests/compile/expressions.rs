@@ -993,7 +993,10 @@ fn regexp_full_match_non_constant_pattern_returns_error(mut testing_planner: Tes
 
 #[rstest]
 fn unsupported_scalar_function_returns_error(mut testing_planner: TestingPlanner) {
-    let result = testing_planner.plan("SELECT lower(name) FROM example_table");
+    let sql = "SELECT reverse(name) FROM example_table";
+
+    let result = testing_planner.plan(sql);
+
     assert!(matches!(result, Err(PlannerError::PlanConversion(_))));
 }
 

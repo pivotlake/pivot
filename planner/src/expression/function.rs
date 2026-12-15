@@ -69,6 +69,10 @@ pub enum Function {
     Length(Length),
     /// `strlen(string)` — the number of bytes in a string.
     ByteLength(ByteLength),
+    ChangeCase {
+        input: Box<Expression>,
+        uppercase: bool,
+    },
     /// `format_bytes(bytes)` — a byte count rendered in binary units.
     FormatBytes(FormatBytes),
     RegexpReplace(RegexpReplace),
@@ -142,6 +146,7 @@ impl Function {
             }
             Function::Length(l) => visit(&l.input),
             Function::ByteLength(b) => visit(&b.input),
+            Function::ChangeCase { input, .. } => visit(input),
             Function::FormatBytes(b) => visit(&b.input),
             Function::RegexpReplace(r) => visit(&r.input),
             Function::RegexpExtract(r) => visit(&r.input),
@@ -195,6 +200,7 @@ impl Function {
             }
             Function::Length(l) => visit(&mut l.input),
             Function::ByteLength(b) => visit(&mut b.input),
+            Function::ChangeCase { input, .. } => visit(input),
             Function::FormatBytes(b) => visit(&mut b.input),
             Function::RegexpReplace(r) => visit(&mut r.input),
             Function::RegexpExtract(r) => visit(&mut r.input),
@@ -234,6 +240,9 @@ impl Display for Function {
             Function::Suffix(s) => write!(f, "{s}"),
             Function::Like(l) => write!(f, "{l}"),
             Function::Arithmetic(a) => write!(f, "{a}"),
+            Function::ChangeCase { input, uppercase } => {
+                write!(f, "{}({input})", if *uppercase { "upper" } else { "lower" })
+            }
             Function::Length(l) => write!(f, "{l}"),
             Function::ByteLength(b) => write!(f, "{b}"),
             Function::FormatBytes(b) => write!(f, "{b}"),
@@ -300,6 +309,7 @@ impl Function {
             Function::Arithmetic(a) => a.return_type.clone(),
             Function::Length(l) => l.return_type.clone(),
             Function::ByteLength(b) => b.return_type.clone(),
+            Function::ChangeCase { .. } => Type::Utf8,
             Function::DatePart(d) => d.return_type.clone(),
             // The regex replacers and extractor, substring and concatenation rewrite
             // strings, and a formatted byte count is one.
@@ -346,6 +356,48 @@ impl Function {
             Function::Arithmetic(a) => a.compile(),
             Function::Length(l) => l.compile(),
             Function::ByteLength(b) => b.compile(),
+            Function::ChangeCase { input, uppercase } => {
+                use arrow_array::cast::AsArray;
+                let uppercase = *uppercase;
+                let builder = input.compile()?;
+                Ok(Box::new(move || {
+                    let mut evaluate = builder();
+                    let mut converted = String::new();
+                    Box::new(move |batch: &RecordBatch| {
+                        let values = evaluate(batch).into_array(batch.num_rows());
+                        let mut result = arrow_array::builder::StringViewBuilder::with_capacity(
+                            batch.num_rows(),
+                        );
+                        for value in values.as_string_view().iter() {
+                            let Some(value) = value else {
+                                result.append_null();
+                                continue;
+                            };
+                            converted.clear();
+                            // DuckDB folds constants one codepoint at a time, including ß and İ.
+                            converted.extend(value.chars().map(|character| {
+                                if character.is_ascii() {
+                                    if uppercase {
+                                        character.to_ascii_uppercase()
+                                    } else {
+                                        character.to_ascii_lowercase()
+                                    }
+                                } else {
+                                    char::from_u32(
+                                        duckdb_planner::duckdb_bridge::ffi::convert_case(
+                                            character as u32,
+                                            uppercase,
+                                        ),
+                                    )
+                                    .unwrap()
+                                }
+                            }));
+                            result.append_value(&converted);
+                        }
+                        ExprResult::Array(Arc::new(result.finish()))
+                    }) as crate::compile::ExprEvalFn
+                }))
+            }
             Function::FormatBytes(b) => b.compile(),
             Function::RegexpReplace(r) => r.compile(),
             Function::RegexpExtract(r) => r.compile(),
@@ -394,5 +446,45 @@ mod tests {
 
         assert_eq!(rows.len(), 1);
         assert!(only_column(&rows[0]).as_i64().unwrap() >= 0);
+    }
+}
+
+#[cfg(test)]
+mod case_conversion_tests {
+    use crate::test_support::*;
+    use crate::types::Type;
+    use arrow_array::StringViewArray;
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[rstest]
+    fn unicode_case_conversion(mut testing_planner: TestingPlanner) {
+        testing_planner.add_table(
+            "words",
+            &[(
+                "word",
+                Type::Utf8,
+                Arc::new(StringViewArray::from(vec![Some("Été"), None])),
+            )],
+        );
+
+        let rows = run(
+            &mut testing_planner,
+            "SELECT upper(word) AS u, lower(word) AS l FROM words ORDER BY word NULLS LAST",
+        );
+
+        assert_eq!(rows[0]["u"], "ÉTÉ");
+        assert_eq!(rows[0]["l"], "été");
+        assert!(rows[1]["u"].is_null() && rows[1]["l"].is_null());
+    }
+
+    #[rstest]
+    fn runtime_case_matches_folded_literals(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT upper(word) = upper('straße') AS u, lower(other) = lower('İΟΣ') AS l
+                   FROM (VALUES ('straße', 'İΟΣ')) words(word, other)";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"u":true, "l":true})]);
     }
 }
