@@ -2,11 +2,10 @@
 //! Each job owns only its leaf's fragments, all in the same source order.
 
 use super::column_coordinator::ColumnJob;
-use crate::writing::encoder::{FragmentPosition, order_fragment_rows};
+use crate::writing::encoder::{FragmentOrder, order_fragment_rows};
 use crate::writing::error::WriteError;
 use crate::writing::leaves::{Leaf, count_leaves, to_parquet_leaves};
 use dispatch::{OperatorIO, Sender, Unary, UnaryResult};
-use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct LeafSplitter;
@@ -16,8 +15,8 @@ pub(super) struct LeafJob {
     pub row_group_index: usize,
     /// Top-level column in the output schema.
     pub column_index: usize,
-    /// Fragment row taken by each output row, the same for every leaf of the column.
-    pub row_positions: Arc<[FragmentPosition]>,
+    /// The fragment rows that the output rows take, the same for every leaf of the column.
+    pub row_order: FragmentOrder,
     /// This primitive leaf's values and definition levels, one per source fragment.
     pub fragments: Vec<Leaf>,
     /// Position of the leaf within the top-level column in schema order.
@@ -49,7 +48,7 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
         }
 
         let rows_by_fragment: Vec<usize> = fragments.iter().map(|values| values.len()).collect();
-        let row_positions = order_fragment_rows(
+        let row_order = order_fragment_rows(
             &rows_by_fragment,
             &plan.first_fragment_by_source,
             &plan.source_index_by_output_row,
@@ -75,7 +74,7 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
             output.send(LeafJob {
                 row_group_index: plan.row_group_index,
                 column_index: plan.column_index,
-                row_positions: row_positions.clone(),
+                row_order: row_order.clone(),
                 fragments,
                 leaf_index,
                 leaf_count,

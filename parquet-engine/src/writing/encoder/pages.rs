@@ -69,11 +69,17 @@ fn page_ranges_of_size(
         .collect::<WriteResult<Vec<_>>>()?;
     let target_bits = target * 8;
 
+    let mut positions = leaf
+        .values
+        .stretches_from(0)
+        .flat_map(|(fragment, offsets)| offsets.map(move |offset| (fragment, offset)));
     let mut ranges = Vec::new();
     let (mut row_start, mut value_start, mut value, mut page_bits) = (0, 0, 0, 0usize);
     for row in 0..rows {
         if leaf.is_present(row) {
-            let (fragment, offset) = leaf.values.position(value);
+            let (fragment, offset) = positions
+                .next()
+                .expect("every present row has a stored value");
             page_bits += sizes[fragment].bits_at(offset);
             value += 1;
         }

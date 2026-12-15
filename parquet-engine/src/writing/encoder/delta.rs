@@ -95,9 +95,10 @@ pub(super) fn encode_data_page(
         _ => {
             macro_rules! encode {
                 ($array:ty) => {{
-                    let value = values.typed::<$array>()?;
                     encode_length_byte_array(
-                        range.values.map(|index| value(index).as_ref()),
+                        values
+                            .typed::<$array>(range.values)?
+                            .map(|value| value.as_ref()),
                         &mut encoded,
                     );
                 }};
@@ -142,8 +143,12 @@ fn integers(
 ) -> WriteResult<Cow<'_, [i64]>> {
     macro_rules! widened {
         ($array:ty) => {{
-            let value = values.typed::<$array>()?;
-            Cow::Owned(range.map(|index| value(index) as i64).collect())
+            Cow::Owned(
+                values
+                    .typed::<$array>(range)?
+                    .map(|value| value as i64)
+                    .collect(),
+            )
         }};
     }
     macro_rules! native {

@@ -1,5 +1,8 @@
-//! Random access to the present values of a leaf. A regular write reads a
-//! single array. Compaction keeps the original arrays and indexes into them.
+//! Access to the present values of a leaf from any one of them on. A regular
+//! write reads a single array. Compaction keeps the original arrays and walks
+//! them in output order.
+
+use std::ops::Range;
 
 use arrow_array::{Array, ArrayAccessor, ArrayRef};
 use arrow_schema::DataType;
@@ -9,18 +12,24 @@ use super::super::error::{WriteError, WriteResult};
 pub(in crate::writing) trait ColumnValues {
     fn fragments(&self) -> &[ArrayRef];
     fn value_count(&self) -> usize;
-    /// Fragment number and offset within that fragment, excluding nulls.
-    fn position(&self, index: usize) -> (usize, usize);
-    /// How many values from `index` on sit one after another in one
-    /// fragment, the value at `index` included.
-    fn count_consecutive_values(&self, index: usize) -> usize;
+    /// The values from `first_value` on, in order, as stretches that sit
+    /// one after another in one fragment: the fragment number and the
+    /// offsets within that fragment, excluding nulls.
+    fn stretches_from(
+        &self,
+        first_value: usize,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + Clone + '_;
 
     fn value_type(&self) -> &DataType {
         self.fragments()[0].data_type()
     }
 
-    /// Downcast once per fragment, outside the loop that writes page values.
-    fn typed<'a, A>(&'a self) -> WriteResult<impl Fn(usize) -> <&'a A as ArrayAccessor>::Item + 'a>
+    /// The values `values` of the leaf, in order. Downcasts once per
+    /// fragment, outside the loop that writes page values.
+    fn typed<'a, A>(
+        &'a self,
+        values: Range<usize>,
+    ) -> WriteResult<impl Iterator<Item = <&'a A as ArrayAccessor>::Item> + Clone + 'a>
     where
         A: Array + 'static,
         &'a A: ArrayAccessor,
@@ -37,10 +46,14 @@ pub(in crate::writing) trait ColumnValues {
                     })
             })
             .collect::<WriteResult<Vec<_>>>()?;
-        Ok(move |index| {
-            let (fragment, offset) = self.position(index);
-            ArrayAccessor::value(&arrays[fragment], offset)
-        })
+        let count = values.len();
+        Ok(self
+            .stretches_from(values.start)
+            .flat_map(move |(fragment, offsets)| {
+                let array = arrays[fragment];
+                offsets.map(move |offset| ArrayAccessor::value(&array, offset))
+            })
+            .take(count))
     }
 }
 
@@ -53,11 +66,10 @@ impl ColumnValues for ArrayRef {
         self.len()
     }
 
-    fn position(&self, index: usize) -> (usize, usize) {
-        (0, index)
-    }
-
-    fn count_consecutive_values(&self, index: usize) -> usize {
-        self.len() - index
+    fn stretches_from(
+        &self,
+        first_value: usize,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + Clone + '_ {
+        std::iter::once((0, first_value..self.len()))
     }
 }

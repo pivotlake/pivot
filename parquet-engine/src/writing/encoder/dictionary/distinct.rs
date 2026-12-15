@@ -233,7 +233,9 @@ pub(super) fn collect_distinct_values(
     else {
         return Ok(None);
     };
-    let (first_fragment, _) = values.position(0);
+    let Some((first_fragment, _)) = values.stretches_from(0).next() else {
+        return Ok(None);
+    };
     let fixed_plain_width = fixed_plain_width(&fragments[first_fragment])?;
 
     let mut position_of_value: HashMap<&[u8], u32> = HashMap::default();
@@ -253,64 +255,60 @@ pub(super) fn collect_distinct_values(
     // those at a time, and each stretch a run of equal values at a time.
     let mut run_by_fragment = vec![Run::default(); fragments.len()];
     let mut recent_positions = RecentPositions::new();
-    let mut next_value = 0;
-    let mut stretch_end = 0;
-    let (mut fragment, mut offset) = (0, 0);
-    while next_value < values.value_count() {
-        if next_value == stretch_end {
-            (fragment, offset) = values.position(next_value);
-            stretch_end = next_value + values.count_consecutive_values(next_value);
-        }
-        let run = &mut run_by_fragment[fragment];
-        if offset < run.end as usize {
-            let count = (run.end as usize - offset).min(stretch_end - next_value);
-            match index_runs.last_mut() {
-                Some(last) if last.index == run.position => last.count += count as u32,
-                _ => index_runs.push(IndexRun {
-                    index: run.position,
-                    count: count as u32,
-                }),
-            }
-            next_value += count;
-            offset += count;
-            continue;
-        }
-        let key = readers[fragment].key_at(fragment, offset);
-        let position = match key.and_then(|key| recent_positions.find(&key)) {
-            Some(position) => position,
-            None => {
-                let value = readers[fragment].value_at(offset);
-                let position = match previous {
-                    Some((previous_value, previous_position)) if previous_value == value => {
-                        previous_position
-                    }
-                    _ => {
-                        let next_position = first_rows.len() as u32;
-                        let position = *position_of_value.entry(value).or_insert(next_position);
-                        if position == next_position {
-                            first_rows.push((fragment, offset));
-                            plain_bytes +=
-                                fixed_plain_width.unwrap_or(size_of::<u32>() + value.len());
-                            if first_rows.len() >= distinct_limit
-                                || plain_bytes >= DICTIONARY_PAGE_SIZE_LIMIT
-                            {
-                                return Ok(None);
-                            }
-                        }
-                        previous = Some((value, position));
-                        position
-                    }
-                };
-                if let Some(key) = key {
-                    recent_positions.insert(key, position);
+    for (fragment, offsets) in values.stretches_from(0) {
+        let mut offset = offsets.start;
+        while offset < offsets.end {
+            let run = &mut run_by_fragment[fragment];
+            if offset < run.end as usize {
+                let end = offsets.end.min(run.end as usize);
+                let count = (end - offset) as u32;
+                match index_runs.last_mut() {
+                    Some(last) if last.index == run.position => last.count += count,
+                    _ => index_runs.push(IndexRun {
+                        index: run.position,
+                        count,
+                    }),
                 }
-                position
+                offset = end;
+                continue;
             }
-        };
-        *run = Run {
-            end: readers[fragment].find_run_end(offset) as u32,
-            position,
-        };
+            let key = readers[fragment].key_at(fragment, offset);
+            let position = match key.and_then(|key| recent_positions.find(&key)) {
+                Some(position) => position,
+                None => {
+                    let value = readers[fragment].value_at(offset);
+                    let position = match previous {
+                        Some((previous_value, previous_position)) if previous_value == value => {
+                            previous_position
+                        }
+                        _ => {
+                            let next_position = first_rows.len() as u32;
+                            let position = *position_of_value.entry(value).or_insert(next_position);
+                            if position == next_position {
+                                first_rows.push((fragment, offset));
+                                plain_bytes +=
+                                    fixed_plain_width.unwrap_or(size_of::<u32>() + value.len());
+                                if first_rows.len() >= distinct_limit
+                                    || plain_bytes >= DICTIONARY_PAGE_SIZE_LIMIT
+                                {
+                                    return Ok(None);
+                                }
+                            }
+                            previous = Some((value, position));
+                            position
+                        }
+                    };
+                    if let Some(key) = key {
+                        recent_positions.insert(key, position);
+                    }
+                    position
+                }
+            };
+            *run = Run {
+                end: readers[fragment].find_run_end(offset) as u32,
+                position,
+            };
+        }
     }
     // Only the distinct values need a contiguous array. All other rows
     // are already represented by their dictionary indices.
