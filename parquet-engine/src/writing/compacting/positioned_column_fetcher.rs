@@ -24,6 +24,7 @@ use crate::reading::record_batch_metadata::{
     global_row_group, global_row_group_column, row_index, row_position_column,
 };
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+use crate::writing::encoder::SourceRun;
 use crate::{ParquetTable, op_err};
 
 /// Output row groups whose non-key columns are requested together, once the
@@ -47,14 +48,16 @@ pub(super) struct FetchOrder {
     pub(super) first_output_group: usize,
 }
 
-/// For sources [(2, 10..12), (7, 4..5)], the indices [0, 1, 0] select
-/// row 10 from group 2, row 4 from group 7, then row 11 from group 2.
-/// Each source advances in order, so we need no per-row offsets.
+/// For sources [(2, 10..12), (7, 4..5)], one row of source 0, one of source
+/// 1 and one of source 0 select row 10 from group 2, row 4 from group 7,
+/// then row 11 from group 2. Each source advances in order, so we need no
+/// per-row offsets.
 pub(super) struct OutputRowGroupOrder {
     /// Global input row group and the rows it contributes to this output group.
     pub source_ranges: Vec<(u32, Range<u32>)>,
-    /// Index into source_ranges for each output row. Empty when fragments are already in output order.
-    pub source_index_by_output_row: Arc<Vec<u32>>,
+    /// The output rows as runs of rows from one source, each an index into
+    /// source_ranges. Empty when fragments are already in output order.
+    pub source_runs: Arc<Vec<SourceRun>>,
 }
 
 pub(super) type FetchOrderQueue = ArrayQueue<Arc<FetchOrder>>;
@@ -79,8 +82,9 @@ pub(super) struct PositionedColumnFetcher {
     current_output_groups: Vec<OutputRowGroupOrder>,
     /// Input row groups and their ranges for the unfinished output group.
     current_source_ranges: Vec<(u32, Range<u32>)>,
-    /// Index into current_source_ranges for each output row when sources interleave.
-    current_source_indices: Vec<u32>,
+    /// The rows of the unfinished output group as runs of one source, each
+    /// an index into current_source_ranges, when sources interleave.
+    current_source_runs: Vec<SourceRun>,
     /// Indexed by global input row group. Only sources in the current group have an index.
     source_index_by_input_group: Vec<Option<usize>>,
     /// Input ranges with columns still to request, oldest first.
@@ -112,7 +116,7 @@ impl PositionedColumnFetcher {
             next_output_row: 0,
             current_output_groups: Vec::new(),
             current_source_ranges: Vec::new(),
-            current_source_indices: Vec::new(),
+            current_source_runs: Vec::new(),
             source_index_by_input_group: vec![None; input_group_count],
             fetches_to_request: VecDeque::new(),
             next_non_key_column: 0,
@@ -213,17 +217,20 @@ impl PositionedColumnFetcher {
 
             // Until a second source appears, all rows come from source zero.
             if self.current_source_ranges.len() > 1 {
-                if self.current_source_indices.is_empty() {
-                    self.current_source_indices
-                        .reserve_exact(self.output_row_group_rows);
-                    self.current_source_indices
-                        .resize(self.current_source_ranges[0].1.len(), 0);
+                if self.current_source_runs.is_empty() {
+                    self.current_source_runs.push(SourceRun {
+                        source: 0,
+                        rows: self.current_source_ranges[0].1.len() as u32,
+                    });
                 }
-                let run_length = run_end - run_start;
-                self.current_source_indices.resize(
-                    self.current_source_indices.len() + run_length,
-                    source_index as u32,
-                );
+                let run_length = (run_end - run_start) as u32;
+                match self.current_source_runs.last_mut() {
+                    Some(last) if last.source == source_index as u32 => last.rows += run_length,
+                    _ => self.current_source_runs.push(SourceRun {
+                        source: source_index as u32,
+                        rows: run_length,
+                    }),
+                }
             }
             run_start = run_end;
         }
@@ -239,7 +246,7 @@ impl PositionedColumnFetcher {
         }
         self.current_output_groups.push(OutputRowGroupOrder {
             source_ranges: std::mem::take(&mut self.current_source_ranges),
-            source_index_by_output_row: Arc::new(std::mem::take(&mut self.current_source_indices)),
+            source_runs: Arc::new(std::mem::take(&mut self.current_source_runs)),
         });
     }
 

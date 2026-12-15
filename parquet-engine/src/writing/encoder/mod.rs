@@ -22,7 +22,7 @@ mod values;
 use crate::thrift::general::CompressionCodec;
 use crate::types::table::scalar_lt;
 use arrow_array::{ArrayRef, Scalar};
-pub(super) use ordered::{FragmentOrder, MergedValues, merge_leaf, order_fragment_rows};
+pub(super) use ordered::{FragmentOrder, MergedValues, SourceRun, merge_leaf, order_fragment_rows};
 use pages::PageRange;
 pub(super) use values::ColumnValues;
 

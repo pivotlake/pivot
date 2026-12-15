@@ -80,17 +80,24 @@ impl ColumnValues for MergedValues {
     }
 }
 
+/// Output rows that follow one another and come from one source.
+#[derive(Clone, Copy)]
+pub(in crate::writing) struct SourceRun {
+    pub(in crate::writing) source: u32,
+    pub(in crate::writing) rows: u32,
+}
+
 /// Find the fragment rows that the output rows of a column take. Every leaf
 /// of the column has the same fragments with the same rows, so all of them
 /// share the result.
 ///
 /// Each source advances through its fragments independently, starting at
-/// `first_fragment_by_source`. An empty `source_index_by_output_row` means a
-/// single source whose fragments are already in output order.
+/// `first_fragment_by_source`. No `source_runs` means a single source whose
+/// fragments are already in output order.
 pub(in crate::writing) fn order_fragment_rows(
     rows_by_fragment: &[usize],
     first_fragment_by_source: &[usize],
-    source_index_by_output_row: &[u32],
+    source_runs: &[SourceRun],
 ) -> FragmentOrder {
     // The next row of each source: its fragment and the row within it.
     let mut cursors: Vec<(usize, usize)> = first_fragment_by_source
@@ -119,11 +126,11 @@ pub(in crate::writing) fn order_fragment_rows(
             count -= taken;
         }
     };
-    match source_index_by_output_row {
+    match source_runs {
         [] => take_rows(0, rows),
-        sources => {
-            for rows_of_one_source in sources.chunk_by(|source, next| source == next) {
-                take_rows(rows_of_one_source[0] as usize, rows_of_one_source.len());
+        runs => {
+            for run in runs {
+                take_rows(run.source as usize, run.rows as usize);
             }
         }
     }

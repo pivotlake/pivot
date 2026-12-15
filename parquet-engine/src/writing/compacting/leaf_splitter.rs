@@ -51,7 +51,7 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
         let row_order = order_fragment_rows(
             &rows_by_fragment,
             &plan.first_fragment_by_source,
-            &plan.source_index_by_output_row,
+            &plan.source_runs,
         );
 
         // Every fragment has the same leaf paths after schema alignment.

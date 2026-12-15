@@ -9,6 +9,7 @@ use std::sync::Arc;
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
 use crate::op_err;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
+use crate::writing::encoder::SourceRun;
 use crate::writing::shredding::FileShredding;
 use arrow_array::{ArrayRef, RecordBatch, cast::AsArray, types::UInt32Type};
 
@@ -29,8 +30,9 @@ pub(super) struct ColumnPlan {
     pub column_index: usize,
     /// Index into fragments for each source in the output group's source_ranges.
     pub first_fragment_by_source: Vec<usize>,
-    /// Source of each output row. Empty for sort keys and other single-source groups.
-    pub source_index_by_output_row: Arc<Vec<u32>>,
+    /// The output rows as runs of one source. Empty for sort keys and other
+    /// single-source groups.
+    pub source_runs: Arc<Vec<SourceRun>>,
 }
 
 pub(super) struct ColumnCoordinator {
@@ -160,7 +162,7 @@ impl ColumnCoordinator {
                     row_group_index,
                     column_index,
                     first_fragment_by_source: vec![0],
-                    source_index_by_output_row: Arc::default(),
+                    source_runs: Arc::default(),
                 },
             })?;
         }
@@ -261,7 +263,7 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
                         row_group_index: fetch.order.first_output_group + group_index,
                         column_index,
                         first_fragment_by_source,
-                        source_index_by_output_row: group.source_index_by_output_row.clone(),
+                        source_runs: group.source_runs.clone(),
                     },
                 })?;
             }
