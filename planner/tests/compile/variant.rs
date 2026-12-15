@@ -880,3 +880,32 @@ fn struct_with_a_variant_field_is_rejected_when_planning(mut testing_planner: Te
         "{error}"
     );
 }
+
+#[rstest]
+fn coalesce_combines_shredded_and_unshredded_variants(mut testing_planner: TestingPlanner) {
+    let json: ArrayRef = Arc::new(StringArray::from(vec![Some(r#"{"v":1}"#), None]));
+    let schema = ShreddedSchemaBuilder::new()
+        .with_path("v", &DataType::Int64)
+        .unwrap()
+        .build();
+    let first = shred_variant(&json_to_variant(&json).unwrap(), &schema)
+        .unwrap()
+        .into_inner();
+    let fallback: ArrayRef = Arc::new(StringArray::from(vec![r#"{"v":2}"#, r#"{"v":3}"#]));
+    let second = json_to_variant(&fallback).unwrap().into_inner();
+    testing_planner.add_table(
+        "docs",
+        &[
+            ("d1", Type::Variant, Arc::new(first)),
+            ("d2", Type::Variant, Arc::new(second)),
+        ],
+    );
+
+    let rows = run(
+        &mut testing_planner,
+        "SELECT coalesce(d1,d2) AS merged FROM docs ORDER BY d1 IS NULL",
+    );
+
+    assert_eq!(rows[0]["merged"], r#"{"v":1}"#);
+    assert_eq!(rows[1]["merged"], r#"{"v":3}"#);
+}

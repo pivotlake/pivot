@@ -47,6 +47,14 @@ impl Expression {
             DuckExpression::AggregateFunc(a) => {
                 Expression::AggregateFunc(AggregateFunc::from_handle(a)?)
             }
+            DuckExpression::Coalesce(call) => Expression::Function(Function::Coalesce {
+                arguments: call
+                    .children()?
+                    .into_iter()
+                    .map(Expression::from_handle)
+                    .collect::<Result<_, _>>()?,
+                return_type: type_from_logical(e.return_type()?)?,
+            }),
             DuckExpression::Function(f) => Expression::Function(Function::from_handle(f)?),
             // `NOT IN` is the same operator negated; SQL's three-valued NOT
             // rides the [`Not`] wrapper.
