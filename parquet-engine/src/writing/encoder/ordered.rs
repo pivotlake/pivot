@@ -1,5 +1,8 @@
-//! Translate the merge order once per leaf. Page jobs can then start at any
+//! Translate the merge order once per column. Page jobs can then start at any
 //! value without replaying earlier rows or copying strings into a new array.
+use std::ops::Range;
+use std::sync::Arc;
+
 use super::super::leaves::Leaf;
 use super::ColumnValues;
 use arrow_array::ArrayRef;
@@ -7,14 +10,58 @@ use arrow_array::ArrayRef;
 pub(in crate::writing) struct MergedValues {
     /// Original fragments, grouped by source in input row order.
     fragments: Vec<ArrayRef>,
-    /// One location per present output value. Nulls only consume a definition level.
-    positions: Vec<ValuePosition>,
+    /// Where each present output value is. Nulls only consume a definition level.
+    order: FragmentOrder,
 }
 
-struct ValuePosition {
+/// The order in which the output takes the rows of a column's fragments, or
+/// the stored values of a leaf's fragments. The output takes many in a row
+/// from one fragment before it turns to another, so the order is kept as
+/// those runs and not as one entry per row.
+#[derive(Clone, Default)]
+pub(in crate::writing) struct FragmentOrder {
+    runs: Arc<[FragmentRun]>,
+    /// Rows or values in all runs together.
+    len: usize,
+}
+
+/// Rows or stored values of one fragment that follow one another in the
+/// output. A run ends where the next one starts.
+#[derive(Clone, Copy)]
+struct FragmentRun {
     fragment: u32,
-    /// Index in the fragment's dense array of present values.
+    /// Index of the run's first entry within the fragment: among its rows,
+    /// or among its present values.
     offset: u32,
+    /// How many rows or values the output holds before this run.
+    output_start: u32,
+}
+
+impl FragmentOrder {
+    /// The entries from output position `first` on: a fragment number and
+    /// the offsets taken from it, one item per run.
+    fn runs_from(&self, first: usize) -> impl Iterator<Item = (usize, Range<usize>)> + Clone + '_ {
+        let run_of_first = self
+            .runs
+            .partition_point(|run| run.output_start as usize <= first)
+            .saturating_sub(1);
+        self.runs[run_of_first..]
+            .iter()
+            .zip(run_of_first + 1..)
+            .map(move |(run, next_run)| {
+                let output_start = run.output_start as usize;
+                let output_end = self
+                    .runs
+                    .get(next_run)
+                    .map_or(self.len, |next| next.output_start as usize);
+                let skipped = first.saturating_sub(output_start);
+                let offset = run.offset as usize;
+                (
+                    run.fragment as usize,
+                    offset + skipped..offset + (output_end - output_start),
+                )
+            })
+    }
 }
 
 impl ColumnValues for MergedValues {
@@ -22,73 +69,152 @@ impl ColumnValues for MergedValues {
         &self.fragments
     }
     fn value_count(&self) -> usize {
-        self.positions.len()
+        self.order.len
     }
-    fn position(&self, index: usize) -> (usize, usize) {
-        let position = &self.positions[index];
-        (position.fragment as usize, position.offset as usize)
+    fn stretches_from(
+        &self,
+        first_value: usize,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + Clone + '_ {
+        self.order.runs_from(first_value)
     }
 }
 
-/// Each source advances through its fragments independently. An absent row
-/// advances the row cursor but consumes no stored value.
-struct Cursor {
-    fragment: usize,
-    row: usize,
-    value: usize,
+/// Output rows that follow one another and come from one source.
+#[derive(Clone, Copy)]
+pub(in crate::writing) struct SourceRun {
+    /// Index into the output group's source ranges.
+    pub(in crate::writing) source: u32,
+    /// Consecutive rows taken from this source.
+    pub(in crate::writing) rows: u32,
 }
 
+/// Find the fragment rows that the output rows of a column take. Every leaf
+/// of the column has the same fragments with the same rows, so all of them
+/// share the result.
+///
+/// Each source advances through its fragments independently, starting at
+/// `first_fragment_by_source`. No `source_runs` means a single source whose
+/// fragments are already in output order.
+pub(in crate::writing) fn order_fragment_rows(
+    rows_by_fragment: &[usize],
+    first_fragment_by_source: &[usize],
+    source_runs: &[SourceRun],
+) -> FragmentOrder {
+    // The next row of each source: its fragment and the row within it.
+    let mut cursors: Vec<(usize, usize)> = first_fragment_by_source
+        .iter()
+        .map(|&fragment| (fragment, 0))
+        .collect();
+    let rows: usize = rows_by_fragment.iter().sum();
+    let mut runs = Vec::new();
+    let mut output_rows = 0;
+    let mut take_rows = |source: usize, mut count: usize| {
+        let (fragment, offset) = &mut cursors[source];
+        while count > 0 {
+            if *offset == rows_by_fragment[*fragment] {
+                *fragment += 1;
+                *offset = 0;
+                continue;
+            }
+            let taken = count.min(rows_by_fragment[*fragment] - *offset);
+            runs.push(FragmentRun {
+                fragment: *fragment as u32,
+                offset: *offset as u32,
+                output_start: output_rows as u32,
+            });
+            *offset += taken;
+            output_rows += taken;
+            count -= taken;
+        }
+    };
+    match source_runs {
+        [] => take_rows(0, rows),
+        runs => {
+            for run in runs {
+                take_rows(run.source as usize, run.rows as usize);
+            }
+        }
+    }
+    FragmentOrder {
+        runs: runs.into(),
+        len: rows,
+    }
+}
+
+/// Put one leaf's fragments in output order. `row_order` is where the
+/// output takes each row from, as [`order_fragment_rows`] found it.
 pub(in crate::writing) fn merge_leaf(
     fragments: Vec<Leaf>,
-    first_fragment_by_source: &[usize],
-    source_index_by_output_row: &[u32],
+    row_order: &FragmentOrder,
 ) -> Leaf<MergedValues> {
-    let mut cursors: Vec<_> = first_fragment_by_source
-        .iter()
-        .map(|&fragment| Cursor {
-            fragment,
-            row: 0,
-            value: 0,
-        })
-        .collect();
-
     let first = &fragments[0];
-    let rows = fragments.iter().map(Leaf::rows).sum();
-    let mut levels = first.def_levels.as_ref().map(|_| Vec::with_capacity(rows));
-    let mut positions = Vec::with_capacity(fragments.iter().map(|leaf| leaf.values.len()).sum());
-    for row in 0..rows {
-        // Sort columns arrive in output order and have only one source.
-        let source = if source_index_by_output_row.is_empty() {
-            0
-        } else {
-            source_index_by_output_row[row] as usize
-        };
-        let cursor = &mut cursors[source];
-        let leaf = &fragments[cursor.fragment];
-        if let (Some(out), Some(input)) = (&mut levels, &leaf.def_levels) {
-            out.push(input[cursor.row]);
+    let path = first.path.clone();
+    let max_def_level = first.max_def_level;
+    let rows = row_order.len;
+
+    let levels_by_fragment: Option<Vec<&[i16]>> = fragments
+        .iter()
+        .map(|leaf| leaf.def_levels.as_deref())
+        .collect();
+    let (order, def_levels) = match levels_by_fragment {
+        // Nothing on the path is nullable, so every row holds a value and
+        // the values are placed exactly as the rows are.
+        None => (row_order.clone(), None),
+        Some(levels_by_fragment) => {
+            let first_level = levels_by_fragment[0][0];
+            let has_one_level = levels_by_fragment
+                .iter()
+                .all(|levels| levels.iter().all(|&level| level == first_level));
+            if has_one_level {
+                // Either every row holds a value or none does.
+                let order = if first_level == max_def_level {
+                    row_order.clone()
+                } else {
+                    FragmentOrder::default()
+                };
+                let levels = std::iter::repeat_n(first_level, rows).collect();
+                (order, Some(levels))
+            } else {
+                // An absent row takes a definition level but no stored value,
+                // so the values of a run of rows start at the count of
+                // present rows the fragment has before it, and are as many
+                // as the run has present rows.
+                let mut next_value_by_fragment = vec![0u32; fragments.len()];
+                let mut levels = Vec::with_capacity(rows);
+                let mut runs = Vec::new();
+                let mut values = 0;
+                for (fragment, fragment_rows) in row_order.runs_from(0) {
+                    let run_levels = &levels_by_fragment[fragment][fragment_rows];
+                    levels.extend_from_slice(run_levels);
+                    let present = run_levels
+                        .iter()
+                        .filter(|&&level| level == max_def_level)
+                        .count();
+                    if present > 0 {
+                        runs.push(FragmentRun {
+                            fragment: fragment as u32,
+                            offset: next_value_by_fragment[fragment],
+                            output_start: values as u32,
+                        });
+                        next_value_by_fragment[fragment] += present as u32;
+                        values += present;
+                    }
+                }
+                let order = FragmentOrder {
+                    runs: runs.into(),
+                    len: values,
+                };
+                (order, Some(levels.into()))
+            }
         }
-        if leaf.is_present(cursor.row) {
-            positions.push(ValuePosition {
-                fragment: cursor.fragment as u32,
-                offset: cursor.value as u32,
-            });
-            cursor.value += 1;
-        }
-        cursor.row += 1;
-        if cursor.row == leaf.rows() {
-            cursor.fragment += 1;
-            cursor.row = 0;
-            cursor.value = 0;
-        }
-    }
+    };
     Leaf {
-        path: first.path.clone(),
-        max_def_level: first.max_def_level,
+        path,
+        max_def_level,
         values: MergedValues {
             fragments: fragments.into_iter().map(|leaf| leaf.values).collect(),
-            positions,
+            order,
         },
-        def_levels: levels.map(Into::into),
+        def_levels,
     }
 }
