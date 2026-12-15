@@ -36,7 +36,7 @@ mod stealable;
 pub use node_work_queue::{NodeIdOutput, NodeWorkQueueChannelFactory, node_work_queue};
 pub use shared_work_queue::{
     SharedWorkQueueChannelFactory, SharedWorkQueueReceiver, SharedWorkQueueSender,
-    shared_work_queue,
+    shared_work_queue, shared_work_queue_waking_io_waiters,
 };
 pub use stealable::{StealableChannelFactory, stealable, stealable_fifo};
 
