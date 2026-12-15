@@ -23,6 +23,7 @@ use crate::thrift::general::CompressionCodec;
 use crate::types::table::scalar_lt;
 use arrow_array::{ArrayRef, Scalar};
 pub(super) use ordered::{FragmentOrder, MergedValues, SourceRun, merge_leaf, order_fragment_rows};
+pub(super) use pages::PageAssembler;
 use pages::PageRange;
 pub(super) use values::ColumnValues;
 
@@ -50,6 +51,7 @@ pub(super) fn factories(worker_count: usize) -> Vec<LeafEncoderFactory> {
 pub(super) struct LeafEncoder {
     /// Initialized on first use so an inactive encoder holds no ring buffer.
     allocator: Option<SlabAllocator>,
+    page_assembler: Option<PageAssembler>,
 }
 
 impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
@@ -69,7 +71,8 @@ impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
             def_levels: job.def_levels.map(Arc::from),
             max_def_level: job.max_def_level,
         };
-        let encoded = encode_leaf(leaf, allocator)?;
+        let page_assembler = self.page_assembler.get_or_insert_with(PageAssembler::new);
+        let encoded = encode_leaf(leaf, page_assembler)?;
         sender.send(EncodedLeafChunk {
             context: job.context,
             leaf_index: job.leaf_index,
@@ -102,12 +105,16 @@ impl<V: ColumnValues> LeafCutIntoPages<V> {
     pub(in crate::writing) fn encode_page(
         &self,
         page: usize,
-        allocator: &mut SlabAllocator,
+        page_assembler: &mut PageAssembler,
     ) -> WriteResult<EncodedPage> {
         let range = self.page_ranges[page].clone();
         match self.data_page_encoding {
-            Encoding::PLAIN => plain::encode_data_page(&self.leaf, range, self.codec, allocator),
-            encoding => delta::encode_data_page(&self.leaf, range, encoding, self.codec, allocator),
+            Encoding::PLAIN => {
+                plain::encode_data_page(&self.leaf, range, self.codec, page_assembler)
+            }
+            encoding => {
+                delta::encode_data_page(&self.leaf, range, encoding, self.codec, page_assembler)
+            }
         }
     }
 
@@ -146,13 +153,13 @@ pub(in crate::writing) enum StartedLeafEncoding<V> {
 /// PLAIN.
 pub(in crate::writing) fn encode_leaf<V: ColumnValues>(
     leaf: Leaf<V>,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedLeaf> {
-    match start_encoding_leaf(leaf, allocator)? {
+    match start_encoding_leaf(leaf, page_assembler)? {
         StartedLeafEncoding::Encoded(leaf) => Ok(leaf),
         StartedLeafEncoding::CutIntoPages(leaf) => {
             let data_pages = (0..leaf.count_pages())
-                .map(|page| leaf.encode_page(page, allocator))
+                .map(|page| leaf.encode_page(page, page_assembler))
                 .collect::<WriteResult<_>>()?;
             Ok(leaf.assemble_leaf(data_pages))
         }
@@ -166,11 +173,11 @@ pub(in crate::writing) fn encode_leaf<V: ColumnValues>(
 /// the caller may spread the pages over several workers.
 pub(in crate::writing) fn start_encoding_leaf<V: ColumnValues>(
     leaf: Leaf<V>,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<StartedLeafEncoding<V>> {
     let physical_type = crate::arrow_to_parquet_physical(leaf.values.value_type())?;
     let codec = compression::page_codec();
-    let dictionary = dictionary::try_encode(&leaf, codec, allocator)?;
+    let dictionary = dictionary::try_encode(&leaf, codec, page_assembler)?;
     // A leaf's bounds are those of its distinct values, which a dictionary
     // has collected and which are far fewer than its values.
     let values_to_bound = dictionary.as_ref().map_or_else(

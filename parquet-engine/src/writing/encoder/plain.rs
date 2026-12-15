@@ -9,12 +9,11 @@
 use crate::thrift::general::{CompressionCodec, Encoding};
 use arrow_array::{Array, BooleanArray};
 use arrow_schema::DataType;
-use dispatch::memory::SlabAllocator;
 
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
-use super::pages::{self, PageKind, PageRange};
+use super::pages::{self, PageAssembler, PageKind, PageRange};
 
 /// Encode one PLAIN data page: the page's rows' definition levels, then its
 /// stored values. A page counts its rows, not its values — the absent rows have
@@ -23,7 +22,7 @@ pub(super) fn encode_data_page(
     leaf: &Leaf<impl super::ColumnValues>,
     range: PageRange,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
     let mut encoded = Vec::new();
@@ -39,7 +38,7 @@ pub(super) fn encode_data_page(
 
     let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
     let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
-    pages::assemble_page(
+    page_assembler.assemble_page(
         num_rows as i64,
         raw,
         PageKind::Data {
@@ -47,7 +46,6 @@ pub(super) fn encode_data_page(
             encoding: Encoding::PLAIN,
         },
         codec,
-        allocator,
     )
 }
 

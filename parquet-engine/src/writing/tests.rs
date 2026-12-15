@@ -1473,3 +1473,18 @@ fn two_binary_values_can_share_a_page_larger_than_a_ring_buffer() {
     let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
     assert_eq!(stored.as_ref(), &values);
 }
+
+#[test]
+fn binary_pages_survive_changes_in_compression_buffer_size() {
+    const PAGE_BYTES: usize = 1024 * 1024;
+    let first = vec![7_u8; PAGE_BYTES];
+    let oversized = vec![9_u8; BUFFER_SIZE + 1];
+    let values =
+        BinaryViewArray::from_iter_values([first.as_slice(), oversized.as_slice(), b"tail"]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
