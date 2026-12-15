@@ -394,6 +394,7 @@ mod blocking_engine {
         // can't be drained; close the connection instead of pooling it with
         // unread bytes.
         if !head.reuse_connection {
+            proto::record_put_etag(&acc, &upload.write);
             return Ok(None);
         }
         // Nothing currently consumes the upload response body (an object store
@@ -412,6 +413,7 @@ mod blocking_engine {
             }
             body.decode(&chunk[..n], |_| {});
         }
+        proto::record_put_etag(&acc, &upload.write);
         Ok(Some(conn))
     }
 
@@ -1706,6 +1708,9 @@ mod uring_engine {
                 if matches!(exchange.request, RemoteRequest::Read(_)) {
                     self.typical_read_time =
                         (self.typical_read_time * 7 + exchange.started_at.elapsed()) / 8;
+                }
+                if let RemoteRequest::Upload(upload) = &exchange.request {
+                    proto::record_put_etag(&exchange.head_acc, &upload.write);
                 }
                 let reusable = exchange.conn_reusable;
                 let (id, conn) = exchange.into_connection();

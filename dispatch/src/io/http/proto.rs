@@ -159,7 +159,7 @@ pub fn parse_write_response(
 ) -> Result<HeadParse, ProtoError> {
     use crate::io::HttpWrite;
     let reply = match write {
-        HttpWrite::Put(etag) => return parse_upload_response_head(buf, etag),
+        HttpWrite::Put(_) => return parse_upload_response_head(buf),
         HttpWrite::Post(reply) | HttpWrite::Delete(reply) => reply,
     };
     if buf.len() > MAX_CONTROL_RESPONSE_BYTES {
@@ -238,25 +238,30 @@ fn decode_chunks(mut bytes: &[u8]) -> Result<Option<Vec<u8>>, ProtoError> {
     }
 }
 
+/// A truncated PUT response may be retried with the same request. Only
+/// publish the ETag from the attempt that finished draining its response.
+pub(super) fn record_put_etag(buf: &[u8], write: &crate::io::HttpWrite) {
+    if let crate::io::HttpWrite::Put(etag) = write
+        && let Ok(http1::HeadStatus::Complete(head)) = http1::parse_response_head(buf)
+        && let Some(value) = head.etag
+    {
+        etag.get_or_init(|| value.to_owned());
+    }
+}
+
 /// Parse a successful upload response. Upload APIs commonly return either an
 /// empty body or a small JSON description; a `Content-Length`-framed body is
 /// drained before pooling the connection. A 2xx response *without* a
 /// `Content-Length` (e.g. a chunked body) still completes the upload, but its
 /// body cannot be tracked by the identity decoder, so the head is marked
 /// non-reusable and the transport closes the connection instead of pooling it.
-pub fn parse_upload_response_head(
-    buf: &[u8],
-    etag: &std::sync::OnceLock<String>,
-) -> Result<HeadParse, ProtoError> {
+fn parse_upload_response_head(buf: &[u8]) -> Result<HeadParse, ProtoError> {
     let head = match http1::parse_response_head(buf)? {
         http1::HeadStatus::Incomplete => return Ok(HeadParse::Incomplete),
         http1::HeadStatus::Complete(head) => head,
     };
     if !(200..300).contains(&head.status) {
         return Err(ProtoError::UnexpectedUploadStatus(head.status));
-    }
-    if let Some(value) = head.etag {
-        etag.get_or_init(|| value.to_owned());
     }
     Ok(HeadParse::Complete(ResponseHead {
         head_len: head.head_len,
@@ -333,9 +338,7 @@ mod tests {
     fn upload_response_with_content_length_is_reusable() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}\r\n";
 
-        let HeadParse::Complete(head) =
-            parse_upload_response_head(raw, &Default::default()).unwrap()
-        else {
+        let HeadParse::Complete(head) = parse_upload_response_head(raw).unwrap() else {
             panic!("expected complete head");
         };
 
@@ -347,9 +350,7 @@ mod tests {
     fn upload_response_without_content_length_is_not_reusable() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
 
-        let HeadParse::Complete(head) =
-            parse_upload_response_head(raw, &Default::default()).unwrap()
-        else {
+        let HeadParse::Complete(head) = parse_upload_response_head(raw).unwrap() else {
             panic!("expected complete head");
         };
 
