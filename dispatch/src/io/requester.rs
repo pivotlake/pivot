@@ -2439,6 +2439,64 @@ mod tests {
         assert_eq!(server.join().unwrap().1, sent);
     }
 
+    #[cfg(target_os = "linux")]
+    fn upload_larger_than_the_socket_buffers() -> Arc<crate::memory::FileBytes> {
+        crate::memory::init_test_free_pool(8);
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        let mut bytes = crate::memory::FileBytes::new();
+        // More than an unread connection takes into its buffers.
+        for megabyte in 0..8u8 {
+            let mut run = allocator.get_slab_of_size(1 << 20, false);
+            run.as_mut_slice().fill(megabyte);
+            bytes.push_slab(run);
+        }
+        Arc::new(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serve_second_upload(listener: TcpListener) -> Vec<u8> {
+        // Keep the first connection open without reading any of its bytes.
+        let (_stalled_connection, _) = listener.accept().unwrap();
+        let (mut retry, _) = listener.accept().unwrap();
+        let body = read_upload_body(&mut retry);
+        retry
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        body
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stalled_put_restarts_from_the_first_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || serve_second_upload(listener));
+        let data = upload_larger_than_the_socket_buffers();
+        let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
+        let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
+        let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
+            remote,
+            data: data.clone(),
+        });
+        let mut requester = IORequester::default();
+        requester.force_step_deadline_bounds(Duration::from_millis(20), Duration::from_millis(20));
+
+        requester
+            .submit_http_request_to_backend(DataFlowRequest::new(7, 11, upload))
+            .unwrap();
+        let completion = loop {
+            if let Some(completion) = requester.completions().unwrap().into_iter().next() {
+                break completion;
+            }
+            requester.wait().unwrap();
+        };
+
+        assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let sent: Vec<u8> = data.runs().flatten().copied().collect();
+        assert_eq!(server.join().unwrap(), sent);
+    }
+
     /// Read one range request and write back its `206` response body.
     fn serve_one_range<S: Read + Write>(tls: &mut S) {
         let head = read_head(tls);
