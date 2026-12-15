@@ -17,9 +17,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BinaryViewArray, StringArray, StringViewArray};
 use arrow_schema::{DataType, TimeUnit};
 
-use dispatch::memory::SlabAllocator;
+use dispatch::memory::{BUFFER_SIZE, SlabAllocator};
 
-use super::super::compression;
+use super::super::compression::{self, PageCompressor};
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
@@ -187,7 +187,7 @@ impl<'a> PlainSizes<'a> {
 }
 
 /// Which page to build — everything in the page header except the body sizes,
-/// which [`assemble_page`] fills in after compressing.
+/// which [`PageAssembler::assemble_page`] fills in after compressing.
 pub(super) enum PageKind {
     Data {
         num_values: usize,
@@ -198,73 +198,111 @@ pub(super) enum PageKind {
     },
 }
 
-/// Compress `raw` (an encoded page body), prepend the page header, and tally
-/// the sizes into an [`EncodedPage`].
-pub(super) fn assemble_page(
-    num_rows: i64,
-    raw: Vec<u8>,
-    kind: PageKind,
-    codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<EncodedPage> {
-    let compressed = compression::compress(codec, &raw)?;
-    let (page_type, data_page_header, dictionary_page_header) = match kind {
-        PageKind::Data {
-            num_values,
-            encoding,
-        } => (
-            PageType::DATA_PAGE,
-            Some(DataPageHeader {
-                num_values: num_values as i32,
+/// Makes pages out of encoded page bodies, in ring memory.
+pub(in crate::writing) struct PageAssembler {
+    /// Carves the slab each page stays in until it is written out.
+    page_allocator: SlabAllocator,
+    /// Carves the bytes a page body is compressed into. They are dropped once
+    /// the page is copied behind its header, before the next page asks for its
+    /// own, so every page is compressed into the start of one ring buffer.
+    compressed_allocator: SlabAllocator,
+    compressor: PageCompressor,
+}
+
+impl PageAssembler {
+    /// Takes two ring buffers, so an encoder builds this on its first page.
+    pub(in crate::writing) fn new() -> Self {
+        Self {
+            page_allocator: SlabAllocator::new(false),
+            compressed_allocator: SlabAllocator::new(false),
+            compressor: PageCompressor::new(),
+        }
+    }
+
+    /// Compress `raw` (an encoded page body), prepend the page header, and
+    /// tally the sizes into an [`EncodedPage`].
+    pub(super) fn assemble_page(
+        &mut self,
+        num_rows: i64,
+        raw: Vec<u8>,
+        kind: PageKind,
+        codec: CompressionCodec,
+    ) -> WriteResult<EncodedPage> {
+        let most_compressed_len = compression::get_most_compressed_len(codec, raw.len());
+        let mut ring_bytes;
+        let mut bytes_of_a_long_page;
+        let compressed = if most_compressed_len <= BUFFER_SIZE {
+            ring_bytes = self
+                .compressed_allocator
+                .get_slab_of_size(most_compressed_len, false);
+            ring_bytes.as_mut_slice()
+        } else {
+            // No ring buffer has room for what this body may compress to.
+            bytes_of_a_long_page = vec![0; most_compressed_len];
+            bytes_of_a_long_page.as_mut_slice()
+        };
+        let compressed_len = self.compressor.compress(codec, &raw, compressed)?;
+        let compressed = &compressed[..compressed_len];
+        let (page_type, data_page_header, dictionary_page_header) = match kind {
+            PageKind::Data {
+                num_values,
                 encoding,
-                // The definition levels are RLE (see `data_page_body`); a
-                // required leaf writes none, but the field is required. Nothing
-                // here repeats, so the repetition levels are always absent.
-                definition_level_encoding: Encoding::RLE,
-                repetition_level_encoding: Encoding::RLE,
-                statistics: None,
-            }),
-            None,
-        ),
-        PageKind::Dictionary { num_values } => (
-            PageType::DICTIONARY_PAGE,
-            None,
-            Some(DictionaryPageHeader {
-                num_values: num_values as i32,
-                encoding: Encoding::PLAIN,
-                is_sorted: None,
-            }),
-        ),
-    };
-    let header = PageHeader {
-        r#type: page_type,
-        uncompressed_page_size: raw.len() as i32,
-        compressed_page_size: compressed.len() as i32,
-        crc: None,
-        data_page_header,
-        index_page_header: None,
-        dictionary_page_header,
-        data_page_header_v2: None,
-    };
+            } => (
+                PageType::DATA_PAGE,
+                Some(DataPageHeader {
+                    num_values: num_values as i32,
+                    encoding,
+                    // The definition levels are RLE (see `data_page_body`); a
+                    // required leaf writes none, but the field is required. Nothing
+                    // here repeats, so the repetition levels are always absent.
+                    definition_level_encoding: Encoding::RLE,
+                    repetition_level_encoding: Encoding::RLE,
+                    statistics: None,
+                }),
+                None,
+            ),
+            PageKind::Dictionary { num_values } => (
+                PageType::DICTIONARY_PAGE,
+                None,
+                Some(DictionaryPageHeader {
+                    num_values: num_values as i32,
+                    encoding: Encoding::PLAIN,
+                    is_sorted: None,
+                }),
+            ),
+        };
+        let header = PageHeader {
+            r#type: page_type,
+            uncompressed_page_size: raw.len() as i32,
+            compressed_page_size: compressed.len() as i32,
+            crc: None,
+            data_page_header,
+            index_page_header: None,
+            dictionary_page_header,
+            data_page_header_v2: None,
+        };
 
-    // The page on the wire is the thrift header followed by the compressed body.
-    // Both are written once, into a slab sized to hold exactly them: this is the
-    // only copy a page's bytes make, since the assembler moves the slab rather
-    // than concatenating what is in it.
-    let mut head = Vec::new();
-    header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
-    let header_len = head.len();
-    let mut bytes = allocator.get_slab_of_size(header_len + compressed.len(), false);
-    let page = bytes.as_mut_slice();
-    page[..header_len].copy_from_slice(&head);
-    page[header_len..].copy_from_slice(&compressed);
+        // The page on the wire is the thrift header followed by the compressed body.
+        // Both are written once, into a slab sized to hold exactly them: this is the
+        // only copy a page's bytes make, since the assembler moves the slab rather
+        // than concatenating what is in it.
+        let mut head = Vec::new();
+        header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
+        let header_len = head.len();
+        let mut bytes = self
+            .page_allocator
+            .get_slab_of_size(header_len + compressed.len(), false);
+        let page = bytes.as_mut_slice();
+        page[..header_len].copy_from_slice(&head);
+        page[header_len..].copy_from_slice(compressed);
 
-    Ok(EncodedPage {
-        num_rows,
-        uncompressed_size: raw.len(),
-        header_len,
-        bytes,
-    })
+        Ok(EncodedPage {
+            num_rows,
+            uncompressed_size: raw.len(),
+            header_len,
+            bytes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -367,5 +405,43 @@ mod tests {
         expected.extend_from_slice(&levels);
         expected.push(9);
         assert_eq!(body, expected);
+    }
+
+    fn assemble_snappy_page(page_assembler: &mut PageAssembler, body: &[u8]) -> Vec<u8> {
+        let kind = PageKind::Data {
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+        };
+        let page = page_assembler
+            .assemble_page(1, body.to_vec(), kind, CompressionCodec::SNAPPY)
+            .unwrap();
+        page.bytes.as_slice()[page.header_len..].to_vec()
+    }
+
+    /// Every page is compressed into the same ring bytes, which still hold
+    /// what the page before left there.
+    #[test]
+    fn a_short_page_assembled_after_a_long_one_holds_its_own_body() {
+        dispatch::memory::init_test_free_pool(4);
+        let mut page_assembler = PageAssembler::new();
+        let long_body: Vec<u8> = (0..100_000).map(|i| (i % 253) as u8).collect();
+        assemble_snappy_page(&mut page_assembler, &long_body);
+
+        let compressed = assemble_snappy_page(&mut page_assembler, b"a short page");
+
+        let body = snap::raw::Decoder::new().decompress_vec(&compressed);
+        assert_eq!(body.unwrap(), b"a short page");
+    }
+
+    #[test]
+    fn a_body_that_could_compress_to_more_than_a_ring_buffer_is_assembled() {
+        dispatch::memory::init_test_free_pool(4);
+        let mut page_assembler = PageAssembler::new();
+        let long_body = vec![7; 2 * BUFFER_SIZE];
+
+        let compressed = assemble_snappy_page(&mut page_assembler, &long_body);
+
+        let body = snap::raw::Decoder::new().decompress_vec(&compressed);
+        assert_eq!(body.unwrap(), long_body);
     }
 }

@@ -26,12 +26,10 @@ use std::borrow::Cow;
 
 use crate::{DecimalWriteStorage, decimal_write_storage};
 
-use dispatch::memory::SlabAllocator;
-
 use super::super::error::WriteResult;
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
-use super::pages::{self, PageKind, PageRange};
+use super::pages::{self, PageAssembler, PageKind, PageRange};
 
 /// Values a block holds, and how many miniblocks it is cut into.
 ///
@@ -83,7 +81,7 @@ pub(super) fn encode_data_page(
     range: PageRange,
     encoding: Encoding,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
     let values = &leaf.values;
@@ -118,7 +116,7 @@ pub(super) fn encode_data_page(
 
     let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
     let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
-    pages::assemble_page(
+    page_assembler.assemble_page(
         num_rows as i64,
         raw,
         PageKind::Data {
@@ -126,7 +124,6 @@ pub(super) fn encode_data_page(
             encoding,
         },
         codec,
-        allocator,
     )
 }
 
