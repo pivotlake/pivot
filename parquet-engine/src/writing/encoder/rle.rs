@@ -39,12 +39,20 @@ fn min_repeat_groups(bit_width: u8) -> usize {
     run_cost / bit_width as usize + 1
 }
 
-/// Encode dictionary `indices` as a Parquet RLE/bit-packed hybrid stream at
-/// `bit_width` bits per index (`bit_width >= 1`).
-pub(super) fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
+/// A dictionary index that `count` values in a row have.
+#[derive(Clone, Copy)]
+pub(super) struct IndexRun {
+    pub(super) index: u32,
+    pub(super) count: u32,
+}
+
+/// Encode the dictionary indices that `runs` spell out as a Parquet
+/// RLE/bit-packed hybrid stream at `bit_width` bits per index
+/// (`bit_width >= 1`). Neighbouring runs may hold the same index.
+pub(super) fn encode_index_runs(runs: &[IndexRun], bit_width: u8) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width);
-    for &index in indices {
-        encoder.put(index);
+    for run in runs {
+        encoder.put_run(run.index, run.count as usize);
     }
     encoder.finish()
 }
@@ -317,6 +325,15 @@ mod tests {
         }
         values.truncate(count);
         values
+    }
+
+    /// Encodes `indices` handed over one at a time.
+    fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
+        let runs: Vec<_> = indices
+            .iter()
+            .map(|&index| IndexRun { index, count: 1 })
+            .collect();
+        encode_index_runs(&runs, bit_width)
     }
 
     fn round_trip(indices: &[u32], bit_width: u8) {

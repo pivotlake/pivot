@@ -1200,6 +1200,27 @@ fn a_scan_releases_more_than_one_window_of_input_groups() {
 }
 
 #[test]
+fn equal_string_view_offsets_in_different_files_keep_distinct_values() {
+    let left = "shared prefix, left!";
+    let right = "shared prefix, right";
+    let files = [
+        vec![repeated_labels(0, left)],
+        vec![repeated_labels(1, right)],
+    ];
+    let (_directory, table) = write_table(&files);
+
+    let columns = encoded_columns(&table, None);
+    let (_, labels) = read_leaf::<parquet::data_type::ByteArrayType>(&columns[&(0, 1)][0], 0);
+
+    assert!(
+        labels
+            .iter()
+            .map(|label| label.as_utf8().unwrap())
+            .eq([left, right].repeat(16))
+    );
+}
+
+#[test]
 fn a_single_nullable_run_resumes_mid_fragment_on_the_next_page() {
     use parquet::data_type::ByteArrayType;
     let keys = row_group_of_keys(0..1500);
