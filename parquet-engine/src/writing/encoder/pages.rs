@@ -17,8 +17,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BinaryViewArray, StringArray, StringViewArray};
 use arrow_schema::{DataType, TimeUnit};
 
-use dispatch::memory::SlabAllocator;
+use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 
+use super::super::assembler::run_of;
 use super::super::compression;
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::Leaf;
@@ -247,17 +248,25 @@ pub(super) fn assemble_page(
         data_page_header_v2: None,
     };
 
-    // The page on the wire is the thrift header followed by the compressed body.
-    // Both are written once, into a slab sized to hold exactly them: this is the
-    // only copy a page's bytes make, since the assembler moves the slab rather
-    // than concatenating what is in it.
     let mut head = Vec::new();
     header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
     let header_len = head.len();
-    let mut bytes = allocator.get_slab_of_size(header_len + compressed.len(), false);
-    let page = bytes.as_mut_slice();
-    page[..header_len].copy_from_slice(&head);
-    page[header_len..].copy_from_slice(&compressed);
+
+    // We cut a page after a whole value, so the last value can push it
+    // past one ring buffer. Keep the header and as much of the body as
+    // fits together. The remaining slabs still belong to this one page.
+    let (first_body, remaining) =
+        compressed.split_at(compressed.len().min(BUFFER_SIZE - header_len));
+    let mut first_slab = allocator.get_slab_of_size(header_len + first_body.len(), false);
+    let (header_bytes, body_bytes) = first_slab.as_mut_slice().split_at_mut(header_len);
+    header_bytes.copy_from_slice(&head);
+    body_bytes.copy_from_slice(first_body);
+
+    let mut bytes = FileBytes::new();
+    bytes.push_slab(first_slab);
+    for chunk in remaining.chunks(BUFFER_SIZE) {
+        bytes.push_slab(run_of(chunk, allocator));
+    }
 
     Ok(EncodedPage {
         num_rows,

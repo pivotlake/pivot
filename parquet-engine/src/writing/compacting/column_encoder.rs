@@ -19,13 +19,13 @@ pub struct EncodedColumn {
 }
 
 impl EncodedColumn {
-    /// Page bytes (header followed by body) grouped by primitive leaf.
+    /// Page bytes grouped by primitive leaf, in file order. A page can span several slices.
     pub fn pages(&self) -> impl Iterator<Item = impl Iterator<Item = &[u8]>> {
         self.leaves.iter().map(|leaf| {
             leaf.dictionary_page
                 .iter()
                 .chain(&leaf.data_pages)
-                .map(|page| page.bytes.as_slice())
+                .flat_map(|page| page.bytes.runs())
         })
     }
 }

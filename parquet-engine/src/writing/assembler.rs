@@ -467,7 +467,7 @@ pub(super) fn write_leaf_chunk(
     let dictionary_page_offset = leaf.dictionary_page.map(|dict| {
         let offset = out.len() as i64;
         uncompressed += (dict.header_len + dict.uncompressed_size) as i64;
-        out.push_slab(dict.bytes);
+        out.append(dict.bytes);
         offset
     });
 
@@ -479,7 +479,7 @@ pub(super) fn write_leaf_chunk(
         let first_row_index = num_values;
         num_values += page.num_rows;
         uncompressed += (page.header_len + page.uncompressed_size) as i64;
-        out.push_slab(page.bytes);
+        out.append(page.bytes);
         page_locations.push(PageLocation {
             offset: page_offset as i64,
             compressed_page_size: (out.len() - page_offset) as i32,

@@ -1449,3 +1449,27 @@ fn repeated_fixed_width_values_preserve_their_high_bytes() {
 
     assert_eq!(read_back(&files[0]).column(0).as_ref(), &values);
 }
+
+#[test]
+fn two_binary_values_can_share_a_page_larger_than_a_ring_buffer() {
+    // 768 KiB is below the page target. Adding 1.5 MiB crosses the slab limit.
+    const FIRST_VALUE_BYTES: usize = 768 * 1024;
+    let mut bytes = vec![0; 3 * FIRST_VALUE_BYTES];
+    for chunk in bytes.chunks_exact_mut(size_of::<uuid::Uuid>()) {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    let (first, second) = bytes.split_at(FIRST_VALUE_BYTES);
+    let values = BinaryViewArray::from_iter_values([first, second]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], 2);
+
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let file = bytes::Bytes::copy_from_slice(&files[0]);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    let pages = reader.metadata().offset_index().unwrap()[0][0].page_locations();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].compressed_page_size as usize > BUFFER_SIZE);
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
