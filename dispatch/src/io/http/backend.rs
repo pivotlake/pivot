@@ -45,6 +45,9 @@ use super::proto;
 use super::{BodyCursor, BodyWindow, RemoteRead, RemoteRequest, RemoteUpload};
 
 const IO_CHUNK_SIZE: usize = 16 * 1024;
+/// Maximum silence while waiting for a multipart control reply. A live
+/// peer can acknowledge TCP traffic without sending an HTTP response.
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use uring_engine::SHORTEST_BUSY_STORE_WAIT;
@@ -81,7 +84,6 @@ mod blocking_engine {
     /// can't pin a pool thread (and stall the engine's `Drop`) forever. Generous
     /// for a range read against object storage; well above any healthy latency.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// A finished fetch handed back from a pool thread: `Ok` once the body landed
     /// in the slot, `Err` for a terminal transport failure (the engine surfaces it
@@ -1134,18 +1136,23 @@ mod uring_engine {
         }
 
         /// Set the deadline for this exchange's next connect or recv and return
-        /// where the linked timeout reads it from. `None` for an upload, which
-        /// runs without one: its last recv waits on the store committing the
-        /// whole object, and sending it all again is the costlier mistake.
+        /// where the linked timeout reads it from. A bulk PUT may take
+        /// longer to commit. POST and DELETE must release their response
+        /// channels on failure so cancellation can finish cleanup.
         fn arm_step_deadline(
             &mut self,
             typical_read_time: Duration,
             bounds: StepDeadlineBounds,
         ) -> Option<*const types::Timespec> {
-            if matches!(self.request, RemoteRequest::Upload(_)) {
-                return None;
-            }
-            let deadline = compute_step_deadline(typical_read_time, self.deadline_reissues, bounds);
+            let deadline = match &self.request {
+                RemoteRequest::Read(_) => {
+                    compute_step_deadline(typical_read_time, self.deadline_reissues, bounds)
+                }
+                RemoteRequest::Upload(upload) => match upload.write {
+                    crate::io::HttpWrite::Put(_) => return None,
+                    crate::io::HttpWrite::Post(_) | crate::io::HttpWrite::Delete(_) => IO_TIMEOUT,
+                },
+            };
             self.armed_step_deadline = deadline;
             *self.step_deadline = types::Timespec::new()
                 .sec(deadline.as_secs())
@@ -1679,8 +1686,14 @@ mod uring_engine {
 
             if result == -libc::ECANCELED
                 && let Some(exchange) = &self.exchanges[idx]
-                && matches!(exchange.request, RemoteRequest::Read(_))
             {
+                if matches!(exchange.request, RemoteRequest::Upload(_)) {
+                    let error = Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "multipart control request timed out",
+                    ));
+                    return self.retry_or_fail(ring, idx, error);
+                }
                 if exchange.deadline_reissues < MAX_STEP_DEADLINE_DOUBLINGS {
                     return self.reissue_stalled_read(ring, idx);
                 }
