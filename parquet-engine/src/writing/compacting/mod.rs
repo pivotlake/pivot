@@ -132,7 +132,7 @@ use column_assembler::ColumnAssembler;
 pub use column_encoder::EncodedColumn;
 use column_encoder::{LeafEncoder, PageEncoder};
 use input_file::InputFile;
-use positioned_column_fetcher::{FetchOrderQueue, PositionedColumnFetcher, rows_per_fetch};
+use positioned_column_fetcher::{FetchOrderQueue, PositionedColumnFetcher};
 use sort_key_merge::{SORT_KEY_GROUPS_PER_FILE, SortKeyMergeJob, SortKeyMergePlanner};
 use sort_key_merge_executor::{MergedRows, SortKeyMergeExecutor};
 
@@ -196,8 +196,9 @@ fn encode_columns(
     }
     let sort_columns: Arc<[usize]> = sort_columns.into();
     let merge_inputs = (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table));
-    let fetch_count = (table.total_rows() as usize).div_ceil(rows_per_fetch(output_row_group_rows));
-    let fetch_orders = Arc::new(FetchOrderQueue::new(fetch_count.max(1)));
+    let fetch_count =
+        PositionedColumnFetcher::count_fetches(table.total_rows() as usize, output_row_group_rows);
+    let fetch_orders = Arc::new(FetchOrderQueue::new(fetch_count));
 
     // Reserve enough requests even if the entire merge finishes before any
     // reads are claimed. Within each file, groups contribute in order, so

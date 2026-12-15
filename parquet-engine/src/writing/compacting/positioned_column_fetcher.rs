@@ -1,5 +1,7 @@
-//! Restore output order and request non-key columns for 160 output row groups
-//! at a time. Each fetch can span several merges.
+//! Restore output order and request non-key columns a fetch at a time: the
+//! first [`OUTPUT_ROW_GROUPS_IN_FIRST_FETCH`] output row groups, then
+//! [`OUTPUT_ROW_GROUPS_PER_FETCH`] at a time. Each fetch can span several
+//! merges.
 //!
 //! The merge preserves each input file's order. Even when files interleave,
 //! each input row group contributes one contiguous range per fetch. Queue each
@@ -26,10 +28,16 @@ use crate::reading::record_batch_metadata::{
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
-const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 160;
-pub(super) fn rows_per_fetch(output_row_group_rows: usize) -> usize {
-    OUTPUT_ROW_GROUPS_PER_FETCH * output_row_group_rows
-}
+/// Output row groups whose non-key columns are requested together, once the
+/// merge has ordered all their rows. The inputs of a whole fetch are in
+/// memory at its peak, so a larger fetch holds more. A fetch boundary splits
+/// the input row groups it falls in, and a page that both sides need is read
+/// and decoded for both, so a smaller fetch repeats more work.
+const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 64;
+
+/// Output row groups in the first fetch. Until it is requested only the sort
+/// columns can be encoded, so it is small and the other columns start early.
+const OUTPUT_ROW_GROUPS_IN_FIRST_FETCH: usize = 16;
 
 pub(super) struct FetchOrder {
     /// One contiguous row range per input group, in order of first appearance
@@ -114,10 +122,27 @@ impl PositionedColumnFetcher {
         }
     }
 
+    /// Fetches that `total_rows` output rows are requested in.
+    pub(super) fn count_fetches(total_rows: usize, output_row_group_rows: usize) -> usize {
+        let first_fetch_rows = OUTPUT_ROW_GROUPS_IN_FIRST_FETCH * output_row_group_rows;
+        let later_fetch_rows = OUTPUT_ROW_GROUPS_PER_FETCH * output_row_group_rows;
+        1 + total_rows
+            .saturating_sub(first_fetch_rows)
+            .div_ceil(later_fetch_rows)
+    }
+
+    /// Whether the output rows so far complete a fetch.
+    fn ends_fetch(&self) -> bool {
+        let output_rows = self.next_output_row as usize;
+        let first_fetch_rows = OUTPUT_ROW_GROUPS_IN_FIRST_FETCH * self.output_row_group_rows;
+        let later_fetch_rows = OUTPUT_ROW_GROUPS_PER_FETCH * self.output_row_group_rows;
+        output_rows >= first_fetch_rows
+            && (output_rows - first_fetch_rows).is_multiple_of(later_fetch_rows)
+    }
+
     /// With no sort keys, the row counts alone determine every output group.
     /// Split input ranges at output boundaries without building per-row indices.
     pub(super) fn request_in_input_order(mut self) -> dispatch::UnaryResult<()> {
-        let fetch_rows = rows_per_fetch(self.output_row_group_rows);
         for input_group in 0..self.table.row_groups().len() {
             let rows = self.table.row_groups()[input_group].num_rows as usize;
             let mut first_row = 0;
@@ -133,7 +158,7 @@ impl PositionedColumnFetcher {
                 if length == room {
                     self.finish_output_group();
                 }
-                if (self.next_output_row as usize).is_multiple_of(fetch_rows) {
+                if self.ends_fetch() {
                     self.queue_fetch()?;
                 }
             }
@@ -227,7 +252,6 @@ impl PositionedColumnFetcher {
         rows: &RecordBatch,
         sender: &mut dyn Sender<RecordBatch>,
     ) -> dispatch::UnaryResult<()> {
-        let fetch_rows = rows_per_fetch(self.output_row_group_rows);
         let mut offset = 0;
         while offset < rows.num_rows() {
             let remaining = self.output_row_group_rows
@@ -252,7 +276,7 @@ impl PositionedColumnFetcher {
                 sender.send(slice.project(&[key, row_group, position])?)?;
             }
             self.next_output_row += length as u64;
-            if (self.next_output_row as usize).is_multiple_of(fetch_rows) {
+            if self.ends_fetch() {
                 self.queue_fetch()?;
             }
             offset += length;
