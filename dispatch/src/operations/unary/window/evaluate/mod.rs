@@ -28,7 +28,7 @@ use super::{WindowLayout, WindowRowLimit};
 use crate::memory::SlabAllocator;
 use boundaries::SequenceBoundaries;
 use functions::FunctionEvaluator;
-pub use functions::WindowFunction;
+pub use functions::{FrameEnd, WindowFunction};
 
 /// Evaluates a set of window functions over one sorted sequence of batches.
 pub struct WindowEvaluator {

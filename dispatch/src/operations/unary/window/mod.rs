@@ -65,7 +65,7 @@ mod evaluate;
 mod factory;
 mod output;
 
-pub use evaluate::WindowFunction;
+pub use evaluate::{FrameEnd, WindowFunction};
 pub use factory::WindowFactory;
 
 use std::sync::Arc;

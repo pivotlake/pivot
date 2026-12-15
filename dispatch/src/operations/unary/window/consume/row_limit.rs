@@ -132,6 +132,10 @@ impl RunLimiter {
                 || matches!(
                     function,
                     WindowFunction::Lag { .. }
+                        | WindowFunction::Max {
+                            end: crate::FrameEnd::CurrentRow,
+                            ..
+                        }
                         | WindowFunction::RunningSum {
                             through_tie_group: false,
                             ..

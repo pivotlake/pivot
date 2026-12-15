@@ -646,7 +646,7 @@ bool expr_window_is_distinct_or_filtered(const Expression &expr) {
 // Classifies the frame of a window expression that starts at the partition's
 // first row and excludes nothing: 1 when it ends at the current row, 2 when
 // it ends at the last row that ties with the current row on the order keys.
-// Any other frame is 0.
+// 3 includes the whole partition. Any other frame is 0.
 uint8_t expr_window_running_frame(const Expression &expr) {
 	auto &window = as_expr<duckdb::BoundWindowExpression>(expr);
 	if (window.WindowStart() != duckdb::WindowBoundary::UNBOUNDED_PRECEDING ||
@@ -654,6 +654,8 @@ uint8_t expr_window_running_frame(const Expression &expr) {
 		return 0;
 	}
 	switch (window.WindowEnd()) {
+	case duckdb::WindowBoundary::UNBOUNDED_FOLLOWING:
+		return 3;
 	case duckdb::WindowBoundary::CURRENT_ROW_ROWS:
 		return 1;
 	case duckdb::WindowBoundary::CURRENT_ROW_RANGE:

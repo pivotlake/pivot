@@ -497,24 +497,38 @@ impl Window {
                 }
                 ExpressionType::WINDOW_AGGREGATE => {
                     let aggregate = expression.aggregate_name()?.unwrap_or_default();
-                    if !matches!(aggregate.as_str(), "sum" | "sum_no_overflow")
+                    if !matches!(aggregate.as_str(), "max" | "sum" | "sum_no_overflow")
                         || expression.is_distinct_or_filtered()?
                     {
                         return Err(OperatorError::Unsupported(format!(
-                            "window aggregate {aggregate} is not supported; only a plain sum is"
+                            "unsupported window aggregate {aggregate}"
                         )));
                     }
                     let Some(frame) = expression.running_frame()? else {
-                        return Err(OperatorError::Unsupported(
-                            "sum over a window is supported for a frame from the start of the \
-                             partition to the current row"
-                                .to_string(),
-                        ));
+                        return Err(OperatorError::Unsupported(format!(
+                            "unsupported frame for {aggregate} over a window"
+                        )));
                     };
                     let arguments = expression.arguments()?;
-                    WindowFunction::RunningSum {
-                        column: computed_keys.find_key_column(arguments[0])?,
-                        through_tie_group: frame == RunningFrame::ThroughTies,
+                    let column = computed_keys.find_key_column(arguments[0])?;
+                    if aggregate == "max" {
+                        let end = match frame {
+                            RunningFrame::ThroughCurrentRow => dispatch::FrameEnd::CurrentRow,
+                            RunningFrame::ThroughTies => dispatch::FrameEnd::ThroughTies,
+                            RunningFrame::WholePartition => dispatch::FrameEnd::Partition,
+                        };
+                        WindowFunction::Max { column, end }
+                    } else {
+                        if frame == RunningFrame::WholePartition {
+                            return Err(OperatorError::Unsupported(
+                                "sum over a window requires a frame ending at the current row"
+                                    .into(),
+                            ));
+                        }
+                        WindowFunction::RunningSum {
+                            column,
+                            through_tie_group: frame == RunningFrame::ThroughTies,
+                        }
                     }
                 }
                 other => {
