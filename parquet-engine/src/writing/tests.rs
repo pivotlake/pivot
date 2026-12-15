@@ -1382,3 +1382,19 @@ fn long_strings_that_differ_only_at_the_end_stay_distinct() {
     let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
     assert_eq!(stored.as_string::<i32>(), &StringArray::from(labels));
 }
+
+#[test]
+fn recurring_integer_keys_keep_their_indices_after_many_collisions() {
+    let keys = Int64Array::from_iter_values((0..32768).map(|row| row % 4096));
+    let input = ColumnsItem(vec![("key", Arc::new(keys.clone()))]);
+
+    let files = write(vec![input], keys.len());
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &keys);
+}
