@@ -42,10 +42,13 @@
 //! probe-side anti join runs the probe-side miss tracking, a build-side anti
 //! join the build-side flag array and unmatched scan, and either way the
 //! drain stops once the collected pairs have settled fates, so a matched
-//! pair never reaches the output. A build-side semi join runs the same flag
-//! array and scan with the polarity flipped, emitting exactly the flagged
-//! build rows; its drain stops at the same point, since a matched pair's
-//! flag store is all of its contribution too.
+//! pair never reaches the output. A probe-side anti join without a residual
+//! collects no pairs at all: like the semi join it leaves a probe row's
+//! candidates at the first one that holds its key, and a row that got that
+//! far is never recorded as a miss. A build-side semi join runs the same
+//! flag array and scan with the polarity flipped, emitting exactly the
+//! flagged build rows; its drain stops at the same point, since a matched
+//! pair's flag store is all of its contribution too.
 //!
 //! A join with a residual predicate ([`JoinSpec::residual_filters`]) weighs
 //! the collected matches once more in the drain: the matched rows of both
@@ -117,13 +120,15 @@ macro_rules! with_outputter {
 /// | BuildOuter | x          |             |              |               |      |
 /// | ProbeOuter |            |             | x            |               |      |
 /// | ProbeSemi  |            | x (*)       |              |               |      |
-/// | ProbeAnti  |            |             | x            | x             |      |
+/// | ProbeAnti  |            | x (*)       | x            | x             |      |
 /// | BuildAnti  | x          |             |              | x             |      |
 /// | BuildSemi  | x          |             |              | x             |      |
 /// | ProbeMark  |            | x           | x            |               | x    |
 ///
-/// (*) A probe semi join with a residual filter runs as an inner join whose
-/// residual deduplicates, because its first match may still be rejected.
+/// (*) Only without a residual filter, which may still reject the first
+/// match. With one, a probe semi join runs as an inner join whose residual
+/// deduplicates, and a probe anti join records every pair so that the pairs
+/// the residual keeps settle their probe rows.
 pub struct Probe<
     K: JoinKey,
     // The build side keeps one "matched" byte per stored row. Every pair that
@@ -136,9 +141,11 @@ pub struct Probe<
     const TRACK_MATCHED_BUILD_ROWS: bool,
     // Leave the candidate loop at a probe row's first verified match and
     // record only the probe row, never a build row id, which is what makes a
-    // semi join emit each probe row at most once. Sound only when a match
-    // cannot be undone later, so it requires no residual filter. `drain`
-    // skips the build-column gather since nothing was recorded for it.
+    // semi join emit each probe row at most once. An anti or mark join
+    // records nothing for the row at all, since its output comes from the
+    // rows that never get here. Sound only when a match cannot be undone
+    // later, so it requires no residual filter. `drain` skips the
+    // build-column gather since nothing was recorded for it.
     const STOP_AFTER_FIRST_MATCH: bool,
     // Remember, per probe batch, which probe rows ended up with no surviving
     // match: rows the bloom filter rejects, rows whose every candidate fails
@@ -152,9 +159,11 @@ pub struct Probe<
     // tracking above: settling the probe row or flagging the build row. The
     // output then comes entirely from one side's unmatched pass (anti joins)
     // or from the flagged build rows (build semi), so exactly one of
-    // `TRACK_MATCHED_BUILD_ROWS` and `TRACK_UNMATCHED_PROBE_ROWS` must be set,
-    // and `STOP_AFTER_FIRST_MATCH` must not be: every candidate has to be
-    // inspected for the fates to be right.
+    // `TRACK_MATCHED_BUILD_ROWS` and `TRACK_UNMATCHED_PROBE_ROWS` must be set.
+    // With `TRACK_MATCHED_BUILD_ROWS`, `STOP_AFTER_FIRST_MATCH` must not be
+    // set: every candidate has to be inspected so that its build row is
+    // flagged. A probe row's fate is settled by its first match, so a
+    // probe-side anti join may stop there.
     const DISCARD_MATCHED_ROWS: bool,
     // Emit every probe row of every batch, in input order, with a trailing
     // nullable boolean column and no build columns: TRUE for a row with a
@@ -217,12 +226,14 @@ impl<
 
         if DISCARD_MATCHED_ROWS {
             // An anti or build-side semi join emits rows from exactly one
-            // side, decided by that side's fate tracking. It must inspect
-            // every candidate match, so it cannot use the semi join's
-            // first-match shortcut.
+            // side, decided by that side's fate tracking. On the build side
+            // every candidate match flags its own build row, so the join
+            // must inspect them all and cannot use the semi join's
+            // first-match shortcut. On the probe side one match settles the
+            // row.
             debug_assert!(
-                !STOP_AFTER_FIRST_MATCH,
-                "a join discarding its matched rows must inspect every candidate match"
+                !STOP_AFTER_FIRST_MATCH || TRACK_UNMATCHED_PROBE_ROWS,
+                "a join flagging its matched build rows must inspect every candidate match"
             );
             debug_assert_ne!(
                 TRACK_MATCHED_BUILD_ROWS, TRACK_UNMATCHED_PROBE_ROWS,
@@ -648,10 +659,11 @@ impl<
                 // on the first match. It records no build index because every
                 // join kind using this shortcut emits only probe-side data.
                 if key_matches {
-                    // A mark join's match contributes nothing beyond not
-                    // being a miss: the row's marker is TRUE because the
-                    // miss list never received it.
-                    if EMIT_MARK_COLUMN {
+                    // A mark or anti join's match contributes nothing beyond
+                    // not being a miss: the mark join's marker is TRUE, and
+                    // the anti join drops the row, because the miss list
+                    // never received it.
+                    if EMIT_MARK_COLUMN || DISCARD_MATCHED_ROWS {
                         return Ok(());
                     }
                     unsafe {

@@ -1095,11 +1095,17 @@ impl RecordBatchOperatorSpec {
                 self.join_typed::<K, false, true, false, false, false>(build, spec, normalize_build)
             }
             // An anti join runs the probe-side outer join's miss tracking and
-            // emits the misses alone. One instantiation serves with and
-            // without a residual: the settled flags already classify the rows
-            // whose every pair a residual rejects.
-            JoinKind::ProbeAnti => {
+            // emits the misses alone. With a residual predicate the first key
+            // match may not be a real match, so every pair is recorded and the
+            // settled flags classify the rows whose every pair the residual
+            // rejects.
+            JoinKind::ProbeAnti if spec.residual_filters.is_some() => {
                 self.join_typed::<K, false, false, true, true, false>(build, spec, normalize_build)
+            }
+            // Without one, a probe row's first key match already settles that
+            // the join drops it, so the match loop leaves the row there.
+            JoinKind::ProbeAnti => {
+                self.join_typed::<K, false, true, true, true, false>(build, spec, normalize_build)
             }
             // Likewise on the build side: the outer join's flag array and
             // unmatched scan run unchanged, and only the unmatched build rows
