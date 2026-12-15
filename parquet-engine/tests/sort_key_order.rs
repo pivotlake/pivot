@@ -25,7 +25,8 @@ use parquet_engine::{
 use tempfile::TempDir;
 
 const OUTPUT_ROW_GROUP_ROWS: usize = 8;
-const ROWS_PER_FETCH: usize = 160 * OUTPUT_ROW_GROUP_ROWS;
+const ROWS_IN_FIRST_FETCH: usize = 16 * OUTPUT_ROW_GROUP_ROWS;
+const ROWS_IN_LATER_FETCHES: usize = 64 * OUTPUT_ROW_GROUP_ROWS;
 
 /// A pool of four workers shared by this file's tests, so that merges run
 /// on more than one worker.
@@ -274,14 +275,14 @@ fn gathers_across_files_when_the_second_file_contributes_first() {
 #[test]
 fn gathers_interleaved_inputs_across_the_fetch_boundary() {
     // Leave room for eight rows from each file before the first fetch ends.
-    let prefix = row_group_of_keys(std::iter::repeat_n(-1, ROWS_PER_FETCH - 16));
+    let prefix = row_group_of_keys(std::iter::repeat_n(-1, ROWS_IN_FIRST_FETCH - 16));
     let first_file = vec![prefix, row_group_of_keys((0..40).step_by(2))];
     let second_file = vec![row_group_of_keys((1..40).step_by(2))];
     let (_directory, table) = write_table(&[first_file, second_file]);
 
     let values = payload_values(&table);
 
-    assert!(values[ROWS_PER_FETCH - 16..].iter().copied().eq(0..40));
+    assert!(values[ROWS_IN_FIRST_FETCH - 16..].iter().copied().eq(0..40));
 }
 
 /// The first fetch takes four rows of the final input group, ending inside its second page.
@@ -295,7 +296,7 @@ fn table_with_split_last_group(non_key_columns: &[&str]) -> (TempDir, Arc<Parque
         .set_write_batch_size(1)
         .set_data_page_row_count_limit(3)
         .build();
-    let split = ROWS_PER_FETCH as i64 - 4;
+    let split = ROWS_IN_FIRST_FETCH as i64 - 4;
     write_table_with(
         &[vec![group(0..split), group(split..split + 8)]],
         properties,
@@ -308,7 +309,7 @@ fn gathers_the_remainder_of_a_split_input_group() {
 
     let values = payload_values(&table);
 
-    assert!(values.into_iter().eq(0..ROWS_PER_FETCH as i64 + 4));
+    assert!(values.into_iter().eq(0..ROWS_IN_FIRST_FETCH as i64 + 4));
 }
 
 fn page_span(pages: &[PageLocation]) -> FileRange {
@@ -385,7 +386,7 @@ fn without_sort_keys_a_fetch_can_split_an_input_group() {
         .into_iter()
         .filter(|((_, column), _)| *column == 1)
         .flat_map(|(_, leaves)| read_leaf::<parquet::data_type::Int64Type>(&leaves[0], 0).1);
-    assert!(values.eq(0..ROWS_PER_FETCH as i64 + 4));
+    assert!(values.eq(0..ROWS_IN_FIRST_FETCH as i64 + 4));
 }
 
 #[test]
@@ -811,17 +812,21 @@ fn splits_decoded_columns_across_multiple_output_groups() {
 
 #[test]
 fn gathers_one_input_group_across_three_fetches() {
-    let rows = row_group_of_keys(0..(2 * ROWS_PER_FETCH + 1) as i64);
+    let rows = row_group_of_keys(0..(ROWS_IN_FIRST_FETCH + ROWS_IN_LATER_FETCHES + 1) as i64);
     let (_directory, table) = write_table(&[vec![rows]]);
 
     let values = payload_values(&table);
 
-    assert!(values.into_iter().eq(0..(2 * ROWS_PER_FETCH + 1) as i64));
+    assert!(
+        values
+            .into_iter()
+            .eq(0..(ROWS_IN_FIRST_FETCH + ROWS_IN_LATER_FETCHES + 1) as i64)
+    );
 }
 
 #[test]
 fn compaction_completes_three_fetches() {
-    let rows = row_group_of_keys(0..(2 * ROWS_PER_FETCH + 1) as i64);
+    let rows = row_group_of_keys(0..(ROWS_IN_FIRST_FETCH + ROWS_IN_LATER_FETCHES + 1) as i64);
     let (_directory, table) = write_table(&[vec![rows]]);
     let groups = (table.total_rows() as usize).div_ceil(OUTPUT_ROW_GROUP_ROWS);
 
@@ -1126,4 +1131,14 @@ fn preserves_the_depth_of_empty_objects_in_shredded_variants() {
 
     // Each present object adds one definition level, even when empty.
     assert_eq!(read_leaf::<Int64Type>(deepest, 4).0, [4, 3, 2, 1]);
+}
+
+#[test]
+fn a_scan_releases_more_than_one_window_of_input_groups() {
+    let groups = (0..67).map(|key| row_group_of_keys([key])).collect();
+    let (_directory, table) = write_table(&[groups]);
+
+    let (_, values) = ordered_rows(&table, &[]);
+
+    assert!(values.into_iter().eq(0..67));
 }
