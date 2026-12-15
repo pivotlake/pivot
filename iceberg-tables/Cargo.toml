@@ -49,7 +49,7 @@ uuid = { version = "1", features = ["v4"] }
 # asked, keeping a branch's retention and a snapshot's place in time across
 # commits, and letting a catalog name the metadata log entries a commit
 # drops, plus the action that commits whole-file deletes.
-iceberg = { git = "https://github.com/pivotlake/iceberg-rust", rev = "f522a4335ba2a10369590655bce797eb5891dbe9" }
+iceberg = { git = "https://github.com/pivotlake/iceberg-rust", rev = "a6a62696a4c009b4ba219df6b6cf8637e608345c" }
 # The table metadata cache looks every footer a scan takes up by its file's
 # path, and finds a held key by a borrowed view of it.
 ahash = { workspace = true }

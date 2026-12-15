@@ -2938,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?rev=f522a4335ba2a10369590655bce797eb5891dbe9#f522a4335ba2a10369590655bce797eb5891dbe9"
+source = "git+https://github.com/pivotlake/iceberg-rust?rev=a6a62696a4c009b4ba219df6b6cf8637e608345c#a6a62696a4c009b4ba219df6b6cf8637e608345c"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2997,7 +2997,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?rev=f522a4335ba2a10369590655bce797eb5891dbe9#f522a4335ba2a10369590655bce797eb5891dbe9"
+source = "git+https://github.com/pivotlake/iceberg-rust?rev=a6a62696a4c009b4ba219df6b6cf8637e608345c#a6a62696a4c009b4ba219df6b6cf8637e608345c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3017,7 +3017,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?rev=f522a4335ba2a10369590655bce797eb5891dbe9#f522a4335ba2a10369590655bce797eb5891dbe9"
+source = "git+https://github.com/pivotlake/iceberg-rust?rev=a6a62696a4c009b4ba219df6b6cf8637e608345c#a6a62696a4c009b4ba219df6b6cf8637e608345c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3027,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?rev=f522a4335ba2a10369590655bce797eb5891dbe9#f522a4335ba2a10369590655bce797eb5891dbe9"
+source = "git+https://github.com/pivotlake/iceberg-rust?rev=a6a62696a4c009b4ba219df6b6cf8637e608345c#a6a62696a4c009b4ba219df6b6cf8637e608345c"
 dependencies = [
  "anyhow",
  "async-trait",
