@@ -1217,6 +1217,26 @@ fn a_column_that_starts_distinct_and_then_repeats_takes_the_dictionary() {
     assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
 }
 
+/// Equal values next to each other are one dictionary entry also when each
+/// row holds its own copy of the bytes.
+#[test]
+fn equal_values_in_separate_copies_share_a_dictionary_entry() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("a value too long to sit inside a view {}", i / 1_000))
+        .collect();
+    let column: ArrayRef = Arc::new(arrow_array::StringViewArray::from_iter_values(&values));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
 /// A date column that falls out of the dictionary still writes: every step of
 /// the encode path has to know the type, not just the value encoders, and a
 /// small row group is enough to tip a column of few distinct dates out.
