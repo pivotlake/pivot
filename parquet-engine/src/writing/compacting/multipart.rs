@@ -2,7 +2,8 @@
 //! publishes the results in file order only after every completion succeeds.
 
 use super::part_assembler::PartAssembler;
-use super::{SortKeyOrderError, encode_columns, shredding_plan, validate_input};
+use super::shredding_plan::OutputLayout;
+use super::{SortKeyOrderError, encode_columns, validate_input};
 use crate::thrift::footer::FileMetaData;
 use crate::types::page_locations::FilePageLocations;
 use crate::writing::ROW_GROUP_ROWS;
@@ -48,33 +49,54 @@ pub fn compact_to_object_store(
     if group_count == 0 {
         return Ok(Vec::new());
     }
-    let shredding = shredding_plan::plan_compaction_shredding(dispatcher, table)?;
-    let schema = shredding.schema.clone();
-    let columns = encode_columns(dispatcher, table, sort_columns, ROW_GROUP_ROWS, shredding)?;
-
-    let workers = dispatcher.worker_count();
+    let layout = OutputLayout::start(table)?;
     let opened_uploads = Arc::new(SegQueue::new());
-    let assembler = PartAssembler::new(
-        schema,
-        group_count,
-        target_file_bytes,
-        store.clone(),
-        directory.clone(),
-        opened_uploads.clone(),
-    );
-    let completed = columns
-        .chain_on_single_worker(dispatcher.next_worker(), assembler)
-        .chain(
-            shared_work_queue_waking_io_waiters::<Part>(workers)
-                .into_iter()
-                .collect(),
-            DefaultUnaryFactory::<PartUploader>::create_for_workers(workers),
-        )
-        .chain_on_single_worker(
-            dispatcher.next_worker(),
-            DefaultUnaryFactory::<MultipartCompleter>::new(),
-        )
-        .collect();
+    // The sample for the output layout is read while the sort keys are read
+    // and merged: neither waits for the other's answer from the store.
+    let completed = std::thread::scope(|scope| {
+        let sampling = layout
+            .is_unplanned()
+            .then(|| scope.spawn(|| layout.sample_and_plan(dispatcher, table)));
+        let completed = (|| {
+            let columns = encode_columns(
+                dispatcher,
+                table,
+                sort_columns,
+                ROW_GROUP_ROWS,
+                layout.clone(),
+            )?;
+            let workers = dispatcher.worker_count();
+            let assembler = PartAssembler::new(
+                layout.clone(),
+                group_count,
+                target_file_bytes,
+                store.clone(),
+                directory.clone(),
+                opened_uploads.clone(),
+            );
+            let completed = columns
+                .chain_on_single_worker(dispatcher.next_worker(), assembler)
+                .chain(
+                    shared_work_queue_waking_io_waiters::<Part>(workers)
+                        .into_iter()
+                        .collect(),
+                    DefaultUnaryFactory::<PartUploader>::create_for_workers(workers),
+                )
+                .chain_on_single_worker(
+                    dispatcher.next_worker(),
+                    DefaultUnaryFactory::<MultipartCompleter>::new(),
+                )
+                .collect()?;
+            Ok::<_, MultipartError>(completed)
+        })();
+        // A sample that could not be read fails the columns waiting for its
+        // layout, and its own error says why.
+        match sampling.map(|sampling| sampling.join()) {
+            Some(Ok(Err(error))) => Err(error.into()),
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            Some(Ok(Ok(()))) | None => completed,
+        }
+    });
 
     let uploads: Vec<_> = std::iter::from_fn(|| opened_uploads.pop()).collect();
     let outcome = (|| {
