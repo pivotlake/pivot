@@ -188,6 +188,8 @@ pub mod ffi {
 
     unsafe extern "C++" {
         include!("duckdb-planner/src/duckdb_bridge/cpp/bridge.h");
+
+        fn convert_case(codepoint: u32, uppercase: bool) -> u32;
         type DuckPlannerContext;
 
         /// Owns the resolved DuckDB plan tree returned by `extract_plan` (and

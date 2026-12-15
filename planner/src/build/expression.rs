@@ -376,6 +376,10 @@ impl Function {
             "normalized_interval" => Ok(Function::NormalizedInterval(NormalizedInterval {
                 input: Box::new(Expression::from_handle(function_args(func, 1)?[0])?),
             })),
+            "upper" | "lower" => Ok(Function::ChangeCase {
+                input: Box::new(Expression::from_handle(function_args(func, 1)?[0])?),
+                uppercase: name == "upper",
+            }),
             "contains" => Ok(Function::Contains(Contains::from_handle(func)?)),
             // DuckDB's optimizer rewrites `LIKE 'foo%'` into `prefix(col, 'foo')`
             // and `LIKE '%foo'` into `suffix(col, 'foo')`.
