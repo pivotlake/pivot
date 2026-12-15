@@ -123,7 +123,7 @@ use std::sync::Arc;
 
 use dispatch::{
     ChannelInputSender, ChannelSourceFactory, DataFlowDispatcher, DefaultUnaryFactory,
-    OperatorFactory, OperatorSpec, shared_work_queue,
+    OperatorFactory, OperatorSpec, shared_work_queue_waking_io_waiters,
 };
 
 use crate::reading::compaction_scan;
@@ -141,7 +141,11 @@ fn encoding_queue<T: Send>(
     workers: usize,
     coordinator_worker: usize,
 ) -> Vec<dispatch::SharedWorkQueueChannelFactory<T>> {
-    let mut channels: Vec<_> = shared_work_queue(workers).into_iter().collect();
+    // Every worker has reads and uploads in flight, so an idle one waits for
+    // those and has to be woken for a job.
+    let mut channels: Vec<_> = shared_work_queue_waking_io_waiters(workers)
+        .into_iter()
+        .collect();
     if workers > 1 {
         channels[coordinator_worker].send_only();
     }
@@ -316,7 +320,7 @@ fn merge_sort_keys(
     Ok(OperatorSpec::new(dispatcher, keys)
         .chain_on_single_worker(planner_worker, planner)
         .chain(
-            shared_work_queue::<SortKeyMergeJob>(workers)
+            shared_work_queue_waking_io_waiters::<SortKeyMergeJob>(workers)
                 .into_iter()
                 .collect(),
             DefaultUnaryFactory::<SortKeyMergeExecutor>::create_for_workers(workers),

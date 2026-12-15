@@ -16,7 +16,8 @@ use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
     RecordBatchOperatorSpec, RootUnaryOperatorFactory, UnaryOperatorFactory, return_to_worker_mpsc,
-    shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
+    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
+    to_single_worker_mpsc,
 };
 
 use crate::{
@@ -81,14 +82,20 @@ where
     let workers = input.dispatcher().worker_count();
     // Match the indexer's page order to the queues. Shared FIFO queues
     // preserve the fetcher's priority, while local queues pop newest first.
+    // A scan in request order reads far ahead, so its idle workers wait for
+    // their reads and have to be woken for a row group or a page.
     if prefer_request_order {
         let pages = input.chain(
-            shared_work_queue(workers).into_iter().collect(),
+            shared_work_queue_waking_io_waiters(workers)
+                .into_iter()
+                .collect(),
             super::indexer::FifoIndexerFactory::create_for_workers(workers),
         );
         decode_pages(
             pages,
-            shared_work_queue(workers).into_iter().collect(),
+            shared_work_queue_waking_io_waiters(workers)
+                .into_iter()
+                .collect(),
             use_page_cache,
             add_row_group_metadata,
             eq_predicates,

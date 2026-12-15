@@ -20,6 +20,8 @@ use std::sync::Arc;
 pub struct SharedWorkQueueChannelFactory<T: Send> {
     queue: Arc<Injector<T>>,
     receive: bool,
+    /// Whether a send also wakes a worker that waits for its IO.
+    wakes_io_waiters: bool,
 }
 
 // `Injector<T>` is shared through the `Arc`, so cloning the factory needs no
@@ -29,6 +31,7 @@ impl<T: Send> Clone for SharedWorkQueueChannelFactory<T> {
         Self {
             queue: self.queue.clone(),
             receive: self.receive,
+            wakes_io_waiters: self.wakes_io_waiters,
         }
     }
 }
@@ -50,6 +53,7 @@ impl<T: Send> SharedWorkQueueChannelFactory<T> {
     pub fn build_sender(&self) -> SharedWorkQueueSender<T> {
         SharedWorkQueueSender {
             queue: self.queue.clone(),
+            wakes_io_waiters: self.wakes_io_waiters,
         }
     }
 }
@@ -75,12 +79,17 @@ impl<T: Send + 'static> ChannelFactory<T> for SharedWorkQueueChannelFactory<T> {
 
 pub struct SharedWorkQueueSender<T> {
     queue: Arc<Injector<T>>,
+    wakes_io_waiters: bool,
 }
 
 impl<T> Sender<T> for SharedWorkQueueSender<T> {
     fn send(&mut self, item: T) -> channels::Result<()> {
         self.queue.push(item);
-        worker_waker().notify_one();
+        if self.wakes_io_waiters {
+            worker_waker().notify_one_waiting();
+        } else {
+            worker_waker().notify_one();
+        }
         Ok(())
     }
 }
@@ -120,6 +129,25 @@ pub fn shared_work_queue<T: Send>(
     (0..worker_count).map(move |_| SharedWorkQueueChannelFactory {
         queue: queue.clone(),
         receive: true,
+        wakes_io_waiters: false,
+    })
+}
+
+/// Creates `worker_count` endpoints backed by one queue, whose sends also
+/// wake a worker that waits for its IO when no worker is parked.
+///
+/// For a dataflow whose workers all keep IO in flight that takes long, such
+/// as uploads: an idle worker of it waits for its IO instead of parking, and
+/// would otherwise sleep until that IO completes while work sits in the
+/// queue. Waking it costs a system call, which the work has to be worth.
+pub fn shared_work_queue_waking_io_waiters<T: Send>(
+    worker_count: usize,
+) -> impl IntoIterator<Item = SharedWorkQueueChannelFactory<T>> {
+    let queue = Arc::new(Injector::new());
+    (0..worker_count).map(move |_| SharedWorkQueueChannelFactory {
+        queue: queue.clone(),
+        receive: true,
+        wakes_io_waiters: true,
     })
 }
 

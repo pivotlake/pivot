@@ -85,7 +85,8 @@ pub struct WorkerWaker {
     wake_count: AtomicU64,
     /// Monotonic counter bumped only by notifications that may interrupt a
     /// ring wait ([`notify`](Self::notify), [`notify_slot`](Self::notify_slot),
-    /// [`notify_delegated`](Self::notify_delegated)). Data-availability sends
+    /// [`notify_delegated`](Self::notify_delegated),
+    /// [`notify_one_waiting`](Self::notify_one_waiting)). Data-availability sends
     /// ([`notify_one`](Self::notify_one)) leave it alone, so a worker with IO
     /// in flight can still block: it is guaranteed a kernel wakeup when its
     /// own IO completes and picks the new work up then.
@@ -194,6 +195,27 @@ impl WorkerWaker {
             }
         }
         false
+    }
+
+    /// Record a data-availability notification and wake one worker that
+    /// waits: a thread-parked one if there is any, otherwise one blocked in
+    /// its IO ring wait.
+    ///
+    /// [`notify_one`](Self::notify_one) leaves a worker in its ring wait
+    /// asleep because its own IO completes soon. Where the IO in flight takes
+    /// long, as the upload of a large part does, and every worker has some,
+    /// new work would wait that long for a worker. Returns whether a worker
+    /// was woken.
+    pub fn notify_one_waiting(&self) -> bool {
+        self.wake_count.fetch_add(1, Ordering::SeqCst);
+        self.ring_wake_count.fetch_add(1, Ordering::SeqCst);
+        if !self.any_parked() {
+            return false;
+        }
+        let start = self.next_wake.fetch_add(1, Ordering::Relaxed);
+        let slots = (0..self.slots.len()).map(|i| &self.slots[(start + i) % self.slots.len()]);
+        slots.clone().any(|slot| self.wake_thread_parked_slot(slot))
+            || slots.into_iter().any(|slot| self.wake_slot(slot))
     }
 
     /// Record a notification and wake worker `local_idx` if it is parked,
@@ -532,6 +554,28 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(waker.parked_workers.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_notification_for_waiting_workers_stops_the_next_ring_wait() {
+        let waker = WorkerWaker::new(1);
+        let last_seen = waker.ring_wake_count();
+
+        waker.notify_one_waiting();
+
+        assert!(!waker.begin_ring_wait(0, last_seen));
+    }
+
+    #[test]
+    fn a_notification_for_waiting_workers_wakes_a_parked_worker() {
+        let waker = Arc::new(WorkerWaker::new(1));
+        let parked = park_worker(&waker, 0);
+        await_parked(&waker, 1);
+
+        let woke = waker.notify_one_waiting();
+
+        parked.join().unwrap();
+        assert!(woke);
     }
 
     /// Only a release build without `unbounded-park` bounds the park, so this

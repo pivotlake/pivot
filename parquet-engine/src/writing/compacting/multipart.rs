@@ -12,7 +12,7 @@ use dispatch::io::{HttpResponseBody, HttpUploadRequest, OpenFile, RemoteFile};
 use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 use dispatch::{
     DataFlowDispatcher, DefaultUnaryFactory, OperatorIO, Sender, Unary, UnaryResult,
-    shared_work_queue,
+    shared_work_queue_waking_io_waiters,
 };
 use object_storage::{FileRef, MultipartUpload, ObjectPath, ObjectStore, StoreError};
 use std::collections::{BTreeMap, HashMap};
@@ -65,7 +65,9 @@ pub fn compact_to_object_store(
     let completed = columns
         .chain_on_single_worker(dispatcher.next_worker(), assembler)
         .chain(
-            shared_work_queue::<Part>(workers).into_iter().collect(),
+            shared_work_queue_waking_io_waiters::<Part>(workers)
+                .into_iter()
+                .collect(),
             DefaultUnaryFactory::<PartUploader>::create_for_workers(workers),
         )
         .chain_on_single_worker(
