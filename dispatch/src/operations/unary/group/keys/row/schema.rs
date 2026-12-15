@@ -37,6 +37,7 @@ impl RowKeySchema {
             // the planner must only route those.
             assert!(
                 t.is_integer()
+                    || matches!(t, DataType::Float32 | DataType::Float64)
                     || matches!(t, DataType::Decimal64(_, _) | DataType::Decimal128(_, _))
                     || *t == DataType::Utf8View,
                 "row key column type not supported: {t}"

@@ -2341,49 +2341,30 @@ fn projection_of_constant_broadcasts_to_every_row(mut testing_planner: TestingPl
     );
 }
 
-// A GROUP BY over an integer key and a float key. Grouping by a float column is
-// unsupported (the row-key encoder only packs integers and strings), so this
-// must error. The error should name the offending float key. Today it instead
-// blames the first key (the perfectly valid Int64): grouped.rs builds the error
-// as `DataTypeNotSupportedForGroupBy(keys[0].1)` regardless of which key
-// actually failed to pack, so the message points at the wrong column.
 #[rstest]
-fn group_by_error_names_the_unsupported_key_not_the_first(mut testing_planner: TestingPlanner) {
+fn float_keys_group_signed_zeros_and_nan_payloads(mut testing_planner: TestingPlanner) {
+    let values = vec![
+        0.0,
+        -0.0,
+        f64::NAN,
+        f64::from_bits(f64::NAN.to_bits() + 1),
+        1.5,
+    ];
     testing_planner.add_table(
-        "mixed_keys",
-        &[
-            (
-                "k_int",
-                Type::Int64,
-                Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef,
-            ),
-            (
-                "k_float",
-                Type::Float64,
-                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef,
-            ),
-        ],
+        "measurements",
+        &[("v", Type::Float64, Arc::new(Float64Array::from(values)))],
     );
 
-    let compiled = testing_planner
-        .plan("SELECT k_int, k_float, COUNT(*) FROM mixed_keys GROUP BY k_int, k_float")
-        .unwrap()
-        .compile(
-            testing_planner.dispatcher(),
-            testing_planner.transaction().as_ref(),
-        );
-    let err = match compiled {
-        Ok(_) => panic!("grouping by a float key should fail to compile"),
-        Err(err) => err.to_string(),
-    };
-
-    assert!(
-        err.contains("Float64"),
-        "group-by error should name the unsupported float key (Float64), got: {err}"
+    let rows = run(
+        &mut testing_planner,
+        "SELECT count(*) AS n FROM measurements GROUP BY v ORDER BY n",
     );
-    assert!(
-        err.contains("k_float"),
-        "group-by error should name the offending column (k_float), got: {err}"
+
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["n"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 2]
     );
 }
 

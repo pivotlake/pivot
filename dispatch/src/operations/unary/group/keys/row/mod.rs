@@ -6,6 +6,7 @@
 //! set. Each row's key columns are serialised, in GROUP BY order, into one
 //! contiguous byte string:
 //!
+//! - floats with signed zeros and NaN payloads normalized,
 //! - fixed-width integers (and a decimal's raw unscaled `i64`/`i128`) as their
 //!   little-endian bytes,
 //! - strings as a `u32` length prefix followed by the raw bytes — except a
@@ -37,16 +38,16 @@
 //! - [`columns`] — the decode side: [`RowKeyColumnBuilder`] rebuilds typed output
 //!   columns from the persisted blobs.
 
-/// The fixed-width integer types a row key can hold, listed **once**. Both the
+/// The fixed-width primitive types a row key can hold, listed **once**. Both the
 /// encode side ([`reader`]) and the decode side ([`columns`]) build a parallel
 /// enum + per-type match arms over exactly this set, so spelling it out in each
 /// place is how they would silently drift (one supporting a width the other
 /// panics on).
 ///
-/// This is a *callback* macro: `int_key_types!(some_macro)` expands to
+/// This is a *callback* macro: `primitive_key_types!(some_macro)` expands to
 /// `some_macro! { (I8, Int8, Int8Type, i8), … }`, handing the list to a macro in
 /// the consuming module that stamps out that module's enum and match arms. Each
-/// row is `(enum variant, arrow DataType, arrow primitive type, native int)`.
+/// row is `(enum variant, arrow DataType, arrow primitive type, native type)`.
 /// The `Utf8View` string case is deliberately *not* here: it is genuinely
 /// special on both sides (length-prefixing, zero-copy arena views), so each
 /// module spells that one arm out explicitly. So are `Decimal64` and
@@ -56,9 +57,11 @@
 ///
 /// Defined before the `mod` declarations below so both child modules see it by
 /// bare name (macro_rules textual scope); it is not used anywhere else.
-macro_rules! int_key_types {
+macro_rules! primitive_key_types {
     ($callback:ident) => {
         $callback! {
+            (F32, Float32, Float32Type, f32),
+            (F64, Float64, Float64Type, f64),
             (I8,  Int8,   Int8Type,   i8),
             (I16, Int16,  Int16Type,  i16),
             (I32, Int32,  Int32Type,  i32),

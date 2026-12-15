@@ -119,10 +119,10 @@ impl Aggregate {
             if !matches!(g, Expression::Ref(_)) {
                 let result = g.result_type()?;
                 let ty = match result {
-                    // An integer key groups at its declared width, as a plain
+                    // A numeric key groups at its declared width, as a plain
                     // column of that width does, so the key column comes out
                     // in the type the plan declares for it.
-                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => result,
+                    Type::Float32 | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => result,
                     _ => canonical_input_type(&result).ok_or(
                         Error::DataTypeNotSupportedForGroupBy {
                             column: None,
