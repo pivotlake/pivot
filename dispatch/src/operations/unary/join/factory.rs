@@ -180,8 +180,8 @@ pub fn create_for_workers<
     );
     debug_assert_eq!(EMIT_MARK_COLUMN, matches!(spec.kind, JoinKind::ProbeMark));
     debug_assert!(
-        !STOP_AFTER_FIRST_MATCH || spec.build_output_indices.is_empty(),
-        "the first-match path does not record build rows"
+        !STOP_AFTER_FIRST_MATCH || TRACK_MATCHED_BUILD_ROWS || spec.build_output_indices.is_empty(),
+        "the first-match path records no build rows, so build columns can only come from the scan of the flagged rows"
     );
     debug_assert!(
         !(DISCARD_MATCHED_ROWS && TRACK_UNMATCHED_PROBE_ROWS)

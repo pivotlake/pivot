@@ -755,6 +755,115 @@ fn every_unmatched_build_row_reaches_a_build_anti_join_output() {
     assert_eq!(ids, expected);
 }
 
+#[test]
+fn a_build_anti_join_drops_every_build_row_of_a_key_many_probe_rows_share() {
+    let d = dispatch(4);
+    // A hundred keys on 300 build rows each. Each of the eight probe batches
+    // holds the even keys alone, every one of them 200 times.
+    let build_ids: Vec<i64> = (0..30_000).map(|row| row % 100).collect();
+    let even_ids: Vec<i64> = (0..10_000).map(|row| row % 50 * 2).collect();
+    let build = values_input(&d, vec![int64_batch("id", &build_ids)]).record_batches();
+    let probe = values_input(&d, vec![int64_batch("id", &even_ids); 8]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Int64], build_anti_join(vec![0]))
+        .collect()
+        .unwrap();
+
+    let mut ids = collect_i64s(&results, 0);
+    ids.sort();
+    let mut odd_build_ids: Vec<i64> = build_ids.into_iter().filter(|id| id % 2 != 0).collect();
+    odd_build_ids.sort();
+    assert_eq!(ids, odd_build_ids);
+}
+
+#[test]
+fn a_build_anti_join_over_many_repeated_keys_drops_only_the_rows_of_matched_keys() {
+    let d = dispatch(4);
+    // Twenty thousand keys on three build rows each, enough keys for many of
+    // them to share a slot of the hash table with another key. The probe side
+    // holds every even key four times.
+    let build_ids: Vec<i64> = (0..60_000).map(|row| row % 20_000).collect();
+    let even_ids: Vec<i64> = (0..20_000).step_by(2).collect();
+    let build = values_input(&d, vec![int64_batch("id", &build_ids)]).record_batches();
+    let probe = values_input(&d, vec![int64_batch("id", &even_ids); 4]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Int64], build_anti_join(vec![0]))
+        .collect()
+        .unwrap();
+
+    let mut ids = collect_i64s(&results, 0);
+    ids.sort();
+    let mut odd_build_ids: Vec<i64> = build_ids.into_iter().filter(|id| id % 2 != 0).collect();
+    odd_build_ids.sort();
+    assert_eq!(ids, odd_build_ids);
+}
+
+#[test]
+fn a_build_anti_join_emits_a_null_keyed_build_row() {
+    let d = dispatch(1);
+    let nullable = |values: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+        .unwrap()
+    };
+    let build = values_input(&d, vec![nullable(vec![None, Some(10), Some(30)])]).record_batches();
+    let probe = values_input(&d, vec![nullable(vec![Some(10), None])]).record_batches();
+
+    // The null-keyed build row reaches the output, so the output field must
+    // admit nulls.
+    let mut spec = build_anti_join(vec![0]);
+    spec.build_fields = vec![Field::new("f0", DataType::Int64, true)];
+    let results = probe
+        .join(build, &[DataType::Int64], spec)
+        .collect()
+        .unwrap();
+
+    // A null key matches nothing, not even the probe side's null: the null
+    // build row and 30 come out, 10 stays in.
+    let mut ids: Vec<Option<i64>> = results
+        .iter()
+        .flat_map(|batch| int64_column(batch, 0).iter().collect::<Vec<_>>())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec![None, Some(30)]);
+}
+
+#[test]
+fn a_build_anti_join_on_a_string_key_drops_every_build_row_of_a_matched_key() {
+    let d = dispatch(4);
+    // One name is too long to sit inside its string view.
+    let build_names = [
+        "apple",
+        "banana",
+        "a-name-too-long-to-inline",
+        "apple",
+        "cherry",
+        "a-name-too-long-to-inline",
+    ];
+    let probe_names = ["apple", "a-name-too-long-to-inline", "durian", "apple"];
+    let build = values_input(
+        &d,
+        vec![strings_and_ints(&build_names, &[1, 2, 3, 4, 5, 6])],
+    )
+    .record_batches();
+    let probe =
+        values_input(&d, vec![strings_and_ints(&probe_names, &[0, 0, 0, 0])]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Utf8View], build_anti_join(vec![1]))
+        .collect()
+        .unwrap();
+
+    // Build rows 2 and 5 hold the names no probe row carries.
+    let mut values = collect_i64s(&results, 0);
+    values.sort();
+    assert_eq!(values, vec![2, 5]);
+}
+
 /// A build-side semi join keyed on column 0 of both sides, emitting the
 /// listed build columns once for every build row some probe row matched, and
 /// no probe column.
@@ -806,6 +915,108 @@ fn every_matched_build_row_reaches_a_build_semi_join_output() {
     ids.sort();
     let expected: Vec<i64> = (0..30_000).step_by(3).collect();
     assert_eq!(ids, expected);
+}
+
+#[test]
+fn a_build_semi_join_emits_every_build_row_of_a_key_many_probe_rows_share() {
+    let d = dispatch(4);
+    // A hundred keys on 300 build rows each. Each of the eight probe batches
+    // holds the even keys alone, every one of them 200 times.
+    let build_ids: Vec<i64> = (0..30_000).map(|row| row % 100).collect();
+    let even_ids: Vec<i64> = (0..10_000).map(|row| row % 50 * 2).collect();
+    let build = values_input(&d, vec![int64_batch("id", &build_ids)]).record_batches();
+    let probe = values_input(&d, vec![int64_batch("id", &even_ids); 8]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Int64], build_semi_join(vec![0]))
+        .collect()
+        .unwrap();
+
+    let mut ids = collect_i64s(&results, 0);
+    ids.sort();
+    let mut even_build_ids: Vec<i64> = build_ids.into_iter().filter(|id| id % 2 == 0).collect();
+    even_build_ids.sort();
+    assert_eq!(ids, even_build_ids);
+}
+
+#[test]
+fn a_build_semi_join_over_many_repeated_keys_emits_only_the_rows_of_matched_keys() {
+    let d = dispatch(4);
+    // Twenty thousand keys on three build rows each, enough keys for many of
+    // them to share a slot of the hash table with another key. The probe side
+    // holds every even key four times.
+    let build_ids: Vec<i64> = (0..60_000).map(|row| row % 20_000).collect();
+    let even_ids: Vec<i64> = (0..20_000).step_by(2).collect();
+    let build = values_input(&d, vec![int64_batch("id", &build_ids)]).record_batches();
+    let probe = values_input(&d, vec![int64_batch("id", &even_ids); 4]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Int64], build_semi_join(vec![0]))
+        .collect()
+        .unwrap();
+
+    let mut ids = collect_i64s(&results, 0);
+    ids.sort();
+    let mut even_build_ids: Vec<i64> = build_ids.into_iter().filter(|id| id % 2 == 0).collect();
+    even_build_ids.sort();
+    assert_eq!(ids, even_build_ids);
+}
+
+#[test]
+fn a_build_semi_join_never_emits_a_null_keyed_build_row() {
+    let d = dispatch(1);
+    let nullable = |values: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+        .unwrap()
+    };
+    let build = values_input(&d, vec![nullable(vec![None, Some(10), Some(30)])]).record_batches();
+    let probe = values_input(&d, vec![nullable(vec![Some(10), None])]).record_batches();
+
+    // The build column admits nulls, so the output field read from it does too.
+    let mut spec = build_semi_join(vec![0]);
+    spec.build_fields = vec![Field::new("f0", DataType::Int64, true)];
+    let results = probe
+        .join(build, &[DataType::Int64], spec)
+        .collect()
+        .unwrap();
+
+    // A null key matches nothing, not even the probe side's null.
+    assert_eq!(collect_i64s(&results, 0), vec![10]);
+}
+
+#[test]
+fn a_build_semi_join_on_a_string_key_emits_every_build_row_of_a_matched_key() {
+    let d = dispatch(4);
+    // One name is too long to sit inside its string view.
+    let build_names = [
+        "apple",
+        "banana",
+        "a-name-too-long-to-inline",
+        "apple",
+        "cherry",
+        "a-name-too-long-to-inline",
+    ];
+    let probe_names = ["apple", "a-name-too-long-to-inline", "durian", "apple"];
+    let build = values_input(
+        &d,
+        vec![strings_and_ints(&build_names, &[1, 2, 3, 4, 5, 6])],
+    )
+    .record_batches();
+    let probe =
+        values_input(&d, vec![strings_and_ints(&probe_names, &[0, 0, 0, 0])]).record_batches();
+
+    let results = probe
+        .join(build, &[DataType::Utf8View], build_semi_join(vec![1]))
+        .collect()
+        .unwrap();
+
+    // Build rows 1 and 4 hold "apple", rows 3 and 6 the long name.
+    let mut values = collect_i64s(&results, 0);
+    values.sort();
+    assert_eq!(values, vec![1, 3, 4, 6]);
 }
 
 #[test]

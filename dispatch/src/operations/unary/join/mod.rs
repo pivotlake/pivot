@@ -44,6 +44,12 @@
 //! one output row per build row however many probe rows matched it, again as
 //! build columns alone.
 //!
+//! Without a residual predicate, either build-side kind walks the build rows
+//! holding a key once: the first probe row to reach the key flags them all,
+//! and every later probe row with that key stops at its first match. So a
+//! key that repeats on both sides costs its build rows plus its probe rows,
+//! not their product.
+//!
 //! A mark join ([`JoinKind::ProbeMark`]) emits every probe row with a
 //! `mark` boolean column instead of filtering: TRUE on a match, FALSE on a
 //! miss, NULL where SQL's three-valued `IN` cannot call the miss FALSE. It

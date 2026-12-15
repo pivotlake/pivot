@@ -50,6 +50,13 @@
 //! flagged build rows; its drain stops at the same point, since a matched
 //! pair's flag store is all of its contribution too.
 //!
+//! A build-side semi or anti join without a residual collects no pairs
+//! either, and stores the flags from the match loop. The first probe row to
+//! reach a key flags every build row holding it. Every later probe row with
+//! that key, on any worker, finds the first of those build rows flagged and
+//! leaves its candidates there. The build rows of a key are therefore walked
+//! once, however many probe rows share the key.
+//!
 //! A join with a residual predicate ([`JoinSpec::residual_filters`]) weighs
 //! the collected matches once more in the drain: the matched rows of both
 //! sides are gathered into one combined batch, the predicate evaluated over
@@ -76,7 +83,7 @@ use arrow::compute::filter_record_batch;
 use arrow_array::{BooleanArray, RecordBatch};
 use std::cmp::min;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const RING_SIZE: usize = 64;
 const MASK: usize = RING_SIZE - 1;
@@ -121,14 +128,16 @@ macro_rules! with_outputter {
 /// | ProbeOuter |            |             | x            |               |      |
 /// | ProbeSemi  |            | x (*)       |              |               |      |
 /// | ProbeAnti  |            | x (*)       | x            | x             |      |
-/// | BuildAnti  | x          |             |              | x             |      |
-/// | BuildSemi  | x          |             |              | x             |      |
+/// | BuildAnti  | x          | x (*)       |              | x             |      |
+/// | BuildSemi  | x          | x (*)       |              | x             |      |
 /// | ProbeMark  |            | x           | x            |               | x    |
 ///
 /// (*) Only without a residual filter, which may still reject the first
 /// match. With one, a probe semi join runs as an inner join whose residual
-/// deduplicates, and a probe anti join records every pair so that the pairs
-/// the residual keeps settle their probe rows.
+/// deduplicates, a probe anti join records every pair so that the pairs the
+/// residual keeps settle their probe rows, and a build-side semi or anti join
+/// records every pair so that only the pairs the residual keeps flag their
+/// build rows.
 pub struct Probe<
     K: JoinKey,
     // The build side keeps one "matched" byte per stored row. Every pair that
@@ -141,11 +150,14 @@ pub struct Probe<
     const TRACK_MATCHED_BUILD_ROWS: bool,
     // Leave the candidate loop at a probe row's first verified match and
     // record only the probe row, never a build row id, which is what makes a
-    // semi join emit each probe row at most once. An anti or mark join
-    // records nothing for the row at all, since its output comes from the
-    // rows that never get here. Sound only when a match cannot be undone
-    // later, so it requires no residual filter. `drain` skips the
-    // build-column gather since nothing was recorded for it.
+    // semi join emit each probe row at most once. A probe-side anti join or
+    // a mark join records nothing for the row at all, since its output comes
+    // from the rows that never get here. A build-side semi or anti join
+    // records nothing either: it leaves the loop when the first match's build
+    // row is already flagged, and otherwise flags every build row holding
+    // the key. Sound only when a match cannot be undone later, so it requires
+    // no residual filter. `drain` skips the build-column gather since nothing
+    // was recorded for it.
     const STOP_AFTER_FIRST_MATCH: bool,
     // Remember, per probe batch, which probe rows ended up with no surviving
     // match: rows the bloom filter rejects, rows whose every candidate fails
@@ -160,10 +172,8 @@ pub struct Probe<
     // output then comes entirely from one side's unmatched pass (anti joins)
     // or from the flagged build rows (build semi), so exactly one of
     // `TRACK_MATCHED_BUILD_ROWS` and `TRACK_UNMATCHED_PROBE_ROWS` must be set.
-    // With `TRACK_MATCHED_BUILD_ROWS`, `STOP_AFTER_FIRST_MATCH` must not be
-    // set: every candidate has to be inspected so that its build row is
-    // flagged. A probe row's fate is settled by its first match, so a
-    // probe-side anti join may stop there.
+    // Since no pair is ever an output row, either side may be combined with
+    // `STOP_AFTER_FIRST_MATCH`.
     const DISCARD_MATCHED_ROWS: bool,
     // Emit every probe row of every batch, in input order, with a trailing
     // nullable boolean column and no build columns: TRUE for a row with a
@@ -224,17 +234,17 @@ impl<
             "cannot track unmatched rows on both sides"
         );
 
+        // A build-side outer join emits every pair, so it has to collect
+        // them all. Only a join that discards its pairs may flag build rows
+        // from the first-match path.
+        debug_assert!(
+            !(STOP_AFTER_FIRST_MATCH && TRACK_MATCHED_BUILD_ROWS) || DISCARD_MATCHED_ROWS,
+            "a build-side outer join must collect every candidate match"
+        );
+
         if DISCARD_MATCHED_ROWS {
             // An anti or build-side semi join emits rows from exactly one
-            // side, decided by that side's fate tracking. On the build side
-            // every candidate match flags its own build row, so the join
-            // must inspect them all and cannot use the semi join's
-            // first-match shortcut. On the probe side one match settles the
-            // row.
-            debug_assert!(
-                !STOP_AFTER_FIRST_MATCH || TRACK_UNMATCHED_PROBE_ROWS,
-                "a join flagging its matched build rows must inspect every candidate match"
-            );
+            // side, decided by that side's fate tracking.
             debug_assert_ne!(
                 TRACK_MATCHED_BUILD_ROWS, TRACK_UNMATCHED_PROBE_ROWS,
                 "a join discarding its matched rows must track fates on exactly one side"
@@ -401,6 +411,7 @@ impl<
         > {
             keys,
             rows,
+            build_row_flags: &build_rows.matched,
             reader,
             verifier,
             probe_batch: batch,
@@ -578,6 +589,9 @@ struct ProbeWindow<
 > {
     keys: &'a MultiSlabBuffer<K::Stored>,
     rows: &'a MultiSlabBuffer<R>,
+    /// The matched flag of every stored build row, by row id. Empty unless
+    /// the join tracks its matched build rows.
+    build_row_flags: &'a MultiSlabBuffer<u8>,
     reader: K::Reader<'b>,
     verifier: K::Verifier<'a>,
     /// The full probed batch, which the residual predicate's probe columns
@@ -627,8 +641,10 @@ impl<
     }
 
     /// Record what probe row `probe_row` matches among its slot's candidates.
-    /// The regular path records every match; the first-match path returns as
-    /// soon as it finds one.
+    /// The regular path records every match. The first-match path returns at
+    /// the first one, except for the probe row that is first to reach a key
+    /// of a build-side semi or anti join, which flags every build row holding
+    /// the key.
     #[inline(always)]
     fn record_matches(
         &mut self,
@@ -638,6 +654,7 @@ impl<
         probe_key: K::Stored,
     ) -> unary::Result<()> {
         let mut row_matched_any = false;
+        let mut flags_every_build_row_of_key = false;
         for key_index in keys_start..keys_end {
             let output_idx = self.output.matched;
             debug_assert!(output_idx < self.output.probe_indices.len());
@@ -655,10 +672,36 @@ impl<
             }
 
             if STOP_AFTER_FIRST_MATCH {
-                // This path emits at most one result per probe row, so return
-                // on the first match. It records no build index because every
-                // join kind using this shortcut emits only probe-side data.
+                // This path records no build index: a probe-side kind emits
+                // only probe-side data, at most one result per probe row, and
+                // a build-side kind's match only flags its build row.
                 if key_matches {
+                    if TRACK_MATCHED_BUILD_ROWS {
+                        let build_row: u64 = self.rows[key_index].into();
+                        let flag = unsafe {
+                            AtomicU8::from_ptr(
+                                self.build_row_flags.ptr_at_index(build_row as usize),
+                            )
+                        };
+                        if flags_every_build_row_of_key {
+                            flag.store(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // The probe row that flags a key's first build row
+                        // goes on to flag the others, so a probe row that
+                        // finds the first one flagged has nothing left to do.
+                        // The swap leaves exactly one probe row to do the
+                        // flagging when several workers reach the key at
+                        // once. The load comes before it so that the probe
+                        // rows sharing a key only read its flag, and their
+                        // workers never take the cache line from each other.
+                        if flag.load(Ordering::Relaxed) == 1 || flag.swap(1, Ordering::Relaxed) == 1
+                        {
+                            return Ok(());
+                        }
+                        flags_every_build_row_of_key = true;
+                        continue;
+                    }
                     // A mark or anti join's match contributes nothing beyond
                     // not being a miss: the mark join's marker is TRUE, and
                     // the anti join drops the row, because the miss list

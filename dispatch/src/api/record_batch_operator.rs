@@ -1107,18 +1107,22 @@ impl RecordBatchOperatorSpec {
             JoinKind::ProbeAnti => {
                 self.join_typed::<K, false, true, true, true, false>(build, spec, normalize_build)
             }
-            // Likewise on the build side: the outer join's flag array and
-            // unmatched scan run unchanged, and only the unmatched build rows
-            // come out.
-            JoinKind::BuildAnti => {
+            // A build-side anti join runs the build-side outer join's flag
+            // array and unmatched scan, and only the unmatched build rows
+            // come out. A build-side semi join is that anti join with the
+            // scan's polarity flipped, a runtime byte in the outputter, so it
+            // rides the same instantiations: a match only flags its build
+            // row, and the scan emits the flagged rows instead. With a
+            // residual predicate every pair is recorded, so that only the
+            // pairs the residual keeps flag their build rows.
+            JoinKind::BuildAnti | JoinKind::BuildSemi if spec.residual_filters.is_some() => {
                 self.join_typed::<K, true, false, false, true, false>(build, spec, normalize_build)
             }
-            // A build-side semi join is that anti join with the scan's
-            // polarity flipped, a runtime byte in the outputter, so it rides
-            // the same instantiation: a match only flags its build
-            // row, and the scan emits the flagged rows instead.
-            JoinKind::BuildSemi => {
-                self.join_typed::<K, true, false, false, true, false>(build, spec, normalize_build)
+            // Without one, the first probe row to reach a key flags every
+            // build row holding it, and every later probe row with that key
+            // leaves its candidates at the first match.
+            JoinKind::BuildAnti | JoinKind::BuildSemi => {
+                self.join_typed::<K, true, true, false, true, false>(build, spec, normalize_build)
             }
             // A mark join classifies every probe row: the semi join's
             // first-match exit decides the hits, the probe-side miss tracking
