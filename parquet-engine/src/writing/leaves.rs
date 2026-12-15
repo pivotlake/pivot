@@ -107,6 +107,10 @@ pub(super) fn to_parquet_leaves(field: &Field, values: &ArrayRef) -> WriteResult
 struct Defined {
     levels: Option<Arc<[i16]>>,
     max: i16,
+    /// Whether every row is defined all the way to here, so every level is
+    /// `max`. Known from the null counts on the way down, without reading
+    /// the levels.
+    every_row_is_defined: bool,
 }
 
 impl Defined {
@@ -115,6 +119,7 @@ impl Defined {
         Self {
             levels: None,
             max: 0,
+            every_row_is_defined: true,
         }
     }
 
@@ -127,31 +132,33 @@ impl Defined {
             return Self {
                 levels: self.levels.clone(),
                 max: self.max,
+                every_row_is_defined: self.every_row_is_defined,
             };
         }
         let max = self.max + 1;
-        let rows = values.len();
         let nulls = values.nulls().filter(|nulls| nulls.null_count() > 0);
         // A row already absent higher up keeps that level as its final one.
-        let levels: Arc<[i16]> = match (&self.levels, nulls) {
-            (None, None) => std::iter::repeat_n(max, rows).collect(),
-            (None, Some(nulls)) => (0..rows)
-                .map(|row| if nulls.is_valid(row) { max } else { self.max })
+        let absent_above = self
+            .levels
+            .as_deref()
+            .filter(|_| !self.every_row_is_defined);
+        let levels: Arc<[i16]> = match (absent_above, nulls) {
+            (None, None) => std::iter::repeat_n(max, values.len()).collect(),
+            (None, Some(nulls)) => nulls
+                .iter()
+                .map(|is_valid| if is_valid { max } else { self.max })
                 .collect(),
-            (Some(levels), None) => (0..rows)
-                .map(|row| {
-                    if levels[row] < self.max {
-                        levels[row]
-                    } else {
-                        max
-                    }
-                })
+            (Some(levels), None) => levels
+                .iter()
+                .map(|&level| if level < self.max { level } else { max })
                 .collect(),
-            (Some(levels), Some(nulls)) => (0..rows)
-                .map(|row| {
-                    if levels[row] < self.max {
-                        levels[row]
-                    } else if nulls.is_valid(row) {
+            (Some(levels), Some(nulls)) => levels
+                .iter()
+                .zip(nulls.iter())
+                .map(|(&level, is_valid)| {
+                    if level < self.max {
+                        level
+                    } else if is_valid {
                         max
                     } else {
                         self.max
@@ -162,6 +169,7 @@ impl Defined {
         Self {
             levels: Some(levels),
             max,
+            every_row_is_defined: self.every_row_is_defined && nulls.is_none(),
         }
     }
 }
@@ -197,18 +205,15 @@ fn append_leaves(
 /// hand on the levels that say which rows those were.
 fn build_leaf(path: Vec<String>, values: &ArrayRef, defined: Defined) -> WriteResult<Leaf> {
     let values = match &defined.levels {
-        // Nothing on the path is nullable: the values are already what Parquet
-        // stores, and filtering would only copy them.
-        None => values.clone(),
-        Some(levels) => {
+        // Some row is absent: keep the values of the rows that are not.
+        Some(levels) if !defined.every_row_is_defined => {
             let present =
                 BooleanBuffer::collect_bool(levels.len(), |row| levels[row] == defined.max);
-            if present.count_set_bits() == levels.len() {
-                values.clone()
-            } else {
-                arrow_select::filter::filter(values, &BooleanArray::new(present, None))?
-            }
+            arrow_select::filter::filter(values, &BooleanArray::new(present, None))?
         }
+        // Every row is present: the values are already what Parquet stores,
+        // and filtering would only copy them.
+        _ => values.clone(),
     };
     // A nullable leaf's nulls were just dropped with their levels; a null
     // still here sits under a field declared required, and writing it would
