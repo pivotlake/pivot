@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BooleanArray};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field};
 
 use super::encoder::ColumnValues;
@@ -129,14 +130,35 @@ impl Defined {
             };
         }
         let max = self.max + 1;
-        let levels = (0..values.len())
-            .map(|row| match &self.levels {
-                // Already absent higher up: that level is this row's final one.
-                Some(levels) if levels[row] < self.max => levels[row],
-                _ if values.is_null(row) => self.max,
-                _ => max,
-            })
-            .collect();
+        let rows = values.len();
+        let nulls = values.nulls().filter(|nulls| nulls.null_count() > 0);
+        // A row already absent higher up keeps that level as its final one.
+        let levels: Arc<[i16]> = match (&self.levels, nulls) {
+            (None, None) => std::iter::repeat_n(max, rows).collect(),
+            (None, Some(nulls)) => (0..rows)
+                .map(|row| if nulls.is_valid(row) { max } else { self.max })
+                .collect(),
+            (Some(levels), None) => (0..rows)
+                .map(|row| {
+                    if levels[row] < self.max {
+                        levels[row]
+                    } else {
+                        max
+                    }
+                })
+                .collect(),
+            (Some(levels), Some(nulls)) => (0..rows)
+                .map(|row| {
+                    if levels[row] < self.max {
+                        levels[row]
+                    } else if nulls.is_valid(row) {
+                        max
+                    } else {
+                        self.max
+                    }
+                })
+                .collect(),
+        };
         Self {
             levels: Some(levels),
             max,
@@ -179,11 +201,12 @@ fn build_leaf(path: Vec<String>, values: &ArrayRef, defined: Defined) -> WriteRe
         // stores, and filtering would only copy them.
         None => values.clone(),
         Some(levels) => {
-            let present: BooleanArray = levels.iter().map(|&l| l == defined.max).collect();
-            if present.false_count() == 0 {
+            let present =
+                BooleanBuffer::collect_bool(levels.len(), |row| levels[row] == defined.max);
+            if present.count_set_bits() == levels.len() {
                 values.clone()
             } else {
-                arrow_select::filter::filter(values, &present)?
+                arrow_select::filter::filter(values, &BooleanArray::new(present, None))?
             }
         }
     };
