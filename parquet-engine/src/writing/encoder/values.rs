@@ -11,6 +11,9 @@ pub(in crate::writing) trait ColumnValues {
     fn value_count(&self) -> usize;
     /// Fragment number and offset within that fragment, excluding nulls.
     fn position(&self, index: usize) -> (usize, usize);
+    /// How many values from `index` on sit one after another in one
+    /// fragment, the value at `index` included.
+    fn count_consecutive_values(&self, index: usize) -> usize;
 
     fn value_type(&self) -> &DataType {
         self.fragments()[0].data_type()
@@ -52,5 +55,9 @@ impl ColumnValues for ArrayRef {
 
     fn position(&self, index: usize) -> (usize, usize) {
         (0, index)
+    }
+
+    fn count_consecutive_values(&self, index: usize) -> usize {
+        self.len() - index
     }
 }

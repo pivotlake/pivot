@@ -15,6 +15,7 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 
 use super::super::super::error::WriteResult;
+use super::super::rle::IndexRun;
 use super::super::{ColumnValues, plain};
 use super::{DICTIONARY_PAGE_SIZE_LIMIT, MAX_DISTINCT_SHARE};
 
@@ -25,8 +26,9 @@ const MAX_INLINE_VIEW_LEN: u32 = 12;
 pub(super) struct DistinctValues {
     /// The distinct values, in the order the leaf first holds them.
     pub(super) values: ArrayRef,
-    /// Each of the leaf's values as its position in `values`.
-    pub(super) indices: Vec<u32>,
+    /// The position in `values` of each of the leaf's values, in order,
+    /// as runs of values at the same position.
+    pub(super) index_runs: Vec<IndexRun>,
 }
 
 /// Reads each value of a leaf as the bytes that tell it apart from the
@@ -238,7 +240,7 @@ pub(super) fn collect_distinct_values(
     // The row each distinct value was first seen at.
     let mut first_rows = Vec::new();
     let mut plain_bytes = 0;
-    let mut indices = Vec::with_capacity(values.value_count());
+    let mut index_runs: Vec<IndexRun> = Vec::new();
     // The value of the row before, and its position among the distinct
     // values. A value often repeats from one row to the next, above all in
     // a leaf the rows are sorted by, and a repeated value is at the same
@@ -246,14 +248,31 @@ pub(super) fn collect_distinct_values(
     let mut previous: Option<(&[u8], u32)> = None;
     // A fragment's values are taken in order, and equal values mostly sit
     // next to each other in it, so a value is looked up once for its whole
-    // run in the fragment.
+    // run in the fragment. The leaf takes many values in a row from one
+    // fragment before it turns to another, so it is walked a stretch of
+    // those at a time, and each stretch a run of equal values at a time.
     let mut run_by_fragment = vec![Run::default(); fragments.len()];
     let mut recent_positions = RecentPositions::new();
-    for row in 0..values.value_count() {
-        let (fragment, offset) = values.position(row);
+    let mut next_value = 0;
+    let mut stretch_end = 0;
+    let (mut fragment, mut offset) = (0, 0);
+    while next_value < values.value_count() {
+        if next_value == stretch_end {
+            (fragment, offset) = values.position(next_value);
+            stretch_end = next_value + values.count_consecutive_values(next_value);
+        }
         let run = &mut run_by_fragment[fragment];
         if offset < run.end as usize {
-            indices.push(run.position);
+            let count = (run.end as usize - offset).min(stretch_end - next_value);
+            match index_runs.last_mut() {
+                Some(last) if last.index == run.position => last.count += count as u32,
+                _ => index_runs.push(IndexRun {
+                    index: run.position,
+                    count: count as u32,
+                }),
+            }
+            next_value += count;
+            offset += count;
             continue;
         }
         let key = readers[fragment].key_at(fragment, offset);
@@ -292,7 +311,6 @@ pub(super) fn collect_distinct_values(
             end: readers[fragment].find_run_end(offset) as u32,
             position,
         };
-        indices.push(position);
     }
     // Only the distinct values need a contiguous array. All other rows
     // are already represented by their dictionary indices.
@@ -300,6 +318,6 @@ pub(super) fn collect_distinct_values(
     let distinct = arrow_select::interleave::interleave(&arrays, &first_rows)?;
     Ok(Some(DistinctValues {
         values: distinct,
-        indices,
+        index_runs,
     }))
 }

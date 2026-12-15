@@ -32,6 +32,17 @@ impl ColumnValues for MergedValues {
         let position = &self.positions[index];
         (position.fragment as usize, position.offset as usize)
     }
+    fn count_consecutive_values(&self, index: usize) -> usize {
+        let first = self.positions[index];
+        let followers = self.positions[index + 1..]
+            .iter()
+            .zip(1..)
+            .take_while(|&(position, distance)| {
+                position.fragment == first.fragment && position.offset == first.offset + distance
+            })
+            .count();
+        1 + followers
+    }
 }
 
 /// Find the fragment row that each output row of a column takes. Every leaf
