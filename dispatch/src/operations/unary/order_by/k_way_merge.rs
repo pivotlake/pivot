@@ -1510,6 +1510,7 @@ fn search_cut(
 mod tests {
     use super::*;
     use crate::memory::init_test_free_pool;
+    use arrow_array::builder::StringViewBuilder;
     use arrow_array::{Int64Array, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
 
@@ -1819,6 +1820,64 @@ mod tests {
         let mut expected_keys = vec![0i64; 100 * rows_per_key];
         expected_keys.extend(vec![1i64; 100 * rows_per_key]);
         assert_eq!(int_column(&merged_batches, 0), expected_keys);
+    }
+
+    #[test]
+    fn long_keys_held_many_rows_in_a_row_merge_with_equal_keys_in_run_order() {
+        init_test_free_pool(64);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8View, false),
+            Field::new("tag", DataType::Utf8View, false),
+        ]));
+        // Every run holds every key, each for a different number of rows. A
+        // run with an even number holds one copy of each key's bytes, which
+        // all the key's rows point at, and the others a copy for every row.
+        let rows_of_run = |run: usize| -> Vec<(String, String)> {
+            (0..40)
+                .flat_map(|key| {
+                    let repeats = 1 + (key * 7 + run * 13) % 60;
+                    (0..repeats).map(move |repeat| {
+                        (
+                            format!("a key too long to hold in a view {key:02}"),
+                            format!("run {run} row {repeat:02}"),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let runs: Vec<Vec<RecordBatch>> = (0..5)
+            .map(|run| {
+                let (keys, tags): (Vec<String>, Vec<String>) = rows_of_run(run).into_iter().unzip();
+                let mut key_builder = StringViewBuilder::new();
+                if run % 2 == 0 {
+                    key_builder = key_builder.with_deduplicate_strings();
+                }
+                keys.iter().for_each(|key| key_builder.append_value(key));
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(key_builder.finish()),
+                    Arc::new(StringViewArray::from_iter_values(tags)),
+                ];
+                vec![RecordBatch::try_new(schema.clone(), columns).unwrap()]
+            })
+            .collect();
+
+        let merged_batches = merge_all(&ascending(), &runs);
+
+        let merged_rows: Vec<(String, String)> = merged_batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |index: usize| {
+                    let values = batch.column(index).as_any();
+                    values.downcast_ref::<StringViewArray>().unwrap().clone()
+                };
+                let (keys, tags) = (column(0), column(1));
+                (0..batch.num_rows())
+                    .map(move |row| (keys.value(row).to_string(), tags.value(row).to_string()))
+            })
+            .collect();
+        let mut rows_in_key_then_run_order: Vec<_> = (0..5).flat_map(rows_of_run).collect();
+        rows_in_key_then_run_order.sort();
+        assert_eq!(merged_rows, rows_in_key_then_run_order);
     }
 
     #[test]
