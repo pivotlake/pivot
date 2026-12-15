@@ -1435,3 +1435,17 @@ fn absent_children_keep_their_parents_validity() {
 
     assert_eq!(read_back(&files[0]).column(0).as_struct(), &parent);
 }
+
+#[test]
+fn repeated_fixed_width_values_preserve_their_high_bytes() {
+    let values = Int64Array::from_iter_values(
+        [0, 1i64 << 56, i64::MIN, i64::MAX]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, 33)),
+    );
+    let input = ColumnsItem(vec![("value", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &values);
+}
