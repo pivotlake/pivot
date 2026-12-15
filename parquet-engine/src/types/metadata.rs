@@ -461,6 +461,15 @@ impl QueryRowGroupMetadata {
         &self.selection
     }
 
+    /// How many rows are read through this metadata.
+    pub(crate) fn count_selected_rows(&self) -> usize {
+        match &self.selection {
+            RowSelection::All => self.row_group_metadata.num_rows as usize,
+            RowSelection::Range(rows) => rows.len(),
+            RowSelection::Indices(rows) => rows.len(),
+        }
+    }
+
     /// The table columns read through this metadata.
     pub fn projection(&self) -> &Arc<Projection> {
         &self.projection

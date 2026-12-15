@@ -4,15 +4,52 @@
 use super::column_encoder::{ColumnPart, EncodedColumn};
 use crate::{
     op_err,
+    reading::ReleaseOrder,
     writing::types::{EncodedLeaf, EncodedPage},
 };
-use dispatch::{OperatorIO, Sender, Unary, UnaryResult};
+use dispatch::{
+    Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-#[derive(Default)]
 pub(super) struct ColumnAssembler {
     /// Incomplete columns by output row group and schema column.
     columns: HashMap<(usize, usize), IncompleteColumn>,
+    /// Rows across all input files, including the last partial group.
+    total_rows: usize,
+    /// Rows in a full output group.
+    output_row_group_rows: usize,
+    /// Columns whose values come with the merged sort keys and not from the
+    /// reads the release order holds.
+    sort_columns: Arc<[usize]>,
+    /// Told when a non-key column of an output group is encoded, so the scan
+    /// sends the reads of the next rows to encode.
+    release_order: Arc<ReleaseOrder>,
+}
+
+impl ColumnAssembler {
+    pub(super) fn new(
+        total_rows: usize,
+        output_row_group_rows: usize,
+        sort_columns: Arc<[usize]>,
+        release_order: Arc<ReleaseOrder>,
+    ) -> Self {
+        Self {
+            columns: HashMap::new(),
+            total_rows,
+            output_row_group_rows,
+            sort_columns,
+            release_order,
+        }
+    }
+}
+
+impl UnaryFactory<ColumnPart, EncodedColumn> for ColumnAssembler {
+    type Unary = Self;
+    fn build_unary(self, _: &OperatorBuildContext) -> BuiltUnary<Self> {
+        Built::new(self)
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +111,13 @@ impl Unary<ColumnPart, EncodedColumn> for ColumnAssembler {
                 column_index: key.1,
                 leaves,
             })?;
+            if !self.sort_columns.contains(&key.1) {
+                let rows_before_group = key.0 * self.output_row_group_rows;
+                self.release_order.rows_left_work(
+                    self.output_row_group_rows
+                        .min(self.total_rows - rows_before_group),
+                );
+            }
         }
         Ok(())
     }

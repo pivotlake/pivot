@@ -126,7 +126,7 @@ use dispatch::{
     OperatorFactory, OperatorSpec, shared_work_queue_waking_io_waiters,
 };
 
-use crate::reading::compaction_scan;
+use crate::reading::{ReleaseOrder, compaction_scan};
 use crate::{ParquetTable, QueryRowGroupMetadata};
 use column_assembler::ColumnAssembler;
 pub use column_encoder::EncodedColumn;
@@ -135,6 +135,11 @@ use input_file::InputFile;
 use positioned_column_fetcher::{FetchOrderQueue, PositionedColumnFetcher};
 use sort_key_merge::{SORT_KEY_GROUPS_PER_FILE, SortKeyMergeJob, SortKeyMergePlanner};
 use sort_key_merge_executor::{MergedRows, SortKeyMergeExecutor};
+
+/// Output row groups of one column that each worker may have in work before
+/// the scan holds its reads back. A worker that finishes one then finds the
+/// next, and the rows decoded ahead of their encoding stay few.
+const OUTPUT_GROUPS_IN_WORK_PER_WORKER: usize = 4;
 
 /// Keep the coordinator free to drain decoded fragments and assemble pages.
 fn encoding_queue<T: Send>(
@@ -244,14 +249,25 @@ fn encode_columns(
         fetcher.request_in_input_order()?;
         None
     };
+    let workers = dispatcher.worker_count();
+    // Non-key reads are released close to their request order.
+    let release_order = Arc::new(ReleaseOrder::new(
+        OUTPUT_GROUPS_IN_WORK_PER_WORKER * workers * output_row_group_rows,
+    ));
     let other_columns = compaction_scan(
         dispatcher,
         table,
         non_key_requests,
-        true, // Release non-key reads close to their request order.
+        Some(release_order.clone()),
     );
 
     let coordinator_worker = dispatcher.next_worker();
+    let assembler = ColumnAssembler::new(
+        table.total_rows() as usize,
+        output_row_group_rows,
+        sort_columns.clone(),
+        release_order.clone(),
+    );
     let coordinator = column_coordinator::ColumnCoordinator::new(
         table.total_rows() as usize,
         output_row_group_rows,
@@ -259,9 +275,9 @@ fn encode_columns(
         sort_columns,
         non_key_column_count,
         fetch_orders,
+        release_order,
     );
     let jobs = other_columns.merge_on_single_worker(sort_keys, coordinator_worker, coordinator);
-    let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
         encoding_queue(workers, coordinator_worker),
         DefaultUnaryFactory::<column_shredder::ColumnShredder>::create_for_workers(workers),
@@ -288,7 +304,7 @@ fn encode_columns(
     Ok(encoded_pages.chain(
         assembler_inputs,
         dispatch::SingleWorkerUnaryFactory::create_for_workers(
-            DefaultUnaryFactory::<ColumnAssembler>::new(),
+            assembler,
             workers,
             coordinator_worker,
         ),
@@ -315,7 +331,7 @@ fn merge_sort_keys(
 
     let workers = dispatcher.worker_count();
     let planner_worker = dispatcher.next_worker();
-    let keys = compaction_scan(dispatcher, table, source, false);
+    let keys = compaction_scan(dispatcher, table, source, None);
     let (dispatcher, keys) = keys.into_parts();
     Ok(OperatorSpec::new(dispatcher, keys)
         .chain_on_single_worker(planner_worker, planner)

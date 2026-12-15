@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
 use crate::op_err;
+use crate::reading::ReleaseOrder;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::writing::encoder::SourceRun;
 use crate::writing::shredding::FileShredding;
@@ -49,6 +50,10 @@ pub(super) struct ColumnCoordinator {
     /// Sort column fragments by schema index.
     sort_values: HashMap<usize, SortValues>,
     active_fetches: Vec<Fetch>,
+    /// Told which rows of the non-key columns arrive here and which go on to
+    /// be encoded, so the scan sends as many reads as the workers have room
+    /// for.
+    release_order: Arc<ReleaseOrder>,
 }
 
 #[derive(Default)]
@@ -129,8 +134,10 @@ impl ColumnCoordinator {
         sort_columns: Arc<[usize]>,
         non_key_column_count: usize,
         fetch_orders: Arc<FetchOrderQueue>,
+        release_order: Arc<ReleaseOrder>,
     ) -> Self {
         Self {
+            release_order,
             total_rows,
             output_row_group_rows,
             shredding,
@@ -256,6 +263,8 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
             if column.missing_rows[group_index] == 0 {
                 let group = &groups[group_index];
                 let (fragments, first_fragment_by_source) = column.take_group(group)?;
+                self.release_order
+                    .rows_entered_work(fragments.iter().map(|fragment| fragment.len()).sum());
                 output.send(ColumnJob {
                     shredding: self.shredding.clone(),
                     fragments,
@@ -272,6 +281,10 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
                 break;
             }
         }
+
+        // The batch's rows are decoded, and those that complete no output
+        // group wait here for the rest of theirs.
+        self.release_order.rows_left_work(rows);
 
         if column.decoded.is_empty() && column.missing_rows.iter().all(|&count| count == 0) {
             fetch.columns.remove(&column_index);

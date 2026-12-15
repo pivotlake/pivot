@@ -78,7 +78,7 @@ fn sample_variants(
             .map_err(dispatch::UnaryError::from)?;
     }
     requests.close();
-    let scan = compaction_scan(dispatcher, table, source, false);
+    let scan = compaction_scan(dispatcher, table, source, None);
     Ok(crate::writing::unshred_batches_spec(scan).collect()?)
 }
 

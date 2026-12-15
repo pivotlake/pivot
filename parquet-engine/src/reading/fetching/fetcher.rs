@@ -38,7 +38,10 @@
 //!
 //! A row group whose read has come back is not sent on at once. It waits in
 //! the fetcher, still counted against the budget, and is sent on once no
-//! in-memory row group is left, so what is in memory is worked on first.
+//! in-memory row group is left, so what is in memory is worked on first. A
+//! scan that sends in request order keeps it in the release order its
+//! workers share instead, so the worker that sends it on need not be the one
+//! that asked for it.
 
 use super::ReleaseOrder;
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
@@ -79,9 +82,11 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     /// The requests whose reads are on their way, each with what it counts
     /// against the worker's read-ahead budget.
     in_flight: HashMap<ReadRequestId, (RowGroupRequest, ReadAheadCharge)>,
-    /// Shared across workers of one ordered scan. Other scans send in completion order.
+    /// Shared across workers of one ordered scan, whose completed reads wait
+    /// in it. Other scans send in completion order.
     release_order: Option<Arc<ReleaseOrder>>,
-    /// Completed reads, still compressed and charged to the read-ahead budget.
+    /// Completed reads of a scan that sends in completion order, still
+    /// compressed and charged to the read-ahead budget.
     fetched_row_groups: VecDeque<RowGroupBuffer>,
     /// What this fetcher reports each row group it reads or finds in memory
     /// through. It sends nothing for a query without live stats.
@@ -113,15 +118,27 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
     }
 
     fn next_ready_read(&mut self) -> Option<RowGroupBuffer> {
-        let Some(order) = &self.release_order else {
-            return self.fetched_row_groups.pop_front();
-        };
-        let limit = order.release_limit();
-        let index = self
-            .fetched_row_groups
-            .iter()
-            .position(|buffer| buffer.metadata.request_number < limit)?;
-        self.fetched_row_groups.remove(index)
+        match &self.release_order {
+            Some(order) => order.take_next_to_send(),
+            None => self.fetched_row_groups.pop_front(),
+        }
+    }
+
+    /// Keep a completed read until it is sent on: an ordered scan's with the
+    /// release order, where any worker takes it from, and another scan's here.
+    fn hold_fetched_row_group(&mut self, row_group_buffer: RowGroupBuffer) {
+        match &self.release_order {
+            Some(order) => order.hold(row_group_buffer),
+            None => self.fetched_row_groups.push_back(row_group_buffer),
+        }
+    }
+
+    fn holds_fetched_row_groups(&self) -> bool {
+        !self.fetched_row_groups.is_empty()
+            || self
+                .release_order
+                .as_ref()
+                .is_some_and(|order| order.holds_reads())
     }
 
     /// Ask for the next read while the read-ahead budget has room: an
@@ -153,8 +170,9 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             });
             // In memory after all. It still waits its turn behind the row
             // groups that were expected to be.
-            self.fetched_row_groups
-                .push_back(request.into_row_group_buffer(None, Some(read_ahead_charge)));
+            self.hold_fetched_row_group(
+                request.into_row_group_buffer(None, Some(read_ahead_charge)),
+            );
         } else {
             self.custom_stat_sender.report(ROW_GROUP_READ, || {
                 let mut row_group = request
@@ -242,8 +260,9 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
             .in_flight
             .remove(&response.id())
             .expect("response for an unknown row-group request");
-        self.fetched_row_groups
-            .push_back(request.into_row_group_buffer(Some(response), Some(read_ahead_charge)));
+        self.hold_fetched_row_group(
+            request.into_row_group_buffer(Some(response), Some(read_ahead_charge)),
+        );
         Ok(())
     }
 
@@ -269,14 +288,14 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
-        Ok(self.in_flight.is_empty() && self.fetched_row_groups.is_empty())
+        Ok(self.in_flight.is_empty() && !self.holds_fetched_row_groups())
     }
 
     /// The row groups still to be asked for or sent on keep the fetcher from
     /// finishing. Those in the shared queues do so on every worker: any of
     /// them may be the one to take the next.
     fn has_pending_work(&self) -> bool {
-        !self.fetched_row_groups.is_empty()
+        self.holds_fetched_row_groups()
             || !self.io_row_groups_receiver.is_empty()
             || self
                 .cache_misses
