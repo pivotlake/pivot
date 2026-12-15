@@ -85,10 +85,11 @@ pub(super) fn encode_data_page(
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
     let values = &leaf.values;
-    let mut encoded = Vec::new();
+    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
+    let mut body = pages::start_data_page_body(levels, leaf.max_def_level);
     match encoding {
         Encoding::DELTA_BINARY_PACKED => {
-            encode_binary_packed(&integers(values, range.values)?, &mut encoded)
+            encode_binary_packed(&integers(values, range.values)?, &mut body)
         }
         _ => {
             macro_rules! encode {
@@ -97,7 +98,7 @@ pub(super) fn encode_data_page(
                         values
                             .typed::<$array>(range.values)?
                             .map(|value| value.as_ref()),
-                        &mut encoded,
+                        &mut body,
                     );
                 }};
             }
@@ -114,11 +115,9 @@ pub(super) fn encode_data_page(
         }
     }
 
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
     page_assembler.assemble_page(
         num_rows as i64,
-        raw,
+        body,
         PageKind::Data {
             num_values: num_rows,
             encoding,
