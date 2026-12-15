@@ -101,25 +101,29 @@ pub struct FilePageLocations {
 }
 
 impl FilePageLocations {
-    /// The part of the file that holds its offset indexes: from the start
-    /// of the first to the end of the last. `None` if no chunk has one.
-    pub(crate) fn find_offset_indexes(footer: &FileMetaData) -> Option<FileRange> {
-        let chunks = footer.row_groups.iter().flat_map(|group| &group.columns);
-        let mut offset_indexes = chunks.filter_map(|chunk| chunk.find_offset_index());
-        let first = offset_indexes.next()?;
-        let (mut start, mut end) = (first.offset, first.offset + first.len);
-        for offset_index in offset_indexes {
-            start = start.min(offset_index.offset);
-            end = end.max(offset_index.offset + offset_index.len);
-        }
-        Some(FileRange::new(start, end - start))
+    /// Merge adjacent indexes, even if the file stores them in a different
+    /// order from its chunks. Never request row data between distant indexes.
+    pub(crate) fn offset_index_ranges(footer: &FileMetaData) -> Vec<FileRange> {
+        let mut ranges: Vec<_> = footer
+            .row_groups
+            .iter()
+            .flat_map(|group| &group.columns)
+            .filter_map(|chunk| chunk.find_offset_index())
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.offset);
+        ranges.dedup_by(|next, previous| {
+            if next.offset > previous.offset + previous.len {
+                return false;
+            }
+            previous.len = previous.len.max(next.offset + next.len - previous.offset);
+            true
+        });
+        ranges
     }
 
-    /// Parses the offset index of every chunk `footer` lists. `bytes` are
-    /// the file's bytes from `bytes_offset` on, and hold every offset index
-    /// (see [`find_offset_indexes`](Self::find_offset_indexes)). A chunk
-    /// with no offset index gets no pages.
-    pub(crate) fn parse(footer: &FileMetaData, bytes: &[u8], bytes_offset: usize) -> Result<Self> {
+    /// Read each index from the region covering its file offset. Regions
+    /// are sorted by offset. A file usually has just one contiguous region.
+    pub(crate) fn parse(footer: &FileMetaData, regions: &[(usize, Vec<u8>)]) -> Result<Self> {
         let mut page_locations = Self::default();
         for chunk in footer.row_groups.iter().flat_map(|group| &group.columns) {
             let Some(place) = chunk.find_offset_index() else {
@@ -128,10 +132,10 @@ impl FilePageLocations {
                 })?;
                 continue;
             };
-            let index_bytes = place
-                .offset
-                .checked_sub(bytes_offset)
-                .and_then(|start| bytes.get(start..))
+            let end = regions.partition_point(|(offset, _)| *offset <= place.offset);
+            let index_bytes = regions[..end]
+                .last()
+                .and_then(|(offset, bytes)| bytes.get(place.offset - offset..))
                 .and_then(|remaining| remaining.get(..place.len))
                 .ok_or_else(|| Error::InvalidFooter("offset index outside footer read".into()))?;
             let mut protocol = ThriftSliceInputProtocol::new(index_bytes);

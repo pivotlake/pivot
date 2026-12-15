@@ -1337,7 +1337,7 @@ fn a_written_file_is_handed_on_with_the_page_locations_a_reader_would_parse() {
     )
     .map_each(|file: AssembledFile| {
         let bytes: Vec<u8> = file.bytes.runs().flatten().copied().collect();
-        let parsed = FilePageLocations::parse(&file.metadata, &bytes, 0).unwrap();
+        let parsed = FilePageLocations::parse(&file.metadata, &[(0, bytes)]).unwrap();
         Ok((
             file.page_locations.into_pages().to_vec(),
             parsed.into_pages().to_vec(),

@@ -1444,3 +1444,49 @@ fn reordered_sort_columns_follow_the_declared_key_order() {
 
     assert_eq!(keys, [1, 3, 5, 6]);
 }
+
+/// Move the first index beyond the others and outside their footer probe.
+fn file_with_separated_indexes(directory: &TempDir) -> std::path::PathBuf {
+    use parquet_engine::thrift::footer::FileMetaData;
+    use parquet_engine::thrift::parquet_thrift::{
+        ReadThrift, ThriftCompactOutputProtocol, ThriftSliceInputProtocol, WriteThrift,
+    };
+
+    const INDEX_GAP: usize = 128 * 1024;
+    let mut file = std::fs::read(directory.path().join("input-0.parquet")).unwrap();
+    let footer_end = file.len() - b"PAR1".len() - size_of::<u32>();
+    let length = u32::from_le_bytes(file[footer_end..].first_chunk().copied().unwrap());
+    let footer_start = footer_end - length as usize;
+    let mut footer =
+        FileMetaData::read_thrift(&mut ThriftSliceInputProtocol::new(&file[footer_start..]))
+            .unwrap();
+    let column = &mut footer.row_groups[0].columns[0];
+    let index = column.find_offset_index().unwrap();
+    file.resize(footer_start + INDEX_GAP, 0);
+    column.offset_index_offset = Some(file.len() as i64);
+    file.extend_from_within(index.offset..index.offset + index.len);
+    let start = file.len();
+    footer
+        .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut file))
+        .unwrap();
+    file.extend_from_slice(&((file.len() - start) as u32).to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    let path = directory.path().join("separated.parquet");
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+#[test]
+fn reads_separated_offset_indexes_in_column_order() {
+    let (directory, original) = write_table(&[vec![row_group_of_keys(0..30)]]);
+    let path = file_with_separated_indexes(&directory);
+
+    let table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
+
+    for column in 0..2 {
+        assert_eq!(
+            table.row_groups()[0].list_pages(column),
+            original.row_groups()[0].list_pages(column)
+        );
+    }
+}
