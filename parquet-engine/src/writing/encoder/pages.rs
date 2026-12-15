@@ -61,6 +61,14 @@ fn page_ranges_of_size(
     if rows == 0 {
         return Ok(Vec::new());
     }
+    // No value adds to a page's size, so all the rows are one page and need
+    // no looking at.
+    if leaf.values.value_count() == 0 {
+        return Ok(vec![PageRange {
+            rows: 0..rows,
+            values: 0..0,
+        }]);
+    }
     let sizes = leaf
         .values
         .fragments()
