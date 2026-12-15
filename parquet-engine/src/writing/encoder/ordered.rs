@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::super::leaves::Leaf;
 use super::ColumnValues;
+use super::rle;
 use arrow_array::ArrayRef;
 
 pub(in crate::writing) struct MergedValues {
@@ -153,9 +154,10 @@ pub(in crate::writing) fn merge_leaf(
         None => (row_order.clone(), None),
         Some(levels_by_fragment) => {
             let first_level = levels_by_fragment[0][0];
-            let has_one_level = levels_by_fragment
-                .iter()
-                .all(|levels| levels.iter().all(|&level| level == first_level));
+            let has_one_level = levels_by_fragment.iter().all(|levels| {
+                levels.first().is_none_or(|&level| level == first_level)
+                    && rle::count_leading_repeats(levels) == levels.len()
+            });
             if has_one_level {
                 // Either every row holds a value or none does.
                 let order = if first_level == max_def_level {
