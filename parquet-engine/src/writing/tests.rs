@@ -1488,3 +1488,15 @@ fn binary_pages_survive_changes_in_compression_buffer_size() {
     let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
     assert_eq!(stored.as_ref(), &values);
 }
+
+#[test]
+fn nullable_booleans_preserve_levels_and_partial_bytes() {
+    let column = arrow_array::BooleanArray::from_iter(
+        (0..353).map(|row| (row % 5 != 0).then_some(row % 3 == 0)),
+    );
+    let input = ColumnsItem(vec![("flag", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], column.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
+}
