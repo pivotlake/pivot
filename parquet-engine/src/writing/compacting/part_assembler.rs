@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::EncodedColumn;
 use super::multipart::{FileTrailer, Part, Upload};
+use super::shredding_plan::OutputLayout;
 use crate::writing::assembler::{
     AssembledColumnChunk, PARQUET_MAGIC, file_trailer, run_of, write_leaf_chunk,
 };
@@ -114,7 +115,7 @@ impl OutputFile {
 }
 
 pub(super) struct PartAssembler {
-    schema: SchemaRef,
+    layout: Arc<OutputLayout>,
     /// Indexed by global output row group, in merged sort order.
     groups: Vec<RowGroup>,
     /// First group whose final size is still unknown.
@@ -135,7 +136,7 @@ pub(super) struct PartAssembler {
 
 impl PartAssembler {
     pub(super) fn new(
-        schema: SchemaRef,
+        layout: Arc<OutputLayout>,
         group_count: usize,
         target_file_bytes: usize,
         store: Arc<dyn ObjectStore>,
@@ -143,7 +144,7 @@ impl PartAssembler {
         opened_uploads: Arc<SegQueue<Arc<Upload>>>,
     ) -> Self {
         Self {
-            schema,
+            layout,
             groups: (0..group_count).map(|_| RowGroup::default()).collect(),
             next_group: 0,
             buffered_bytes: 0,
@@ -203,10 +204,11 @@ impl PartAssembler {
                 .is_some_and(|file| file.body_bytes >= self.target_file_bytes)
             {
                 if self.buffered_bytes >= self.target_file_bytes.div_ceil(2) {
-                    self.current_file
-                        .take()
-                        .unwrap()
-                        .finish(&self.schema, allocator, output)?;
+                    self.current_file.take().unwrap().finish(
+                        self.layout.planned_schema(),
+                        allocator,
+                        output,
+                    )?;
                 } else if !end_of_input {
                     break;
                 }
@@ -218,7 +220,7 @@ impl PartAssembler {
             };
             self.buffered_bytes -= group.buffered.len();
             file.append(std::mem::take(&mut group.buffered), output)?;
-            if group.columns.len() < self.schema.fields().len() {
+            if group.columns.len() < self.layout.declared_schema.fields().len() {
                 break;
             }
 
@@ -290,7 +292,11 @@ impl Unary<EncodedColumn, Part> for PartAssembler {
             );
         }
         if let Some(file) = self.current_file.take() {
-            file.finish(&self.schema, self.allocator.as_mut().unwrap(), output)?;
+            file.finish(
+                self.layout.planned_schema(),
+                self.allocator.as_mut().unwrap(),
+                output,
+            )?;
         }
         Ok(true)
     }

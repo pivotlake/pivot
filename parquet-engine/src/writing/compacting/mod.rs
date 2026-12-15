@@ -133,6 +133,7 @@ pub use column_encoder::EncodedColumn;
 use column_encoder::{LeafEncoder, PageEncoder};
 use input_file::InputFile;
 use positioned_column_fetcher::{FetchOrderQueue, PositionedColumnFetcher};
+use shredding_plan::OutputLayout;
 use sort_key_merge::{SORT_KEY_GROUPS_PER_FILE, SortKeyMergeJob, SortKeyMergePlanner};
 use sort_key_merge_executor::{MergedRows, SortKeyMergeExecutor};
 
@@ -167,13 +168,16 @@ pub fn encode_compaction_spec(
 > {
     let output_row_group_rows = output_row_group_rows.unwrap_or(super::ROW_GROUP_ROWS);
     validate_input(table, output_row_group_rows)?;
-    let shredding = shredding_plan::plan_compaction_shredding(dispatcher, table)?;
+    let layout = OutputLayout::start(table)?;
+    if layout.is_unplanned() {
+        layout.sample_and_plan(dispatcher, table)?;
+    }
     encode_columns(
         dispatcher,
         table,
         sort_column_names,
         output_row_group_rows,
-        shredding,
+        layout,
     )
 }
 
@@ -182,7 +186,7 @@ fn encode_columns(
     table: &Arc<ParquetTable>,
     sort_column_names: &[String],
     output_row_group_rows: usize,
-    shredding: Arc<super::shredding::FileShredding>,
+    layout: Arc<OutputLayout>,
 ) -> Result<
     OperatorSpec<EncodedColumn, impl OperatorFactory<EncodedColumn> + 'static>,
     SortKeyOrderError,
@@ -255,7 +259,7 @@ fn encode_columns(
     let coordinator = column_coordinator::ColumnCoordinator::new(
         table.total_rows() as usize,
         output_row_group_rows,
-        shredding,
+        layout,
         sort_columns,
         non_key_column_count,
         fetch_orders,

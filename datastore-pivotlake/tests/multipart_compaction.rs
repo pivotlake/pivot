@@ -146,3 +146,40 @@ fn unkeyed_compaction_keeps_unsorted_rows_in_input_order() {
     assert_eq!(reader.next().unwrap().unwrap(), rows);
     assert!(reader.next().is_none());
 }
+
+fn variant_rows(json: &[&str]) -> RecordBatch {
+    let strings: ArrayRef = Arc::new(arrow_array::StringArray::from(json.to_vec()));
+    let documents = parquet_variant_compute::json_to_variant(&strings).unwrap();
+    let schema = arrow_schema::Schema::new(vec![documents.field("attrs")]);
+    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(documents.into_inner())]).unwrap()
+}
+
+#[test]
+fn multipart_compaction_preserves_sampled_variant_documents() {
+    use parquet_variant_compute::{VariantArray, unshred_variant};
+    use parquet_variant_json::VariantToJson;
+    let Some(backend) = test_support::s3("compaction-variants") else {
+        return;
+    };
+    let json = [r#"{"id":1}"#, "{}", r#"{"id":3}"#];
+    let rows = variant_rows(&json);
+
+    let files = compact(backend.store.into(), &rows, &[], usize::MAX);
+    let batch = ParquetRecordBatchReaderBuilder::try_new(files[0].clone())
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+
+    let stored = VariantArray::try_new(batch.column(0).as_ref()).unwrap();
+    assert!(stored.typed_value_field().is_some());
+    let actual = unshred_variant(&stored).unwrap();
+    assert_eq!(batch.num_rows(), json.len());
+    for (row, expected) in json.iter().enumerate() {
+        let mut bytes = Vec::new();
+        actual.value(row).to_json(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+    }
+}
