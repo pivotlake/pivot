@@ -64,6 +64,20 @@ fn put_if_absent_admits_exactly_one_of_racing_writers() {
 }
 
 #[test]
+fn an_object_whose_key_needs_escaping_in_a_url_is_written_and_read_back() {
+    for (name, backend) in backends("managed-escaped-keys") {
+        let key = ObjectPath::new("dt=2026-01-01/a b%20c+\u{e9}?#.parquet");
+
+        backend.store.put(&key, b"rows").unwrap();
+        let fetched = backend.store.get(&key).unwrap();
+        let read_by_a_scan = test_support::read_via_source(backend.store.as_ref(), &key);
+
+        assert_eq!(fetched.as_deref(), Some(&b"rows"[..]), "{name}");
+        assert_eq!(read_by_a_scan, b"rows", "{name}");
+    }
+}
+
+#[test]
 fn a_listing_after_a_cursor_returns_only_the_names_past_it() {
     for (name, backend) in backends("managed-list-from") {
         let store = backend.store;

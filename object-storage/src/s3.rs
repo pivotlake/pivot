@@ -47,7 +47,8 @@ use crate::aws_credentials::{AwsCredentialChain, KEY_SOURCES};
 use crate::refreshed_credentials::RefreshedCredentials;
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+    UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
 use dispatch::io::RequestAuth;
@@ -375,9 +376,11 @@ impl S3Store {
         })
     }
 
-    /// Full request URL for an in-bucket object name (already prefixed).
+    /// Full request URL for an in-bucket object name (already prefixed). The
+    /// name is percent-encoded the way SigV4 spells a path, so the path sent
+    /// is the one signed whatever characters the name holds.
     fn url_for(&self, object: &str) -> String {
-        format!("{}/{}", self.base, object)
+        format!("{}/{}", self.base, encode_object_path(object))
     }
 
     /// The SigV4 headers for a blocking request with `body`, signed with the
@@ -759,6 +762,16 @@ impl RequestAuth for RequestSigner {
     }
 }
 
+/// An in-bucket object name as a URL path: each `/`-separated segment
+/// percent-encoded, the separators kept.
+fn encode_object_path(object: &str) -> String {
+    object
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The SigV4 headers (`Authorization`, `x-amz-date`, `x-amz-content-sha256`,
 /// and `x-amz-security-token` for a session's keys) for a `method` request to
 /// `url`, signing `host` and `extra_headers`, with `body` hashed into the
@@ -776,6 +789,10 @@ fn sign_request(
 
     let mut settings = SigningSettings::default();
     settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    // S3 signs the request path exactly as it is sent: encoded once, with no
+    // segment removed or merged, since `a//b` and `a/./b` are object names.
+    settings.percent_encoding_mode = PercentEncodingMode::Single;
+    settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
 
     let params = v4::SigningParams::builder()
         .identity(&identity)
