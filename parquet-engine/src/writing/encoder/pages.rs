@@ -110,23 +110,20 @@ fn page_ranges_of_size(
     Ok(ranges)
 }
 
-/// A data page's body: its definition levels, then the encoded values. Parquet
-/// frames a v1 page's levels as an RLE stream behind a 4-byte little-endian
-/// length; a leaf nothing on whose path is nullable carries no level section at
-/// all, which is what the reader assumes when `max_def_level` is 0.
-pub(super) fn data_page_body(
-    def_levels: Option<&[i16]>,
-    max_def_level: i16,
-    values: Vec<u8>,
-) -> Vec<u8> {
+/// Start a data page's body, which is its definition levels and then its
+/// encoded values: the levels are written here, and the caller encodes the
+/// values behind them. Parquet frames a v1 page's levels as an RLE stream
+/// behind a 4-byte little-endian length; a leaf nothing on whose path is
+/// nullable carries no level section at all, which is what the reader assumes
+/// when `max_def_level` is 0.
+pub(super) fn start_data_page_body(def_levels: Option<&[i16]>, max_def_level: i16) -> Vec<u8> {
     let Some(levels) = def_levels else {
-        return values;
+        return Vec::new();
     };
     let levels = rle::encode_levels(levels, max_def_level);
-    let mut body = Vec::with_capacity(BYTE_ARRAY_LEN_PREFIX + levels.len() + values.len());
+    let mut body = Vec::with_capacity(BYTE_ARRAY_LEN_PREFIX + levels.len());
     body.extend_from_slice(&(levels.len() as u32).to_le_bytes());
     body.extend_from_slice(&levels);
-    body.extend_from_slice(&values);
     body
 }
 
@@ -252,7 +249,7 @@ impl PageAssembler {
                 Some(DataPageHeader {
                     num_values: num_values as i32,
                     encoding,
-                    // The definition levels are RLE (see `data_page_body`); a
+                    // The definition levels are RLE (see `start_data_page_body`); a
                     // required leaf writes none, but the field is required. Nothing
                     // here repeats, so the repetition levels are always absent.
                     definition_level_encoding: Encoding::RLE,
@@ -392,18 +389,17 @@ mod tests {
         assert_eq!(cuts, vec![(0..4, 0..0)]);
     }
 
-    /// A required leaf's page body is the values alone; a nullable one prefixes
-    /// the RLE levels behind their byte length.
+    /// A required leaf's page body is the values alone; a nullable one starts
+    /// with the RLE levels behind their byte length.
     #[test]
     fn only_a_nullable_leaf_carries_a_level_section() {
-        assert_eq!(data_page_body(None, 0, vec![1, 2, 3]), vec![1, 2, 3]);
+        assert_eq!(start_data_page_body(None, 0), Vec::<u8>::new());
 
-        let body = data_page_body(Some(&[1, 1]), 1, vec![9]);
+        let body = start_data_page_body(Some(&[1, 1]), 1);
 
         let levels = rle::encode_levels(&[1, 1], 1);
         let mut expected = (levels.len() as u32).to_le_bytes().to_vec();
         expected.extend_from_slice(&levels);
-        expected.push(9);
         assert_eq!(body, expected);
     }
 

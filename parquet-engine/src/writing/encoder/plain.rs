@@ -25,22 +25,21 @@ pub(super) fn encode_data_page(
     page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
-    let mut encoded = Vec::new();
+    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
+    let mut body = pages::start_data_page_body(levels, leaf.max_def_level);
     macro_rules! encode {
         ($array:ty, $write:expr) => {{
             let values = leaf.values.typed::<$array>(range.values)?;
             for (position, value) in values.enumerate() {
-                ($write)(value, &mut encoded, position);
+                ($write)(value, &mut body, position);
             }
         }};
     }
     with_plain_type!(leaf.values.value_type(), encode);
 
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
     page_assembler.assemble_page(
         num_rows as i64,
-        raw,
+        body,
         PageKind::Data {
             num_values: num_rows,
             encoding: Encoding::PLAIN,
@@ -83,7 +82,10 @@ macro_rules! with_plain_type {
                     if index.is_multiple_of(8) {
                         bytes.push(0);
                     }
-                    bytes[index / 8] |= (value as u8) << (index % 8);
+                    // The values may follow other bytes, so the byte that
+                    // takes this bit is the last one and not `index / 8`.
+                    *bytes.last_mut().expect("a byte was pushed for this bit") |=
+                        (value as u8) << (index % 8);
                 }
             ),
             DataType::Int8 => fixed!(Int8Array, i32),
