@@ -201,33 +201,51 @@ impl ValueKey {
 /// stays small however many distinct values a leaf has.
 struct RecentPositions {
     slots: Vec<Option<(ValueKey, u32)>>,
+    /// Keys that lost their slot to another key.
+    replaced_keys: usize,
 }
 
 impl RecentPositions {
-    const SLOT_BITS: u32 = 10;
+    /// Slots to start with: enough for a leaf of few distinct values, which
+    /// most leaves are, and small enough to stay in the nearest cache.
+    const FIRST_SLOT_COUNT: usize = 1 << 10;
+    /// Slots of a leaf whose values kept replacing each other in the first
+    /// ones. Without them nearly every value of such a leaf is looked up by
+    /// its bytes.
+    const MOST_SLOTS: usize = 1 << 14;
 
     fn new() -> Self {
         Self {
-            slots: vec![None; 1 << Self::SLOT_BITS],
+            slots: vec![None; Self::FIRST_SLOT_COUNT],
+            replaced_keys: 0,
         }
     }
 
-    fn slot_of(key: &ValueKey) -> usize {
+    fn slot_of(&self, key: &ValueKey) -> usize {
         let folded = key.bits as u64
             ^ (key.bits >> u64::BITS) as u64
             ^ u64::from(key.buffers_of_fragment.unwrap_or(u32::MAX));
-        (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - Self::SLOT_BITS)) as usize
+        let unused_hash_bits = u64::BITS - self.slots.len().trailing_zeros();
+        (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> unused_hash_bits) as usize
     }
 
     fn find(&self, key: &ValueKey) -> Option<u32> {
-        match &self.slots[Self::slot_of(key)] {
+        match &self.slots[self.slot_of(key)] {
             Some((recent_key, position)) if recent_key == key => Some(*position),
             _ => None,
         }
     }
 
+    /// Remember `key`, which no slot holds.
     fn insert(&mut self, key: ValueKey, position: u32) {
-        self.slots[Self::slot_of(&key)] = Some((key, position));
+        let slot = self.slot_of(&key);
+        self.replaced_keys += usize::from(self.slots[slot].is_some());
+        self.slots[slot] = Some((key, position));
+        if self.replaced_keys == Self::FIRST_SLOT_COUNT && self.slots.len() < Self::MOST_SLOTS {
+            // The keys in use are more than the slots. They are looked up
+            // by their bytes once more and then found in the new slots.
+            self.slots = vec![None; Self::MOST_SLOTS];
+        }
     }
 }
 
