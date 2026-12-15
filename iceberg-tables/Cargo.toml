@@ -48,8 +48,8 @@ uuid = { version = "1", features = ["v4"] }
 # files (apache/iceberg-rust#3046), merging small manifests on commit when
 # asked, keeping a branch's retention and a snapshot's place in time across
 # commits, and letting a catalog name the metadata log entries a commit
-# drops, until a release carries them.
-iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-starting-manifest-list" }
+# drops, plus the action that commits whole-file deletes.
+iceberg = { git = "https://github.com/pivotlake/iceberg-rust", rev = "f522a4335ba2a10369590655bce797eb5891dbe9" }
 # The table metadata cache looks every footer a scan takes up by its file's
 # path, and finds a held key by a borrowed view of it.
 ahash = { workspace = true }

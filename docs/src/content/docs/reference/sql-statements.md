@@ -14,6 +14,7 @@ Each command page includes examples, supported syntax, and usage notes.
 ## Writing data
 
 - [INSERT](/docs/reference/statements/insert/) - append values or query results.
+- [DELETE](/docs/reference/statements/delete/) - remove whole partitions or clear a writable Iceberg table.
 - [COPY](/docs/reference/statements/copy/) - stream text or Arrow IPC rows from a client.
 
 ## Schemas and tables
@@ -36,6 +37,3 @@ Each command page includes examples, supported syntax, and usage notes.
 
 PostgreSQL wire compatibility lets PostgreSQL clients connect. It does not
 imply support for every PostgreSQL statement or statement variant.
-
-`DELETE` is not supported yet. Planned additions are tracked in the
-[roadmap](/docs/database/roadmap/).

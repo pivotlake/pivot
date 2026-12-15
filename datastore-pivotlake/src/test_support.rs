@@ -30,7 +30,7 @@ use crate::iceberg::directory_metadata_store::{
     DirectoryMetadataStore, VERSION_HINT_FILE, metadata_location_version, parse_hint,
     parse_metadata_file_version,
 };
-use crate::table::{TableFile, WrittenFiles};
+use crate::table::{TableChange, TableFile, WrittenFiles};
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
 use crate::{CatalogTable, Error, FileEntry, PivotlakeDatastore, Result, TableFormat};
 
@@ -243,10 +243,10 @@ impl CatalogTable {
 
     /// Commit bare `entries` whose footers are not yet in hand: read the
     /// added files' footers, then commit the files with them as
-    /// [`commit_files`](Self::commit_files) does, an entry that carries no
+    /// [`commit_change`](Self::commit_change) does, an entry that carries no
     /// stats recording those its footer holds. A writer of the datastore
     /// (INSERT, compaction) already holds the footers and commits with
-    /// `commit_files`.
+    /// `commit_change`.
     async fn commit_entries(
         &mut self,
         removed: &[ObjectPath],
@@ -263,8 +263,9 @@ impl CatalogTable {
             layout: self.table.partition_layout(),
             files,
         };
-        if removed.is_empty() {
-            return self.commit_files(&[], added, data_change).await;
+        if data_change {
+            assert!(removed.is_empty());
+            return self.commit_change(TableChange::Append(added)).await;
         }
         let removed_partitions = self.find_partitions_holding(removed)?;
         let removed: Vec<RemovedFile<'_>> = removed_partitions
@@ -272,7 +273,11 @@ impl CatalogTable {
             .zip(removed)
             .map(|(partition, path)| RemovedFile { partition, path })
             .collect();
-        self.commit_files(&removed, added, data_change).await
+        self.commit_change(TableChange::Rewrite {
+            removed: &removed,
+            added,
+        })
+        .await
     }
 
     /// Read the footers of `entries`, files under this table's location that

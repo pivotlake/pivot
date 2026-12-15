@@ -148,6 +148,8 @@ query that reads one fails when it is planned, naming the column; queries
 over the table's other columns run as usual. An `INSERT` or `COPY` into a
 table with such a column is refused.
 
+[DELETE](/docs/reference/statements/delete/) can remove whole partitions
+or clear a writable Iceberg v2 or v3 table through the catalog.
 Format version 3 deletion vectors are supported. A table carrying any other
 kind of delete file is refused rather than read with the deleted rows present.
 
@@ -394,7 +396,7 @@ To compact a table on demand, use [`COMPACT`](/docs/reference/statements/compact
 
 ### Vacuum
 
-Compaction, `DROP TABLE`, and new commits leave files that the current
+Compaction, `DELETE`, and `DROP TABLE` leave files that the current
 version of a table no longer references. Vacuum deletes them once they are
 older than the table's retention window:
 

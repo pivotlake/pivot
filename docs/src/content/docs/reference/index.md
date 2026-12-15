@@ -11,6 +11,7 @@ specific to Pivot.
 
 Read data with [SELECT](/docs/reference/statements/select/), write rows with
 [INSERT](/docs/reference/statements/insert/) or [COPY](/docs/reference/statements/copy/),
+remove Iceberg partitions with [DELETE](/docs/reference/statements/delete/),
 and define tables with [CREATE TABLE](/docs/reference/statements/create-table/).
 
 [Browse all statements →](/docs/reference/sql-statements/)

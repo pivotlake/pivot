@@ -4,14 +4,20 @@
 //! prunes its own view without affecting anyone else, is over a
 //! [`BoundCatalogTable`].
 
-use catalog::CommitQueue;
+use std::sync::Arc;
+
+use catalog::{CommitAction, CommitQueue};
 use dispatch::RecordBatchOperatorSpec;
+use iceberg_tables::commit::DeletePlan;
 use parquet_engine::{ParquetBackedTable, ScanSelection};
-use planner::catalog::{Column, Error as CatalogError, Result as CatalogResult, TableRevision};
+use planner::catalog::{
+    Column, Error as CatalogError, PreparedDelete, Result as CatalogResult, TableRevision,
+};
 use planner::expression::Expression;
+use uuid::Uuid;
 
 use super::insert_sink::build_insert_spec;
-use super::{CatalogTable, PivotlakeDatastore};
+use super::{CatalogTable, PivotlakeDatastore, TableChange};
 
 /// What the binding of a catalog table resolved from one transaction is
 /// bound to: the snapshot's copy of the table and the queue of the
@@ -27,8 +33,7 @@ pub struct BoundCatalogTable {
     table: CatalogTable,
     /// The transaction's staging queue, shared with the
     /// [`PivotlakeTransaction`](super::PivotlakeTransaction) that produced this
-    /// binding, so the append an INSERT compiled by this binding stages as it
-    /// runs is applied by that transaction's commit.
+    /// binding. The transaction commits writes staged during execution.
     commit_actions: CommitQueue<PivotlakeDatastore>,
 }
 
@@ -101,4 +106,28 @@ impl ParquetBackedTable for BoundCatalogTable {
             input,
         )?)
     }
+
+    fn prepare_delete(&self, conditions: &[Expression]) -> CatalogResult<PreparedDelete> {
+        let table_id = self.table.id();
+        let queue = self.commit_actions.clone();
+        Ok(self.table.plan_delete(conditions)?.prepare(move |plan| {
+            queue.push(Box::new(PendingDelete { table_id, plan }));
+        }))
+    }
+}
+
+struct PendingDelete {
+    table_id: Uuid,
+    plan: Arc<DeletePlan>,
+}
+
+#[async_trait::async_trait]
+impl CommitAction<PivotlakeDatastore> for PendingDelete {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+        Ok(datastore
+            .commit_to_table(self.table_id, TableChange::Delete(self.plan))
+            .await?)
+    }
+
+    fn discard(self: Box<Self>) {}
 }

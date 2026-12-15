@@ -142,12 +142,7 @@ datastores:
     assert!(!metadata_dir.join("version-hint.text").exists());
 }
 
-/// A COPY writes through the path an INSERT does: its rows land in a file
-/// per day, the table shows the term it was created by, and a filter on the
-/// timestamp returns the rows of the days it keeps.
-#[test]
-fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
-    let location = TempDir::new().unwrap();
+fn start_iceberg_server(location: &TempDir) -> u16 {
     let config = format!(
         "datastores:
   events:
@@ -159,7 +154,16 @@ fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
 ",
         location.path().display()
     );
-    let port = start_server_from_config(&config);
+    start_server_from_config(&config)
+}
+
+/// A COPY writes through the path an INSERT does: its rows land in a file
+/// per day, the table shows the term it was created by, and a filter on the
+/// timestamp returns the rows of the days it keeps.
+#[test]
+fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
+    let location = TempDir::new().unwrap();
+    let port = start_iceberg_server(&location);
 
     let (copied, partition_key, partitions, march) = block_on(async {
         let client = connect_client(port).await;
@@ -213,4 +217,70 @@ fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
         march,
         vec![vec![Some("2".to_string())], vec![Some("3".to_string())]]
     );
+}
+
+#[test]
+fn delete_reports_the_affected_rows_and_explain_only_runs_with_analyze() {
+    let location = TempDir::new().unwrap();
+    let port = start_iceberg_server(&location);
+    let mut connection = RawConn::connect(port);
+    let mut run = |sql: &str| {
+        connection.query(sql);
+        connection.read_until_ready()
+    };
+    run("CREATE TABLE events (id BIGINT, dt DATE) PARTITIONED BY (dt)");
+    run("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-01-01'), (3, '2026-01-02')");
+
+    let explained = run("EXPLAIN DELETE FROM events");
+    let deleted = run("DELETE FROM events WHERE dt = DATE '2026-01-01'");
+    let repeated = run("DELETE FROM events WHERE dt = DATE '2026-01-01'");
+    let analyzed = run("EXPLAIN ANALYZE DELETE FROM events");
+    let empty = run("DELETE FROM events");
+
+    assert!(
+        explained.iter().any(|(kind, _)| *kind == b'D'),
+        "{explained:?}"
+    );
+    assert_eq!(command_tag(&deleted).as_deref(), Some("DELETE 2"));
+    assert_eq!(command_tag(&repeated).as_deref(), Some("DELETE 0"));
+    assert!(
+        analyzed.iter().any(|(kind, _)| *kind == b'D'),
+        "{analyzed:?}"
+    );
+    assert_eq!(command_tag(&empty).as_deref(), Some("DELETE 0"));
+}
+
+#[test]
+fn a_prepared_delete_binds_each_execution_to_the_current_snapshot() {
+    let location = TempDir::new().unwrap();
+    let port = start_iceberg_server(&location);
+    block_on(async {
+        let client = connect_client(port).await;
+        client
+            .simple_query("CREATE TABLE events (id BIGINT) PARTITIONED BY (id)")
+            .await
+            .unwrap();
+        client
+            .simple_query("INSERT INTO events VALUES (1), (2)")
+            .await
+            .unwrap();
+        let statement = client
+            .prepare("DELETE FROM events WHERE id = 1")
+            .await
+            .unwrap();
+
+        let first = client.execute(&statement, &[]).await.unwrap();
+        client
+            .simple_query("INSERT INTO events VALUES (1), (1)")
+            .await
+            .unwrap();
+        let second = client.execute(&statement, &[]).await.unwrap();
+
+        assert!(statement.columns().is_empty());
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(
+            select_rows(&client, "SELECT id FROM events").await,
+            [[Some("2".to_string())]]
+        );
+    });
 }

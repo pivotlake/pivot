@@ -582,6 +582,13 @@ async fn system_datastore_is_read_only(#[future] conn: Conn) {
         "expected a read-only virtual table error, got: {insert_message}",
     );
 
+    let delete = conn
+        .simple_query("DELETE FROM system.tables")
+        .await
+        .unwrap_err();
+    let message = extract_db_error_message(&delete);
+    assert!(message.contains("does not support DELETE"), "{message}");
+
     let bare_tables = conn.simple_query("SELECT * FROM tables").await.unwrap_err();
     let bare_tables_message = extract_db_error_message(&bare_tables).to_lowercase();
     assert!(

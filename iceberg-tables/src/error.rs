@@ -199,6 +199,26 @@ pub enum Error {
         spec_id: i32,
         message: String,
     },
+    #[error(
+        "DELETE requires whole partitions. The WHERE clause must align with PARTITIONED BY ({fields}) in spec {spec_id}."
+    )]
+    UnalignedDelete { fields: String, spec_id: i32 },
+    #[error(
+        "DELETE requires whole partitions. Spec {spec_id} has no partition key available for a column filter."
+    )]
+    UnpartitionedDelete { spec_id: i32 },
+    #[error("DELETE encountered an invalid partition value")]
+    InvalidDeletePartition,
+    #[error("the number of rows to delete from `{table}` exceeds BIGINT")]
+    DeleteRowCountOverflow { table: String },
+    #[error(
+        "DELETE cannot verify the pre-1970 partition boundary from the lower bound of file `{file}`"
+    )]
+    AmbiguousDeleteBoundary { file: String },
+    #[error(
+        "DELETE conflict: file `{file}` or its deletion vector changed since the statement was planned"
+    )]
+    DeleteConflict { file: String },
     #[error("table `{table}` partition metadata is invalid: {source}")]
     InvalidPartitionMetadata {
         table: String,

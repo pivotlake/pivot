@@ -414,6 +414,13 @@ pub trait UserCreation: Send + Sync {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> Result<RecordBatchOperatorSpec>;
 }
 
+/// A metadata delete prepared against the binding's frozen snapshot. Only
+/// executing it stages the mutation on the transaction's commit queue.
+pub struct PreparedDelete {
+    pub rows: i64,
+    pub stage: Box<dyn FnOnce() + Send>,
+}
+
 /// A table that the planner can read from.
 ///
 /// Implementations expose their catalog identity and frozen revision, the
@@ -493,6 +500,12 @@ pub trait BoundTable: Debug + Send + Sync {
             Box::<dyn std::error::Error + Send + Sync>::from("this table does not support INSERT")
                 .into(),
         )
+    }
+
+    /// Prepare a DELETE matching all of `conditions` (empty for DELETE
+    /// without WHERE). The expressions reference the full table schema.
+    fn prepare_delete(&self, _conditions: &[Expression]) -> Result<PreparedDelete> {
+        Err(Error::Other("this table does not support DELETE".into()))
     }
 
     /// Return the table's schema.

@@ -648,3 +648,22 @@ fn routine_cleanup_deletes_the_metadata_files_an_earlier_round_left_behind() {
         [5, 6, 7, 8, 9]
     );
 }
+
+#[test]
+fn delete_retires_files_until_their_last_snapshot_expires() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (id BIGINT, dt DATE) PARTITIONED BY (dt)");
+    db.execute("INSERT INTO t VALUES (1, '2025-01-01'), (2, '2025-01-02')");
+    let table = db.table_path("t");
+    let written = parquet_files_in(&table);
+
+    db.execute("DELETE FROM t WHERE dt = DATE '2025-01-01'");
+    vacuum(&db, now_ms());
+    let retained = parquet_files_in(&table);
+    vacuum(&db, now_ms() + FIVE_HOURS_MS);
+
+    assert_eq!(written.len(), 2);
+    assert_eq!(retained, written);
+    assert_eq!(parquet_files_in(&table).len(), 1);
+    assert_eq!(collect_i64s(&db.execute("SELECT id FROM t"), 0), [2]);
+}

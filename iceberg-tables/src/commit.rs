@@ -19,6 +19,9 @@
 //! deleted by their age, with no commit
 //! ([`Table::collect_expired_metadata_files`]).
 
+mod delete;
+pub use delete::DeletePlan;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -527,21 +530,30 @@ impl RemovedEntry<'_> {
     /// holds.
     fn name_for_rewrite(&self, location: &TableLocation) -> Result<(DataFile, Arc<str>)> {
         let path = &self.listed.file.path;
-        let named = DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(location.build_uri_for_path(path)?)
-            .file_format(DataFileFormat::Parquet)
-            .partition(self.partition.tuple().clone())
-            .partition_spec_id(self.partition.spec_id())
-            .record_count(self.listed.record_count)
-            .file_size_in_bytes(self.listed.file.size)
-            .build()
-            .map_err(|error| Error::InvalidDataFile {
-                file: path.to_string(),
-                message: error.to_string(),
-            })?;
+        let named = name_removal(
+            &location.build_uri_for_path(path)?,
+            self.partition,
+            self.listed.record_count,
+            self.listed.file.size,
+        )?;
         Ok((named, Arc::clone(&self.listed.manifest_path)))
     }
+}
+
+fn name_removal(uri: &str, partition: &Partition, records: u64, size: u64) -> Result<DataFile> {
+    DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path(uri.to_owned())
+        .file_format(DataFileFormat::Parquet)
+        .partition(partition.tuple().clone())
+        .partition_spec_id(partition.spec_id())
+        .record_count(records)
+        .file_size_in_bytes(size)
+        .build()
+        .map_err(|error| Error::InvalidDataFile {
+            file: uri.to_owned(),
+            message: error.to_string(),
+        })
 }
 
 /// What an attempt to expire a table's history came to.

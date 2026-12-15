@@ -1,5 +1,6 @@
-//! Writing to a catalog table: the catalog as the keeper of the table's
-//! current version, an INSERT's target, and the commit that adds its files.
+//! A REST catalog commits an INSERT or DELETE against the snapshot the
+//! statement was bound to. A DELETE removes the original set of files
+//! even on a retry, with no new data files to write or clean up.
 //!
 //! The data files are written by the shared table crate's sink, through
 //! Pivot's own store with the credentials the catalog vended. The commit is
@@ -18,7 +19,7 @@ use catalog::{CommitAction, CommitQueue};
 use dispatch::RecordBatchOperatorSpec;
 use iceberg::spec::{FormatVersion, Schema};
 use iceberg_tables::Table;
-use iceberg_tables::commit::COMMIT_RETRIES;
+use iceberg_tables::commit::{COMMIT_RETRIES, DeletePlan};
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::io::sink::InsertTarget;
 use iceberg_tables::metadata::layout::DATA_PATH_PROPERTY;
@@ -114,27 +115,13 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
         if uploads.is_empty() {
             return Ok(());
         }
-        match self.commit_append(&uploads).await {
-            Ok(committed) => {
-                datastore.publish_entry(self.table.name(), TableEntry::of_version(&committed))
-            }
-            Err(Error::Tables(error @ iceberg_tables::Error::CommittedTableUnloaded { .. })) => {
-                tracing::warn!(
-                    table = %self.table.name(),
-                    error = %error,
-                    "the insert was committed, but its version could not be entered; the next refresh enters it"
-                )
-            }
-            Err(error) => {
-                if !error.may_have_committed() {
-                    tokio::task::spawn_blocking(move || {
-                        uploads.iter().for_each(UploadedFile::delete)
-                    })
+        if let Err(error) = commit_write(&datastore, &self.table, Write::Append(&uploads)).await {
+            if !error.may_have_committed() {
+                tokio::task::spawn_blocking(move || uploads.iter().for_each(UploadedFile::delete))
                     .await
                     .expect("deleting uncommitted files panicked");
-                }
-                return Err(error.into());
             }
+            return Err(error.into());
         }
         Ok(())
     }
@@ -146,89 +133,117 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
     }
 }
 
-impl PendingInsert {
-    /// Commit `files`, written by the bound table, as one append snapshot,
-    /// and hand back the table at the committed version. The first commit is
-    /// built on the bound table as it is held, without asking the catalog
-    /// for the table. Only a commit the catalog refused, since another
-    /// writer's came first, has the table refreshed and is built again on
-    /// the version the catalog then has current, the files recorded anew
-    /// against it, up to [`COMMIT_RETRIES`] commits in all. A refresh that
-    /// finds no newer version leaves the next commit to be built on the same
-    /// one.
-    ///
-    /// A table created again under the name fails the first commit's
-    /// requirement on the table's UUID, and the refresh that follows refuses
-    /// it before anything of it is read: its files are elsewhere, and the
-    /// INSERT's are not its own. A current schema Pivot cannot read refuses
-    /// that refresh too.
-    async fn commit_append(&self, files: &[UploadedFile]) -> Result<Table> {
-        let mut held = Arc::clone(&self.table);
-        for _ in 0..COMMIT_RETRIES {
-            let entries = self.build_entries(&held, files)?;
-            if let Some(committed) = held.commit(Vec::new(), entries).await? {
-                return Ok(committed);
-            }
-            if let Some(latest) = held.refresh().await? {
-                held = Arc::new(latest);
-            }
-        }
-        Err(iceberg_tables::Error::CommitRacesExhausted {
-            attempts: COMMIT_RETRIES,
-        }
-        .into())
+pub(crate) struct PendingDelete {
+    pub table: Arc<Table>,
+    pub plan: Arc<DeletePlan>,
+}
+
+#[async_trait::async_trait]
+impl CommitAction<IcebergDatastore> for PendingDelete {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+        Ok(commit_write(&datastore, &self.table, Write::Delete(&self.plan)).await?)
     }
 
-    /// `files`, written by the bound table into the directory they were
-    /// uploaded to, as `current`, the version the commit is built on,
-    /// records them: each under the path the table names it by. The files
-    /// are recorded as they were written: by the field ids and the
-    /// partition spec of the bound table. A field id outlives a rename and is
-    /// retired, never reused, by a drop, so a schema that changed since is no
-    /// obstacle: a renamed column's bounds go under the name it has now, a
-    /// dropped column's are left out. Nor is a default sort order that
-    /// changed: a file's entry names the order the bound table had, by its
-    /// id, when the writer reports the rows in it, and the unsorted order
-    /// when the bound table's order is one the writer does not produce. A
-    /// default partition spec that differs from the bound table's is, since
-    /// the tuple's layout is the spec's and a file is recorded under the
-    /// default spec of the version the commit is built on.
-    fn build_entries(&self, current: &Table, files: &[UploadedFile]) -> Result<Vec<AddedDataFile>> {
-        let bound: &Table = &self.table;
-        let bound_spec_id = bound.metadata().default_partition_spec_id();
-        let current_spec_id = current.metadata().default_partition_spec_id();
-        if current_spec_id != bound_spec_id {
-            return Err(Error::PartitionSpecChanged {
-                table: bound.name().to_string(),
-                bound: bound_spec_id,
-                current: current_spec_id,
-            });
+    fn discard(self: Box<Self>) {}
+}
+
+enum Write<'a> {
+    Append(&'a [UploadedFile]),
+    Delete(&'a Arc<DeletePlan>),
+}
+
+/// Attempt the write on the bound version first. On a catalog conflict,
+/// refresh (which checks the table UUID) and revalidate the original inputs.
+/// Once the commit is durable a failure to load its result is not a failed
+/// statement. The background refresh will pick it up.
+async fn commit_write(
+    datastore: &IcebergDatastore,
+    bound: &Arc<Table>,
+    write: Write<'_>,
+) -> Result<()> {
+    let mut held = Arc::clone(bound);
+    for _ in 0..COMMIT_RETRIES {
+        let result = match write {
+            Write::Append(files) => {
+                held.commit(Vec::new(), build_entries(bound, &held, files)?)
+                    .await
+            }
+            Write::Delete(plan) => held.commit_delete(plan).await,
+        };
+        match result {
+            Ok(Some(committed)) => {
+                datastore.publish_entry(bound.name(), TableEntry::of_version(&committed));
+                return Ok(());
+            }
+            Ok(None) => {
+                if let Some(latest) = held.refresh().await? {
+                    held = Arc::new(latest);
+                }
+            }
+            Err(error @ iceberg_tables::Error::CommittedTableUnloaded { .. }) => {
+                tracing::warn!(table = %bound.name(), error = %error,
+                    "the write committed but its version could not be loaded, awaiting refresh");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         }
-        let bound_schema = bound.metadata().current_schema();
-        let current_schema = current.metadata().current_schema();
-        files
-            .iter()
-            .map(|file| {
-                Ok(AddedDataFile {
-                    file: FileRef {
-                        path: bound
-                            .location()
-                            .find_path_under(file.directory(), &file.file.path)?,
-                        size: file.file.size,
-                    },
-                    partition: file.partition.clone(),
-                    stats: Some(Arc::new(file_stats_under_current_names(
-                        parquet_engine::aggregate_file_stats(&file.row_groups),
-                        bound_schema,
-                        current_schema,
-                    ))),
-                    sort_order_id: Some(
-                        bound.find_sort_order_id_of_rows_sorted_by(&file.sorted_by),
-                    ),
-                })
-            })
-            .collect()
     }
+    Err(iceberg_tables::Error::CommitRacesExhausted {
+        attempts: COMMIT_RETRIES,
+    }
+    .into())
+}
+
+/// `files`, written by the bound table into the directory they were
+/// uploaded to, as `current`, the version the commit is built on,
+/// records them: each under the path the table names it by. The files
+/// are recorded as they were written: by the field ids and the
+/// partition spec of the bound table. A field id outlives a rename and is
+/// retired, never reused, by a drop, so a schema that changed since is no
+/// obstacle: a renamed column's bounds go under the name it has now, a
+/// dropped column's are left out. Nor is a default sort order that
+/// changed: a file's entry names the order the bound table had, by its
+/// id, when the writer reports the rows in it, and the unsorted order
+/// when the bound table's order is one the writer does not produce. A
+/// default partition spec that differs from the bound table's is, since
+/// the tuple's layout is the spec's and a file is recorded under the
+/// default spec of the version the commit is built on.
+fn build_entries(
+    bound: &Table,
+    current: &Table,
+    files: &[UploadedFile],
+) -> Result<Vec<AddedDataFile>> {
+    let bound_spec_id = bound.metadata().default_partition_spec_id();
+    let current_spec_id = current.metadata().default_partition_spec_id();
+    if current_spec_id != bound_spec_id {
+        return Err(Error::PartitionSpecChanged {
+            table: bound.name().to_string(),
+            bound: bound_spec_id,
+            current: current_spec_id,
+        });
+    }
+    let bound_schema = bound.metadata().current_schema();
+    let current_schema = current.metadata().current_schema();
+    files
+        .iter()
+        .map(|file| {
+            Ok(AddedDataFile {
+                file: FileRef {
+                    path: bound
+                        .location()
+                        .find_path_under(file.directory(), &file.file.path)?,
+                    size: file.file.size,
+                },
+                partition: file.partition.clone(),
+                stats: Some(Arc::new(file_stats_under_current_names(
+                    parquet_engine::aggregate_file_stats(&file.row_groups),
+                    bound_schema,
+                    current_schema,
+                ))),
+                sort_order_id: Some(bound.find_sort_order_id_of_rows_sorted_by(&file.sorted_by)),
+            })
+        })
+        .collect()
 }
 
 /// `stats` of a file whose columns are `bound_schema`'s top-level fields,

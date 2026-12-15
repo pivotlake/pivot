@@ -20,12 +20,12 @@ use datastore_pivotlake::test_support::commit_external_append;
 use datastore_pivotlake::{
     CompactionConfig, MaintenanceConfig, PivotlakeDatastore, TableFormat, VacuumConfig,
 };
-use dispatch::{DataFlowDispatcher, Dispatch};
+use dispatch::{DataFlowDispatcher, Dispatch, RecordBatchOperatorSpec};
 use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableMetadataCache,
 };
 use object_storage::{LocalStore, ObjectStore};
-use planner::catalog::SchemaQualifiedTableName;
+use planner::catalog::{CatalogTransaction, SchemaQualifiedTableName};
 use planner::{DEFAULT_DATASTORE_NAME, Planner};
 use tempfile::TempDir;
 
@@ -299,19 +299,27 @@ impl Database {
     }
 
     pub fn try_execute(&mut self, sql: &str) -> Result<Vec<RecordBatch>, String> {
-        let transaction = self.catalog.begin_transaction();
-        let batches = self
-            .planner
-            .plan(sql, transaction.clone())
-            .map_err(|error| error.to_string())?
-            .compile(&shared_dispatcher(), transaction.as_ref())
-            .map_err(|error| error.to_string())?
-            .collect()
-            .map_err(|error| error.to_string())?;
+        let (transaction, statement) = self.compile(sql)?;
+        let batches = statement.collect().map_err(|error| error.to_string())?;
         self.runtime
             .block_on(transaction.commit())
             .map_err(|error| error.to_string())?;
         Ok(batches)
+    }
+
+    /// Split compilation from execution and commit for interleaved statements.
+    pub fn compile(
+        &mut self,
+        sql: &str,
+    ) -> Result<(Arc<dyn CatalogTransaction>, RecordBatchOperatorSpec), String> {
+        let transaction = self.catalog.begin_transaction();
+        let statement = self
+            .planner
+            .plan(sql, transaction.clone())
+            .map_err(|error| error.to_string())?
+            .compile(&shared_dispatcher(), transaction.as_ref())
+            .map_err(|error| error.to_string())?;
+        Ok((transaction, statement))
     }
 
     /// Compact the table `name` (in the default schema) to completion, the

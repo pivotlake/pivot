@@ -241,6 +241,7 @@ impl<'plan> LogicalOp<'plan> {
             L::LOGICAL_PROJECTION => Operator::Projection(Projection { raw: self.raw }),
             L::LOGICAL_EXPRESSION_GET => Operator::Values(Values { raw: self.raw }),
             L::LOGICAL_INSERT => Operator::Insert(Insert { raw: self.raw }),
+            L::LOGICAL_DELETE => Operator::Delete,
             L::LOGICAL_FILTER => Operator::Filter(Filter { raw: self.raw }),
             L::LOGICAL_AGGREGATE_AND_GROUP_BY => Operator::Aggregate(Aggregate { raw: self.raw }),
             L::LOGICAL_DISTINCT => Operator::Distinct(Distinct { raw: self.raw }),
@@ -294,6 +295,8 @@ pub enum Operator<'plan> {
     Projection(Projection<'plan>),
     Values(Values<'plan>),
     Insert(Insert<'plan>),
+    /// A DELETE target and its predicate are in its input scan and filter.
+    Delete,
     Filter(Filter<'plan>),
     Aggregate(Aggregate<'plan>),
     /// A `DISTINCT` over the child's rows.

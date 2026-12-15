@@ -23,7 +23,10 @@ CREATE TABLE events (
 ```sql
 CREATE TABLE [IF NOT EXISTS] [[datastore.]schema.]table (
   column_name data_type [, ...]
-) [WITH (option = value [, ...])];
+)
+[SORTED BY (column [, ...])]
+[PARTITIONED BY (term [, ...])]
+[WITH (option = value [, ...])];
 ```
 
 ## Table name and columns
@@ -35,38 +38,34 @@ Unqualified names use the default datastore and schema.
 Each column has a name and a [data type](/docs/reference/data-types/).
 `IF NOT EXISTS` leaves an existing table in place.
 
-## Table options
-
-`WITH (...)` accepts the following options. Unknown option names are rejected.
-
-| Option | Value | Purpose |
-| --- | --- | --- |
-| `partition_by` | Comma-separated column names in a string | Partition newly written files. |
-| `sort_by` | Comma-separated column names in a string | Sort newly written rows. |
-| `with_pre_existing_parquets` | Directory path in a string | Adopt existing Parquet files. |
+## Table layout
 
 ### Partitioning
 
-`partition_by` selects partition columns in the declared order. Every named
-column must exist in the table declaration.
+`PARTITIONED BY` groups newly written rows into files by key. Use column
+names for identity partitions. Iceberg also supports `year`, `month`,
+`day`, `hour`, `bucket`, and `truncate` transforms.
 
 ```sql
-CREATE TABLE regional_events (id BIGINT, region VARCHAR)
-WITH (partition_by = 'region');
+CREATE TABLE regional_events (id BIGINT, region VARCHAR, ts TIMESTAMP)
+PARTITIONED BY (day(ts), region);
 ```
+
+On this Iceberg table, [DELETE](/docs/reference/statements/delete/) can
+remove a whole day across all regions or select individual regions within it.
 
 ### Sorting
 
-`sort_by` selects sort columns in the declared order. It can be combined with
-partitioning:
+Use `SORTED BY` to order newly written rows within each partition.
 
 ```sql
 CREATE TABLE sorted_events (id BIGINT, region VARCHAR, ts TIMESTAMP)
-WITH (partition_by = 'region', sort_by = 'ts');
+SORTED BY (ts) PARTITIONED BY (region);
 ```
 
-Sorting controls the layout of newly written rows. Use `ORDER BY` in a query
-when its returned rows need a particular order.
+Use `ORDER BY` in a query when its returned rows need a particular order.
+
+## Table options
 
 ### Adopt existing Parquet files
 

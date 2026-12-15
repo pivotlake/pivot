@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use catalog::datastore::DatastoreTableMetadata;
 use iceberg_tables::PartitionKeys;
+use iceberg_tables::commit::DeletePlan;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use object_storage::{FileRef, ObjectPath};
 use parquet_engine::{RowGroupMetadata, ScanSelection};
@@ -379,8 +380,7 @@ pub(crate) trait Table: Send + Sync {
     async fn refresh(self: Arc<Self>) -> Result<Option<Arc<dyn Table>>>;
     /// Commit, on top of this version, the removal of `removed`, each a
     /// file of the partition it names, and the addition of `added`, whose
-    /// footers the writer holds, as one new version: the one way a
-    /// version's files change, "remove these, add those". An empty
+    /// footers the writer holds, as one new version. An empty
     /// `removed` is a commit that only adds files, an append, and the
     /// files removed need not share a partition. `data_change` is `false`
     /// for a rearrangement (compaction) that leaves the table's rows as
@@ -392,6 +392,15 @@ pub(crate) trait Table: Send + Sync {
         added: &[TableFile],
         data_change: bool,
     ) -> Result<CommitOutcome>;
+    /// Select whole files at this version. A format must opt into DELETE
+    /// explicitly, even for an unconditional deletion.
+    fn plan_delete(&self, _conditions: &[Expression]) -> Result<DeletePlan> {
+        Err(crate::Error::UnsupportedDelete)
+    }
+    /// Revalidate and commit a previously selected set of files.
+    async fn commit_delete(&self, _plan: &Arc<DeletePlan>) -> Result<CommitOutcome> {
+        Err(crate::Error::UnsupportedDelete)
+    }
     /// How long a file this table no longer references is kept before it may
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;

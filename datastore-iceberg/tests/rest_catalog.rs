@@ -1422,6 +1422,7 @@ fn a_table_with_a_position_delete_file_is_refused() {
         "SELECT id FROM legacy.orders ORDER BY id",
     );
     let counted = harness.try_query(&catalog, &mut planner, "SELECT COUNT(*) FROM legacy.orders");
+    let deleted = harness.execute(&catalog, &mut planner, "DELETE FROM legacy.orders");
 
     assert_eq!(
         harness
@@ -1430,7 +1431,11 @@ fn a_table_with_a_position_delete_file_is_refused() {
             .format_version(),
         FormatVersion::V2
     );
-    for error in [scanned.unwrap_err(), counted.unwrap_err()] {
+    for error in [
+        scanned.unwrap_err(),
+        counted.unwrap_err(),
+        deleted.unwrap_err(),
+    ] {
         assert!(
             error.contains("is not a deletion vector") && error.contains(".parquet"),
             "{error}"
@@ -3318,7 +3323,7 @@ fn an_unfiltered_count_reads_no_data_file() {
 }
 
 #[test]
-fn a_dropped_partition_source_keeps_its_historical_spec_readable() {
+fn a_dropped_partition_source_keeps_its_historical_spec_readable_and_deletable() {
     let Some(harness) = harness() else { return };
     let namespace = harness.partitioned_namespace(
         "evolved_partition",
@@ -3359,8 +3364,16 @@ fn a_dropped_partition_source_keeps_its_historical_spec_readable() {
         &mut planner,
         "SELECT id FROM evolved_partition.orders WHERE id = 1",
     );
+    let removed = harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "DELETE FROM evolved_partition.orders",
+        )
+        .unwrap();
 
     assert_eq!(int64_column(&batches, 0), [Some(1)]);
+    assert_eq!(int64_column(&removed, 0), [Some(1)]);
     assert_eq!(
         reads
             .take()
@@ -3465,11 +3478,22 @@ fn promoted_partition_bounds_skip_older_files_before_reading_their_footers() {
         "SELECT id FROM promoted_partition.numbers WHERE id > 2147483647",
     );
     let objects = reads.take();
-    // Catalog-wide descriptions would try to read the old file, whose physical
-    // type promotion is not supported by the Parquet reader.
+    // The old file's physical type promotion is not supported by the
+    // Parquet reader. A partition DELETE can still retire it.
+    let deleted = harness.execute(
+        &catalog,
+        &mut planner,
+        "DELETE FROM promoted_partition.numbers WHERE id = 5",
+    );
+    let delete_reads = reads.take();
     harness.drop_table(&namespace, "numbers");
 
     assert_eq!(int64_column(&rows, 0), [Some(large)]);
+    assert_eq!(int64_column(&deleted.unwrap(), 0), [Some(1)]);
+    assert!(
+        !delete_reads.iter().any(|p| p.ends_with(".parquet")),
+        "{delete_reads:?}"
+    );
     assert_eq!(
         objects
             .iter()
@@ -5953,5 +5977,143 @@ fn a_table_whose_property_names_a_variant_is_refused() {
     assert!(
         error.contains("pivot.logical-types") && error.contains("Variant"),
         "{error}"
+    );
+}
+
+#[test]
+fn delete_a_day_in_the_catalog_without_opening_parquet() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.partitioned_namespace(
+        "delete_day",
+        "events",
+        events_schema(),
+        2,
+        "at_day",
+        Transform::Day,
+    );
+    let reads = ReadLog::default();
+    let (catalog, mut planner) = harness.pivot_with(HashMap::new(), Arc::new(reads.clone()));
+    harness.execute(&catalog, &mut planner,
+        "INSERT INTO delete_day.events VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-01 17:00')"
+    ).unwrap();
+    let original = harness.data_objects(&namespace, "events");
+    reads.take();
+
+    let sql = r#"DELETE FROM delete_day.events WHERE "at" < DATE '2024-01-02'"#;
+    let rows = harness.execute(&catalog, &mut planner, sql).unwrap();
+    let again = harness.execute(&catalog, &mut planner, sql).unwrap();
+    let paths = reads.take();
+
+    assert_eq!(int64_column(&rows, 0), [Some(2)]);
+    assert_eq!(int64_column(&again, 0), [Some(0)]);
+    assert!(!paths.iter().any(|p| p.ends_with(".parquet")), "{paths:?}");
+    let table = harness.load(&namespace, "events");
+    assert_eq!(table.metadata().snapshots().count(), 2);
+    assert_eq!(
+        table
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .summary()
+            .operation,
+        Operation::Delete
+    );
+    assert_eq!(harness.data_objects(&namespace, "events"), original);
+    assert_eq!(
+        harness.scan_ids(&namespace, "events", Predicate::AlwaysTrue),
+        [2]
+    );
+}
+
+#[test]
+fn a_catalog_delete_retry_preserves_a_concurrent_append() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_race", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    let (catalog, mut planner) = harness.pivot();
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, "DELETE FROM delete_race.orders");
+
+    harness.append(&namespace, "orders", orders(&[2], &["bob"], &[2.0]));
+    harness.block_on(transaction.commit()).unwrap();
+
+    let rows = harness.query(&catalog, &mut planner, "SELECT id FROM delete_race.orders");
+    assert_eq!(int64_column(&rows, 0), [Some(2)]);
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [2]
+    );
+}
+
+#[test]
+fn a_catalog_delete_retry_rejects_compacted_files() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_compacted", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    harness.append(&namespace, "orders", orders(&[2], &["bob"], &[2.0]));
+    let (catalog, mut planner) = harness.pivot();
+    let transaction = catalog.begin_transaction();
+    harness.stage(
+        &mut planner,
+        &transaction,
+        "DELETE FROM delete_compacted.orders",
+    );
+
+    harness.compact(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, 2.0]),
+    );
+    let error = harness.block_on(transaction.commit()).unwrap_err();
+
+    assert!(error.to_string().contains("DELETE conflict"), "{error}");
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [1, 2]
+    );
+}
+
+#[test]
+fn a_changed_deletion_vector_conflicts_and_a_fresh_delete_counts_live_rows() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("delete_vector", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2, 3], &["ann", "bob", "cy"], &[1.0, 2.0, 3.0]),
+    );
+    let sql = "DELETE FROM delete_vector.orders";
+    let (catalog, mut planner) = harness.pivot();
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, sql);
+    harness.spark_sql("ALTER TABLE delete_vector.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+                       DELETE FROM delete_vector.orders WHERE id = 2;");
+
+    let error = harness.block_on(transaction.commit()).unwrap_err();
+    let reads = ReadLog::default();
+    let (catalog, mut planner) = harness.pivot_with(HashMap::new(), Arc::new(reads.clone()));
+    let rows = harness.execute(&catalog, &mut planner, sql).unwrap();
+    let paths = reads.take();
+
+    assert!(error.to_string().contains("DELETE conflict"), "{error}");
+    assert_eq!(int64_column(&rows, 0), [Some(2)]);
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.ends_with(".puffin") || p.ends_with(".parquet")),
+        "{paths:?}"
+    );
+    let count = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM delete_vector.orders",
+    );
+    assert_eq!(int64_column(&count, 0), [Some(0)]);
+    let table = harness.load(&namespace, "orders");
+    let summary = table.metadata().current_snapshot().unwrap().summary();
+    assert_eq!(summary.operation, Operation::Delete);
+    assert_eq!(
+        summary.additional_properties["removed-position-deletes"],
+        "1"
     );
 }

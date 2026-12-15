@@ -1,6 +1,6 @@
 //! A [`catalog::datastore::Datastore`] over the tables of an Iceberg REST
 //! catalog: every table the catalog lists is read, and written to by INSERT,
-//! COPY, CREATE TABLE and DROP TABLE. The Iceberg tables Pivot keeps in its
+//! COPY, DELETE, CREATE TABLE and DROP TABLE. The Iceberg tables Pivot keeps in its
 //! own directories live in the `pivotlake` datastore; both are built on the
 //! `iceberg-tables` crate.
 //!
@@ -23,6 +23,9 @@
 //! one `updateTable` adds the snapshot and moves `main` onto it, provided
 //! `main` still names that version's snapshot; a commit that loses that
 //! race has the table refreshed and is built again on the winner.
+//! A DELETE commits through the same catalog path. It removes the files
+//! of whole partitions selected on the bound snapshot. A retry verifies
+//! that those files and their deletion vectors are unchanged.
 //! The table's entry in the index is replaced with the table as committed,
 //! so the session reads its own writes before the next refresh. CREATE TABLE
 //! registers a format version 3 table through the catalog, in one call; the

@@ -9,7 +9,6 @@ use std::any::Any;
 
 use arrow_array::{Datum, Scalar, new_null_array};
 use dispatch::{OrderBy as DispatchOrderBy, RowDelivery};
-use duckdb_planner::DuckDBTable;
 use duckdb_planner::ScalarValue;
 use duckdb_planner::catalog_provider::OptionalTableWrapper;
 use duckdb_planner::duckdb_bridge::duckdb_types::{ExpressionType, LimitNodeType, OrderByNullType};
@@ -24,6 +23,7 @@ use duckdb_planner::handle::{
     Unnest as UnnestView, UnnestedList as UnnestedListView, Values as ValuesView,
     Window as WindowView,
 };
+use duckdb_planner::{DuckDBTable, LogicalOp};
 
 use super::{BuildCtx, build_scan_columns};
 use crate::catalog::{
@@ -33,8 +33,8 @@ use crate::catalog::{
 use crate::dynamic_filter::JoinFilterScanInfo;
 use crate::expression::{Error as ExpressionError, Expression, Ref};
 use crate::operator::{
-    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Distinct,
-    DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
+    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Delete,
+    Distinct, DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
     OrderByDirection, OrderByNode, Projection, SetVariable, TableFunctionScan, TopN, Unnest,
     UnnestedList, Values, Window, WindowFunction,
 };
@@ -85,6 +85,47 @@ impl Values {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Values { rows })
+    }
+}
+
+impl Delete {
+    pub(super) fn from_handle(input: LogicalOp<'_>) -> Result<Self, OperatorError> {
+        use duckdb_planner::handle::Operator as DuckOperator;
+
+        let (scan, mut conditions) = match input.operator()? {
+            DuckOperator::Filter(filter) => {
+                let conditions = Filter::from_handle(filter)?.conditions;
+                if conditions.is_empty() {
+                    return Err(OperatorError::Unsupported("empty DELETE filter".into()));
+                }
+                (input.child(0)?, conditions)
+            }
+            _ => (input, Vec::new()),
+        };
+        let DuckOperator::TableScan(scan) = scan.operator()? else {
+            return Err(OperatorError::Unsupported(
+                "DELETE requires a base table".into(),
+            ));
+        };
+        let table = bind_table(*scan.take_table()?);
+        // The filter indexes the scan's output (including a virtual row ID).
+        // The datastore sees column positions in the full table schema.
+        let columns = table.columns();
+        let storage = scan.storage_columns()?;
+        refuse_scan_of_unreadable_columns(&columns, storage.iter().copied())?;
+        for condition in &mut conditions {
+            let mut invalid = false;
+            condition.visit_column_refs_mut(&mut |column| match storage.get(column.column_idx) {
+                Some(&index) if index < columns.len() => column.column_idx = index,
+                _ => invalid = true,
+            });
+            if invalid {
+                return Err(OperatorError::Unsupported(
+                    "DELETE cannot filter on a virtual column".into(),
+                ));
+            }
+        }
+        Ok(Self { table, conditions })
     }
 }
 

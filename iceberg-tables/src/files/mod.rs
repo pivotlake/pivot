@@ -3,6 +3,7 @@
 //! manifest every reader finds them through.
 
 pub mod data_files;
+pub(crate) mod delete_filter;
 pub(crate) mod deletes;
 pub(crate) mod manifest_list;
 pub(crate) mod manifest_parts;

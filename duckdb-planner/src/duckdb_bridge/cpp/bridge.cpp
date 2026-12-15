@@ -9,6 +9,9 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/operator/logical_copy_from_stdin.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
@@ -23,6 +26,7 @@
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
@@ -63,6 +67,7 @@
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/rule/constant_folding.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "core_functions_extension.hpp"
@@ -276,6 +281,68 @@ PlanHandle::~PlanHandle() {
 	}
 }
 
+enum class DeleteScope { OTHER, ALL, FILTERED };
+
+// Record the presence of WHERE before binding. A missing filter in the
+// resulting plan must never turn a conditional DELETE into a table clear.
+static DeleteScope get_delete_scope(const duckdb::SQLStatement &root, const string &query) {
+	using Type = duckdb::StatementType;
+	auto &statement = root.type == Type::EXPLAIN_STATEMENT ? *root.Cast<duckdb::ExplainStatement>().stmt : root;
+	if (statement.type != Type::DELETE_STATEMENT) {
+		return DeleteScope::OTHER;
+	}
+	auto &node = *statement.Cast<duckdb::DeleteStatement>().node;
+	if (!node.returning_list.empty() || !node.using_clauses.empty() || !node.cte_map.map.empty()) {
+		throw UnsupportedPlanError("DELETE with RETURNING, USING or WITH is not supported");
+	}
+	if (node.condition) {
+		return DeleteScope::FILTERED;
+	}
+	// DuckDB represents TRUNCATE as a DeleteStatement too. Only accept an
+	// explicit DELETE FROM, including under EXPLAIN or after SQL comments.
+	for (auto &token : duckdb::Parser::Tokenize(query)) {
+		if (token.type != duckdb::SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) {
+			continue;
+		}
+		auto rest = std::string_view(query).substr(token.start);
+		if (duckdb::StringUtil::CIStartsWith(rest, "delete")) {
+			return DeleteScope::ALL;
+		}
+		if (duckdb::StringUtil::CIStartsWith(rest, "truncate")) {
+			break;
+		}
+	}
+	throw UnsupportedPlanError("use DELETE FROM to clear a table");
+}
+
+// A metadata DELETE needs the complete predicate, even on a table DuckDB
+// knows is empty. Keep the binding intact (no pushdown, join rewrites or
+// simplification based on statistics), folding only statement constants.
+static void prepare_delete(duckdb::LogicalOperator &root, duckdb::ClientContext &context, DeleteScope scope) {
+	using Type = duckdb::LogicalOperatorType;
+	auto &statement = root.type == Type::LOGICAL_EXPLAIN ? *root.children.at(0) : root;
+	if (statement.type != Type::LOGICAL_DELETE) {
+		throw UnsupportedPlanError("DELETE requires a direct table target");
+	}
+	auto &del = statement.Cast<duckdb::LogicalDelete>();
+	auto &input = *del.children.at(0);
+	if (del.return_chunk || (input.type == Type::LOGICAL_FILTER) != (scope == DeleteScope::FILTERED)) {
+		throw UnsupportedPlanError("unexpected DELETE plan");
+	}
+	auto &source = input.type == Type::LOGICAL_FILTER ? *input.children.at(0) : input;
+	if (source.type != Type::LOGICAL_GET) {
+		throw UnsupportedPlanError("DELETE with USING or a subquery is not supported");
+	}
+	auto &scan = source.Cast<duckdb::LogicalGet>();
+	if (scan.GetTable().get() != &del.table || !dynamic_cast<PivotTableCatalogEntry *>(&del.table) ||
+	    scan.table_filters.HasAnyFilters() || !scan.projection_ids.empty()) {
+		throw UnsupportedPlanError("DELETE requires a direct scan of the target table");
+	}
+	duckdb::ExpressionRewriter fold(context);
+	fold.AddRule(duckdb::make_uniq<duckdb::ConstantFoldingRule>(fold));
+	fold.VisitOperator(statement);
+}
+
 // Binds and optimizes one statement into a logical plan, additionally returning
 // the binder-resolved result column names (in select order) via `result_names`.
 // The binder, optimizer and resolver steps are all public API, so the plan and
@@ -290,6 +357,7 @@ extract_plan_with_names(duckdb::Connection &con, const std::string &query,
 	auto &context = *con.context;
 	duckdb::unique_ptr<duckdb::LogicalOperator> plan;
 	context.RunFunctionInTransaction([&]() {
+		auto delete_scope = get_delete_scope(*statements[0], query);
 		duckdb::Planner planner(context);
 		planner.CreatePlan(std::move(statements[0]));
 		// The binder resolves the client-facing result column names before
@@ -299,7 +367,9 @@ extract_plan_with_names(duckdb::Connection &con, const std::string &query,
 		}
 		requires_rebind = planner.properties.always_require_rebind;
 		plan = std::move(planner.plan);
-		if (duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context)) {
+		if (delete_scope != DeleteScope::OTHER) {
+			prepare_delete(*plan, context, delete_scope);
+		} else if (duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context)) {
 			duckdb::Optimizer optimizer(*planner.binder, context);
 			plan = optimizer.Optimize(std::move(plan));
 		}

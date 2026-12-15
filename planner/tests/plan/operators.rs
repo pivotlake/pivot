@@ -410,6 +410,31 @@ fn values_produces_values_operator(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn delete_keeps_the_full_predicate_without_a_row_scan(mut testing_planner: TestingPlanner) {
+    let plan = testing_planner
+        .plan("DELETE FROM example_table WHERE c >= 100 + 2 AND a < 3")
+        .unwrap();
+
+    assert!(!plan.is_cacheable());
+    assert!(plan.root.inputs.is_empty());
+    assert_snapshot!(plan.to_string(), @"Delete(default.main.example_table WHERE c:Int32 >= 102:Int32 -> Boolean AND a:Int32 < 3:Int32 -> Boolean)");
+}
+
+#[rstest]
+#[case("DELETE FROM example_table RETURNING a")]
+#[case("DELETE FROM example_table RETURNING *")]
+#[case("EXPLAIN ANALYZE DELETE FROM example_table RETURNING *")]
+#[case("DELETE FROM example_table USING example_table b")]
+#[case("DELETE FROM example_table WHERE a IN (SELECT b FROM example_table)")]
+#[case("TRUNCATE example_table")]
+#[case("EXPLAIN ANALYZE /* DELETE FROM */ TRUNCATE TABLE example_table")]
+fn reject_unsupported_delete_shapes(mut testing_planner: TestingPlanner, #[case] query: &str) {
+    let result = testing_planner.plan(query);
+
+    assert!(result.is_err());
+}
+
+#[rstest]
 fn insert_values_produces_insert_and_values_operators(mut testing_planner: TestingPlanner) {
     let plan = testing_planner
         .plan("INSERT INTO example_table VALUES (6, 60, 600, 'eve'), (7, 70, 700, 'bob')")

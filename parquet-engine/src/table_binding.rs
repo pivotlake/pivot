@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{ArrayRef, Scalar};
 use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
 use planner::catalog::{
-    BoundTable, Column, DynamicScanPredicate, Result as CatalogResult, TableReference,
-    TableRevision,
+    BoundTable, Column, DynamicScanPredicate, PreparedDelete, Result as CatalogResult,
+    TableReference, TableRevision,
 };
 use planner::expression::Expression;
 
@@ -83,6 +83,9 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
         &self,
         input: RecordBatchOperatorSpec,
     ) -> CatalogResult<RecordBatchOperatorSpec>;
+
+    /// Prepare a metadata DELETE on the bound snapshot.
+    fn prepare_delete(&self, conditions: &[Expression]) -> CatalogResult<PreparedDelete>;
 }
 
 /// One reference to a table in a query: the version of the table the
@@ -260,6 +263,10 @@ impl BoundTable for ParquetTableBinding {
         _dispatcher: &DataFlowDispatcher,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         self.table.compile_insert(input)
+    }
+
+    fn prepare_delete(&self, conditions: &[Expression]) -> CatalogResult<PreparedDelete> {
+        self.table.prepare_delete(conditions)
     }
 
     fn columns(&self) -> Vec<Column> {

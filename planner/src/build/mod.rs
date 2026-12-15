@@ -31,7 +31,7 @@ use crate::expression::{
     Cast, Compare, CompareType, Error as ExpressionError, Expression, Function, Ref, VariantGet,
 };
 use crate::operator::{
-    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan,
+    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan, Delete,
     Distinct, DropTable, DummyScan, Error as OperatorError, Explain, Filter, Input, Insert, Join,
     JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable, TableFunctionScan,
     TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
@@ -47,10 +47,29 @@ use context::BuildCtx;
 
 /// Build the whole Pivot plan tree from DuckDB's root operator handle.
 pub(crate) fn build_plan(root: LogicalOp<'_>) -> Result<PlanNode, plan::Error> {
-    let mut ctx = BuildCtx::default();
-    let plan = build_node(root, &mut ctx)?;
+    let plan = build_statement(root, true)?;
     reject_struct_outputs(&plan)?;
     Ok(render_variant_outputs(plan)?)
+}
+
+fn build_statement(op: LogicalOp<'_>, allow_explain: bool) -> Result<PlanNode, OperatorError> {
+    // Only a top-level DELETE (also under EXPLAIN) has its complete
+    // predicate preserved by the bridge. Its scan never reads any rows.
+    match op.operator()? {
+        DuckOperator::Explain(explain) if allow_explain => Ok(PlanNode {
+            name: op.name()?,
+            operator: Operator::Explain(Explain {
+                analyze: explain.is_analyze()?,
+            }),
+            inputs: vec![build_statement(op.child(0)?, false)?],
+        }),
+        DuckOperator::Delete => Ok(PlanNode {
+            name: op.name()?,
+            operator: Operator::Delete(Delete::from_handle(op.child(0)?)?),
+            inputs: Vec::new(),
+        }),
+        _ => build_node(op, &mut BuildCtx::default()),
+    }
 }
 
 /// Refuse a query whose result has a struct column. A struct exists only
@@ -116,6 +135,11 @@ fn render_variant_outputs(plan: PlanNode) -> Result<PlanNode, crate::compile::Er
 
 fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, OperatorError> {
     let kind = op.operator()?;
+    if matches!(kind, DuckOperator::Delete) {
+        return Err(OperatorError::Unsupported(
+            "DELETE RETURNING and nested DELETE are not supported".into(),
+        ));
+    }
 
     // DuckDB's late_materialization optimizer emits an explicit materialize
     // node (see the fork's LogicalPivotMaterialize): child 0 is the wide Get
@@ -246,9 +270,12 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::CreateUser(c) => Operator::CreateUser(CreateUser::from_handle(c)?),
         // No view to construct from: this carries no kind-specific payload.
         DuckOperator::DummyScan => Operator::DummyScan(DummyScan),
-        DuckOperator::Explain(explain) => Operator::Explain(Explain {
-            analyze: explain.is_analyze()?,
-        }),
+        DuckOperator::Delete => unreachable!("nested DELETE was rejected above"),
+        DuckOperator::Explain(_) => {
+            return Err(OperatorError::Unsupported(
+                "nested EXPLAIN is not supported".into(),
+            ));
+        }
         DuckOperator::ComparisonJoin(join) => {
             return build_join(op, join, inputs, ctx);
         }

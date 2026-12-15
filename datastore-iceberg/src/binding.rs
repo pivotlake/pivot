@@ -1,7 +1,6 @@
 //! The per-query binding of one loaded table: the snapshot the query bound
-//! plus the filters pushed into it, compiled into the Parquet scan; or, for
-//! an INSERT, the write into that table, committed on whatever the catalog
-//! holds when the transaction commits.
+//! plus the filters pushed into it for a scan. INSERT and DELETE stage
+//! writes against that snapshot for the transaction to commit.
 
 use std::sync::Arc;
 
@@ -9,18 +8,18 @@ use catalog::CommitQueue;
 use dispatch::RecordBatchOperatorSpec;
 use iceberg_tables::Table;
 use parquet_engine::{ParquetBackedTable, ScanSelection};
-use planner::catalog::{Column, Result as CatalogResult, TableRevision};
+use planner::catalog::{Column, PreparedDelete, Result as CatalogResult, TableRevision};
 use planner::expression::Expression;
 
 use crate::IcebergDatastore;
-use crate::write::build_insert_spec;
+use crate::write::{PendingDelete, build_insert_spec};
 
 /// What a [`ParquetTableBinding`](parquet_engine::ParquetTableBinding) of
 /// this datastore is bound to: the table as the query's snapshot of the
 /// catalog loaded it, and the queue of the transaction that resolved it.
 pub(crate) struct BoundIcebergTable {
     table: Arc<Table>,
-    /// The transaction's staging queue the INSERT's commit action lands on.
+    /// Writes land here when the statement runs.
     commit_actions: CommitQueue<IcebergDatastore>,
 }
 
@@ -85,5 +84,16 @@ impl ParquetBackedTable for BoundIcebergTable {
             self.commit_actions.clone(),
             input,
         )?)
+    }
+
+    fn prepare_delete(&self, conditions: &[Expression]) -> CatalogResult<PreparedDelete> {
+        let table = Arc::clone(&self.table);
+        let queue = self.commit_actions.clone();
+        Ok(table
+            .plan_delete(conditions)
+            .map_err(crate::Error::from)?
+            .prepare(move |plan| {
+                queue.push(Box::new(PendingDelete { table, plan }));
+            }))
     }
 }

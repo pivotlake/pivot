@@ -14,6 +14,7 @@ use crate::table_format::{
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
 use dispatch::{DataFlowDispatcher, Projection};
+use iceberg_tables::commit::DeletePlan;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use object_storage::{FileRef, ObjectPath, ObjectStore};
 use parquet_engine::writing::upload::UploadedFiles;
@@ -61,6 +62,16 @@ impl TableFile {
 pub(crate) struct WrittenFiles {
     pub(crate) layout: PartitionLayout,
     pub(crate) files: Vec<TableFile>,
+}
+
+/// One turn in the table's commit queue. Only appends may share a turn.
+pub(crate) enum TableChange<'a> {
+    Append(WrittenFiles),
+    Rewrite {
+        removed: &'a [RemovedFile<'a>],
+        added: WrittenFiles,
+    },
+    Delete(Arc<DeletePlan>),
 }
 
 /// A table's own storage: the directory under the database root its data and
@@ -193,12 +204,15 @@ impl CatalogTable {
         Ok(true)
     }
 
-    /// Commit file changes against this copy's version. An attempt whose
-    /// version no longer holds one of the `removed` paths commits nothing
-    /// and returns [`Error::CommitConflict`]: another commit removed the
-    /// file. After a
-    /// successful commit, the already-loaded `added` files fold directly into
-    /// this copy. A version conflict refreshes the copy and retries. A commit
+    /// Select files from the snapshot captured by the binding. The live
+    /// table rechecks those files when the statement reaches the queue.
+    pub(crate) fn plan_delete(&self, conditions: &[Expression]) -> crate::Result<DeletePlan> {
+        self.table.plan_delete(conditions)
+    }
+
+    /// Commit against this copy's version. A version conflict refreshes
+    /// the copy and retries, checking the files a rewrite or DELETE needs
+    /// to remove are still there before trying again. A commit
     /// whose version is current but could not be loaded has succeeded: the
     /// copy is refreshed onto it, or stays where it was for the next refresh.
     ///
@@ -208,21 +222,16 @@ impl CatalogTable {
     /// store.
     ///
     /// A retry reads metadata on a blocking worker while retaining its turn.
-    pub(crate) async fn commit_files(
-        &mut self,
-        removed: &[RemovedFile<'_>],
-        added: WrittenFiles,
-        data_change: bool,
-    ) -> crate::Result<()> {
+    pub(crate) async fn commit_change(&mut self, change: TableChange<'_>) -> crate::Result<()> {
         loop {
-            // A refresh after losing a version race can change the meaning
-            // of the partition values even when the column types still fit.
-            if self.table.partition_layout() != added.layout {
-                return Err(Error::PartitionLayoutChanged {
-                    location: self.location().to_string(),
-                });
-            }
-            match self.table.commit(removed, &added.files, data_change).await {
+            let outcome = match &change {
+                TableChange::Delete(plan) => self.table.commit_delete(plan).await,
+                TableChange::Append(added) => self.commit_written_files(&[], added, true).await,
+                TableChange::Rewrite { removed, added } => {
+                    self.commit_written_files(removed, added, false).await
+                }
+            };
+            match outcome {
                 Ok(CommitOutcome::Committed(committed)) => {
                     self.table = committed;
                     return Ok(());
@@ -246,6 +255,22 @@ impl CatalogTable {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    async fn commit_written_files(
+        &self,
+        removed: &[RemovedFile<'_>],
+        added: &WrittenFiles,
+        data_change: bool,
+    ) -> crate::Result<CommitOutcome> {
+        // A refresh after losing a version race can change the meaning
+        // of the partition values even when the column types still fit.
+        if self.table.partition_layout() != added.layout {
+            return Err(Error::PartitionLayoutChanged {
+                location: self.location().to_string(),
+            });
+        }
+        self.table.commit(removed, &added.files, data_change).await
     }
 
     /// [`Error::CommitConflict`] naming `path`, a file this version no

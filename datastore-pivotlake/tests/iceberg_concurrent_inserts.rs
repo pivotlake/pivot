@@ -46,6 +46,38 @@ fn waiting_inserts_share_one_iceberg_snapshot() {
 }
 
 #[test]
+fn a_delete_separates_queued_append_groups_and_preserves_their_rows() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE events (value BIGINT)");
+    db.execute("INSERT INTO events VALUES (0)");
+    let (transaction, statement) = db.compile("DELETE FROM events").unwrap();
+    let rows = statement.collect().unwrap();
+    let name = SchemaQualifiedTableName::in_default_schema("events");
+    let datastore = &db.datastore;
+    let table = datastore.table_handle(&name).unwrap();
+
+    std::thread::scope(|scope| {
+        let _paused = db.runtime.block_on(hold_commit_lock(&table));
+        scope.spawn(|| insert_rows(datastore, "events", vec![int_batch(&[1])]));
+        wait_for_queued_commits(&table, 1);
+        scope.spawn(|| db.runtime.block_on(transaction.commit()).unwrap());
+        wait_for_queued_commits(&table, 2);
+        scope.spawn(|| insert_rows(datastore, "events", vec![int_batch(&[2])]));
+        wait_for_queued_commits(&table, 3);
+    });
+
+    assert_eq!(single_i64(&rows), 1);
+    assert_eq!(
+        datastore.table_handle(&name).unwrap().version(),
+        table.version() + 3
+    );
+    assert_eq!(
+        collect_i64s(&db.execute("SELECT value FROM events ORDER BY value"), 0),
+        [1, 2]
+    );
+}
+
+#[test]
 fn queued_inserts_clean_up_their_files_if_the_table_is_replaced() {
     let mut db = Database::new();
     db.execute("CREATE TABLE events (value BIGINT)");

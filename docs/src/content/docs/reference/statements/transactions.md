@@ -31,8 +31,9 @@ Iceberg snapshot or Delta Lake version. All writers in the group share the
 outcome. For example, if one insert has a partition value the table format
 cannot store, the whole group fails and none of its rows become visible.
 
-Maintenance takes its own turn in the queue. Appends that arrive after a
-maintenance request wait for it to finish. If the table's partition layout
+Maintenance and [DELETE](/docs/reference/statements/delete/) each take a
+separate turn in the queue. Appends that arrive later wait for that turn
+to finish. If the table's partition layout
 changes before an append commits, retry that statement with the new layout.
 
 Grouping is automatic and local to one server. It does not combine writes
@@ -48,5 +49,6 @@ was opened, committed as a group, or rolled back.
 ## Related
 
 - [INSERT](/docs/reference/statements/insert/)
+- [DELETE](/docs/reference/statements/delete/)
 - [COPY](/docs/reference/statements/copy/)
 - [SQL reference](/docs/reference/)

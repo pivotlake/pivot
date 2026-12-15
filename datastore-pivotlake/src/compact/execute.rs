@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use super::MergeSelection;
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
-use crate::{CatalogTable, Error, PivotlakeDatastore, Result, TableFile, WrittenFiles};
+use crate::{
+    CatalogTable, Error, PivotlakeDatastore, Result, TableChange, TableFile, WrittenFiles,
+};
 
 /// The files the merges of one commit rewrite, all of one partition.
 pub(super) struct MergeBatch {
@@ -274,7 +276,16 @@ async fn write_and_commit_merges(
         layout: table.table.partition_layout(),
         files: outputs.clone(),
     };
-    if let Err(error) = datastore.commit_to_table(id, &removed, added, false).await {
+    if let Err(error) = datastore
+        .commit_to_table(
+            id,
+            TableChange::Rewrite {
+                removed: &removed,
+                added,
+            },
+        )
+        .await
+    {
         if error.may_have_committed() {
             return Err(error);
         }

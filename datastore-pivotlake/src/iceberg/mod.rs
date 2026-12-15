@@ -540,6 +540,23 @@ impl Table for IcebergTable {
         Ok(CommitOutcome::Committed(Arc::new(Self::new(next))))
     }
 
+    fn plan_delete(
+        &self,
+        conditions: &[Expression],
+    ) -> crate::Result<iceberg_tables::commit::DeletePlan> {
+        Ok(self.table.plan_delete(conditions)?)
+    }
+
+    async fn commit_delete(
+        &self,
+        plan: &Arc<iceberg_tables::commit::DeletePlan>,
+    ) -> crate::Result<CommitOutcome> {
+        Ok(match self.table.commit_delete(plan).await? {
+            Some(next) => CommitOutcome::Committed(Arc::new(Self::new(next))),
+            None => CommitOutcome::OutOfDate,
+        })
+    }
+
     /// The table's own retention property, or the default.
     fn deleted_file_retention(&self) -> crate::Result<Duration> {
         Ok(self.table.snapshot_retention()?)

@@ -106,8 +106,8 @@ use planner::catalog::{
     TableRevision,
 };
 pub use table::CatalogTable;
-use table::{TableFile, TableStorage, WrittenFiles};
-use table_format::{PartitionLayout, RemovedFile};
+use table::{TableChange, TableFile, TableStorage, WrittenFiles};
+use table_format::PartitionLayout;
 use thiserror::Error as ThisError;
 
 /// `WITH (with_pre_existing_parquets = 'dir')`: a directory of Parquet files the new
@@ -123,6 +123,8 @@ const TABLE_OPTIONS: [&str; 1] = [PRE_EXISTING_PARQUETS_OPTION];
 
 #[derive(Debug, ThisError)]
 pub enum Error {
+    #[error("DELETE is only supported on writable Iceberg tables")]
+    UnsupportedDelete,
     #[error(
         "`{option}` path `{path}` must be a plain path, not a URL: it names a directory in the database's own storage, so it carries no scheme"
     )]
@@ -764,22 +766,10 @@ impl PivotlakeDatastore {
         }
     }
 
-    /// For table `id`, add every file in `added` and remove
-    /// every path in `removed`. `data_change` is `true` for a logical change such
-    /// as INSERT, or `false` for a compaction rearrangement that incremental log
-    /// readers can skip. Consecutive appends written for the same partition
-    /// layout share one version and outcome. A replacement commits separately.
-    ///
-    /// This is the sole in-process write path and uses the
-    /// [commit-lock protocol](field@CatalogTable::commit_lock). A caller's
-    /// [`CatalogTable`] copy is a read view, never a commit base.
-    pub(crate) async fn commit_to_table(
-        &self,
-        id: Uuid,
-        removed: &[RemovedFile<'_>],
-        added: WrittenFiles,
-        data_change: bool,
-    ) -> Result<()> {
+    /// The sole in-process file commit path. Consecutive appends under one
+    /// layout can share a version. A rewrite or DELETE has its own turn
+    /// between append groups and checks the files it selected then.
+    pub(crate) async fn commit_to_table(&self, id: Uuid, change: TableChange<'_>) -> Result<()> {
         // Take only the lock handle now. Read the commit base on our turn.
         let commit_lock = self
             .tables_index
@@ -788,21 +778,26 @@ impl PivotlakeDatastore {
             .get_table_by_id(&id)
             .ok_or_else(|| Error::TableNotFound(id.to_string()))?
             .commit_lock();
-        let commit = |added| async move {
+        let commit = |change| async move {
             let mut table = self
                 .table_handle_by_id(&id)
                 .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
             // Losing a version race can refresh the table even if the new
             // layout rejects this write. A retry needs that refreshed layout.
-            let result = table.commit_files(removed, added, data_change).await;
+            let result = table.commit_change(change).await;
             self.publish_table(table);
             result
         };
-        if data_change && removed.is_empty() {
-            commit_lock.append(added, commit).await
-        } else {
-            let _committing = commit_lock.acquire_exclusive().await;
-            commit(added).await
+        match change {
+            TableChange::Append(added) => {
+                commit_lock
+                    .append(added, |batch| commit(TableChange::Append(batch)))
+                    .await
+            }
+            change => {
+                let _committing = commit_lock.acquire_exclusive().await;
+                commit(change).await
+            }
         }
     }
 
@@ -1315,7 +1310,7 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
             files,
         };
         let committed = datastore
-            .commit_to_table(self.table_id, &[], added, true)
+            .commit_to_table(self.table_id, TableChange::Append(added))
             .await;
         if let Err(error) = &committed
             && !error.may_have_committed()

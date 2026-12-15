@@ -226,6 +226,51 @@ fn promote_columns_to_long(fixture: &Fixture, table: &Table) -> Arc<Table> {
 }
 
 #[tokio::test]
+async fn a_delete_preserves_the_surviving_keys_in_a_manifest_written_before_promotion() {
+    let (fixture, created) =
+        create_table_of(&[column("v", Type::Int32)], &["v".to_string()], &[]).await;
+    let written = append(
+        &created,
+        vec![
+            int_partition_entry("seven", 7),
+            int_partition_entry("eight", 8),
+        ],
+    )
+    .await;
+    let promoted = promote_columns_to_long(&fixture, &written);
+
+    let plan = Arc::new(promoted.plan_delete(&v_equals(7)).unwrap());
+    promoted.commit_delete(&plan).await.unwrap().unwrap();
+
+    assert_eq!(support::paths(&load(&fixture)), ["eight.parquet"]);
+}
+
+#[tokio::test]
+async fn an_unconditional_delete_can_retire_files_after_their_partition_column_was_dropped() {
+    let fields = [("at", "at_day", Transform::Day)];
+    let (fixture, created) = create_events_table(&fields).await;
+    append(&created, vec![event(&fields, "old", 1, 0)]).await;
+    repartition(&fixture, &[]);
+    let schema = Schema::builder()
+        .with_fields([Arc::clone(
+            &created.metadata().current_schema().as_struct().fields()[0],
+        )])
+        .build()
+        .unwrap();
+    let current = publish_changed(&fixture, |b| {
+        b.add_schema(schema)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+    });
+
+    let plan = Arc::new(current.plan_delete(&[]).unwrap());
+    current.commit_delete(&plan).await.unwrap().unwrap();
+
+    assert!(support::paths(&load(&fixture)).is_empty());
+}
+
+#[tokio::test]
 async fn a_manifest_of_one_partition_written_before_its_column_was_promoted_is_scanned_and_listed()
 {
     let (fixture, created) =
@@ -781,6 +826,47 @@ async fn a_range_across_the_epoch_selects_the_units_it_spans_on_both_sides() {
         assert_eq!(with_manifests, expected, "{transform:?}");
         assert_eq!(without_manifests, expected, "{transform:?}");
     }
+}
+
+#[tokio::test]
+async fn a_delete_rejects_pre_epoch_rows_recorded_in_the_next_day_on_either_side_of_the_cutoff() {
+    let fields = [("at", "at_day", Transform::Day)];
+    let (_fixture, created) = create_events_table(&fields).await;
+    let mut early = event_at(&fields, "early", 1, -DAY_MICROS - 500_000);
+    early.partition = event(&fields, "later", 2, -1).partition;
+    let table = append(&created, vec![early]).await;
+
+    for range in [at_within_days(-2, -1), at_within_days(-1, 0)] {
+        let plan = table.plan_delete(&range);
+
+        assert!(matches!(
+            plan,
+            Err(iceberg_tables::Error::AmbiguousDeleteBoundary { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_lower_bound_only_blocks_a_delete_at_an_ambiguous_boundary() {
+    let fields = [("at", "at_year", Transform::Year)];
+    let (_fixture, created) = create_events_table(&fields).await;
+    let mut early = event(&fields, "early", 1, 0);
+    Arc::get_mut(early.stats.as_mut().unwrap())
+        .unwrap()
+        .min_values
+        .clear();
+    let table = append(&created, vec![early]).await;
+
+    let ambiguous = table.plan_delete(&at_within_days(-365, 0));
+    let all = table.plan_delete(&[]);
+    let modern = table.plan_delete(&at_within_days(365, 730));
+
+    assert!(matches!(
+        ambiguous,
+        Err(iceberg_tables::Error::AmbiguousDeleteBoundary { .. })
+    ));
+    assert!(all.is_ok());
+    assert!(modern.is_ok());
 }
 
 /// The spec crate projects an upper bound before the epoch onto its own

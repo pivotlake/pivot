@@ -202,3 +202,22 @@ fn losing_a_commit_race_rechecks_the_partition_layout() {
     let rows = db.execute("SELECT ts FROM t WHERE ts = 10");
     assert_eq!(collect_i64s(&rows, 0), [10]);
 }
+
+#[test]
+fn delete_requires_alignment_in_each_live_spec_but_can_clear_them_together() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (ts BIGINT, p BIGINT) PARTITIONED BY (p)");
+    db.execute("INSERT INTO t VALUES (10, 1)");
+    repartition_by(&db, "t", "ts");
+    db.execute("INSERT INTO t VALUES (10, 2)");
+
+    let partial = db.try_execute("DELETE FROM t WHERE ts = 10").unwrap_err();
+    let cleared = db.execute("DELETE FROM t");
+    db.execute("INSERT INTO t VALUES (10, 3)");
+    let deleted = db.execute("DELETE FROM t WHERE ts = 10");
+
+    assert!(partial.contains("whole partitions"), "{partial}");
+    assert_eq!(collect_i64s(&cleared, 0), [2]);
+    assert_eq!(collect_i64s(&deleted, 0), [1]);
+    assert!(list_partition_values(&db, "t").is_empty());
+}

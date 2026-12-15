@@ -26,9 +26,9 @@ use parquet_engine::{PartitionValues, scalar_equal};
 use planner::catalog::Column;
 use planner::types::Type;
 use support::{
-    append, avro_objects, columns, commit_replace, count_manifests, create_table, describe, entry,
-    find_partition_holding, int_scalar, live_entry, load, load_over_faulty_store, partition_entry,
-    paths, repartition, version,
+    append, avro_objects, columns, commit_replace, count_manifests, create_partitioned_table,
+    create_table, describe, entry, find_partition_holding, int_scalar, live_entry, load,
+    load_over_faulty_store, partition_entry, paths, repartition, v_equals, version,
 };
 
 /// What a version's manifests record of one live file, with what a
@@ -391,6 +391,44 @@ async fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
     // file.
     assert_eq!(requests.object_reads, 3 * appends as usize - 1);
     assert_eq!(requests.listings, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_reads_only_the_manifest_with_the_selected_partition() {
+    let (fixture, mut table) = create_partitioned_table().await;
+    for i in 0..10 {
+        table = append(&table, vec![partition_entry(&format!("f{i}"), i, 0)]).await;
+    }
+    let faults = Arc::new(Faults::default());
+    let table = load_over_faulty_store(&fixture, &faults);
+    faults.take_requests();
+
+    let plan = Arc::new(table.plan_delete(&v_equals(2)).unwrap());
+    let deleted = table.commit_delete(&plan).await.unwrap().unwrap();
+    let requests = faults.take_requests();
+
+    assert_eq!(requests.manifests_sourced, 1);
+    // Re-read the selected manifest to write its replacement, then load the new list.
+    assert_eq!(requests.object_reads, 2);
+    assert_eq!(requests.listings, 0);
+    assert_eq!(deleted.count_stored_rows().unwrap(), 90);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_delete_commit_cleans_up_its_metadata_before_retrying() {
+    let (fixture, created) = create_table(&[]).await;
+    let base = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let plan = Arc::new(base.plan_delete(&[]).unwrap());
+    let newer = append(&base, vec![entry("b", 1, 2, 2)]).await;
+    let before = avro_objects(&fixture.location);
+
+    let lost = base.commit_delete(&plan).await.unwrap();
+    let after_race = avro_objects(&fixture.location);
+    let retried = newer.commit_delete(&plan).await.unwrap().unwrap();
+
+    assert!(lost.is_none());
+    assert_eq!(after_race, before);
+    assert_eq!(paths(&retried), ["b.parquet"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

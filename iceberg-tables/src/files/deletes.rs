@@ -17,14 +17,14 @@ use crate::{Error, Result};
 
 /// What a delete manifest entry records of a deletion vector: where its blob
 /// lies in its Puffin file, and how many rows it deletes.
-#[derive(Debug)]
-struct DeletionVectorMetadata {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeletionVectorMetadata {
     puffin_path: String,
     puffin_size: u64,
     offset: u64,
     length: u64,
     /// The spec's "cardinality", which the entry records as `record_count`.
-    deleted_row_count: u64,
+    pub(crate) deleted_row_count: u64,
 }
 
 /// The deletion vector of each of `files`, decoded to the positions it
@@ -114,7 +114,7 @@ pub(crate) fn is_deletion_vector(file: &iceberg::spec::DataFile) -> bool {
 /// Where the deletion vector each live entry of `manifests` declares lies,
 /// by the data file it applies to. A snapshot keeps one per data file: a
 /// second one is corrupt, not a second set of deletes.
-fn locate_deletion_vectors(
+pub(crate) fn locate_deletion_vectors(
     manifests: Vec<Manifest>,
 ) -> Result<HashMap<String, DeletionVectorMetadata>> {
     let mut by_data_file = HashMap::new();
