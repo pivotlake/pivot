@@ -40,7 +40,8 @@ FROM (VALUES ('Pivot'), ('Lake')) AS input(text);
 length(string)
 ```
 
-Returns the number of characters in the string. `len` is an alias.
+Returns the number of Unicode code points in the string. `len`, `char_length`
+and `character_length` are aliases.
 
 ```sql
 SELECT length(text) AS characters
