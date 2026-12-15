@@ -39,6 +39,7 @@ pub mod scan_live_stats;
 mod empty_projection_scan;
 
 mod scan;
+pub(crate) use fetching::ReleaseOrder;
 pub(crate) use scan::compaction_scan;
 pub use scan::{
     materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
