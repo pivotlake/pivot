@@ -1,3 +1,4 @@
+#include "utf8proc_wrapper.hpp"
 #include "duckdb-planner/src/duckdb_bridge/mod.rs.h"
 #include "duckdb-planner/src/duckdb_bridge/cpp/bridge.h"
 #include "duckdb-planner/src/duckdb_bridge/cpp/storage_info.h"
@@ -1790,4 +1791,8 @@ const Expression &expr_cast_child(const Expression &expr) {
 
 bool expr_cast_is_try(const Expression &expr) {
 	return duckdb::BoundCastExpression::IsTryCast(as_expr<duckdb::BoundFunctionExpression>(expr));
+}
+
+uint32_t convert_case(uint32_t codepoint, bool uppercase) {
+	return uppercase ? duckdb::Utf8Proc::CodepointToUpper(codepoint) : duckdb::Utf8Proc::CodepointToLower(codepoint);
 }
