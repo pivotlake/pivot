@@ -1,5 +1,7 @@
-//! Restore output order and request non-key columns for 160 output row groups
-//! at a time. Each fetch can span several merges.
+//! Restore output order and request non-key columns a fetch at a time: the
+//! first [`OUTPUT_ROW_GROUPS_IN_FIRST_FETCH`] output row groups, then
+//! [`OUTPUT_ROW_GROUPS_PER_FETCH`] at a time. Each fetch can span several
+//! merges.
 //!
 //! The merge preserves each input file's order. Even when files interleave,
 //! each input row group contributes one contiguous range per fetch. Queue each
