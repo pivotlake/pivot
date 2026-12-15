@@ -27,8 +27,6 @@ pub(super) use pages::PageAssembler;
 use pages::PageRange;
 pub(super) use values::ColumnValues;
 
-use std::sync::Arc;
-
 use crate::thrift::footer::Statistics;
 use crate::thrift::general::Encoding;
 use dispatch::memory::SlabAllocator;
@@ -36,7 +34,7 @@ use dispatch::{DefaultUnaryFactory, Sender, Unary, UnaryResult};
 
 use super::compression;
 use super::error::{WriteError, WriteResult};
-use super::leaves::Leaf;
+use super::leaves::{DefLevels, Leaf};
 use super::stats;
 use super::types::{EncodedLeaf, EncodedLeafChunk, EncodedPage, LeafChunkJob};
 use dispatch::arrays::concat_chunks;
@@ -68,7 +66,9 @@ impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
         let leaf = Leaf {
             path: job.path,
             values,
-            def_levels: job.def_levels.map(Arc::from),
+            def_levels: job
+                .def_levels
+                .map(|levels| DefLevels::PerRow(levels.into())),
             max_def_level: job.max_def_level,
         };
         let page_assembler = self.page_assembler.get_or_insert_with(PageAssembler::new);

@@ -106,11 +106,12 @@ fn index_page(
     codec: CompressionCodec,
     page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
-    let mut body = pages::start_data_page_body(leaf.def_levels.as_deref(), leaf.max_def_level);
+    let num_rows = leaf.rows();
+    let mut body =
+        pages::start_data_page_body(leaf.def_levels.as_ref(), 0..num_rows, leaf.max_def_level);
     body.push(bit_width);
     body.extend_from_slice(&rle::encode_index_runs(index_runs, bit_width));
 
-    let num_rows = leaf.rows();
     page_assembler.assemble_page(
         num_rows as i64,
         body,

@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::super::leaves::Leaf;
+use super::super::leaves::{DefLevels, Leaf};
 use super::ColumnValues;
 use super::rle;
 use arrow_array::ArrayRef;
@@ -153,19 +153,22 @@ pub(in crate::writing) fn merge_leaf(
     let max_def_level = first.max_def_level;
     let rows = row_order.len;
 
-    let levels_by_fragment: Option<Vec<&[i16]>> = fragments
+    let levels_by_fragment: Option<Vec<&DefLevels>> = fragments
         .iter()
-        .map(|leaf| leaf.def_levels.as_deref())
+        .map(|leaf| leaf.def_levels.as_ref())
         .collect();
     let (order, def_levels) = match levels_by_fragment {
         // Nothing on the path is nullable, so every row holds a value and
         // the values are placed exactly as the rows are.
         None => (row_order.clone(), None),
         Some(levels_by_fragment) => {
-            let first_level = levels_by_fragment[0][0];
-            let has_one_level = levels_by_fragment.iter().all(|levels| {
-                levels.first().is_none_or(|&level| level == first_level)
-                    && rle::count_leading_repeats(levels) == levels.len()
+            let first_level = levels_by_fragment[0].level_at(0);
+            let has_one_level = levels_by_fragment.iter().all(|levels| match levels {
+                DefLevels::Same { level, rows } => *rows == 0 || *level == first_level,
+                DefLevels::PerRow(levels) => {
+                    levels.first().is_none_or(|&level| level == first_level)
+                        && rle::count_leading_repeats(levels) == levels.len()
+                }
             });
             if has_one_level {
                 // Either every row holds a value or none does.
@@ -174,7 +177,10 @@ pub(in crate::writing) fn merge_leaf(
                 } else {
                     FragmentOrder::default()
                 };
-                let levels = std::iter::repeat_n(first_level, rows).collect();
+                let levels = DefLevels::Same {
+                    level: first_level,
+                    rows,
+                };
                 (order, Some(levels))
             } else {
                 // An absent row takes a definition level but no stored value,
@@ -186,9 +192,9 @@ pub(in crate::writing) fn merge_leaf(
                 let mut runs = Vec::new();
                 let mut values = 0;
                 for (fragment, fragment_rows) in row_order.runs_from(0) {
-                    let run_levels = &levels_by_fragment[fragment][fragment_rows];
-                    levels.extend_from_slice(run_levels);
-                    let present = run_levels
+                    let first_level_of_run = levels.len();
+                    levels_by_fragment[fragment].append_to(fragment_rows, &mut levels);
+                    let present = levels[first_level_of_run..]
                         .iter()
                         .filter(|&&level| level == max_def_level)
                         .count();
@@ -206,7 +212,7 @@ pub(in crate::writing) fn merge_leaf(
                     runs: runs.into(),
                     len: values,
                 };
-                (order, Some(levels.into()))
+                (order, Some(DefLevels::PerRow(levels.into())))
             }
         }
     };
