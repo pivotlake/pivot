@@ -3,6 +3,7 @@
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
 use arrow::compute::kernels::boolean::{and_kleene, or_kleene};
+use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::ArrowError;
 use std::fmt::{self, Display};
@@ -56,10 +57,13 @@ impl Conjunction {
             Box::new(move |batch: &RecordBatch| {
                 let mask = child_exprs
                     .iter_mut()
-                    .map(|c| {
-                        let result = c(batch);
-                        let (arr, _) = result.as_datum().get();
-                        arr.as_any().downcast_ref::<BooleanArray>().unwrap().clone()
+                    // A comparison with a NULL list item can fold to a
+                    // scalar NULL. The Kleene kernels need full-length masks.
+                    .map(|child| {
+                        child(batch)
+                            .into_array(batch.num_rows())
+                            .as_boolean()
+                            .clone()
                     })
                     .reduce(|left, right| kernel(&left, &right).unwrap())
                     .expect("conjunction always has at least two children");
@@ -73,6 +77,27 @@ impl Conjunction {
 mod tests {
     use crate::test_support::*;
     use rstest::rstest;
+
+    #[rstest]
+    fn a_null_in_a_membership_list_applies_to_every_row(mut testing_planner: TestingPlanner) {
+        let misses = run(
+            &mut testing_planner,
+            "SELECT a FROM nullable_table WHERE s NOT IN ('x', 'y', NULL)",
+        );
+        let matches = run(
+            &mut testing_planner,
+            "SELECT a FROM nullable_table WHERE s IN ('x', 'y', NULL) ORDER BY a",
+        );
+
+        assert!(misses.is_empty());
+        assert_eq!(
+            matches
+                .iter()
+                .map(|row| row["a"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 3, 5]
+        );
+    }
 
     #[rstest]
     fn true_or_null_keeps_the_row(mut testing_planner: TestingPlanner) {
