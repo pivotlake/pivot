@@ -63,10 +63,42 @@ pub(super) fn encode_index_runs(runs: &[IndexRun], bit_width: u8) -> Vec<u8> {
 /// bytes when they carry no information.
 pub(super) fn encode_levels(levels: &[i16], max_def_level: i16) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width(max_def_level as usize));
-    for run in levels.chunk_by(|level, next_level| level == next_level) {
-        encoder.put_run(run[0] as u32, run.len());
+    let mut rest = levels;
+    while let Some(&level) = rest.first() {
+        let run_len = count_leading_repeats(rest);
+        encoder.put_run(level as u32, run_len);
+        rest = &rest[run_len..];
     }
     encoder.finish()
+}
+
+/// How many of `levels`, from the first on, are the same as the first.
+///
+/// A level mostly repeats for thousands of rows, so whole blocks are compared
+/// first. A block is compared without stopping at the first difference, which
+/// lets the compiler compare many levels in one instruction.
+pub(super) fn count_leading_repeats(levels: &[i16]) -> usize {
+    const BLOCK_LEN: usize = 32;
+    let Some(&first) = levels.first() else {
+        return 0;
+    };
+    let levels_in_equal_blocks = levels
+        .as_chunks::<BLOCK_LEN>()
+        .0
+        .iter()
+        .take_while(|block| {
+            block
+                .iter()
+                .fold(0, |differences, &level| differences | (level ^ first))
+                == 0
+        })
+        .count()
+        * BLOCK_LEN;
+    levels_in_equal_blocks
+        + levels[levels_in_equal_blocks..]
+            .iter()
+            .take_while(|&&level| level == first)
+            .count()
 }
 
 /// Bits needed to encode the values `0..=max` — at least one, so a stream whose
