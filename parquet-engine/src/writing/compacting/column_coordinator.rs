@@ -2,11 +2,13 @@
 //! The coordinator only slices batches where output groups meet.
 use dispatch::{
     Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+    WorkStatus,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::positioned_column_fetcher::{FetchOrder, FetchOrderQueue, OutputRowGroupOrder};
+use super::shredding_plan::OutputLayout;
 use crate::op_err;
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::writing::encoder::SourceRun;
@@ -38,7 +40,9 @@ pub(super) struct ColumnPlan {
 pub(super) struct ColumnCoordinator {
     /// Number of distinct non-key projections requested for each fetch.
     non_key_column_count: usize,
-    shredding: Arc<FileShredding>,
+    layout: Arc<OutputLayout>,
+    /// Complete columns that arrived before the output layout was planned.
+    held_columns: Vec<(Vec<ArrayRef>, ColumnPlan)>,
     /// Column indices that already arrive in output order.
     sort_columns: Arc<[usize]>,
     /// Rows across all input files, including the last partial group.
@@ -125,7 +129,7 @@ impl ColumnCoordinator {
     pub(super) fn new(
         total_rows: usize,
         output_row_group_rows: usize,
-        shredding: Arc<FileShredding>,
+        layout: Arc<OutputLayout>,
         sort_columns: Arc<[usize]>,
         non_key_column_count: usize,
         fetch_orders: Arc<FetchOrderQueue>,
@@ -133,7 +137,8 @@ impl ColumnCoordinator {
         Self {
             total_rows,
             output_row_group_rows,
-            shredding,
+            layout,
+            held_columns: Vec::new(),
             sort_columns,
             non_key_column_count,
             fetch_orders,
@@ -155,18 +160,40 @@ impl ColumnCoordinator {
         if column.received.is_multiple_of(self.output_row_group_rows)
             || column.received == self.total_rows
         {
-            output.send(ColumnJob {
-                shredding: self.shredding.clone(),
-                fragments: std::mem::take(&mut column.fragments),
-                plan: ColumnPlan {
+            self.held_columns.push((
+                std::mem::take(&mut column.fragments),
+                ColumnPlan {
                     row_group_index,
                     column_index,
                     first_fragment_by_source: vec![0],
                     source_runs: Arc::default(),
                 },
-            })?;
+            ));
+            Self::send_held_columns(&self.layout, &mut self.held_columns, output)?;
         }
         Ok(())
+    }
+
+    /// Send the complete columns on with the output layout, once it is planned.
+    fn send_held_columns(
+        layout: &OutputLayout,
+        held_columns: &mut Vec<(Vec<ArrayRef>, ColumnPlan)>,
+        output: &mut dyn Sender<ColumnJob>,
+    ) -> UnaryResult<WorkStatus> {
+        let Some(shredding) = layout.find_planned()? else {
+            return Ok(WorkStatus::Pending);
+        };
+        if held_columns.is_empty() {
+            return Ok(WorkStatus::Pending);
+        }
+        for (fragments, plan) in held_columns.drain(..) {
+            output.send(ColumnJob {
+                shredding: shredding.clone(),
+                fragments,
+                plan,
+            })?;
+        }
+        Ok(WorkStatus::Ran)
     }
 
     /// Input ranges for successive fetches are disjoint. A later fetch's
@@ -215,8 +242,8 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let column_index = self
-            .shredding
-            .schema
+            .layout
+            .declared_schema
             .index_of(batch.schema_ref().field(0).name())?;
         let values = batch.column(0);
         if self.sort_columns.contains(&column_index) {
@@ -256,16 +283,16 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
             if column.missing_rows[group_index] == 0 {
                 let group = &groups[group_index];
                 let (fragments, first_fragment_by_source) = column.take_group(group)?;
-                output.send(ColumnJob {
-                    shredding: self.shredding.clone(),
+                self.held_columns.push((
                     fragments,
-                    plan: ColumnPlan {
+                    ColumnPlan {
                         row_group_index: fetch.order.first_output_group + group_index,
                         column_index,
                         first_fragment_by_source,
                         source_runs: group.source_runs.clone(),
                     },
-                })?;
+                ));
+                Self::send_held_columns(&self.layout, &mut self.held_columns, output)?;
             }
             offset += length;
             if offset == rows {
@@ -283,7 +310,21 @@ impl Unary<RecordBatch, ColumnJob> for ColumnCoordinator {
         Ok(())
     }
 
-    fn finish(&mut self, _output: &mut dyn Sender<ColumnJob>) -> UnaryResult<bool> {
+    // Columns held for the output layout go on when it is planned, even when
+    // no input arrives then.
+    fn run(
+        &mut self,
+        output: &mut dyn Sender<ColumnJob>,
+        _io: &mut OperatorIO,
+    ) -> UnaryResult<WorkStatus> {
+        Self::send_held_columns(&self.layout, &mut self.held_columns, output)
+    }
+
+    fn finish(&mut self, output: &mut dyn Sender<ColumnJob>) -> UnaryResult<bool> {
+        Self::send_held_columns(&self.layout, &mut self.held_columns, output)?;
+        if !self.held_columns.is_empty() {
+            return Ok(false);
+        }
         if !self.active_fetches.is_empty()
             || !self.fetch_orders.is_empty()
             || self
