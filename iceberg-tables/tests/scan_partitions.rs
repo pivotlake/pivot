@@ -784,11 +784,11 @@ async fn a_range_across_the_epoch_selects_the_units_it_spans_on_both_sides() {
     }
 }
 
-/// The spec crate projects an upper bound before the epoch onto its own
-/// year, month or day and the next, where some writers put such a row, so
-/// one partition past the last that holds a row of the range is selected.
+/// An upper bound before the epoch is projected onto its own period and the
+/// next, where some writers put such a row, so one partition past the last
+/// that holds a row of the range is selected.
 #[tokio::test]
-async fn a_range_of_years_months_or_days_before_the_epoch_also_selects_the_unit_after_its_last() {
+async fn a_range_before_the_epoch_also_selects_the_unit_after_its_last() {
     let cases = [
         (
             Transform::Year,
@@ -838,23 +838,8 @@ async fn a_range_of_years_months_or_days_before_the_epoch_also_selects_the_unit_
             ("1969-12-30", "1970-01-01"),
             ["1969-12-30", "1969-12-31", "1970-01-01"],
         ),
-    ];
-
-    for (transform, units, (first, end), expected) in cases {
-        let [with_manifests, without_manifests] =
-            plan_range_twice(transform, &units, first, end).await;
-
-        assert_eq!(with_manifests, expected, "{transform:?} to {end}");
-        assert_eq!(without_manifests, expected, "{transform:?} to {end}");
-    }
-}
-
-/// The spec crate projects an upper bound before the epoch onto its own
-/// hour alone.
-#[tokio::test]
-async fn a_range_of_hours_before_the_epoch_selects_only_the_hours_it_spans() {
-    let cases = [
         (
+            Transform::Hour,
             [
                 "1969-12-31T19",
                 "1969-12-31T20",
@@ -863,9 +848,10 @@ async fn a_range_of_hours_before_the_epoch_selects_only_the_hours_it_spans() {
                 "1969-12-31T23",
             ],
             ("1969-12-31T20", "1969-12-31T22"),
-            ["1969-12-31T20", "1969-12-31T21"],
+            ["1969-12-31T20", "1969-12-31T21", "1969-12-31T22"],
         ),
         (
+            Transform::Hour,
             [
                 "1969-12-31T21",
                 "1969-12-31T22",
@@ -874,16 +860,16 @@ async fn a_range_of_hours_before_the_epoch_selects_only_the_hours_it_spans() {
                 "1970-01-01T01",
             ],
             ("1969-12-31T22", "1970-01-01T00"),
-            ["1969-12-31T22", "1969-12-31T23"],
+            ["1969-12-31T22", "1969-12-31T23", "1970-01-01T00"],
         ),
     ];
 
-    for (units, (first, end), expected) in cases {
+    for (transform, units, (first, end), expected) in cases {
         let [with_manifests, without_manifests] =
-            plan_range_twice(Transform::Hour, &units, first, end).await;
+            plan_range_twice(transform, &units, first, end).await;
 
-        assert_eq!(with_manifests, expected, "to {end}");
-        assert_eq!(without_manifests, expected, "to {end}");
+        assert_eq!(with_manifests, expected, "{transform:?} to {end}");
+        assert_eq!(without_manifests, expected, "{transform:?} to {end}");
     }
 }
 

@@ -1,26 +1,26 @@
 //! The per-query binding of one loaded table: the snapshot the query bound
 //! plus the filters pushed into it, compiled into the Parquet scan; or, for
-//! an INSERT, the write into that table, committed on whatever the catalog
-//! holds when the transaction commits.
+//! an INSERT or a DELETE, the write to that table, committed on whatever the
+//! catalog holds when the transaction commits.
 
 use std::sync::Arc;
 
 use catalog::CommitQueue;
-use dispatch::RecordBatchOperatorSpec;
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use iceberg_tables::Table;
 use parquet_engine::{ParquetBackedTable, ScanSelection};
 use planner::catalog::{Column, Result as CatalogResult, TableRevision};
 use planner::expression::Expression;
 
 use crate::IcebergDatastore;
-use crate::write::build_insert_spec;
+use crate::write::{build_delete_spec, build_insert_spec};
 
 /// What a [`ParquetTableBinding`](parquet_engine::ParquetTableBinding) of
 /// this datastore is bound to: the table as the query's snapshot of the
 /// catalog loaded it, and the queue of the transaction that resolved it.
 pub(crate) struct BoundIcebergTable {
     table: Arc<Table>,
-    /// The transaction's staging queue the INSERT's commit action lands on.
+    /// The transaction's staging queue a write's commit action lands on.
     commit_actions: CommitQueue<IcebergDatastore>,
 }
 
@@ -85,5 +85,20 @@ impl ParquetBackedTable for BoundIcebergTable {
             self.commit_actions.clone(),
             input,
         )?)
+    }
+
+    /// Whether the table can delete by `conditions` is decided by the
+    /// transaction's commit, on the version it selects the rows in.
+    fn compile_delete(
+        &self,
+        conditions: &[Expression],
+        dispatcher: &DataFlowDispatcher,
+    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        Ok(build_delete_spec(
+            &self.table,
+            &self.commit_actions,
+            conditions,
+            dispatcher,
+        ))
     }
 }

@@ -142,6 +142,64 @@ datastores:
     assert!(!metadata_dir.join("version-hint.text").exists());
 }
 
+#[test]
+fn a_delete_reports_how_many_rows_it_removed() {
+    let location = TempDir::new().unwrap();
+    let config = format!(
+        "datastores:
+  events:
+    kind: pivotlake
+    table_format: iceberg
+    location: {}
+    default: true
+    vacuum: false
+",
+        location.path().display()
+    );
+    let port = start_server_from_config(&config);
+
+    let (deleted_rows, deleted_again, explained, tag, count) = block_on(async {
+        let client = connect_client(port).await;
+        client
+            .simple_query("CREATE TABLE events (id BIGINT, day DATE) PARTITIONED BY (day)")
+            .await
+            .unwrap();
+        client
+            .simple_query(
+                "INSERT INTO events VALUES \
+                 (1, '2024-02-28'), (2, '2024-02-28'), (3, '2024-02-29'), (4, '2024-03-01')",
+            )
+            .await
+            .unwrap();
+        let delete = "DELETE FROM events WHERE day < '2024-02-29'";
+        let explained = select_rows(&client, &format!("EXPLAIN {delete}")).await;
+        let deleted_rows = client.execute(delete, &[]).await.unwrap();
+        let deleted_again = client.execute(delete, &[]).await.unwrap();
+        let tag = tokio::task::spawn_blocking(move || {
+            let mut raw = RawConn::connect(port);
+            raw.query("DELETE FROM events WHERE day = '2024-02-29'");
+            command_tag(&raw.read_until_ready())
+        })
+        .await
+        .unwrap();
+        let count = select_rows(&client, "SELECT count(*) FROM events").await;
+        (deleted_rows, deleted_again, explained, tag, count)
+    });
+
+    assert!(
+        explained
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|line| line.contains("Delete")),
+        "{explained:?}"
+    );
+    assert_eq!(deleted_rows, 2);
+    assert_eq!(deleted_again, 0);
+    assert_eq!(tag.as_deref(), Some("DELETE 1"));
+    assert_eq!(count, vec![vec![Some("1".to_string())]]);
+}
+
 /// A COPY writes through the path an INSERT does: its rows land in a file
 /// per day, the table shows the term it was created by, and a filter on the
 /// timestamp returns the rows of the days it keeps.

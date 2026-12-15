@@ -16,7 +16,7 @@ use parquet_engine::PartitionValues;
 use parquet_engine::file_entry::FileEntry;
 
 use super::Table;
-use super::manifest_reader::{ManifestReader, WantedPartitions};
+use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use crate::files::data_files::read_partition_value_types;
 use crate::files::manifest_list::ListedManifest;
 use crate::files::partition::Partition;
@@ -35,6 +35,22 @@ pub(crate) struct ListedFile {
     /// The id of the table sort order the file's rows are in, as its
     /// manifest entry records it.
     sort_order_id: Option<i32>,
+}
+
+impl ListedFile {
+    /// The file at `position` among those of `slice`.
+    pub(crate) fn of_slice(slice: &PartitionSlice, position: usize) -> Self {
+        let files = &slice.files;
+        Self {
+            file: FileRef {
+                path: ObjectPath::new(files.path(position)),
+                size: files.size(position),
+            },
+            manifest_path: Arc::clone(&slice.manifest_path),
+            record_count: files.record_count(position),
+            sort_order_id: files.sort_order_id(position),
+        }
+    }
 }
 
 impl Table {
@@ -76,15 +92,7 @@ impl Table {
             let files = &slice.files;
             for position in 0..files.count_files() {
                 if let Some(asked_position) = asked.get(files.path(position)) {
-                    listed_files[*asked_position] = Some(ListedFile {
-                        file: FileRef {
-                            path: ObjectPath::new(files.path(position)),
-                            size: files.size(position),
-                        },
-                        manifest_path: Arc::clone(&slice.manifest_path),
-                        record_count: files.record_count(position),
-                        sort_order_id: files.sort_order_id(position),
-                    });
+                    listed_files[*asked_position] = Some(ListedFile::of_slice(slice, position));
                 }
             }
         }

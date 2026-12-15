@@ -156,6 +156,25 @@ pub enum Error {
     NextVersionAlreadyPublished,
     #[error("the commit lost the race {attempts} times; another writer keeps committing first")]
     CommitRacesExhausted { attempts: usize },
+    #[error(
+        "DELETE can only remove whole files for now: the condition may match only some of the rows in `{file}`{} of table `{table}`. A condition that covers whole partitions always works, as `ts < CURRENT_DATE - INTERVAL '30 days'` in a table partitioned by day",
+        name_other_files(*.other_count)
+    )]
+    PartlyMatchingFiles {
+        table: String,
+        /// The first file the condition may split, and how many more there
+        /// are.
+        file: String,
+        other_count: usize,
+    },
+    #[error(
+        "table `{table}` carries delete files in its current snapshot (manifest `{manifest}`); DELETE does not support such a table yet"
+    )]
+    DeleteFromTableWithDeleteFiles { table: String, manifest: String },
+    #[error(
+        "column `{column}` of table `{table}` is not the one the DELETE was planned with; another writer changed the table's schema, so run the statement again"
+    )]
+    ConditionColumnChanged { table: String, column: String },
     /// The write that makes a version current neither succeeded nor failed
     /// cleanly, so the version may be the table's current one.
     #[error(
@@ -231,3 +250,12 @@ impl Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The end of a list of files that names the first: the `count` others.
+fn name_other_files(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " and 1 other file".to_string(),
+        _ => format!(" and {count} other files"),
+    }
+}

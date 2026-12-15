@@ -222,9 +222,7 @@ CREATE TABLE sales (
   user_id BIGINT,
   amount DOUBLE,
   ts TIMESTAMP
-) WITH (
-  sort_by = 'user_id'
-);
+) SORTED BY (user_id);
 ```
 
 Soft sorting organizes rows within generated Parquet files to make row group statistics more selective for columns commonly used by a workload. Pivot also prioritizes compacting overlapping files, helping keep similar values clustered together and further improving pruning efficiency.

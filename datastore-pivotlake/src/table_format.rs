@@ -215,6 +215,22 @@ pub(crate) enum CommitOutcome {
     MissingFile(ObjectPath),
 }
 
+/// What a deletion from a version came to.
+pub(crate) enum DeleteOutcome {
+    /// The version holds no file to delete, so nothing was committed.
+    NothingToDelete,
+    /// The deletion committed a version, which removed `deleted_rows` rows.
+    Committed {
+        /// The version, or why it could not be loaded: the rows are deleted
+        /// either way.
+        table: Result<Arc<dyn Table>>,
+        deleted_rows: u64,
+    },
+    /// Another writer committed a version first: the caller refreshes and
+    /// retries.
+    OutOfDate,
+}
+
 /// One live data file as the compacter keeps it between its rounds: what
 /// the record a format keeps of the file tells of it. A format holds a
 /// record in a form of its own, and what it tells where that suits the
@@ -392,6 +408,18 @@ pub(crate) trait Table: Send + Sync {
         added: &[TableFile],
         data_change: bool,
     ) -> Result<CommitOutcome>;
+    /// Commit, on top of this version, the removal of its files whose rows
+    /// `conditions` are all true of, every one when there are none, as one
+    /// new version. `planned_field_ids` are the [`field_ids`](Self::field_ids)
+    /// of the version the conditions were planned on. Refused, with nothing
+    /// committed, by a format that does not delete, when the conditions may
+    /// split a file, and when a column they read is no longer the one they
+    /// were planned with.
+    async fn delete_rows(
+        &self,
+        conditions: &Arc<[Expression]>,
+        planned_field_ids: Option<&[i32]>,
+    ) -> Result<DeleteOutcome>;
     /// How long a file this table no longer references is kept before it may
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;

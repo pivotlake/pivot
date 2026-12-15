@@ -246,7 +246,7 @@ pub(crate) const NANOS_PER_DAY: i64 = 24 * 60 * 60 * 1_000_000_000;
 
 /// The same boundary in microseconds, for splitting a timestamp difference
 /// (which arrow answers in microseconds) into days and a remainder.
-pub(crate) const MICROS_PER_DAY: i64 = NANOS_PER_DAY / NANOS_PER_MICRO;
+pub const MICROS_PER_DAY: i64 = NANOS_PER_DAY / NANOS_PER_MICRO;
 
 /// The fixed month DuckDB carries days into when it canonicalises an interval
 /// (its `Interval::DAYS_PER_MONTH`). It is a normalisation convention, not a

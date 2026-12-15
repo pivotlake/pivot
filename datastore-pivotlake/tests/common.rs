@@ -137,7 +137,7 @@ pub fn shared_dispatcher(workers: usize, buffers: usize) -> DataFlowDispatcher {
 pub fn commit_datastore_transaction(
     transaction: Arc<dyn DatastoreTransaction>,
 ) -> CatalogResult<()> {
-    test_runtime().block_on(transaction.commit())
+    test_runtime().block_on(transaction.commit()).map(|_| ())
 }
 
 pub fn test_runtime() -> tokio::runtime::Runtime {

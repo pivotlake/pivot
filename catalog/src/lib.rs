@@ -52,7 +52,9 @@ use tokio::task::JoinSet;
 /// where the trait lives; concrete backends (e.g. `datastore_pivotlake::PivotlakeDatastore`)
 /// implement it and are held here behind `Arc<dyn Datastore>`.
 pub use datastore::Datastore;
-pub use staged_commit::{CommitAction, CommitQueue, StagedCommit, drain_injector};
+pub use staged_commit::{
+    CommitAction, CommitQueue, StagedCommit, build_staging_spec, drain_injector,
+};
 
 /// The conventional name for a single-datastore configuration's datastore; see
 /// [`planner::DEFAULT_DATASTORE_NAME`].
@@ -462,16 +464,17 @@ impl CatalogTransaction for PivotTransaction {
     /// (hopping to the blocking pool) or is an in-memory no-op it finishes inline.
     /// Staged users land in the metastore last: its file write is a few
     /// kilobytes, small enough to finish inline.
-    async fn commit(&self) -> CatalogResult<()> {
+    async fn commit(&self) -> CatalogResult<u64> {
+        let mut deleted_rows = 0;
         for (_name, sub_transaction) in self.opened_sub_transactions() {
-            sub_transaction.commit().await?;
+            deleted_rows += sub_transaction.commit().await?;
         }
         for request in drain_injector(&self.staged_users) {
             self.metastore
                 .create_user(&request.name, request.password.as_deref())
                 .map_err(CatalogError::Other)?;
         }
-        Ok(())
+        Ok(deleted_rows)
     }
 
     fn rollback(&self) {

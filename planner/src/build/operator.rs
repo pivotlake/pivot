@@ -18,14 +18,14 @@ use duckdb_planner::handle::{
     CopyFromStdin as CopyFromStdinView, CreateSchema as CreateSchemaView,
     CreateTable as CreateTableView, CreateUser as CreateUserView, Distinct as DistinctView,
     Drop as DropView, Expr, Expression as DuckExpression, Filter as FilterView,
-    Insert as InsertView, Limit as LimitView, OrderBy as OrderByView, OrderKey,
-    Projection as ProjectionView, Reset as ResetView, RunningFrame, Set as SetView,
-    TableFunctionScan as TableFunctionScanView, TableScan as TableScanView, TopN as TopNView,
-    Unnest as UnnestView, UnnestedList as UnnestedListView, Values as ValuesView,
-    Window as WindowView,
+    Insert as InsertView, Limit as LimitView, LogicalOp, Operator as DuckOperator,
+    OrderBy as OrderByView, OrderKey, Projection as ProjectionView, Reset as ResetView,
+    RunningFrame, Set as SetView, TableFunctionScan as TableFunctionScanView,
+    TableScan as TableScanView, TopN as TopNView, Unnest as UnnestView,
+    UnnestedList as UnnestedListView, Values as ValuesView, Window as WindowView,
 };
 
-use super::{BuildCtx, build_scan_columns};
+use super::{BuildCtx, build_pushed_conditions, build_scan_columns};
 use crate::catalog::{
     BoundTable, Column, CreateSchemaRequest, CreateTableRequest, DropTableRequest,
     DuckDBTableAdapter,
@@ -33,8 +33,8 @@ use crate::catalog::{
 use crate::dynamic_filter::JoinFilterScanInfo;
 use crate::expression::{Error as ExpressionError, Expression, Ref};
 use crate::operator::{
-    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Distinct,
-    DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
+    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Delete,
+    Distinct, DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
     OrderByDirection, OrderByNode, Projection, SetVariable, TableFunctionScan, TopN, Unnest,
     UnnestedList, Values, Window, WindowFunction,
 };
@@ -107,6 +107,76 @@ impl Insert {
         let column_list = build_column_list_projection(&column_map, &table.columns())?;
         Ok((Insert { table }, column_list))
     }
+}
+
+impl Delete {
+    /// Build the DELETE whose rows `source`, the operator under it, reads:
+    /// the target's scan, or a filter over it. The conditions of the WHERE
+    /// clause are split between the two.
+    pub(super) fn from_source(source: LogicalOp<'_>) -> Result<Delete, OperatorError> {
+        let (filter, scan) = match source.operator()? {
+            DuckOperator::Filter(filter) => (Some(filter), source.child(0)?.operator()?),
+            scan => (None, scan),
+        };
+        let DuckOperator::TableScan(scan) = scan else {
+            return Err(OperatorError::Unsupported(
+                "DELETE does not support USING, nor a WHERE clause with a subquery, a long IN \
+                 list or a condition that is never true"
+                    .to_string(),
+            ));
+        };
+        // The scan under a DELETE is of the table it deletes from.
+        let table = bind_table(*scan.take_table()?);
+        let table_columns = table.columns();
+        let mut conditions = build_pushed_conditions(scan.pushed_conditions()?)?;
+        let mut read_columns =
+            resolve_table_columns(&mut conditions, &scan.storage_columns()?, &table_columns)?;
+        if let Some(filter) = filter {
+            let scanned_columns: Vec<usize> = scan
+                .output_columns()?
+                .into_iter()
+                .map(|(column_idx, _, _)| column_idx)
+                .collect();
+            let mut filter_conditions = Filter::from_handle(filter)?.conditions;
+            read_columns.extend(resolve_table_columns(
+                &mut filter_conditions,
+                &scanned_columns,
+                &table_columns,
+            )?);
+            conditions.extend(filter_conditions);
+        }
+        refuse_scan_of_unreadable_columns(&table_columns, read_columns)?;
+        Ok(Delete { table, conditions })
+    }
+}
+
+/// Point the column references of `conditions`, positions in
+/// `scanned_columns`, at the table's own columns, and return those columns.
+/// Each is named too, so that the table can tell at the commit whether the
+/// column is still the one the statement was written about.
+fn resolve_table_columns(
+    conditions: &mut [Expression],
+    scanned_columns: &[usize],
+    table_columns: &[Column],
+) -> Result<Vec<usize>, OperatorError> {
+    let mut read_columns = Vec::new();
+    for condition in conditions {
+        condition.visit_column_refs_mut(&mut |column| {
+            column.column_idx = scanned_columns[column.column_idx];
+            let table_column = table_columns.get(column.column_idx);
+            column.name = table_column.map(|table_column| table_column.name.clone());
+            read_columns.push(column.column_idx);
+        });
+    }
+    if read_columns
+        .iter()
+        .any(|column_idx| *column_idx >= table_columns.len())
+    {
+        return Err(OperatorError::Unsupported(
+            "DELETE can only filter on the table's own columns".to_string(),
+        ));
+    }
+    Ok(read_columns)
 }
 
 /// Reshape the child of an `INSERT INTO t (b, a) ...`, which emits only the

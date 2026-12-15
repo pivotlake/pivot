@@ -4395,6 +4395,319 @@ fn an_insert_into_a_catalog_table_lands_as_an_append_snapshot() {
     );
 }
 
+/// 2024-01-01 10:00, in microseconds after the epoch, and that day, in days
+/// after it.
+const JAN_FIRST_2024_MORNING: i64 = 1_704_103_200_000_000;
+const JAN_FIRST_2024: i32 = 19_723;
+
+#[test]
+fn a_delete_of_whole_days_lands_as_a_delete_snapshot_every_reader_sees() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.partitioned_namespace(
+        "deleted",
+        "events",
+        events_schema(),
+        2,
+        "at_day",
+        Transform::Day,
+    );
+    let (catalog, mut planner) = harness.pivot();
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO deleted.events VALUES \
+             (1, TIMESTAMP '2024-01-01 10:00:00'), \
+             (2, TIMESTAMP '2024-01-02 08:00:00'), \
+             (2, TIMESTAMP '2024-01-02 10:00:00'), \
+             (3, TIMESTAMP '2024-01-03 10:00:00')",
+        )
+        .unwrap();
+
+    let split_day = harness.execute(
+        &catalog,
+        &mut planner,
+        "DELETE FROM deleted.events WHERE \"at\" < '2024-01-02 10:00:00'",
+    );
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "DELETE FROM deleted.events WHERE \"at\" < '2024-01-03'",
+        )
+        .unwrap();
+    let read_back = harness.query(&catalog, &mut planner, "SELECT id FROM deleted.events");
+
+    let error = split_day.unwrap_err();
+    assert!(error.contains("whole files"), "{error}");
+    assert_eq!(int64_column(&read_back, 0), [Some(3)]);
+    assert_eq!(
+        harness.scan_ids(&namespace, "events", Predicate::AlwaysTrue),
+        [3]
+    );
+    let table = harness.load(&namespace, "events");
+    let metadata = table.metadata();
+    let summary = metadata.current_snapshot().unwrap().summary();
+    assert_eq!(metadata.snapshots().count(), 2);
+    assert_eq!(summary.operation, Operation::Delete);
+    assert_eq!(summary.additional_properties["deleted-records"], "3");
+}
+
+/// Create the table `events`, partitioned by day, in a namespace `name`
+/// with one row of 2024-01-01, stage the DELETE `sql` on it, let `change`
+/// happen to the table in the catalog, and commit: the namespace, and how
+/// many rows the DELETE removed.
+fn delete_after(
+    harness: &Harness,
+    name: &str,
+    sql: &str,
+    change: impl FnOnce(&NamespaceIdent),
+) -> (NamespaceIdent, Result<u64, String>) {
+    let namespace =
+        harness.partitioned_namespace(name, "events", events_schema(), 2, "at_day", Transform::Day);
+    let (catalog, mut planner) = harness.pivot();
+    let insert = format!("INSERT INTO {name}.events VALUES (1, TIMESTAMP '2024-01-01 10:00:00')");
+    harness
+        .execute(&catalog, &mut planner, &insert)
+        .expect("insert a row");
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, sql);
+    change(&namespace);
+    let deleted_rows = harness
+        .block_on(transaction.commit())
+        .map_err(|error| error.to_string());
+    (namespace, deleted_rows)
+}
+
+#[test]
+fn a_delete_removes_the_rows_another_writer_added_before_it_committed() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_raced",
+        "DELETE FROM delete_raced.events WHERE \"at\" < '2024-01-02'",
+        |namespace| {
+            let rows = events(
+                &[2, 3],
+                &[JAN_FIRST_2024_MORNING, JAN_FIRST_2024_MORNING + 1],
+            );
+            let day = vec![Some(Literal::int(JAN_FIRST_2024))];
+            let properties = WriterProperties::builder().build();
+            harness.append_to_partition(namespace, "events", rows, Some(day), properties);
+        },
+    );
+
+    assert_eq!(deleted_rows, Ok(3));
+    assert!(harness.live_data_files(&namespace, "events").is_empty());
+}
+
+#[test]
+fn a_delete_of_whole_days_still_works_once_the_table_is_partitioned_by_month() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_repartitioned",
+        "DELETE FROM delete_repartitioned.events WHERE \"at\" < '2024-01-02'",
+        |namespace| {
+            let by_month = UnboundPartitionSpec::builder()
+                .with_spec_id(1)
+                .add_partition_field(2, "at_month", Transform::Month)
+                .unwrap()
+                .build();
+            harness.set_partition_spec(namespace, "events", by_month);
+        },
+    );
+
+    assert_eq!(deleted_rows, Ok(1));
+    assert!(harness.live_data_files(&namespace, "events").is_empty());
+}
+
+/// 2024-01-02 10:00, in microseconds after the epoch.
+const JAN_SECOND_2024_MORNING: i64 = JAN_FIRST_2024_MORNING + 86_400_000_000;
+
+#[test]
+fn a_delete_is_refused_at_its_commit_once_a_file_it_splits_was_added() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_split",
+        "DELETE FROM delete_split.events WHERE id = 1",
+        |namespace| {
+            let rows = events(&[1, 2], &[JAN_SECOND_2024_MORNING, JAN_SECOND_2024_MORNING]);
+            let day = vec![Some(Literal::int(JAN_FIRST_2024 + 1))];
+            let properties = WriterProperties::builder().build();
+            harness.append_to_partition(namespace, "events", rows, Some(day), properties);
+        },
+    );
+
+    let error = deleted_rows.unwrap_err();
+    assert!(error.contains("whole files"), "{error}");
+    assert_eq!(harness.live_data_files(&namespace, "events").len(), 2);
+}
+
+#[test]
+fn a_delete_of_the_nulls_of_a_column_spark_added_keeps_the_rows_spark_inserted() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_evolved", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    harness.spark_sql(
+        "ALTER TABLE delete_evolved.orders ADD COLUMN region STRING;
+         INSERT INTO delete_evolved.orders VALUES (2, 'bob', 2.0, 'eu'), (3, 'cy', 3.0, 'us');",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let transaction = catalog.begin_transaction();
+    harness.stage(
+        &mut planner,
+        &transaction,
+        "DELETE FROM delete_evolved.orders WHERE region IS NULL",
+    );
+    let deleted_rows = harness.block_on(transaction.commit()).unwrap();
+
+    assert_eq!(deleted_rows, 1);
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [2, 3]
+    );
+}
+
+#[test]
+fn a_delete_removes_files_whose_partition_column_was_replaced_and_dropped() {
+    let Some(harness) = harness() else { return };
+    harness.spark_sql(
+        "CREATE NAMESPACE source_dropped;
+         CREATE TABLE source_dropped.t (id BIGINT, at TIMESTAMP, region STRING)
+         USING iceberg PARTITIONED BY (region);
+         INSERT INTO source_dropped.t VALUES
+             (1, TIMESTAMP '2024-01-01 10:00:00', 'eu'), (2, TIMESTAMP '2024-01-02 10:00:00', 'us');
+         ALTER TABLE source_dropped.t REPLACE PARTITION FIELD region WITH day(at);
+         ALTER TABLE source_dropped.t DROP COLUMN region;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let mut read_ids_after = |delete: &str| {
+        harness.execute(&catalog, &mut planner, delete).unwrap();
+        let rows = harness.query(&catalog, &mut planner, "SELECT id FROM source_dropped.t");
+        int64_column(&rows, 0)
+    };
+
+    let after_one = read_ids_after("DELETE FROM source_dropped.t WHERE id = 1");
+    let after_all = read_ids_after("DELETE FROM source_dropped.t");
+
+    assert_eq!(after_one, [Some(2)]);
+    assert!(after_all.is_empty(), "{after_all:?}");
+}
+
+#[test]
+fn a_delete_removes_files_whose_partition_column_was_widened() {
+    let Some(harness) = harness() else { return };
+    harness.spark_sql(
+        "CREATE NAMESPACE source_widened;
+         CREATE TABLE source_widened.t (id BIGINT, v INT) USING iceberg PARTITIONED BY (v);
+         INSERT INTO source_widened.t VALUES (1, 7), (2, 8);
+         ALTER TABLE source_widened.t ALTER COLUMN v TYPE BIGINT;",
+    );
+    let namespace = NamespaceIdent::new("source_widened".to_string());
+    let (catalog, mut planner) = harness.pivot();
+    let mut scan_ids_after = |delete: &str| {
+        harness.execute(&catalog, &mut planner, delete).unwrap();
+        harness.scan_ids(&namespace, "t", Predicate::AlwaysTrue)
+    };
+
+    let after_one = scan_ids_after("DELETE FROM source_widened.t WHERE v = 7");
+    let after_all = scan_ids_after("DELETE FROM source_widened.t");
+
+    assert_eq!(after_one, [2]);
+    assert!(after_all.is_empty(), "{after_all:?}");
+}
+
+#[test]
+fn a_delete_by_a_column_dropped_and_added_again_before_it_committed_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_recreated", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, 2.0]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let transaction = catalog.begin_transaction();
+    harness.stage(
+        &mut planner,
+        &transaction,
+        "DELETE FROM delete_recreated.orders WHERE customer IS NULL",
+    );
+    let recreated = schema(
+        1,
+        vec![
+            field(1, "id", PrimitiveType::Long),
+            field(4, "customer", PrimitiveType::String),
+            field(3, "amount", PrimitiveType::Double),
+        ],
+    );
+    harness.set_schema(&namespace, "orders", &recreated);
+
+    let error = harness.block_on(transaction.commit()).unwrap_err();
+
+    assert!(error.to_string().contains("column `customer`"), "{error}");
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [1, 2]
+    );
+}
+
+#[test]
+fn a_query_after_a_delete_that_removed_nothing_reads_the_version_it_found() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_nothing", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    let (catalog, mut planner) = harness.pivot();
+    // No background refresh can find the version instead of the DELETE.
+    harness.block_on(catalog.stop());
+    let (other_catalog, mut other_planner) = harness.pivot();
+    let delete = "DELETE FROM delete_nothing.orders";
+    harness
+        .execute(&other_catalog, &mut other_planner, delete)
+        .unwrap();
+
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, delete);
+    let deleted_rows = harness.block_on(transaction.commit()).unwrap();
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM delete_nothing.orders",
+    );
+
+    assert_eq!(deleted_rows, 0);
+    assert!(int64_column(&rows, 0).is_empty());
+}
+
+#[test]
+fn a_delete_from_a_table_with_a_deletion_vector_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_deleted", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, 2.0]),
+    );
+    harness.spark_sql(
+        "ALTER TABLE dv_deleted.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM dv_deleted.orders WHERE id = 2;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let refused = harness.execute(&catalog, &mut planner, "DELETE FROM dv_deleted.orders");
+
+    let error = refused.unwrap_err();
+    assert!(error.contains("carries delete files"), "{error}");
+    let table = harness.load(&namespace, "orders");
+    assert_eq!(table.metadata().snapshots().count(), 2);
+}
+
 #[test]
 fn a_table_at_its_buckets_root_is_read_and_inserted_into() {
     let Some(harness) = harness() else { return };

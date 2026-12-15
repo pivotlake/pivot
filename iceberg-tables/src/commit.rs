@@ -284,7 +284,7 @@ impl Table {
         }
         removed_entries
             .iter()
-            .map(|entry| entry.name_for_rewrite(self.location()))
+            .map(|entry| entry.name_for_transaction(self.location()))
             .collect()
     }
 
@@ -406,7 +406,7 @@ impl Table {
     /// ([`Error::may_have_committed`]); when the store refused the commit
     /// outright, as a catalog does for a table that was dropped, they stay
     /// in the table's directory, named by no metadata.
-    async fn commit_transaction(
+    pub(crate) async fn commit_transaction(
         &self,
         build_transaction: impl FnOnce(Transaction) -> iceberg::Result<Transaction>,
     ) -> Result<Option<Table>> {
@@ -513,9 +513,9 @@ fn is_outcome_unknown(error: &iceberg::Error) -> bool {
 }
 
 /// A live file a commit removes, found in the partition it sits in.
-struct RemovedEntry<'a> {
-    partition: &'a Arc<Partition>,
-    listed: ListedFile,
+pub(crate) struct RemovedEntry<'a> {
+    pub(crate) partition: &'a Arc<Partition>,
+    pub(crate) listed: ListedFile,
 }
 
 impl RemovedEntry<'_> {
@@ -525,7 +525,10 @@ impl RemovedEntry<'_> {
     /// manifest that lists it. The transaction finds the file's manifest
     /// entry by that name, in that manifest, and records what the entry
     /// holds.
-    fn name_for_rewrite(&self, location: &TableLocation) -> Result<(DataFile, Arc<str>)> {
+    pub(crate) fn name_for_transaction(
+        &self,
+        location: &TableLocation,
+    ) -> Result<(DataFile, Arc<str>)> {
         let path = &self.listed.file.path;
         let named = DataFileBuilder::default()
             .content(DataContentType::Data)

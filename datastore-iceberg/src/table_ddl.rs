@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use catalog::{CommitAction, CommitQueue};
-use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
+use catalog::{CommitAction, CommitQueue, build_staging_spec};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent};
 use iceberg_catalog_rest::RestCatalog;
@@ -104,7 +104,7 @@ impl PendingTableCreation {
 impl CommitAction<IcebergDatastore> for PendingTableCreation {
     /// Register the table through the catalog, then refresh the index, which
     /// is shaped by what the catalog lists.
-    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
         match self.create_in(&datastore.catalog).await {
             Ok(()) => {}
             Err(Error::Catalog(error))
@@ -112,7 +112,7 @@ impl CommitAction<IcebergDatastore> for PendingTableCreation {
             Err(error) => return Err(error.into()),
         }
         datastore.refresh().await?;
-        Ok(())
+        Ok(0)
     }
 
     /// A table creation writes nothing before its commit.
@@ -145,39 +145,14 @@ impl PendingTableDrop {
 impl CommitAction<IcebergDatastore> for PendingTableDrop {
     /// Unregister the table through the catalog, leaving its files, then
     /// refresh the index, which is shaped by what the catalog lists.
-    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
         self.drop_from(&datastore.catalog).await?;
         datastore.refresh().await?;
-        Ok(())
+        Ok(0)
     }
 
     /// A table drop writes nothing before its commit.
     fn discard(self: Box<Self>) {}
-}
-
-/// A dataflow that stages `action` on the transaction's queue when it runs
-/// and emits no rows: one nullary per worker, of which only the first
-/// carries the action, so the catalog changes when the statement runs rather
-/// than when it is planned.
-fn staging_spec<T: CommitAction<IcebergDatastore> + Clone + 'static>(
-    dispatcher: &DataFlowDispatcher,
-    commit_actions: &CommitQueue<IcebergDatastore>,
-    action: T,
-) -> RecordBatchOperatorSpec {
-    let mut carried = Some(action);
-    let factories: Vec<_> = (0..dispatcher.worker_count())
-        .map(|_| {
-            let carried = carried.take();
-            let commit_actions = commit_actions.clone();
-            OneShotNullaryFactory::new(move || {
-                if let Some(action) = carried {
-                    commit_actions.push(Box::new(action));
-                }
-                None
-            })
-        })
-        .collect();
-    RecordBatchOperatorSpec::from_nullary(dispatcher, factories)
 }
 
 /// A resolved `CREATE TABLE` for a catalog table, staged when its dataflow
@@ -189,7 +164,7 @@ pub(crate) struct IcebergTableCreation {
 
 impl TableCreation for IcebergTableCreation {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        Ok(staging_spec(
+        Ok(build_staging_spec(
             dispatcher,
             &self.commit_actions,
             self.creation.clone(),
@@ -206,7 +181,7 @@ pub(crate) struct IcebergTableDrop {
 
 impl TableDrop for IcebergTableDrop {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        Ok(staging_spec(
+        Ok(build_staging_spec(
             dispatcher,
             &self.commit_actions,
             self.drop.clone(),
