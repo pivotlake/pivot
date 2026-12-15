@@ -21,6 +21,7 @@ pub enum ArithmeticOp {
     Add,
     Sub,
     Mul,
+    Rem,
 }
 
 impl Display for ArithmeticOp {
@@ -29,6 +30,7 @@ impl Display for ArithmeticOp {
             ArithmeticOp::Add => f.write_str("+"),
             ArithmeticOp::Sub => f.write_str("-"),
             ArithmeticOp::Mul => f.write_str("*"),
+            ArithmeticOp::Rem => f.write_str("%"),
         }
     }
 }
@@ -59,6 +61,7 @@ impl Arithmetic {
             ArithmeticOp::Add => add_wrapping,
             ArithmeticOp::Sub => sub_wrapping,
             ArithmeticOp::Mul => mul_wrapping,
+            ArithmeticOp::Rem => remainder,
         };
         let bound_decimal = match &self.return_type {
             Type::Decimal { precision, scale } => Some((*precision, *scale)),
@@ -90,6 +93,29 @@ impl Arithmetic {
                 ExprResult::Array(out)
             }) as ExprEvalFn
         }))
+    }
+}
+
+/// Integer and decimal remainder yield NULL on a zero divisor. Mask zeros before invoking
+/// Arrow, which would otherwise fail the entire batch for integer inputs.
+fn remainder(left: &dyn Datum, right: &dyn Datum) -> Result<ArrayRef, ArrowError> {
+    use arrow::compute::kernels::{nullif::nullif, numeric::rem};
+    use arrow_array::{ArrowNativeTypeOp, BooleanArray, Scalar, downcast_primitive_array};
+    let (divisors, scalar) = right.get();
+    if matches!(divisors.data_type(), DataType::Float32 | DataType::Float64) {
+        return rem(left, right);
+    }
+    let zeros: BooleanArray = downcast_primitive_array!(divisors => {
+        divisors.values().iter().map(|value| value.is_zero()).collect()
+    } other => unreachable!("non-numeric divisor {other:?}"));
+    if zeros.true_count() == 0 {
+        return rem(left, right);
+    }
+    let masked = nullif(divisors, &zeros)?;
+    if scalar {
+        rem(left, &Scalar::new(masked))
+    } else {
+        rem(left, &masked)
     }
 }
 
@@ -280,6 +306,27 @@ mod tests {
 
         assert_eq!(rows[0]["over_two_days"], true);
         assert_eq!(rows[0]["under_a_month"], true);
+    }
+
+    #[rstest]
+    fn floating_remainder_matches_folded_zero_divisor(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT (a::DOUBLE % 0::DOUBLE) IS NULL AS runtime,
+                   (1::DOUBLE % 0::DOUBLE) IS NULL AS folded FROM example_table LIMIT 1";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"runtime":false,"folded":false})]);
+    }
+
+    #[rstest]
+    fn signed_remainder_and_zero_divisor(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT (a - 4) % 2 AS r, 5 % (a - 1) AS v FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows[0]["r"], -1);
+        assert!(rows[0]["v"].is_null());
+        assert_eq!(rows[3]["v"], 2);
     }
 
     #[rstest]

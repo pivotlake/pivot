@@ -397,7 +397,7 @@ impl Function {
                 )),
                 None => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             },
-            "*" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
+            "*" | "%" | "mod" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             "||" => Ok(Function::Concat(Concat::from_handle(func)?)),
             "length" | "len" | "char_length" | "character_length" => {
                 Ok(Function::Length(Length::from_handle(func)?))
@@ -579,6 +579,7 @@ impl Arithmetic {
             "+" => ArithmeticOp::Add,
             "-" => ArithmeticOp::Sub,
             "*" => ArithmeticOp::Mul,
+            "%" | "mod" => ArithmeticOp::Rem,
             _ => return Err(Error::UnsupportedScalarFunction(name)),
         };
         // Unary forms (e.g. `-x`) bind to the same function names with one
