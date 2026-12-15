@@ -1,10 +1,9 @@
 //! Encode one leaf on whichever worker claims it. Output groups can finish out of order.
 use super::leaf_splitter::LeafJob;
 use crate::writing::{
-    encoder::{self, LeafCutIntoPages, MergedValues, StartedLeafEncoding},
+    encoder::{self, LeafCutIntoPages, MergedValues, PageAssembler, StartedLeafEncoding},
     types::{EncodedLeaf, EncodedPage},
 };
-use dispatch::memory::SlabAllocator;
 use dispatch::{OperatorIO, Sender, Unary, UnaryResult};
 use std::sync::Arc;
 
@@ -32,15 +31,15 @@ impl EncodedColumn {
 
 pub(super) struct LeafEncoder {
     assembler: dispatch::MpscSender<ColumnPart>,
-    /// Allocate ring memory only on workers that receive an encoding job.
-    allocator: Option<SlabAllocator>,
+    /// Takes ring memory only on workers that receive an encoding job.
+    page_assembler: Option<PageAssembler>,
 }
 
 impl LeafEncoder {
     pub(super) fn new(assembler: dispatch::MpscSender<ColumnPart>) -> Self {
         Self {
             assembler,
-            allocator: None,
+            page_assembler: None,
         }
     }
 }
@@ -96,9 +95,7 @@ impl Unary<LeafJob, PageJob> for LeafEncoder {
         output: &mut dyn Sender<PageJob>,
         _io: &mut OperatorIO,
     ) -> UnaryResult<()> {
-        let allocator = self
-            .allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
+        let page_assembler = self.page_assembler.get_or_insert_with(PageAssembler::new);
         let LeafJob {
             row_group_index,
             column_index,
@@ -109,7 +106,7 @@ impl Unary<LeafJob, PageJob> for LeafEncoder {
         } = job;
         let leaf = encoder::merge_leaf(fragments, &row_order);
         drop(row_order);
-        let (leaf, expected_pages) = match encoder::start_encoding_leaf(leaf, allocator)? {
+        let (leaf, expected_pages) = match encoder::start_encoding_leaf(leaf, page_assembler)? {
             StartedLeafEncoding::Encoded(encoded) => (encoded, 0),
             StartedLeafEncoding::CutIntoPages(leaf) => {
                 let leaf = Arc::new(leaf);
@@ -141,7 +138,7 @@ impl Unary<LeafJob, PageJob> for LeafEncoder {
 /// Each dispatch turn encodes and compresses at most one page.
 #[derive(Default)]
 pub(super) struct PageEncoder {
-    allocator: Option<SlabAllocator>,
+    page_assembler: Option<PageAssembler>,
 }
 
 impl Unary<PageJob, ColumnPart> for PageEncoder {
@@ -151,10 +148,8 @@ impl Unary<PageJob, ColumnPart> for PageEncoder {
         output: &mut dyn Sender<ColumnPart>,
         _: &mut OperatorIO,
     ) -> UnaryResult<()> {
-        let allocator = self
-            .allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
-        let page = job.leaf.encode_page(job.page_index, allocator)?;
+        let page_assembler = self.page_assembler.get_or_insert_with(PageAssembler::new);
+        let page = job.leaf.encode_page(job.page_index, page_assembler)?;
         output.send(ColumnPart::Page {
             row_group_index: job.row_group_index,
             column_index: job.column_index,

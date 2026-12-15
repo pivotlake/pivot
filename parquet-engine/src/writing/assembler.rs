@@ -646,7 +646,7 @@ mod tests {
     use super::*;
     use crate::ParquetTable;
     use crate::types::arrow_map::CONVERTED_DECIMAL;
-    use crate::writing::encoder::encode_leaf;
+    use crate::writing::encoder::{PageAssembler, encode_leaf};
     use crate::writing::leaves;
     use crate::writing::types::{EncodedLeafChunk, FileAssemblyInfo};
     use arrow_array::cast::AsArray;
@@ -730,7 +730,7 @@ mod tests {
         dispatch::memory::init_test_free_pool(4);
         let field = Field::new("n", DataType::Int64, false);
         let schema = Arc::new(Schema::new(vec![field.clone()]));
-        let mut page_allocator = SlabAllocator::new(false);
+        let mut page_assembler = PageAssembler::new();
         let chunks: Vec<EncodedLeafChunk> = (0..16)
             .map(|file_id| {
                 let values: ArrayRef = Arc::new(Int64Array::from(vec![file_id as i64]));
@@ -740,7 +740,7 @@ mod tests {
                 EncodedLeafChunk {
                     context: file_context(&schema, file_id),
                     leaf_index: 0,
-                    leaf: encode_leaf(leaf, &mut page_allocator).unwrap(),
+                    leaf: encode_leaf(leaf, &mut page_assembler).unwrap(),
                 }
             })
             .collect();
@@ -765,6 +765,7 @@ mod tests {
                 .spawn(|| {
                     dispatch::memory::init_test_free_pool(64);
                     let mut allocator = SlabAllocator::new(false);
+                    let mut page_assembler = PageAssembler::new();
                     let schema = batch.schema();
                     let context = context(&schema);
                     let mut chunks = Vec::new();
@@ -774,7 +775,7 @@ mod tests {
                             chunks.push(EncodedLeafChunk {
                                 context: context.clone(),
                                 leaf_index: chunks.len(),
-                                leaf: encode_leaf(leaf, &mut allocator).unwrap(),
+                                leaf: encode_leaf(leaf, &mut page_assembler).unwrap(),
                             });
                         }
                     }

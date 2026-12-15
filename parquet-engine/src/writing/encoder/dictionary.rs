@@ -17,12 +17,11 @@ mod distinct;
 
 use crate::thrift::general::{CompressionCodec, Encoding};
 use arrow_array::{Array, ArrayRef};
-use dispatch::memory::SlabAllocator;
 
 use super::super::error::WriteResult;
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
-use super::pages::{self, PageKind};
+use super::pages::{self, PageAssembler, PageKind};
 use super::{ColumnValues, plain, rle};
 use distinct::collect_distinct_values;
 
@@ -53,7 +52,7 @@ pub(super) struct DictionaryEncodedLeaf {
 pub(super) fn try_encode(
     leaf: &Leaf<impl ColumnValues>,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<Option<DictionaryEncodedLeaf>> {
     let Some(collected) = collect_distinct_values(&leaf.values)? else {
         return Ok(None);
@@ -64,13 +63,13 @@ pub(super) fn try_encode(
     let mut dict_raw = Vec::new();
     plain::encode_into(distinct.as_ref(), &mut dict_raw)?;
 
-    let dictionary_page = dictionary_page(dict_raw, distinct.len(), codec, allocator)?;
+    let dictionary_page = dictionary_page(dict_raw, distinct.len(), codec, page_assembler)?;
     let index_page = index_page(
         leaf,
         index_runs,
         index_bit_width(distinct.len()),
         codec,
-        allocator,
+        page_assembler,
     )?;
     Ok(Some(DictionaryEncodedLeaf {
         dictionary_page,
@@ -91,15 +90,9 @@ fn dictionary_page(
     raw: Vec<u8>,
     num_values: usize,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
-    pages::assemble_page(
-        0,
-        raw,
-        PageKind::Dictionary { num_values },
-        codec,
-        allocator,
-    )
+    page_assembler.assemble_page(0, raw, PageKind::Dictionary { num_values }, codec)
 }
 
 /// Encode the index data page: the leaf's definition levels, then a one-byte
@@ -111,14 +104,14 @@ fn index_page(
     index_runs: &[rle::IndexRun],
     bit_width: u8,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let mut encoded = vec![bit_width];
     encoded.extend_from_slice(&rle::encode_index_runs(index_runs, bit_width));
 
     let num_rows = leaf.rows();
     let raw = pages::data_page_body(leaf.def_levels.as_deref(), leaf.max_def_level, encoded);
-    pages::assemble_page(
+    page_assembler.assemble_page(
         num_rows as i64,
         raw,
         PageKind::Data {
@@ -126,6 +119,5 @@ fn index_page(
             encoding: Encoding::RLE_DICTIONARY,
         },
         codec,
-        allocator,
     )
 }

@@ -20,7 +20,7 @@ use arrow_schema::{DataType, TimeUnit};
 use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 
 use super::super::assembler::run_of;
-use super::super::compression;
+use super::super::compression::{self, PageCompressor};
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
@@ -188,7 +188,7 @@ impl<'a> PlainSizes<'a> {
 }
 
 /// Which page to build — everything in the page header except the body sizes,
-/// which [`assemble_page`] fills in after compressing.
+/// which [`PageAssembler::assemble_page`] fills in after compressing.
 pub(super) enum PageKind {
     Data {
         num_values: usize,
@@ -199,81 +199,119 @@ pub(super) enum PageKind {
     },
 }
 
-/// Compress `raw` (an encoded page body), prepend the page header, and tally
-/// the sizes into an [`EncodedPage`].
-pub(super) fn assemble_page(
-    num_rows: i64,
-    raw: Vec<u8>,
-    kind: PageKind,
-    codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<EncodedPage> {
-    let compressed = compression::compress(codec, &raw)?;
-    let (page_type, data_page_header, dictionary_page_header) = match kind {
-        PageKind::Data {
-            num_values,
-            encoding,
-        } => (
-            PageType::DATA_PAGE,
-            Some(DataPageHeader {
-                num_values: num_values as i32,
-                encoding,
-                // The definition levels are RLE (see `data_page_body`); a
-                // required leaf writes none, but the field is required. Nothing
-                // here repeats, so the repetition levels are always absent.
-                definition_level_encoding: Encoding::RLE,
-                repetition_level_encoding: Encoding::RLE,
-                statistics: None,
-            }),
-            None,
-        ),
-        PageKind::Dictionary { num_values } => (
-            PageType::DICTIONARY_PAGE,
-            None,
-            Some(DictionaryPageHeader {
-                num_values: num_values as i32,
-                encoding: Encoding::PLAIN,
-                is_sorted: None,
-            }),
-        ),
-    };
-    let header = PageHeader {
-        r#type: page_type,
-        uncompressed_page_size: raw.len() as i32,
-        compressed_page_size: compressed.len() as i32,
-        crc: None,
-        data_page_header,
-        index_page_header: None,
-        dictionary_page_header,
-        data_page_header_v2: None,
-    };
+/// Makes pages out of encoded page bodies, in ring memory.
+pub(in crate::writing) struct PageAssembler {
+    /// Allocates one or more slabs per page, retained until the page is written.
+    page_allocator: SlabAllocator,
+    /// Carves the bytes a page body is compressed into. They are dropped once
+    /// the page is copied behind its header, before the next page asks for its
+    /// own, so every page is compressed into the start of one ring buffer.
+    compressed_allocator: SlabAllocator,
+    compressor: PageCompressor,
+}
 
-    let mut head = Vec::new();
-    header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
-    let header_len = head.len();
-
-    // We cut a page after a whole value, so the last value can push it
-    // past one ring buffer. Keep the header and as much of the body as
-    // fits together. The remaining slabs still belong to this one page.
-    let (first_body, remaining) =
-        compressed.split_at(compressed.len().min(BUFFER_SIZE - header_len));
-    let mut first_slab = allocator.get_slab_of_size(header_len + first_body.len(), false);
-    let (header_bytes, body_bytes) = first_slab.as_mut_slice().split_at_mut(header_len);
-    header_bytes.copy_from_slice(&head);
-    body_bytes.copy_from_slice(first_body);
-
-    let mut bytes = FileBytes::new();
-    bytes.push_slab(first_slab);
-    for chunk in remaining.chunks(BUFFER_SIZE) {
-        bytes.push_slab(run_of(chunk, allocator));
+impl PageAssembler {
+    /// Takes two ring buffers, so an encoder builds this on its first page.
+    pub(in crate::writing) fn new() -> Self {
+        Self {
+            page_allocator: SlabAllocator::new(false),
+            compressed_allocator: SlabAllocator::new(false),
+            compressor: PageCompressor::new(),
+        }
     }
 
-    Ok(EncodedPage {
-        num_rows,
-        uncompressed_size: raw.len(),
-        header_len,
-        bytes,
-    })
+    /// Compress `raw` (an encoded page body), prepend the page header, and
+    /// tally the sizes into an [`EncodedPage`].
+    pub(super) fn assemble_page(
+        &mut self,
+        num_rows: i64,
+        raw: Vec<u8>,
+        kind: PageKind,
+        codec: CompressionCodec,
+    ) -> WriteResult<EncodedPage> {
+        let compression_bound = compression::max_compressed_len(codec, raw.len());
+        let mut scratch_slab;
+        let mut oversized_scratch;
+        let compressed = if compression_bound <= BUFFER_SIZE {
+            scratch_slab = self
+                .compressed_allocator
+                .get_slab_of_size(compression_bound, false);
+            scratch_slab.as_mut_slice()
+        } else {
+            // No ring buffer has room for what this body may compress to.
+            oversized_scratch = vec![0; compression_bound];
+            oversized_scratch.as_mut_slice()
+        };
+        let compressed_len = self.compressor.compress(codec, &raw, compressed)?;
+        let compressed = &compressed[..compressed_len];
+        let (page_type, data_page_header, dictionary_page_header) = match kind {
+            PageKind::Data {
+                num_values,
+                encoding,
+            } => (
+                PageType::DATA_PAGE,
+                Some(DataPageHeader {
+                    num_values: num_values as i32,
+                    encoding,
+                    // The definition levels are RLE (see `data_page_body`); a
+                    // required leaf writes none, but the field is required. Nothing
+                    // here repeats, so the repetition levels are always absent.
+                    definition_level_encoding: Encoding::RLE,
+                    repetition_level_encoding: Encoding::RLE,
+                    statistics: None,
+                }),
+                None,
+            ),
+            PageKind::Dictionary { num_values } => (
+                PageType::DICTIONARY_PAGE,
+                None,
+                Some(DictionaryPageHeader {
+                    num_values: num_values as i32,
+                    encoding: Encoding::PLAIN,
+                    is_sorted: None,
+                }),
+            ),
+        };
+        let header = PageHeader {
+            r#type: page_type,
+            uncompressed_page_size: raw.len() as i32,
+            compressed_page_size: compressed.len() as i32,
+            crc: None,
+            data_page_header,
+            index_page_header: None,
+            dictionary_page_header,
+            data_page_header_v2: None,
+        };
+
+        let mut head = Vec::new();
+        header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
+        let header_len = head.len();
+
+        // We cut a page after a whole value, so the last value can push it
+        // past one ring buffer. Keep the header and as much of the body as
+        // fits together. The remaining slabs still belong to this one page.
+        let (first_body, remaining) =
+            compressed.split_at(compressed.len().min(BUFFER_SIZE - header_len));
+        let mut first_slab = self
+            .page_allocator
+            .get_slab_of_size(header_len + first_body.len(), false);
+        let (header_bytes, body_bytes) = first_slab.as_mut_slice().split_at_mut(header_len);
+        header_bytes.copy_from_slice(&head);
+        body_bytes.copy_from_slice(first_body);
+
+        let mut bytes = FileBytes::new();
+        bytes.push_slab(first_slab);
+        for chunk in remaining.chunks(BUFFER_SIZE) {
+            bytes.push_slab(run_of(chunk, &mut self.page_allocator));
+        }
+
+        Ok(EncodedPage {
+            num_rows,
+            uncompressed_size: raw.len(),
+            header_len,
+            bytes,
+        })
+    }
 }
 
 #[cfg(test)]
