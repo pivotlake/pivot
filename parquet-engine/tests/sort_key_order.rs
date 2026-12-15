@@ -1174,6 +1174,23 @@ fn preserves_the_depth_of_empty_objects_in_shredded_variants() {
 }
 
 #[test]
+fn nested_siblings_with_different_nulls_share_row_order() {
+    use parquet::data_type::{ByteArrayType, Int64Type};
+    let left = labelled_rows([1, 4], [None, Some("four")]);
+    let right = labelled_rows([2, 3], [Some("two"), None]);
+    let (_directory, table) = write_table(&[vec![left], vec![right]]);
+
+    let columns = encoded_columns(&table, None);
+    let pair = &columns[&(0, 2)];
+    let (levels, labels) = read_leaf::<ByteArrayType>(&pair[1], 1);
+
+    assert_eq!(read_leaf::<Int64Type>(&pair[0], 0).1, [1, 2, 3, 4]);
+    assert_eq!(levels, [0, 1, 0, 1]);
+    assert_eq!(labels[0].as_utf8().unwrap(), "two");
+    assert_eq!(labels[1].as_utf8().unwrap(), "four");
+}
+
+#[test]
 fn a_scan_releases_more_than_one_window_of_input_groups() {
     let groups = (0..67).map(|key| row_group_of_keys([key])).collect();
     let (_directory, table) = write_table(&[groups]);
@@ -1181,4 +1198,73 @@ fn a_scan_releases_more_than_one_window_of_input_groups() {
     let (_, values) = ordered_rows(&table, &[]);
 
     assert!(values.into_iter().eq(0..67));
+}
+
+#[test]
+fn a_single_nullable_run_resumes_mid_fragment_on_the_next_page() {
+    use parquet::data_type::ByteArrayType;
+    let keys = row_group_of_keys(0..1500);
+    let labels: Vec<_> = (0..1500)
+        .map(|key| (key % 4 != 0).then(|| format!("{key:01024}")))
+        .collect();
+    let strings: ArrayRef = Arc::new(arrow_array::StringArray::from_iter(
+        labels.iter().map(Option::as_deref),
+    ));
+    let rows =
+        RecordBatch::try_from_iter([("key", keys.column(0).clone()), ("label", strings)]).unwrap();
+    let (_directory, table) = write_table(&[vec![rows]]);
+
+    let columns = encoded_columns(&table, None);
+    let (levels, stored) = read_leaf::<ByteArrayType>(&columns[&(0, 1)][0], 1);
+
+    assert!(
+        levels
+            .into_iter()
+            .eq(labels.iter().map(|label| i16::from(label.is_some())))
+    );
+    assert!(
+        stored
+            .iter()
+            .map(|value| value.as_utf8().unwrap())
+            .eq(labels.iter().filter_map(Option::as_deref))
+    );
+}
+
+/// Assign sorted rows to five files reproducibly, with runs of different
+/// lengths and nulls at different positions in each file.
+fn irregular_input_files(values: &[Option<i64>]) -> Vec<Vec<RecordBatch>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut files = vec![Vec::new(); 5];
+    for (key, &value) in values.iter().enumerate() {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let source = hasher.finish() as usize % files.len();
+        files[source].push((value, key as i64));
+    }
+    files
+        .iter()
+        .map(|rows| rows.chunks(47).map(row_group).collect())
+        .collect()
+}
+
+#[test]
+fn irregular_source_runs_keep_nullable_values_through_fetch_boundaries() {
+    let row_count = ROWS_IN_FIRST_FETCH + ROWS_IN_LATER_FETCHES + 19;
+    let expected: Vec<_> = (0..row_count as i64)
+        .map(|key| (key % 7 != 0).then_some(key))
+        .collect();
+    let (_directory, table) = write_table(&irregular_input_files(&expected));
+
+    let columns = encode_by(&table, &["second_key"], Some(OUTPUT_ROW_GROUP_ROWS));
+
+    for (group, rows) in expected.chunks(OUTPUT_ROW_GROUP_ROWS).enumerate() {
+        let (levels, values) =
+            read_leaf::<parquet::data_type::Int64Type>(&columns[&(group, 0)][0], 1);
+        assert!(
+            levels
+                .into_iter()
+                .eq(rows.iter().map(|value| i16::from(value.is_some())))
+        );
+        assert!(values.into_iter().eq(rows.iter().flatten().copied()));
+    }
 }

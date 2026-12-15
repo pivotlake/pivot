@@ -102,13 +102,13 @@ impl Unary<LeafJob, PageJob> for LeafEncoder {
         let LeafJob {
             row_group_index,
             column_index,
-            row_positions,
+            row_order,
             fragments,
             leaf_index,
             leaf_count,
         } = job;
-        let leaf = encoder::merge_leaf(fragments, &row_positions);
-        drop(row_positions);
+        let leaf = encoder::merge_leaf(fragments, &row_order);
+        drop(row_order);
         let (leaf, expected_pages) = match encoder::start_encoding_leaf(leaf, allocator)? {
             StartedLeafEncoding::Encoded(encoded) => (encoded, 0),
             StartedLeafEncoding::CutIntoPages(leaf) => {

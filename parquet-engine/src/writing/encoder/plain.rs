@@ -29,9 +29,9 @@ pub(super) fn encode_data_page(
     let mut encoded = Vec::new();
     macro_rules! encode {
         ($array:ty, $write:expr) => {{
-            let value = leaf.values.typed::<$array>()?;
-            for (position, index) in range.values.enumerate() {
-                ($write)(value(index), &mut encoded, position);
+            let values = leaf.values.typed::<$array>(range.values)?;
+            for (position, value) in values.enumerate() {
+                ($write)(value, &mut encoded, position);
             }
         }};
     }

@@ -104,7 +104,9 @@ pub(super) fn collect_distinct_values(
     else {
         return Ok(None);
     };
-    let (first_fragment, _) = values.position(0);
+    let Some((first_fragment, _)) = values.stretches_from(0).next() else {
+        return Ok(None);
+    };
     let fixed_plain_width = fixed_plain_width(&fragments[first_fragment])?;
 
     let mut position_of_value: HashMap<&[u8], u32> = HashMap::default();
@@ -117,8 +119,10 @@ pub(super) fn collect_distinct_values(
     // a leaf the rows are sorted by, and a repeated value is at the same
     // position without a lookup.
     let mut previous: Option<(&[u8], u32)> = None;
-    for row in 0..values.value_count() {
-        let (fragment, offset) = values.position(row);
+    let positions = values
+        .stretches_from(0)
+        .flat_map(|(fragment, offsets)| offsets.map(move |offset| (fragment, offset)));
+    for (fragment, offset) in positions {
         let value = readers[fragment].value_at(offset);
         if let Some((previous_value, previous_position)) = previous
             && previous_value == value
