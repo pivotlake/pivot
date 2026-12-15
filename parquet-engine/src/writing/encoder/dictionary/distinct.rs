@@ -9,8 +9,10 @@
 
 use ahash::HashMap;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{BinaryViewType, StringViewType};
-use arrow_array::{Array, ArrayRef, BinaryViewArray, StringArray, StringViewArray};
+use arrow_array::types::{BinaryViewType, ByteViewType, StringViewType};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, GenericByteViewArray, StringArray, StringViewArray,
+};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 
@@ -122,9 +124,8 @@ impl<'leaf> ValueBytes<'leaf> {
         }
     }
 
-    /// The first row after `row` that is not known to hold the same value
-    /// as `row`, or the fragment's length. Two equal views hold the same
-    /// value, so views are compared without reading their bytes.
+    /// The first row after `row` that does not hold the same value as
+    /// `row`, or the fragment's length.
     fn find_run_end(&self, row: usize) -> usize {
         let next_row = row + 1;
         let run_length = match self {
@@ -135,8 +136,8 @@ impl<'leaf> ValueBytes<'leaf> {
                     .take_while(|other| *other == value)
                     .count()
             }
-            Self::StringView(values) => count_leading_repeats(&values.views()[row..]),
-            Self::BinaryView(values) => count_leading_repeats(&values.views()[row..]),
+            Self::StringView(values) => count_repeats_after(values, row),
+            Self::BinaryView(values) => count_repeats_after(values, row),
             Self::String(values) => {
                 let value = values.value(row);
                 (next_row..values.len())
@@ -148,11 +149,29 @@ impl<'leaf> ValueBytes<'leaf> {
     }
 }
 
-/// How many views after the first are the same as the first.
-fn count_leading_repeats(views: &[u128]) -> usize {
+/// How many rows after `row` hold, one after another, the same value as
+/// `row`.
+///
+/// Two equal views hold the same value, which is told without reading its
+/// bytes. Two views of one value differ when each points at its own copy of
+/// the bytes, as the values of a page without a dictionary do. Both then
+/// hold the same length and first bytes, and the copies are compared.
+fn count_repeats_after<T: ByteViewType>(values: &GenericByteViewArray<T>, row: usize) -> usize
+where
+    T::Native: PartialEq,
+{
+    let views = &values.views()[row..];
+    let first_view = views[0];
+    let points_at_bytes = first_view as u32 > MAX_INLINE_VIEW_LEN;
     views[1..]
         .iter()
-        .take_while(|&&view| view == views[0])
+        .zip(row + 1..)
+        .take_while(|&(&view, other_row)| {
+            view == first_view
+                || (points_at_bytes
+                    && view as u64 == first_view as u64
+                    && values.value(other_row) == values.value(row))
+        })
         .count()
 }
 
