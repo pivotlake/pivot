@@ -75,8 +75,16 @@ use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
-/// Keep the current group and one successor for each active file.
-pub(super) const SORT_KEY_GROUPS_PER_FILE: usize = 2;
+/// Row groups of sort keys kept requested or loaded over all the files,
+/// where that gives a file more than [`MIN_SORT_KEY_GROUPS_PER_FILE`]. The
+/// store takes tens of milliseconds to answer a read, so the merge of a few
+/// files goes only as fast as the row groups asked for ahead of it, and the
+/// other columns are fetched no sooner than their rows are merged.
+const SORT_KEY_GROUPS_OVER_ALL_FILES: usize = 40;
+
+/// The current group and one successor, which every active file keeps
+/// however many files there are.
+const MIN_SORT_KEY_GROUPS_PER_FILE: usize = 2;
 
 /// All tasks in a merge share the output position of its first row.
 pub(super) enum SortKeyMergeJob {
@@ -106,6 +114,8 @@ pub(super) struct SortKeyMergePlanner {
     /// The sort order: every sort column, ascending, NULLs first. The sort
     /// columns are the first columns of a batch of keys.
     order_by: Arc<[OrderBy]>,
+    /// How many row groups each file keeps requested or loaded.
+    key_groups_per_file: usize,
     /// The workers that run parallel merge tasks.
     topology: Topology,
     /// First output row of the next merge, independent of worker completion order.
@@ -117,6 +127,12 @@ pub(super) struct SortKeyMergePlanner {
 }
 
 impl SortKeyMergePlanner {
+    /// How many row groups of sort keys each of `file_count` files keeps
+    /// requested or loaded: its current one and the ones after it.
+    pub(super) fn count_key_groups_per_file(file_count: usize) -> usize {
+        (SORT_KEY_GROUPS_OVER_ALL_FILES / file_count.max(1)).max(MIN_SORT_KEY_GROUPS_PER_FILE)
+    }
+
     /// Start merging `files`, the files of `table`, by the table columns
     /// `sort_columns`. The scan decodes those columns in that order.
     ///
@@ -132,6 +148,7 @@ impl SortKeyMergePlanner {
     ) -> dispatch::UnaryResult<Self> {
         let mut merge = Self {
             table,
+            key_groups_per_file: Self::count_key_groups_per_file(files.len()),
             files,
             file_index_by_row_group,
             sort_columns: Arc::new(Projection::columns(sort_columns.iter().copied())),
@@ -287,7 +304,7 @@ impl SortKeyMergePlanner {
 
         // Files with no keys in flight have not reached the merge yet or are done.
         for file in &mut self.files {
-            if (1..SORT_KEY_GROUPS_PER_FILE).contains(&file.groups_in_flight())
+            while (1..self.key_groups_per_file).contains(&file.groups_in_flight())
                 && file.can_prefetch()
             {
                 request(file)?;

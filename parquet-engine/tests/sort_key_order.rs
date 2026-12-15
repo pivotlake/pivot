@@ -136,11 +136,13 @@ fn overlap_can_start_in_a_later_row_group() {
 
 #[test]
 fn merges_overlapping_files_across_prefetch_refills() {
-    let even = (0..12)
+    // More than two rounds of prefetching at 20 groups per file.
+    let total_groups = 86;
+    let even = (0..total_groups)
         .step_by(2)
         .map(|key| row_group_of_keys([key]))
         .collect();
-    let odd = (1..12)
+    let odd = (1..total_groups)
         .step_by(2)
         .map(|key| row_group_of_keys([key]))
         .collect();
@@ -148,12 +150,13 @@ fn merges_overlapping_files_across_prefetch_refills() {
 
     let (keys, _) = ordered_rows(&table, &["key"]);
 
-    assert_eq!(keys, (0..12).map(Some).collect::<Vec<_>>());
+    assert_eq!(keys, (0..total_groups).map(Some).collect::<Vec<_>>());
 }
 
 #[test]
 fn merges_many_overlapping_files_across_prefetch_refills() {
-    let file_count = 12;
+    // With more than 20 files, each starts with just two groups.
+    let file_count = 21;
     let files: Vec<_> = (0..file_count)
         .map(|key| {
             (0..3)
