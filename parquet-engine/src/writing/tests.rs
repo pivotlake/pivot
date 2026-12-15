@@ -1291,3 +1291,23 @@ fn a_written_file_is_handed_on_with_the_page_locations_a_reader_would_parse() {
     assert!(handed_on.len() > 1);
     assert_eq!(handed_on, parsed);
 }
+
+#[test]
+fn dictionary_runs_survive_partial_groups_of_packed_indices() {
+    let values = [1, 7, 8, 9, 15, 16, 17, 127, 128, 129, 1025]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, count)| std::iter::repeat_n(index as i64 % 3, count));
+    let column = Int64Array::from_iter_values(values);
+    let input = ColumnsItem(vec![("key", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], 4096);
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
+}

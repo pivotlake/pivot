@@ -59,7 +59,7 @@ pub(super) fn try_encode(
         return Ok(None);
     };
     let distinct = &collected.values;
-    let indices = &collected.indices;
+    let index_runs = &collected.index_runs;
     // The PLAIN-encoded distinct values are the dictionary page body.
     let mut dict_raw = Vec::new();
     plain::encode_into(distinct.as_ref(), &mut dict_raw)?;
@@ -67,7 +67,7 @@ pub(super) fn try_encode(
     let dictionary_page = dictionary_page(dict_raw, distinct.len(), codec, allocator)?;
     let index_page = index_page(
         leaf,
-        indices,
+        index_runs,
         index_bit_width(distinct.len()),
         codec,
         allocator,
@@ -108,14 +108,13 @@ fn dictionary_page(
 /// that store a value.
 fn index_page(
     leaf: &Leaf<impl ColumnValues>,
-    indices: &[u32],
+    index_runs: &[rle::IndexRun],
     bit_width: u8,
     codec: CompressionCodec,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<EncodedPage> {
-    let mut encoded = Vec::with_capacity(1 + indices.len());
-    encoded.push(bit_width);
-    encoded.extend_from_slice(&rle::encode_indices(indices, bit_width));
+    let mut encoded = vec![bit_width];
+    encoded.extend_from_slice(&rle::encode_index_runs(index_runs, bit_width));
 
     let num_rows = leaf.rows();
     let raw = pages::data_page_body(leaf.def_levels.as_deref(), leaf.max_def_level, encoded);
