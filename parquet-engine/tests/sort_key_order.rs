@@ -1291,3 +1291,22 @@ fn irregular_source_runs_keep_nullable_values_through_fetch_boundaries() {
         assert!(values.into_iter().eq(rows.iter().flatten().copied()));
     }
 }
+
+#[test]
+fn nullable_labels_keep_every_definition_level_across_pages() {
+    let nullable_labels = |start| {
+        let rows = rows_with_long_labels(start);
+        RecordBatch::try_from_iter_with_nullable([
+            ("key", rows.column(0).clone(), false),
+            ("label", rows.column(1).clone(), true),
+        ])
+        .unwrap()
+    };
+    let (_directory, table) = write_table(&[vec![nullable_labels(0)], vec![nullable_labels(1)]]);
+
+    let columns = encoded_columns(&table, None);
+    let (levels, labels) = read_leaf::<parquet::data_type::ByteArrayType>(&columns[&(0, 1)][0], 1);
+
+    assert_eq!(levels, vec![1; 12_000]);
+    assert_eq!(labels.len(), levels.len());
+}

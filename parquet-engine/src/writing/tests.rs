@@ -1373,6 +1373,35 @@ fn dictionary_runs_survive_partial_groups_of_packed_indices() {
 }
 
 #[test]
+fn a_missing_parent_masks_present_children() {
+    use arrow_array::StructArray;
+    let children: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(4)]));
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![true, false, true, true].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(batch.column(0).as_struct(), &parent);
+}
+
+#[test]
+fn nullable_slices_respect_the_first_validity_bit() {
+    let values = Int64Array::from_iter((0..151).map(|row| (row % 5 < 3).then_some(row)));
+    let slice = values.slice(5, 137);
+    let input = ColumnsItem(vec![("value", Arc::new(slice.clone()))]);
+
+    let files = write(vec![input], 137);
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &slice);
+}
+
+#[test]
 fn distinct_strings_with_identical_ends_still_exceed_the_dictionary_limit() {
     let values = StringArray::from_iter_values(
         (0..12000).map(|row| format!("common-prefix-{row:05}-common-suffix")),

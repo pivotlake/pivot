@@ -85,8 +85,8 @@ pub(super) fn encode_data_page(
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
     let values = &leaf.values;
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let mut body = pages::start_data_page_body(levels, leaf.max_def_level);
+    let mut body =
+        pages::start_data_page_body(leaf.def_levels.as_ref(), range.rows, leaf.max_def_level);
     match encoding {
         Encoding::DELTA_BINARY_PACKED => {
             encode_binary_packed(&integers(values, range.values)?, &mut body)

@@ -72,6 +72,14 @@ pub(super) fn encode_levels(levels: &[i16], max_def_level: i16) -> Vec<u8> {
     encoder.finish()
 }
 
+/// Encode `count` definition levels that are all `level`, to the bytes
+/// [`encode_levels`] makes of them.
+pub(super) fn encode_repeated_level(level: i16, count: usize, max_def_level: i16) -> Vec<u8> {
+    let mut encoder = RleEncoder::new(bit_width(max_def_level as usize));
+    encoder.put_run(level as u32, count);
+    encoder.finish()
+}
+
 /// How many of `levels`, from the first on, are the same as the first.
 ///
 /// A level mostly repeats for thousands of rows, so whole blocks are compared

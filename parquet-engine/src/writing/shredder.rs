@@ -210,7 +210,11 @@ impl LeafAccumulator {
         Self {
             path: piece.path,
             value_chunks: vec![piece.values],
-            def_levels: piece.def_levels.map(|levels| levels.to_vec()),
+            def_levels: piece.def_levels.map(|piece_levels| {
+                let mut levels = Vec::new();
+                piece_levels.append_to(0..piece_levels.count_rows(), &mut levels);
+                levels
+            }),
             max_def_level: piece.max_def_level,
         }
     }
@@ -223,7 +227,7 @@ impl LeafAccumulator {
             let more = piece
                 .def_levels
                 .expect("a leaf's level depth is fixed by its field");
-            levels.extend_from_slice(&more);
+            more.append_to(0..more.count_rows(), levels);
         }
     }
 }
