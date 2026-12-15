@@ -1510,6 +1510,7 @@ fn search_cut(
 mod tests {
     use super::*;
     use crate::memory::init_test_free_pool;
+    use arrow_array::builder::StringViewBuilder;
     use arrow_array::{Int64Array, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
 
@@ -1819,6 +1820,98 @@ mod tests {
         let mut expected_keys = vec![0i64; 100 * rows_per_key];
         expected_keys.extend(vec![1i64; 100 * rows_per_key]);
         assert_eq!(int_column(&merged_batches, 0), expected_keys);
+    }
+
+    fn repeated_key_rows(run: usize) -> Vec<(String, String)> {
+        (0..40)
+            .flat_map(|key| {
+                let repeats = 1 + (key * 7 + run * 13) % 60;
+                (0..repeats).map(move |repeat| {
+                    (
+                        format!("a key too long to hold in a view {key:02}"),
+                        format!("run {run} row {repeat:02}"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    // Odd runs hold separate copies of equal strings. Even runs share their bytes.
+    fn repeated_key_run(run: usize) -> MergeRun {
+        let mut keys = StringViewBuilder::new();
+        if run % 2 == 0 {
+            keys = keys.with_deduplicate_strings();
+        }
+        let rows = repeated_key_rows(run);
+        for (key, _) in &rows {
+            keys.append_value(key);
+        }
+        let tags = StringViewArray::from_iter_values(rows.iter().map(|(_, tag)| tag));
+        let columns = [
+            ("key", Arc::new(keys.finish()) as ArrayRef),
+            ("tag", Arc::new(tags) as ArrayRef),
+        ];
+        MergeRun::new(vec![RecordBatch::try_from_iter(columns).unwrap()], 0)
+    }
+
+    fn merge_overlapping_runs(runs: Vec<MergeRun>, order_by: Vec<OrderBy>) -> Vec<RecordBatch> {
+        let KWayMergePlan::Parallel(tasks) =
+            KWayMergePlan::try_new(order_by.into(), runs, 1, 4).unwrap()
+        else {
+            panic!("expected overlapping input")
+        };
+        let mut allocator = SlabAllocator::new(false);
+        tasks
+            .into_iter()
+            .find_map(|task| task.execute(&mut allocator).unwrap())
+            .unwrap()
+            .into_batches()
+            .into_iter()
+            .map(LocatedBatch::into_batch)
+            .collect()
+    }
+
+    #[test]
+    fn equal_long_keys_merge_in_run_order() {
+        init_test_free_pool(64);
+        use arrow_array::cast::AsArray;
+        let runs = (0..5).map(repeated_key_run).collect();
+        let mut expected: Vec<_> = (0..5).flat_map(repeated_key_rows).collect();
+        expected.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let batches = merge_overlapping_runs(runs, ascending());
+
+        let actual = batches.iter().flat_map(|batch| {
+            let keys = batch.column(0).as_string_view();
+            let tags = batch.column(1).as_string_view();
+            (0..batch.num_rows())
+                .map(move |row| (keys.value(row).to_owned(), tags.value(row).to_owned()))
+        });
+        assert_eq!(actual.collect::<Vec<_>>(), expected);
+    }
+
+    fn run_with_nullable_tiebreaker(values: Vec<Option<i64>>, tags: Vec<i64>) -> MergeRun {
+        let keys = StringViewArray::from(vec!["same long key in every row"; values.len()]);
+        let columns = [
+            ("key", Arc::new(keys) as ArrayRef),
+            ("secondary", Arc::new(Int64Array::from(values)) as ArrayRef),
+            ("tag", Arc::new(Int64Array::from(tags)) as ArrayRef),
+        ];
+        MergeRun::new(vec![RecordBatch::try_from_iter(columns).unwrap()], 0)
+    }
+
+    #[test]
+    fn repeated_keys_respect_nullable_secondary_values() {
+        init_test_free_pool(16);
+        let left =
+            run_with_nullable_tiebreaker(vec![None, None, Some(2), Some(2)], vec![0, 1, 5, 6]);
+        let right =
+            run_with_nullable_tiebreaker(vec![None, Some(1), Some(1), Some(2)], vec![2, 3, 4, 7]);
+        let order = vec![OrderBy::new(0, false, true), OrderBy::new(1, false, true)];
+
+        let batches = merge_overlapping_runs(vec![left, right], order);
+
+        assert_eq!(int_column(&batches, 2), (0..8).collect::<Vec<_>>());
     }
 
     #[test]
