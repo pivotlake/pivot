@@ -45,7 +45,10 @@ struct ReplayFactory {
 
 impl NullaryFactory<RecordBatch> for ReplayFactory {
     type Nullary = Replay;
-    fn build_nullary(self) -> BuiltNullary<Self::Nullary> {
+    fn build_nullary(
+        self,
+        _context: &dispatch::OperatorBuildContext,
+    ) -> BuiltNullary<Self::Nullary> {
         Built::new(Replay {
             batch: Some(self.batch),
         })

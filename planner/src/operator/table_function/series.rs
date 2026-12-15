@@ -243,7 +243,10 @@ struct SeriesSourceFactory {
 impl NullaryFactory<RecordBatch> for SeriesSourceFactory {
     type Nullary = SeriesSource;
 
-    fn build_nullary(self) -> BuiltNullary<SeriesSource> {
+    fn build_nullary(
+        self,
+        _context: &dispatch::OperatorBuildContext,
+    ) -> BuiltNullary<SeriesSource> {
         Built::new(SeriesSource {
             claimed: self.claimed,
             is_producer: None,

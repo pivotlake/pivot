@@ -1847,7 +1847,10 @@ struct NoRowsNullary {
 impl dispatch::NullaryFactory<RecordBatch> for NoRowsNullary {
     type Nullary = NoRowsNullary;
 
-    fn build_nullary(self) -> BuiltNullary<NoRowsNullary> {
+    fn build_nullary(
+        self,
+        _context: &dispatch::OperatorBuildContext,
+    ) -> BuiltNullary<NoRowsNullary> {
         Built::new(self)
     }
 }

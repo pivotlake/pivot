@@ -76,7 +76,10 @@ struct ExplainNullaryFactory {
 impl NullaryFactory<RecordBatch> for ExplainNullaryFactory {
     type Nullary = ExplainDispatchOperator;
 
-    fn build_nullary(self) -> BuiltNullary<Self::Nullary> {
+    fn build_nullary(
+        self,
+        _context: &dispatch::OperatorBuildContext,
+    ) -> BuiltNullary<Self::Nullary> {
         Built::new(ExplainDispatchOperator {
             emitted: self.emitted,
             plan_text: self.plan_text,

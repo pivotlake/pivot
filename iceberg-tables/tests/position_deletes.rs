@@ -2,8 +2,9 @@
 //! rows a delete file names are left out of the data file it names, a delete
 //! file whose manifest entry rules out every file the scan reads is not read
 //! at all, and one whose entry says it names a single data file is read by
-//! the scan of that file, not when the scan is selected. The tests show what
-//! is read with a delete file the store does not hold.
+//! the scan of that file, not when the scan is selected. A data file with a
+//! deletion vector loses the rows the vector names and no other. The tests
+//! show what is read with a delete file the store does not hold.
 
 mod support;
 
@@ -23,6 +24,7 @@ use object_storage::ObjectPath;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet_engine::{ScanSelection, table_input};
 use planner::expression::Expression;
+use roaring::RoaringTreemap;
 use support::{
     Fixture, append, choose_next_snapshot_id, commit_manifests, create_table, entry, selected,
     test_pool, v_equals,
@@ -101,6 +103,37 @@ fn write_position_deletes(
     builder
 }
 
+/// Write the Puffin file `name` as one blob, the deletion vector of the
+/// rows at `positions` of the data file `data_file`, and hand back its
+/// manifest entry.
+fn write_deletion_vector(
+    fixture: &Fixture,
+    name: &str,
+    data_file: &str,
+    positions: &[u64],
+) -> DataFile {
+    let positions: RoaringTreemap = positions.iter().copied().collect();
+    let mut vector = vec![0xD1, 0xD3, 0x39, 0x64];
+    positions.serialize_into(&mut vector).unwrap();
+    let mut blob = (vector.len() as u32).to_be_bytes().to_vec();
+    blob.extend(&vector);
+    blob.extend(crc32fast::hash(&vector).to_be_bytes());
+    let location = &fixture.location;
+    let key = location.resolve_table_path(&ObjectPath::new(name));
+    location.store().put(&key, &blob).unwrap();
+    DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path(build_uri(fixture, name))
+        .file_format(DataFileFormat::Puffin)
+        .file_size_in_bytes(blob.len() as u64)
+        .record_count(positions.len())
+        .referenced_data_file(Some(build_uri(fixture, data_file)))
+        .content_offset(Some(0))
+        .content_size_in_bytes(Some(blob.len() as i64))
+        .build()
+        .unwrap()
+}
+
 /// Record on the entry `builder` that every row of its file names a data
 /// file between `lowest` and `highest`.
 fn bound_file_paths(
@@ -134,6 +167,15 @@ fn reference_data_file(
 /// Commit, on top of `table`, a snapshot that adds the delete file
 /// `delete_file`, the way a writer other than Pivot deletes rows.
 async fn commit_delete_file(fixture: &Fixture, table: &Table, delete_file: DataFile) -> Arc<Table> {
+    commit_delete_files(fixture, table, vec![delete_file]).await
+}
+
+/// Commit, on top of `table`, a snapshot that adds `delete_files`.
+async fn commit_delete_files(
+    fixture: &Fixture,
+    table: &Table,
+    delete_files: Vec<DataFile>,
+) -> Arc<Table> {
     let metadata = table.metadata();
     let location = &fixture.location;
     let file_io = location.build_file_io();
@@ -147,9 +189,11 @@ async fn commit_delete_file(fixture: &Fixture, table: &Table, delete_file: DataF
         metadata.default_partition_spec().as_ref().clone(),
     )
     .build_v3_deletes();
-    writer
-        .add_file(delete_file, metadata.last_sequence_number() + 1)
-        .unwrap();
+    for delete_file in delete_files {
+        writer
+            .add_file(delete_file, metadata.last_sequence_number() + 1)
+            .unwrap();
+    }
     let delete_manifest = writer.write_manifest_file().await.unwrap();
     let carried = table.manifest_list().data_manifests().cloned();
     commit_manifests(fixture, table, carried.chain([delete_manifest]).collect()).await
@@ -287,4 +331,26 @@ async fn a_position_delete_file_whose_path_bounds_exclude_the_scanned_files_is_n
 
     assert_eq!(deleted, [("b.parquet".to_string(), vec![])]);
     assert!(selection_of_every_file.is_err());
+}
+
+#[tokio::test]
+async fn a_data_file_with_a_deletion_vector_loses_the_rows_the_vector_names_and_no_other() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletion_vector = write_deletion_vector(&fixture, "vectors.puffin", "a.parquet", &[0, 3]);
+    let mut of_one_file = build_absent_position_deletes(&fixture, "of-one-file.parquet");
+    let of_one_file = reference_data_file(&fixture, &mut of_one_file, "a.parquet");
+    let mut of_several_files = build_absent_position_deletes(&fixture, "of-several-files.parquet");
+    let of_several_files =
+        bound_file_paths(&fixture, &mut of_several_files, "a.parquet", "aa.parquet");
+
+    let delete_files = vec![deletion_vector, of_one_file, of_several_files];
+    let table = commit_delete_files(&fixture, &table, delete_files).await;
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![0, 3]),
+            ("b.parquet".to_string(), vec![])
+        ]
+    );
 }

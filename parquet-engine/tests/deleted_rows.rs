@@ -11,11 +11,12 @@ use arrow_schema::{DataType, Field, Schema};
 use dispatch::{DataFlowDispatcher, Dispatch, Projection};
 use object_storage::{DataFile, FileRef, FileSlice, ObjectPath};
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeleteSource, DeletedRowDelivery, FileDeletes, FileRowGroups, ParquetTable, RowGroupFilter,
-    ScanOrder, TableColumns, table_input, table_input_with_filter,
-    table_input_with_filter_and_eq_predicates,
+    DeletedPositionsBlob, DeletedPositionsFile, DeletedRowDelivery, FileDeletes, FileRowGroups,
+    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, UnreadDeletes, table_input,
+    table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -36,14 +37,17 @@ fn test_dispatcher() -> &'static DataFlowDispatcher {
 fn four_worker_dispatcher() -> &'static DataFlowDispatcher {
     static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
     DISPATCH
-        .get_or_init(|| Dispatch::spin_up(4, 64, None))
+        .get_or_init(|| Dispatch::spin_up(4, 128, None))
         .dispatcher()
 }
 
-/// Write `batches` to `path` as one Parquet file, a row group per batch.
+/// Write `batches` to `path` as one Parquet file, a row group per batch. Its
+/// pages are compressed, as the decompressed cache holds none that were
+/// stored as they are.
 fn write_parquet_file(path: &Path, batches: &[RecordBatch]) {
     let properties = WriterProperties::builder()
         .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_compression(Compression::SNAPPY)
         .build();
     let mut writer = ArrowWriter::try_new(
         File::create(path).unwrap(),
@@ -107,10 +111,10 @@ fn write_data_file(dir: &TempDir, name: &str, row_groups: &[Vec<i64>]) -> FileRo
     }
 }
 
-/// The object at `path`, of `size` bytes, as a source of deleted positions
+/// The object at `path`, of `size` bytes, as a blob of deleted positions
 /// stored as little-endian 64-bit integers.
-fn blob_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
-    DeleteSource::Blob {
+fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
+    DeletedPositionsBlob {
         slice: FileSlice {
             file: DataFile::local(path, size),
             range: dispatch::io::FileRange::new(0, size as usize),
@@ -127,8 +131,8 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
 }
 
 /// Write `positions` as the object `name` under `dir`, and hand back the
-/// source that reads them.
-fn write_blob_of_positions(dir: &TempDir, name: &str, positions: &[u64]) -> DeleteSource {
+/// blob that reads them.
+fn write_blob_of_positions(dir: &TempDir, name: &str, positions: &[u64]) -> DeletedPositionsBlob {
     let path = dir.path().join(name);
     let bytes: Vec<u8> = positions
         .iter()
@@ -138,17 +142,17 @@ fn write_blob_of_positions(dir: &TempDir, name: &str, positions: &[u64]) -> Dele
     blob_of_positions_at(path, bytes.len() as u64)
 }
 
-/// A source of deleted positions whose object is not in the store: a scan
+/// A blob of deleted positions whose object is not in the store: a scan
 /// that reads it fails.
-fn missing_blob_of_positions(dir: &TempDir) -> DeleteSource {
+fn missing_blob_of_positions(dir: &TempDir) -> DeletedPositionsBlob {
     blob_of_positions_at(dir.path().join("missing.bin"), 8)
 }
 
-/// The object at `path`, of `size` bytes, as a source of deleted positions
-/// stored as a Parquet file of a `file_path` and a `pos` column: the position
-/// of every row counts, whichever data file the row names.
-fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
-    DeleteSource::ParquetFile {
+/// The object at `path`, of `size` bytes, as deleted positions stored as a
+/// Parquet file of a `file_path` and a `pos` column: the position of every
+/// row counts, whichever data file the row names.
+fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsFile {
+    DeletedPositionsFile {
         file: DataFile::local(path, size),
         columns: TableColumns::by_name(vec![
             Column {
@@ -173,13 +177,13 @@ fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeleteSource {
 
 /// Write the Parquet file `name` under `dir`, a row group per entry of
 /// `row_groups` with a row per position of it naming the data file
-/// `data_file`, and hand back the source that reads it.
+/// `data_file`, and hand back the file as a scan reads it.
 fn write_parquet_file_of_positions(
     dir: &TempDir,
     name: &str,
     data_file: &str,
     row_groups: &[&[i64]],
-) -> DeleteSource {
+) -> DeletedPositionsFile {
     let path = dir.path().join(name);
     let schema = Arc::new(Schema::new(vec![
         Field::new("file_path", DataType::Utf8, false),
@@ -213,10 +217,21 @@ fn table_of(files: Vec<(FileRowGroups, Option<FileDeletes>)>) -> Arc<ParquetTabl
     Arc::new(ParquetTable::new(row_groups))
 }
 
-/// The deletes of a file whose deleted positions are all in `unread`,
-/// sources a scan is left to read.
-fn unread_deletes(unread: Vec<DeleteSource>) -> Option<FileDeletes> {
-    Some(FileDeletes::new(None, unread, None))
+/// The deletes of a file whose deleted positions are all in `blob`, which a
+/// scan is left to read.
+fn deletes_in_a_blob(blob: DeletedPositionsBlob) -> Option<FileDeletes> {
+    Some(FileDeletes::new(
+        None,
+        Some(UnreadDeletes::Blob(blob)),
+        None,
+    ))
+}
+
+/// The deletes of a file whose deleted positions are all in `files`, Parquet
+/// files a scan is left to read.
+fn deletes_in_parquet_files(files: Vec<DeletedPositionsFile>) -> Option<FileDeletes> {
+    let unread = UnreadDeletes::ParquetFiles(files);
+    Some(FileDeletes::new(None, Some(unread), None))
 }
 
 /// The row positions a scan asked for them appended to `batches`, ascending.
@@ -332,7 +347,7 @@ fn a_scan_reads_the_deleted_positions_planning_left_unread() {
             let first = file * 100;
             let data = write_data_file(&dir, &name, &[vec![first, first + 1], vec![first + 2]]);
             let blob = write_blob_of_positions(&dir, &format!("deleted-{file}.bin"), &[1, 2]);
-            (data, unread_deletes(vec![blob]))
+            (data, deletes_in_a_blob(blob))
         })
         .collect();
     let table = table_of(files);
@@ -346,14 +361,32 @@ fn a_scan_reads_the_deleted_positions_planning_left_unread() {
 }
 
 #[test]
-fn a_file_loses_the_rows_each_of_its_sources_of_deleted_positions_names() {
+fn a_file_loses_the_rows_read_at_planning_and_those_its_blob_names() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13, 14]]);
-    let blob = write_blob_of_positions(&dir, "deleted.bin", &[0]);
-    let position_file =
-        write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[2, 4]]);
+    let blob = write_blob_of_positions(&dir, "deleted.bin", &[0, 2]);
     let read_at_planning: RoaringTreemap = [3].into_iter().collect();
-    let deletes = FileDeletes::new(Some(read_at_planning), vec![blob, position_file], None);
+    let unread = UnreadDeletes::Blob(blob);
+    let deletes = FileDeletes::new(Some(read_at_planning), Some(unread), None);
+    let table = table_of(vec![(data, Some(deletes))]);
+
+    let batches = table_input(test_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_values(&batches), vec![11, 14]);
+}
+
+#[test]
+fn a_file_loses_the_rows_each_of_its_parquet_files_of_positions_names() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13, 14]]);
+    let first = write_parquet_file_of_positions(&dir, "first.parquet", "data.parquet", &[&[0]]);
+    let second =
+        write_parquet_file_of_positions(&dir, "second.parquet", "data.parquet", &[&[2, 4]]);
+    let read_at_planning: RoaringTreemap = [3].into_iter().collect();
+    let unread = UnreadDeletes::ParquetFiles(vec![first, second]);
+    let deletes = FileDeletes::new(Some(read_at_planning), Some(unread), None);
     let table = table_of(vec![(data, Some(deletes))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::all(1), false)
@@ -361,6 +394,114 @@ fn a_file_loses_the_rows_each_of_its_sources_of_deleted_positions_names() {
         .unwrap();
 
     assert_eq!(sorted_values(&batches), vec![11]);
+}
+
+#[test]
+fn a_parquet_file_of_positions_with_no_row_deletes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![10, 11]]);
+    let no_positions =
+        write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[]]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![no_positions]))]);
+
+    let batches = table_input(test_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_values(&batches), vec![10, 11]);
+}
+
+/// A table of twelve files of two rows each, `file * 10` and `file * 10 + 1`:
+/// the first four with the second row deleted in a blob, the next four with
+/// the first row deleted in a Parquet file of positions, the last four with
+/// nothing deleted.
+fn write_files_with_positions_stored_both_ways(dir: &TempDir) -> Arc<ParquetTable> {
+    let files = (0..12)
+        .map(|file| {
+            let name = format!("data-{file}.parquet");
+            let data = write_data_file(dir, &name, &[vec![file * 10, file * 10 + 1]]);
+            let deletes = match file {
+                0..4 => {
+                    let blob = write_blob_of_positions(dir, &format!("deleted-{file}.bin"), &[1]);
+                    deletes_in_a_blob(blob)
+                }
+                4..8 => {
+                    let positions = format!("deleted-{file}.parquet");
+                    let positions =
+                        write_parquet_file_of_positions(dir, &positions, &name, &[&[0]]);
+                    deletes_in_parquet_files(vec![positions])
+                }
+                _ => None,
+            };
+            (data, deletes)
+        })
+        .collect();
+    table_of(files)
+}
+
+/// The values a scan of the table of
+/// [`write_files_with_positions_stored_both_ways`] returns.
+fn list_values_left_by_positions_stored_both_ways() -> Vec<i64> {
+    let mut values: Vec<i64> = (0..12)
+        .flat_map(|file| match file {
+            0..4 => vec![file * 10],
+            4..8 => vec![file * 10 + 1],
+            _ => vec![file * 10, file * 10 + 1],
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn a_scan_of_files_with_positions_stored_both_ways_returns_the_rows_left_live() {
+    let dir = TempDir::new().unwrap();
+    let table = write_files_with_positions_stored_both_ways(&dir);
+
+    let batches = table_input(four_worker_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(
+        sorted_values(&batches),
+        list_values_left_by_positions_stored_both_ways()
+    );
+}
+
+#[test]
+fn a_scan_reads_the_deleted_positions_again_once_the_row_groups_are_in_memory() {
+    let dir = TempDir::new().unwrap();
+    let table = write_files_with_positions_stored_both_ways(&dir);
+    table_input(four_worker_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    let batches = table_input(four_worker_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(
+        sorted_values(&batches),
+        list_values_left_by_positions_stored_both_ways()
+    );
+}
+
+#[test]
+fn a_scan_of_no_column_counts_the_rows_left_by_positions_stored_both_ways() {
+    let dir = TempDir::new().unwrap();
+    let table = write_files_with_positions_stored_both_ways(&dir);
+
+    let batches = table_input(
+        four_worker_dispatcher(),
+        &table,
+        Projection::columns([]),
+        false,
+    )
+    .collect()
+    .unwrap();
+
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, list_values_left_by_positions_stored_both_ways().len());
 }
 
 #[test]
@@ -373,7 +514,7 @@ fn a_file_loses_the_rows_every_row_group_of_a_parquet_file_of_positions_names() 
         "data.parquet",
         &[&[0], &[2, 4], &[3]],
     );
-    let table = table_of(vec![(data, unread_deletes(vec![position_file]))]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![position_file]))]);
 
     let batches = table_input(four_worker_dispatcher(), &table, Projection::all(1), false)
         .collect()
@@ -388,7 +529,7 @@ fn the_deleted_positions_of_a_file_whose_row_groups_are_all_pruned_are_never_rea
     let kept = write_data_file(&dir, "kept.parquet", &[vec![1, 2]]);
     let pruned = write_data_file(&dir, "pruned.parquet", &[vec![3], vec![4]]);
     let missing = missing_blob_of_positions(&dir);
-    let table = table_of(vec![(kept, None), (pruned, unread_deletes(vec![missing]))]);
+    let table = table_of(vec![(kept, None), (pruned, deletes_in_a_blob(missing))]);
     let prune_files_with_deletes: RowGroupFilter =
         Arc::new(|row_group| row_group.deletes.is_none());
 
@@ -410,7 +551,7 @@ fn a_scan_fails_on_deleted_positions_it_cannot_read() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2]]);
     let missing = missing_blob_of_positions(&dir);
-    let table = table_of(vec![(data, unread_deletes(vec![missing]))]);
+    let table = table_of(vec![(data, deletes_in_a_blob(missing))]);
 
     let error = table_input(test_dispatcher(), &table, Projection::all(1), false)
         .collect()
@@ -428,7 +569,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
             let first = file * 100;
             let data = write_data_file(&dir, &name, &[vec![first, first + 1], vec![first + 2]]);
             let blob = write_blob_of_positions(&dir, &format!("deleted-{file}.bin"), &[0]);
-            (data, unread_deletes(vec![blob]))
+            (data, deletes_in_a_blob(blob))
         })
         .collect();
     let table = table_of(files);
@@ -471,7 +612,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
                 &name,
                 &[&[0], &[2]],
             );
-            (data, unread_deletes(vec![position_file]))
+            (data, deletes_in_parquet_files(vec![position_file]))
         })
         .collect();
     let table = table_of(files);
@@ -507,7 +648,7 @@ fn a_scan_fails_on_a_parquet_file_of_positions_it_cannot_decode() {
     let path = dir.path().join("garbled.parquet");
     std::fs::write(&path, b"no parquet file").unwrap();
     let garbled = parquet_file_of_positions_at(path, 15);
-    let table = table_of(vec![(data, unread_deletes(vec![garbled]))]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![garbled]))]);
 
     let error = table_input(test_dispatcher(), &table, Projection::all(1), false)
         .collect()
@@ -522,7 +663,7 @@ fn a_scan_of_no_column_counts_the_rows_a_parquet_file_of_positions_leaves() {
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let position_file =
         write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[0, 2], &[3]]);
-    let table = table_of(vec![(data, unread_deletes(vec![position_file]))]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![position_file]))]);
 
     let batches = table_input(
         four_worker_dispatcher(),
@@ -543,7 +684,7 @@ fn a_scan_of_no_column_asked_for_row_positions_decodes_a_parquet_file_of_positio
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let position_file =
         write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[0, 2], &[3]]);
-    let table = table_of(vec![(data, unread_deletes(vec![position_file]))]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![position_file]))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::columns([]), true)
         .collect()
@@ -557,7 +698,7 @@ fn a_scan_of_no_column_counts_a_files_live_rows_without_reading_its_deleted_posi
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let missing = missing_blob_of_positions(&dir);
-    let counted_deletes = FileDeletes::new(None, vec![missing], Some(4));
+    let counted_deletes = FileDeletes::new(None, Some(UnreadDeletes::Blob(missing)), Some(4));
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::columns([]), false)
@@ -573,7 +714,7 @@ fn a_scan_of_no_column_asked_for_row_positions_reads_the_deleted_positions() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let blob = write_blob_of_positions(&dir, "deleted.bin", &[0, 2, 3]);
-    let counted_deletes = FileDeletes::new(None, vec![blob], Some(3));
+    let counted_deletes = FileDeletes::new(None, Some(UnreadDeletes::Blob(blob)), Some(3));
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::columns([]), true)

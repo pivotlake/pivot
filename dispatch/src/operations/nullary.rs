@@ -5,7 +5,7 @@
 //! worker event loop through [`Operator`].
 
 use super::{FinishStatus, Operator};
-use crate::api::{BuildContext, OperatorFactory, OperatorGraphBuilder};
+use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory, OperatorGraphBuilder};
 use crate::data_flow::WorkStatus;
 use crate::io::{FsWriteRequest, HttpUploadRequest, OperatorIO, ReadResponse};
 use crate::memory::Spiller;
@@ -32,14 +32,37 @@ pub trait NullaryFactory<O>: Send + 'static {
     type Nullary: Nullary<O>;
 
     /// Build the source, as [`Built::new`] or, when it keeps ring slots
-    /// outside the caches, [`Built::with_evictor`].
-    fn build_nullary(self) -> BuiltNullary<Self::Nullary>;
+    /// outside the caches, [`Built::with_evictor`]. `context` says which
+    /// operator of which dataflow the source is, and hands out the sender of
+    /// that operator's custom stats; most sources ignore it.
+    fn build_nullary(self, context: &OperatorBuildContext) -> BuiltNullary<Self::Nullary>;
 }
 
 /// A source-like transform that receives no input and may emit items of type `O`.
 pub trait Nullary<O> {
     /// Run one unit of work, possibly sending output.
     fn run(&mut self, sender: &mut dyn Sender<O>, io: &mut OperatorIO) -> Result<WorkStatus>;
+
+    /// Whether this source issues reads when the worker saturates the
+    /// available IO (see [`saturate_available_io`](Self::saturate_available_io)).
+    /// Fixed for the source's lifetime: the dataflow asks once, when it is
+    /// built, and from then on asks only the operators that said yes.
+    fn saturates_available_io(&self) -> bool {
+        false
+    }
+
+    /// Issue one more read. The worker calls this ahead of its CPU work,
+    /// while it has asked for less than its read-ahead budgets (see
+    /// [`crate::io::ReadAheadBudget`]), so the source's reads are on their
+    /// way before the worker needs them. Returns [`WorkStatus::Ran`] if it
+    /// issued something, and is then asked again.
+    fn saturate_available_io(
+        &mut self,
+        _sender: &mut dyn Sender<O>,
+        _io: &mut OperatorIO,
+    ) -> Result<WorkStatus> {
+        Ok(WorkStatus::Pending)
+    }
 
     /// Handle a completed logical read. Dispatch has already resolved cache
     /// hits and committed any physical reads.
@@ -136,6 +159,14 @@ impl<O, N: Nullary<O>> Operator for NullaryOperator<O, N> {
         Ok(self.nullary.spill(spiller, count)?)
     }
 
+    fn saturates_available_io(&self) -> bool {
+        self.nullary.saturates_available_io()
+    }
+
+    fn saturate_available_io(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
+        Ok(self.nullary.saturate_available_io(&mut *self.sender, io)?)
+    }
+
     fn try_finish(&mut self) -> super::Result<FinishStatus> {
         // A source has no outputter to drain: it's either done or still
         // producing (driven by `run_cpu_work`, which sets `did_work`), so it
@@ -178,7 +209,7 @@ impl<O: 'static, NF: NullaryFactory<O>> OperatorFactory<O> for NullaryOperatorFa
         let Built {
             inner: nullary,
             evictor,
-        } = self.nullary_factory.build_nullary();
+        } = self.nullary_factory.build_nullary(&operator_context);
         OperatorGraphBuilder::root(
             operator_context.operator_idx,
             Box::new(NullaryOperator::new(nullary, sender)),
@@ -195,7 +226,7 @@ pub struct NoOpNullaryFactory;
 impl<O: 'static> NullaryFactory<O> for NoOpNullaryFactory {
     type Nullary = NoOpNullary;
 
-    fn build_nullary(self) -> BuiltNullary<NoOpNullary> {
+    fn build_nullary(self, _context: &OperatorBuildContext) -> BuiltNullary<NoOpNullary> {
         Built::new(NoOpNullary)
     }
 }
@@ -242,7 +273,7 @@ where
 {
     type Nullary = OneShotNullary<O, F>;
 
-    fn build_nullary(self) -> BuiltNullary<Self::Nullary> {
+    fn build_nullary(self, _context: &OperatorBuildContext) -> BuiltNullary<Self::Nullary> {
         Built::new(OneShotNullary {
             func: Some(self.func),
             _phantom: PhantomData,

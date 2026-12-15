@@ -61,7 +61,10 @@ impl DummyScanNullaryFactory {
 impl NullaryFactory<RecordBatch> for DummyScanNullaryFactory {
     type Nullary = DummyScanDispatchOperator;
 
-    fn build_nullary(self) -> BuiltNullary<Self::Nullary> {
+    fn build_nullary(
+        self,
+        _context: &dispatch::OperatorBuildContext,
+    ) -> BuiltNullary<Self::Nullary> {
         Built::new(DummyScanDispatchOperator {
             emitted: self.emitted,
         })

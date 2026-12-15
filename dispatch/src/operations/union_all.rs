@@ -11,9 +11,12 @@
 //! stages may take the first batch's schema as the schema of all (a sort's
 //! merge does), so the stage restamps every batch with one uniform schema.
 
-use crate::api::{BuildContext, OperatorFactory, OperatorGraphBuilder};
-use crate::operations::channels::{ChannelFactory, Sender, StealableChannelFactory};
-use crate::operations::unary::{self, Unary, UnaryOperator};
+use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory, OperatorGraphBuilder};
+use crate::operations::Built;
+use crate::operations::channels::{Sender, StealableChannelFactory};
+use crate::operations::unary::{
+    self, BuiltUnary, ConvergingUnaryOperatorFactory, Unary, UnaryFactory,
+};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
@@ -115,36 +118,34 @@ pub struct UnionAllFactory {
     pub plan_node_id: Option<crate::Identifier>,
 }
 
+/// Builds the stage the inputs of a UNION ALL converge on.
+struct UnionAllStageFactory {
+    nullable: Arc<Vec<bool>>,
+}
+
+impl UnaryFactory<RecordBatch, RecordBatch> for UnionAllStageFactory {
+    type Unary = UnionAll;
+
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<UnionAll> {
+        Built::new(UnionAll::new(self.nullable))
+    }
+}
+
 impl OperatorFactory<RecordBatch> for UnionAllFactory {
-    /// Build the converging stage over the first input's chain, then every
-    /// other input as a side graph feeding that same stage.
     fn build(
         self: Box<Self>,
         sender: Box<dyn Sender<RecordBatch>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
-        let (tx, rx) = self.channel_factory.build();
-        let mut inputs = self.inputs.into_iter();
-        let first = inputs.next().expect("a UNION ALL has at least one input");
-        let first_chain = first.build(Box::new(tx.clone()), context);
-        let operator_idx = context
-            .create_next_operator_context(self.plan_node_id)
-            .operator_idx;
-        let sender = context.count_rows_sent(operator_idx, sender);
-        let mut graph = first_chain.with(
-            operator_idx,
-            Box::new(UnaryOperator::new(
-                UnionAll::new(self.nullable),
-                rx,
-                sender,
-                self.siblings_left,
-            )),
-            None,
-        );
-        for input in inputs {
-            let side = input.build(Box::new(tx.clone()), context);
-            graph = graph.with_input_side_graph(side);
-        }
-        graph
+        Box::new(ConvergingUnaryOperatorFactory::new(
+            self.inputs,
+            UnionAllStageFactory {
+                nullable: self.nullable,
+            },
+            self.channel_factory,
+            self.siblings_left,
+            self.plan_node_id,
+        ))
+        .build(sender, context)
     }
 }

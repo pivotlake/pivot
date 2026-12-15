@@ -22,15 +22,15 @@
 //! without them when the table's metadata says how many there are and
 //! nothing asks which rows they are: the file's rows less that many are
 //! emitted (see [`count_live_rows_per_row_group`]). Otherwise the positions
-//! are read first ([`awaits_deleted_positions`] tells which it is): the row
-//! groups go through the scan's fetcher, which reads them, followed by the
-//! stages that decode a Parquet file of deleted positions. Those stages work
-//! on pages, and the fetcher read none of a row group of the table, so a
-//! [`FetchedRowGroupRouter`] takes each such row group past them to the
-//! [`LiveRowEmitter`] that ends the chain, which emits its live rows.
+//! are read first ([`awaits_deleted_positions`] tells which it is), by the
+//! stages that read them for any scan (see
+//! [`crate::reading::deleted_positions`]). They hand each such file's row
+//! groups to the [`LiveRowEmitter`] that ends the chain, which emits their
+//! live rows, and those of the row groups of the files with nothing to read.
 
 use dispatch::{
-    Built, BuiltNullary, BuiltUnary, OperatorBuildContext, OperatorIO, Unary, UnaryFactory,
+    Built, BuiltNullary, BuiltUnary, OperatorBuildContext, OperatorIO, Receiver,
+    RootChannelFactory, Unary, UnaryFactory,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,12 +44,11 @@ use dispatch::{
 };
 
 use crate::RowGroupFilter;
-use crate::reading::fetching::plain_scan_order;
+use crate::reading::fetching::{RowGroupInjector, RowGroupInjectorFactory, plain_scan_order};
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
 use crate::types::deletes::FileDeletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
-use crate::types::requests::RowGroupBuffer;
 use crate::types::table::ParquetTable;
 
 /// How many rows each row group of `table` emits, by its index, when that is
@@ -186,7 +185,7 @@ struct EmptyProjectionScanFactory {
 
 impl NullaryFactory<RecordBatch> for EmptyProjectionScanFactory {
     type Nullary = EmptyProjectionScan;
-    fn build_nullary(self) -> BuiltNullary<EmptyProjectionScan> {
+    fn build_nullary(self, _context: &OperatorBuildContext) -> BuiltNullary<EmptyProjectionScan> {
         Built::new(EmptyProjectionScan {
             row_groups: self.row_groups,
             filter: self.filter,
@@ -282,114 +281,89 @@ impl Nullary<RecordBatch> for EmptyProjectionScan {
     }
 }
 
-/// Builds each worker's [`FetchedRowGroupRouter`].
-pub(crate) struct FetchedRowGroupRouterFactory {
-    /// The queue the worker's [`LiveRowEmitter`] takes from.
-    pub(crate) row_groups_to_emit: Arc<Injector<QueryRowGroupMetadata>>,
-}
-
-impl UnaryFactory<RowGroupBuffer, RowGroupBuffer> for FetchedRowGroupRouterFactory {
-    type Unary = FetchedRowGroupRouter;
-
-    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        Built::new(FetchedRowGroupRouter {
-            row_groups_to_emit: self.row_groups_to_emit,
-        })
-    }
-}
-
-/// Splits what a fetcher hands on in a scan of no data column. A row group of
-/// a Parquet file of deleted positions goes on to the stages that decode it.
-/// A row group of the table, of which the fetcher read nothing and which it
-/// handed on once the positions deleted from its file were held, has no page
-/// for those stages: it goes to the worker's [`LiveRowEmitter`], past them.
-pub(crate) struct FetchedRowGroupRouter {
-    row_groups_to_emit: Arc<Injector<QueryRowGroupMetadata>>,
-}
-
-impl Unary<RowGroupBuffer, RowGroupBuffer> for FetchedRowGroupRouter {
-    fn consume(
-        &mut self,
-        fetched: RowGroupBuffer,
-        sender: &mut dyn Sender<RowGroupBuffer>,
-        _io: &mut OperatorIO,
-    ) -> dispatch::UnaryResult<()> {
-        if fetched.metadata.delete_file().is_some() {
-            sender.send(fetched)?;
-        } else {
-            self.row_groups_to_emit.push(fetched.metadata);
-        }
-        Ok(())
-    }
-}
-
 /// Builds each worker's [`LiveRowEmitter`].
 pub(crate) struct LiveRowEmitterFactory {
-    /// The queue the worker's [`FetchedRowGroupRouter`] fills.
-    pub(crate) row_groups_to_emit: Arc<Injector<QueryRowGroupMetadata>>,
+    /// The factories of the receivers of the row groups of the files with no
+    /// deleted position to read: those expected to be in memory and those
+    /// expected to need a read, neither of which this scan reads a page of.
+    pub(crate) row_groups_awaiting_nothing: [RowGroupInjectorFactory; 2],
     pub(crate) add_row_group_metadata: bool,
 }
 
-impl UnaryFactory<RecordBatch, RecordBatch> for LiveRowEmitterFactory {
+impl UnaryFactory<QueryRowGroupMetadata, RecordBatch> for LiveRowEmitterFactory {
     type Unary = LiveRowEmitter;
 
-    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+    /// Runs on the worker thread, where the receivers snapshot which node's
+    /// queue is local to the worker.
+    fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(LiveRowEmitter {
-            row_groups_to_emit: self.row_groups_to_emit,
+            row_groups_awaiting_nothing: self
+                .row_groups_awaiting_nothing
+                .map(|factory| RootChannelFactory::build(factory, context)),
             add_row_group_metadata: self.add_row_group_metadata,
         })
     }
 }
 
-/// Ends the chain of a scan of no data column that goes through the fetcher:
-/// emits the live rows of each row group its worker's
-/// [`FetchedRowGroupRouter`] hands it. The decode before it emits nothing:
-/// it decodes only files of deleted positions, whose batches are collected.
-///
-/// The router is upstream on the same worker, so it has handed over its last
-/// row group by the time this is asked to finish.
+/// Ends the chain of a scan of no data column that has deleted positions to
+/// read: emits the live rows of each row group. Those of a file whose
+/// positions were read arrive on the input channel, holding them, and the
+/// others are claimed from the receivers the emitter holds.
 pub(crate) struct LiveRowEmitter {
-    row_groups_to_emit: Arc<Injector<QueryRowGroupMetadata>>,
+    row_groups_awaiting_nothing: [RowGroupInjector; 2],
     add_row_group_metadata: bool,
 }
 
-impl Unary<RecordBatch, RecordBatch> for LiveRowEmitter {
+impl LiveRowEmitter {
+    fn emit(
+        &self,
+        row_group: &QueryRowGroupMetadata,
+        sender: &mut dyn Sender<RecordBatch>,
+    ) -> dispatch::UnaryResult<()> {
+        emit_live_rows(
+            row_group,
+            row_group.live_rows() as usize,
+            self.add_row_group_metadata,
+            |batch| sender.send(batch),
+        )?;
+        Ok(())
+    }
+}
+
+impl Unary<QueryRowGroupMetadata, RecordBatch> for LiveRowEmitter {
     fn consume(
         &mut self,
-        _batch: RecordBatch,
-        _sender: &mut dyn Sender<RecordBatch>,
+        row_group: QueryRowGroupMetadata,
+        sender: &mut dyn Sender<RecordBatch>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        unreachable!("a scan of no data column decodes no batch of the table")
+        self.emit(&row_group, sender)
     }
 
+    /// The worker's CPU turn with no row group on the input channel: claim
+    /// one of a file with nothing to read, this node's first.
     fn run(
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
-        let row_group = loop {
-            match self.row_groups_to_emit.steal() {
-                Steal::Success(row_group) => break row_group,
-                Steal::Empty => return Ok(WorkStatus::Pending),
-                Steal::Retry => {}
-            }
+        let claimed = self
+            .row_groups_awaiting_nothing
+            .iter()
+            .find_map(|receiver| receiver.try_recv().or_else(|| receiver.steal()));
+        let Some(row_group) = claimed else {
+            return Ok(WorkStatus::Pending);
         };
-        emit_live_rows(
-            &row_group,
-            row_group.live_rows() as usize,
-            self.add_row_group_metadata,
-            |batch| sender.send(batch),
-        )?;
+        self.emit(&row_group, sender)?;
         Ok(WorkStatus::Ran)
     }
 
+    /// A row group still to be claimed keeps every worker's emitter from
+    /// finishing: any of them may be the one to claim it.
     fn has_pending_work(&self) -> bool {
-        !self.row_groups_to_emit.is_empty()
-    }
-
-    fn finish(&mut self, _sender: &mut dyn Sender<RecordBatch>) -> dispatch::UnaryResult<bool> {
-        Ok(self.row_groups_to_emit.is_empty())
+        self.row_groups_awaiting_nothing
+            .iter()
+            .any(|receiver| !receiver.is_empty())
     }
 }
 

@@ -7,14 +7,13 @@
 //! column chunks from disk via io-uring, with cache lookups to avoid redundant
 //! reads.
 //!
-//! - [`create_scan_source`] / `RowGroupInjector` / `ReadInjector` — the root
-//!   data source that enqueues every row group in a
-//!   [`ParquetTable`](crate::ParquetTable) into work-stealing
-//!   [`Injector`](crossbeam_deque::Injector)s so workers can pull row groups
-//!   on demand: one set for the row groups expected to be in memory, one for
-//!   those expected to need a read. The row groups of a file whose deleted
-//!   positions are still to be read are enqueued once a fetcher has read
-//!   them and they are all decoded.
+//! - [`create_scan_source`] / `RowGroupInjector` — the root data source that
+//!   enqueues every row group in a [`ParquetTable`](crate::ParquetTable)
+//!   into work-stealing [`Injector`](crossbeam_deque::Injector)s so workers
+//!   can pull row groups on demand: one set for the row groups expected to be
+//!   in memory, one for those expected to need a read. The row groups of a
+//!   file whose deleted positions are still to be read wait as one
+//!   [`FileAwaitingDeletes`], for a [`FileInjector`] to claim.
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or
@@ -27,46 +26,48 @@
 /// the medium its table is read from (see
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
-/// the receiver of what is expected to need a read (a table scan's
-/// [`table_source::ReadInjectorFactory`], or a [`RowGroupReadsFactory`] over the queue a
-/// late materialization's materializer sends row groups to), the queue every
-/// worker's fetcher pushes the uncached row groups to and takes them from,
-/// and a table scan's files whose deleted positions are still to be read.
-pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
+/// the receiver the row groups expected to need a read wait in (a table
+/// scan's [`RowGroupInjectorFactory`] over them, or the queue a late
+/// materialization's materializer sends them to), the factory of the
+/// receiver of the row groups expected to be in memory when the fetcher's
+/// input channel does not carry them (see [`fetcher`]), and the queue every
+/// worker's fetcher pushes the uncached row groups to and takes them from.
+pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     projection: std::sync::Arc<crate::types::projection::Projection>,
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
-    reads_receiver_factory: ReadsReceiverFactory,
+    io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
+    in_memory_row_groups_receiver_factory: Option<RowGroupInjectorFactory>,
     uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
-    files_awaiting_deletes: Option<FilesAwaitingDeletes>,
 }
 
-impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
+impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     pub fn new(
         projection: std::sync::Arc<crate::types::projection::Projection>,
         read_medium: dispatch::io::ReadMedium,
         reads_ahead_of_cpu_work: bool,
-        reads_receiver_factory: ReadsReceiverFactory,
+        io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
+        in_memory_row_groups_receiver_factory: Option<RowGroupInjectorFactory>,
         uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
-        files_awaiting_deletes: Option<FilesAwaitingDeletes>,
     ) -> Self {
         Self {
             projection,
             read_medium,
             reads_ahead_of_cpu_work,
-            reads_receiver_factory,
+            io_row_groups_receiver_factory,
+            in_memory_row_groups_receiver_factory,
             uncached_row_groups_channel,
-            files_awaiting_deletes,
         }
     }
 }
 
-impl<ReadsReceiverFactory> dispatch::UnaryFactory<QueryRowGroupMetadata, crate::RowGroupBuffer>
-    for RowGroupFetcherFactory<ReadsReceiverFactory>
+impl<IoRowGroupsReceiverFactory>
+    dispatch::UnaryFactory<QueryRowGroupMetadata, crate::RowGroupBuffer>
+    for RowGroupFetcherFactory<IoRowGroupsReceiverFactory>
 where
-    ReadsReceiverFactory: dispatch::RootChannelFactory<NextRead> + 'static,
+    IoRowGroupsReceiverFactory: dispatch::RootChannelFactory<QueryRowGroupMetadata> + 'static,
 {
-    type Unary = RowGroupFetcher<ReadsReceiverFactory::Receiver>;
+    type Unary = RowGroupFetcher<IoRowGroupsReceiverFactory::Receiver>;
 
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker.
@@ -79,10 +80,11 @@ where
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
-            dispatch::RootChannelFactory::build(self.reads_receiver_factory, context),
+            dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory, context),
+            self.in_memory_row_groups_receiver_factory
+                .map(|factory| dispatch::RootChannelFactory::build(factory, context)),
             uncached_row_groups_sender,
             uncached_row_groups_receiver,
-            self.files_awaiting_deletes,
             context.create_custom_stat_sender(),
         ))
     }
@@ -96,6 +98,6 @@ use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub(crate) use table_source::plain_scan_order;
 pub use table_source::{
-    FilesAwaitingDeletes, NextRead, RowGroupInjectorFactory, RowGroupReadsFactory,
-    create_scan_source,
+    FileAwaitingDeletes, FileInjector, FileInjectorFactory, RowGroupInjector,
+    RowGroupInjectorFactory, ScanSource, create_scan_source,
 };
