@@ -81,7 +81,18 @@ impl<Key: SortKey> KeyedRow<Key> {
             // number of comparisons is what counts, and merging the
             // stretches makes the fewest.
             match sorted_run_lengths {
-                Some(run_lengths) => Self::merge_adjacent_runs(scratch, run_lengths, compare),
+                Some(run_lengths) => {
+                    let repeats_key = |row_before: &Self, row: &Self| {
+                        row_before.chunk == row.chunk
+                            && row_before.key == row.key
+                            && ordering.rows_hold_the_same_bits(
+                                row.chunk as usize,
+                                row_before.row as usize,
+                                row.row as usize,
+                            )
+                    };
+                    Self::merge_adjacent_runs(scratch, run_lengths, repeats_key, compare)
+                }
                 None => scratch.sort_unstable_by(compare),
             }
         }
@@ -100,9 +111,17 @@ impl<Key: SortKey> KeyedRow<Key> {
     /// stretches, however short the stretches are. A general sort that looks
     /// for sorted stretches by itself only uses long ones, and sorts from
     /// scratch when many short stretches make up the rows.
+    ///
+    /// A stretch often holds one key in many rows in a row. `repeats_key`
+    /// says of a row and the row before it in a stretch whether they are
+    /// known to hold the same key, and may say no of two that do. A row that
+    /// repeats the key of the row before it goes wherever that row goes, so
+    /// only the first row of such a group is compared. Two groups with one
+    /// key that end up next to each other are one group in the rounds after.
     fn merge_adjacent_runs(
         keyed_rows: &mut [Self],
         run_lengths: &[usize],
+        mut repeats_key: impl FnMut(&Self, &Self) -> bool,
         mut compare: impl FnMut(&Self, &Self) -> Ordering,
     ) {
         // Where each stretch ends. Empty stretches are left out.
@@ -116,11 +135,25 @@ impl<Key: SortKey> KeyedRow<Key> {
         }
         assert_eq!(row_count, keyed_rows.len());
 
+        // For each row, whether it is known to hold the key of the row
+        // before it. The first row of a stretch never is.
+        let mut row_repeats_key = vec![false; keyed_rows.len()];
+        let mut run_start = 0;
+        for &run_end in &run_ends {
+            for row in run_start + 1..run_end {
+                row_repeats_key[row] = repeats_key(&keyed_rows[row - 1], &keyed_rows[row]);
+            }
+            run_start = run_end;
+        }
+
         // Each round reads the stretches from one of two buffers and writes
         // the merged stretches to the other.
         let mut other_buffer = keyed_rows.to_vec();
+        let mut other_row_repeats_key = row_repeats_key.clone();
         let mut source: &mut [Self] = keyed_rows;
         let mut target: &mut [Self] = &mut other_buffer;
+        let mut source_repeats_key: &mut [bool] = &mut row_repeats_key;
+        let mut target_repeats_key: &mut [bool] = &mut other_row_repeats_key;
         let mut rows_are_in_other_buffer = false;
         let mut merged_run_ends = Vec::with_capacity(run_ends.len().div_ceil(2));
         while run_ends.len() > 1 {
@@ -130,27 +163,56 @@ impl<Key: SortKey> KeyedRow<Key> {
                 let end = pair[pair.len() - 1];
                 let middle = pair[0];
                 let (mut left, mut right, mut output) = (start, middle, start);
+                // Whether the right stretch's next row holds the key of the
+                // row written last.
+                let mut right_repeats_written_key = false;
                 while left < middle && right < end {
                     // The right row goes first only when it is strictly
                     // lower, which keeps equal rows in the order they were
                     // given.
-                    if compare(&source[right], &source[left]) == Ordering::Less {
-                        target[output] = source[right];
-                        right += 1;
+                    let ordering = compare(&source[right], &source[left]);
+                    let (first, stretch_end) = if ordering == Ordering::Less {
+                        (right, end)
                     } else {
-                        target[output] = source[left];
-                        left += 1;
+                        (left, middle)
+                    };
+                    // The rows that repeat its key go with it.
+                    let group_end = first
+                        + 1
+                        + source_repeats_key[first + 1..stretch_end]
+                            .iter()
+                            .take_while(|&&repeats| repeats)
+                            .count();
+                    let output_end = output + (group_end - first);
+                    target[output..output_end].copy_from_slice(&source[first..group_end]);
+                    target_repeats_key[output..output_end]
+                        .copy_from_slice(&source_repeats_key[first..group_end]);
+                    if ordering == Ordering::Less {
+                        target_repeats_key[output] = right_repeats_written_key;
+                        right_repeats_written_key = false;
+                        right = group_end;
+                    } else {
+                        right_repeats_written_key = ordering == Ordering::Equal;
+                        left = group_end;
                     }
-                    output += 1;
+                    output = output_end;
                 }
                 let left_rest = middle - left;
                 target[output..output + left_rest].copy_from_slice(&source[left..middle]);
+                target_repeats_key[output..output + left_rest]
+                    .copy_from_slice(&source_repeats_key[left..middle]);
                 target[output + left_rest..end].copy_from_slice(&source[right..end]);
+                target_repeats_key[output + left_rest..end]
+                    .copy_from_slice(&source_repeats_key[right..end]);
+                if right < end {
+                    target_repeats_key[output] = right_repeats_written_key;
+                }
                 merged_run_ends.push(end);
                 start = end;
             }
             std::mem::swap(&mut run_ends, &mut merged_run_ends);
             std::mem::swap(&mut source, &mut target);
+            std::mem::swap(&mut source_repeats_key, &mut target_repeats_key);
             rows_are_in_other_buffer = !rows_are_in_other_buffer;
         }
         if rows_are_in_other_buffer {
