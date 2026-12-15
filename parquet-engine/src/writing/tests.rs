@@ -1197,6 +1197,26 @@ fn a_column_that_repeats_takes_the_dictionary_however_long_its_values() {
     );
 }
 
+/// A column whose first values are all different looks like one that will not
+/// fit a dictionary, and still takes one when the rest of it repeats them.
+#[test]
+fn a_column_that_starts_distinct_and_then_repeats_takes_the_dictionary() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("label {}", i % 4_000))
+        .collect();
+    let column: ArrayRef = Arc::new(StringArray::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
 /// A date column that falls out of the dictionary still writes: every step of
 /// the encode path has to know the type, not just the value encoders, and a
 /// small row group is enough to tip a column of few distinct dates out.

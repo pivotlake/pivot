@@ -22,6 +22,11 @@ use super::{DICTIONARY_PAGE_SIZE_LIMIT, MAX_DISTINCT_SHARE};
 /// The longest value a view holds in itself instead of pointing at a buffer.
 const MAX_INLINE_VIEW_LEN: u32 = 12;
 
+/// Distinct values after which a leaf is checked for holding too many of
+/// them, if its values so far held too large a share of distinct ones. Few
+/// leaves get this far, and one that does is mostly on its way to the limit.
+const DISTINCT_VALUES_BEFORE_COUNTING_AHEAD: usize = 1024;
+
 /// A leaf's distinct values and where each of its values is among them.
 pub(super) struct DistinctValues {
     /// The distinct values, in the order the leaf first holds them.
@@ -74,6 +79,22 @@ impl<'leaf> ValueBytes<'leaf> {
             Self::BinaryView(values) => values.value(row),
             Self::String(values) => values.value(row).as_bytes(),
         }
+    }
+
+    /// Bits made from the value at `row`: the same for equal values, and
+    /// different for most values that differ.
+    fn fingerprint_at(&self, row: usize) -> u64 {
+        let value = self.value_at(row);
+        let read_word = |bytes: &[u8]| {
+            let mut word = [0; size_of::<u64>()];
+            word[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(word)
+        };
+        // Values that differ mostly do so in their first bytes or their last.
+        let word_len = value.len().min(size_of::<u64>());
+        let first_bytes = read_word(&value[..word_len]);
+        let last_bytes = read_word(&value[value.len() - word_len..]);
+        first_bytes ^ last_bytes.rotate_left(29) ^ value.len() as u64
     }
 
     /// The bits that stand for the value at `row` of fragment `fragment`,
@@ -215,6 +236,55 @@ fn fixed_plain_width(values: &ArrayRef) -> WriteResult<Option<usize>> {
     Ok(Some(one_value.len()))
 }
 
+/// Whether the values from `first_value` on are certain to hold
+/// `distinct_limit` distinct values or more.
+///
+/// Counts distinct fingerprints, which takes one bit of a table for each
+/// value and no lookup of its bytes among the values before it. Values with
+/// different fingerprints differ, so the distinct values are at least as
+/// many as the distinct fingerprints and `true` is certain. `false` only
+/// says that the count did not get there, and comes as soon as the latest
+/// values held new fingerprints at a smaller share than a dictionary allows.
+fn hold_distinct_values_ahead(
+    values: &impl ColumnValues,
+    readers: &[ValueBytes],
+    first_value: usize,
+    distinct_limit: usize,
+) -> bool {
+    const VALUES_BETWEEN_CHECKS: usize = 1024;
+    // Two fingerprints seldom share a bit of this many, and when they do
+    // they are counted as one.
+    let bit_count = (distinct_limit * 32).next_power_of_two();
+    let mut seen_bits = vec![0u64; bit_count / u64::BITS as usize];
+    let unused_hash_bits = u64::BITS - bit_count.trailing_zeros();
+    let mut distinct = 0;
+    let mut distinct_at_last_check = 0;
+    let mut looked_at = 0;
+    for (fragment, offsets) in values.stretches_from(first_value) {
+        for offset in offsets {
+            let fingerprint = readers[fragment].fingerprint_at(offset);
+            let bit =
+                (fingerprint.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> unused_hash_bits) as usize;
+            let word = &mut seen_bits[bit / u64::BITS as usize];
+            let mask = 1 << (bit % u64::BITS as usize);
+            distinct += usize::from(*word & mask == 0);
+            *word |= mask;
+            looked_at += 1;
+            if looked_at % VALUES_BETWEEN_CHECKS == 0 {
+                if distinct >= distinct_limit {
+                    return true;
+                }
+                if (distinct - distinct_at_last_check) * MAX_DISTINCT_SHARE < VALUES_BETWEEN_CHECKS
+                {
+                    return false;
+                }
+                distinct_at_last_check = distinct;
+            }
+        }
+    }
+    distinct >= distinct_limit
+}
+
 /// Stop as soon as the dictionary would exceed either limit.
 pub(super) fn collect_distinct_values(
     values: &impl ColumnValues,
@@ -255,6 +325,7 @@ pub(super) fn collect_distinct_values(
     // those at a time, and each stretch a run of equal values at a time.
     let mut run_by_fragment = vec![Run::default(); fragments.len()];
     let mut recent_positions = RecentPositions::new();
+    let mut values_before_stretch = 0;
     for (fragment, offsets) in values.stretches_from(0) {
         let mut offset = offsets.start;
         while offset < offsets.end {
@@ -293,6 +364,24 @@ pub(super) fn collect_distinct_values(
                                 {
                                     return Ok(None);
                                 }
+                                // Collecting a value costs a lookup of its
+                                // bytes. Where most values are new, the
+                                // limit is reached by counting instead.
+                                let values_so_far =
+                                    values_before_stretch + (offset - offsets.start) + 1;
+                                if first_rows.len() == DISTINCT_VALUES_BEFORE_COUNTING_AHEAD
+                                    && values_so_far
+                                        <= MAX_DISTINCT_SHARE
+                                            * DISTINCT_VALUES_BEFORE_COUNTING_AHEAD
+                                    && hold_distinct_values_ahead(
+                                        values,
+                                        &readers,
+                                        values_so_far,
+                                        distinct_limit,
+                                    )
+                                {
+                                    return Ok(None);
+                                }
                             }
                             previous = Some((value, position));
                             position
@@ -309,6 +398,7 @@ pub(super) fn collect_distinct_values(
                 position,
             };
         }
+        values_before_stretch += offsets.len();
     }
     // Only the distinct values need a contiguous array. All other rows
     // are already represented by their dictionary indices.
