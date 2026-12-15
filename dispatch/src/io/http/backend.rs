@@ -1153,11 +1153,33 @@ mod uring_engine {
                     crate::io::HttpWrite::Post(_) | crate::io::HttpWrite::Delete(_) => IO_TIMEOUT,
                 },
             };
+            Some(self.arm_deadline(deadline))
+        }
+
+        /// A stalled PUT can pin the whole file while other connections are
+        /// healthy. Retry once on another socket, then allow a slow network
+        /// to drain at its own pace. Never replay a multipart POST.
+        fn arm_send_deadline(
+            &mut self,
+            bounds: StepDeadlineBounds,
+        ) -> Option<*const types::Timespec> {
+            match &self.request {
+                RemoteRequest::Upload(upload)
+                    if matches!(upload.write, crate::io::HttpWrite::Put(_))
+                        && self.deadline_reissues == 0 =>
+                {
+                    Some(self.arm_deadline(bounds.shortest))
+                }
+                _ => None,
+            }
+        }
+
+        fn arm_deadline(&mut self, deadline: Duration) -> *const types::Timespec {
             self.armed_step_deadline = deadline;
             *self.step_deadline = types::Timespec::new()
                 .sec(deadline.as_secs())
                 .nsec(deadline.subsec_nanos());
-            Some(&*self.step_deadline as *const types::Timespec)
+            &*self.step_deadline
         }
 
         /// Build the error for a connect or recv that missed its step deadline
@@ -1166,7 +1188,7 @@ mod uring_engine {
             let step = match self.state {
                 State::Connecting => "connect",
                 State::Receiving => "recv",
-                State::Sending => unreachable!("a send carries no step deadline"),
+                State::Sending => unreachable!("a send that misses its deadline is sent again"),
             };
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1687,7 +1709,10 @@ mod uring_engine {
             if result == -libc::ECANCELED
                 && let Some(exchange) = &self.exchanges[idx]
             {
-                if matches!(exchange.request, RemoteRequest::Upload(_)) {
+                if let RemoteRequest::Upload(upload) = &exchange.request {
+                    if matches!(upload.write, crate::io::HttpWrite::Put(_)) {
+                        return self.reissue_stalled_request(ring, idx);
+                    }
                     let error = Error::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "multipart control request timed out",
@@ -1695,7 +1720,7 @@ mod uring_engine {
                     return self.retry_or_fail(ring, idx, error);
                 }
                 if exchange.deadline_reissues < MAX_STEP_DEADLINE_DOUBLINGS {
-                    return self.reissue_stalled_read(ring, idx);
+                    return self.reissue_stalled_request(ring, idx);
                 }
                 let missed_deadline = exchange.build_missed_deadline_error();
                 return self.retry_or_fail(ring, idx, missed_deadline);
@@ -1784,16 +1809,18 @@ mod uring_engine {
             })
         }
 
-        /// Abandon the attempt at slot `idx`, whose connect or recv missed its
-        /// step deadline, and issue the read again from its first byte on
-        /// another connection, an idle keep-alive one when the pool has it. The
-        /// kernel has already cancelled the stalled operation, so nothing still
-        /// points into the attempt's buffers or its destination.
+        /// Abandon the attempt at slot `idx`, a read whose connect or recv
+        /// missed its step deadline or an upload whose send did, and issue the
+        /// request again from its first byte on another connection, an idle
+        /// keep-alive one when the pool has it. The kernel has already
+        /// cancelled the stalled operation, so nothing still points into the
+        /// attempt's buffers or its destination.
         ///
-        /// The read keeps its error budget, and its next deadline is twice as
-        /// long, so a store that is slow for every attempt is waited for. Only
-        /// a read whose deadline can still double comes here.
-        fn reissue_stalled_read(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
+        /// The request keeps its error budget. A read's next deadline is
+        /// twice as long, so a store that is slow for every attempt is waited
+        /// for, and only a read whose deadline can still double comes here.
+        /// An upload's next attempt has no deadline.
+        fn reissue_stalled_request(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
             let stalled = self.exchanges[idx]
                 .take()
                 .expect("cqe for an active HTTP exchange");
@@ -1812,7 +1839,7 @@ mod uring_engine {
                 conn.addr.ip(),
                 Instant::now(),
             );
-            drop(conn); // close the stalled socket before issuing the read again
+            drop(conn); // close the stalled socket before issuing the request again
             self.reissued.push(id);
 
             self.send_or_connect(
@@ -2077,11 +2104,16 @@ mod uring_engine {
             let len = len.min(crate::io::backend::MAX_IO_OP_LEN);
             if is_send {
                 // A send completes as soon as the socket buffer takes the bytes,
-                // so the peer going quiet shows up at the recv that follows.
+                // so a peer that goes quiet after a small request shows up at
+                // the recv that follows.
                 let entry = opcode::Send::new(types::Fd(fd), addr as *const u8, len as u32)
                     .build()
                     .user_data(HTTP_TAG | idx as u64);
-                return push(ring, &entry);
+                let exchange = self.exchanges[idx].as_mut().unwrap();
+                return match exchange.arm_send_deadline(step_deadline_bounds) {
+                    Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
+                    None => push(ring, &entry),
+                };
             }
             let entry = opcode::Recv::new(types::Fd(fd), addr as *mut u8, len as u32)
                 .build()
@@ -2094,10 +2126,11 @@ mod uring_engine {
         }
     }
 
-    /// Push a read's connect or recv together with the timeout that cancels it
-    /// if it has not completed by `deadline`, and flush. The pair is linked, so
-    /// the kernel does the cancelling and the operation's own CQE reports it
-    /// (`-ECANCELED`); the timeout's CQE carries [`STEP_DEADLINE_TAG`].
+    /// Push a read's connect or recv, or an upload's send, together with the
+    /// timeout that cancels it if it has not completed by `deadline`, and
+    /// flush. The pair is linked, so the kernel does the cancelling and the
+    /// operation's own CQE reports it (`-ECANCELED`); the timeout's CQE
+    /// carries [`STEP_DEADLINE_TAG`].
     fn push_with_step_deadline(
         ring: &mut IoUring,
         operation: squeue::Entry,
