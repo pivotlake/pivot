@@ -281,7 +281,11 @@ impl Function {
     pub fn nullability(&self, input: &[bool]) -> bool {
         match self {
             // A path that a document does not have reads as NULL.
-            Function::VariantGet(_) => true,
+            Function::VariantGet(_)
+            | Function::Arithmetic(Arithmetic {
+                op: super::ArithmeticOp::Rem,
+                ..
+            }) => true,
             // Building a struct always yields a struct, whatever its fields
             // hold.
             Function::StructPack(_) => false,
