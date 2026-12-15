@@ -2439,6 +2439,58 @@ mod tests {
         assert_eq!(server.join().unwrap().1, sent);
     }
 
+    /// A connection now and then stops taking an upload's bytes while the
+    /// store's other connections are fine. Such an upload is sent again on
+    /// another connection instead of waiting on the stuck one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_upload_on_a_connection_the_store_reads_nothing_from_is_sent_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Held open, and nothing is ever read from it.
+            let (unread, _) = listener.accept().unwrap();
+            let (mut read, _) = listener.accept().unwrap();
+            let body = read_upload_body(&mut read);
+            read.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            (unread, body)
+        });
+        crate::memory::init_test_free_pool(8);
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        let mut bytes = crate::memory::FileBytes::new();
+        // More than an unread connection takes into its buffers.
+        for megabyte in 0..8u8 {
+            let mut run = allocator.get_slab_of_size(1 << 20, false);
+            run.as_mut_slice().fill(megabyte);
+            bytes.push_slab(run);
+        }
+        let data = Arc::new(bytes);
+        let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
+        let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
+        let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
+            remote,
+            data: data.clone(),
+        });
+        let mut requester = IORequester::default();
+        requester.force_step_deadline_bounds(Duration::from_millis(20), Duration::from_millis(20));
+
+        requester
+            .submit_http_request_to_backend(DataFlowRequest::new(7, 11, upload))
+            .unwrap();
+        let completion = loop {
+            if let Some(completion) = requester.completions().unwrap().into_iter().next() {
+                break completion;
+            }
+            requester.wait().unwrap();
+        };
+
+        assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let sent: Vec<u8> = data.runs().flatten().copied().collect();
+        assert_eq!(server.join().unwrap().1, sent);
+    }
+
     /// Read one range request and write back its `206` response body.
     fn serve_one_range<S: Read + Write>(tls: &mut S) {
         let head = read_head(tls);
