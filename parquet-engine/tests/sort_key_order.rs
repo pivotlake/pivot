@@ -449,7 +449,10 @@ fn a_missing_dictionary_fails_the_read() {
     );
 }
 
-fn reverse_page_offsets(directory: &TempDir) -> std::path::PathBuf {
+fn change_page_index(
+    directory: &TempDir,
+    change: impl FnOnce(&mut parquet_engine::thrift::footer::OffsetIndex),
+) -> std::path::PathBuf {
     use parquet_engine::thrift::footer::OffsetIndex;
     use parquet_engine::thrift::parquet_thrift::{
         ReadThrift, ThriftCompactOutputProtocol, ThriftSliceInputProtocol, WriteThrift,
@@ -462,15 +465,7 @@ fn reverse_page_offsets(directory: &TempDir) -> std::path::PathBuf {
     let mut bytes = std::fs::read(path).unwrap();
     let mut index =
         OffsetIndex::read_thrift(&mut ThriftSliceInputProtocol::new(&bytes[start..])).unwrap();
-    let offsets: Vec<_> = index
-        .page_locations
-        .iter()
-        .rev()
-        .map(|page| page.offset)
-        .collect();
-    for (page, offset) in index.page_locations.iter_mut().zip(offsets) {
-        page.offset = offset;
-    }
+    change(&mut index);
     index
         .write_thrift(&mut ThriftCompactOutputProtocol::new(&mut bytes[start..]))
         .unwrap();
@@ -482,7 +477,9 @@ fn reverse_page_offsets(directory: &TempDir) -> std::path::PathBuf {
 #[test]
 fn rejects_backwards_page_offsets_when_opening_the_file() {
     let (directory, _) = table_with_split_last_group(&["price"]);
-    let corrupted = reverse_page_offsets(&directory);
+    let corrupted = change_page_index(&directory, |index| {
+        index.page_locations.reverse();
+    });
 
     let result = ParquetTable::from_files(test_dispatcher(), &[corrupted], &[]);
 
@@ -491,6 +488,45 @@ fn rejects_backwards_page_offsets_when_opening_the_file() {
             .unwrap_err()
             .to_string()
             .contains("invalid offset index page")
+    );
+}
+
+fn compact_with_incorrect_page_boundary(group_rows: usize) -> String {
+    let (directory, _) = table_with_split_last_group(&["price"]);
+    let path = change_page_index(&directory, |index| {
+        index.page_locations[1].first_row_index += 1;
+    });
+    let table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
+    let columns =
+        encode_compaction_spec(test_dispatcher(), &Arc::new(table), &[], Some(group_rows)).unwrap();
+    columns
+        .map_each(|column| Ok(column.column_index))
+        .collect()
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn rejects_a_page_that_ends_before_the_fetch_boundary() {
+    let group_rows = OUTPUT_ROW_GROUP_ROWS;
+
+    let error = compact_with_incorrect_page_boundary(group_rows);
+
+    assert!(
+        error.contains("offset index expects page to end at row"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_a_shifted_page_inside_a_fetch() {
+    let group_rows = OUTPUT_ROW_GROUP_ROWS + 1;
+
+    let error = compact_with_incorrect_page_boundary(group_rows);
+
+    assert!(
+        error.contains("offset index expects page to end at row"),
+        "{error}"
     );
 }
 
