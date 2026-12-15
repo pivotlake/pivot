@@ -25,8 +25,8 @@ pub(super) fn encode_data_page(
     page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let mut body = pages::start_data_page_body(levels, leaf.max_def_level);
+    let mut body =
+        pages::start_data_page_body(leaf.def_levels.as_ref(), range.rows, leaf.max_def_level);
     macro_rules! encode {
         ($array:ty, $write:expr) => {{
             let values = leaf.values.typed::<$array>(range.values)?;

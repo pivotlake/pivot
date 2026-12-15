@@ -21,7 +21,7 @@ use dispatch::memory::{BUFFER_SIZE, SlabAllocator};
 
 use super::super::compression::{self, PageCompressor};
 use super::super::error::{WriteError, WriteResult};
-use super::super::leaves::Leaf;
+use super::super::leaves::{DefLevels, Leaf};
 use super::super::types::EncodedPage;
 use super::rle;
 
@@ -110,17 +110,26 @@ fn page_ranges_of_size(
     Ok(ranges)
 }
 
-/// Start a data page's body, which is its definition levels and then its
-/// encoded values: the levels are written here, and the caller encodes the
-/// values behind them. Parquet frames a v1 page's levels as an RLE stream
-/// behind a 4-byte little-endian length; a leaf nothing on whose path is
-/// nullable carries no level section at all, which is what the reader assumes
-/// when `max_def_level` is 0.
-pub(super) fn start_data_page_body(def_levels: Option<&[i16]>, max_def_level: i16) -> Vec<u8> {
+/// Start the body of the data page that holds `rows` of a leaf. The body is
+/// the rows' definition levels and then their encoded values: the levels are
+/// written here, and the caller encodes the values behind them. Parquet
+/// frames a v1 page's levels as an RLE stream behind a 4-byte little-endian
+/// length; a leaf nothing on whose path is nullable carries no level section
+/// at all, which is what the reader assumes when `max_def_level` is 0.
+pub(super) fn start_data_page_body(
+    def_levels: Option<&DefLevels>,
+    rows: Range<usize>,
+    max_def_level: i16,
+) -> Vec<u8> {
     let Some(levels) = def_levels else {
         return Vec::new();
     };
-    let levels = rle::encode_levels(levels, max_def_level);
+    let levels = match levels {
+        DefLevels::Same { level, .. } => {
+            rle::encode_repeated_level(*level, rows.len(), max_def_level)
+        }
+        DefLevels::PerRow(levels) => rle::encode_levels(&levels[rows], max_def_level),
+    };
     let mut body = Vec::with_capacity(BYTE_ARRAY_LEN_PREFIX + levels.len());
     body.extend_from_slice(&(levels.len() as u32).to_le_bytes());
     body.extend_from_slice(&levels);
@@ -393,14 +402,30 @@ mod tests {
     /// with the RLE levels behind their byte length.
     #[test]
     fn only_a_nullable_leaf_carries_a_level_section() {
-        assert_eq!(start_data_page_body(None, 0), Vec::<u8>::new());
+        assert_eq!(start_data_page_body(None, 0..2, 0), Vec::<u8>::new());
 
-        let body = start_data_page_body(Some(&[1, 1]), 1);
+        let levels = DefLevels::PerRow([1, 0, 1].into());
+        let body = start_data_page_body(Some(&levels), 1..3, 1);
 
-        let levels = rle::encode_levels(&[1, 1], 1);
+        let levels = rle::encode_levels(&[0, 1], 1);
         let mut expected = (levels.len() as u32).to_le_bytes().to_vec();
         expected.extend_from_slice(&levels);
         assert_eq!(body, expected);
+    }
+
+    /// Rows that are all at one level get the level section a level for each
+    /// of them would get.
+    #[test]
+    fn rows_at_one_level_carry_the_levels_of_as_many_equal_ones() {
+        let same = DefLevels::Same {
+            level: 1,
+            rows: 700,
+        };
+        let per_row = DefLevels::PerRow(vec![1; 700].into());
+
+        let body = start_data_page_body(Some(&same), 100..700, 1);
+
+        assert_eq!(body, start_data_page_body(Some(&per_row), 100..700, 1));
     }
 
     fn assemble_snappy_page(page_assembler: &mut PageAssembler, body: &[u8]) -> Vec<u8> {
