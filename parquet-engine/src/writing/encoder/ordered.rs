@@ -84,41 +84,49 @@ pub(in crate::writing) fn merge_leaf(
     let rows = row_positions.len();
     let stored_values: usize = fragments.iter().map(|leaf| leaf.values.len()).sum();
 
-    let (positions, def_levels) = if stored_values == rows {
-        // Every row holds a value, so the values are placed exactly as the
-        // rows are and every level is the largest one.
-        let levels = first
-            .def_levels
-            .as_ref()
-            .map(|_| vec![max_def_level; rows].into());
-        (row_positions.clone(), levels)
-    } else {
-        // An absent row takes a definition level but no stored value, so a
-        // row's value sits at the count of present rows before it.
-        let levels_by_fragment: Vec<&[i16]> = fragments
-            .iter()
-            .map(|leaf| {
-                leaf.def_levels
-                    .as_deref()
-                    .expect("a leaf with absent rows has definition levels")
-            })
-            .collect();
-        let mut next_value_by_fragment = vec![0u32; fragments.len()];
-        let mut levels = Vec::with_capacity(rows);
-        let mut positions = Vec::with_capacity(stored_values);
-        for row in row_positions.iter() {
-            let fragment = row.fragment as usize;
-            let level = levels_by_fragment[fragment][row.offset as usize];
-            levels.push(level);
-            if level == max_def_level {
-                positions.push(FragmentPosition {
-                    fragment: row.fragment,
-                    offset: next_value_by_fragment[fragment],
-                });
-                next_value_by_fragment[fragment] += 1;
+    let levels_by_fragment: Option<Vec<&[i16]>> = fragments
+        .iter()
+        .map(|leaf| leaf.def_levels.as_deref())
+        .collect();
+    let (positions, def_levels) = match levels_by_fragment {
+        // Nothing on the path is nullable, so every row holds a value and
+        // the values are placed exactly as the rows are.
+        None => (row_positions.clone(), None),
+        Some(levels_by_fragment) => {
+            let first_level = levels_by_fragment[0][0];
+            let has_one_level = levels_by_fragment
+                .iter()
+                .all(|levels| levels.iter().all(|&level| level == first_level));
+            if has_one_level {
+                // Either every row holds a value or none does.
+                let positions = if first_level == max_def_level {
+                    row_positions.clone()
+                } else {
+                    Arc::default()
+                };
+                let levels = std::iter::repeat_n(first_level, rows).collect();
+                (positions, Some(levels))
+            } else {
+                // An absent row takes a definition level but no stored value,
+                // so a row's value sits at the count of present rows before it.
+                let mut next_value_by_fragment = vec![0u32; fragments.len()];
+                let mut levels = Vec::with_capacity(rows);
+                let mut positions = Vec::with_capacity(stored_values);
+                for row in row_positions.iter() {
+                    let fragment = row.fragment as usize;
+                    let level = levels_by_fragment[fragment][row.offset as usize];
+                    levels.push(level);
+                    if level == max_def_level {
+                        positions.push(FragmentPosition {
+                            fragment: row.fragment,
+                            offset: next_value_by_fragment[fragment],
+                        });
+                        next_value_by_fragment[fragment] += 1;
+                    }
+                }
+                (positions.into(), Some(levels.into()))
             }
         }
-        (positions.into(), Some(levels.into()))
     };
     Leaf {
         path,

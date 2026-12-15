@@ -43,8 +43,8 @@ fn min_repeat_groups(bit_width: u8) -> usize {
 /// `bit_width` bits per index (`bit_width >= 1`).
 pub(super) fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width);
-    for &index in indices {
-        encoder.put(index);
+    for run in indices.chunk_by(|index, next_index| index == next_index) {
+        encoder.put_run(run[0], run.len());
     }
     encoder.finish()
 }
@@ -55,8 +55,8 @@ pub(super) fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
 /// bytes when they carry no information.
 pub(super) fn encode_levels(levels: &[i16], max_def_level: i16) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width(max_def_level as usize));
-    for &level in levels {
-        encoder.put(level as u32);
+    for run in levels.chunk_by(|level, next_level| level == next_level) {
+        encoder.put_run(run[0] as u32, run.len());
     }
     encoder.finish()
 }
@@ -126,6 +126,18 @@ impl RleEncoder {
         self.num_buffered += 1;
         if self.num_buffered == GROUP {
             self.flush_group();
+        }
+    }
+
+    /// Put `value` `count` times in a row. Once the repeat is long enough to
+    /// be an RLE run, the rest of it is only counted.
+    fn put_run(&mut self, value: u32, count: usize) {
+        for put in 0..count {
+            if value == self.current_value && self.repeat_count >= self.repeat_threshold {
+                self.repeat_count += count - put;
+                return;
+            }
+            self.put(value);
         }
     }
 
