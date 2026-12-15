@@ -7,7 +7,7 @@
 
 use std::any::Any;
 
-use arrow_array::{Datum, Scalar, new_null_array};
+use arrow_array::{Scalar, new_null_array};
 use dispatch::{OrderBy as DispatchOrderBy, RowDelivery};
 use duckdb_planner::DuckDBTable;
 use duckdb_planner::ScalarValue;
@@ -31,7 +31,9 @@ use crate::catalog::{
     DuckDBTableAdapter,
 };
 use crate::dynamic_filter::JoinFilterScanInfo;
-use crate::expression::{Error as ExpressionError, Expression, Ref};
+use crate::expression::{
+    Error as ExpressionError, Expression, Function, Ref, StructExtract, StructPack,
+};
 use crate::operator::{
     Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Delete,
     Distinct, DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
@@ -451,6 +453,7 @@ impl Window {
         // window expression it is.
         let mut windows: Vec<Window> = Vec::new();
         let mut expressions_of_window: Vec<Vec<usize>> = Vec::new();
+        let mut defaults = Vec::new();
         let mut computed_keys = ComputedWindowKeys::new(child_width);
         let expressions = view.expressions()?;
         for (expression_index, expression) in expressions.iter().enumerate() {
@@ -466,7 +469,14 @@ impl Window {
                         )));
                     }
                     let arguments = expression.arguments()?;
-                    let column = computed_keys.find_key_column(arguments[0])?;
+                    let column = if let Some(&default) = arguments.get(2) {
+                        // A present row containing NULL must not use the default.
+                        // Shift a non-null struct so only a missing row yields a null struct.
+                        defaults.push((expression_index, Expression::from_handle(default)?));
+                        computed_keys.key_column(arguments[0], true)?
+                    } else {
+                        computed_keys.find_key_column(arguments[0])?
+                    };
                     let offset = match arguments.get(1) {
                         None => 1,
                         Some(&offset) => Window::read_integer_constant(&Expression::from_handle(
@@ -479,17 +489,6 @@ impl Window {
                             ))
                         })?,
                     };
-                    if let Some(&default) = arguments.get(2) {
-                        let default_is_null = match Expression::from_handle(default)? {
-                            Expression::Constant(default) => default.get().0.is_null(0),
-                            _ => false,
-                        };
-                        if !default_is_null {
-                            return Err(OperatorError::Unsupported(format!(
-                                "a default value for {kind} is not supported"
-                            )));
-                        }
-                    }
                     if kind == ExpressionType::WINDOW_LAG {
                         WindowFunction::Lag { column, offset }
                     } else {
@@ -611,10 +610,29 @@ impl Window {
         let output_columns = duckdb_layout
             .into_iter()
             .map(|column_idx| (column_idx, column_types[column_idx].clone()));
+        let mut projection = Projection::of_columns(output_columns);
+        for (index, default) in defaults {
+            let output = &mut projection.projections[child_width + index];
+            let packed_type = output.result_type()?;
+            let return_type = default.result_type()?;
+            let fallback = Expression::Function(Function::StructPack(StructPack {
+                fields: vec![default],
+                return_type: packed_type.clone(),
+            }));
+            let filled = Expression::Function(Function::Coalesce {
+                arguments: vec![output.clone(), fallback],
+                return_type: packed_type,
+            });
+            *output = Expression::Function(Function::StructExtract(StructExtract {
+                input: Box::new(filled),
+                field_idx: 0,
+                return_type,
+            }));
+        }
         Ok(PlanNode {
             name: "WINDOW_OUTPUT_ORDER".to_string(),
             inputs: vec![node],
-            operator: Operator::Projection(Projection::of_columns(output_columns)),
+            operator: Operator::Projection(projection),
         })
     }
 }
@@ -628,7 +646,8 @@ struct ComputedWindowKeys<'plan> {
     child_width: usize,
     /// DuckDB's expression of each computed key, for telling whether a later
     /// key computes the same thing.
-    handles: Vec<Expr<'plan>>,
+    /// The flag distinguishes packed LEAD/LAG arguments from ordinary keys.
+    handles: Vec<(Expr<'plan>, bool)>,
     /// The same keys as Pivot expressions, in the order their columns follow
     /// the child's columns.
     expressions: Vec<Expression>,
@@ -647,16 +666,30 @@ impl<'plan> ComputedWindowKeys<'plan> {
     /// read where it is. A computed expression is read from the column
     /// appended for it, which is added on its first use.
     fn find_key_column(&mut self, key: Expr<'plan>) -> Result<usize, OperatorError> {
-        let expression = Expression::from_handle(key)?;
-        if let Expression::Ref(column) = &expression {
+        self.key_column(key, false)
+    }
+
+    fn key_column(&mut self, key: Expr<'plan>, packed: bool) -> Result<usize, OperatorError> {
+        let mut expression = Expression::from_handle(key)?;
+        if !packed && let Expression::Ref(column) = &expression {
             return Ok(column.column_idx);
         }
-        for (position, existing_key) in self.handles.iter().enumerate() {
-            if existing_key.equals(key)? {
+        for (position, (existing_key, existing_packed)) in self.handles.iter().enumerate() {
+            if packed == *existing_packed && existing_key.equals(key)? {
                 return Ok(self.child_width + position);
             }
         }
-        self.handles.push(key);
+        if packed {
+            let field_type = expression.result_type()?;
+            expression = Expression::Function(Function::StructPack(StructPack {
+                fields: vec![expression],
+                return_type: Type::Struct(vec![crate::types::StructField {
+                    name: "value".into(),
+                    field_type,
+                }]),
+            }));
+        }
+        self.handles.push((key, packed));
         self.expressions.push(expression);
         Ok(self.child_width + self.expressions.len() - 1)
     }

@@ -65,6 +65,36 @@ pub enum WindowFunction {
     },
 }
 
+/// A gather for one output batch. Source rows advance in order, so each
+/// contributing batch needs a single entry, even across a long partition.
+#[derive(Default)]
+struct WindowGather {
+    chunks: Vec<ArrayRef>,
+    /// (index into chunks, row within that chunk) for each output row.
+    positions: Vec<(u32, u32)>,
+}
+
+impl WindowGather {
+    fn push(&mut self, chunk: &ArrayRef, row: usize) {
+        if self
+            .chunks
+            .last()
+            .is_none_or(|last| !std::sync::Arc::ptr_eq(last, chunk))
+        {
+            self.chunks.push(chunk.clone());
+        }
+        self.positions
+            .push(((self.chunks.len() - 1) as u32, row as u32));
+    }
+
+    fn finish(&mut self, allocator: &mut SlabAllocator) -> Result<ArrayRef, ArrowError> {
+        let values = crate::arrays::take_chunked(allocator, &self.chunks, &self.positions);
+        self.positions.clear();
+        self.chunks.clear();
+        values
+    }
+}
+
 impl WindowFunction {
     /// The function's name in SQL.
     pub fn sql_name(self) -> &'static str {

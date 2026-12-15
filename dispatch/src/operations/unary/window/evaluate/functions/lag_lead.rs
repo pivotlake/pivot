@@ -7,8 +7,7 @@ use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::ArrowError;
 
-use super::FunctionEvaluator;
-use crate::arrays::take_chunked;
+use super::{FunctionEvaluator, WindowGather};
 use crate::memory::SlabAllocator;
 use crate::operations::unary::window::evaluate::boundaries::SequenceBoundaries;
 
@@ -21,7 +20,7 @@ pub struct LagLeadEvaluator {
     /// Scratch space reused from batch to batch. The bounds are each row's
     /// partition end for `lead` and partition begin for `lag`.
     partition_bounds: Vec<u64>,
-    source_positions: Vec<(u32, u32)>,
+    gather: WindowGather,
 }
 
 impl LagLeadEvaluator {
@@ -34,7 +33,7 @@ impl LagLeadEvaluator {
             offset,
             reads_later_row,
             partition_bounds: Vec::new(),
-            source_positions: Vec::new(),
+            gather: WindowGather::default(),
         }
     }
 }
@@ -67,7 +66,6 @@ impl FunctionEvaluator for LagLeadEvaluator {
         let batch_first_rows = boundaries.batch_first_rows();
         let mut source_batch = None;
         let mut lacks_source = BooleanBufferBuilder::new(rows.len());
-        self.source_positions.clear();
         for (row, &partition_bound) in rows.clone().zip(&self.partition_bounds) {
             let row = row as u64;
             let source_row = if self.reads_later_row {
@@ -79,7 +77,8 @@ impl FunctionEvaluator for LagLeadEvaluator {
             };
             let Some(source_row) = source_row else {
                 // Any position will do: the row's value is replaced by NULL.
-                self.source_positions.push((0, 0));
+                self.gather
+                    .push(&self.argument_batches[source_batch.unwrap_or(0)], 0);
                 lacks_source.append(true);
                 continue;
             };
@@ -91,13 +90,14 @@ impl FunctionEvaluator for LagLeadEvaluator {
                 batch += 1;
             }
             source_batch = Some(batch);
-            self.source_positions
-                .push((batch as u32, (source_row - batch_first_rows[batch]) as u32));
+            self.gather.push(
+                &self.argument_batches[batch],
+                source_row - batch_first_rows[batch],
+            );
             lacks_source.append(false);
         }
 
-        let source_values =
-            take_chunked(allocator, &self.argument_batches, &self.source_positions)?;
+        let source_values = self.gather.finish(allocator)?;
         let lacks_source = lacks_source.finish();
         if lacks_source.count_set_bits() == 0 {
             return Ok(source_values);

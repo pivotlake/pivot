@@ -75,14 +75,14 @@ group and 1 for a row that ranks last on its own. A partition of one row has 0.
 ## lag and lead
 
 ```sql
-lag(expression [, offset]) OVER (...)
-lead(expression [, offset]) OVER (...)
+lag(expression [, offset [, default]]) OVER (...)
+lead(expression [, offset [, default]]) OVER (...)
 ```
 
 `lag` returns `expression` as it is in the row `offset` rows before the
 current row in its partition, and `lead` in the row `offset` rows after it.
-The result has the type of `expression` and is `NULL` when the partition has
-no such row. `offset` is a constant that is not negative and defaults to 1.
+The result has the type of `expression` and uses the current row’s `default`
+when the partition has no such row. The default is `NULL` when omitted. `offset` is a constant that is not negative and defaults to 1.
 
 The change in score from each team's previous row:
 
@@ -135,7 +135,7 @@ on a subquery that selects the function.
 
 ## Compatibility
 
-`lag` and `lead` do not take a default value or `IGNORE NULLS`. `sum` is the
+`lag` and `lead` do not take `IGNORE NULLS`. `sum` is the
 only aggregate that takes an `OVER` clause, without `DISTINCT` or `FILTER`,
 and only with a frame that starts at the partition's first row and ends at
 the current row. Other window functions, such as `first_value` and `ntile`,

@@ -121,9 +121,25 @@ pub struct RunLimiter {
 }
 
 impl RunLimiter {
-    /// `None` when the window has no row limit.
+    /// Apply a limit early only when every function depends on preceding rows.
     pub fn try_new(layout: &Arc<WindowLayout>, node_id: usize, node_count: usize) -> Option<Self> {
         layout.spec.row_limit?;
+        // LEAD can read beyond a ranking cutoff. A peer group, a full
+        // partition aggregate or percent_rank can also need discarded rows.
+        // Evaluate these windows in full and filter their output instead.
+        if !layout.spec.functions.iter().all(|function| {
+            function.counts_up_from_one()
+                || matches!(
+                    function,
+                    WindowFunction::Lag { .. }
+                        | WindowFunction::RunningSum {
+                            through_tie_group: false,
+                            ..
+                        }
+                )
+        }) {
+            return None;
+        }
         Some(Self {
             layout: layout.clone(),
             node_id,
