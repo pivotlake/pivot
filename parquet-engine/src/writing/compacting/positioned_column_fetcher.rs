@@ -26,7 +26,13 @@ use crate::reading::record_batch_metadata::{
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
-const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 160;
+/// Output row groups whose non-key columns are requested together, once the
+/// merge has ordered all their rows. Until the first fetch is requested only
+/// the sort columns can be encoded, and the inputs of a whole fetch are in
+/// memory at its peak, so a large fetch starts late and holds more. A small
+/// one reads each input row group in more pieces, and a page that two pieces
+/// share is read and decoded for both.
+const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 64;
 pub(super) fn rows_per_fetch(output_row_group_rows: usize) -> usize {
     OUTPUT_ROW_GROUPS_PER_FETCH * output_row_group_rows
 }
