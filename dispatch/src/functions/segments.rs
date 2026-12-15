@@ -4,8 +4,8 @@
 use crate::env::MAX_INLINE_STRING_VIEW;
 use crate::functions::needle::NeedleSearcher;
 use arrow::array::ByteView;
-use arrow_array::{Array, BooleanArray, StringViewArray};
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_array::{BooleanArray, StringViewArray};
+use arrow_buffer::BooleanBuffer;
 
 /// Matches every string that starts with `prefix`, ends with `suffix`, and
 /// contains each entry of `segments` in order and without overlap in between.
@@ -64,17 +64,21 @@ impl SegmentMatcher {
             .map(|segment| segment.scanned_buffers(col))
             .collect();
 
-        let mut bitmap = BooleanBufferBuilder::new(col.len());
-        for &view in col.views().iter() {
+        let views: &[u128] = col.views();
+
+        // The mask is packed a word of rows at a time, so the loop keeps no
+        // per-row write position in memory.
+        let matched = BooleanBuffer::collect_bool(views.len(), |row| {
+            let view = views[row];
             let len = view as u32 as usize;
 
-            let matched = if len < self.min_len {
+            if len < self.min_len {
                 false
             } else if len > MAX_INLINE_STRING_VIEW {
-                let bv = ByteView::from(view);
-                let buffer_index = bv.buffer_index as usize;
+                let byte_view = ByteView::from(view);
+                let buffer_index = byte_view.buffer_index as usize;
                 let (allocation, base_offset) = allocations[buffer_index];
-                let start = base_offset + bv.offset as usize;
+                let start = base_offset + byte_view.offset as usize;
                 let value = &allocation[start..start + len];
                 self.matches_anchors(value)
                     && self.matches_segments(|index, from| {
@@ -97,12 +101,10 @@ impl SegmentMatcher {
                             .find(&value[from..limit])
                             .map(|at| at + from)
                     })
-            };
+            }
+        });
 
-            bitmap.append(matched);
-        }
-
-        bitmap.finish().into()
+        matched.into()
     }
 
     /// Whether one row's bytes satisfy the two anchors. Length is checked by the
@@ -212,6 +214,18 @@ mod tests {
         let result = run("", &[], "", &values);
 
         assert_eq!(result, vec![true, true, true]);
+    }
+
+    #[test]
+    fn matches_rows_throughout_a_long_array() {
+        let values: Vec<String> = (0..200).map(|row| format!("value {row}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+
+        let result = run("", &["value", "19"], "", &values);
+
+        let matching_rows: Vec<usize> = (0..200).filter(|&row| result[row]).collect();
+        let expected_rows: Vec<usize> = [19, 119].into_iter().chain(190..200).collect();
+        assert_eq!(matching_rows, expected_rows);
     }
 
     #[test]

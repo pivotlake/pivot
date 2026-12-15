@@ -2,7 +2,7 @@ use crate::env::MAX_INLINE_STRING_VIEW;
 use crate::functions::needle::NeedleSearcher;
 use arrow::array::ByteView;
 use arrow_array::{Array, BooleanArray, StringViewArray};
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::BooleanBuffer;
 
 /// The `Contains` struct contains a specialized implementation for running contains with a needle
 /// (e.g., WHERE LIKE '%google%') on `StringViewArray`s. The search itself is
@@ -40,17 +40,18 @@ impl Contains {
     fn create_bitmask(&self, array: &StringViewArray) -> BooleanArray {
         let needle_len = self.searcher.needle_len();
         let buffers = self.searcher.scanned_buffers(array);
+        let views: &[u128] = array.views();
 
-        let row_count = array.len();
-        let mut bitmap = BooleanBufferBuilder::new(row_count);
-
-        for &view in array.views().iter() {
+        // The mask is packed a word of rows at a time, so the loop keeps no
+        // per-row write position in memory.
+        let found = BooleanBuffer::collect_bool(views.len(), |row| {
+            let view = views[row];
             let len = view as u32;
 
-            let found = if len as usize > MAX_INLINE_STRING_VIEW {
-                let bv = ByteView::from(view);
-                let buffer = buffers[bv.buffer_index as usize];
-                let start = bv.offset as usize + buffer.base_offset;
+            if len as usize > MAX_INLINE_STRING_VIEW {
+                let byte_view = ByteView::from(view);
+                let buffer = buffers[byte_view.buffer_index as usize];
+                let start = byte_view.offset as usize + buffer.base_offset;
                 buffer.contains_in_range(start, start + len as usize, needle_len)
             } else if len as usize >= needle_len {
                 let bytes = view.to_le_bytes();
@@ -60,14 +61,12 @@ impl Contains {
                     .is_some()
             } else {
                 false
-            };
-
-            bitmap.append(found);
-        }
+            }
+        });
 
         // A NULL input row must stay NULL in the mask (not `true`, which an
         // empty needle would otherwise produce), so the filter drops it.
-        BooleanArray::new(bitmap.finish(), array.nulls().cloned())
+        BooleanArray::new(found, array.nulls().cloned())
     }
 }
 
@@ -174,6 +173,18 @@ mod tests {
         assert!(result.value(0));
         assert!(result.is_null(1));
         assert!(result.value(2));
+    }
+
+    #[test]
+    fn matches_rows_throughout_a_long_array() {
+        let values: Vec<String> = (0..200).map(|row| format!("value {row}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+
+        let result = run("value 19", &values);
+
+        let matching_rows: Vec<usize> = (0..200).filter(|&row| result[row]).collect();
+        let expected_rows: Vec<usize> = std::iter::once(19).chain(190..200).collect();
+        assert_eq!(matching_rows, expected_rows);
     }
 
     #[test]
