@@ -235,6 +235,10 @@ impl PageAssembler {
         kind: PageKind,
         codec: CompressionCodec,
     ) -> WriteResult<EncodedPage> {
+        // A single value can take a page past the target. Check before
+        // reserving a second, potentially multi-gigabyte compression buffer.
+        let uncompressed_page_size =
+            i32::try_from(raw.len()).map_err(|_| WriteError::PageTooLarge(raw.len()))?;
         let compression_bound = compression::max_compressed_len(codec, raw.len());
         let mut scratch_slab;
         let mut oversized_scratch;
@@ -280,8 +284,9 @@ impl PageAssembler {
         };
         let header = PageHeader {
             r#type: page_type,
-            uncompressed_page_size: raw.len() as i32,
-            compressed_page_size: compressed.len() as i32,
+            uncompressed_page_size,
+            compressed_page_size: i32::try_from(compressed_len)
+                .map_err(|_| WriteError::PageTooLarge(compressed_len))?,
             crc: None,
             data_page_header,
             index_page_header: None,

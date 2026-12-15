@@ -435,9 +435,7 @@ fn write_offset_indexes(
         let offset_index_start = offset_indexes.len();
         let offset_index = OffsetIndex { page_locations };
         offset_index.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut offset_indexes))?;
-        written_page_locations
-            .push_chunk(&offset_index)
-            .expect("the page locations the writer made are in range");
+        written_page_locations.push_chunk(&offset_index)?;
         chunk.offset_index_offset = Some((offset_indexes_start + offset_index_start) as i64);
         chunk.offset_index_length = Some((offset_indexes.len() - offset_index_start) as i32);
     }
@@ -479,10 +477,13 @@ pub(super) fn write_leaf_chunk(
         let first_row_index = num_values;
         num_values += page.num_rows;
         uncompressed += (page.header_len + page.uncompressed_size) as i64;
+        // The offset index includes the header in its signed page size.
+        let page_size = i32::try_from(page.bytes.len())
+            .map_err(|_| WriteError::PageTooLarge(page.bytes.len()))?;
         out.append(page.bytes);
         page_locations.push(PageLocation {
             offset: page_offset as i64,
-            compressed_page_size: (out.len() - page_offset) as i32,
+            compressed_page_size: page_size,
             first_row_index,
         });
     }
