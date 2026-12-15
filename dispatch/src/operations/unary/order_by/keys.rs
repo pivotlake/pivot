@@ -273,7 +273,25 @@ pub(super) trait SortKey: Copy + Ord {
     /// Sets the lowest `bits` bits to zero, which are the columns appended
     /// last.
     fn clear_lowest_bits(&mut self, bits: u32);
+
+    /// Byte `byte_index` of the value, counted from the lowest byte. The
+    /// bytes from the highest to the lowest decide a comparison in that
+    /// order.
+    fn get_byte(&self, byte_index: u32) -> u8;
+
+    /// Sets in `self` every bit in which `left` and `right` differ.
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self);
+
+    /// A number that is the same for equal values and that differs for
+    /// most pairs of values that differ, in its high bits most of all. It
+    /// says where to look for a value in a table of values.
+    fn compute_table_hash(&self) -> u64;
 }
+
+/// What a [`SortKey`] word is multiplied by for
+/// [`SortKey::compute_table_hash`]: an odd number with about half its bits
+/// set, so that every bit of the word reaches the high bits of the product.
+const TABLE_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl SortKey for u32 {
     const BITS: u32 = u32::BITS;
@@ -290,6 +308,21 @@ impl SortKey for u32 {
     #[inline(always)]
     fn clear_lowest_bits(&mut self, bits: u32) {
         *self = ((u64::from(*self) >> bits) << bits) as u32;
+    }
+
+    #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        (*self >> (8 * byte_index)) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        *self |= left ^ right;
+    }
+
+    #[inline(always)]
+    fn compute_table_hash(&self) -> u64 {
+        u64::from(*self).wrapping_mul(TABLE_HASH_MULTIPLIER)
     }
 }
 
@@ -338,6 +371,29 @@ impl<const WORDS: usize> SortKey for Packed<WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
 
     #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        // The last word holds the lowest bytes.
+        let word = self.0[WORDS - 1 - (byte_index / 8) as usize];
+        (word >> (8 * (byte_index % 8))) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        for word in 0..WORDS {
+            self.0[word] |= left.0[word] ^ right.0[word];
+        }
+    }
+
+    #[inline(always)]
+    fn compute_table_hash(&self) -> u64 {
+        let mut hash = 0u64;
+        for word in 0..WORDS {
+            hash = (hash ^ self.0[word]).wrapping_mul(TABLE_HASH_MULTIPLIER);
+        }
+        hash
+    }
+
+    #[inline(always)]
     fn append_column(&mut self, bits: u32, column_value: u64) {
         // The same column is appended to every row, so which of the two
         // cases runs is the same from row to row.
@@ -380,6 +436,28 @@ pub(super) struct KeyedRow<Key> {
     pub(super) key: Key,
     pub(super) chunk: u32,
     pub(super) row: u32,
+}
+
+/// What [`PackedKeyPrefix::pack_rows`] reports about the keys it packed.
+pub(super) struct PackedKeys {
+    /// Whether the keys alone order the rows. They do not when a key column
+    /// is left out of the keys, or when some key holds only the first bytes
+    /// of its value. Rows with equal keys then still have to be compared on
+    /// the full key.
+    pub(super) order_the_rows: bool,
+    /// How many of a key's lowest bits belong to the first column in which
+    /// some row's key holds only the first bytes of its value, and to the
+    /// columns after it. The bits above them hold the same columns, whole,
+    /// in every key. Zero when every key holds every packed column whole.
+    pub(super) bits_from_first_cut_off_column: u32,
+}
+
+impl PackedKeys {
+    /// Keys that hold the whole sort key of every row.
+    pub(super) const WHOLE: Self = Self {
+        order_the_rows: true,
+        bits_from_first_cut_off_column: 0,
+    };
 }
 
 /// The length written to a key for a value longer than [`INLINE_VIEW_LEN`]
@@ -532,10 +610,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
     /// column at a time, so each column is read by a loop written for its
     /// type.
     ///
-    /// Returns whether the keys alone order the rows. They do not when a key
-    /// column is left out of the keys, or when some key holds only the first
-    /// bytes of its value. Rows with equal keys then still have to be
-    /// compared on the full key.
+    /// Returns what a sort has to know about the keys (see [`PackedKeys`]).
     ///
     /// A key that holds only the first bytes of a value has every column
     /// after that value set to zero. Two rows that agree up to those first
@@ -546,7 +621,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         column_bits: &[u32],
         rows: &[(u32, u32)],
         keyed_rows: &mut Vec<KeyedRow<Key>>,
-    ) -> bool {
+    ) -> PackedKeys {
         let key_bits: u32 = column_bits.iter().sum();
         assert!(key_bits <= Key::BITS);
         keyed_rows.clear();
@@ -559,6 +634,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         // how many bits the later columns take in the key.
         let mut entries_holding_a_value_prefix = Vec::new();
         let mut bits_after_column = key_bits;
+        let mut bits_from_first_cut_off_column = 0;
         for (column, &bits) in self.columns.iter().zip(column_bits) {
             if bits == 0 {
                 // A byte-view column whose values are all empty.
@@ -586,14 +662,22 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                         unreachable!("a fixed-width packed column has a normalized key reader")
                     )
                 }
-                PackedColumnValues::ViewBytes { chunks } => ViewChunk::append_values_to_keys(
-                    chunks,
-                    bits,
-                    descending_mask,
-                    bits_after_column,
-                    keyed_rows,
-                    &mut entries_holding_a_value_prefix,
-                ),
+                PackedColumnValues::ViewBytes { chunks } => {
+                    let cut_off_entries_before = entries_holding_a_value_prefix.len();
+                    ViewChunk::append_values_to_keys(
+                        chunks,
+                        bits,
+                        descending_mask,
+                        bits_after_column,
+                        keyed_rows,
+                        &mut entries_holding_a_value_prefix,
+                    );
+                    let cut_a_value_off =
+                        entries_holding_a_value_prefix.len() > cut_off_entries_before;
+                    if cut_a_value_off && bits_from_first_cut_off_column == 0 {
+                        bits_from_first_cut_off_column = bits_after_column + bits;
+                    }
+                }
             }
         }
         for &(entry, bits_of_later_columns) in &entries_holding_a_value_prefix {
@@ -601,7 +685,11 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                 .key
                 .clear_lowest_bits(bits_of_later_columns);
         }
-        column_bits.len() == self.key_column_count && entries_holding_a_value_prefix.is_empty()
+        PackedKeys {
+            order_the_rows: column_bits.len() == self.key_column_count
+                && entries_holding_a_value_prefix.is_empty(),
+            bits_from_first_cut_off_column,
+        }
     }
 }
 
