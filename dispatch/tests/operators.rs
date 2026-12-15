@@ -276,6 +276,75 @@ fn group_by_count_string_keys() {
 }
 
 #[test]
+fn group_by_oversized_string_keys() {
+    let dispatch = dispatch(1);
+    let full = "a".repeat(dispatch::BUFFER_SIZE);
+    let first = format!("{full}b");
+    let second = format!("{full}c");
+    let batch = strings_and_ints(&[&first, &full, &second, &first, &full, &first], &[0; 6]);
+
+    let results = values_input(&dispatch, vec![batch])
+        .record_batches()
+        .group_by_aggregate::<StringKeyExtractor, Compiled<(CountSlot,)>>(
+            vec![0],
+            vec![AggregationSlot::new(
+                AggregationKind::CountStar,
+                0,
+                DataType::Int64,
+            )],
+            None,
+            (),
+        )
+        .order_by_limit(vec![OrderBy::new(1, true, false)], 3)
+        .collect()
+        .unwrap();
+
+    assert_eq!(collect_i64s(&results, 1), [3, 2, 1]);
+    assert!(collect_strings(&results, 0) == [first, full, second]);
+}
+
+#[test]
+fn group_by_oversized_composite_key() {
+    let dispatch = dispatch(1);
+    let left = "a".repeat(dispatch::BUFFER_SIZE / 2);
+    let right = "b".repeat(dispatch::BUFFER_SIZE / 2);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "left",
+            Arc::new(StringViewArray::from(vec![left.as_str(); 2])) as ArrayRef,
+        ),
+        (
+            "right",
+            Arc::new(StringViewArray::from(vec![right.as_str(); 2])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+
+    let results = values_input(&dispatch, vec![batch])
+        .record_batches()
+        .group_by_aggregate::<RowKeyExtractor, Compiled<(CountSlot,)>>(
+            vec![0, 1],
+            vec![AggregationSlot::new(
+                AggregationKind::CountStar,
+                0,
+                DataType::Int64,
+            )],
+            None,
+            RowKeySchema::new(vec![DataType::Utf8View; 2], vec![false; 2]),
+        )
+        .collect()
+        .unwrap();
+
+    assert_eq!(collect_i64s(&results, 2), [2]);
+    for batch in &results {
+        batch.column(0).to_data().validate_full().unwrap();
+        batch.column(1).to_data().validate_full().unwrap();
+    }
+    assert!(collect_strings(&results, 0) == [left]);
+    assert!(collect_strings(&results, 1) == [right]);
+}
+
+#[test]
 fn group_by_count_int_keys() {
     let dispatch = dispatch(1);
     let batch = RecordBatch::try_new(

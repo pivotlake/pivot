@@ -108,7 +108,7 @@ pub struct RowScratch {
     /// Encoded key tuples, back to back.
     bytes: Vec<u8>,
     /// Row `i` occupies `bytes[offsets[i]..offsets[i + 1]]`.
-    offsets: Vec<u32>,
+    offsets: Vec<usize>,
 }
 
 /// Per-batch reader: the (possibly cast) key columns plus a borrow of the worker
@@ -222,7 +222,7 @@ impl<'b> RowReader<'b> {
             // so the probe never re-reads the buffer just to hash. Identical to
             // hashing the slice `row(i)` returns, so it matches the table's hasher.
             *slot = state.hash_one(&scratch.bytes[start..end]);
-            scratch.offsets.push(end as u32);
+            scratch.offsets.push(end);
             start = end;
         }
     }
@@ -231,6 +231,6 @@ impl<'b> RowReader<'b> {
     #[inline(always)]
     pub(super) fn row(&self, idx: usize) -> &[u8] {
         let off = &self.scratch.offsets;
-        &self.scratch.bytes[off[idx] as usize..off[idx + 1] as usize]
+        &self.scratch.bytes[off[idx]..off[idx + 1]]
     }
 }

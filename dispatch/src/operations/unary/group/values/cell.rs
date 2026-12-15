@@ -282,7 +282,7 @@ impl StringCell for i128 {
     ) -> (Field, ArrayRef) {
         let len = col.len();
         // The cells are valid `ArenaKey`s (StringView headers); reinterpret the
-        // slab as `u128` views (zero-copy) over the arena's ring buffers. A NULL
+        // slab as `u128` views (zero-copy) over the arena buffers. A NULL
         // group's cell is 0, a valid empty inline view, masked by `nulls`.
         let views = ScalarBuffer::<u128>::new(col.into_buffer(), 0, len);
         let buffers = arena.to_arrow_buffers();

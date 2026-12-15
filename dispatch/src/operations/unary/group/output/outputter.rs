@@ -288,8 +288,8 @@ impl<K: KeyExtractor, V: AggregationValue + ?Sized> GroupOutputter<K, V> {
                 .sum();
             total_in_place + scatter_rows > 2 * estimate
         };
-        // Wrap the arena's ring buffers once for the whole output phase (consume
-        // is done, so `next_idx` is final). Every partition job shares this one
+        // Wrap the arena buffers once after consumption, when every key has
+        // a stable buffer index. Every partition job shares this one
         // `Arc<[Buffer]>` for zero-copy string output, so a batch attaches it with
         // a single refcount bump instead of re-wrapping every buffer per batch.
         // Held by the jobs (and the batches they emit), never by the arena, so
