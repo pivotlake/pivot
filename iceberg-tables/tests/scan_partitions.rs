@@ -226,6 +226,33 @@ fn promote_columns_to_long(fixture: &Fixture, table: &Table) -> Arc<Table> {
 }
 
 #[tokio::test]
+async fn a_whole_day_delete_spans_a_daily_spec_and_its_hourly_successor() {
+    let days = [("at", "at_day", Transform::Day)];
+    let hours = [("at", "at_hour", Transform::Hour)];
+    let (fixture, daily) = create_events_table(&days).await;
+    append(&daily, vec![event(&days, "daily", 1, 1)]).await;
+    let hourly = repartition(&fixture, &hours);
+    let written = append(
+        &hourly,
+        vec![
+            event_at(&hours, "midday", 2, DAY_MICROS + DAY_MICROS / 2),
+            event(&hours, "tomorrow", 3, 2),
+        ],
+    )
+    .await;
+
+    let partial = written.plan_delete(&at_within(DAY_MICROS, DAY_MICROS + DAY_MICROS / 2));
+    let plan = Arc::new(written.plan_delete(&at_within_days(1, 2)).unwrap());
+    written.commit_delete(&plan).await.unwrap().unwrap();
+
+    assert!(matches!(
+        partial,
+        Err(iceberg_tables::Error::UnalignedDelete { .. })
+    ));
+    assert_eq!(support::paths(&load(&fixture)), ["tomorrow.parquet"]);
+}
+
+#[tokio::test]
 async fn a_delete_preserves_the_surviving_keys_in_a_manifest_written_before_promotion() {
     let (fixture, created) =
         create_table_of(&[column("v", Type::Int32)], &["v".to_string()], &[]).await;
