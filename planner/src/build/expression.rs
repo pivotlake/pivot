@@ -395,7 +395,9 @@ impl Function {
             },
             "*" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             "||" => Ok(Function::Concat(Concat::from_handle(func)?)),
-            "length" | "len" => Ok(Function::Length(Length::from_handle(func)?)),
+            "length" | "len" | "char_length" | "character_length" => {
+                Ok(Function::Length(Length::from_handle(func)?))
+            }
             "strlen" => Ok(Function::ByteLength(ByteLength::from_handle(func)?)),
             "format_bytes" => Ok(Function::FormatBytes(FormatBytes::from_handle(func)?)),
             // The `substring(x FROM a FOR b)` syntax binds to the same call.
