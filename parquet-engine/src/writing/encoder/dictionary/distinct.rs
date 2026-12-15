@@ -129,13 +129,20 @@ impl<'leaf> ValueBytes<'leaf> {
     fn find_run_end(&self, row: usize) -> usize {
         let next_row = row + 1;
         let run_length = match self {
-            Self::Fixed { bytes, width } => {
-                let value = &bytes[row * width..next_row * width];
-                bytes[next_row * width..]
-                    .chunks_exact(*width)
-                    .take_while(|other| *other == value)
-                    .count()
-            }
+            Self::Fixed { bytes, width } => match *width {
+                1 => count_fixed_repeats_after::<1>(bytes, row),
+                2 => count_fixed_repeats_after::<2>(bytes, row),
+                4 => count_fixed_repeats_after::<4>(bytes, row),
+                8 => count_fixed_repeats_after::<8>(bytes, row),
+                16 => count_fixed_repeats_after::<16>(bytes, row),
+                _ => {
+                    let value = &bytes[row * width..next_row * width];
+                    bytes[next_row * width..]
+                        .chunks_exact(*width)
+                        .take_while(|other| *other == value)
+                        .count()
+                }
+            },
             Self::StringView(values) => count_repeats_after(values, row),
             Self::BinaryView(values) => count_repeats_after(values, row),
             Self::String(values) => {
@@ -147,6 +154,20 @@ impl<'leaf> ValueBytes<'leaf> {
         };
         next_row + run_length
     }
+}
+
+/// How many values after the one at `row` hold, one after another, the same
+/// `WIDTH` bytes as it.
+///
+/// Values of a width known when compiling are compared as whole words.
+/// Values of a width only known when running are compared by a call each.
+fn count_fixed_repeats_after<const WIDTH: usize>(bytes: &[u8], row: usize) -> usize {
+    let values = bytes.as_chunks::<WIDTH>().0;
+    let value = values[row];
+    values[row + 1..]
+        .iter()
+        .take_while(|&&other| other == value)
+        .count()
 }
 
 /// How many rows after `row` hold, one after another, the same value as
