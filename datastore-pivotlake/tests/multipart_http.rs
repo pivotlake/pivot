@@ -48,12 +48,12 @@ fn compact() -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Record the request line and body before replying and closing the connection.
-fn reply(listener: &TcpListener, body: &str) -> (String, Vec<u8>) {
+/// Read one complete request before choosing how to respond.
+fn receive(listener: &TcpListener) -> (std::net::TcpStream, String, Vec<u8>) {
     const TIMEOUT: Duration = Duration::from_secs(10);
     listener.set_nonblocking(true).unwrap();
     let start = Instant::now();
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(error)
@@ -80,6 +80,11 @@ fn reply(listener: &TcpListener, body: &str) -> (String, Vec<u8>) {
     }
     let mut data = vec![0; length];
     input.read_exact(&mut data).unwrap();
+    (stream, line, data)
+}
+
+fn reply(listener: &TcpListener, body: &str) -> (String, Vec<u8>) {
+    let (mut stream, line, data) = receive(listener);
     write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"part\"\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     (line, data)
 }
@@ -142,4 +147,35 @@ fn failed_completion_aborts_and_removes_the_unpublished_file() {
     assert!(child.wait().unwrap().success());
     assert!(abort.starts_with("DELETE ") && abort.contains("uploadId=a%2Bb%3D"));
     assert!(delete.starts_with("DELETE /storage/v1/b/lake/o/"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn multipart_completion_uses_the_retried_parts_etag() {
+    if std::env::var_os(TEST_ENDPOINT).is_some() {
+        return compact().unwrap();
+    }
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let mut child = run_compaction(
+        &endpoint,
+        "multipart_completion_uses_the_retried_parts_etag",
+    );
+
+    reply(&server, "<Result><UploadId>retry</UploadId></Result>");
+    let (mut stream, original, _) = receive(&server);
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nETag: stale\r\nContent-Length: 1\r\n\r\n")
+        .unwrap();
+    drop(stream);
+    let (retry, _) = reply(&server, "");
+    let (_, xml) = reply(&server, "<Result><ETag>final</ETag></Result>");
+
+    assert!(child.wait().unwrap().success());
+    assert_eq!(original, retry);
+    assert!(
+        String::from_utf8(xml)
+            .unwrap()
+            .contains("<ETag>&quot;part&quot;</ETag>")
+    );
 }
