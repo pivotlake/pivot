@@ -45,11 +45,12 @@ uuid = { version = "1", features = ["v4"] }
 # the format version 3 deletion-vector work, plus the commits making its
 # `delete_vector` module public (apache/iceberg-rust#3461), handing out a
 # vector's bitmap, backporting the transaction action that replaces data
-# files (apache/iceberg-rust#3046), merging small manifests on commit when
-# asked, keeping a branch's retention and a snapshot's place in time across
-# commits, and letting a catalog name the metadata log entries a commit
-# drops, until a release carries them.
-iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-starting-manifest-list" }
+# files (apache/iceberg-rust#3046), adding one that removes data files with
+# their rows, rewriting a manifest whose partition column has since changed,
+# merging small manifests on commit when asked, keeping a branch's retention
+# and a snapshot's place in time across commits, and letting a catalog name
+# the metadata log entries a commit drops, until a release carries them.
+iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-delete-files" }
 # The table metadata cache looks every footer a scan takes up by its file's
 # path, and finds a held key by a borrowed view of it.
 ahash = { workspace = true }

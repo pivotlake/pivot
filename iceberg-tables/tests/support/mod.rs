@@ -24,7 +24,7 @@ use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableCacheSlot, TableMetadataCache,
 };
 use iceberg_tables::test_support::{Faults, FaultyStore, MemoryMetadataStore};
-use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
+use iceberg_tables::{Error, MetadataFile, MetadataStore, Table, TableLocation};
 use object_storage::{DataFileLocation, FileRef, LocalStore, ObjectPath, ObjectStore};
 use parquet::arrow::ArrowWriter;
 use parquet_engine::{FileStats, PartitionValues};
@@ -353,10 +353,20 @@ pub fn open_faulty_location(fixture: &Fixture, faults: &Arc<Faults>) -> TableLoc
 /// The fixture's table as a writer loads it whose store fails the way
 /// `faults` says, and counts the whole objects read from it.
 pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Arc<Table> {
+    load_over_faulty_stores(fixture, fixture.metadata_store.clone(), faults)
+}
+
+/// [`load_over_faulty_store`], of a table that commits through
+/// `metadata_store`.
+pub fn load_over_faulty_stores(
+    fixture: &Fixture,
+    metadata_store: Arc<dyn MetadataStore>,
+    faults: &Arc<Faults>,
+) -> Arc<Table> {
     let location = open_faulty_location(fixture, faults);
     Table::at(
         &test_pool(),
-        fixture.metadata_store.clone(),
+        metadata_store,
         location,
         &table_name(),
         fixture.cache_slot.clone(),

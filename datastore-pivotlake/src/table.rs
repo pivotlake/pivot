@@ -9,7 +9,8 @@ use crate::Error;
 use crate::file_entry::{FileEntry, PartitionValues};
 use crate::group_commit::CommitLock;
 use crate::table_format::{
-    CommitOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout, RemovedFile, Table,
+    CommitOutcome, DeleteOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
+    RemovedFile, Table,
 };
 use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
@@ -244,6 +245,47 @@ impl CatalogTable {
                     return Ok(());
                 }
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Delete the rows `conditions` are all true of, every row when there
+    /// are none, and return how many were deleted. `planned_field_ids` are
+    /// those of the version the conditions were planned on. Each attempt
+    /// selects the rows in the version it commits on, and this copy advances
+    /// to the version that committed, or stays where it was for the next
+    /// refresh when that could not be loaded. The caller holds the table's
+    /// [commit lock](field@Self::commit_lock), so only another process can
+    /// commit in between.
+    pub(crate) async fn delete_rows(
+        &mut self,
+        conditions: &Arc<[Expression]>,
+        planned_field_ids: Option<&[i32]>,
+    ) -> crate::Result<u64> {
+        self.refresh().await?;
+        loop {
+            match self
+                .table
+                .delete_rows(conditions, planned_field_ids)
+                .await?
+            {
+                DeleteOutcome::NothingToDelete => return Ok(0),
+                DeleteOutcome::Committed {
+                    table,
+                    deleted_rows,
+                } => {
+                    match table {
+                        Ok(committed) => self.table = committed,
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "the delete was committed, but its version could not be loaded; the next refresh loads it"
+                        ),
+                    }
+                    return Ok(deleted_rows);
+                }
+                DeleteOutcome::OutOfDate => {
+                    self.refresh().await?;
+                }
             }
         }
     }

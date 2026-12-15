@@ -51,7 +51,7 @@ SQL refers to it. `kind` selects the implementation:
 | Kind | Description |
 | --- | --- |
 | `pivotlake` | Pivot's own read-write tables, stored as Delta Lake tables of Parquet files in a local directory or a bucket. Also accepted as `pivot`. |
-| `iceberg` | The tables of an Iceberg REST catalog, read and appended to with `INSERT`. |
+| `iceberg` | The tables of an Iceberg REST catalog, read, appended to with `INSERT`, and deleted from with `DELETE`. |
 
 ### Default datastore
 
@@ -135,11 +135,13 @@ at every [refresh](#refresh).
 `INSERT` and `COPY` append to a catalog table: the rows are written as Parquet
 files under the table's data path, partitioned as the table's partition spec
 says (a transform such as `day(ts)` or `bucket(16, id)` is computed per row),
-and committed as one append snapshot through the catalog. A table is created
-and dropped through the catalog itself, and maintained by it: compaction,
-snapshot expiry and vacuum are the catalog's, not Pivot's. An `INSERT` into a
-format version 1 table is refused; a `NULL` in a column the table declares
-`required` fails the statement.
+and committed as one append snapshot through the catalog.
+[`DELETE`](/docs/reference/statements/delete/), which currently removes only
+whole files, commits one delete snapshot. A table is created and dropped
+through the catalog itself, and maintained by it: compaction, snapshot expiry
+and vacuum are the catalog's, not Pivot's. An `INSERT` into, or a `DELETE` from, a format
+version 1 table is refused; a `NULL` in a column the table declares `required`
+fails the statement.
 
 A table is served whatever types its columns have. Columns of the types
 Pivot does not read yet (`list`, `map`, `struct`, `binary`, `fixed`, `uuid`,
@@ -394,7 +396,7 @@ To compact a table on demand, use [`COMPACT`](/docs/reference/statements/compact
 
 ### Vacuum
 
-Compaction, `DROP TABLE`, and new commits leave files that the current
+Compaction, `DELETE`, `DROP TABLE`, and new commits leave files that the current
 version of a table no longer references. Vacuum deletes them once they are
 older than the table's retention window:
 

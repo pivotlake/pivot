@@ -92,8 +92,9 @@ use uuid::Uuid;
 
 use async_trait::async_trait;
 use catalog::datastore::{Datastore, DatastoreTableMetadata, DatastoreTransaction};
-use catalog::{CommitAction, CommitQueue, StagedCommit};
-use dispatch::{DataFlowDispatcher, DataFlowError, OneShotNullaryFactory, RecordBatchOperatorSpec};
+use catalog::{CommitAction, CommitQueue, StagedCommit, build_staging_spec};
+use dispatch::{DataFlowDispatcher, DataFlowError, RecordBatchOperatorSpec};
+use group_commit::CommitLock;
 use local_lock::LocalDatastoreLock;
 use maintenance::{MaintenanceStopped, MaintenanceTasks, StopSignal};
 use manifest::CatalogManifest;
@@ -105,6 +106,7 @@ use planner::catalog::{
     Result as CatalogResult, SchemaCreation, SchemaQualifiedTableName, TableCreation, TableDrop,
     TableRevision,
 };
+use planner::expression::Expression;
 pub use table::CatalogTable;
 use table::{TableFile, TableStorage, WrittenFiles};
 use table_format::{PartitionLayout, RemovedFile};
@@ -145,6 +147,10 @@ pub enum Error {
         "table at `{location}` cannot merge files whose partition records no value for the partition field `{field}`"
     )]
     PartitionValueMissing { location: String, field: String },
+    #[error(
+        "DELETE is supported in tables of the `iceberg` format; table at `{location}` is a Delta table"
+    )]
+    DeleteFromDeltaTable { location: String },
     #[error("table `{0}` already exists")]
     TableExists(String),
     #[error("table `{0}` does not exist")]
@@ -781,13 +787,7 @@ impl PivotlakeDatastore {
         data_change: bool,
     ) -> Result<()> {
         // Take only the lock handle now. Read the commit base on our turn.
-        let commit_lock = self
-            .tables_index
-            .read()
-            .unwrap()
-            .get_table_by_id(&id)
-            .ok_or_else(|| Error::TableNotFound(id.to_string()))?
-            .commit_lock();
+        let commit_lock = self.find_commit_lock(&id)?;
         let commit = |added| async move {
             let mut table = self
                 .table_handle_by_id(&id)
@@ -804,6 +804,38 @@ impl PivotlakeDatastore {
             let _committing = commit_lock.acquire_exclusive().await;
             commit(added).await
         }
+    }
+
+    /// Delete the rows of table `id` that `conditions` are all true of, every
+    /// row when there are none, as one version, and return how many that
+    /// version removed. `planned_field_ids` are those of the version the
+    /// conditions were planned on. Takes an exclusive turn at the
+    /// [commit lock](field@CatalogTable::commit_lock), so an INSERT or a merge
+    /// of this process commits either before the rows are selected or after
+    /// they are gone.
+    pub(crate) async fn delete_from_table(
+        &self,
+        id: Uuid,
+        conditions: &Arc<[Expression]>,
+        planned_field_ids: Option<&[i32]>,
+    ) -> Result<u64> {
+        let _committing = self.find_commit_lock(&id)?.acquire_exclusive().await;
+        let mut table = self
+            .table_handle_by_id(&id)
+            .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
+        let result = table.delete_rows(conditions, planned_field_ids).await;
+        self.publish_table(table);
+        result
+    }
+
+    /// The lock the writers of table `id` in this process take their turns
+    /// at.
+    fn find_commit_lock(&self, id: &Uuid) -> Result<Arc<CommitLock>> {
+        let index = self.tables_index.read().unwrap();
+        let table = index
+            .get_table_by_id(id)
+            .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
+        Ok(table.commit_lock())
     }
 
     /// Write the first table version, then publish it in the database manifest
@@ -1234,7 +1266,7 @@ impl PivotlakeTransaction {
 impl CommitAction<PivotlakeDatastore> for PendingSchemaCreation {
     /// Record the schema in the database manifest and publish it into the live
     /// schema set.
-    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<u64> {
         let changes = datastore.catalog_change_lock.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
@@ -1242,7 +1274,7 @@ impl CommitAction<PivotlakeDatastore> for PendingSchemaCreation {
         })
         .await
         .map_err(|error| CatalogError::Other(Box::new(error)))??;
-        Ok(())
+        Ok(0)
     }
 
     /// A schema creation writes nothing before its commit.
@@ -1253,9 +1285,9 @@ impl CommitAction<PivotlakeDatastore> for PendingSchemaCreation {
 impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
     /// Write the table's first version, register it in the database manifest
     /// and publish it into the live table set.
-    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<u64> {
         datastore.finalize_table_creation(*self).await?;
-        Ok(())
+        Ok(0)
     }
 
     /// A table creation writes nothing before its commit: the log is
@@ -1266,7 +1298,7 @@ impl CommitAction<PivotlakeDatastore> for PendingTableCreation {
 #[async_trait]
 impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
     /// Unregister the table from the database manifest and the live table set.
-    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<u64> {
         let changes = datastore.catalog_change_lock.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _changes = changes;
@@ -1274,7 +1306,7 @@ impl CommitAction<PivotlakeDatastore> for PendingTableDrop {
         })
         .await
         .map_err(|error| CatalogError::Other(Box::new(error)))??;
-        Ok(())
+        Ok(0)
     }
 
     /// A table drop writes nothing before its commit.
@@ -1290,10 +1322,10 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
     /// that committed since. A commit that did not succeed removes the files it
     /// wrote, as a discard does: nothing names them. A commit whose outcome
     /// is unknown may have succeeded, so its files stay.
-    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<u64> {
         let uploaded = self.uploaded_files.take();
         if uploaded.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let files: Vec<TableFile> = uploaded
             .iter()
@@ -1325,7 +1357,7 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
                 .expect("deleting uncommitted files panicked");
         }
         committed?;
-        Ok(())
+        Ok(0)
     }
 
     /// Delete every file the INSERT uploaded: none is in the log, so no reader
@@ -1333,6 +1365,25 @@ impl CommitAction<PivotlakeDatastore> for PendingInsert {
     fn discard(self: Box<Self>) {
         self.uploaded_files.delete_all();
     }
+}
+
+#[async_trait]
+impl CommitAction<PivotlakeDatastore> for PendingDelete {
+    /// Remove the rows from the table as it stands at the commit, not as
+    /// the transaction froze it.
+    async fn apply(self: Box<Self>, datastore: Arc<PivotlakeDatastore>) -> CatalogResult<u64> {
+        let deleted_rows = datastore
+            .delete_from_table(
+                self.table_id,
+                &self.conditions,
+                self.planned_field_ids.as_deref(),
+            )
+            .await?;
+        Ok(deleted_rows)
+    }
+
+    /// A delete writes nothing before its commit.
+    fn discard(self: Box<Self>) {}
 }
 
 #[async_trait]
@@ -1500,6 +1551,18 @@ pub(crate) struct PendingInsert {
     pub(crate) uploaded_files: UploadedFiles,
 }
 
+/// The rows one DELETE is to remove, waiting for its transaction to commit.
+/// Nothing is selected before that, so all it carries is what picks them.
+struct PendingDelete {
+    table_id: Uuid,
+    /// What the statement requires of a row it removes, all of them to be
+    /// true; none for every row.
+    conditions: Arc<[Expression]>,
+    /// The field ids of the version the DELETE was bound to, which say which
+    /// columns the conditions read; `None` for a format without them.
+    planned_field_ids: Option<Vec<i32>>,
+}
+
 /// The [`DatastoreTransaction`] a [`PivotlakeDatastore`] opens: one query's frozen
 /// [`PivotlakeSnapshot`] plus the commit actions its statements staged,
 /// awaiting commit in the order they were staged.
@@ -1617,7 +1680,7 @@ impl DatastoreTransaction for PivotlakeTransaction {
         Ok(())
     }
 
-    async fn commit(&self) -> CatalogResult<()> {
+    async fn commit(&self) -> CatalogResult<u64> {
         self.staged.commit().await
     }
 
@@ -1637,23 +1700,11 @@ struct PivotlakeSchemaCreation {
 
 impl SchemaCreation for PivotlakeSchemaCreation {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        // One nullary per worker, but only the first carries the creation; the
-        // rest no-op. Handing it out here rather than racing for it at run time
-        // is how the table-creation sink picks its staging worker too.
-        let mut creation = Some(self.creation.clone());
-        let factories: Vec<_> = (0..dispatcher.worker_count())
-            .map(|_| {
-                let carried = creation.take();
-                let commit_actions = self.commit_actions.clone();
-                OneShotNullaryFactory::new(move || {
-                    if let Some(creation) = carried {
-                        commit_actions.push(Box::new(creation));
-                    }
-                    None
-                })
-            })
-            .collect();
-        Ok(RecordBatchOperatorSpec::from_nullary(dispatcher, factories))
+        Ok(build_staging_spec(
+            dispatcher,
+            &self.commit_actions,
+            self.creation.clone(),
+        ))
     }
 }
 
@@ -1668,22 +1719,11 @@ struct PivotlakeTableDrop {
 
 impl TableDrop for PivotlakeTableDrop {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        // One nullary per worker, but only the first carries the drop; the
-        // rest no-op, exactly as the schema-creation sink stages.
-        let mut drop = Some(self.drop.clone());
-        let factories: Vec<_> = (0..dispatcher.worker_count())
-            .map(|_| {
-                let carried = drop.take();
-                let commit_actions = self.commit_actions.clone();
-                OneShotNullaryFactory::new(move || {
-                    if let Some(drop) = carried {
-                        commit_actions.push(Box::new(drop));
-                    }
-                    None
-                })
-            })
-            .collect();
-        Ok(RecordBatchOperatorSpec::from_nullary(dispatcher, factories))
+        Ok(build_staging_spec(
+            dispatcher,
+            &self.commit_actions,
+            self.drop.clone(),
+        ))
     }
 }
 

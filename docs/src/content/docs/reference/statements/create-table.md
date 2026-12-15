@@ -2,7 +2,7 @@
 title: "CREATE TABLE"
 description: Create a table, configure its layout, or adopt existing Parquet files.
 sidebar:
-  order: 4
+  order: 5
 ---
 
 `CREATE TABLE` creates an empty table or registers existing Parquet files as a
@@ -23,7 +23,10 @@ CREATE TABLE events (
 ```sql
 CREATE TABLE [IF NOT EXISTS] [[datastore.]schema.]table (
   column_name data_type [, ...]
-) [WITH (option = value [, ...])];
+)
+[PARTITIONED BY (term [, ...])]
+[SORTED BY (column_name [, ...])]
+[WITH (option = value [, ...])];
 ```
 
 ## Table name and columns
@@ -35,42 +38,44 @@ Unqualified names use the default datastore and schema.
 Each column has a name and a [data type](/docs/reference/data-types/).
 `IF NOT EXISTS` leaves an existing table in place.
 
-## Table options
+## Partitioning
 
-`WITH (...)` accepts the following options. Unknown option names are rejected.
+`PARTITIONED BY` keeps the rows of each partition in files of their own. A
+term is a column, or in an Iceberg table a transform of one:
 
-| Option | Value | Purpose |
-| --- | --- | --- |
-| `partition_by` | Comma-separated column names in a string | Partition newly written files. |
-| `sort_by` | Comma-separated column names in a string | Sort newly written rows. |
-| `with_pre_existing_parquets` | Directory path in a string | Adopt existing Parquet files. |
-
-### Partitioning
-
-`partition_by` selects partition columns in the declared order. Every named
-column must exist in the table declaration.
+| Term | Partitions by |
+| --- | --- |
+| `column` | The column's value |
+| `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)` | The period a date or timestamp falls in |
+| `bucket(n, column)` | A hash of the value, into `n` buckets |
+| `truncate(w, column)` | The value cut to width `w` |
 
 ```sql
-CREATE TABLE regional_events (id BIGINT, region VARCHAR)
-WITH (partition_by = 'region');
+CREATE TABLE daily_events (id BIGINT, region VARCHAR, ts TIMESTAMP)
+PARTITIONED BY (day(ts), region);
 ```
 
-### Sorting
+[DELETE](/docs/reference/statements/delete/) can currently remove only whole
+files, which a condition on whole partitions always does, so partition by the
+period you retain data by.
 
-`sort_by` selects sort columns in the declared order. It can be combined with
+## Sorting
+
+`SORTED BY` selects sort columns in the declared order. It can be combined with
 partitioning:
 
 ```sql
 CREATE TABLE sorted_events (id BIGINT, region VARCHAR, ts TIMESTAMP)
-WITH (partition_by = 'region', sort_by = 'ts');
+PARTITIONED BY (region) SORTED BY (ts);
 ```
 
 Sorting controls the layout of newly written rows. Use `ORDER BY` in a query
 when its returned rows need a particular order.
 
-### Adopt existing Parquet files
+## Adopt existing Parquet files
 
-`with_pre_existing_parquets` adopts Parquet files directly under a directory.
+The `with_pre_existing_parquets` option adopts Parquet files directly under a
+directory. It is the only option `WITH (...)` takes; any other is rejected.
 The declared schema must match those files.
 
 ```sql

@@ -134,20 +134,7 @@ impl Table {
     /// partitions leaves the files of the kept ones with the reader.
     pub(crate) fn select_scan_files(&self, selector: &FileSelector) -> Result<SelectedFiles> {
         let mut reader = ManifestReader::new(self, selector.compared_field_ids().collect());
-        let invalid_partition_metadata = |source| Error::InvalidPartitionMetadata {
-            table: self.name.to_string(),
-            source: Box::new(source),
-        };
-        let manifests = selector.select_manifests(self.manifest_list.list_data_manifests());
-        let mut tuple_values = Vec::new();
-        let mut keeps = |partition: &Arc<Partition>| {
-            selector
-                .may_partition_match(partition, &mut tuple_values)
-                .map_err(invalid_partition_metadata)
-        };
-        let partitions =
-            reader.match_partitions(&manifests, WantedPartitions::Matching(&mut keeps))?;
-        let partition_slices = reader.load_slices(&partitions)?;
+        let partition_slices = self.load_matching_slices(selector, &mut reader)?;
 
         let mut files = Vec::new();
         let mut column_stats = SelectedColumnStats::new(self);
@@ -163,7 +150,7 @@ impl Table {
         }
         tracing::debug!(
             table = %self.name,
-            partitions = partitions.len(),
+            partitions = partition_slices.len(),
             files = files.len(),
             "selected Iceberg files"
         );
@@ -173,6 +160,30 @@ impl Table {
             nan_free: column_stats.list_nan_free(),
             nullability: column_stats.into_nullability(),
         })
+    }
+
+    /// The files of each partition whose values the filters of `selector`
+    /// keep, by partition in their order, with the bounds `reader` reads: a
+    /// slice for each manifest the filters cannot rule out that holds one, in
+    /// manifest-list order.
+    pub(crate) fn load_matching_slices(
+        &self,
+        selector: &FileSelector,
+        reader: &mut ManifestReader<'_>,
+    ) -> Result<Vec<Vec<Arc<PartitionSlice>>>> {
+        let manifests = selector.select_manifests(self.manifest_list.list_data_manifests());
+        let mut tuple_values = Vec::new();
+        let mut keeps = |partition: &Arc<Partition>| {
+            selector
+                .may_partition_match(partition, &mut tuple_values)
+                .map_err(|source| Error::InvalidPartitionMetadata {
+                    table: self.name.to_string(),
+                    source: Box::new(source),
+                })
+        };
+        let partitions =
+            reader.match_partitions(&manifests, WantedPartitions::Matching(&mut keeps))?;
+        reader.load_slices(&partitions)
     }
 }
 
@@ -195,8 +206,26 @@ impl FileSelector {
     /// What `filters` require of the files of the table `metadata`
     /// describes.
     pub(crate) fn new(metadata: &TableMetadata, filters: &[Expression]) -> iceberg::Result<Self> {
+        let row_filters = pruning::bind_filters(metadata.current_schema(), filters);
+        Self::of_row_filters(metadata, row_filters)
+    }
+
+    /// What a row one of `filters` is false or NULL of requires of the files
+    /// of the table `metadata` describes: the filters are all true of every
+    /// row of a file this rules out.
+    pub(crate) fn new_not_matching(
+        metadata: &TableMetadata,
+        filters: &[Expression],
+    ) -> iceberg::Result<Self> {
+        let not_matching = pruning::bind_not_matching(metadata.current_schema(), filters);
+        Self::of_row_filters(metadata, vec![not_matching])
+    }
+
+    fn of_row_filters(
+        metadata: &TableMetadata,
+        row_filters: Vec<BoundPredicate>,
+    ) -> iceberg::Result<Self> {
         let schema = metadata.current_schema();
-        let row_filters = pruning::bind_filters(schema, filters);
         let mut partition_pruners = Vec::new();
         for partition_spec in metadata.partition_specs_iter() {
             let pruner = PartitionPruner::new(schema, partition_spec, &row_filters)?;
@@ -253,7 +282,7 @@ impl FileSelector {
         }
     }
 
-    /// The ids of the fields the filters compare with constants, each once:
+    /// The ids of the fields the filters read, each once:
     /// the columns whose bounds [`select_files`](Self::select_files) reads.
     pub(crate) fn compared_field_ids(&self) -> impl Iterator<Item = i32> {
         self.columns_of_unlisted_schema
@@ -312,6 +341,14 @@ impl BoundsSelection<'_> {
                 let [left, right] = children.inputs();
                 &self.may_match_predicate(left) | &self.may_match_predicate(right)
             }
+            BoundPredicate::Unary(test) => {
+                let field_id = test.term().field().id;
+                match test.op() {
+                    PredicateOperator::IsNull => self.may_hold_null(field_id),
+                    PredicateOperator::NotNull => self.may_hold_value(field_id),
+                    _ => BooleanBuffer::new_set(self.file_count),
+                }
+            }
             BoundPredicate::Binary(comparison) => self.may_match_comparison(
                 comparison.term().field().id,
                 comparison.op(),
@@ -328,6 +365,39 @@ impl BoundsSelection<'_> {
         }
     }
 
+    fn find_column(&self, field_id: i32) -> Option<&ComparedColumn> {
+        let mut columns = self.columns.iter();
+        columns.find(|column| column.field_id() == field_id)
+    }
+
+    /// A bit for each file: whether the field `field_id` may be NULL in some
+    /// row. A file the manifest records nothing of the field for may hold one.
+    fn may_hold_null(&self, field_id: i32) -> BooleanBuffer {
+        let files = &self.slice.files;
+        match files.find_stats_field(field_id) {
+            Some(field_position) => !&files.select_null_free(field_position),
+            None => BooleanBuffer::new_set(self.file_count),
+        }
+    }
+
+    /// A bit for each file: whether the field `field_id` may have an actual
+    /// value in some row, not NULL.
+    fn may_hold_value(&self, field_id: i32) -> BooleanBuffer {
+        if let Some(bounds) = self.slice.find_bounds(field_id) {
+            return !&bounds.only_nulls;
+        }
+        // The manifest records nothing of the field: a file without the
+        // column is NULL in every row, and any other may have a value.
+        let is_written = self
+            .find_column(field_id)
+            .is_none_or(ComparedColumn::is_written);
+        if is_written {
+            BooleanBuffer::new_set(self.file_count)
+        } else {
+            BooleanBuffer::new_unset(self.file_count)
+        }
+    }
+
     /// A bit for each file: whether it may hold a value of the field
     /// `field_id` that satisfies `<operator> constant` for one of
     /// `constants`. A field that is none of the compared columns is
@@ -338,11 +408,7 @@ impl BoundsSelection<'_> {
         operator: PredicateOperator,
         constants: impl ExactSizeIterator<Item = &'c Datum>,
     ) -> BooleanBuffer {
-        let Some(column) = self
-            .columns
-            .iter()
-            .find(|column| column.field_id() == field_id)
-        else {
+        let Some(column) = self.find_column(field_id) else {
             return BooleanBuffer::new_set(self.file_count);
         };
         let constant_count = constants.len();

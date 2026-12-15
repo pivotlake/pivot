@@ -222,6 +222,15 @@ impl CachedPartitionFiles {
         self.stats_field_ids.binary_search(&field_id).ok()
     }
 
+    /// Whether the manifest counts no NULL of the field standing at
+    /// `field_position` among [`stats_field_ids`](Self::stats_field_ids): a
+    /// bit for each file.
+    pub(crate) fn select_null_free(&self, field_position: usize) -> BooleanBuffer {
+        let file_count = self.count_files();
+        self.null_free
+            .slice(field_position * file_count, file_count)
+    }
+
     /// Whether one of the files `is_selected` has a bit set for may hold
     /// a NULL of the field standing at `field_position` among
     /// [`stats_field_ids`](Self::stats_field_ids): the manifest does not
@@ -231,10 +240,7 @@ impl CachedPartitionFiles {
         is_selected: &BooleanBuffer,
         field_position: usize,
     ) -> bool {
-        let file_count = self.count_files();
-        let null_free = self
-            .null_free
-            .slice(field_position * file_count, file_count);
+        let null_free = self.select_null_free(field_position);
         is_any_selected_outside(is_selected, &null_free)
     }
 

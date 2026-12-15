@@ -350,9 +350,10 @@ pub trait CatalogTransaction: Debug + Send + Sync {
     /// Commit this transaction: publish whatever it staged (an INSERT's uploaded
     /// files, a CREATE's table). A read-only transaction is a no-op. Async so a
     /// backend can hop blocking store I/O to the blocking pool; the composite
-    /// awaits each sub-transaction it opened.
-    async fn commit(&self) -> Result<()> {
-        Ok(())
+    /// awaits each sub-transaction it opened. Returns the number of rows its
+    /// DELETE removed, counted in the version it committed on.
+    async fn commit(&self) -> Result<u64> {
+        Ok(0)
     }
 
     /// Roll back this transaction: discard whatever it staged. Default: nothing,
@@ -491,6 +492,23 @@ pub trait BoundTable: Debug + Send + Sync {
     ) -> Result<RecordBatchOperatorSpec> {
         Err(
             Box::<dyn std::error::Error + Send + Sync>::from("this table does not support INSERT")
+                .into(),
+        )
+    }
+
+    /// Build a dispatch spec that stages the removal of the rows of this
+    /// table every one of `conditions` is true for, all of them when there
+    /// are none, and emits no rows. The query transaction's
+    /// [`commit`](CatalogTransaction::commit) removes them and counts them, or
+    /// fails, removing nothing, when the table cannot delete by the conditions
+    /// exactly. The default rejects DELETE.
+    fn compile_delete(
+        &self,
+        _conditions: &[Expression],
+        _dispatcher: &DataFlowDispatcher,
+    ) -> Result<RecordBatchOperatorSpec> {
+        Err(
+            Box::<dyn std::error::Error + Send + Sync>::from("this table does not support DELETE")
                 .into(),
         )
     }

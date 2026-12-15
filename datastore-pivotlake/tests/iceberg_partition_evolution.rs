@@ -202,3 +202,24 @@ fn losing_a_commit_race_rechecks_the_partition_layout() {
     let rows = db.execute("SELECT ts FROM t WHERE ts = 10");
     assert_eq!(collect_i64s(&rows, 0), [10]);
 }
+
+#[test]
+fn a_delete_judges_each_file_whatever_spec_it_was_written_under() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (ts BIGINT, p BIGINT) PARTITIONED BY (p)");
+    db.execute("INSERT INTO t VALUES (10, 1), (20, 2), (30, 2)");
+    repartition_by(&db, "t", "ts");
+    db.execute("INSERT INTO t VALUES (20, 1), (40, 1), (40, 3)");
+
+    let splitting = db.try_execute("DELETE FROM t WHERE ts = 20");
+    let rows_after_refusal = db.execute("SELECT ts FROM t ORDER BY ts");
+    db.execute("DELETE FROM t WHERE ts = 10 OR ts = 40");
+
+    assert!(splitting.unwrap_err().contains("whole files"));
+    assert_eq!(
+        collect_i64s(&rows_after_refusal, 0),
+        [10, 20, 20, 30, 40, 40]
+    );
+    let rows = db.execute("SELECT ts FROM t ORDER BY ts");
+    assert_eq!(collect_i64s(&rows, 0), [20, 20, 30]);
+}

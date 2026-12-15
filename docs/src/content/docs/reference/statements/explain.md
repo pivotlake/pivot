@@ -2,7 +2,7 @@
 title: "EXPLAIN"
 description: Inspect a query's physical plan, without running the query or with what each step did when it ran.
 sidebar:
-  order: 9
+  order: 10
 ---
 
 `EXPLAIN` shows the physical plan for a query without running the query.

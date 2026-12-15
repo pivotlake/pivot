@@ -77,8 +77,8 @@ use self::partition::DeltaPartition;
 use crate::file_entry::{ColumnStatFilter, FileEntry, PartitionEqFilter};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
-    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
+    CommitOutcome, CompactionFile, DeleteOutcome, ManifestId, PartitionFiles, PartitionHandle,
+    PartitionLayout, RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
 };
 use crate::{Error, Result};
 
@@ -780,6 +780,16 @@ impl Table for DeltaTable {
             ..self.clone()
         };
         Ok(CommitOutcome::Committed(Arc::new(next)))
+    }
+
+    async fn delete_rows(
+        &self,
+        _conditions: &Arc<[Expression]>,
+        _planned_field_ids: Option<&[i32]>,
+    ) -> Result<DeleteOutcome> {
+        Err(crate::Error::DeleteFromDeltaTable {
+            location: self.location.to_string(),
+        })
     }
 
     /// The table's `delta.deletedFileRetentionDuration`, or the datastore's

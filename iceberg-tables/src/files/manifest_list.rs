@@ -62,16 +62,23 @@ pub(crate) struct ListedManifest {
 struct PartitionFieldSummary {
     /// The field's place in a partition's tuple.
     position: usize,
-    /// The field's id, its lowest and highest values, whether one may be a
-    /// NaN, and whether every value is NULL.
+    /// The field's id, its lowest and highest values that are neither NULL nor
+    /// NaN, whether one may be a NaN, and whether some value and every value
+    /// is NULL.
     range: FieldRange,
-    /// Whether any file's value is NULL.
-    contains_null: bool,
 }
 
 impl ValueRange for PartitionFieldSummary {
     fn field_id(&self) -> i32 {
         self.range.field_id()
+    }
+
+    fn may_hold_null(&self) -> bool {
+        self.range.may_hold_null()
+    }
+
+    fn may_hold_value(&self) -> bool {
+        self.range.may_hold_value()
     }
 
     fn may_match_comparison(&self, operator: PredicateOperator, constant: &Datum) -> bool {
@@ -97,7 +104,7 @@ impl PartitionFieldSummary {
     /// as `None`.
     fn may_hold(&self, value: Option<&Literal>) -> bool {
         match value {
-            None => self.contains_null,
+            None => self.range.contains_null,
             Some(Literal::Primitive(value)) => {
                 let Some((lowest, highest)) = self.read_comparable_bounds() else {
                     return true;
@@ -118,7 +125,7 @@ impl PartitionFieldSummary {
     /// when it leaves several, or does not say.
     fn find_only_value(&self) -> Option<Option<Literal>> {
         match self.read_comparable_bounds() {
-            Some((lowest, highest)) if lowest == highest && !self.contains_null => {
+            Some((lowest, highest)) if lowest == highest && !self.range.contains_null => {
                 Some(Some(Literal::Primitive(lowest.clone())))
             }
             None if self.range.all_null => Some(None),
@@ -178,9 +185,9 @@ impl ListedManifest {
                         lower,
                         upper,
                         may_hold_nan,
+                        contains_null: summary.contains_null,
                         all_null: is_all_null,
                     },
-                    contains_null: summary.contains_null,
                 });
             }
         }

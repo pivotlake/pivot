@@ -399,6 +399,7 @@ pub fn try_insert_rows(
         .build()
         .unwrap()
         .block_on(transaction.commit())
+        .map(|_| ())
 }
 
 /// Stage an insert so the test can choose when and where its commit runs.
