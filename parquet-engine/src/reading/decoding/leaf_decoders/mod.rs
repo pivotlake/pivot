@@ -104,7 +104,7 @@ pub enum BuiltDictionary {
 /// Used as `Box<dyn LeafDecoder>` inside
 /// [`ColumnDecoder`](super::column_decoder::ColumnDecoder) so that leaves of
 /// different types can be stored in a single `Vec`.
-pub trait LeafDecoder {
+pub trait LeafDecoder: Send {
     /// Keep the definition level just below this optional leaf to distinguish
     /// an empty enclosing object from an absent one.
     fn track_parent_validity(&mut self) {}
@@ -112,6 +112,10 @@ pub trait LeafDecoder {
     fn parent_validity(&self) -> Option<&arrow_buffer::NullBuffer> {
         None
     }
+    /// Let go of that validity once the rows of the latest read are emitted.
+    /// A decoder that waits for its next range would otherwise keep the
+    /// buffer, and the block it is in, until that range comes.
+    fn forget_parent_validity(&mut self) {}
 
     /// Returns `true` if at least `size` rows can be decoded from the pages
     /// buffered so far.
@@ -178,10 +182,10 @@ pub use dispatch::arrays::ArrayBuilder;
 pub trait LeafType {
     type Builder: ArrayBuilder;
 
-    type Plain: DecodePlain<Builder = Self::Builder>;
-    type DeltaBinaryPacked: DecodeEncoding<Builder = Self::Builder>;
-    type DeltaLengthByteArray: DecodeEncoding<Builder = Self::Builder>;
-    type Rle: DecodeEncoding<Builder = Self::Builder>;
+    type Plain: DecodePlain<Builder = Self::Builder> + Send;
+    type DeltaBinaryPacked: DecodeEncoding<Builder = Self::Builder> + Send;
+    type DeltaLengthByteArray: DecodeEncoding<Builder = Self::Builder> + Send;
+    type Rle: DecodeEncoding<Builder = Self::Builder> + Send;
 
     /// The dictionary built from a page held in one contiguous buffer.
     type ContiguousDict: DictFromBytes<Builder = Self::Builder, Item = <Self::Builder as ArrayBuilder>::Element>;
@@ -260,7 +264,7 @@ pub trait Dict: Send + Sync + 'static {
     /// dictionary flavour. Primitive dictionaries take the native value;
     /// byte-view dictionaries take the raw bytes, because the value's Arrow
     /// view can only be resolved against a dictionary that has been built.
-    type EqConstant;
+    type EqConstant: Send;
 
     /// Converts a pushed-down constant into this dictionary flavour's own
     /// representation, or `None` when the scalar's type does not match the

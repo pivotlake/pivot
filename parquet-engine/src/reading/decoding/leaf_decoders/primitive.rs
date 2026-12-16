@@ -251,7 +251,7 @@ where
 {
     data: Vec<Bytes>,
     position: ReaderPosition,
-    _phantom: PhantomData<T>,
+    _phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: ArrowPrimitiveType> DecodePlain for PrimitivePlainDecoder<T>

@@ -73,9 +73,8 @@ integer_from_delta!(i8, u8, i16, u16, i32, u32, i64, u64, i128);
 /// page: through [`DeltaDecoder`] for the integers, which the encoding is
 /// defined for, and not at all for the floats.
 pub trait DeltaPacking: ArrowNativeType {
-    type Decoder<T: ArrowPrimitiveType<Native = Self>>: DecodeEncoding<
-        Builder = PrimitiveBuilder<T>,
-    >;
+    type Decoder<T: ArrowPrimitiveType<Native = Self>>: DecodeEncoding<Builder = PrimitiveBuilder<T>>
+        + Send;
 }
 
 macro_rules! integer_delta_packing {
@@ -122,7 +121,7 @@ where
     /// Values unpacked from the current miniblock and not yet handed out.
     ready: Vec<T::Native>,
     ready_pos: usize,
-    phantom: PhantomData<T>,
+    phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: ArrowPrimitiveType> DecodeEncoding for DeltaDecoder<T>

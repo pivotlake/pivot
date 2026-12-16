@@ -217,6 +217,11 @@ impl RowGroupDecoder {
         self.metadata.request_id()
     }
 
+    /// The row the range last taken on ends at: where this decoder stops.
+    pub(crate) fn end_row(&self) -> usize {
+        self.end_row
+    }
+
     pub fn row_group_index(&self) -> usize {
         self.metadata.row_group_index
     }
@@ -280,6 +285,9 @@ impl RowGroupDecoder {
             self.exhausted(),
             "a range is finished once its rows are emitted"
         );
+        for leaf_decoder in &mut self.leaf_decoders {
+            leaf_decoder.forget_parent_validity();
+        }
         self.range
             .take()
             .expect("a range is finished once, after being attached")
