@@ -278,16 +278,15 @@ impl RunLimiter {
         bucket_index: usize,
         bucket: &mut BucketRuns,
         allocator: &mut SlabAllocator,
-        sample_allocator: &mut SlabAllocator,
     ) -> Result<(), ArrowError> {
         if bucket.has_doubled_since_full_merge(MIN_ROWS_FOR_FULL_MERGE) {
             let runs = bucket.take_runs();
             let limited_run = self.merge_and_limit(runs, allocator, Some(bucket_index))?;
-            bucket.replace_with_fully_merged(limited_run, sample_allocator)?;
+            bucket.replace_with_fully_merged(limited_run);
         } else if bucket.unmerged_run_count() > MAX_UNMERGED_RUNS {
             let unmerged_runs = bucket.take_unmerged_runs();
             let limited_run = self.merge_and_limit(unmerged_runs, allocator, None)?;
-            bucket.push_merged_run(limited_run, sample_allocator)?;
+            bucket.push_merged_run(limited_run);
         }
         Ok(())
     }
