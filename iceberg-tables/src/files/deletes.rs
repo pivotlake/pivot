@@ -10,6 +10,10 @@
 //! position-delete file that may name several data files is read here, once
 //! for all of them, since no scan of one data file can tell which of its
 //! rows are another's.
+//!
+//! A data file with a deletion vector has no other delete applied to it: a
+//! writer adding the vector merges into it every position the file's
+//! position-delete files delete, so those are passed over for that file.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,8 +28,9 @@ use iceberg::spec::{
 };
 use object_storage::FileSlice;
 use parquet_engine::{
-    CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeleteSource, FileDeletes,
-    ParquetTable, TableColumns, load_file_row_groups, table_input,
+    CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeletedPositionsBlob,
+    DeletedPositionsFile, FileDeletes, ParquetTable, TableColumns, UnreadDeletes,
+    load_file_row_groups, table_input,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -129,16 +134,17 @@ struct DeleteFiles {
 /// delete from each of `files`: one per file, in order, `None` for a file
 /// nothing deletes from.
 ///
-/// A file's deletion vector, and each position-delete file whose every row
-/// names the file, are left for the scan to read when it reaches the file:
-/// they come back as where their positions are stored. The blobs of the
-/// files a commit touched share one Puffin file, and only the blob of the
-/// file is read from it. A deletion vector's entry counts the rows it
-/// deletes, so a file with nothing else deleting from it comes with that
-/// count.
+/// A file's deletion vector is left for the scan to read when it reaches the
+/// file, and is all that deletes from it: it comes back as where its blob is
+/// stored, with the count of the rows it deletes, which its entry records.
+/// The blobs of the files a commit touched share one Puffin file, and only
+/// the blob of the file is read from it.
 ///
-/// A position-delete file that may name several data files is read here,
-/// when its sequence number and the URIs it may name admit one of `files`,
+/// A file with no deletion vector loses the rows its position-delete files
+/// name. Each of those whose every row names the file is left for the scan
+/// to read too, and comes back as where it is stored. A position-delete file
+/// that may name several data files is read here, when its sequence number
+/// and the URIs it may name admit one of `files` with no deletion vector,
 /// and only its rows naming such a file count: their positions come back
 /// read.
 pub(crate) fn locate_file_deletes(
@@ -160,38 +166,45 @@ pub(crate) fn locate_file_deletes(
             None => files_of_several_data_files.push(delete_file),
         }
     }
-    let mut read =
-        read_position_deletes(&files_of_several_data_files, files, location, dispatcher)?;
+    let mut read = read_position_deletes(
+        &files_of_several_data_files,
+        files,
+        &delete_files.deletion_vectors,
+        location,
+        dispatcher,
+    )?;
     files
         .iter()
         .zip(read.iter_mut())
         .map(|(file, read)| {
-            let mut unread = Vec::new();
-            let deletion_vector = delete_files.deletion_vectors.get(file.uri());
-            if let Some(deletion_vector) = deletion_vector {
-                unread.push(locate_deletion_vector(deletion_vector, file, location)?);
+            if let Some(deletion_vector) = delete_files.deletion_vectors.get(file.uri()) {
+                let blob = locate_deletion_vector(deletion_vector, file, location)?;
+                return Ok(Some(FileDeletes::new(
+                    None,
+                    Some(UnreadDeletes::Blob(blob)),
+                    Some(deletion_vector.deleted_row_count),
+                )));
             }
-            let position_deletes = files_of_one_data_file
+            let position_files = files_of_one_data_file
                 .get(file.uri())
                 .into_iter()
                 .flatten()
-                .filter(|delete_file| delete_file.sequence_number >= file.sequence_number);
-            for delete_file in position_deletes {
-                unread.push(DeleteSource::ParquetFile {
-                    file: location.locate_file_at_uri(&delete_file.path, delete_file.size)?,
-                    columns: build_position_delete_columns(),
-                    collect: collect_positions_deleted_from(file.uri(), &delete_file.path),
-                });
-            }
+                .filter(|delete_file| delete_file.sequence_number >= file.sequence_number)
+                .map(|delete_file| {
+                    Ok(DeletedPositionsFile {
+                        file: location.locate_file_at_uri(&delete_file.path, delete_file.size)?,
+                        columns: build_position_delete_columns(),
+                        collect: collect_positions_deleted_from(file.uri(), &delete_file.path),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             let read = read.take();
-            if read.is_none() && unread.is_empty() {
+            if read.is_none() && position_files.is_empty() {
                 return Ok(None);
             }
-            // Only a deletion vector's entry counts rows it alone deletes.
-            let deleted_row_count = deletion_vector
-                .filter(|_| read.is_none() && unread.len() == 1)
-                .map(|deletion_vector| deletion_vector.deleted_row_count);
-            Ok(Some(FileDeletes::new(read, unread, deleted_row_count)))
+            let unread =
+                (!position_files.is_empty()).then(|| UnreadDeletes::ParquetFiles(position_files));
+            Ok(Some(FileDeletes::new(read, unread, None)))
         })
         .collect()
 }
@@ -202,7 +215,7 @@ fn locate_deletion_vector(
     deletion_vector: &DeletionVectorMetadata,
     file: &ScannedFile,
     location: &TableLocation,
-) -> Result<DeleteSource> {
+) -> Result<DeletedPositionsBlob> {
     let end = deletion_vector.offset.checked_add(deletion_vector.length);
     if end.is_none_or(|end| end > deletion_vector.puffin_size) {
         return Err(Error::DeletionVector {
@@ -222,7 +235,7 @@ fn locate_deletion_vector(
         read_deletion_vector(blob, deleted).map_err(invalid)?;
         Ok(())
     });
-    Ok(DeleteSource::Blob {
+    Ok(DeletedPositionsBlob {
         slice: FileSlice {
             file: location
                 .locate_file_at_uri(&deletion_vector.puffin_path, deletion_vector.puffin_size)?,
@@ -336,12 +349,14 @@ fn visit_position_delete_rows(
 }
 
 /// The positions `position_deletes` delete from each of `files`: one bitmap
-/// per file, in order, `None` for a file none of them deletes from. Each
-/// delete file that may name one of `files` is decoded whole; a row naming a
-/// file it may not delete from is passed over.
+/// per file, in order, `None` for a file none of them deletes from. They
+/// delete from no file with one of `deletion_vectors`. Each delete file that
+/// may name another of `files` is decoded whole; a row naming a file it may
+/// not delete from is passed over.
 fn read_position_deletes(
     position_deletes: &[&PositionDeleteFile],
     files: &[ScannedFile],
+    deletion_vectors: &HashMap<String, DeletionVectorMetadata>,
     location: &TableLocation,
     dispatcher: &DataFlowDispatcher,
 ) -> Result<Vec<Option<RoaringTreemap>>> {
@@ -352,6 +367,7 @@ fn read_position_deletes(
             let targets: HashMap<&str, usize> = files
                 .iter()
                 .enumerate()
+                .filter(|(_, file)| !deletion_vectors.contains_key(file.uri()))
                 .filter(|(_, file)| delete_file.may_delete_from(file.uri(), file.sequence_number))
                 .map(|(index, file)| (file.uri(), index))
                 .collect();

@@ -153,9 +153,9 @@ pub use operations::{
     StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, WideSum,
 };
 pub use operations::{
-    ChannelInputFull, ChannelInputSender, Consumer, DefaultUnaryFactory, MapFactory, OutputStatus,
-    Outputter, PipelineBreaker, RootUnaryOperatorFactory, Unary, UnaryFactory, UnaryOperator,
-    UnaryOperatorFactory,
+    ChannelInputFull, ChannelInputSender, Consumer, ConvergingUnaryOperatorFactory,
+    DefaultUnaryFactory, MapFactory, OutputStatus, Outputter, PipelineBreaker,
+    RootUnaryOperatorFactory, Unary, UnaryFactory, UnaryOperator, UnaryOperatorFactory,
 };
 
 // `max_background_threads` is capped well below its default (one per core):

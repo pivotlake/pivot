@@ -2,8 +2,9 @@
 //! rows a delete file names are left out of the data file it names, a delete
 //! file whose manifest entry rules out every file the scan reads is not read
 //! at all, and one whose entry says it names a single data file is read by
-//! the scan of that file, not when the scan is selected. The tests show what
-//! is read with a delete file the store does not hold.
+//! the scan of that file, not when the scan is selected. A data file with a
+//! deletion vector loses the rows the vector names and no other. The tests
+//! show what is read with a delete file the store does not hold.
 
 mod support;
 
@@ -156,6 +157,18 @@ fn write_position_deletes_naming(
         .file_size_in_bytes(bytes.len() as u64)
         .record_count(batch.num_rows() as u64);
     builder
+}
+
+/// Write the Puffin file `name` as one blob, the deletion vector of the
+/// rows at `positions` of the data file `data_file`, and hand back its
+/// manifest entry.
+fn write_deletion_vector(
+    fixture: &Fixture,
+    name: &str,
+    data_file: &str,
+    positions: &[u64],
+) -> DataFile {
+    write_deletion_vector_of(fixture, name, &build_uri(fixture, data_file), positions)
 }
 
 /// Write the Puffin file `name` as one blob, the deletion vector of the
@@ -447,4 +460,26 @@ async fn a_position_delete_file_whose_path_bounds_exclude_the_scanned_files_is_n
 
     assert_eq!(deleted, [("b.parquet".to_string(), vec![])]);
     assert!(selection_of_every_file.is_err());
+}
+
+#[tokio::test]
+async fn a_data_file_with_a_deletion_vector_loses_the_rows_the_vector_names_and_no_other() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletion_vector = write_deletion_vector(&fixture, "vectors.puffin", "a.parquet", &[0, 3]);
+    let mut of_one_file = build_absent_position_deletes(&fixture, "of-one-file.parquet");
+    let of_one_file = reference_data_file(&fixture, &mut of_one_file, "a.parquet");
+    let mut of_several_files = build_absent_position_deletes(&fixture, "of-several-files.parquet");
+    let of_several_files =
+        bound_file_paths(&fixture, &mut of_several_files, "a.parquet", "aa.parquet");
+
+    let delete_files = vec![deletion_vector, of_one_file, of_several_files];
+    let table = commit_delete_files(&fixture, &table, delete_files).await;
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![0, 3]),
+            ("b.parquet".to_string(), vec![])
+        ]
+    );
 }
