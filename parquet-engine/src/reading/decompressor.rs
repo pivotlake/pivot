@@ -73,6 +73,10 @@ pub struct Decompressor {
     /// apart, a page that waits never pins the buffer that the pages decoded
     /// at once cycle through.
     waiting_page_allocator: Option<SlabAllocator>,
+    /// Working memory for the waiting pages of a read over few of its row
+    /// group's rows. Such a page is gone long before one that waits out its
+    /// row group, and kept apart it does not leave holes among those.
+    briefly_waiting_page_allocator: Option<SlabAllocator>,
     snappy_decoder: Decoder,
     zstd_decoder: DCtx<'static>,
 }
@@ -83,6 +87,7 @@ impl Default for Decompressor {
             use_page_cache: true,
             page_allocator: None,
             waiting_page_allocator: None,
+            briefly_waiting_page_allocator: None,
             snappy_decoder: Decoder::new(),
             zstd_decoder: DCtx::create(),
         }
@@ -145,10 +150,12 @@ impl Decompressor {
     fn decompress_body(&mut self, page: &CompressedPage) -> Result<Vec<Bytes>> {
         let size = page.header.uncompressed_page_size as usize;
         if !self.use_page_cache {
-            let allocator = if page.row_group.waits_to_be_decoded() {
-                &mut self.waiting_page_allocator
-            } else {
+            let allocator = if !page.row_group.waits_to_be_decoded() {
                 &mut self.page_allocator
+            } else if page.row_group.selects_few_of_its_rows() {
+                &mut self.briefly_waiting_page_allocator
+            } else {
+                &mut self.waiting_page_allocator
             };
             let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(false));
             let mut slabs = allocator.get_aligned_slabs(size, 1);

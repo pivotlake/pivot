@@ -482,6 +482,17 @@ impl QueryRowGroupMetadata {
         self.decode_gate.is_some()
     }
 
+    /// Whether this read selects a small part of its row group's rows. A
+    /// consumer that takes a row group's rows in order is through with such
+    /// a read soon after it starts on it, while a read over most of the row
+    /// group lasts as long as the row group does.
+    pub(crate) fn selects_few_of_its_rows(&self) -> bool {
+        match &self.selection {
+            RowSelection::Range(rows) => (rows.len() as i64) * 8 < self.num_rows(),
+            RowSelection::All | RowSelection::Indices(_) => false,
+        }
+    }
+
     /// Whether the first rows this read selects may be decoded now.
     pub(crate) fn allows_decoding_its_first_rows(&self) -> bool {
         let first_row = match &self.selection {
