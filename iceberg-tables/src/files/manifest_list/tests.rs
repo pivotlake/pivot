@@ -209,6 +209,16 @@ struct EntryRange<'a> {
     data: &'a DataFile,
 }
 
+impl EntryRange<'_> {
+    /// Whether the entry records a bound or a null count of the column.
+    fn records_column(&self) -> bool {
+        let field_id = self.column.id;
+        self.data.lower_bounds().contains_key(&field_id)
+            || self.data.upper_bounds().contains_key(&field_id)
+            || self.data.null_value_counts().contains_key(&field_id)
+    }
+}
+
 impl ValueRange for EntryRange<'_> {
     fn field_id(&self) -> i32 {
         self.column.id
@@ -221,6 +231,9 @@ impl ValueRange for EntryRange<'_> {
             // the column, with bounds of a type that is not known.
             None => None,
             Some(file_schema) => match file_schema.field_by_id(field_id) {
+                // The entry recording something of the column says the
+                // file has it, in a type that is not known.
+                None if self.records_column() => None,
                 None => return false,
                 Some(stored_field) => Some(stored_field),
             },
@@ -297,9 +310,11 @@ impl ListedManifests {
                         ..ManifestEntry::clone(entry)
                     })
                     .collect();
+                let written = Schema::clone(&schemas[schema_id]).into_builder();
+                let written = written.with_schema_id(schema_id as i32).build().unwrap();
                 let manifest = Manifest::new(
                     ManifestMetadata {
-                        schema_id: schema_id as i32,
+                        schema: Arc::new(written),
                         ..manifest.metadata().clone()
                     },
                     entries,
@@ -333,7 +348,7 @@ impl ListedManifests {
             let spec_id = manifest.metadata().partition_spec().spec_id();
             let file_schema = self
                 .table_metadata
-                .schema_by_id(manifest.metadata().schema_id());
+                .schema_by_id(manifest.metadata().schema().schema_id());
             for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
                 let data = entry.data_file();
                 let (_, kept) = partitions
@@ -518,6 +533,23 @@ fn missing_metrics_are_unknown_and_an_all_null_column_matches_nothing() {
     let kept = selected(&schema, &manifests, &long_predicate(CompareType::Equal, 5));
 
     assert_eq!(kept, ["unknown"]);
+}
+
+#[test]
+fn a_file_with_bounds_for_a_column_its_manifests_schema_lacks_is_kept() {
+    let current = schema(2, "added", PrimitiveType::Long);
+    let stored = schema(1, "original", PrimitiveType::Long);
+    let bounded = file("bounded")
+        .null_value_counts(HashMap::from([(2, 0)]))
+        .lower_bounds(HashMap::from([(2, Datum::long(5))]))
+        .upper_bounds(HashMap::from([(2, Datum::long(5))]))
+        .build()
+        .unwrap();
+    let manifests = [manifest(&stored, unpartitioned(&stored), vec![bounded])];
+
+    let kept = selected(&current, &manifests, &long_predicate(CompareType::Equal, 5));
+
+    assert_eq!(kept, ["bounded"]);
 }
 
 #[test]

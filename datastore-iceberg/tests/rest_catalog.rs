@@ -1761,6 +1761,32 @@ fn a_predicate_on_an_added_column_keeps_the_files_that_predate_it() {
     assert_eq!(int64_column(&extremes, 2), [Some(1)]);
 }
 
+/// Spark names the schema a manifest was written under only inside the
+/// schema the manifest holds, and the files it adds after `ALTER TABLE` hold
+/// the new column: a comparison with it finds their rows, beside an older
+/// file that reads as NULL.
+#[test]
+fn a_predicate_on_a_column_spark_added_finds_the_rows_spark_inserted() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("spark_evolved", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    harness.spark_sql(
+        "ALTER TABLE spark_evolved.orders ADD COLUMN region STRING;
+         INSERT INTO spark_evolved.orders VALUES (2, 'bob', 2.0, 'eu'), (3, 'cy', 3.0, 'us');",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let [in_europe, with_region, without_region] =
+        ["region = 'eu'", "region IS NOT NULL", "region IS NULL"].map(|condition| {
+            let sql = format!("SELECT id FROM spark_evolved.orders WHERE {condition} ORDER BY id");
+            int64_column(&harness.query(&catalog, &mut planner, &sql), 0)
+        });
+
+    assert_eq!(in_europe, [Some(2)]);
+    assert_eq!(with_region, [Some(2), Some(3)]);
+    assert_eq!(without_region, [Some(1)]);
+}
+
 #[test]
 fn missing_tables_and_nested_namespaces_do_not_bind() {
     let Some(harness) = harness() else { return };

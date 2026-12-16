@@ -90,7 +90,7 @@ impl Table {
         manifest: &Manifest,
         recorded: &mut Vec<(Partition, AddedDataFile)>,
     ) -> Result<()> {
-        let schema_id = manifest.metadata().schema_id();
+        let schema_id = manifest.metadata().schema().schema_id();
         let spec_id = manifest.metadata().partition_spec().spec_id();
         for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
             let data = entry.data_file();

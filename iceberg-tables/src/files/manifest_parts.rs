@@ -528,16 +528,15 @@ impl CachedColumnBounds {
     /// not, and any other may unless its bounds rule the comparison out. A
     /// bound the manifest does not record rules nothing out, and neither do
     /// bounds that do not order against the constant
-    /// ([`BoundComparison::Unknown`]).
+    /// ([`BoundComparison::Unknown`]), such as those of a column the
+    /// manifest's schema does not have: that the manifest records something
+    /// of the column says the files have it.
     pub(crate) fn may_match_comparison(
         &self,
         column: &ComparedColumn,
         operator: PredicateOperator,
         constant: &Datum,
     ) -> BooleanBuffer {
-        if !column.is_written() {
-            return BooleanBuffer::new_unset(self.only_nulls.len());
-        }
         let Some(bounds) = &self.bounds else {
             return !&self.only_nulls;
         };
@@ -594,7 +593,9 @@ impl GroupedManifest {
     /// file that is not Parquet, or one whose partition tuple holds a value
     /// that is not a primitive, is refused.
     pub(crate) fn group(table: &str, manifest: Manifest) -> Result<Self> {
-        let schema_id = manifest.metadata().schema_id();
+        // The manifest's own `schema-id` key is optional, and the spec crate
+        // reads 0 for a manifest without it: the schema it holds names the id.
+        let schema_id = manifest.metadata().schema().schema_id();
         let partition_spec_id = manifest.metadata().partition_spec().spec_id();
         let mut partitions: BTreeMap<Arc<Partition>, PartitionEntries> = BTreeMap::new();
         // The partition of the entry before: a manifest's entries mostly
