@@ -1484,7 +1484,7 @@ fn two_binary_values_can_share_a_page_larger_than_a_ring_buffer() {
     // 768 KiB is below the page target. Adding 1.5 MiB crosses the slab limit.
     const FIRST_VALUE_BYTES: usize = 768 * 1024;
     let mut bytes = vec![0; 3 * FIRST_VALUE_BYTES];
-    for chunk in bytes.chunks_exact_mut(size_of::<uuid::Uuid>()) {
+    for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
         chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     }
     let (first, second) = bytes.split_at(FIRST_VALUE_BYTES);

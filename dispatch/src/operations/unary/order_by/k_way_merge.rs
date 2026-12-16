@@ -1839,7 +1839,7 @@ mod tests {
     // Odd runs hold separate copies of equal strings. Even runs share their bytes.
     fn repeated_key_run(run: usize) -> MergeRun {
         let mut keys = StringViewBuilder::new();
-        if run % 2 == 0 {
+        if run.is_multiple_of(2) {
             keys = keys.with_deduplicate_strings();
         }
         let rows = repeated_key_rows(run);

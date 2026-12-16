@@ -17,7 +17,7 @@ fn input(rows: usize) -> RecordBatch {
     let mut payload = BinaryBuilder::with_capacity(rows, rows * PAYLOAD_BYTES);
     for _ in 0..rows {
         let mut bytes = [0; PAYLOAD_BYTES];
-        for chunk in bytes.chunks_exact_mut(size_of::<uuid::Uuid>()) {
+        for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
             chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
         payload.append_value(bytes);
@@ -190,7 +190,7 @@ fn compaction_preserves_a_binary_value_spanning_three_ring_buffers() {
         return;
     };
     let mut bytes = vec![0; 2 * dispatch::BUFFER_SIZE + 1024];
-    for chunk in bytes.chunks_exact_mut(size_of::<uuid::Uuid>()) {
+    for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
         chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     }
     let payload: ArrayRef = Arc::new(arrow_array::BinaryArray::from_iter_values([
