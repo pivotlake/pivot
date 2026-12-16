@@ -462,7 +462,9 @@ impl PartAssembler {
             // the columns that have arrived for them already do. They are
             // also taken to if, at the size of the groups so far, they would
             // fill it with a quarter to spare: waiting for their columns
-            // would hold half a file of finished groups in memory.
+            // would hold half a file of finished groups in memory. For the
+            // same reason they are taken to stay in this file if they would
+            // miss half a file by a quarter, and go to it as they finish.
             if self
                 .current_file
                 .as_ref()
@@ -479,10 +481,10 @@ impl PartAssembler {
                         allocator,
                         output,
                     )?;
-                } else if !end_of_input {
+                } else if !end_of_input && expected_bytes_to_come > half_a_file - half_a_file / 4 {
                     break;
                 }
-                // At end of input a smaller tail stays in the current file.
+                // A smaller tail stays in the current file.
             }
 
             let Some(file) = &mut self.current_file else {
