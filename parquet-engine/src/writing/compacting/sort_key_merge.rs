@@ -260,11 +260,7 @@ impl SortKeyMergePlanner {
     ) -> dispatch::UnaryResult<bool> {
         let mut planned_a_merge = false;
         loop {
-            let merged_groups = self.next_output_row as usize / self.output_row_group_rows;
-            let encoded_groups =
-                self.sort_columns_encoded.load(Ordering::Relaxed) / self.order_by.len();
-            self.is_waiting_for_encoding =
-                merged_groups > encoded_groups + OUTPUT_GROUPS_MERGED_AHEAD_OF_ENCODING;
+            self.is_waiting_for_encoding = self.is_far_ahead_of_encoding();
             if self.is_waiting_for_encoding {
                 break;
             }
@@ -282,6 +278,15 @@ impl SortKeyMergePlanner {
             dispatch::waker::waker_set().notify_all();
         }
         Ok(planned_a_merge)
+    }
+
+    /// Whether the merged keys are further ahead of the ones whose sort
+    /// columns are encoded than they may be.
+    fn is_far_ahead_of_encoding(&self) -> bool {
+        let merged_groups = self.next_output_row as usize / self.output_row_group_rows;
+        let encoded_groups =
+            self.sort_columns_encoded.load(Ordering::Relaxed) / self.order_by.len();
+        merged_groups > encoded_groups + OUTPUT_GROUPS_MERGED_AHEAD_OF_ENCODING
     }
 
     /// Merge all keys through the current upper bound and request more input.
@@ -488,6 +493,11 @@ impl Unary<RecordBatch, SortKeyMergeJob> for SortKeyMergePlanner {
         }
         self.plan_merges(sender)?;
         Ok(())
+    }
+
+    /// Planning stopped for the encoders, and they have caught up.
+    fn can_release_held_work(&self) -> bool {
+        self.is_waiting_for_encoding && !self.is_far_ahead_of_encoding()
     }
 
     /// Go on planning once the encoders have caught up with the merged keys.

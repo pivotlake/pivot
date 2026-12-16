@@ -470,6 +470,34 @@ pub fn init_waker_set(set: WakerSet) {
     });
 }
 
+/// Work an operator holds back until something outside its dataflow lets it
+/// go: a stage further down that is ready for it, or another dataflow.
+///
+/// Whoever lets such work go says so with [`HeldWork::note_release`], and
+/// wakes the workers. A worker then runs the operators that
+/// [can release work](crate::operations::Operator::can_release_held_work)
+/// ahead of the stages downstream of them. Those stages could otherwise keep
+/// the worker busy for a long time while every other worker waits for what
+/// it holds.
+pub struct HeldWork;
+
+/// How many times held work has been let go, over all dataflows.
+static HELD_WORK_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+impl HeldWork {
+    /// Record that some held work may go on now. Call it after the state the
+    /// holder looks at is updated, and before waking the workers.
+    pub fn note_release() {
+        HELD_WORK_RELEASES.fetch_add(1, Ordering::Release);
+    }
+
+    /// How many releases have been recorded. A holder that found nothing to
+    /// let go looks again only once this has moved.
+    pub fn count_releases() -> usize {
+        HELD_WORK_RELEASES.load(Ordering::Acquire)
+    }
+}
+
 /// Return the cross-node waker set installed on the current worker thread.
 ///
 /// Like [`crate::memory::memory_ctx`], this assumes worker startup or test setup

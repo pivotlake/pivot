@@ -361,7 +361,7 @@ impl ReadScheduler {
 
         // A range cutter holding rows back for a stripe may be asleep.
         if started_decoding {
-            crate::types::metadata::note_decode_gate_opened();
+            dispatch::waker::HeldWork::note_release();
             dispatch::waker::waker_set().notify_all();
         }
     }

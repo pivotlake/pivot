@@ -126,7 +126,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         let Some(order) = &self.release_order else {
             // A read whose decoding is held back waits here, where it is
             // still compressed, until its first rows may be decoded.
-            let gate_openings = crate::types::metadata::count_decode_gate_openings();
+            let gate_openings = dispatch::waker::HeldWork::count_releases();
             if self.gate_openings_when_all_held_back == Some(gate_openings) {
                 return None;
             }
@@ -303,6 +303,15 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
             }
             None => Ok(read_status),
         }
+    }
+
+    /// Completed reads wait here for their gates, and a gate has opened since
+    /// they were all found held back.
+    fn can_release_held_work(&self) -> bool {
+        self.release_order.is_none()
+            && !self.fetched_row_groups.is_empty()
+            && self.gate_openings_when_all_held_back
+                != Some(dispatch::waker::HeldWork::count_releases())
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {

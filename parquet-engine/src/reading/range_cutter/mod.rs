@@ -242,14 +242,21 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
         Ok(())
     }
 
+    /// A gate has opened since the cutter last looked. The rows it lets
+    /// through are in the reads held back here, or in pages on their way
+    /// here: a read is sent on from the fetcher when its gate opens.
+    fn can_release_held_work(&self) -> bool {
+        dispatch::waker::HeldWork::count_releases() != self.gate_openings_seen
+    }
+
     /// Emit the ranges whose gates have opened since they were held back.
     fn run(
         &mut self,
         output: &mut dyn Sender<DecodeRange>,
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<dispatch::WorkStatus> {
-        let gate_openings = crate::types::metadata::count_decode_gate_openings();
-        if self.held_back.is_empty() || gate_openings == self.gate_openings_seen {
+        let gate_openings = dispatch::waker::HeldWork::count_releases();
+        if gate_openings == self.gate_openings_seen {
             return Ok(dispatch::WorkStatus::Pending);
         }
         self.gate_openings_seen = gate_openings;

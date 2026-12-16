@@ -327,7 +327,7 @@ impl InputFile {
             .decodable_rows
             .fetch_max(decodable_rows as u32, AtomicOrdering::AcqRel);
         if previous < decodable_rows as u32 {
-            crate::types::metadata::note_decode_gate_opened();
+            dispatch::waker::HeldWork::note_release();
         }
     }
 

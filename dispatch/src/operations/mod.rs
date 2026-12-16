@@ -149,6 +149,13 @@ pub trait Operator {
     /// Returns [`WorkStatus::Ran`] if work was done, [`Pending`](WorkStatus::Pending) otherwise.
     fn run_cpu_work(&mut self, io: &mut OperatorIO) -> Result<WorkStatus>;
 
+    /// Whether the operator has work it held back that it may be able to let
+    /// go now (see [`HeldWork`](crate::waker::HeldWork)). The worker runs
+    /// such an operator ahead of the stages downstream of it.
+    fn can_release_held_work(&self) -> bool {
+        false
+    }
+
     /// Handle a completed logical read. Dispatch has already resolved cache
     /// hits and committed any physical reads before making this callback.
     fn process_read_response(

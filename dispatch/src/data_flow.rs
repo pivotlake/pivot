@@ -362,6 +362,10 @@ pub struct DataFlow {
     /// `(dataflow, operator)` before the id, so one counter keeps identifiers
     /// unique everywhere an operator can observe them.
     next_request_id: usize,
+    /// The count of [held work](crate::waker::HeldWork) releases when no
+    /// operator of this dataflow had held work to let go. The operators are
+    /// asked again only once it has moved.
+    held_work_releases_seen: usize,
     /// Whether this dataflow is being profiled. While any profiled dataflow is
     /// live the worker runs *only* profiled dataflows (see
     /// [`crate::profiler`]), so a `perf` capture isn't polluted by other work
@@ -475,6 +479,7 @@ impl DataFlow {
             err_tx,
             stats: StatsCollector::new(stats_tx, collect_stats, operator_count),
             next_request_id: 0,
+            held_work_releases_seen: 0,
             #[cfg(feature = "perf")]
             profiled: false,
             registered_evictors,
@@ -738,6 +743,26 @@ impl DataFlow {
     pub fn run_ready_cpu_work(&mut self, requester: &RefCell<IORequester>) -> WorkStatus {
         self.try_run_or(WorkStatus::Ran, |d| {
             let mut io = OperatorIO::new(requester, d.id, 0, &mut d.stats, &mut d.next_request_id);
+            // Held work that may go on now goes first. The stages after its
+            // holder would be run before it, and can keep this worker busy
+            // while the others wait for that work.
+            let held_work_releases = crate::waker::HeldWork::count_releases();
+            if held_work_releases != d.held_work_releases_seen {
+                let released = d.graph.traverse_forwards(|node_id, operator| {
+                    if !operator.can_release_held_work() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    io.set_operator_idx(node_id);
+                    Ok(match operator.run_cpu_work(&mut io)? {
+                        WorkStatus::Ran => ControlFlow::Break(()),
+                        WorkStatus::Pending => ControlFlow::Continue(()),
+                    })
+                })?;
+                if released.is_break() {
+                    return Ok(WorkStatus::Ran);
+                }
+                d.held_work_releases_seen = held_work_releases;
+            }
             d.graph
                 .traverse_backwards(|node_id, operator| {
                     io.set_operator_idx(node_id);
@@ -1191,6 +1216,62 @@ mod tests {
         fn try_finish(&mut self) -> crate::operations::Result<FinishStatus> {
             Ok(FinishStatus::Pending)
         }
+    }
+
+    /// Counts its runs like [`CountingOperator`], and always has held work
+    /// to let go.
+    struct HoldingOperator(Arc<AtomicUsize>);
+    impl Operator for HoldingOperator {
+        fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> crate::operations::Result<WorkStatus> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(WorkStatus::Ran)
+        }
+        fn can_release_held_work(&self) -> bool {
+            true
+        }
+        fn process_fs_write_response(
+            &mut self,
+            _request: FsWriteRequest,
+        ) -> crate::operations::Result<()> {
+            Ok(())
+        }
+        fn process_http_upload_response(
+            &mut self,
+            _request: HttpUploadRequest,
+        ) -> crate::operations::Result<()> {
+            Ok(())
+        }
+        fn try_finish(&mut self) -> crate::operations::Result<FinishStatus> {
+            Ok(FinishStatus::Pending)
+        }
+    }
+
+    #[test]
+    fn an_operator_with_held_work_to_release_runs_before_the_stage_after_it() {
+        let holder_runs = Arc::new(AtomicUsize::new(0));
+        let downstream_runs = Arc::new(AtomicUsize::new(0));
+        let (err_tx, _err_rx) = mpsc::channel();
+        let (stats_tx, _stats_rx) = mpsc::channel();
+        let mut flow = DataFlow::new(
+            0,
+            Arc::new(AtomicBool::new(false)),
+            err_tx,
+            vec![
+                Box::new(HoldingOperator(holder_runs.clone())),
+                Box::new(CountingOperator(downstream_runs.clone())),
+            ],
+            vec![None, None],
+            vec![(0, 1)],
+            HashMap::default(),
+            stats_tx,
+            false,
+        );
+        crate::waker::HeldWork::note_release();
+
+        flow.run_ready_cpu_work(&RefCell::new(IORequester::default()));
+
+        assert_eq!(holder_runs.load(Ordering::Relaxed), 1);
+        assert_eq!(downstream_runs.load(Ordering::Relaxed), 0);
     }
 
     /// Build a linear chain `0 -> 1 -> ... -> n-1` of [`LiveOperator`]s, where

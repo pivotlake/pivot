@@ -401,25 +401,14 @@ struct ReadRequest {
     closed: AtomicBool,
 }
 
-/// How many times a [`DecodeGate`] has opened further, over all gates. Whoever
-/// holds reads back for their gates looks at them again only when this has
-/// moved, instead of asking every gate on every turn.
-static DECODE_GATE_OPENINGS: AtomicUsize = AtomicUsize::new(0);
-
-/// Record that a [`DecodeGate`] now allows more rows than before. Call it
-/// after the gate's own state is updated, and before waking the workers.
-pub(crate) fn note_decode_gate_opened() {
-    DECODE_GATE_OPENINGS.fetch_add(1, Ordering::Release);
-}
-
-/// The count of gate openings so far (see [`note_decode_gate_opened`]).
-pub(crate) fn count_decode_gate_openings() -> usize {
-    DECODE_GATE_OPENINGS.load(Ordering::Acquire)
-}
-
 /// Lets whoever takes a read's rows hold back the decoding of those it is
 /// not ready for. The pages wait as they were read, which takes far less
 /// memory than their decoded rows.
+///
+/// Whoever opens a gate further records it with
+/// [`HeldWork::note_release`](dispatch::waker::HeldWork::note_release) and
+/// wakes the workers: the stages holding the read's pages look at the gate
+/// again only then.
 pub(crate) trait DecodeGate: Send + Sync {
     /// Where the rows that may be decoded now, together, from `first_row` of
     /// the read's row group on, end: a row after `first_row`, which may lie

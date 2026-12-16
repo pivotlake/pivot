@@ -117,7 +117,9 @@ impl Unary<ColumnPart, EncodedColumn> for ColumnAssembler {
             self.groups_encoded_by_column[key.1].fetch_add(1, Ordering::Relaxed);
             if self.sort_columns.contains(&key.1) {
                 self.sort_columns_encoded.fetch_add(1, Ordering::Relaxed);
-                // The merge planner may be asleep waiting for this count.
+                // The merge planner may be waiting for this count, asleep or
+                // behind its worker's other work.
+                dispatch::waker::HeldWork::note_release();
                 dispatch::waker::waker_set().notify_all();
             } else {
                 self.read_scheduler.lock().unwrap().request_ready_reads()?;

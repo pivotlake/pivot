@@ -229,6 +229,13 @@ pub trait Unary<I, O> {
         unreachable!()
     }
 
+    /// Whether the unary has work it held back that it may be able to let go
+    /// now (see [`HeldWork`](crate::waker::HeldWork)). Its
+    /// [`run`](Self::run) is what lets it go.
+    fn can_release_held_work(&self) -> bool {
+        false
+    }
+
     /// Called on every turn that consumes no input: the input channel is empty,
     /// or the unary is not [ready](Self::ready_for_more_work) for more. Useful
     /// for operators that generate work independently of input (e.g. emitting
@@ -328,6 +335,10 @@ impl<I: 'static, O, U: Unary<I, O>, IN: Receiver<I> + 'static> Operator
 {
     fn name(&self) -> &'static str {
         self.unary.name()
+    }
+
+    fn can_release_held_work(&self) -> bool {
+        self.unary.can_release_held_work()
     }
 
     fn run_cpu_work(&mut self, io: &mut OperatorIO) -> super::Result<WorkStatus> {
