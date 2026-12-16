@@ -73,6 +73,7 @@ use std::sync::Arc;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 
 use crate::RECORD_BATCH_SIZE;
+use crate::operations::unary::order_by::WidestKeyLayout;
 use crate::operations::unary::order_by_limit::OrderBy;
 
 /// What one window operator computes: the functions, and the partitioning and
@@ -118,6 +119,20 @@ const PENDING_ROWS_PER_BUCKET: usize = 4 * RECORD_BATCH_SIZE;
 /// keeps its runs several batches long.
 const MIN_PENDING_BATCHES: usize = 16;
 
+/// The fewest rows of one bucket a full batch has to hold on average for a
+/// bucket's rows to stay in the order they arrived in when they are sorted
+/// into a run.
+///
+/// Rows that stay are written side by side, batch by batch, and read from
+/// there when the bucket's runs are merged. With few buckets a batch holds
+/// many rows of each, a merge reads the batches of a few workers, and the
+/// rows are copied once. With many buckets a batch holds a handful of rows
+/// of each, so a merge reads a row here and a row there in every batch of
+/// every worker, and waits for memory at each. The rows of a bucket are then copied together
+/// into key order when the run is made, while the batches are being read
+/// anyway, into memory of the bucket's node.
+const MIN_BUCKET_ROWS_OF_A_BATCH: usize = 64;
+
 /// How the operator lays out its work, derived once from the [`WindowSpec`]
 /// and the worker count and shared by every worker.
 pub(crate) struct WindowLayout {
@@ -127,10 +142,16 @@ pub(crate) struct WindowLayout {
     pub(super) bucket_count: usize,
     /// Rows a worker buffers before sorting them into runs.
     pub(super) pending_row_capacity: usize,
+    /// Whether a bucket's rows are copied out of the pending batches when
+    /// they are sorted into a run (see [`MIN_BUCKET_ROWS_OF_A_BATCH`]).
+    pub(super) runs_copy_their_rows: bool,
     /// The order a bucket's rows are sorted in: the partition keys, then the
     /// order keys. Empty for a window with neither, whose rows stay in
     /// arrival order.
     pub(super) sort_key: Arc<[OrderBy]>,
+    /// Shared by the workers, so that the runs they sort come to one key
+    /// layout.
+    pub(super) widest_key_layout: WidestKeyLayout,
     /// How many ring buffers an arena of partition keys may grow to.
     pub(super) arena_buffers: usize,
 }
@@ -156,6 +177,8 @@ impl WindowLayout {
             spec,
             bucket_count,
             pending_row_capacity,
+            runs_copy_their_rows: RECORD_BATCH_SIZE / bucket_count < MIN_BUCKET_ROWS_OF_A_BATCH,
+            widest_key_layout: WidestKeyLayout::new(sort_key.len()),
             sort_key: sort_key.into(),
             arena_buffers,
         }

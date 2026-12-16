@@ -41,9 +41,9 @@ pub use builders::{
     ViewBuilder, append_bits, bit_at, count_set, expand_present, set_bit, set_run, write_bit,
 };
 pub use int_bits::IntBits;
-pub(crate) use row_taker::find_first_value;
-pub use row_taker::{
+pub(crate) use row_taker::{
     BatchRowTaker, RowBuffersOfSets, RowLayout, TakerBatches, build_fixed_width_array,
+    find_first_value,
 };
 pub use slab_column::SlabColumn;
 

@@ -302,16 +302,16 @@ fn expected_row_numbers(rows: &[(Option<i64>, i64)], limit: i64) -> Vec<Vec<Opti
 }
 
 /// Enough rows for every worker to sort its pending rows into runs more than
-/// once, so buckets are merged from several runs.
+/// once, so buckets are merged from several runs. The runs keep their keys
+/// in the workers' memory until they are merged, which takes more of it
+/// than the other tests run with.
 #[test]
 fn many_rows_over_many_runs_are_numbered_per_partition() {
+    let dispatch = DispatchGuard::new(Dispatch::spin_up(3, 128, None));
     let input_rows = scattered_rows(2_000_000, 37);
+    let spec = per_team_by_score(vec![WindowFunction::RowNumber]);
 
-    let rows = run_window(
-        per_team_by_score(vec![WindowFunction::RowNumber]),
-        3,
-        split_into_batches(&input_rows),
-    );
+    let rows = run_window_on(&dispatch, spec, split_into_batches(&input_rows));
 
     assert_eq!(rows, expected_row_numbers(&input_rows, i64::MAX));
 }
@@ -323,6 +323,24 @@ fn many_rows_over_many_runs_are_numbered_per_partition() {
 fn one_partition_of_millions_of_rows_is_numbered_in_score_order() {
     let dispatch = DispatchGuard::new(Dispatch::spin_up(3, 256, None));
     let input_rows = scattered_rows(2_500_000, 1);
+    let spec = per_team_by_score(vec![WindowFunction::RowNumber]);
+
+    let rows = run_window_on(&dispatch, spec, split_into_batches(&input_rows));
+
+    assert_eq!(rows, expected_row_numbers(&input_rows, i64::MAX));
+}
+
+/// One partition for most of the input, so a bucket's runs grow past the
+/// rows of a key column that one buffer of the workers' memory holds, and
+/// null partition keys only at the end, so the keys of the runs made before
+/// them are packed again in a layout with room for a null.
+#[test]
+fn null_partition_keys_after_long_runs_form_one_partition() {
+    let dispatch = DispatchGuard::new(Dispatch::spin_up(1, 256, None));
+    let mut input_rows = scattered_rows(1_300_000, 1);
+    for (team, _) in &mut input_rows[1_200_000..] {
+        *team = None;
+    }
     let spec = per_team_by_score(vec![WindowFunction::RowNumber]);
 
     let rows = run_window_on(&dispatch, spec, split_into_batches(&input_rows));
