@@ -3,8 +3,11 @@
 //! Every input file is sorted. Each file has a *current* row group: its
 //! first row group that still has rows to merge. The scan reads ahead in
 //! each active file. Only the current group participates in the merge,
-//! even if later groups finish decoding first. Throughout this module,
-//! "loaded" means that the planner has admitted the group to the merge.
+//! even if later groups finish decoding first. Once the planner has
+//! admitted a group to the merge, its keys are *loaded* as they arrive, in
+//! row order: a loaded key is one the planner can merge. A group's keys are
+//! decoded only a little ahead of the ones the merge has taken, so a file
+//! usually has part of its current group loaded.
 //!
 //! # Which keys can be merged
 //!
@@ -27,19 +30,23 @@
 //! workers run at the same time.
 //!
 //! The file that gave the current max sort key has no loaded key left
-//! after the merge, so each merge finishes at least one row group.
+//! after the merge. The next merge waits for that file's next keys, unless
+//! the file is at its end or its next row group starts later.
 //!
 //! # Which row groups enter the merge
 //!
-//! A current row group that is not loaded must not hold a key before the
+//! A current row group that is not admitted must not hold a key before the
 //! current max sort key. Its footer says where it starts: the smallest
 //! value of the first sort column. Before planning a merge:
 //!
-//! - If keys are loaded, load every current row group that may start at
+//! - If keys are loaded, admit every current row group that may start at
 //!   or before the current max sort key.
 //! - If no key is loaded, take the current row group that starts first.
-//!   Load every current row group that may start at or before its end.
+//!   Admit every current row group that may start at or before its end.
 //!   That is the row group itself and the ones that overlap it.
+//!
+//! A merge is planned only once every admitted row group that is not at
+//! its end has a loaded key: its next key may sort before any other.
 //!
 //! ```text
 //!   file A:  row group 0 = 1..10    row group 1 = 11..20
@@ -89,7 +96,7 @@ use dispatch::{
     WorkStatus,
 };
 
-use super::input_file::InputFile;
+use super::input_file::{InputFile, KeyDecodeWindow};
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
 use crate::types::metadata::{DecodeGate, QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
@@ -113,19 +120,20 @@ const OUTPUT_GROUPS_PER_MERGE: usize = 8;
 /// merge can still take the keys further than this.
 const OUTPUT_GROUPS_MERGED_AHEAD_OF_ENCODING: usize = 16;
 
-/// Holds the decoding of a row group's keys back until the group before it
-/// in its file is admitted to the merge.
+/// Holds the decoding of a row group's keys back until the groups before
+/// it in its file are loaded, and then lets them through a little ahead of
+/// the keys the merge takes.
 struct KeyGroupGate {
     /// The group's position among its file's nonempty groups.
     position_in_file: usize,
-    /// How many of the file's groups may be decoded, counted by the planner.
-    decodable_groups: Arc<AtomicUsize>,
+    /// How far the file's keys may be decoded, moved on by the planner.
+    window: Arc<KeyDecodeWindow>,
 }
 
 impl DecodeGate for KeyGroupGate {
-    /// The gate opens for the whole group at once.
-    fn find_end_of_rows_to_decode_from(&self, _first_row: u32) -> Option<u32> {
-        (self.position_in_file < self.decodable_groups.load(Ordering::Relaxed)).then_some(u32::MAX)
+    fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
+        self.window
+            .find_end_of_rows_to_decode_from(self.position_in_file, first_row)
     }
 }
 
@@ -223,7 +231,8 @@ impl SortKeyMergePlanner {
         Ok(merge)
     }
 
-    /// Return true when the batch completes the next group in its file.
+    /// Return true when the batch holds the next keys of a file the merge
+    /// may be waiting for.
     ///
     /// After the sort columns the batch has two columns from the scan:
     /// each row's row group and its position in that row group. They stay
@@ -378,7 +387,7 @@ impl SortKeyMergePlanner {
             );
             request.gate_decoding(Arc::new(KeyGroupGate {
                 position_in_file,
-                decodable_groups: file.share_decodable_groups(),
+                window: file.share_key_decode_window(),
             }));
             self.sort_key_requests.try_send(request)?;
             Ok(())
@@ -386,7 +395,14 @@ impl SortKeyMergePlanner {
 
         // Ask every overlapping file for its required keys before reading ahead.
         for file in &mut self.files {
-            if file.needs_keys() {
+            // A group that is admitted goes on loading as its keys arrive.
+            if file.load_arrived_keys() {
+                loaded_keys = true;
+            }
+            if !file.needs_keys() {
+                continue;
+            }
+            if !file.is_loading_a_group() {
                 if let Some(key) = &upper_bound_for_loading
                     && !file.next_row_group_starts_before(first_sort_column, key)?
                 {
@@ -395,11 +411,13 @@ impl SortKeyMergePlanner {
                 if file.groups_in_flight() == 0 {
                     request(file)?;
                 }
-                if file.load_next_group() {
+                file.admit_next_group();
+                if file.load_arrived_keys() {
                     loaded_keys = true;
-                } else {
-                    waiting_for_keys = true;
                 }
+            }
+            if file.needs_keys() {
+                waiting_for_keys = true;
             }
         }
 

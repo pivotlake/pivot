@@ -423,8 +423,8 @@ pub(crate) fn count_decode_gate_openings() -> usize {
 pub(crate) trait DecodeGate: Send + Sync {
     /// Where the rows that may be decoded now, together, from `first_row` of
     /// the read's row group on, end: a row after `first_row`, which may lie
-    /// past the read's last row. `None` while `first_row` has to wait. Once
-    /// a row is given an end, it keeps that end.
+    /// past the read's last row. `None` while `first_row` has to wait. A
+    /// row that is let through stays let through.
     fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32>;
 }
 

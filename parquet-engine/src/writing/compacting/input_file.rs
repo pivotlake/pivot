@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_schema::ArrowError;
@@ -14,10 +14,43 @@ use crate::ParquetTable;
 use crate::row_group_stats::bounds_eliminate;
 use crate::types::metadata::RowGroupMetadata;
 
-/// The next row group's keys are decoded once this few batches of the
-/// current group's keys are left to merge, so they are there when the
-/// current ones run out and not long before.
-const KEY_BATCHES_LEFT_WHEN_NEXT_GROUP_IS_DECODED: usize = 8;
+/// How many of a file's keys may be decoded and not yet merged. Decoded
+/// keys take many times the memory of the pages they come from, and every
+/// file that overlaps the merge has some, so a file decodes only this far
+/// ahead of what the merge has taken from it.
+const KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE: usize = 8 * dispatch::RECORD_BATCH_SIZE;
+
+/// The keys are let through this many rows at a time, so the merge gets
+/// runs of this length from a file and not a batch at a time.
+const KEY_ROWS_LET_THROUGH_TOGETHER: usize = KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE / 2;
+
+/// How far a file's keys may be decoded. Shared with the reads of the
+/// file's row groups, whose decoding it holds back.
+pub(super) struct KeyDecodeWindow {
+    /// The position, among the file's nonempty row groups, of the row group
+    /// whose keys are being loaded. The ones before it are loaded.
+    current_group: AtomicUsize,
+    /// How many of that row group's rows, from its first, may be decoded.
+    decodable_rows: AtomicU32,
+}
+
+impl KeyDecodeWindow {
+    /// Where the rows that may be decoded now, from `first_row` of the row
+    /// group at `position_in_file` on, end. `None` while that row has to
+    /// wait.
+    pub(super) fn find_end_of_rows_to_decode_from(
+        &self,
+        position_in_file: usize,
+        first_row: u32,
+    ) -> Option<u32> {
+        let current_group = self.current_group.load(AtomicOrdering::Acquire);
+        if position_in_file != current_group {
+            return (position_in_file < current_group).then_some(u32::MAX);
+        }
+        let decodable_rows = self.decodable_rows.load(AtomicOrdering::Acquire);
+        (first_row < decodable_rows).then_some(decodable_rows)
+    }
+}
 
 /// One row group of an input file.
 struct InputRowGroup {
@@ -26,28 +59,32 @@ struct InputRowGroup {
     /// it.
     table_row_group_index: usize,
     metadata: Arc<RowGroupMetadata>,
-    /// Rows still needed before this group's keys are complete.
-    remaining_rows: usize,
-    /// Decoded batches keyed by their first row within this input group.
+    /// Whether the planner has admitted the row group to the merge. Its
+    /// keys are then loaded as they arrive.
+    is_admitted: bool,
+    /// The first row whose keys are not loaded yet.
+    next_row_to_load: u32,
+    /// Decoded batches that are not loaded yet, keyed by their first row
+    /// within this input group.
     batches: BTreeMap<u32, RecordBatch>,
 }
 
 /// Only one row group per file participates in the merge at a time.
 pub(super) struct InputFile {
-    /// Nonempty groups in file order, excluding groups already admitted to the merge.
+    /// Nonempty groups in file order, excluding groups whose keys are all loaded.
     row_groups: VecDeque<InputRowGroup>,
     /// How many groups at the front have been requested, including completed reads.
     requested_groups: usize,
-    /// The keys in memory that are not merged yet, in file order.
+    /// The loaded keys that are not merged yet, in file order.
     unmerged_sort_key_batches: Vec<RecordBatch>,
-    /// How many groups have been admitted to the merge.
+    /// How many rows those batches have.
+    unmerged_rows: usize,
+    /// How many groups have had all their keys loaded.
     loaded_groups: usize,
-    /// How many of the file's nonempty groups, from the first, may have
-    /// their keys decoded: the ones admitted to the merge and, once few of
-    /// their keys are left, the one after them. The groups requested further
-    /// ahead wait as they were read, which takes a small part of the memory
-    /// of their decoded keys.
-    decodable_groups: Arc<AtomicUsize>,
+    /// How far the keys of the group being loaded may be decoded. The groups
+    /// requested further ahead wait as they were read, which takes a small
+    /// part of the memory of their decoded keys.
+    key_decode_window: Arc<KeyDecodeWindow>,
 }
 
 impl InputFile {
@@ -68,8 +105,14 @@ impl InputFile {
                         row_groups: VecDeque::new(),
                         requested_groups: 0,
                         unmerged_sort_key_batches: Vec::new(),
+                        unmerged_rows: 0,
                         loaded_groups: 0,
-                        decodable_groups: Arc::new(AtomicUsize::new(1)),
+                        key_decode_window: Arc::new(KeyDecodeWindow {
+                            current_group: AtomicUsize::new(0),
+                            decodable_rows: AtomicU32::new(
+                                KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE as u32,
+                            ),
+                        }),
                     });
                     files.len() - 1
                 });
@@ -78,7 +121,8 @@ impl InputFile {
                 continue;
             }
             files[file_index].row_groups.push_back(InputRowGroup {
-                remaining_rows: metadata.num_rows as usize,
+                is_admitted: false,
+                next_row_to_load: 0,
                 batches: BTreeMap::new(),
                 table_row_group_index,
                 metadata: metadata.clone(),
@@ -92,9 +136,25 @@ impl InputFile {
         (files, file_index_by_row_group)
     }
 
-    /// A prefetched group still needs its turn in the merge.
+    /// Whether the file has rows left and no loaded key to merge: a group
+    /// being loaded is waiting for its next keys, or the next group still
+    /// needs its turn in the merge.
     pub(super) fn needs_keys(&self) -> bool {
         !self.row_groups.is_empty() && !self.has_loaded_keys()
+    }
+
+    /// Whether the planner has admitted the file's current group to the
+    /// merge and not all of its keys are loaded yet.
+    pub(super) fn is_loading_a_group(&self) -> bool {
+        self.row_groups
+            .front()
+            .is_some_and(|group| group.is_admitted)
+    }
+
+    /// Admit the file's next group to the merge: its keys are loaded as
+    /// they arrive from now on.
+    pub(super) fn admit_next_group(&mut self) {
+        self.row_groups[0].is_admitted = true;
     }
 
     /// Parquet bounds omit NaNs, but the merge includes them in its total
@@ -169,9 +229,11 @@ impl InputFile {
     }
 
     /// Count requested groups until the planner has consumed their last key.
-    /// Loading a group moves it out of the queue but does not free its slot.
+    /// A group whose keys are all loaded has left the queue, but keeps its
+    /// slot while any of them is unmerged, unless the group after it is
+    /// being loaded and takes the slot over.
     pub(super) fn groups_in_flight(&self) -> usize {
-        self.requested_groups + usize::from(self.has_loaded_keys())
+        self.requested_groups + usize::from(self.has_loaded_keys() && !self.is_loading_a_group())
     }
 
     pub(super) fn can_prefetch(&self) -> bool {
@@ -187,56 +249,85 @@ impl InputFile {
         (group.table_row_group_index, position_in_file)
     }
 
-    /// The count of this file's groups whose keys may be decoded (see
-    /// `decodable_groups`).
-    pub(super) fn share_decodable_groups(&self) -> Arc<AtomicUsize> {
-        self.decodable_groups.clone()
+    /// How far this file's keys may be decoded (see `key_decode_window`).
+    pub(super) fn share_key_decode_window(&self) -> Arc<KeyDecodeWindow> {
+        self.key_decode_window.clone()
     }
 
-    /// A later group may finish first. Only completion of the front group
-    /// can unblock a merge, so tell the planner when that happens.
+    /// Keep keys that arrived. Returns whether they can unblock a merge:
+    /// they are the next keys of the file's front group, and the file has
+    /// no loaded key left. A file that still has loaded keys is not what
+    /// the planner is waiting for.
     pub(super) fn store_arrived_keys(
         &mut self,
         row_group: usize,
         first_row: u32,
         keys: RecordBatch,
     ) -> bool {
-        let is_next = self.row_groups[0].table_row_group_index == row_group;
+        let is_front_group = self.row_groups[0].table_row_group_index == row_group;
         let group = self
             .row_groups
             .iter_mut()
             .take(self.requested_groups)
             .find(|group| group.table_row_group_index == row_group)
             .expect("sort keys belong to a requested group");
-        group.remaining_rows -= keys.num_rows();
+        let is_next_to_load = first_row == group.next_row_to_load;
         group.batches.insert(first_row, keys);
-        is_next && group.remaining_rows == 0
+        is_front_group && is_next_to_load && self.unmerged_sort_key_batches.is_empty()
     }
 
-    /// Admit only the next complete group, leaving later groups buffered.
-    pub(super) fn load_next_group(&mut self) -> bool {
+    /// Load the keys of the admitted group that have arrived, as far as they
+    /// follow the loaded ones without a gap. The group leaves the queue with
+    /// its last key. Returns whether any key was loaded.
+    pub(super) fn load_arrived_keys(&mut self) -> bool {
         let Some(group) = self
             .row_groups
-            .pop_front_if(|group| group.remaining_rows == 0)
+            .front_mut()
+            .filter(|group| group.is_admitted)
         else {
             return false;
         };
-        self.requested_groups -= 1;
-        self.loaded_groups += 1;
-        self.unmerged_sort_key_batches
-            .extend(group.batches.into_values());
-        self.let_next_group_be_decoded_when_few_keys_are_left();
-        true
+        let mut loaded_any = false;
+        while let Some(keys) = group.batches.remove(&group.next_row_to_load) {
+            group.next_row_to_load += keys.num_rows() as u32;
+            self.unmerged_rows += keys.num_rows();
+            self.unmerged_sort_key_batches.push(keys);
+            loaded_any = true;
+        }
+        if group.next_row_to_load as i64 == group.metadata.num_rows {
+            self.row_groups.pop_front();
+            self.requested_groups -= 1;
+            self.loaded_groups += 1;
+            // The rows are reset before the group they count in changes, so
+            // a reader never pairs the next group with the rows of this one.
+            self.key_decode_window
+                .decodable_rows
+                .store(0, AtomicOrdering::Release);
+            self.key_decode_window
+                .current_group
+                .store(self.loaded_groups, AtomicOrdering::Release);
+        }
+        self.let_more_keys_be_decoded();
+        loaded_any
     }
 
-    fn let_next_group_be_decoded_when_few_keys_are_left(&self) {
-        if self.unmerged_sort_key_batches.len() <= KEY_BATCHES_LEFT_WHEN_NEXT_GROUP_IS_DECODED {
-            let previous = self
-                .decodable_groups
-                .swap(self.loaded_groups + 1, std::sync::atomic::Ordering::Relaxed);
-            if previous != self.loaded_groups + 1 {
-                crate::types::metadata::note_decode_gate_opened();
-            }
+    /// Let the keys of the group being loaded be decoded as far ahead of the
+    /// unmerged ones as a file's keys may be.
+    fn let_more_keys_be_decoded(&self) {
+        let loaded_rows = self
+            .row_groups
+            .front()
+            .map_or(0, |group| group.next_row_to_load as usize);
+        let decodable_rows = (loaded_rows + KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE)
+            .saturating_sub(self.unmerged_rows)
+            / KEY_ROWS_LET_THROUGH_TOGETHER
+            * KEY_ROWS_LET_THROUGH_TOGETHER;
+        let previous = self
+            .key_decode_window
+            .decodable_rows
+            .fetch_max(decodable_rows as u32, AtomicOrdering::AcqRel);
+        if previous < decodable_rows as u32 {
+            crate::types::metadata::note_decode_gate_opened();
         }
     }
 
@@ -297,7 +388,8 @@ impl InputFile {
             taken_keys.push(keys.slice(0, rows_of_next_batch));
             *keys = keys.slice(rows_of_next_batch, keys.num_rows() - rows_of_next_batch);
         }
-        self.let_next_group_be_decoded_when_few_keys_are_left();
+        self.unmerged_rows -= taken_keys.iter().map(RecordBatch::num_rows).sum::<usize>();
+        self.let_more_keys_be_decoded();
         Ok(taken_keys)
     }
 }
