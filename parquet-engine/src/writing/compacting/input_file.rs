@@ -14,15 +14,18 @@ use crate::ParquetTable;
 use crate::row_group_stats::bounds_eliminate;
 use crate::types::metadata::RowGroupMetadata;
 
-/// How many of a file's keys may be decoded and not yet merged. Decoded
-/// keys take many times the memory of the pages they come from, and every
-/// file that overlaps the merge has some, so a file decodes only this far
-/// ahead of what the merge has taken from it.
-const KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE: usize = 8 * dispatch::RECORD_BATCH_SIZE;
+/// How many batches of keys, over all the files, may be decoded and not yet
+/// merged. Decoded keys take many times the memory of the pages they come
+/// from, and every file that overlaps the merge has some, so a file decodes
+/// only its share of this ahead of what the merge has taken from it.
+const KEY_BATCHES_DECODED_AHEAD_OVER_ALL_FILES: usize = 64;
 
-/// The keys are let through this many rows at a time, so the merge gets
-/// runs of this length from a file and not a batch at a time.
-const KEY_ROWS_LET_THROUGH_TOGETHER: usize = KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE / 2;
+/// The most and the fewest batches of keys one file decodes ahead of the
+/// merge, however many files there are. A file's keys are let through half
+/// of what it decodes ahead at a time, so the merge gets runs of at least a
+/// batch from it.
+const MOST_KEY_BATCHES_A_FILE_DECODES_AHEAD: usize = 8;
+const FEWEST_KEY_BATCHES_A_FILE_DECODES_AHEAD: usize = 2;
 
 /// How far a file's keys may be decoded. Shared with the reads of the
 /// file's row groups, whose decoding it holds back.
@@ -85,6 +88,9 @@ pub(super) struct InputFile {
     /// requested further ahead wait as they were read, which takes a small
     /// part of the memory of their decoded keys.
     key_decode_window: Arc<KeyDecodeWindow>,
+    /// How many of the file's keys may be decoded and not yet merged: its
+    /// share of what all the files may have, in whole pairs of batches.
+    key_rows_decoded_ahead: usize,
 }
 
 impl InputFile {
@@ -109,10 +115,9 @@ impl InputFile {
                         loaded_groups: 0,
                         key_decode_window: Arc::new(KeyDecodeWindow {
                             current_group: AtomicUsize::new(0),
-                            decodable_rows: AtomicU32::new(
-                                KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE as u32,
-                            ),
+                            decodable_rows: AtomicU32::new(0),
                         }),
+                        key_rows_decoded_ahead: 0,
                     });
                     files.len() - 1
                 });
@@ -128,10 +133,20 @@ impl InputFile {
                 metadata: metadata.clone(),
             });
         }
+        let key_batches_decoded_ahead =
+            (KEY_BATCHES_DECODED_AHEAD_OVER_ALL_FILES / files.len().max(1)).clamp(
+                FEWEST_KEY_BATCHES_A_FILE_DECODES_AHEAD,
+                MOST_KEY_BATCHES_A_FILE_DECODES_AHEAD,
+            ) / 2
+                * 2;
         for file in &mut files {
             file.row_groups
                 .make_contiguous()
                 .sort_by_key(|row_group| row_group.metadata.file_row_group_idx);
+            file.key_rows_decoded_ahead = key_batches_decoded_ahead * dispatch::RECORD_BATCH_SIZE;
+            file.key_decode_window
+                .decodable_rows
+                .store(file.key_rows_decoded_ahead as u32, AtomicOrdering::Release);
         }
         (files, file_index_by_row_group)
     }
@@ -318,10 +333,11 @@ impl InputFile {
             .row_groups
             .front()
             .map_or(0, |group| group.next_row_to_load as usize);
-        let decodable_rows = (loaded_rows + KEY_ROWS_DECODED_AHEAD_OF_THE_MERGE)
+        let rows_let_through_together = self.key_rows_decoded_ahead / 2;
+        let decodable_rows = (loaded_rows + self.key_rows_decoded_ahead)
             .saturating_sub(self.unmerged_rows)
-            / KEY_ROWS_LET_THROUGH_TOGETHER
-            * KEY_ROWS_LET_THROUGH_TOGETHER;
+            / rows_let_through_together
+            * rows_let_through_together;
         let previous = self
             .key_decode_window
             .decodable_rows
