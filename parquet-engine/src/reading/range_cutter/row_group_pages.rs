@@ -155,6 +155,13 @@ pub(crate) struct RowGroupPages {
     /// Per range, how many row group rows every column must have contiguous
     /// pages for before the range can be decoded.
     rows_needed: Vec<u32>,
+    /// The rows of a read whose decoding is held back that are in no range
+    /// yet: its gate says where each range ends when it lets the range's
+    /// first row through. Empty for any other read, whose ranges are all
+    /// known from the start.
+    rows_waiting_for_the_gate: Range<u32>,
+    /// The ranges still to decode. The rows waiting for the gate count as
+    /// one, so the count reaches zero only with the read's last range.
     ranges_left: Arc<AtomicUsize>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
@@ -169,25 +176,37 @@ impl RowGroupPages {
     ) -> Self {
         let row_group_rows = metadata.num_rows().max(0) as u32;
         let split_ranges = |rows: Range<u32>| {
-            let end = rows.end;
-            let ranges: Vec<_> = rows
+            let ranges: Vec<Range<u32>> = rows
+                .clone()
                 .step_by(DECODE_RANGE_ROWS as usize)
-                .map(|start| start..start.saturating_add(DECODE_RANGE_ROWS).min(end))
+                .map(|start| start..start.saturating_add(DECODE_RANGE_ROWS).min(rows.end))
                 .collect();
             let rows_needed = ranges.iter().map(|range| range.end).collect();
             (ranges, rows_needed)
         };
-        let (ranges, rows_needed) = match metadata.selection() {
-            RowSelection::All => split_ranges(0..row_group_rows),
-            RowSelection::Range(rows) => split_ranges(rows.clone()),
+        let selected_rows = match metadata.selection() {
+            RowSelection::All => 0..row_group_rows,
+            RowSelection::Range(rows) => rows.clone(),
+            RowSelection::Indices(indices) => 0..indices.len() as u32,
+        };
+        // A read whose decoding is held back is cut where its gate says, as
+        // the gate lets its rows through.
+        let (ranges, rows_needed, rows_waiting_for_the_gate) = match metadata.selection() {
+            _ if metadata.waits_to_be_decoded() => (Vec::new(), Vec::new(), selected_rows),
+            RowSelection::All | RowSelection::Range(_) => {
+                let (ranges, rows_needed) = split_ranges(selected_rows);
+                (ranges, rows_needed, 0..0)
+            }
             // The surviving rows of a row group are decoded as one range:
             // their masks address pages by row group position, so the whole
             // row group has to be in place.
-            RowSelection::Indices(indices) if indices.is_empty() => (Vec::new(), Vec::new()),
-            RowSelection::Indices(indices) => {
-                let every_surviving_row = 0..indices.len() as u32;
-                (vec![every_surviving_row], vec![row_group_rows])
-            }
+            RowSelection::Indices(indices) if indices.is_empty() => (Vec::new(), Vec::new(), 0..0),
+            RowSelection::Indices(_) => (vec![selected_rows], vec![row_group_rows], 0..0),
+        };
+        let ranges_to_come = if rows_waiting_for_the_gate.is_empty() {
+            ranges.len()
+        } else {
+            1
         };
         let columns = (0..plan.leaf_count())
             .map(|_| ColumnPages {
@@ -202,9 +221,10 @@ impl RowGroupPages {
             metadata,
             plan,
             columns,
-            ranges_left: Arc::new(AtomicUsize::new(ranges.len())),
+            ranges_left: Arc::new(AtomicUsize::new(ranges_to_come)),
             ranges,
             rows_needed,
+            rows_waiting_for_the_gate,
             outstanding_row_groups,
         }
     }
@@ -213,8 +233,46 @@ impl RowGroupPages {
         &self.metadata
     }
 
+    /// How many ranges the read is known to have. More may follow while
+    /// [`Self::has_rows_waiting_for_the_gate`].
     pub(crate) fn range_count(&self) -> usize {
         self.ranges.len()
+    }
+
+    /// Whether rows of the read are in no range yet, because its gate has
+    /// not let them through.
+    pub(crate) fn has_rows_waiting_for_the_gate(&self) -> bool {
+        !self.rows_waiting_for_the_gate.is_empty()
+    }
+
+    /// Adds the ranges of the rows the read's gate lets through now.
+    pub(crate) fn add_ranges_the_gate_lets_through(&mut self) {
+        while !self.rows_waiting_for_the_gate.is_empty() {
+            let first_row = self.rows_waiting_for_the_gate.start;
+            let Some(end) = self.metadata.find_end_of_rows_to_decode_from(first_row) else {
+                break;
+            };
+            assert!(end > first_row, "a gate lets at least one row through");
+            let last_row_waiting = self.rows_waiting_for_the_gate.end;
+            // The surviving rows of an index selection stay one range.
+            let (end, rows_needed) = match self.metadata.selection() {
+                RowSelection::Indices(_) => {
+                    (last_row_waiting, self.metadata.num_rows().max(0) as u32)
+                }
+                RowSelection::All | RowSelection::Range(_) => {
+                    let end = end.min(last_row_waiting);
+                    (end, end)
+                }
+            };
+            self.ranges.push(first_row..end);
+            self.rows_needed.push(rows_needed);
+            self.rows_waiting_for_the_gate.start = end;
+            // The rows still waiting keep the count they stood for; this
+            // range gets its own.
+            if !self.rows_waiting_for_the_gate.is_empty() {
+                self.ranges_left.fetch_add(1, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Keeps the built dictionary of `column`.
@@ -277,7 +335,8 @@ impl RowGroupPages {
     /// them alive.
     pub(crate) fn cut_range(&mut self, index: usize) -> DecodeRange {
         let rows = self.ranges[index].clone();
-        let last_range = index + 1 == self.ranges.len();
+        let last_range =
+            index + 1 == self.ranges.len() && self.rows_waiting_for_the_gate.is_empty();
         let whole_row_group = matches!(self.metadata.selection(), RowSelection::Indices(_));
         let columns = self
             .columns

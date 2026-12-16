@@ -401,6 +401,33 @@ struct ReadRequest {
     closed: AtomicBool,
 }
 
+/// How many times a [`DecodeGate`] has opened further, over all gates. Whoever
+/// holds reads back for their gates looks at them again only when this has
+/// moved, instead of asking every gate on every turn.
+static DECODE_GATE_OPENINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Record that a [`DecodeGate`] now allows more rows than before. Call it
+/// after the gate's own state is updated, and before waking the workers.
+pub(crate) fn note_decode_gate_opened() {
+    DECODE_GATE_OPENINGS.fetch_add(1, Ordering::Release);
+}
+
+/// The count of gate openings so far (see [`note_decode_gate_opened`]).
+pub(crate) fn count_decode_gate_openings() -> usize {
+    DECODE_GATE_OPENINGS.load(Ordering::Acquire)
+}
+
+/// Lets whoever takes a read's rows hold back the decoding of those it is
+/// not ready for. The pages wait as they were read, which takes far less
+/// memory than their decoded rows.
+pub(crate) trait DecodeGate: Send + Sync {
+    /// Where the rows that may be decoded now, together, from `first_row` of
+    /// the read's row group on, end: a row after `first_row`, which may lie
+    /// past the read's last row. `None` while `first_row` has to wait. Once
+    /// a row is given an end, it keeps that end.
+    fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32>;
+}
+
 /// Row-group metadata augmented with per-query filtering state.
 ///
 /// Wraps a shared [`RowGroupMetadata`] and the [`RowSelection`] describing
@@ -420,6 +447,9 @@ pub struct QueryRowGroupMetadata {
     /// Ordinary scans have no release order and ignore this field.
     pub(crate) request_number: usize,
     request: Arc<ReadRequest>,
+    /// Holds back the decoding of this read's rows. `None` for a read whose
+    /// rows are decoded as its pages arrive.
+    decode_gate: Option<Arc<dyn DecodeGate>>,
 }
 
 impl QueryRowGroupMetadata {
@@ -438,6 +468,37 @@ impl QueryRowGroupMetadata {
             row_group_index: index,
             request_number: 0,
             request: Arc::default(),
+            decode_gate: None,
+        }
+    }
+
+    /// Have `gate` decide when this read's rows are decoded.
+    pub(crate) fn gate_decoding(&mut self, gate: Arc<dyn DecodeGate>) {
+        self.decode_gate = Some(gate);
+    }
+
+    /// Whether something holds back the decoding of this read's rows.
+    pub(crate) fn waits_to_be_decoded(&self) -> bool {
+        self.decode_gate.is_some()
+    }
+
+    /// Whether the first rows this read selects may be decoded now.
+    pub(crate) fn allows_decoding_its_first_rows(&self) -> bool {
+        let first_row = match &self.selection {
+            RowSelection::Range(rows) => rows.start,
+            RowSelection::All | RowSelection::Indices(_) => 0,
+        };
+        self.find_end_of_rows_to_decode_from(first_row).is_some()
+    }
+
+    /// Where the rows of this read that may be decoded now, together, from
+    /// `first_row` on, end (see
+    /// [`DecodeGate::find_end_of_rows_to_decode_from`]). Nothing holds back a
+    /// read without a gate.
+    pub(crate) fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
+        match &self.decode_gate {
+            Some(gate) => gate.find_end_of_rows_to_decode_from(first_row),
+            None => Some(u32::MAX),
         }
     }
 

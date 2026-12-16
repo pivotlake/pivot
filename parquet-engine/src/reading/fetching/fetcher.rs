@@ -71,6 +71,10 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     reads_ahead_of_cpu_work: bool,
     /// Created on the first direct read so idle workers reserve no ring buffers.
     read_allocator: Option<SlabAllocator>,
+    /// For the direct reads whose bytes wait here until their rows may be
+    /// decoded. Kept apart, a read that waits never pins the buffer that the
+    /// reads sent on at once cycle through.
+    waiting_read_allocator: Option<SlabAllocator>,
     /// The row groups expected to need a read.
     io_row_groups_receiver: IoRowGroupsReceiver,
     use_page_cache: bool,
@@ -83,6 +87,10 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     release_order: Option<Arc<ReleaseOrder>>,
     /// Completed reads, still compressed and charged to the read-ahead budget.
     fetched_row_groups: VecDeque<RowGroupBuffer>,
+    /// The count of gate openings when every completed read was found held
+    /// back. They are looked at again only once it has moved or another read
+    /// has come back. `None` when they have to be looked at.
+    gate_openings_when_all_held_back: Option<usize>,
     /// What this fetcher reports each row group it reads or finds in memory
     /// through. It sends nothing for a query without live stats.
     custom_stat_sender: dispatch::CustomStatSender,
@@ -102,19 +110,35 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             read_medium,
             reads_ahead_of_cpu_work,
             read_allocator: None,
+            waiting_read_allocator: None,
             io_row_groups_receiver,
             use_page_cache,
             cache_misses,
             in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
+            gate_openings_when_all_held_back: None,
             custom_stat_sender,
         }
     }
 
     fn next_ready_read(&mut self) -> Option<RowGroupBuffer> {
         let Some(order) = &self.release_order else {
-            return self.fetched_row_groups.pop_front();
+            // A read whose decoding is held back waits here, where it is
+            // still compressed, until its first rows may be decoded.
+            let gate_openings = crate::types::metadata::count_decode_gate_openings();
+            if self.gate_openings_when_all_held_back == Some(gate_openings) {
+                return None;
+            }
+            let Some(index) = self
+                .fetched_row_groups
+                .iter()
+                .position(|buffer| buffer.metadata.allows_decoding_its_first_rows())
+            else {
+                self.gate_openings_when_all_held_back = Some(gate_openings);
+                return None;
+            };
+            return self.fetched_row_groups.remove(index);
         };
         let limit = order.release_limit();
         let index = self
@@ -155,6 +179,7 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             // groups that were expected to be.
             self.fetched_row_groups
                 .push_back(request.into_row_group_buffer(None, Some(read_ahead_charge)));
+            self.gate_openings_when_all_held_back = None;
         } else {
             self.custom_stat_sender.report(ROW_GROUP_READ, || {
                 let mut row_group = request
@@ -173,9 +198,12 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
                     request.file_ranges(),
                 )?
             } else {
-                let allocator = self
-                    .read_allocator
-                    .get_or_insert_with(|| SlabAllocator::new(false));
+                let allocator = if request.metadata.allows_decoding_its_first_rows() {
+                    &mut self.read_allocator
+                } else {
+                    &mut self.waiting_read_allocator
+                };
+                let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(false));
                 io.read_direct_ranges(file, request.file_ranges(), allocator)?
             };
             self.in_flight.insert(id, (request, read_ahead_charge));
@@ -242,8 +270,17 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
             .in_flight
             .remove(&response.id())
             .expect("response for an unknown row-group request");
+        // A read that waits for its rows to be let through is held back by
+        // whoever holds them back, not by this worker being behind, so it
+        // stops counting against the worker's read-ahead: the reads whose
+        // rows are wanted now must still be asked for.
+        let read_ahead_charge = request
+            .metadata
+            .allows_decoding_its_first_rows()
+            .then_some(read_ahead_charge);
         self.fetched_row_groups
-            .push_back(request.into_row_group_buffer(Some(response), Some(read_ahead_charge)));
+            .push_back(request.into_row_group_buffer(Some(response), read_ahead_charge));
+        self.gate_openings_when_all_held_back = None;
         Ok(())
     }
 

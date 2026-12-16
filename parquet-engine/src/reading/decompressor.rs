@@ -69,6 +69,10 @@ pub struct Decompressor {
     use_page_cache: bool,
     /// Working memory for uncached pages, allocated only on first use.
     page_allocator: Option<SlabAllocator>,
+    /// Working memory for the uncached pages that wait to be decoded. Kept
+    /// apart, a page that waits never pins the buffer that the pages decoded
+    /// at once cycle through.
+    waiting_page_allocator: Option<SlabAllocator>,
     snappy_decoder: Decoder,
     zstd_decoder: DCtx<'static>,
 }
@@ -78,6 +82,7 @@ impl Default for Decompressor {
         Self {
             use_page_cache: true,
             page_allocator: None,
+            waiting_page_allocator: None,
             snappy_decoder: Decoder::new(),
             zstd_decoder: DCtx::create(),
         }
@@ -140,9 +145,12 @@ impl Decompressor {
     fn decompress_body(&mut self, page: &CompressedPage) -> Result<Vec<Bytes>> {
         let size = page.header.uncompressed_page_size as usize;
         if !self.use_page_cache {
-            let allocator = self
-                .page_allocator
-                .get_or_insert_with(|| SlabAllocator::new(false));
+            let allocator = if page.row_group.waits_to_be_decoded() {
+                &mut self.waiting_page_allocator
+            } else {
+                &mut self.page_allocator
+            };
+            let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(false));
             let mut slabs = allocator.get_aligned_slabs(size, 1);
             self.decode_into(page, &mut slabs)?;
             return Ok(slabs
