@@ -575,6 +575,11 @@ mod uring_engine {
     /// What a read is assumed to take before this engine has finished one.
     const INITIAL_TYPICAL_READ_TIME: Duration = Duration::from_millis(100);
 
+    /// What a PUT is assumed to take before this engine has finished one.
+    /// Long enough that the steps of the first ones get the longest step
+    /// deadline: nothing is known yet about how large they are.
+    const INITIAL_TYPICAL_PUT_TIME: Duration = Duration::from_millis(500);
+
     /// Each time a read is issued again for missing its step deadline, its
     /// deadline doubles, up to this many times. A peer that is slow for every
     /// attempt is then waited for rather than hammered with new connections.
@@ -710,6 +715,14 @@ mod uring_engine {
             ),
             _ => false,
         }
+    }
+
+    /// Running averages of how long a request takes from the start of its
+    /// successful attempt to its end, one for reads and one for PUTs.
+    #[derive(Clone, Copy)]
+    struct TypicalTimes {
+        read: Duration,
+        put: Duration,
     }
 
     /// What the connection's last in-flight SQE was, so its CQE can be interpreted.
@@ -1136,39 +1149,49 @@ mod uring_engine {
         }
 
         /// Set the deadline for this exchange's next connect or recv and return
-        /// where the linked timeout reads it from. A bulk PUT may take
-        /// longer to commit. POST and DELETE must release their response
-        /// channels on failure so cancellation can finish cleanup.
+        /// where the linked timeout reads it from. POST and DELETE must
+        /// release their response channels on failure so cancellation can
+        /// finish cleanup.
+        ///
+        /// A PUT's steps follow the rule a read's do, scaled by what a PUT
+        /// typically takes. Its last send completes while the socket still
+        /// holds the end of the body, so a connection that turns bad then
+        /// shows up only as an answer that does not come.
         fn arm_step_deadline(
             &mut self,
-            typical_read_time: Duration,
+            typical_times: TypicalTimes,
             bounds: StepDeadlineBounds,
         ) -> Option<*const types::Timespec> {
             let deadline = match &self.request {
                 RemoteRequest::Read(_) => {
-                    compute_step_deadline(typical_read_time, self.deadline_reissues, bounds)
+                    compute_step_deadline(typical_times.read, self.deadline_reissues, bounds)
                 }
                 RemoteRequest::Upload(upload) => match upload.write {
-                    crate::io::HttpWrite::Put(_) => return None,
+                    crate::io::HttpWrite::Put(_) => {
+                        compute_step_deadline(typical_times.put, self.deadline_reissues, bounds)
+                    }
                     crate::io::HttpWrite::Post(_) | crate::io::HttpWrite::Delete(_) => IO_TIMEOUT,
                 },
             };
             Some(self.arm_deadline(deadline))
         }
 
-        /// A stalled PUT can pin the whole file while other connections are
-        /// healthy. Retry once on another socket, then allow a slow network
-        /// to drain at its own pace. Never replay a multipart POST.
+        /// Set the deadline for this exchange's next send and return where the
+        /// linked timeout reads it from. Only a PUT's send has one: a stalled
+        /// PUT can pin the whole file while other connections are healthy. A
+        /// multipart POST is never replayed.
         fn arm_send_deadline(
             &mut self,
+            typical_times: TypicalTimes,
             bounds: StepDeadlineBounds,
         ) -> Option<*const types::Timespec> {
             match &self.request {
                 RemoteRequest::Upload(upload)
-                    if matches!(upload.write, crate::io::HttpWrite::Put(_))
-                        && self.deadline_reissues == 0 =>
+                    if matches!(upload.write, crate::io::HttpWrite::Put(_)) =>
                 {
-                    Some(self.arm_deadline(bounds.shortest))
+                    let deadline =
+                        compute_step_deadline(typical_times.put, self.deadline_reissues, bounds);
+                    Some(self.arm_deadline(deadline))
                 }
                 _ => None,
             }
@@ -1182,18 +1205,18 @@ mod uring_engine {
             &*self.step_deadline
         }
 
-        /// Build the error for a connect or recv that missed its step deadline
-        /// after the deadline had stopped doubling.
+        /// Build the error for a connect, send or recv that missed its step
+        /// deadline after the deadline had stopped doubling.
         fn build_missed_deadline_error(&self) -> Error {
             let step = match self.state {
                 State::Connecting => "connect",
                 State::Receiving => "recv",
-                State::Sending => unreachable!("a send that misses its deadline is sent again"),
+                State::Sending => "send",
             };
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "the {step} of a remote read completed nothing within {:?}, its longest deadline",
+                    "the {step} of a remote request completed nothing within {:?}, its longest deadline",
                     self.armed_step_deadline
                 ),
             ))
@@ -1277,10 +1300,10 @@ mod uring_engine {
         /// Ids of reads issued again since the last drain because a step missed
         /// its deadline, once per re-issue.
         reissued: Vec<Identifier>,
-        /// A running average of how long a read takes from the start of its
-        /// successful attempt to its last body byte. Step deadlines scale with
-        /// it, so they follow the store and the network instead of a constant.
-        typical_read_time: Duration,
+        /// What a read and a PUT typically take. Step deadlines scale with
+        /// them, so they follow the store and the network instead of a
+        /// constant.
+        typical_times: TypicalTimes,
         /// The bounds of a step deadline before any doubling.
         step_deadline_bounds: StepDeadlineBounds,
     }
@@ -1303,7 +1326,10 @@ mod uring_engine {
                 completed: Vec::new(),
                 failed: Vec::new(),
                 reissued: Vec::new(),
-                typical_read_time: INITIAL_TYPICAL_READ_TIME,
+                typical_times: TypicalTimes {
+                    read: INITIAL_TYPICAL_READ_TIME,
+                    put: INITIAL_TYPICAL_PUT_TIME,
+                },
                 step_deadline_bounds: StepDeadlineBounds {
                     shortest: MIN_STEP_DEADLINE,
                     longest: MAX_STEP_DEADLINE,
@@ -1709,10 +1735,9 @@ mod uring_engine {
             if result == -libc::ECANCELED
                 && let Some(exchange) = &self.exchanges[idx]
             {
-                if let RemoteRequest::Upload(upload) = &exchange.request {
-                    if matches!(upload.write, crate::io::HttpWrite::Put(_)) {
-                        return self.reissue_stalled_request(ring, idx);
-                    }
+                if let RemoteRequest::Upload(upload) = &exchange.request
+                    && !matches!(upload.write, crate::io::HttpWrite::Put(_))
+                {
                     let error = Error::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "multipart control request timed out",
@@ -1743,12 +1768,18 @@ mod uring_engine {
                     .take()
                     .expect("cqe for an active HTTP exchange");
                 self.free_slots.push(idx);
-                if matches!(exchange.request, RemoteRequest::Read(_)) {
-                    self.typical_read_time =
-                        (self.typical_read_time * 7 + exchange.started_at.elapsed()) / 8;
-                }
-                if let RemoteRequest::Upload(upload) = &exchange.request {
-                    proto::record_put_etag(&exchange.head_acc, &upload.write);
+                match &exchange.request {
+                    RemoteRequest::Read(_) => {
+                        self.typical_times.read =
+                            (self.typical_times.read * 7 + exchange.started_at.elapsed()) / 8;
+                    }
+                    RemoteRequest::Upload(upload) => {
+                        if matches!(upload.write, crate::io::HttpWrite::Put(_)) {
+                            self.typical_times.put =
+                                (self.typical_times.put * 7 + exchange.started_at.elapsed()) / 8;
+                        }
+                        proto::record_put_etag(&exchange.head_acc, &upload.write);
+                    }
                 }
                 let reusable = exchange.conn_reusable;
                 let (id, conn) = exchange.into_connection();
@@ -1809,17 +1840,16 @@ mod uring_engine {
             })
         }
 
-        /// Abandon the attempt at slot `idx`, a read whose connect or recv
-        /// missed its step deadline or an upload whose send did, and issue the
-        /// request again from its first byte on another connection, an idle
-        /// keep-alive one when the pool has it. The kernel has already
-        /// cancelled the stalled operation, so nothing still points into the
-        /// attempt's buffers or its destination.
+        /// Abandon the attempt at slot `idx`, a read or a PUT one of whose
+        /// steps missed its deadline, and issue the request again from its
+        /// first byte on another connection, an idle keep-alive one when the
+        /// pool has it. The kernel has already cancelled the stalled
+        /// operation, so nothing still points into the attempt's buffers or
+        /// its destination.
         ///
-        /// The request keeps its error budget. A read's next deadline is
+        /// The request keeps its error budget, and its next deadline is
         /// twice as long, so a store that is slow for every attempt is waited
-        /// for, and only a read whose deadline can still double comes here.
-        /// An upload's next attempt has no deadline.
+        /// for. Only a request whose deadline can still double comes here.
         fn reissue_stalled_request(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
             let stalled = self.exchanges[idx]
                 .take()
@@ -2009,7 +2039,7 @@ mod uring_engine {
         }
 
         fn start_connect(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
-            let typical_read_time = self.typical_read_time;
+            let typical_times = self.typical_times;
             let step_deadline_bounds = self.step_deadline_bounds;
             let exchange = self.exchanges[idx].as_mut().unwrap();
             exchange.state = State::Connecting;
@@ -2020,7 +2050,7 @@ mod uring_engine {
             let entry = opcode::Connect::new(types::Fd(fd), addr_ptr, len)
                 .build()
                 .user_data(HTTP_TAG | idx as u64);
-            match exchange.arm_step_deadline(typical_read_time, step_deadline_bounds) {
+            match exchange.arm_step_deadline(typical_times, step_deadline_bounds) {
                 Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
                 None => push(ring, &entry),
             }
@@ -2029,7 +2059,7 @@ mod uring_engine {
         /// Submit the next op (send or recv) for the connection based on its
         /// current send buffer.
         fn pump(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
-            let typical_read_time = self.typical_read_time;
+            let typical_times = self.typical_times;
             let step_deadline_bounds = self.step_deadline_bounds;
             let (is_send, addr, len, fd) = {
                 let exchange = self.exchanges[idx].as_mut().unwrap();
@@ -2110,7 +2140,7 @@ mod uring_engine {
                     .build()
                     .user_data(HTTP_TAG | idx as u64);
                 let exchange = self.exchanges[idx].as_mut().unwrap();
-                return match exchange.arm_send_deadline(step_deadline_bounds) {
+                return match exchange.arm_send_deadline(typical_times, step_deadline_bounds) {
                     Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
                     None => push(ring, &entry),
                 };
@@ -2119,7 +2149,7 @@ mod uring_engine {
                 .build()
                 .user_data(HTTP_TAG | idx as u64);
             let exchange = self.exchanges[idx].as_mut().unwrap();
-            match exchange.arm_step_deadline(typical_read_time, step_deadline_bounds) {
+            match exchange.arm_step_deadline(typical_times, step_deadline_bounds) {
                 Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
                 None => push(ring, &entry),
             }
