@@ -28,12 +28,13 @@ const OUTPUT_ROW_GROUP_ROWS: usize = 8;
 const ROWS_IN_FIRST_FETCH: usize = 16 * OUTPUT_ROW_GROUP_ROWS;
 const ROWS_IN_LATER_FETCHES: usize = 64 * OUTPUT_ROW_GROUP_ROWS;
 
-/// A pool of four workers shared by this file's tests, so that merges run
-/// on more than one worker.
+/// All tests share four workers. Allow enough buffers for simultaneous
+/// compactions on hosts where the test harness runs the whole suite at once.
 fn test_dispatcher() -> &'static DataFlowDispatcher {
+    const SHARED_TEST_BUFFERS: usize = 1024;
     static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
     DISPATCH
-        .get_or_init(|| Dispatch::spin_up(4, 256, None))
+        .get_or_init(|| Dispatch::spin_up(4, SHARED_TEST_BUFFERS, None))
         .dispatcher()
 }
 
