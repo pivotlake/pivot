@@ -43,6 +43,7 @@ fn compact() -> Result<(), String> {
         &ObjectPath::new("out"),
         &TableColumns::by_name(Vec::new()),
         usize::MAX,
+        usize::MAX,
     )
     .map(|_| ())
     .map_err(|error| error.to_string())

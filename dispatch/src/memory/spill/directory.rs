@@ -26,11 +26,13 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 const LOCK_FILE_NAME: &str = "lock";
 const PROBE_FILE_NAME: &str = "probe";
 const DATAFLOW_DIRECTORY_PREFIX: &str = "dataflow-";
+const UNLINKED_FILE_PREFIX: &str = "unlinked-";
 
 /// A directory that has been checked to hold spill files, locked for this
 /// process. Only [`open`](Self::open) makes one, so whatever spills into a
@@ -103,6 +105,23 @@ impl SpillDirectory {
     /// The directory the user named.
     pub fn path(&self) -> &Path {
         &self.held.root
+    }
+
+    /// Create a file for direct reads and writes that only its handle names:
+    /// it is created in this directory and removed from it at once, so its
+    /// space is given back when the last handle closes, however the process
+    /// ends. For an operator that keeps bytes of its own on disk, outside the
+    /// partition files the pool spills rows to.
+    pub fn create_unlinked_file(&self) -> std::io::Result<LocalFile> {
+        static FILES_CREATED: AtomicUsize = AtomicUsize::new(0);
+        let file_number = FILES_CREATED.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .held
+            .root
+            .join(format!("{UNLINKED_FILE_PREFIX}{file_number}"));
+        let file = crate::io::create_direct_read_write(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(file)
     }
 
     fn dataflow_directory(&self, dataflow: Identifier) -> PathBuf {
@@ -198,8 +217,8 @@ fn lock_directory(root: &Path) -> Result<File, SpillDirectoryError> {
     }
 }
 
-/// Remove what a process that died left in `root`: its dataflows' directories
-/// and its probe file. The caller holds the directory's lock, which is what
+/// Remove what a process that died left in `root`: its dataflows' directories,
+/// a file it died before unlinking and its probe file. The caller holds the directory's lock, which is what
 /// makes them a dead process's and not a running one's. Anything else in the
 /// directory is not a spill file and stays.
 fn remove_leftover_spill_files(root: &Path) -> Result<(), SpillDirectoryError> {
@@ -212,6 +231,12 @@ fn remove_leftover_spill_files(root: &Path) -> Result<(), SpillDirectoryError> {
             .starts_with(DATAFLOW_DIRECTORY_PREFIX.as_bytes());
         if is_dataflow_directory {
             std::fs::remove_dir_all(entry.path()).map_err(describe())?;
+        } else if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(UNLINKED_FILE_PREFIX.as_bytes())
+        {
+            std::fs::remove_file(entry.path()).map_err(describe())?;
         }
     }
     remove_file_if_present(&root.join(PROBE_FILE_NAME)).map_err(describe())

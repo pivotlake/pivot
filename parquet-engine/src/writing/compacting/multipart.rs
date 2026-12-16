@@ -35,6 +35,12 @@ pub enum MultipartError {
 
 /// Compact sorted files into contiguous output row groups. The returned
 /// files are stored but remain unpublished until the caller commits them.
+///
+/// Encoded row groups wait for the groups before them to reach their file.
+/// Once more than `max_bytes_buffered_in_memory` of them wait in memory, the
+/// oldest of them wait in the pool's spill directory instead. A pool without
+/// a spill directory keeps them all in memory.
+#[allow(clippy::too_many_arguments)] // one call per merge; each piece is needed
 pub fn compact_to_object_store(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -43,6 +49,7 @@ pub fn compact_to_object_store(
     directory: &ObjectPath,
     declared_columns: &TableColumns,
     target_file_bytes: usize,
+    max_bytes_buffered_in_memory: usize,
 ) -> Result<Vec<FileRowGroups>, MultipartError> {
     validate_input(table, ROW_GROUP_ROWS)?;
     let group_count = (table.total_rows() as usize).div_ceil(ROW_GROUP_ROWS);
@@ -70,6 +77,8 @@ pub fn compact_to_object_store(
                 layout.clone(),
                 group_count,
                 target_file_bytes,
+                max_bytes_buffered_in_memory,
+                dispatcher.spill_directory().cloned(),
                 store.clone(),
                 directory.clone(),
                 opened_uploads.clone(),

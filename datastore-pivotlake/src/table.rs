@@ -22,6 +22,10 @@ use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::Expression;
 use uuid::Uuid;
 
+/// How many encoded bytes of a merge's output may wait in memory for the row
+/// groups before them. Past it they wait in the spill directory.
+const MAX_MERGED_BYTES_BUFFERED_IN_MEMORY: usize = 1024 * 1024 * 1024;
+
 /// One data file of a table, materialized: its metadata entry ([`FileEntry`]:
 /// identity, partition tuple, stats) paired with the row groups read from its
 /// footer (file-local order). What a writer hands a commit: the entry is the
@@ -508,6 +512,7 @@ impl CatalogTable {
                 &self.storage.location,
                 &parquet_engine::TableColumns::by_name(self.columns()),
                 max_output_file_size,
+                MAX_MERGED_BYTES_BUFFERED_IN_MEMORY,
             )?;
             return Ok(files
                 .into_iter()

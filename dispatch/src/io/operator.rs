@@ -310,11 +310,33 @@ impl<'a> OperatorIO<'a> {
         open_file: OpenFile,
         data: Arc<FileBytes>,
     ) -> Result<WriteRequestId, crate::io::IORequesterError> {
-        let id = WriteRequestId::next(self.next_request_id, false);
+        self.request_write(open_file, 0, data, false)
+    }
+
+    /// Write `data` into the local `file` at `offset`, for a file the
+    /// operator fills with more than one write. Returns the id the completed
+    /// write will carry back to the operator.
+    pub fn write_at(
+        &mut self,
+        file: super::LocalFile,
+        offset: u64,
+        data: Arc<FileBytes>,
+    ) -> Result<WriteRequestId, crate::io::IORequesterError> {
+        self.request_write(OpenFile::Local(file), offset, data, false)
+    }
+
+    fn request_write(
+        &mut self,
+        open_file: OpenFile,
+        offset: u64,
+        data: Arc<FileBytes>,
+        spill: bool,
+    ) -> Result<WriteRequestId, crate::io::IORequesterError> {
+        let id = WriteRequestId::next(self.next_request_id, spill);
         let request = PendingWriteRequest {
             id,
             open_file,
-            offset: 0,
+            offset,
             data,
         };
         self.requester.borrow_mut().request_write(
@@ -374,20 +396,7 @@ impl<'a> OperatorIO<'a> {
         offset: u64,
         data: Arc<FileBytes>,
     ) -> Result<WriteRequestId, crate::io::IORequesterError> {
-        let id = WriteRequestId::next(self.next_request_id, true);
-        let request = PendingWriteRequest {
-            id,
-            open_file,
-            offset,
-            data,
-        };
-        self.requester.borrow_mut().request_write(
-            self.data_flow_id,
-            self.operator_idx,
-            request,
-            self.stats,
-        )?;
-        Ok(id)
+        self.request_write(open_file, offset, data, true)
     }
 
     pub(crate) fn data_flow_id(&self) -> crate::Identifier {
