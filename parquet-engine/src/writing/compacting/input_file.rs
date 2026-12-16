@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_schema::ArrowError;
@@ -12,6 +13,11 @@ use planner::expression::CompareType;
 use crate::ParquetTable;
 use crate::row_group_stats::bounds_eliminate;
 use crate::types::metadata::RowGroupMetadata;
+
+/// The next row group's keys are decoded once this few batches of the
+/// current group's keys are left to merge, so they are there when the
+/// current ones run out and not long before.
+const KEY_BATCHES_LEFT_WHEN_NEXT_GROUP_IS_DECODED: usize = 8;
 
 /// One row group of an input file.
 struct InputRowGroup {
@@ -34,6 +40,14 @@ pub(super) struct InputFile {
     requested_groups: usize,
     /// The keys in memory that are not merged yet, in file order.
     unmerged_sort_key_batches: Vec<RecordBatch>,
+    /// How many groups have been admitted to the merge.
+    loaded_groups: usize,
+    /// How many of the file's nonempty groups, from the first, may have
+    /// their keys decoded: the ones admitted to the merge and, once few of
+    /// their keys are left, the one after them. The groups requested further
+    /// ahead wait as they were read, which takes a small part of the memory
+    /// of their decoded keys.
+    decodable_groups: Arc<AtomicUsize>,
 }
 
 impl InputFile {
@@ -54,6 +68,8 @@ impl InputFile {
                         row_groups: VecDeque::new(),
                         requested_groups: 0,
                         unmerged_sort_key_batches: Vec::new(),
+                        loaded_groups: 0,
+                        decodable_groups: Arc::new(AtomicUsize::new(1)),
                     });
                     files.len() - 1
                 });
@@ -162,11 +178,19 @@ impl InputFile {
         self.requested_groups < self.row_groups.len()
     }
 
-    /// Reserve the next unread group in file order and return its table index.
-    pub(super) fn request_next_group(&mut self) -> usize {
+    /// Reserve the next unread group in file order. Returns its table index
+    /// and its position among the file's nonempty groups.
+    pub(super) fn request_next_group(&mut self) -> (usize, usize) {
         let group = &self.row_groups[self.requested_groups];
+        let position_in_file = self.loaded_groups + self.requested_groups;
         self.requested_groups += 1;
-        group.table_row_group_index
+        (group.table_row_group_index, position_in_file)
+    }
+
+    /// The count of this file's groups whose keys may be decoded (see
+    /// `decodable_groups`).
+    pub(super) fn share_decodable_groups(&self) -> Arc<AtomicUsize> {
+        self.decodable_groups.clone()
     }
 
     /// A later group may finish first. Only completion of the front group
@@ -198,23 +222,35 @@ impl InputFile {
             return false;
         };
         self.requested_groups -= 1;
+        self.loaded_groups += 1;
         self.unmerged_sort_key_batches
             .extend(group.batches.into_values());
+        self.let_next_group_be_decoded_when_few_keys_are_left();
         true
+    }
+
+    fn let_next_group_be_decoded_when_few_keys_are_left(&self) {
+        if self.unmerged_sort_key_batches.len() <= KEY_BATCHES_LEFT_WHEN_NEXT_GROUP_IS_DECODED {
+            let previous = self
+                .decodable_groups
+                .swap(self.loaded_groups + 1, std::sync::atomic::Ordering::Relaxed);
+            if previous != self.loaded_groups + 1 {
+                crate::types::metadata::note_decode_gate_opened();
+            }
+        }
+    }
+
+    /// The last key of the first `batch_count` batches of keys in memory, or
+    /// of all of them if there are fewer, as a one-row batch.
+    pub(super) fn slice_last_key_of_first_batches(&self, batch_count: usize) -> RecordBatch {
+        let last_batch_index = batch_count.min(self.unmerged_sort_key_batches.len()) - 1;
+        let last_batch = &self.unmerged_sort_key_batches[last_batch_index];
+        last_batch.slice(last_batch.num_rows() - 1, 1)
     }
 
     /// Whether the file has keys in memory that are not merged yet.
     pub(super) fn has_loaded_keys(&self) -> bool {
         !self.unmerged_sort_key_batches.is_empty()
-    }
-
-    /// The last key in memory, as a one-row batch.
-    pub(super) fn slice_last_loaded_key(&self) -> RecordBatch {
-        let last_batch = self
-            .unmerged_sort_key_batches
-            .last()
-            .expect("only called for a file that has loaded keys");
-        last_batch.slice(last_batch.num_rows() - 1, 1)
     }
 
     /// Remove and return the loaded keys that sort at or before
@@ -261,6 +297,7 @@ impl InputFile {
             taken_keys.push(keys.slice(0, rows_of_next_batch));
             *keys = keys.slice(rows_of_next_batch, keys.num_rows() - rows_of_next_batch);
         }
+        self.let_next_group_be_decoded_when_few_keys_are_left();
         Ok(taken_keys)
     }
 }

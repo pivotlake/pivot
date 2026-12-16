@@ -112,6 +112,7 @@ mod leaf_splitter;
 mod multipart;
 mod part_assembler;
 mod positioned_column_fetcher;
+mod read_scheduler;
 mod shredding_plan;
 mod sort_key_merge;
 mod sort_key_merge_executor;
@@ -119,7 +120,8 @@ mod sort_key_merge_executor;
 pub use error::SortKeyOrderError;
 pub use multipart::{MultipartError, compact_to_object_store};
 
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
 use dispatch::{
     ChannelInputSender, ChannelSourceFactory, DataFlowDispatcher, DefaultUnaryFactory,
@@ -203,6 +205,7 @@ fn encode_columns(
         sort_columns.push(index);
     }
     let sort_columns: Arc<[usize]> = sort_columns.into();
+    let sort_columns_encoded = Arc::new(AtomicUsize::new(0));
     let merge_inputs = (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table));
     let fetch_count =
         PositionedColumnFetcher::count_fetches(table.total_rows() as usize, output_row_group_rows);
@@ -220,15 +223,33 @@ fn encode_columns(
         .map(|column_index| Arc::new(dispatch::Projection::columns([column_index])))
         .collect();
     let non_key_column_count = non_key_projections.len();
-    let (requests, non_key_requests) =
-        request_channel(dispatcher, ranges_per_column * non_key_column_count);
+    // A chunk of many pages is read a few pages at a time, so its range
+    // becomes at most as many more requests as it has pages. Every row group
+    // of a file shares the file's list of pages.
+    let page_count: usize = table
+        .row_groups()
+        .iter()
+        .filter(|group| group.file_row_group_idx == 0)
+        .map(|group| group.page_locations.len())
+        .sum();
+    let (requests, non_key_requests) = request_channel(
+        dispatcher,
+        ranges_per_column * non_key_column_count + page_count,
+    );
 
+    let groups_encoded_by_column: Arc<[AtomicUsize]> = (0..table.schema().fields().len())
+        .map(|_| AtomicUsize::new(0))
+        .collect();
+    let read_scheduler = Arc::new(Mutex::new(read_scheduler::ReadScheduler::new(
+        requests,
+        groups_encoded_by_column.clone(),
+    )));
     let fetcher = PositionedColumnFetcher::new(
         table.clone(),
         output_row_group_rows,
         non_key_projections,
         fetch_orders.clone(),
-        requests,
+        read_scheduler.clone(),
     );
 
     let sort_keys = if let Some((files, file_index_by_row_group)) = merge_inputs {
@@ -239,6 +260,8 @@ fn encode_columns(
             file_index_by_row_group,
             &sort_columns,
             &layout.declared_schema,
+            output_row_group_rows,
+            sort_columns_encoded.clone(),
         )?;
         Some(
             merged
@@ -253,10 +276,18 @@ fn encode_columns(
         dispatcher,
         table,
         non_key_requests,
-        true, // Release non-key reads close to their request order.
+        true,
+        // With sort keys each read is sent on when the scheduler lets its
+        // rows be decoded. Without, close to the order they were requested.
+        sort_keys.is_none(),
     );
 
-    let coordinator_worker = dispatcher.next_worker();
+    let column_assembler = ColumnAssembler::new(
+        sort_columns.clone(),
+        sort_columns_encoded,
+        groups_encoded_by_column,
+        read_scheduler,
+    );
     let coordinator = column_coordinator::ColumnCoordinator::new(
         table.total_rows() as usize,
         output_row_group_rows,
@@ -265,6 +296,7 @@ fn encode_columns(
         non_key_column_count,
         fetch_orders,
     );
+    let coordinator_worker = dispatcher.next_worker();
     let jobs = other_columns.merge_on_single_worker(sort_keys, coordinator_worker, coordinator);
     let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
@@ -293,7 +325,7 @@ fn encode_columns(
     Ok(encoded_pages.chain(
         assembler_inputs,
         dispatch::SingleWorkerUnaryFactory::create_for_workers(
-            DefaultUnaryFactory::<ColumnAssembler>::new(),
+            column_assembler,
             workers,
             coordinator_worker,
         ),
@@ -307,6 +339,8 @@ fn merge_sort_keys(
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
     schema: &arrow_schema::Schema,
+    output_row_group_rows: usize,
+    sort_columns_encoded: Arc<AtomicUsize>,
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
     let capacity = (SortKeyMergePlanner::count_key_groups_per_file(files.len()) * files.len())
         .min(table.row_groups().len());
@@ -323,11 +357,13 @@ fn merge_sort_keys(
         ),
         requests,
         dispatcher.topology(),
+        output_row_group_rows,
+        sort_columns_encoded,
     )?;
 
     let workers = dispatcher.worker_count();
     let planner_worker = dispatcher.next_worker();
-    let keys = compaction_scan(dispatcher, table, source, false);
+    let keys = compaction_scan(dispatcher, table, source, false, false);
     let (dispatcher, keys) = keys.into_parts();
     Ok(OperatorSpec::new(dispatcher, keys)
         .chain_on_single_worker(planner_worker, planner)

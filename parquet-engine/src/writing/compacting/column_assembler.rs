@@ -2,17 +2,57 @@
 //! other complete columns. All parts arrive on the coordinator's worker.
 
 use super::column_encoder::{ColumnPart, EncodedColumn};
+use super::read_scheduler::ReadScheduler;
 use crate::{
     op_err,
     writing::types::{EncodedLeaf, EncodedPage},
 };
-use dispatch::{OperatorIO, Sender, Unary, UnaryResult};
+use dispatch::{
+    Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
 pub(super) struct ColumnAssembler {
     /// Incomplete columns by output row group and schema column.
     columns: HashMap<(usize, usize), IncompleteColumn>,
+    /// Schema indices of the sort columns.
+    sort_columns: Arc<[usize]>,
+    /// How many sort columns of output row groups have been assembled. The
+    /// sort-key merge waits for the count when it is too far ahead of it.
+    sort_columns_encoded: Arc<AtomicUsize>,
+    /// For each table column, how many output row groups have its pages
+    /// encoded.
+    groups_encoded_by_column: Arc<[AtomicUsize]>,
+    /// Requests the reads, and lets the rows be decoded, that each encoded
+    /// column makes room for. Run here because this worker takes no encoding
+    /// jobs, so the room is used at once.
+    read_scheduler: Arc<Mutex<ReadScheduler>>,
+}
+
+impl ColumnAssembler {
+    pub(super) fn new(
+        sort_columns: Arc<[usize]>,
+        sort_columns_encoded: Arc<AtomicUsize>,
+        groups_encoded_by_column: Arc<[AtomicUsize]>,
+        read_scheduler: Arc<Mutex<ReadScheduler>>,
+    ) -> Self {
+        Self {
+            columns: HashMap::new(),
+            sort_columns,
+            sort_columns_encoded,
+            groups_encoded_by_column,
+            read_scheduler,
+        }
+    }
+}
+
+impl UnaryFactory<ColumnPart, EncodedColumn> for ColumnAssembler {
+    type Unary = Self;
+    fn build_unary(self, _: &OperatorBuildContext) -> BuiltUnary<Self> {
+        Built::new(self)
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +114,14 @@ impl Unary<ColumnPart, EncodedColumn> for ColumnAssembler {
                 column_index: key.1,
                 leaves,
             })?;
+            self.groups_encoded_by_column[key.1].fetch_add(1, Ordering::Relaxed);
+            if self.sort_columns.contains(&key.1) {
+                self.sort_columns_encoded.fetch_add(1, Ordering::Relaxed);
+                // The merge planner may be asleep waiting for this count.
+                dispatch::waker::waker_set().notify_all();
+            } else {
+                self.read_scheduler.lock().unwrap().request_ready_reads()?;
+            }
         }
         Ok(())
     }
