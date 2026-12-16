@@ -25,7 +25,11 @@ use dispatch::{
 };
 use object_storage::{ObjectPath, ObjectStore};
 
-const PART_BYTES: usize = 16 * 1024 * 1024;
+/// The size of an uploaded part. The store takes about as long per byte
+/// whatever the size, and a part is held until the store has answered for
+/// it, so the bytes held in upload grow with the part. A smaller part costs
+/// more requests, and [`MAX_PART_NUMBER`] of them bound the file.
+const PART_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PART_NUMBER: usize = 10_000;
 
 /// Spilled bytes read back ahead of the group whose turn it is, so that the
