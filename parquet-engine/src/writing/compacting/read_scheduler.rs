@@ -41,7 +41,7 @@ const MAX_LEAVES_DECODED_AT_ONCE: usize = 32;
 /// How many stripes past the one being decoded the whole-chunk reads are
 /// requested. The store takes tens of milliseconds to answer a read, longer
 /// than a stripe takes, and what has been read waits compressed.
-const STRIPES_READ_AHEAD: usize = 3;
+const STRIPES_READ_AHEAD: usize = 2;
 
 /// How many output row groups past the ones being decoded the reads cut at
 /// pages are requested, for the same reason.
