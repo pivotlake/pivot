@@ -45,7 +45,7 @@ const STRIPES_READ_AHEAD: usize = 2;
 
 /// How many output row groups past the ones being decoded the reads cut at
 /// pages are requested, for the same reason.
-const OUTPUT_GROUPS_OF_PAGES_READ_AHEAD: usize = 12;
+const OUTPUT_GROUPS_OF_PAGES_READ_AHEAD: usize = 6;
 
 /// How many output row groups past the last one they are complete for the
 /// page-cut columns are decoded. They hold most of the bytes, so fewer keep
