@@ -32,7 +32,7 @@ use crate::types::metadata::QueryRowGroupMetadata;
 /// Output row groups decoded together. A narrower stripe holds fewer decoded
 /// rows and fewer encoded pages waiting for the stripe's last column, and
 /// leaves the workers less to do at once.
-pub(super) const OUTPUT_GROUPS_PER_STRIPE: usize = 4;
+pub(super) const OUTPUT_GROUPS_PER_STRIPE: usize = 3;
 
 /// The most primitive leaves in the whole-chunk columns decoded for a stripe
 /// at one time. A column of more leaves than this is decoded alone.
@@ -50,7 +50,7 @@ const OUTPUT_GROUPS_OF_PAGES_READ_AHEAD: usize = 6;
 /// How many output row groups past the last one they are complete for the
 /// page-cut columns are decoded. They hold most of the bytes, so fewer keep
 /// less decompressed and decoded, and leave the workers less to do at once.
-const OUTPUT_GROUPS_OF_PAGES_DECODED_AHEAD: usize = 2;
+const OUTPUT_GROUPS_OF_PAGES_DECODED_AHEAD: usize = 1;
 
 /// How many stripes the whole-chunk columns may be decoded ahead of the
 /// output row groups the page-cut columns are complete for. Their encoded
