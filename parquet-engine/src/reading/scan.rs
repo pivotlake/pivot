@@ -4,23 +4,32 @@
 //! before the Parquet pipeline moved into `catalog`; they're now free functions
 //! built on dispatch's public operator toolkit (`OperatorSpec::chain`,
 //! `RootUnaryOperatorFactory`, the channel factories). The stages are: row-group
-//! injection + fetching (source) → index → decompress → decode.
+//! injection + fetching (source) → index → decompress → decode. A scan with
+//! files whose deleted positions are still to be read also has the stages
+//! that gather them from what the fetcher read (see
+//! [`crate::reading::deleted_positions`]), standing after the fetcher and
+//! beside the path its row groups take.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
-use crate::reading::empty_projection_scan::{
-    FetchedRowGroupRouterFactory, LiveRowEmitterFactory, awaits_deleted_positions,
-    empty_projection_scan,
+use crate::reading::deleted_positions::{
+    DecodingRowGroups, DeletedPositionsCollectorFactory, FetchedPositions,
+    FetchedPositionsDecoderFactory, PositionsFileDecoding, count_positions_file_columns,
 };
-use crate::reading::fetching::{RowGroupReadsFactory, create_scan_source};
+use crate::reading::empty_projection_scan::{
+    LiveRowEmitterFactory, awaits_deleted_positions, empty_projection_scan,
+};
+use crate::reading::fetching::{
+    DeletedPositionsReadsFactory, FilesAwaitingDeletes, RowGroupReadsFactory, create_scan_source,
+};
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
-use crossbeam_deque::Injector;
 use dispatch::{
-    DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
-    RecordBatchOperatorSpec, RootUnaryOperatorFactory, UnaryOperatorFactory, return_to_worker_mpsc,
+    ConvergingUnaryOperatorFactory, DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection,
+    RECORD_BATCH_SIZE, RecordBatchOperatorSpec, RootUnaryOperatorFactory,
+    SharedWorkQueueChannelFactory, UnaryFactory, UnaryOperatorFactory, return_to_worker_mpsc,
     shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
 };
 
@@ -71,6 +80,37 @@ where
 {
     let n = input.dispatcher().worker_count();
     let topology = input.dispatcher().topology();
+    let indexed = input.chain(
+        stealable::<RowGroupBuffer>(topology).into_iter().collect(),
+        (0..n).map(|_| IndexerFactory::new()).collect(),
+    );
+    decode_indexed_row_groups(
+        indexed,
+        projection,
+        batch_size,
+        add_row_group_metadata,
+        deleted_rows,
+        eq_predicates,
+        outstanding_row_groups,
+    )
+}
+
+/// The decompress → cut → decode stages, appended onto the stage that
+/// splits each row group into its compressed pages.
+fn decode_indexed_row_groups<OF>(
+    indexed: OperatorSpec<CompressedPage, OF>,
+    projection: Projection,
+    batch_size: usize,
+    add_row_group_metadata: bool,
+    deleted_rows: DeletedRowDelivery,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    outstanding_row_groups: Arc<AtomicUsize>,
+) -> OperatorSpec<RecordBatch, impl OperatorFactory<RecordBatch> + 'static>
+where
+    OF: OperatorFactory<CompressedPage> + Send + 'static,
+{
+    let n = indexed.dispatcher().worker_count();
+    let topology = indexed.dispatcher().topology();
     // Two allocators per worker: one for the dictionaries its range cutter
     // builds, which live as long as their row group, and one for the batches
     // its decoder emits, which usually die before the next one is built. Kept
@@ -80,11 +120,7 @@ where
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
     let batch_allocators: Vec<Arc<WorkerAllocator>> =
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    input
-        .chain(
-            stealable::<RowGroupBuffer>(topology).into_iter().collect(),
-            (0..n).map(|_| IndexerFactory::new()).collect(),
-        )
+    indexed
         .chain(
             stealable::<CompressedPage>(topology).into_iter().collect(),
             (0..n).map(|_| DecompressorFactory::new()).collect(),
@@ -185,67 +221,34 @@ pub fn table_input_with_filter_and_eq_predicates(
     // a late-materialized plain `LIMIT` (metadata, for the downstream
     // `Materialize`) and any other zero-column scan (a row count). Such a scan
     // still goes through the fetcher when it has deleted positions to read
-    // first. The fetcher reads them and hands each of the table's row groups
-    // on with nothing else read, for its live rows to be emitted. A Parquet
-    // file of deleted positions is decoded by the stages that decode any row
-    // group, so those follow the fetcher here too: a router sends them the
-    // file's row groups, and takes the table's past them to the emitter that
-    // ends the chain.
+    // first: the fetcher reads them and hands each of the table's row groups
+    // on with nothing else read, for its live rows to be emitted.
     if projection.indices().is_empty() {
         if !awaits_deleted_positions(table, &filter, add_row_group_metadata) {
             return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
         }
-        let n = dispatcher.worker_count();
-        let topology = dispatcher.topology();
         let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
         let fetched = fetch_row_groups(
             dispatcher,
             table,
-            projection.clone(),
+            projection,
             filter,
             None,
-            outstanding_row_groups.clone(),
-        );
-        // What each worker's router hands its emitter.
-        let row_groups_to_emit: Vec<Arc<Injector<QueryRowGroupMetadata>>> =
-            (0..n).map(|_| Arc::default()).collect();
-        let routed = fetched.chain(
-            stealable::<RowGroupBuffer>(topology).into_iter().collect(),
-            row_groups_to_emit
-                .iter()
-                .map(|row_groups_to_emit| FetchedRowGroupRouterFactory {
-                    row_groups_to_emit: row_groups_to_emit.clone(),
-                })
-                .collect(),
-        );
-        let decoded = decode_row_groups(
-            routed,
-            projection,
-            RECORD_BATCH_SIZE,
-            false,
-            DeletedRowDelivery::Dropped,
-            Arc::new(Vec::new()),
             outstanding_row_groups,
         );
-        return RecordBatchOperatorSpec::from_spec(
-            decoded.chain(
-                stealable::<RecordBatch>(topology).into_iter().collect(),
-                row_groups_to_emit
-                    .into_iter()
-                    .map(|row_groups_to_emit| LiveRowEmitterFactory {
-                        row_groups_to_emit,
-                        add_row_group_metadata,
-                    })
-                    .collect(),
-            ),
-        );
+        let emitters = (0..dispatcher.worker_count())
+            .map(|_| LiveRowEmitterFactory {
+                add_row_group_metadata,
+            })
+            .collect();
+        return RecordBatchOperatorSpec::from_spec(take_row_groups(dispatcher, fetched, emitters));
     }
     // Counts the row groups the whole scan has claimed but not yet cut into
     // decode ranges. The injector increments it on claim, the range cutters
     // decrement it, and a Top-N scan throttles its claims against it while
     // its boundary converges (see `RowGroupInjector`).
     let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
-    let input = fetch_row_groups(
+    let fetched = fetch_row_groups(
         dispatcher,
         table,
         projection.clone(),
@@ -253,21 +256,80 @@ pub fn table_input_with_filter_and_eq_predicates(
         scan_order,
         outstanding_row_groups.clone(),
     );
-    read_parquet(
-        input,
+    let indexers = (0..dispatcher.worker_count())
+        .map(|_| IndexerFactory::new())
+        .collect();
+    RecordBatchOperatorSpec::from_spec(decode_indexed_row_groups(
+        take_row_groups(dispatcher, fetched, indexers),
         projection,
         RECORD_BATCH_SIZE,
         add_row_group_metadata,
         deleted_rows,
         eq_predicates,
         outstanding_row_groups,
-    )
+    ))
+}
+
+/// What sends row groups to one worker's stage that takes a scan's (see
+/// [`take_row_groups`]): the worker's fetcher, then, in a scan with files
+/// whose deleted positions are still to be read, the last of its stages that
+/// gather them.
+type RowGroupInputs = Vec<Box<dyn OperatorFactory<RowGroupBuffer>>>;
+
+/// The stage that takes the row groups a scan's fetchers send on: one
+/// operator per worker, the `i`th reading from `inputs[i]` and transforming
+/// with `takers[i]`.
+///
+/// A worker with its fetcher alone reads it as any stage reads the one
+/// before it. One that also has stages gathering deleted positions takes
+/// them as a second input, which sends no row group: converging there puts
+/// them after the fetcher in the order the worker looks for work, the last
+/// input first, so a read of positions the fetcher handed on is decoded
+/// before the fetcher is asked for anything else.
+fn take_row_groups<O, UF>(
+    dispatcher: &DataFlowDispatcher,
+    inputs: Vec<RowGroupInputs>,
+    takers: Vec<UF>,
+) -> OperatorSpec<O, Box<dyn OperatorFactory<O>>>
+where
+    O: Send + 'static,
+    UF: UnaryFactory<RowGroupBuffer, O>,
+{
+    let siblings = Arc::new(AtomicUsize::new(inputs.len()));
+    let plan_node_id = dispatcher.plan_node_id();
+    let factories = inputs
+        .into_iter()
+        .zip(takers)
+        .zip(stealable::<RowGroupBuffer>(dispatcher.topology()))
+        .map(|((mut inputs, taker), channel)| {
+            if inputs.len() > 1 {
+                return Box::new(ConvergingUnaryOperatorFactory::new(
+                    inputs,
+                    taker,
+                    channel,
+                    siblings.clone(),
+                    plan_node_id,
+                )) as Box<dyn OperatorFactory<O>>;
+            }
+            let fetcher = inputs
+                .pop()
+                .expect("a scan's row groups come from a fetcher");
+            Box::new(UnaryOperatorFactory::new(
+                fetcher,
+                taker,
+                channel,
+                siblings.clone(),
+                plan_node_id,
+            ))
+        });
+    OperatorSpec::new(dispatcher.clone(), factories)
 }
 
 /// The source of a scan of `table`: each worker claims row groups and reads
-/// the `projection` of them, and before that the positions deleted from a
-/// file when they are still to be read, emitting each row group once its
-/// reads are back.
+/// the `projection` of them, emitting each row group once its reads are
+/// back. Before a file's row groups it reads the positions deleted from the
+/// file when they are still to be read, and a scan with such files comes
+/// with the stages that gather them (see [`gather_deleted_positions`]).
 fn fetch_row_groups(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -275,7 +337,7 @@ fn fetch_row_groups(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     outstanding_row_groups: Arc<AtomicUsize>,
-) -> OperatorSpec<RowGroupBuffer, impl OperatorFactory<RowGroupBuffer> + 'static> {
+) -> Vec<RowGroupInputs> {
     let n = dispatcher.worker_count();
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
@@ -289,28 +351,118 @@ fn fetch_row_groups(
         dispatcher.topology().node_count,
         dispatcher.page_caches(),
     );
+    // A scan with files whose deleted positions are still to be read has
+    // the queue every worker's fetcher hands its reads of them on through,
+    // for any worker to decode, and the stages that gather them.
+    let (fetched_positions, gatherers) = if files_awaiting_deletes.has_unreleased_files() {
+        let fetched_positions: Vec<_> = shared_work_queue(n).into_iter().collect();
+        let gatherers = gather_deleted_positions(
+            dispatcher,
+            table,
+            &files_awaiting_deletes,
+            fetched_positions.clone(),
+        );
+        (fetched_positions, gatherers)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (mut fetched_positions, mut gatherers) =
+        (fetched_positions.into_iter(), gatherers.into_iter());
     let siblings = Arc::new(AtomicUsize::new(n));
     let shared_projection = Arc::new(projection);
     let read_medium = table.get_read_medium();
-    let factories: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
+    shared_work_queue::<QueryRowGroupMetadata>(n)
         .into_iter()
         .map(|uncached_row_groups_channel| {
-            RootUnaryOperatorFactory::new(
+            let fetched_channel = fetched_positions.next();
+            let fetcher = RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
                     shared_projection.clone(),
                     read_medium,
                     reads_ahead_of_cpu_work,
                     read_injector.clone(),
                     uncached_row_groups_channel,
-                    Some(files_awaiting_deletes.clone()),
+                    fetched_channel.map(|fetched_channel| DeletedPositionsReadsFactory {
+                        files: files_awaiting_deletes.clone(),
+                        fetched_channel,
+                    }),
                 ),
                 in_memory_injector.clone(),
                 siblings.clone(),
                 dispatcher.plan_node_id(),
-            )
+            );
+            let mut inputs: RowGroupInputs = vec![Box::new(fetcher)];
+            inputs.extend(gatherers.next());
+            inputs
         })
-        .collect();
-    OperatorSpec::new(dispatcher.clone(), factories)
+        .collect()
+}
+
+/// The stages that gather the deleted positions the fetchers of a scan of
+/// `table` read of `files`, as each worker's last of them: every worker
+/// decodes what any worker's fetcher hands on through `fetched_positions`
+/// (see [`crate::reading::deleted_positions`]). A scan none of whose files
+/// has its positions in Parquet files has the one stage that decodes blobs.
+fn gather_deleted_positions(
+    dispatcher: &DataFlowDispatcher,
+    table: &ParquetTable,
+    files: &FilesAwaitingDeletes,
+    fetched_positions: Vec<SharedWorkQueueChannelFactory<FetchedPositions>>,
+) -> Vec<Box<dyn OperatorFactory<RowGroupBuffer>>> {
+    let n = dispatcher.worker_count();
+    let file_column_count = count_positions_file_columns(table);
+    let decoding_row_groups = Arc::new(DecodingRowGroups::default());
+    let siblings = Arc::new(AtomicUsize::new(n));
+    let decoders = fetched_positions.into_iter().map(|fetched_positions| {
+        RootUnaryOperatorFactory::new(
+            FetchedPositionsDecoderFactory {
+                files: files.clone(),
+                file_decoding: file_column_count.map(|column_count| PositionsFileDecoding {
+                    file_projection: Projection::all(column_count),
+                    row_groups: decoding_row_groups.clone(),
+                }),
+            },
+            fetched_positions,
+            siblings.clone(),
+            dispatcher.plan_node_id(),
+        )
+    });
+    let decoded = OperatorSpec::new(dispatcher.clone(), decoders);
+    let Some(file_column_count) = file_column_count else {
+        let decoders = decoded.factories().into_iter();
+        return decoders
+            .map(|decoder| Box::new(decoder) as Box<dyn OperatorFactory<RowGroupBuffer>>)
+            .collect();
+    };
+    // The batches name the row group each was decoded from, which the
+    // collector finds their data file by.
+    let batches = decode_row_groups(
+        decoded,
+        Projection::all(file_column_count),
+        RECORD_BATCH_SIZE,
+        true,
+        DeletedRowDelivery::Dropped,
+        Arc::new(Vec::new()),
+        // No scan throttles its claims against the row groups of these
+        // files, so this count is never consulted.
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let collected = batches.chain(
+        stealable::<RecordBatch>(dispatcher.topology())
+            .into_iter()
+            .collect(),
+        (0..n)
+            .map(|_| DeletedPositionsCollectorFactory {
+                files: files.clone(),
+                file_column_count,
+                decoding: decoding_row_groups.clone(),
+            })
+            .collect(),
+    );
+    let collectors = collected.factories().into_iter();
+    collectors
+        .map(|collector| Box::new(collector) as Box<dyn OperatorFactory<RowGroupBuffer>>)
+        .collect()
 }
 
 /// Late materialization: take an existing `RecordBatch` spec (whose rows carry

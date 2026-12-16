@@ -26,13 +26,17 @@
 //!
 //! A row group of a file whose deleted positions are still to be read is
 //! queued only once they are: the file is claimed first, as one
-//! [`FileAwaitingDeletes`], by the one worker that reads them, and its row
-//! groups are queued once every position is gathered, by whichever worker
-//! gathers the last (see [`FilesAwaitingDeletes`]). The positions are held by
-//! those row groups alone, so a scan holds the positions of the files it is
+//! [`FileAwaitingDeletes`], by the one worker whose fetcher reads them, and
+//! its row groups are queued once every position is gathered, by whichever
+//! worker gathers the last (see [`FilesAwaitingDeletes`] and
+//! [`crate::reading::deleted_positions`]). The positions are held by those
+//! row groups alone, so a scan holds the positions of the files it is
 //! reading and of no other. The row groups queued this way go to queues of
 //! their own (see [`ReleasedQueue`]), which the workers push to side by side
-//! and claim from before the queues filled when the scan was planned.
+//! and claim from before the queues filled when the scan was planned. Each
+//! goes to the queue of its own node, whichever worker read its file's
+//! positions, and is claimed like any row group: by a worker of that node,
+//! or of another once its own has none left.
 
 use crate::types::deletes::FileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
@@ -310,10 +314,6 @@ struct ScanQueues {
     /// Those of `unreleased_files` that came from
     /// `files_with_cached_row_groups`.
     unreleased_files_with_cached_row_groups: AtomicUsize,
-    /// The index the next row group of a Parquet file of deleted positions
-    /// goes through the scan's stages by: past the table's row groups, which
-    /// go by their place in the table.
-    next_delete_row_group_index: AtomicUsize,
     filter: Option<RowGroupFilter>,
     speculation: Option<Arc<SpeculationGate>>,
 }
@@ -631,15 +631,26 @@ impl FilesAwaitingDeletes {
         drop(reservation);
     }
 
-    /// Indices for `count` row groups of a Parquet file of deleted positions
-    /// to go through the scan's stages by, which tell row groups apart by
-    /// index: none is the index of another row group of the scan.
-    pub fn reserve_row_group_indices(&self, count: usize) -> std::ops::Range<usize> {
-        let first = self
-            .queues
-            .next_delete_row_group_index
-            .fetch_add(count, Ordering::Relaxed);
-        first..first + count
+    /// Whether a worker of `node` has an in-memory row group of its node to
+    /// take before it decodes the positions of one more file. A Top-N scan
+    /// says no whatever is queued: its throttle may keep a worker from a row
+    /// group that is there, and a file whose positions wait holds a slot of
+    /// the allowance the throttle counts.
+    pub fn has_in_memory_row_group_to_take(&self, node: usize) -> bool {
+        let queues = &self.queues;
+        queues.speculation.is_none()
+            && !(queues.in_memory[node].is_empty() && queues.released_in_memory[node].is_empty())
+    }
+
+    /// Whether a file with a row group that waits for nothing but its
+    /// deleted positions is still to have its row groups queued: in-memory
+    /// work is still to come, which a read that has come back waits behind.
+    pub fn has_unreleased_files_with_cached_row_groups(&self) -> bool {
+        let queues = &self.queues;
+        queues
+            .unreleased_files_with_cached_row_groups
+            .load(Ordering::Acquire)
+            > 0
     }
 
     /// Whether a file's row groups are still to be queued: no worker is done
@@ -765,7 +776,6 @@ pub fn create_scan_source(
         released_reads: (0..node_count).map(|_| ReleasedQueue::new()).collect(),
         files_with_cached_row_groups: Injector::new(),
         unreleased_files: AtomicUsize::new(files.len()),
-        next_delete_row_group_index: AtomicUsize::new(table.row_groups.len()),
         unreleased_files_with_cached_row_groups: AtomicUsize::new(
             files
                 .iter()
@@ -1217,14 +1227,15 @@ mod tests {
 
     /// The deletes of a file whose deleted positions are still to be read.
     fn build_unread_deletes() -> Arc<FileDeletes> {
-        let blob = crate::types::deletes::DeleteSource::Blob {
+        let blob = crate::types::deletes::DeletedPositionsBlob {
             slice: object_storage::FileSlice {
                 file: object_storage::DataFile::local("deleted.bin".into(), 8),
                 range: dispatch::io::FileRange::new(0, 8),
             },
             decode: Arc::new(|_, _| Ok(())),
         };
-        Arc::new(FileDeletes::new(None, vec![blob], None))
+        let unread = crate::types::deletes::UnreadDeletes::Blob(blob);
+        Arc::new(FileDeletes::new(None, Some(unread), None))
     }
 
     /// A table with a row group per entry of `deletes`, each a row group of

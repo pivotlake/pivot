@@ -13,11 +13,6 @@
 //! A dictionary that excludes a pushed-down equality constant prunes the
 //! row group there and then: none of its data pages is decoded, and the
 //! decompressor drops the ones still to come.
-//!
-//! A row group of a Parquet file of deleted positions (see
-//! [`ScannedDeleteFile`](crate::types::deletes::ScannedDeleteFile)) is cut
-//! the same way, by the file's own columns and no pushed-down predicate, and
-//! is none of the row groups the scan counts as claimed.
 
 pub(crate) mod row_group_pages;
 pub use row_group_pages::DecodeRange;
@@ -25,16 +20,15 @@ pub use row_group_pages::DecodeRange;
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DICTIONARY;
-use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::page::{DecompressedPage, DecompressedPageType};
 use crate::types::projection::Projection;
 use ahash::{HashMap, HashSet};
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{Sender, Unary, UnaryFactory};
-use row_group_pages::{PageContent, RowGroupPages, finish_row_group};
+use row_group_pages::{PageContent, RowGroupPages};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Factory for creating [`RangeCutter`] instances, one per worker thread.
 pub struct RangeCutterFactory {
@@ -113,8 +107,8 @@ impl RangeCutter {
     }
 
     /// Forgets `row_group_index`: its pages from here on are dropped. A row
-    /// group closed with no range to decode is recorded as finished here, as
-    /// no decoder will.
+    /// group closed with no range to decode is released from the scan's
+    /// outstanding count here, as no decoder will.
     fn close(&mut self, row_group_index: usize) {
         let open = self
             .open
@@ -122,7 +116,7 @@ impl RangeCutter {
             .expect("a row group is closed once");
         self.closed.insert(row_group_index);
         if open.pages.range_count() == 0 || open.pages.metadata().is_pruned() {
-            finish_row_group(open.pages.metadata(), &self.outstanding_row_groups);
+            self.outstanding_row_groups.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -149,18 +143,6 @@ impl RangeCutter {
     }
 }
 
-/// The error of failing to decode the row group of `metadata` with `error`,
-/// naming the file when it is one of deleted positions.
-pub(crate) fn fail_to_decode(
-    metadata: &QueryRowGroupMetadata,
-    error: impl std::error::Error + Send + Sync + 'static,
-) -> dispatch::UnaryError {
-    match metadata.delete_file() {
-        Some(delete_file) => crate::op_err(delete_file.fail_to_read(Box::new(error))),
-        None => crate::op_err(error),
-    }
-}
-
 impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
     fn consume(
         &mut self,
@@ -174,16 +156,13 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
             return Ok(());
         }
         if !self.open.contains_key(&row_group_index) {
-            // A file of deleted positions is decoded by its own columns, and
-            // no predicate of the scan is on them.
-            let plan = match metadata.delete_file() {
-                Some(delete_file) => DecodePlan::new(&metadata, delete_file.projection(), &[]),
-                None => DecodePlan::new(&metadata, &self.projection, &self.eq_predicates),
-            };
-            let plan = Arc::new(plan.map_err(|error| fail_to_decode(&metadata, error))?);
+            let plan = Arc::new(
+                DecodePlan::new(&metadata, &self.projection, &self.eq_predicates)
+                    .map_err(crate::op_err)?,
+            );
             let leaf_decoders = plan
                 .create_leaf_decoders(&metadata)
-                .map_err(|error| fail_to_decode(&metadata, error))?;
+                .map_err(crate::op_err)?;
             let pages =
                 RowGroupPages::new(metadata.clone(), plan, self.outstanding_row_groups.clone());
             self.open.insert(
@@ -269,7 +248,6 @@ mod tests {
     use bytes::Bytes;
     use dispatch::memory::init_test_free_pool;
     use dispatch::test_utils::{feed_unary, run_unary_to_completion};
-    use std::sync::atomic::Ordering;
 
     /// A table over one dictionary encoded `Int32` column.
     fn i32_dictionary_table(num_rows: i64) -> Arc<ParquetTable> {
