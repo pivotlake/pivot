@@ -2493,6 +2493,89 @@ mod tests {
         assert_eq!(server.join().unwrap(), sent);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_stalled_on_two_connections_goes_through_on_a_third() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Nothing is ever read from the first two connections.
+            let stalled = [listener.accept().unwrap(), listener.accept().unwrap()];
+            let (mut third, _) = listener.accept().unwrap();
+            let body = read_upload_body(&mut third);
+            third
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            (stalled, body)
+        });
+        let data = upload_larger_than_the_socket_buffers();
+        let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
+        let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
+        let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
+            remote,
+            data: data.clone(),
+        });
+        let mut requester = IORequester::default();
+        requester.force_step_deadline_bounds(Duration::from_millis(20), Duration::from_millis(20));
+
+        requester
+            .submit_http_request_to_backend(DataFlowRequest::new(7, 11, upload))
+            .unwrap();
+        let completion = loop {
+            if let Some(completion) = requester.completions().unwrap().into_iter().next() {
+                break completion;
+            }
+            requester.wait().unwrap();
+        };
+
+        assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let sent: Vec<u8> = data.runs().flatten().copied().collect();
+        assert_eq!(server.join().unwrap().1, sent);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_the_store_does_not_answer_is_sent_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // The first upload is read to its end and never answered.
+            let (mut unanswered, _) = listener.accept().unwrap();
+            read_upload_body(&mut unanswered);
+            let (mut answered, _) = listener.accept().unwrap();
+            let body = read_upload_body(&mut answered);
+            answered
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            (unanswered, body)
+        });
+        let data = upload_larger_than_the_socket_buffers();
+        let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
+        let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
+        let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
+            remote,
+            data: data.clone(),
+        });
+        let mut requester = IORequester::default();
+        requester.force_step_deadline_bounds(Duration::from_millis(50), Duration::from_millis(50));
+
+        requester
+            .submit_http_request_to_backend(DataFlowRequest::new(7, 11, upload))
+            .unwrap();
+        let completion = loop {
+            if let Some(completion) = requester.completions().unwrap().into_iter().next() {
+                break completion;
+            }
+            requester.wait().unwrap();
+        };
+
+        assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let sent: Vec<u8> = data.runs().flatten().copied().collect();
+        assert_eq!(server.join().unwrap().1, sent);
+    }
+
     /// Read one range request and write back its `206` response body.
     fn serve_one_range<S: Read + Write>(tls: &mut S) {
         let head = read_head(tls);
