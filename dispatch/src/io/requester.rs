@@ -2399,15 +2399,7 @@ mod tests {
                 .unwrap();
             (closed, body)
         });
-        // More than the two sockets hold between them, so an upload that
-        // nobody reads cannot finish sending.
-        init_test_free_pool(20);
-        let mut allocator = crate::memory::SlabAllocator::new(false);
-        let mut bytes = crate::memory::FileBytes::new();
-        for _ in 0..16 {
-            bytes.push_slab(allocator.get_slab_of_size(crate::memory::BUFFER_SIZE, true));
-        }
-        let data = Arc::new(bytes);
+        let data = build_upload_payload();
         let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
         let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
         let mut requester = IORequester::default();
@@ -2433,10 +2425,14 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         let completion = upload_and_wait(&mut requester);
+        drop(requester);
 
         assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let (mut closed, body) = server.join().unwrap();
+        // A successful retry could hide a write to the half-closed socket.
+        assert_eq!(closed.read(&mut [0]).unwrap(), 0);
         let sent: Vec<u8> = data.runs().flatten().copied().collect();
-        assert_eq!(server.join().unwrap().1, sent);
+        assert_eq!(body, sent);
     }
 
     #[cfg(target_os = "linux")]
