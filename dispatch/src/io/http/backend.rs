@@ -45,6 +45,15 @@ use super::proto;
 use super::{BodyCursor, BodyWindow, RemoteRead, RemoteRequest, RemoteUpload};
 
 const IO_CHUNK_SIZE: usize = 16 * 1024;
+/// How much of an upload's body is encrypted for one send. Each send waits
+/// for the worker to come back to its ring, so a send per TLS record would
+/// make that wait a thousand times over for a 16 MiB part.
+#[cfg(target_os = "linux")]
+const UPLOAD_BYTES_ENCRYPTED_PER_SEND: usize = 256 * 1024;
+/// How much ciphertext, or how many header bytes, one recv takes. Each recv
+/// waits for the worker to come back to its ring too.
+#[cfg(target_os = "linux")]
+const RECEIVE_SCRATCH_BYTES: usize = 64 * 1024;
 /// Maximum silence while waiting for a multipart control reply. A live
 /// peer can acknowledge TCP traffic without sending an HTTP response.
 const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -753,7 +762,7 @@ mod uring_engine {
         // Reusable send buffer for plaintext request heads and TLS ciphertext.
         out_buf: Vec<u8>,
         // Reusable recv scratch (TLS ciphertext, or plaintext headers). Allocated
-        // once at `IO_CHUNK_SIZE` and never re-zeroed — recv overwrites `[..n]`
+        // once at `RECEIVE_SCRATCH_BYTES` and never re-zeroed — recv overwrites `[..n]`
         // and we only read that. Plaintext bodies skip it entirely (recv'd into
         // `dest`).
         in_buf: Vec<u8>,
@@ -970,17 +979,27 @@ mod uring_engine {
                     if !tls.is_handshaking()
                         && self.request_queued
                         && let RemoteRequest::Upload(upload) = &self.request
-                        && self.upload_pos < upload.data.len()
                     {
-                        // A chunk never crosses a run boundary: take what is
-                        // left of the run at the current position, capped at the
-                        // chunk size.
-                        let run = upload.data.run_at(self.upload_pos);
-                        let chunk = &run[..run.len().min(IO_CHUNK_SIZE)];
-                        tls.writer()
-                            .write_all(chunk)
-                            .expect("rustls writer is infallible into its buffer");
-                        self.upload_pos += chunk.len();
+                        // rustls takes a record's worth at a time, and its
+                        // records are drained into `out_buf` as they are made,
+                        // until there is enough for one send.
+                        while self.upload_pos < upload.data.len()
+                            && self.conn.out_buf.len() < UPLOAD_BYTES_ENCRYPTED_PER_SEND
+                        {
+                            // A chunk never crosses a run boundary: take what is
+                            // left of the run at the current position, capped at
+                            // the chunk size.
+                            let run = upload.data.run_at(self.upload_pos);
+                            let chunk = &run[..run.len().min(IO_CHUNK_SIZE)];
+                            tls.writer()
+                                .write_all(chunk)
+                                .expect("rustls writer is infallible into its buffer");
+                            self.upload_pos += chunk.len();
+                            while tls.wants_write() {
+                                tls.write_tls(&mut self.conn.out_buf)
+                                    .expect("write_tls into a Vec is infallible");
+                            }
+                        }
                     }
                     while tls.wants_write() {
                         tls.write_tls(&mut self.conn.out_buf)
@@ -2024,7 +2043,7 @@ mod uring_engine {
                 sockaddr_len,
                 out_buf: Vec::new(),
                 // Allocated once; reused (never re-zeroed) for every recv.
-                in_buf: vec![0u8; IO_CHUNK_SIZE],
+                in_buf: vec![0u8; RECEIVE_SCRATCH_BYTES],
             })
         }
 
@@ -2116,14 +2135,14 @@ mod uring_engine {
                             BodyWindow::Dropped(room) => (
                                 false,
                                 exchange.conn.in_buf.as_mut_ptr() as usize,
-                                room.min(remaining).min(IO_CHUNK_SIZE),
+                                room.min(remaining).min(RECEIVE_SCRATCH_BYTES),
                                 fd,
                             ),
                         }
                     } else {
                         exchange.recv_in_dest = false;
                         let a = exchange.conn.in_buf.as_mut_ptr() as usize;
-                        (false, a, IO_CHUNK_SIZE, fd)
+                        (false, a, RECEIVE_SCRATCH_BYTES, fd)
                     }
                 }
             };
