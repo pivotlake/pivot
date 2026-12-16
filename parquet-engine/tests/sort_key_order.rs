@@ -397,6 +397,39 @@ fn requests_include_whole_pages_covering_the_range() {
     assert_eq!(second, [page_span(&pages[1..])]);
 }
 
+/// How many reads compacting one file with these two row groups issues.
+fn count_reads_compacting(first_group: Range<i64>, second_group: Range<i64>) -> u64 {
+    let row_groups = vec![
+        row_group_of_keys(first_group),
+        row_group_of_keys(second_group),
+    ];
+    let (_directory, table) = write_table(&[row_groups]);
+    let (_, compaction) = encode_compaction_spec(
+        test_dispatcher(),
+        &table,
+        &["key".into()],
+        Some(OUTPUT_ROW_GROUP_ROWS),
+    )
+    .unwrap()
+    .map_each(|column| Ok(column.column_index))
+    .execute_with_stats()
+    .collect_with_stats()
+    .unwrap();
+    compaction.disk_requests
+}
+
+#[test]
+fn a_page_that_a_fetch_ends_in_is_read_once() {
+    let first_fetch = ROWS_IN_FIRST_FETCH as i64;
+
+    let ending_between_groups =
+        count_reads_compacting(0..first_fetch, first_fetch..first_fetch + 8);
+    let ending_inside_a_page =
+        count_reads_compacting(0..first_fetch - 4, first_fetch - 4..first_fetch + 8);
+
+    assert_eq!(ending_inside_a_page, ending_between_groups);
+}
+
 #[test]
 fn without_sort_keys_compaction_preserves_input_order_across_files() {
     let left = row_group(&[(Some(5), 10), (None, 20)]);

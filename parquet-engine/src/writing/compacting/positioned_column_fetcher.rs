@@ -13,11 +13,16 @@
 //! A column chunk of one page is one read. A column chunk of many pages,
 //! which is where most of the bytes are, is read a few pages at a time, cut
 //! where its own pages begin, so no page is read twice.
+//!
+//! A fetch usually ends inside an input row group, and inside a page of
+//! each of its columns. The read that brings such a page in runs on to the
+//! end of the page. Its rows past the fetch wait, as pages, for the next
+//! fetch, which lets them be decoded instead of reading the page again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -52,15 +57,25 @@ const OUTPUT_ROW_GROUPS_IN_FIRST_FETCH: usize = 16;
 /// input file at once, so a smaller read holds less.
 const MAX_BYTES_OF_A_READ_CUT_AT_PAGES: usize = 512 * 1024;
 
-/// Holds the decoding of a read's rows back until the scheduler lets its
-/// column decode the output row group that takes them.
+/// Holds the decoding of the rows of one column of one input row group back
+/// until the scheduler lets the column decode the output row group that
+/// takes them. Every read of that column chunk shares the gate.
 struct OutputOrderGate {
-    order: Arc<FetchOrder>,
     /// The column's index in the table schema.
     column: usize,
-    /// The rows of the read's input row group go to consecutive output row
-    /// groups of the fetch: the exclusive end row of each run, and which
-    /// output row group takes it.
+    /// The rows each fetch takes from the input row group, in row order. A
+    /// fetch that takes rows a read of an earlier fetch already brought in
+    /// adds itself here, which is what lets those rows be decoded.
+    rows_by_fetch: RwLock<Vec<FetchRows>>,
+}
+
+/// The rows one fetch takes from an input row group.
+struct FetchRows {
+    /// For each table column, how many of the fetch's output row groups the
+    /// scheduler has let the column's rows be decoded for.
+    decodable_groups_by_column: Arc<[AtomicUsize]>,
+    /// The rows go to consecutive output row groups of the fetch: the
+    /// exclusive end row of each run, and which output row group takes it.
     output_groups: Arc<[(u32, usize)]>,
     /// How many output row groups the scheduler lets the column decode at a
     /// time: a stripe, or one for a column read a few pages at a time.
@@ -68,23 +83,40 @@ struct OutputOrderGate {
 }
 
 impl DecodeGate for OutputOrderGate {
-    /// The rows are let through a lot of output row groups at a time.
+    /// The rows are let through a lot of output row groups at a time, and
+    /// never past the fetch that takes `first_row`.
     fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
-        let runs = &self.output_groups;
+        let rows_by_fetch = self.rows_by_fetch.read().unwrap();
+        // No fetch has taken the rows a read brought in past its own fetch.
+        let fetch_rows = rows_by_fetch.iter().find(|fetch_rows| {
+            fetch_rows
+                .output_groups
+                .last()
+                .is_some_and(|&(end_row, _)| end_row > first_row)
+        })?;
+        let runs = &fetch_rows.output_groups;
         let first_run = runs.partition_point(|&(end_row, _)| end_row <= first_row);
         let (_, output_group) = runs[first_run];
         if output_group
-            >= self.order.decodable_groups_by_column[self.column].load(Ordering::Relaxed)
+            >= fetch_rows.decodable_groups_by_column[self.column].load(Ordering::Relaxed)
         {
             return None;
         }
-        let lot = self.output_groups_let_through_together;
+        let lot = fetch_rows.output_groups_let_through_together;
         runs[first_run..]
             .iter()
             .take_while(|&&(_, group)| group / lot == output_group / lot)
             .last()
             .map(|&(end_row, _)| end_row)
     }
+}
+
+/// A column chunk some read has brought in further than the fetches so far
+/// take its rows.
+struct ChunkReadAhead {
+    gate: Arc<OutputOrderGate>,
+    /// The exclusive end row of the chunk's last read.
+    end_row: u32,
 }
 
 pub(super) struct FetchOrder {
@@ -97,7 +129,7 @@ pub(super) struct FetchOrder {
     pub(super) first_output_group: usize,
     /// For each table column, how many of the fetch's output row groups, from
     /// the first, the scheduler has let the column's rows be decoded for.
-    pub(super) decodable_groups_by_column: Box<[AtomicUsize]>,
+    pub(super) decodable_groups_by_column: Arc<[AtomicUsize]>,
 }
 
 /// For sources [(2, 10..12), (7, 4..5)], one row of source 0, one of source
@@ -144,6 +176,9 @@ pub(super) struct PositionedColumnFetcher {
     /// For each input file schema, by its address, the leaves each non-key
     /// column is stored in.
     leaves_by_schema: HashMap<usize, Vec<Vec<usize>>>,
+    /// The column chunks read further than the fetches so far take, by
+    /// column and input row group.
+    chunks_read_ahead: HashMap<(usize, u32), ChunkReadAhead>,
 }
 
 impl PositionedColumnFetcher {
@@ -168,6 +203,7 @@ impl PositionedColumnFetcher {
             current_source_runs: Vec::new(),
             source_index_by_input_group: vec![None; input_group_count],
             leaves_by_schema: HashMap::new(),
+            chunks_read_ahead: HashMap::new(),
         }
     }
 
@@ -403,6 +439,7 @@ impl PositionedColumnFetcher {
         for (non_key_column, projection) in self.non_key_projections.iter().enumerate() {
             let column = projection.indices()[0];
             let mut reads = Vec::new();
+            let mut chunks = Vec::new();
             let mut leaf_count = 1;
             let mut is_cut_at_pages = false;
             for (&row_group, input_rows) in &order.rows_to_read {
@@ -428,11 +465,46 @@ impl PositionedColumnFetcher {
                 let leaves = &self.leaves_by_schema[&schema_address][non_key_column];
                 leaf_count = leaf_count.max(leaves.len());
 
+                // An earlier fetch's read may have brought in the first rows
+                // this fetch takes from the chunk, up to the end of the page
+                // that fetch ended in.
+                let chunk_read_ahead = self.chunks_read_ahead.remove(&(column, row_group as u32));
+                let first_row_to_read = match &chunk_read_ahead {
+                    Some(read_ahead) => read_ahead.end_row,
+                    None => input_rows.start,
+                };
+
+                // The reads end where every leaf of the column begins a page,
+                // so the next fetch reads no page again. Reads requested all
+                // at once have no fetch to wait for, and end with their fetch.
+                let mut last_row_to_read = input_rows.end.max(first_row_to_read);
+                while follows_output {
+                    let page_boundary = leaves
+                        .iter()
+                        .map(|&leaf| {
+                            metadata
+                                .list_pages(leaf)
+                                .iter()
+                                .map(|page| page.first_row)
+                                .find(|&first_row| first_row >= last_row_to_read)
+                                .unwrap_or(metadata.num_rows as u32)
+                        })
+                        .max()
+                        .unwrap_or(metadata.num_rows as u32);
+                    if page_boundary == last_row_to_read {
+                        break;
+                    }
+                    last_row_to_read = page_boundary;
+                }
+
                 // Where the reads of this chunk begin. A column of several
                 // leaves is one read: its leaves' pages begin at different
                 // rows. So is a chunk with a dictionary page, which every
                 // read of the chunk would fetch again.
-                let mut first_rows = vec![input_rows.start];
+                let mut first_rows = Vec::new();
+                if first_row_to_read < last_row_to_read {
+                    first_rows.push(first_row_to_read);
+                }
                 if let [leaf] = leaves[..]
                     && metadata.columns[leaf].dictionary_page_offset.is_none()
                 {
@@ -442,11 +514,11 @@ impl PositionedColumnFetcher {
                         let page_end = pages
                             .get(index + 1)
                             .map_or(u32::MAX, |next_page| next_page.first_row);
-                        if page_end <= input_rows.start || page.first_row >= input_rows.end {
+                        if page_end <= first_row_to_read || page.first_row >= last_row_to_read {
                             continue;
                         }
                         // The page holding the first row begins the first read.
-                        if page.first_row > input_rows.start
+                        if page.first_row > first_row_to_read
                             && bytes_in_read + page.compressed_size as usize
                                 > MAX_BYTES_OF_A_READ_CUT_AT_PAGES
                         {
@@ -459,8 +531,12 @@ impl PositionedColumnFetcher {
 
                 let output_groups = &output_groups_by_input_group[&(row_group as u32)];
                 is_cut_at_pages |= first_rows.len() > 1;
+                let first_read_of_chunk = reads.len();
                 for (index, &first_row) in first_rows.iter().enumerate() {
-                    let end_row = first_rows.get(index + 1).copied().unwrap_or(input_rows.end);
+                    let end_row = first_rows
+                        .get(index + 1)
+                        .copied()
+                        .unwrap_or(last_row_to_read);
                     let (_, first_output_group) = output_groups
                         [output_groups.partition_point(|&(end_row, _)| end_row <= first_row)];
                     reads.push((
@@ -471,31 +547,61 @@ impl PositionedColumnFetcher {
                             RowSelection::Range(first_row..end_row),
                             input_projection.clone(),
                         ),
-                        output_groups.clone(),
                     ));
+                }
+                chunks.push((
+                    row_group as u32,
+                    chunk_read_ahead.map(|read_ahead| read_ahead.gate),
+                    first_read_of_chunk..reads.len(),
+                    last_row_to_read,
+                    input_rows.end,
+                    output_groups.clone(),
+                ));
+            }
+
+            // Each chunk's gate learns which rows this fetch takes. A chunk
+            // read past them keeps its gate for the fetch that takes the rest.
+            if follows_output {
+                for (row_group, gate, chunk_reads, last_row_read, last_row_taken, output_groups) in
+                    chunks
+                {
+                    let fetch_rows = FetchRows {
+                        decodable_groups_by_column: order.decodable_groups_by_column.clone(),
+                        output_groups,
+                        output_groups_let_through_together: if is_cut_at_pages {
+                            1
+                        } else {
+                            OUTPUT_GROUPS_PER_STRIPE
+                        },
+                    };
+                    let gate = match gate {
+                        Some(gate) => {
+                            gate.rows_by_fetch.write().unwrap().push(fetch_rows);
+                            gate
+                        }
+                        None => Arc::new(OutputOrderGate {
+                            column,
+                            rows_by_fetch: RwLock::new(vec![fetch_rows]),
+                        }),
+                    };
+                    for (_, request) in &mut reads[chunk_reads] {
+                        request.gate_decoding(gate.clone());
+                    }
+                    if last_row_read > last_row_taken {
+                        self.chunks_read_ahead.insert(
+                            (column, row_group),
+                            ChunkReadAhead {
+                                gate,
+                                end_row: last_row_read,
+                            },
+                        );
+                    }
                 }
             }
             // Stable, so reads that start in the same output row group stay
             // in the order their input row groups first appear in the output.
-            reads.sort_by_key(|&(first_output_group, ..)| first_output_group);
-            let reads = reads
-                .into_iter()
-                .map(|(first_output_group, mut request, output_groups)| {
-                    if follows_output {
-                        request.gate_decoding(Arc::new(OutputOrderGate {
-                            order: order.clone(),
-                            column,
-                            output_groups,
-                            output_groups_let_through_together: if is_cut_at_pages {
-                                1
-                            } else {
-                                OUTPUT_GROUPS_PER_STRIPE
-                            },
-                        }));
-                    }
-                    (first_output_group, request)
-                })
-                .collect();
+            reads.sort_by_key(|&(first_output_group, _)| first_output_group);
+            let reads = reads.into_iter().collect();
             let column_reads = ColumnReads {
                 column,
                 leaf_count,
@@ -552,6 +658,11 @@ impl Unary<MergedRows, RecordBatch> for PositionedColumnFetcher {
         }
         self.finish_output_group();
         self.queue_fetch()?;
+        if let Some((column, row_group)) = self.chunks_read_ahead.keys().next() {
+            return Err(op_err(std::io::Error::other(format!(
+                "rows of column {column} of input row group {row_group} were read and never merged"
+            ))));
+        }
         self.read_scheduler.lock().unwrap().finish_queuing()?;
         Ok(true)
     }
