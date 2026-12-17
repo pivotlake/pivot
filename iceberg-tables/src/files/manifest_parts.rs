@@ -73,6 +73,7 @@ use iceberg::spec::{
     DataContentType, DataFileFormat, Datum, FormatVersion, Manifest, ManifestEntry, ManifestFile,
     ManifestStatus, PrimitiveLiteral, PrimitiveType, TableMetadata,
 };
+use object_storage::ObjectPath;
 use parquet_engine::{BoundSide, measure_allocation, measure_shared_allocation};
 use planner::expression::CompareType;
 
@@ -122,6 +123,55 @@ impl ManifestPartitions {
     }
 }
 
+/// The URIs a manifest records the files of a partition by, letter for
+/// letter. One object has several (`s3://lake/f` and `s3a://lake/f`), the
+/// path the table names a file by is the same for all of them, and a commit
+/// finds the entry of a file it removes by the text of its URI. The files
+/// one engine wrote share its spelling of the table's root, so the root is
+/// held once for all of them, and whole only the URIs that are not that
+/// root followed by the file's key.
+pub(crate) struct RecordedUris {
+    /// The table's root as the URI of the partition's first file spells it.
+    pub(crate) root_uri: Arc<str>,
+    /// The URIs held whole, each with the position of its file, in order.
+    pub(crate) others: Box<[(usize, Box<str>)]>,
+}
+
+impl RecordedUris {
+    /// The URIs `entries`, the entries of one partition, record their files
+    /// by, `paths` being the files' paths as the table at `location` names
+    /// them.
+    fn collect(
+        entries: &[ManifestEntry],
+        paths: &[ObjectPath],
+        location: &TableLocation,
+    ) -> Result<Self> {
+        let first = entries.first().expect("a partition has an entry");
+        let root_uri = location.find_root_of_uri(first.file_path())?;
+        let mut others = Vec::new();
+        for (position, (entry, path)) in entries.iter().zip(paths).enumerate() {
+            if location.build_uri_under_root(&root_uri, path)? != entry.file_path() {
+                others.push((position, Box::from(entry.file_path())));
+            }
+        }
+        Ok(Self {
+            root_uri,
+            others: others.into_boxed_slice(),
+        })
+    }
+
+    /// An estimate of the memory held beside the value itself. The root is
+    /// counted in full, though partitions may share it.
+    fn estimate_heap_bytes(&self) -> usize {
+        let other_uris = self.others.iter();
+        measure_shared_allocation(self.root_uri.len())
+            + measure_allocation(size_of_val(&*self.others))
+            + other_uris
+                .map(|(_, uri)| measure_allocation(uri.len()))
+                .sum::<usize>()
+    }
+}
+
 /// The live files of one partition in one data manifest, in the manifest's
 /// order: what a scan reads of each besides the bounds of its columns.
 pub(crate) struct CachedPartitionFiles {
@@ -130,6 +180,8 @@ pub(crate) struct CachedPartitionFiles {
     pub(crate) schema_id: i32,
     /// Each file's path as the table names it.
     pub(crate) paths: StringArray,
+    /// The URI the manifest records each file by.
+    pub(crate) recorded_uris: RecordedUris,
     pub(crate) sizes: Vec<u64>,
     /// The rows each file holds, deleted ones included.
     pub(crate) record_counts: Vec<u64>,
@@ -162,6 +214,22 @@ impl CachedPartitionFiles {
     /// The path of the file at `position`, as the table names it.
     pub(crate) fn path(&self, position: usize) -> &str {
         self.paths.value(position)
+    }
+
+    /// The URI the manifest records the file at `position` by, letter for
+    /// letter. `location` is where the table is.
+    pub(crate) fn build_recorded_uri(
+        &self,
+        position: usize,
+        location: &TableLocation,
+    ) -> Result<String> {
+        let RecordedUris { root_uri, others } = &self.recorded_uris;
+        match others.binary_search_by_key(&position, |(other, _)| *other) {
+            Ok(other) => Ok(others[other].1.to_string()),
+            Err(_) => {
+                location.build_uri_under_root(root_uri, &ObjectPath::new(self.path(position)))
+            }
+        }
     }
 
     pub(crate) fn size(&self, position: usize) -> u64 {
@@ -887,9 +955,11 @@ impl PartitionEntries {
         }
         let null_free = BooleanBuffer::from(null_free);
         let sort_order_ids = Int32Array::from(sort_order_ids);
+        let recorded_uris = RecordedUris::collect(entries, &paths, location)?;
         let paths = StringArray::from_iter_values(paths.iter().map(|path| path.as_str()));
         let heap_bytes = measure_shared_allocation(size_of::<CachedPartitionFiles>())
             + estimate_array_heap_bytes(&paths)
+            + recorded_uris.estimate_heap_bytes()
             + measure_allocation(size_of_val(sizes.as_slice()))
             + measure_allocation(size_of_val(record_counts.as_slice()))
             + measure_allocation(size_of_val(commit_sequences.as_slice()))
@@ -899,6 +969,7 @@ impl PartitionEntries {
         Ok(CachedPartitionFiles {
             schema_id: self.schema_id,
             paths,
+            recorded_uris,
             sizes,
             record_counts,
             commit_sequences,

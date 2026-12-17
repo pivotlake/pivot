@@ -10,7 +10,9 @@ use arrow_buffer::BooleanBuffer;
 use iceberg::spec::{Literal, Struct};
 use parquet_engine::measure_shared_allocation;
 
-use crate::files::manifest_parts::{CachedColumnBounds, CachedPartitionFiles, ManifestPartitions};
+use crate::files::manifest_parts::{
+    CachedColumnBounds, CachedPartitionFiles, ManifestPartitions, RecordedUris,
+};
 use crate::files::partition::Partition;
 use crate::table::Table;
 use crate::table_metadata_cache::held_entries::HeldEntries;
@@ -30,6 +32,10 @@ fn build_empty_files() -> CachedPartitionFiles {
     CachedPartitionFiles {
         schema_id: 0,
         paths: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        recorded_uris: RecordedUris {
+            root_uri: Arc::from(""),
+            others: Box::default(),
+        },
         sizes: Vec::new(),
         record_counts: Vec::new(),
         commit_sequences: Vec::new(),

@@ -27,8 +27,9 @@ use planner::catalog::Column;
 use planner::types::Type;
 use support::{
     append, avro_objects, columns, commit_replace, count_manifests, create_table, describe, entry,
-    find_partition_holding, int_scalar, live_entry, load, load_over_faulty_store, partition_entry,
-    paths, repartition, version,
+    find_partition_holding, int_scalar, live_entry, load, load_as_engine_of_another_spelling,
+    load_over_faulty_store, lower_manifest_merge_threshold, partition_entry, paths, repartition,
+    version,
 };
 
 /// What a version's manifests record of one live file, with what a
@@ -321,6 +322,64 @@ async fn a_replace_removes_files_of_two_partitions_and_adds_each_ones_replacemen
     let expected_partitions = [&partition_of_two, &partition_of_one, &partition_of_two];
     assert!(partitions.iter().eq(expected_partitions));
     assert_eq!(loaded.count_stored_rows().unwrap(), 30);
+}
+
+#[tokio::test]
+async fn files_two_engines_recorded_under_two_spellings_are_removed_together() {
+    let (fixture, created) = create_table(&[]).await;
+    append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let other_engine = load_as_engine_of_another_spelling(&fixture);
+    append(&other_engine, vec![entry("b", 1, 2, 2)]).await;
+    let table = load(&fixture);
+
+    commit_replace(
+        &table,
+        &["a.parquet", "b.parquet"],
+        vec![entry("merged", 2, 1, 2)],
+    )
+    .await
+    .unwrap()
+    .expect("no other writer");
+
+    assert_eq!(paths(&load(&fixture)), ["merged.parquet"]);
+}
+
+#[tokio::test]
+async fn files_of_two_spellings_in_one_manifest_are_each_removed() {
+    let (fixture, _created) = create_table(&[]).await;
+    let table = lower_manifest_merge_threshold(&fixture);
+    append(&table, vec![entry("a", 1, 1, 1), entry("kept", 1, 3, 3)]).await;
+    let other_engine = load_as_engine_of_another_spelling(&fixture);
+    append(&other_engine, vec![entry("b", 1, 2, 2)]).await;
+    let table = load(&fixture);
+
+    commit_replace(
+        &table,
+        &["a.parquet", "b.parquet"],
+        vec![entry("merged", 2, 1, 2)],
+    )
+    .await
+    .unwrap()
+    .expect("no other writer");
+
+    assert_eq!(table.manifest_list().data_manifests().count(), 1);
+    assert_eq!(paths(&load(&fixture)), ["kept.parquet", "merged.parquet"]);
+}
+
+#[tokio::test]
+async fn a_file_read_under_one_spelling_is_removed_by_an_engine_of_another() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let live_before = paths(&table);
+    let other_engine = load_as_engine_of_another_spelling(&fixture);
+
+    commit_replace(&other_engine, &["a.parquet"], vec![entry("b", 1, 1, 1)])
+        .await
+        .unwrap()
+        .expect("no other writer");
+
+    assert_eq!(live_before, ["a.parquet"]);
+    assert_eq!(paths(&load(&fixture)), ["b.parquet"]);
 }
 
 #[tokio::test]

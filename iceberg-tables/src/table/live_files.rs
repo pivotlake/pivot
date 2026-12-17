@@ -16,10 +16,11 @@ use parquet_engine::PartitionValues;
 use parquet_engine::file_entry::FileEntry;
 
 use super::Table;
-use super::manifest_reader::{ManifestReader, WantedPartitions};
+use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use crate::files::data_files::read_partition_value_types;
 use crate::files::manifest_list::ListedManifest;
 use crate::files::partition::Partition;
+use crate::metadata::layout::TableLocation;
 use crate::types::columns::to_pivot_type;
 use crate::types::datum::{literal_to_scalar, null_scalar};
 use crate::{Error, Result};
@@ -28,6 +29,8 @@ use crate::{Error, Result};
 /// manifest's path.
 pub(crate) struct ListedFile {
     pub(crate) file: FileRef,
+    /// The URI the manifest records the file by, letter for letter.
+    pub(crate) recorded_uri: String,
     /// The path the manifest list gives the manifest that holds the file.
     pub(crate) manifest_path: Arc<str>,
     /// The rows the file holds, deleted ones included.
@@ -35,6 +38,28 @@ pub(crate) struct ListedFile {
     /// The id of the table sort order the file's rows are in, as its
     /// manifest entry records it.
     sort_order_id: Option<i32>,
+}
+
+impl ListedFile {
+    /// The file at `position` among those of `slice`, of the table at
+    /// `location`.
+    pub(crate) fn of_slice(
+        slice: &PartitionSlice,
+        position: usize,
+        location: &TableLocation,
+    ) -> Result<Self> {
+        let files = &slice.files;
+        Ok(Self {
+            file: FileRef {
+                path: ObjectPath::new(files.path(position)),
+                size: files.size(position),
+            },
+            recorded_uri: files.build_recorded_uri(position, location)?,
+            manifest_path: Arc::clone(&slice.manifest_path),
+            record_count: files.record_count(position),
+            sort_order_id: files.sort_order_id(position),
+        })
+    }
 }
 
 impl Table {
@@ -76,15 +101,8 @@ impl Table {
             let files = &slice.files;
             for position in 0..files.count_files() {
                 if let Some(asked_position) = asked.get(files.path(position)) {
-                    listed_files[*asked_position] = Some(ListedFile {
-                        file: FileRef {
-                            path: ObjectPath::new(files.path(position)),
-                            size: files.size(position),
-                        },
-                        manifest_path: Arc::clone(&slice.manifest_path),
-                        record_count: files.record_count(position),
-                        sort_order_id: files.sort_order_id(position),
-                    });
+                    let listed = ListedFile::of_slice(slice, position, &self.location)?;
+                    listed_files[*asked_position] = Some(listed);
                 }
             }
         }

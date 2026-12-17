@@ -336,6 +336,31 @@ pub fn load(fixture: &Fixture) -> Arc<Table> {
     .into()
 }
 
+/// The fixture's table as another engine loads it, one that spells a local
+/// address `file:/…` where the fixture's own copy spells it `file:///…`:
+/// what it commits is recorded under its spelling.
+pub fn load_as_engine_of_another_spelling(fixture: &Fixture) -> Arc<Table> {
+    let latest = fixture.metadata_store.read_latest().unwrap();
+    let local_path = latest.location.strip_prefix("file://").unwrap();
+    let respelled = MetadataFile {
+        location: format!("file:{local_path}"),
+        metadata: Arc::clone(&latest.metadata),
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalStore::new("/").unwrap());
+    let location = TableLocation::of_catalog_table(&table_name(), store, &respelled).unwrap();
+    Table::at(
+        &test_pool(),
+        fixture.metadata_store.clone(),
+        location,
+        &table_name(),
+        fixture.cache_slot.clone(),
+        latest,
+        None,
+    )
+    .unwrap()
+    .into()
+}
+
 /// The fixture's table location over a store that fails the way `faults`
 /// says.
 pub fn open_faulty_location(fixture: &Fixture, faults: &Arc<Faults>) -> TableLocation {

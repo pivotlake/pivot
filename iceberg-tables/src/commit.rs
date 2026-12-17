@@ -284,7 +284,7 @@ impl Table {
         }
         removed_entries
             .iter()
-            .map(|entry| entry.name_for_rewrite(self.location()))
+            .map(RemovedEntry::name_for_rewrite)
             .collect()
     }
 
@@ -520,16 +520,15 @@ struct RemovedEntry<'a> {
 
 impl RemovedEntry<'_> {
     /// The file as the transaction of a commit that removes it is handed
-    /// it: named by its URI under `location`, with its own partition's
-    /// tuple and spec, its size and its row count, beside the path of the
-    /// manifest that lists it. The transaction finds the file's manifest
-    /// entry by that name, in that manifest, and records what the entry
-    /// holds.
-    fn name_for_rewrite(&self, location: &TableLocation) -> Result<(DataFile, Arc<str>)> {
-        let path = &self.listed.file.path;
+    /// it: named by the URI its manifest entry records, with its own
+    /// partition's tuple and spec, its size and its row count, beside the
+    /// path of the manifest that lists it. The transaction finds the file's
+    /// manifest entry by the text of that URI, in that manifest, and records
+    /// what the entry holds.
+    fn name_for_rewrite(&self) -> Result<(DataFile, Arc<str>)> {
         let named = DataFileBuilder::default()
             .content(DataContentType::Data)
-            .file_path(location.build_uri_for_path(path)?)
+            .file_path(self.listed.recorded_uri.clone())
             .file_format(DataFileFormat::Parquet)
             .partition(self.partition.tuple().clone())
             .partition_spec_id(self.partition.spec_id())
@@ -537,7 +536,7 @@ impl RemovedEntry<'_> {
             .file_size_in_bytes(self.listed.file.size)
             .build()
             .map_err(|error| Error::InvalidDataFile {
-                file: path.to_string(),
+                file: self.listed.file.path.to_string(),
                 message: error.to_string(),
             })?;
         Ok((named, Arc::clone(&self.listed.manifest_path)))

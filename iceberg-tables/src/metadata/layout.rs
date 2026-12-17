@@ -123,7 +123,7 @@ pub struct TableLocation {
     /// the table spells it (`s3a://lake/`, `file:///`), so a file the table
     /// records is named the way its other files are. A URI the table names is
     /// checked against it by [`is_same_root`], whatever its spelling.
-    root_uri: String,
+    root_uri: Arc<str>,
     /// The table's directory as a store-root-absolute key, which relative data
     /// file paths are resolved against and URIs are stripped of.
     absolute_directory: String,
@@ -183,7 +183,7 @@ impl TableLocation {
             store,
             directory,
             metadata_dir,
-            root_uri,
+            root_uri: Arc::from(root_uri),
             absolute_directory,
         })
     }
@@ -276,7 +276,24 @@ impl TableLocation {
 
     /// The URI a manifest records the data file at `path` by.
     pub fn build_uri_for_path(&self, path: &ObjectPath) -> Result<String> {
-        Ok(format!("{}{}", self.root_uri, self.key_from_root(path)?))
+        self.build_uri_under_root(&self.root_uri, path)
+    }
+
+    /// The URI of the data file at `path` written against `root_uri`, the
+    /// table's root as whoever recorded the file spells it.
+    pub(crate) fn build_uri_under_root(&self, root_uri: &str, path: &ObjectPath) -> Result<String> {
+        Ok(format!("{root_uri}{}", self.key_from_root(path)?))
+    }
+
+    /// The root `uri` is written against, as `uri` spells it: shared with
+    /// this location when it spells the root the same way.
+    pub(crate) fn find_root_of_uri(&self, uri: &str) -> Result<Arc<str>> {
+        let (root, _) = split_location(uri)?;
+        Ok(if root == *self.root_uri {
+            Arc::clone(&self.root_uri)
+        } else {
+            Arc::from(root)
+        })
     }
 
     /// The data file the table names by `path`, of `size` bytes, located
