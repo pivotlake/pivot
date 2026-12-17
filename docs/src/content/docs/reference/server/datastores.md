@@ -151,6 +151,10 @@ table with such a column is refused.
 Format version 3 deletion vectors are supported. A table carrying any other
 kind of delete file is refused rather than read with the deleted rows present.
 
+`NaN` compares above every number. A filter such as `price > 100`, or an
+`ORDER BY price DESC LIMIT 10`, can miss `NaN` rows in a file that records no
+`NaN` count, because the file's minimum and maximum can leave `NaN` out.
+
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).
 

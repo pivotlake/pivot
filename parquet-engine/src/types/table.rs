@@ -382,6 +382,7 @@ pub(crate) fn row_groups_from_metadata(
                 num_rows,
                 file_row_offset,
                 deleted_rows: None,
+                leaves_with_nans: None,
                 file_row_group_idx: i,
                 live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
             };
@@ -401,6 +402,7 @@ fn absent_leaf_statistics(row_counts: &[i64]) -> FileLeafStatistics {
         max_is_exact: vec![false; row_counts.len()],
         null_counts: row_counts.iter().map(|rows| Some(*rows)).collect(),
         distinct_counts: row_counts.iter().map(|_| Some(0)).collect(),
+        nan_counts: Vec::new(),
     }
 }
 
@@ -546,8 +548,13 @@ fn decode_leaf_statistics(
     let mut max_is_exact = Vec::with_capacity(chunks.len());
     let mut null_counts = Vec::with_capacity(chunks.len());
     let mut distinct_counts = Vec::with_capacity(chunks.len());
+    let mut nan_counts = Vec::new();
+    let is_float = matches!(data_type, DataType::Float32 | DataType::Float64);
     let mut recorded = false;
     for chunk in chunks {
+        if is_float {
+            nan_counts.push(chunk.as_ref().and_then(|stats| stats.nan_count));
+        }
         let (min, max, null_count, distinct_count) = match chunk {
             Some(stats) => {
                 let min_exact_flag = stats.min_value.as_ref().and(stats.is_min_value_exact);
@@ -584,6 +591,7 @@ fn decode_leaf_statistics(
         max_is_exact,
         null_counts,
         distinct_counts,
+        nan_counts,
     })
 }
 

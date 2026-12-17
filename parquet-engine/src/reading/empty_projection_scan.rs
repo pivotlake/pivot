@@ -165,6 +165,7 @@ mod tests {
                 Arc::new(RowGroupMetadata {
                     num_rows: *rows,
                     deleted_rows: deleted_rows(0, deleted),
+                    leaves_with_nans: None,
                     file_row_group_idx: index,
                     live_decompressed_pages: Arc::default(),
                     ..(*dummy).clone()

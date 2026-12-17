@@ -36,6 +36,9 @@ fn build_empty_files() -> CachedPartitionFiles {
         sort_order_ids: Int32Array::from(Vec::<Option<i32>>::new()),
         stats_field_ids: Vec::new(),
         null_free: BooleanBuffer::new_unset(0),
+        nan_counted_field_ids: Vec::new(),
+        nan_free: BooleanBuffer::new_unset(0),
+        counted_nans: Vec::new(),
         heap_bytes: measure_shared_allocation(size_of::<CachedPartitionFiles>()) as u64,
     }
 }

@@ -51,7 +51,8 @@
 //! reads the file as this one does finds them and takes them as they are,
 //! with nothing opened: one the cache let go of is read again. Row groups
 //! are shared between the cache and everything that took them, so nothing
-//! changes one: a selection records its version's deleted rows on copies.
+//! changes one: a selection records what its version's manifests say of a
+//! file, its deleted rows and the columns that hold a NaN, on copies.
 //!
 //! # Which entries a version finds
 //!
@@ -155,6 +156,9 @@ pub(crate) struct SelectedFiles {
     /// Whether each declared column may hold a NULL in one of the files
     /// (see [`ScanSelection::nullability`]).
     pub(crate) nullability: Vec<bool>,
+    /// The files whose manifest entry counts a NaN, each by where it stands in
+    /// `files`, with the declared columns it counts one of.
+    columns_with_nans: Vec<(usize, Vec<usize>)>,
 }
 
 impl Table {
@@ -304,10 +308,10 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its
-    /// order, with the rows their
-    /// deletion vectors delete marked on them, and whether each column may
-    /// hold a NULL in those files. The order is fixed by the version, and
+    /// `select_scan_files` selects, in its order, and whether each column may
+    /// hold a NULL in those files. Marked on the row groups are the rows the
+    /// files' deletion vectors delete and the columns their manifests count a
+    /// NaN of. The order is fixed by the version, and
     /// with file-local row-group order makes the same filters yield the
     /// same row-group positions for scanning and materialization. Of the
     /// delete manifests, those the partition summaries of their
@@ -316,9 +320,9 @@ impl Table {
     /// data manifests, the partitions and the delete manifests alike.
     ///
     /// The footers are taken from the cache, where those read are kept: a
-    /// file whose footer is held and which has no deleted row is read
-    /// through the row groups the cache holds, as they are, and a file with
-    /// deleted rows from copies of those that hold one. While the footers
+    /// file whose footer is held is read through the row groups the cache
+    /// holds, as they are, except for copies of those that hold a deleted
+    /// row or whose NaNs only the manifest counts. While the footers
     /// read are stored, the cache lets go of none of the parts of the
     /// manifests the files were selected through, and once the footers are
     /// taken those parts count as used again, so the cache lets go of the
@@ -334,6 +338,7 @@ impl Table {
             files,
             read_parts,
             nullability,
+            columns_with_nans,
         } = self.select_scan_files(&selector)?;
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
@@ -355,6 +360,9 @@ impl Table {
             if let Some(deleted) = deleted {
                 footer.mark_deleted_rows(deleted);
             }
+        }
+        for (file, columns) in columns_with_nans {
+            footers[file].mark_columns_with_nans(&columns);
         }
         let row_groups: Vec<_> = footers
             .into_iter()

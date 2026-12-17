@@ -244,6 +244,9 @@ thrift_struct!(
         7: optional bool is_max_value_exact;
         /// Whether `min_value` is the chunk's real minimum, on the same terms.
         8: optional bool is_min_value_exact;
+        /// How many values are NaN, which the bounds may leave out. Only a
+        /// floating-point column has one, and many writers record none.
+        9: optional i64 nan_count;
     }
 );
 

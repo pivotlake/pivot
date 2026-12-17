@@ -130,6 +130,7 @@ pub(crate) mod test_utils {
             num_rows: 0,
             file_row_offset: 0,
             deleted_rows: None,
+            leaves_with_nans: None,
             file_row_group_idx: 0,
             live_decompressed_pages: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })

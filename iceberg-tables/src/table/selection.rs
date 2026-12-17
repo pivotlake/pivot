@@ -82,6 +82,18 @@ impl SelectedNulls {
         }
     }
 
+    /// The declared column of each of the fields `field_ids`, leaving out a
+    /// field no declared column is.
+    fn find_columns(&self, field_ids: impl Iterator<Item = i32>) -> Vec<usize> {
+        field_ids
+            .filter_map(|field_id| {
+                self.field_ids
+                    .iter()
+                    .position(|held| *held == Some(field_id))
+            })
+            .collect()
+    }
+
     /// Whether each declared column may hold a NULL in a selected file.
     fn into_nullability(self) -> Vec<bool> {
         self.declared_nullability
@@ -100,8 +112,9 @@ impl Table {
     /// bounds cannot rule out, by partition in their order, a partition's
     /// manifests in manifest-list order and a manifest's files as it lists
     /// them; the parts of the table's manifests they were selected
-    /// through; and whether each declared column may hold a NULL in one of
-    /// them.
+    /// through; whether each declared column may hold a NULL in one of
+    /// them; and the declared columns their manifests count a NaN of, file
+    /// by file.
     ///
     /// Only the manifests whose manifest-list entries the filters cannot
     /// rule out are looked at, and of those only the partitions the
@@ -126,11 +139,16 @@ impl Table {
         let partition_slices = reader.load_slices(&partitions)?;
 
         let mut files = Vec::new();
+        let mut columns_with_nans = Vec::new();
         let mut nulls = SelectedNulls::new(self);
         for slice in partition_slices.iter().flatten() {
             let is_selected = selector.select_files(slice);
             nulls.observe(&slice.files, &is_selected);
             for position in is_selected.set_indices() {
+                let columns = nulls.find_columns(slice.files.list_fields_with_nans(position));
+                if !columns.is_empty() {
+                    columns_with_nans.push((files.len(), columns));
+                }
                 files.push(self.location.locate_file_at_path(
                     &ObjectPath::new(slice.files.path(position)),
                     slice.files.size(position),
@@ -147,6 +165,7 @@ impl Table {
             files,
             read_parts: reader.read_parts,
             nullability: nulls.into_nullability(),
+            columns_with_nans,
         })
     }
 }
@@ -330,10 +349,11 @@ impl BoundsSelection<'_> {
                 BooleanBuffer::new_unset(self.file_count)
             };
         };
+        let nan_free = self.slice.files.select_nan_free(field_id);
         constants.fold(
             BooleanBuffer::new_unset(self.file_count),
             |satisfied, constant| {
-                &satisfied | &bounds.may_match_comparison(column, operator, constant)
+                &satisfied | &bounds.may_match_comparison(column, &nan_free, operator, constant)
             },
         )
     }

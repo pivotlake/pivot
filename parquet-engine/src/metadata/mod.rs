@@ -27,6 +27,7 @@ mod footer_heap_bytes;
 mod writer;
 
 use crate::types::columns::TableColumns;
+use crate::types::leaves::first_leaf;
 use crate::types::metadata::RowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
@@ -69,6 +70,32 @@ impl FileRowGroups {
                 continue;
             }
             Arc::make_mut(row_group).deleted_rows = Some(deleted.clone());
+        }
+    }
+
+    /// Record that the table format's manifest counts NaNs of each of `columns`
+    /// in the file, on the row groups whose footer does not count its own, so
+    /// their bounds are not taken to cover every value. A row group something
+    /// else holds too is copied, as [`mark_deleted_rows`](Self::mark_deleted_rows)
+    /// does.
+    pub fn mark_columns_with_nans(&mut self, columns: &[usize]) {
+        let Some(row_group) = self.row_groups.first() else {
+            return;
+        };
+        let fields = row_group.schema.fields();
+        let leaves: Arc<[usize]> = columns
+            .iter()
+            .map(|column| first_leaf(fields, *column))
+            .collect();
+        for row_group in &mut self.row_groups {
+            let is_counted_in_footer = |leaf: &usize| {
+                let statistics = row_group.leaf_statistics(*leaf);
+                statistics.is_some_and(|statistics| statistics.nan_count.is_some())
+            };
+            if leaves.iter().all(is_counted_in_footer) {
+                continue;
+            }
+            Arc::make_mut(row_group).leaves_with_nans = Some(leaves.clone());
         }
     }
 }
@@ -294,5 +321,16 @@ mod tests {
             deleted_per_row_group(&file),
             vec![Some(vec![container as u32 + 5]), Some(vec![])]
         );
+    }
+
+    #[test]
+    fn a_column_with_nans_is_marked_on_a_copy_of_a_row_group_something_else_holds() {
+        let mut file = file_of_row_groups(&[10]);
+        let held = Arc::clone(&file.row_groups[0]);
+
+        file.mark_columns_with_nans(&[0]);
+
+        assert!(file.row_groups[0].has_counted_nans(0));
+        assert!(!held.has_counted_nans(0));
     }
 }

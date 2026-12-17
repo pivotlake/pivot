@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Scalar, TimestampMicrosecondArray};
+use arrow_array::{Array, ArrayRef, Datum, Scalar, TimestampMicrosecondArray};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 
 use planner::expression::{CompareType, Expression, Function, JsonPath};
 use planner::types::{Type, UTC_TIMEZONE, physical_arrow_type};
 
-use super::row_group_stats::row_group_eliminated;
+use super::row_group_stats::{is_float_nan, row_group_eliminated};
 use super::types::leaves::{
     first_leaf, leaf_fields, variant_shredded_leaves, variant_value_leaf_is_semantically_null,
 };
@@ -154,11 +154,14 @@ impl PushedPredicate {
 }
 
 /// The equality predicates among `predicates`, in the shape a scan applies
-/// per row group (dictionary pruning and batch pre-filtering).
+/// per row group (dictionary pruning and batch pre-filtering). An equality
+/// with a NaN is left out: both compare with `==`, which is never true of a
+/// NaN, while SQL takes a NaN to equal itself.
 pub fn equality_predicates(predicates: &[PushedPredicate]) -> Vec<ScanEqualityPredicate> {
     predicates
         .iter()
         .filter(|predicate| matches!(predicate.compare_type, CompareType::Equal))
+        .filter(|predicate| is_float_nan(predicate.value.get().0) != Some(true))
         .map(|predicate| ScanEqualityPredicate {
             column_idx: predicate.column_idx,
             path: predicate.path.clone(),

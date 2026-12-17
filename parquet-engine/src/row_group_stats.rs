@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, Datum, Scalar};
-use arrow_schema::ArrowError;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::{Array, ArrayRef, BooleanArray, Datum, Scalar};
+use arrow_schema::{ArrowError, DataType};
 
 use planner::catalog::DynamicScanPredicate;
 use planner::expression::CompareType;
@@ -82,7 +84,10 @@ pub fn scan_order_from(predicates: &[DynamicScanPredicate]) -> Option<ScanOrder>
 /// Returns whether min/max statistics prove that the row group cannot match.
 ///
 /// `leaf` is a column-chunk index in this row group's schema. Missing or
-/// incompatible statistics cannot eliminate the row group.
+/// incompatible statistics cannot eliminate the row group. Bounds may leave NaNs
+/// out, so where some are counted ([`RowGroupMetadata::has_counted_nans`]) the
+/// bounds cannot eliminate it for a comparison a NaN matches. Where nobody
+/// counted them, the bounds are trusted.
 pub fn row_group_eliminated(
     row_group: &RowGroupMetadata,
     leaf: usize,
@@ -97,6 +102,9 @@ pub fn row_group_eliminated(
     // only fallbacks are absent values or JSON nulls.
     if stats.null_count == Some(row_group.num_rows) {
         return Ok(true);
+    }
+    if row_group.has_counted_nans(leaf) && would_nan_match(compare_type, constant.get().0) {
+        return Ok(false);
     }
     // Fixed-width bounds are ordered against the constant where they are
     // stored. The cases are those of `bounds_eliminate`.
@@ -114,6 +122,31 @@ pub fn row_group_eliminated(
         return Ok(false);
     };
     bounds_eliminate(&min, &max, compare_type, constant)
+}
+
+/// Whether the one-value `constant` is a NaN; `None` for one that is not
+/// floating-point.
+pub(crate) fn is_float_nan(constant: &dyn Array) -> Option<bool> {
+    match constant.data_type() {
+        DataType::Float32 => Some(constant.as_primitive::<Float32Type>().value(0).is_nan()),
+        DataType::Float64 => Some(constant.as_primitive::<Float64Type>().value(0).is_nan()),
+        _ => None,
+    }
+}
+
+/// Would a row whose value is NaN match `<compare_type> constant`? SQL orders a
+/// NaN above every number and equal to itself. False for a constant that is not
+/// floating-point, which no NaN is compared with.
+fn would_nan_match(compare_type: CompareType, constant: &dyn Array) -> bool {
+    let Some(is_constant_nan) = is_float_nan(constant) else {
+        return false;
+    };
+    match compare_type {
+        CompareType::Less => false,
+        CompareType::LessEqual | CompareType::Equal => is_constant_nan,
+        CompareType::NotEqual | CompareType::Greater => !is_constant_nan,
+        CompareType::GreaterEqual => true,
+    }
 }
 
 /// Returns whether the inclusive range `[min, max]` proves that

@@ -10,7 +10,9 @@
 //!   holds a live file of.
 //! - [`CachedPartitionFiles`], one to a partition of a manifest: the partition's
 //!   live files in the manifest, in the manifest's order, with what a scan
-//!   reads of each besides the bounds of its columns.
+//!   reads of each besides the bounds of its columns: among it, whether the
+//!   manifest counts no NULL of a column in the file, and whether it counts
+//!   no NaN or some.
 //! - [`CachedColumnBounds`], one to a column of a partition of a manifest: the
 //!   lower and the upper bound the manifest records for the column in each
 //!   of those files, as two Arrow arrays that stand file for file beside the
@@ -59,25 +61,25 @@
 //! nanosecond timestamp, a `uuid`, a `fixed` or a `binary` column, and those
 //! recorded in a type the column's is not a widening of.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Datum as ArrowDatum, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
 };
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
 use iceberg::expr::PredicateOperator;
 use iceberg::spec::{
-    DataContentType, DataFileFormat, Datum, FormatVersion, Manifest, ManifestEntry, ManifestFile,
-    ManifestStatus, PrimitiveLiteral, PrimitiveType, TableMetadata,
+    DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, Manifest, ManifestEntry,
+    ManifestFile, ManifestStatus, PrimitiveLiteral, PrimitiveType, TableMetadata,
 };
 use parquet_engine::{BoundSide, measure_allocation, measure_shared_allocation};
 use planner::expression::CompareType;
 
 use crate::files::partition::{Partition, holds_only_primitive_values};
-use crate::files::pruning::{BoundComparison, ComparedColumn};
+use crate::files::pruning::{BoundComparison, ComparedColumn, would_nan_match};
 use crate::metadata::layout::TableLocation;
 use crate::{Error, Result};
 
@@ -146,6 +148,17 @@ pub(crate) struct CachedPartitionFiles {
     /// each file under each field of `stats_field_ids`, field after field,
     /// so the bits of one field stand together.
     pub(crate) null_free: BooleanBuffer,
+    /// The floating-point fields, by id and in order, that the manifest has
+    /// a NaN count for in at least one of the files. `nan_free` has a group
+    /// of bits for each.
+    pub(crate) nan_counted_field_ids: Vec<i32>,
+    /// Whether the manifest counts no NaN of a field in a file: a bit for
+    /// each file under each field of `nan_counted_field_ids`, laid out as
+    /// `null_free` is.
+    pub(crate) nan_free: BooleanBuffer,
+    /// The fields the manifest counts at least one NaN of in a file, each as
+    /// the file's position and the field's id, in order. Most files have none.
+    pub(crate) counted_nans: Vec<(usize, i32)>,
     pub(crate) heap_bytes: u64,
 }
 
@@ -219,6 +232,28 @@ impl CachedPartitionFiles {
         selected
             .zip(null_free.bit_chunks().iter_padded())
             .any(|(selected, null_free)| selected & !null_free != 0)
+    }
+
+    /// A bit for each file: whether the manifest counts no NaN of the field
+    /// `field_id` in it. A file whose NaNs nobody counted may hold some.
+    pub(crate) fn select_nan_free(&self, field_id: i32) -> BooleanBuffer {
+        let file_count = self.count_files();
+        match self.nan_counted_field_ids.binary_search(&field_id) {
+            Ok(position) => self.nan_free.slice(position * file_count, file_count),
+            Err(_) => BooleanBuffer::new_unset(file_count),
+        }
+    }
+
+    /// The ids of the fields the manifest counts at least one NaN of in the
+    /// file at `position`, in order.
+    pub(crate) fn list_fields_with_nans(&self, position: usize) -> impl Iterator<Item = i32> {
+        let start = self
+            .counted_nans
+            .partition_point(|(file_position, _)| *file_position < position);
+        self.counted_nans[start..]
+            .iter()
+            .take_while(move |(file_position, _)| *file_position == position)
+            .map(|(_, field_id)| *field_id)
     }
 
     /// An estimate of the memory the part holds, itself included.
@@ -458,6 +493,15 @@ impl TypedBounds {
     fn count_files(&self) -> usize {
         self.list_arrays()[0].len()
     }
+
+    /// Whether the bounds are of a floating-point column, whose NaNs they
+    /// leave out.
+    fn may_leave_out_nans(&self) -> bool {
+        matches!(
+            self.bound_type,
+            PrimitiveType::Float | PrimitiveType::Double
+        )
+    }
 }
 
 impl CachedColumnBounds {
@@ -525,15 +569,18 @@ impl CachedColumnBounds {
     /// A bit for each file: whether it may hold a value of the column that
     /// satisfies `<operator> constant`, `column` being how the files of the
     /// manifest record the column. A file whose every value is NULL may
-    /// not, and any other may unless its bounds rule the comparison out. A
-    /// bound the manifest does not record rules nothing out, and neither do
-    /// bounds that do not order against the constant
+    /// not, and any other may unless its bounds rule the comparison out.
+    /// Bounds leave NaNs out, so they rule out a comparison a NaN would match
+    /// only in a file `nan_free` has a bit set for, one the column holds no
+    /// NaN in. A bound the manifest does not record rules nothing out, and
+    /// neither do bounds that do not order against the constant
     /// ([`BoundComparison::Unknown`]), such as those of a column the
     /// manifest's schema does not have: that the manifest records something
     /// of the column says the files have it.
     pub(crate) fn may_match_comparison(
         &self,
         column: &ComparedColumn,
+        nan_free: &BooleanBuffer,
         operator: PredicateOperator,
         constant: &Datum,
     ) -> BooleanBuffer {
@@ -543,7 +590,10 @@ impl CachedColumnBounds {
         match column.plan_comparison(&bounds.bound_type, constant) {
             BoundComparison::Unknown => !&self.only_nulls,
             comparison => {
-                let ruled_out = bounds.select_ruled_out(operator, &comparison);
+                let mut ruled_out = bounds.select_ruled_out(operator, &comparison);
+                if bounds.may_leave_out_nans() && would_nan_match(operator) {
+                    ruled_out &= nan_free;
+                }
                 !&(&self.only_nulls | &ruled_out)
             }
         }
@@ -854,7 +904,9 @@ impl PartitionEntries {
         let mut commit_sequences = Vec::with_capacity(entries.len());
         let mut sort_order_ids = Vec::with_capacity(entries.len());
         let mut stats_field_ids = Vec::new();
-        for entry in entries {
+        let mut nan_counted_field_ids = Vec::new();
+        let mut counted_nans = Vec::new();
+        for (position, entry) in entries.iter().enumerate() {
             let data = entry.data_file();
             let sequence_number = read_sequence_number(entry, file, metadata)?;
             paths.push(location.find_path_for_uri(data.file_path())?);
@@ -868,24 +920,25 @@ impl PartitionEntries {
             for field_id in recorded.chain(data.null_value_counts().keys()) {
                 stats_field_ids.push(*field_id);
             }
-        }
-        // Every entry added the fields it records something of: each field
-        // is kept once, in the order of the ids, in no more room than the
-        // fields take.
-        stats_field_ids.sort_unstable();
-        stats_field_ids.dedup();
-        stats_field_ids.shrink_to_fit();
-        let mut null_free = vec![false; entries.len() * stats_field_ids.len()];
-        for (position, entry) in entries.iter().enumerate() {
-            for (field_id, null_count) in entry.data_file().null_value_counts() {
-                if *null_count == 0
-                    && let Ok(field_position) = stats_field_ids.binary_search(field_id)
-                {
-                    null_free[field_position * entries.len() + position] = true;
+            for (field_id, nan_count) in data.nan_value_counts() {
+                nan_counted_field_ids.push(*field_id);
+                if *nan_count > 0 {
+                    counted_nans.push((position, *field_id));
                 }
             }
         }
-        let null_free = BooleanBuffer::from(null_free);
+        counted_nans.sort_unstable();
+        counted_nans.shrink_to_fit();
+        // Every entry added the fields it records something of: each field
+        // is kept once, in the order of the ids, in no more room than the
+        // fields take.
+        for field_ids in [&mut stats_field_ids, &mut nan_counted_field_ids] {
+            field_ids.sort_unstable();
+            field_ids.dedup();
+            field_ids.shrink_to_fit();
+        }
+        let null_free = self.mark_zero_counts(&stats_field_ids, DataFile::null_value_counts);
+        let nan_free = self.mark_zero_counts(&nan_counted_field_ids, DataFile::nan_value_counts);
         let sort_order_ids = Int32Array::from(sort_order_ids);
         let paths = StringArray::from_iter_values(paths.iter().map(|path| path.as_str()));
         let heap_bytes = measure_shared_allocation(size_of::<CachedPartitionFiles>())
@@ -895,7 +948,10 @@ impl PartitionEntries {
             + measure_allocation(size_of_val(commit_sequences.as_slice()))
             + estimate_array_heap_bytes(&sort_order_ids)
             + measure_allocation(size_of_val(stats_field_ids.as_slice()))
-            + estimate_bitmap_heap_bytes(&null_free);
+            + estimate_bitmap_heap_bytes(&null_free)
+            + measure_allocation(size_of_val(nan_counted_field_ids.as_slice()))
+            + estimate_bitmap_heap_bytes(&nan_free)
+            + measure_allocation(size_of_val(counted_nans.as_slice()));
         Ok(CachedPartitionFiles {
             schema_id: self.schema_id,
             paths,
@@ -905,8 +961,35 @@ impl PartitionEntries {
             sort_order_ids,
             stats_field_ids,
             null_free,
+            nan_counted_field_ids,
+            nan_free,
+            counted_nans,
             heap_bytes: heap_bytes as u64,
         })
+    }
+
+    /// A bit for each entry under each of `field_ids`, which are in order,
+    /// field after field: set where `read_counts` has a count of zero of the
+    /// field in the entry.
+    fn mark_zero_counts(
+        &self,
+        field_ids: &[i32],
+        read_counts: fn(&DataFile) -> &HashMap<i32, u64>,
+    ) -> BooleanBuffer {
+        let entry_count = self.entries.len();
+        let bit_count = entry_count * field_ids.len();
+        let mut is_zero = BooleanBufferBuilder::new(bit_count);
+        is_zero.append_n(bit_count, false);
+        for (position, entry) in self.entries.iter().enumerate() {
+            for (field_id, count) in read_counts(entry.data_file()) {
+                if *count == 0
+                    && let Ok(field_position) = field_ids.binary_search(field_id)
+                {
+                    is_zero.set_bit(field_position * entry_count + position, true);
+                }
+            }
+        }
+        is_zero.finish()
     }
 
     /// What the entries record of each of the fields `field_ids`, entry for

@@ -41,6 +41,8 @@ pub(crate) struct FileLeafStatistics {
     pub(crate) max_is_exact: Vec<bool>,
     pub(crate) null_counts: Vec<Option<i64>>,
     pub(crate) distinct_counts: Vec<Option<i64>>,
+    /// How many values are NaN; empty for a leaf that is not floating-point.
+    pub(crate) nan_counts: Vec<Option<i64>>,
 }
 
 /// One row group's view of its file's statistics for a single leaf. Bounds come
@@ -55,6 +57,9 @@ pub struct ColumnStatistics<'a> {
     max_is_exact: bool,
     pub null_count: Option<i64>,
     pub distinct_count: Option<i64>,
+    /// How many of a floating-point leaf's values are NaN, which the bounds may
+    /// leave out. `None` where the writer did not count them.
+    pub nan_count: Option<i64>,
 }
 
 impl<'a> ColumnStatistics<'a> {
@@ -233,6 +238,10 @@ pub struct RowGroupMetadata {
     /// leaves the decoder, and a count or bound read from the footer
     /// discounts them.
     pub deleted_rows: Option<Arc<RoaringTreemap>>,
+    /// The floating-point leaves a table format's manifest counts NaNs of in
+    /// the file, shared by every row group of it whose footer does not count
+    /// its own; `None` for a row group of any other file.
+    pub leaves_with_nans: Option<Arc<[usize]>>,
     /// Index of this row group within its Parquet file. Note that this should
     /// not be conflated with the row group's *global* index, which is simply
     /// its position in the table's flat `row_groups` list.
@@ -311,6 +320,19 @@ impl RowGroupMetadata {
         self.file_row_offset + rows.start as u64..self.file_row_offset + rows.end as u64
     }
 
+    /// Whether NaNs are counted among the values at `leaf`, a raw column-chunk
+    /// index: by the footer in this row group or, where it has no count, by the
+    /// table format's manifest in the file. False where nobody counted any.
+    pub fn has_counted_nans(&self, leaf: usize) -> bool {
+        match self.leaf_statistics(leaf).and_then(|stats| stats.nan_count) {
+            Some(nan_count) => nan_count > 0,
+            None => self
+                .leaves_with_nans
+                .as_ref()
+                .is_some_and(|leaves| leaves.contains(&leaf)),
+        }
+    }
+
     /// This row group's statistics for the top-level column `column`, if the
     /// file recorded any for it. Chunks are per leaf, so the column is resolved
     /// to its first leaf. Callers that need a nested field's statistics resolve
@@ -356,6 +378,11 @@ impl RowGroupMetadata {
             max_is_exact: leaf.max_is_exact[self.file_row_group_idx],
             null_count: leaf.null_counts[self.file_row_group_idx],
             distinct_count: leaf.distinct_counts[self.file_row_group_idx],
+            nan_count: leaf
+                .nan_counts
+                .get(self.file_row_group_idx)
+                .copied()
+                .flatten(),
         })
     }
 }
@@ -501,6 +528,7 @@ mod tests {
                 BLOCK + 1,
                 BLOCK + 5,
             ]))),
+            leaves_with_nans: None,
             ..(*crate::test_utils::dummy_row_group()).clone()
         };
 

@@ -467,6 +467,7 @@ fn event_at(fields: &[SpecField], name: &str, v: i64, at_micros: i64) -> AddedDa
             min_values: bounds(),
             max_values: bounds(),
             null_counts: HashMap::new(),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }

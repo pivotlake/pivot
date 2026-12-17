@@ -102,9 +102,12 @@
 //! columns read correctly and a column added after a file was written reads
 //! as NULL for that file.
 //!
-//! Bounds are taken as recorded: Iceberg and Parquet leave NaNs out of theirs,
-//! so a range filter on a floating-point column can skip a file or row group
-//! whose only matching rows are NaNs.
+//! Iceberg bounds leave NaNs out, and Parquet bounds may. A filter a NaN
+//! satisfies skips a file by its bounds only where the manifest counts no NaN
+//! of the column in it. In a file it reads, such a filter skips no row group
+//! whose footer counts a NaN, nor, where the footer has no count, any row group
+//! of a file whose manifest counts one. Where neither counts NaNs, row groups
+//! are skipped by their bounds, and a NaN those leave out is missed.
 //!
 //! # Credentials
 //!

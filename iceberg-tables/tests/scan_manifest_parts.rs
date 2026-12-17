@@ -8,17 +8,17 @@ mod support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, Scalar};
 use iceberg::spec::Transform;
 use iceberg_tables::Table;
 use iceberg_tables::files::data_files::AddedDataFile;
 use object_storage::{FileRef, ObjectPath};
-use parquet_engine::FileStats;
+use parquet_engine::{FileStats, PushedPredicate};
 use planner::expression::{Compare, CompareType, Expression, Ref};
 use planner::types::Type;
 use support::{
-    append, column, create_partitioned_table, create_table_of, int_scalar, load, repartition,
-    selected, v_equals,
+    Fixture, append, column, create_partitioned_table, create_table_of, int_scalar, load,
+    repartition, selected, v_equals,
 };
 
 /// The filter `w = value`, on the second column of a table of `v` and `w`.
@@ -51,9 +51,94 @@ fn entry_of_v_and_w(name: &str, v: i64, w: i64) -> AddedDataFile {
             min_values: bounds.clone(),
             max_values: bounds,
             null_counts: HashMap::from([("v".to_string(), 0), ("w".to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }
+}
+
+/// Write `name`, a Parquet file whose column `v` holds 1 and a NaN its bounds
+/// leave out and its footer does not count, into the table's directory, and
+/// hand back its entry, which counts `nan_count` NaNs.
+fn write_file_with_a_nan(fixture: &Fixture, name: &str, nan_count: Option<i64>) -> AddedDataFile {
+    let one: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+    let bounds = HashMap::from([("v".to_string(), one)]);
+    let entry = AddedDataFile {
+        file: FileRef {
+            path: ObjectPath::new(format!("{name}.parquet")),
+            size: 0,
+        },
+        partition: None,
+        stats: Some(Arc::new(FileStats {
+            num_records: Some(2),
+            min_values: bounds.clone(),
+            max_values: bounds,
+            null_counts: HashMap::from([("v".to_string(), 0)]),
+            nan_counts: nan_count
+                .map(|nans| ("v".to_string(), nans))
+                .into_iter()
+                .collect(),
+        })),
+        sort_order_id: None,
+    };
+    fixture.write_rows(entry, Arc::new(Float64Array::from(vec![1.0, f64::NAN])))
+}
+
+/// How many files a scan of `table` for `v > 100` opens, and the location of
+/// the file of each row group its statistics leave to read.
+fn scan_above_hundred(table: &Table) -> (usize, Vec<String>) {
+    let hundred: ArrayRef = Arc::new(Float64Array::from(vec![100.0]));
+    let above_hundred = Expression::Compare(Compare {
+        left: Box::new(Expression::Ref(Ref {
+            column_idx: 0,
+            return_type: Type::Float64,
+            name: None,
+        })),
+        right: Box::new(Expression::Constant(Scalar::new(hundred))),
+        compare_type: CompareType::Greater,
+        return_type: Type::Boolean,
+    });
+    let predicates = PushedPredicate::from_filter(&above_hundred);
+    let scan = table.select_scan(&[above_hundred]).unwrap();
+    let kept = scan.row_groups.prune_row_groups(&predicates);
+    let locations = kept.row_groups().iter();
+    let locations = locations.map(|row_group| row_group.open_file.location());
+    (scan.files_selected, locations.collect())
+}
+
+#[tokio::test]
+async fn a_file_whose_nans_nobody_counted_is_opened_and_its_row_groups_are_skipped() {
+    let (fixture, created) = create_table_of(&[column("v", Type::Float64)], &[], &[]).await;
+    append(
+        &created,
+        vec![write_file_with_a_nan(&fixture, "uncounted", None)],
+    )
+    .await;
+
+    let (files_opened, row_groups_kept) = scan_above_hundred(&load(&fixture));
+
+    assert_eq!(files_opened, 1);
+    assert_eq!(row_groups_kept, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_counted_nan_keeps_the_row_groups_of_its_own_file_alone() {
+    let (fixture, created) = create_table_of(&[column("v", Type::Float64)], &[], &[]).await;
+    append(
+        &created,
+        vec![
+            write_file_with_a_nan(&fixture, "first", None),
+            write_file_with_a_nan(&fixture, "counted", Some(1)),
+            write_file_with_a_nan(&fixture, "last", None),
+        ],
+    )
+    .await;
+
+    let (files_opened, row_groups_kept) = scan_above_hundred(&load(&fixture));
+
+    assert_eq!(files_opened, 3);
+    assert_eq!(row_groups_kept.len(), 1, "{row_groups_kept:?}");
+    assert!(row_groups_kept[0].ends_with("counted.parquet"));
 }
 
 #[tokio::test]

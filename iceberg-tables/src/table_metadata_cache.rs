@@ -201,8 +201,8 @@ impl TableMetadataCache {
     ///
     /// # Panics
     ///
-    /// When a row group of any of `footers` carries deleted rows; none of
-    /// them is stored then.
+    /// When a row group of any of `footers` carries deleted rows, or leaves
+    /// its manifest counts NaNs of; none of them is stored then.
     pub fn store_footers(
         &self,
         table_id: Uuid,
@@ -217,8 +217,9 @@ impl TableMetadataCache {
                 assert!(
                     row_groups
                         .iter()
-                        .all(|row_group| row_group.deleted_rows.is_none()),
-                    "a footer is held without any version's deleted rows"
+                        .all(|row_group| row_group.deleted_rows.is_none()
+                            && row_group.leaves_with_nans.is_none()),
+                    "a footer is held without what any version's manifests say of the file"
                 );
                 let heap_bytes = measure_footer_entry(&path, &row_groups);
                 (path, row_groups, heap_bytes)
