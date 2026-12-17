@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{ArrayRef, RecordBatch, StringViewArray};
+use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use datastore_pivotlake::test_support::{live_data_file_names, retained_snapshots};
 use datastore_pivotlake::{CompactionConfig, FileEntry, FileRef};
@@ -23,6 +23,7 @@ use iceberg_tables::iceberg::spec::{
     FormatVersion, Manifest, ManifestList, ManifestStatus, Operation, TableMetadata,
 };
 use object_storage::ObjectPath;
+use parquet::arrow::ArrowWriter;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_engine::FileStats;
 use planner::catalog::SchemaQualifiedTableName;
@@ -255,6 +256,66 @@ fn compaction_outputs_carry_the_tables_field_ids() {
     assert_eq!(fields[0].get_basic_info().id(), 1);
 }
 
+/// The NaNs each live file of the table at `table_path` counts in the field
+/// `field_id`, in ascending order.
+fn list_nan_counts(table_path: &std::path::Path, field_id: i32) -> Vec<Option<u64>> {
+    let metadata = current_metadata(table_path);
+    let metadata_dir = table_path.join("metadata");
+    let read = |uri: &str| std::fs::read(metadata_dir.join(uri.rsplit('/').next().unwrap()));
+    let snapshot = metadata.current_snapshot().unwrap();
+    let list = read(snapshot.manifest_list()).unwrap();
+    let list = ManifestList::parse_with_version(&list, FormatVersion::V3).unwrap();
+    let mut counts = Vec::new();
+    for manifest in list.entries() {
+        let manifest = Manifest::parse_avro(&read(&manifest.manifest_path).unwrap()).unwrap();
+        let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+        counts.extend(live.map(|entry| {
+            let counts = entry.data_file().nan_value_counts();
+            counts.get(&field_id).copied()
+        }));
+    }
+    counts.sort_unstable();
+    counts
+}
+
+#[test]
+fn inserts_and_compactions_record_the_nans_of_floating_point_columns() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE readings (id BIGINT, narrow REAL, wide DOUBLE)");
+
+    db.execute("INSERT INTO readings VALUES (1, 'nan', 1.0), (2, 'nan', NULL)");
+    db.execute("INSERT INTO readings VALUES (3, 1.0, 'nan')");
+    let table_path = db.table_path("readings");
+    let inserted = [1, 2, 3].map(|field_id| list_nan_counts(&table_path, field_id));
+    db.compact("readings", true);
+    let compacted = [1, 2, 3].map(|field_id| list_nan_counts(&table_path, field_id));
+
+    assert_eq!(inserted[0], [None, None]);
+    assert_eq!(inserted[1], [Some(0), Some(2)]);
+    assert_eq!(inserted[2], [Some(0), Some(1)]);
+    assert_eq!(compacted, [[None], [Some(2)], [Some(1)]]);
+}
+
+#[test]
+fn an_adopted_file_whose_footer_counts_no_nans_is_recorded_without_a_count() {
+    let mut db = Database::new();
+    let adopted = db.path().join("readings");
+    std::fs::create_dir_all(&adopted).unwrap();
+    let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN]));
+    let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+    let file = std::fs::File::create(adopted.join("a.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    db.execute(
+        "CREATE TABLE readings (value DOUBLE) WITH (with_pre_existing_parquets = 'readings')",
+    );
+
+    let counts = list_nan_counts(&db.table_path("readings"), 1);
+
+    assert_eq!(counts, [None]);
+}
+
 #[test]
 fn a_final_compaction_rewrites_the_documents_of_a_variant_column_into_one_file() {
     let mut db = Database::new();
@@ -345,6 +406,7 @@ fn record_with_cut_url_bounds(db: &Database, name: &str, column: &str) {
                     min_values: HashMap::from([(column.to_string(), bound("https://example."))]),
                     max_values: HashMap::from([(column.to_string(), bound("https://example/"))]),
                     null_counts: HashMap::from([(column.to_string(), 0)]),
+                    nan_counts: HashMap::new(),
                 })),
                 sorted_by: Arc::clone(&entry.sorted_by),
             }

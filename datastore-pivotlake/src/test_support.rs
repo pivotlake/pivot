@@ -414,6 +414,7 @@ async fn commit_from_outside(
                 min_values: Default::default(),
                 max_values: Default::default(),
                 null_counts: Default::default(),
+                nan_counts: Default::default(),
             })),
             sort_order_id: None,
         };

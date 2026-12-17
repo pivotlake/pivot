@@ -30,8 +30,9 @@ use crate::files::partition::Partition;
 use crate::files::pruning::{self, ComparedColumn, FieldRange, PartitionPruner};
 use crate::{Error, Result};
 
-/// Which declared columns may hold a NULL in the files a scan selected.
-struct SelectedNulls {
+/// Which declared columns may hold a NULL, and which a NaN, in the files a
+/// scan selected.
+struct SelectedColumnStats {
     /// The field id of each declared column; `None` for a column the
     /// table's schema gives none.
     field_ids: Vec<Option<i32>>,
@@ -40,10 +41,12 @@ struct SelectedNulls {
     declared_nullability: Vec<bool>,
     /// Whether some selected file may hold a NULL in each declared column.
     may_hold_nulls: Vec<bool>,
+    /// Whether some selected file may hold a NaN in each declared column.
+    may_hold_nans: Vec<bool>,
     is_any_file_selected: bool,
 }
 
-impl SelectedNulls {
+impl SelectedColumnStats {
     fn new(table: &Table) -> Self {
         let schema = table.metadata().current_schema();
         Self {
@@ -54,6 +57,7 @@ impl SelectedNulls {
                 .collect(),
             declared_nullability: table.declared_nullability(),
             may_hold_nulls: vec![false; table.columns().len()],
+            may_hold_nans: vec![false; table.columns().len()],
             is_any_file_selected: false,
         }
     }
@@ -62,7 +66,8 @@ impl SelectedNulls {
     /// the selected: a column may hold a NULL in one unless its manifest
     /// entry counts none, which an entry of a file written without the
     /// column does not. A column the table's schema lets no file hold a
-    /// NULL in is not looked at.
+    /// NULL in is not looked at. A column may hold a NaN in one unless its
+    /// manifest entry counts none.
     fn observe(&mut self, files: &CachedPartitionFiles, is_selected: &BooleanBuffer) {
         if is_selected.count_set_bits() == 0 {
             return;
@@ -80,6 +85,25 @@ impl SelectedNulls {
                 Some(field_position) => files.may_hold_nulls(is_selected, field_position),
             };
         }
+        for (field_id, may_hold_nans) in self.field_ids.iter().zip(&mut self.may_hold_nans) {
+            if *may_hold_nans {
+                continue;
+            }
+            *may_hold_nans =
+                match field_id.and_then(|field_id| files.find_nan_counted_field(field_id)) {
+                    None => true,
+                    Some(field_position) => files.may_hold_nans(is_selected, field_position),
+                };
+        }
+    }
+
+    /// Whether the manifest of every selected file counts no NaN of each
+    /// declared column. `false` for every column when no file is selected.
+    fn list_nan_free(&self) -> Vec<bool> {
+        self.may_hold_nans
+            .iter()
+            .map(|may_hold_nans| self.is_any_file_selected && !may_hold_nans)
+            .collect()
     }
 
     /// Whether each declared column may hold a NULL in a selected file.
@@ -100,8 +124,8 @@ impl Table {
     /// bounds cannot rule out, by partition in their order, a partition's
     /// manifests in manifest-list order and a manifest's files as it lists
     /// them; the parts of the table's manifests they were selected
-    /// through; and whether each declared column may hold a NULL in one of
-    /// them.
+    /// through; whether each declared column may hold a NULL in one of
+    /// them; and whether their manifests count no NaN of it in any of them.
     ///
     /// Only the manifests whose manifest-list entries the filters cannot
     /// rule out are looked at, and of those only the partitions the
@@ -126,10 +150,10 @@ impl Table {
         let partition_slices = reader.load_slices(&partitions)?;
 
         let mut files = Vec::new();
-        let mut nulls = SelectedNulls::new(self);
+        let mut column_stats = SelectedColumnStats::new(self);
         for slice in partition_slices.iter().flatten() {
             let is_selected = selector.select_files(slice);
-            nulls.observe(&slice.files, &is_selected);
+            column_stats.observe(&slice.files, &is_selected);
             for position in is_selected.set_indices() {
                 files.push(self.location.locate_file_at_path(
                     &ObjectPath::new(slice.files.path(position)),
@@ -146,7 +170,8 @@ impl Table {
         Ok(SelectedFiles {
             files,
             read_parts: reader.read_parts,
-            nullability: nulls.into_nullability(),
+            nan_free: column_stats.list_nan_free(),
+            nullability: column_stats.into_nullability(),
         })
     }
 }
@@ -320,22 +345,17 @@ impl BoundsSelection<'_> {
         else {
             return BooleanBuffer::new_set(self.file_count);
         };
-        let Some(bounds) = self.slice.find_bounds(field_id) else {
+        let constant_count = constants.len();
+        match self.slice.may_match_comparison(column, operator, constants) {
+            Some(may_match) => may_match,
             // The manifest records nothing of the column: its values are
             // unknown in a file that has the column, and all NULL in one
             // that does not.
-            return if column.is_written() && constants.len() > 0 {
+            None if column.is_written() && constant_count > 0 => {
                 BooleanBuffer::new_set(self.file_count)
-            } else {
-                BooleanBuffer::new_unset(self.file_count)
-            };
-        };
-        constants.fold(
-            BooleanBuffer::new_unset(self.file_count),
-            |satisfied, constant| {
-                &satisfied | &bounds.may_match_comparison(column, operator, constant)
-            },
-        )
+            }
+            None => BooleanBuffer::new_unset(self.file_count),
+        }
     }
 }
 

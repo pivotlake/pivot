@@ -261,5 +261,6 @@ fn file_stats_under_current_names(
         min_values: rekey(stats.min_values, &current_names),
         max_values: rekey(stats.max_values, &current_names),
         null_counts: rekey(stats.null_counts, &current_names),
+        nan_counts: rekey(stats.nan_counts, &current_names),
     }
 }

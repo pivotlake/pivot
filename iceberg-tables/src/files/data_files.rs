@@ -39,9 +39,9 @@ const STRING_BOUND_CODE_POINTS: usize = 16;
 pub struct AddedDataFile {
     pub file: FileRef,
     pub partition: Option<PartitionValues>,
-    /// The file's statistics: its row count, and per column the bounds and
-    /// null count. Written into the manifest, so a file that has none cannot
-    /// be committed.
+    /// The file's statistics: its row count, and per column the bounds, the
+    /// null count and, of a floating-point one, the NaN count. Written into
+    /// the manifest, so a file that has none cannot be committed.
     pub stats: Option<Arc<FileStats>>,
     /// The id of the table sort order the file's rows are in, as its manifest
     /// entry records it: [`UNSORTED_ORDER_ID`](crate::types::schema::UNSORTED_ORDER_ID)
@@ -125,6 +125,7 @@ impl AddedDataFile {
         let mut lower_bounds = HashMap::new();
         let mut upper_bounds = HashMap::new();
         let mut null_value_counts = HashMap::new();
+        let mut nan_value_counts = HashMap::new();
         for (name, min) in &stats.min_values {
             let Some(max) = stats.max_values.get(name) else {
                 continue;
@@ -160,6 +161,13 @@ impl AddedDataFile {
                 null_value_counts.insert(field_id, nulls);
             }
         }
+        for (name, nans) in &stats.nan_counts {
+            if let (Some((field_id, _)), Ok(nans)) =
+                (find_primitive_field(schema, name), u64::try_from(*nans))
+            {
+                nan_value_counts.insert(field_id, nans);
+            }
+        }
         let partition = self.build_partition_struct(metadata)?;
         let mut builder = DataFileBuilder::default();
         builder
@@ -172,7 +180,8 @@ impl AddedDataFile {
             .file_size_in_bytes(self.file.size)
             .lower_bounds(lower_bounds)
             .upper_bounds(upper_bounds)
-            .null_value_counts(null_value_counts);
+            .null_value_counts(null_value_counts)
+            .nan_value_counts(nan_value_counts);
         if let Some(sort_order_id) = self.sort_order_id {
             builder.sort_order_id(sort_order_id);
         }

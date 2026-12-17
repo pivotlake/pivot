@@ -122,7 +122,8 @@ pub(in crate::writing) fn encode_leaf(
 /// leaf with no range to give (a leaf absent on every row has no values to take
 /// one from), because it prunes on its own account: a shredded path's typed leaf
 /// may only be trusted when every `value` fallback beside it is all-null, and the
-/// null count is how a reader establishes that.
+/// null count is how a reader establishes that. A floating-point leaf's NaN count
+/// tells a reader whether it holds values other engines' bounds leave out.
 fn leaf_statistics(leaf: &Leaf) -> Statistics {
     let (min_value, max_value) = match stats::column_min_max(&leaf.values) {
         Some((min, max)) => (stats::stat_bytes(&min), stats::stat_bytes(&max)),
@@ -140,5 +141,6 @@ fn leaf_statistics(leaf: &Leaf) -> Statistics {
         is_min_value_exact: min_value.as_ref().map(|_| true),
         min_value,
         max_value,
+        nan_count: stats::count_nans(&leaf.values),
     }
 }

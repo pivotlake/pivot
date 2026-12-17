@@ -74,10 +74,11 @@ fn file(path: &str) -> DataFileBuilder {
     builder
 }
 
-/// A file whose field 1 holds exactly `value`, without NULLs.
+/// A file whose field 1 holds exactly `value`, without NULLs and NaNs.
 fn file_holding(path: &str, value: Datum) -> DataFile {
     file(path)
         .null_value_counts(HashMap::from([(1, 0)]))
+        .nan_value_counts(HashMap::from([(1, 0)]))
         .lower_bounds(HashMap::from([(1, value.clone())]))
         .upper_bounds(HashMap::from([(1, value)]))
         .build()
@@ -243,6 +244,11 @@ impl ValueRange for EntryRange<'_> {
         }
         let column_type = self.column.field_type.as_primitive_type().unwrap();
         let is_bounded = stored_field.is_some_and(|field| field.field_type.is_primitive());
+        let is_float = matches!(column_type, PrimitiveType::Float | PrimitiveType::Double);
+        let may_hold_nan = is_float && self.data.nan_value_counts().get(&field_id) != Some(&0);
+        if may_hold_nan && pruning::may_match_nan(operator) {
+            return true;
+        }
         let compare = |bound: Option<&Datum>| {
             is_bounded
                 .then(|| compare_bound(bound?, column_type, constant))
@@ -923,6 +929,7 @@ fn a_partition_requirement_iceberg_cannot_express_keeps_the_file() {
 fn file_between(lower: Datum, upper: Datum) -> DataFile {
     file("bounded")
         .null_value_counts(HashMap::from([(1, 0)]))
+        .nan_value_counts(HashMap::from([(1, 0)]))
         .lower_bounds(HashMap::from([(1, lower)]))
         .upper_bounds(HashMap::from([(1, upper)]))
         .build()
@@ -1670,6 +1677,66 @@ fn bounds_recorded_in_a_narrower_type_keep_a_file_exactly_when_a_held_value_woul
 
         assert_kept_when_a_held_value_matches(&current, &stored, bounded, &constants, held);
     }
+}
+
+/// The comparisons a NaN satisfies, and one it does not, that a value between
+/// the bounds 1 and 1 satisfies none of.
+fn comparisons_no_one_satisfies() -> [Vec<Expression>; 4] {
+    [
+        double_predicate(CompareType::Greater, 100.0),
+        double_predicate(CompareType::GreaterEqual, 100.0),
+        double_predicate(CompareType::NotEqual, 1.0),
+        double_predicate(CompareType::Less, 0.0),
+    ]
+}
+
+#[test]
+fn a_file_is_kept_for_the_nan_its_bounds_leave_out_unless_its_manifest_counts_none() {
+    let schema = schema(1, "value", PrimitiveType::Double);
+    let file_with_nans = |name: &str, nan_counts: HashMap<i32, u64>| {
+        file(name)
+            .null_value_counts(HashMap::from([(1, 0)]))
+            .nan_value_counts(nan_counts)
+            .lower_bounds(HashMap::from([(1, Datum::double(1.0))]))
+            .upper_bounds(HashMap::from([(1, Datum::double(1.0))]))
+            .build()
+            .unwrap()
+    };
+    let files = vec![
+        file_with_nans("counted", HashMap::from([(1, 1)])),
+        file_with_nans("none", HashMap::from([(1, 0)])),
+        file_with_nans("uncounted", HashMap::new()),
+    ];
+    let manifests = [manifest(&schema, unpartitioned(&schema), files)];
+
+    let kept =
+        comparisons_no_one_satisfies().map(|filters| selected(&schema, &manifests, &filters));
+
+    let may_hold_nan = ["counted", "uncounted"];
+    assert_eq!(kept[..3], [may_hold_nan; 3]);
+    assert!(kept[3].is_empty());
+}
+
+#[test]
+fn a_manifest_is_kept_for_the_nan_its_partition_bounds_leave_out_unless_it_contains_none() {
+    let schema = schema(1, "value", PrimitiveType::Double);
+    let spec = partitioned_by(&schema, 0, IcebergTransform::Identity);
+    let metadata = table_metadata(std::slice::from_ref(&schema), std::slice::from_ref(&spec));
+    let manifest_with_nan = |contains_nan: Option<bool>| {
+        let summary = FieldSummary {
+            contains_nan,
+            ..summary(Some(1.0_f64.to_le_bytes().to_vec()))
+        };
+        ListedManifest::new(&metadata, manifest_entry(0, 0, Some(vec![summary]))).unwrap()
+    };
+    let manifests = [Some(true), None, Some(false)].map(manifest_with_nan);
+
+    let kept = comparisons_no_one_satisfies().map(|filters| {
+        let selector = FileSelector::new(&metadata, &filters).unwrap();
+        selector.select_manifests(&manifests).len()
+    });
+
+    assert_eq!(kept, [2, 2, 2, 0]);
 }
 
 #[test]

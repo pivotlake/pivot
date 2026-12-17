@@ -10,7 +10,9 @@
 //!   holds a live file of.
 //! - [`CachedPartitionFiles`], one to a partition of a manifest: the partition's
 //!   live files in the manifest, in the manifest's order, with what a scan
-//!   reads of each besides the bounds of its columns.
+//!   reads of each besides the bounds of its columns: among it, whether the
+//!   manifest counts no NULL of a column in the file, and whether it
+//!   counts no NaN.
 //! - [`CachedColumnBounds`], one to a column of a partition of a manifest: the
 //!   lower and the upper bound the manifest records for the column in each
 //!   of those files, as two Arrow arrays that stand file for file beside the
@@ -59,7 +61,7 @@
 //! nanosecond timestamp, a `uuid`, a `fixed` or a `binary` column, and those
 //! recorded in a type the column's is not a widening of.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
@@ -67,12 +69,12 @@ use arrow_array::{
     Array, BinaryArray, BooleanArray, Datum as ArrowDatum, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
 };
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
 use iceberg::expr::PredicateOperator;
 use iceberg::spec::{
-    DataContentType, DataFileFormat, Datum, FormatVersion, Manifest, ManifestEntry, ManifestFile,
-    ManifestStatus, PrimitiveLiteral, PrimitiveType, TableMetadata,
+    DataContentType, DataFile, DataFileFormat, Datum, FormatVersion, Manifest, ManifestEntry,
+    ManifestFile, ManifestStatus, PrimitiveLiteral, PrimitiveType, TableMetadata,
 };
 use parquet_engine::{BoundSide, measure_allocation, measure_shared_allocation};
 use planner::expression::CompareType;
@@ -151,6 +153,14 @@ pub(crate) struct CachedPartitionFiles {
     /// each file under each field of `stats_field_ids`, field after field,
     /// so the bits of one field stand together.
     pub(crate) null_free: BooleanBuffer,
+    /// The ids of the fields the manifest has a NaN count of in one of the
+    /// files, in order: floating-point ones.
+    pub(crate) nan_counted_field_ids: Vec<i32>,
+    /// Whether the manifest counts no NaN of a field in a file: a bit for
+    /// each file under each field of `nan_counted_field_ids`, laid out as
+    /// `null_free` is. A file whose NaNs the manifest does not count may
+    /// hold some.
+    pub(crate) nan_free: BooleanBuffer,
     pub(crate) heap_bytes: u64,
 }
 
@@ -225,10 +235,34 @@ impl CachedPartitionFiles {
         let null_free = self
             .null_free
             .slice(field_position * file_count, file_count);
-        let selected = is_selected.bit_chunks().iter_padded();
-        selected
-            .zip(null_free.bit_chunks().iter_padded())
-            .any(|(selected, null_free)| selected & !null_free != 0)
+        is_any_selected_outside(is_selected, &null_free)
+    }
+
+    /// Where `field_id` stands among the fields the manifest has a NaN
+    /// count of in one of the files; `None` for a field it counts no NaNs
+    /// of in any of them.
+    pub(crate) fn find_nan_counted_field(&self, field_id: i32) -> Option<usize> {
+        self.nan_counted_field_ids.binary_search(&field_id).ok()
+    }
+
+    /// A bit for each file: whether the manifest counts no NaN of the field
+    /// `field_id` in it.
+    pub(crate) fn select_nan_free(&self, field_id: i32) -> BooleanBuffer {
+        let file_count = self.count_files();
+        match self.find_nan_counted_field(field_id) {
+            Some(field_position) => self.nan_free.slice(field_position * file_count, file_count),
+            None => BooleanBuffer::new_unset(file_count),
+        }
+    }
+
+    /// Whether one of the files `is_selected` has a bit set for may hold
+    /// a NaN of the field standing at `field_position` among those
+    /// [`find_nan_counted_field`](Self::find_nan_counted_field) finds: the
+    /// manifest does not count none in it.
+    pub(crate) fn may_hold_nans(&self, is_selected: &BooleanBuffer, field_position: usize) -> bool {
+        let file_count = self.count_files();
+        let nan_free = self.nan_free.slice(field_position * file_count, file_count);
+        is_any_selected_outside(is_selected, &nan_free)
     }
 
     /// An estimate of the memory the part holds, itself included.
@@ -306,6 +340,15 @@ fn estimate_array_heap_bytes(array: &dyn Array) -> usize {
         .chain(validity)
         .map(|buffer| measure_allocation(buffer.capacity()) + BUFFER_OVERHEAD_BYTES)
         .sum()
+}
+
+/// Whether a file `is_selected` has a bit set for has none in `is_free`. The
+/// files are gone through a word at a time.
+fn is_any_selected_outside(is_selected: &BooleanBuffer, is_free: &BooleanBuffer) -> bool {
+    let selected = is_selected.bit_chunks().iter_padded();
+    selected
+        .zip(is_free.bit_chunks().iter_padded())
+        .any(|(selected, is_free)| selected & !is_free != 0)
 }
 
 /// An estimate of the heap memory `bits` take outside themselves.
@@ -468,12 +511,28 @@ impl TypedBounds {
     fn count_files(&self) -> usize {
         self.list_arrays()[0].len()
     }
+
+    /// Whether the bounds are of a floating-point column, whose NaNs they
+    /// leave out.
+    fn may_leave_out_nans(&self) -> bool {
+        matches!(
+            self.bound_type,
+            PrimitiveType::Float | PrimitiveType::Double
+        )
+    }
 }
 
 impl CachedColumnBounds {
     /// An estimate of the memory the part holds, itself included.
     pub(crate) fn estimate_heap_bytes(&self) -> u64 {
         self.heap_bytes
+    }
+
+    /// Whether the bounds are of a floating-point column, whose NaNs they
+    /// leave out.
+    pub(crate) fn may_leave_out_nans(&self) -> bool {
+        let bounds = self.bounds.as_ref();
+        bounds.is_some_and(TypedBounds::may_leave_out_nans)
     }
 
     /// The type the manifest records the column's bounds in; `None` when
@@ -866,6 +925,7 @@ impl PartitionEntries {
         let mut commit_sequences = Vec::with_capacity(entries.len());
         let mut sort_order_ids = Vec::with_capacity(entries.len());
         let mut stats_field_ids = Vec::new();
+        let mut nan_counted_field_ids = Vec::new();
         for entry in entries {
             let data = entry.data_file();
             let sequence_number = read_sequence_number(entry, file, metadata)?;
@@ -886,24 +946,18 @@ impl PartitionEntries {
             for field_id in recorded.chain(data.null_value_counts().keys()) {
                 stats_field_ids.push(*field_id);
             }
+            nan_counted_field_ids.extend(data.nan_value_counts().keys().copied());
         }
-        // Every entry added the fields it records something of: each field
-        // is kept once, in the order of the ids, in no more room than the
-        // fields take.
-        stats_field_ids.sort_unstable();
-        stats_field_ids.dedup();
-        stats_field_ids.shrink_to_fit();
-        let mut null_free = vec![false; entries.len() * stats_field_ids.len()];
-        for (position, entry) in entries.iter().enumerate() {
-            for (field_id, null_count) in entry.data_file().null_value_counts() {
-                if *null_count == 0
-                    && let Ok(field_position) = stats_field_ids.binary_search(field_id)
-                {
-                    null_free[field_position * entries.len() + position] = true;
-                }
-            }
+        // Every entry added the fields it records something of, and those
+        // it counts the NaNs of: each field is kept once, in the order of
+        // the ids, in no more room than the fields take.
+        for field_ids in [&mut stats_field_ids, &mut nan_counted_field_ids] {
+            field_ids.sort_unstable();
+            field_ids.dedup();
+            field_ids.shrink_to_fit();
         }
-        let null_free = BooleanBuffer::from(null_free);
+        let null_free = self.mark_zero_counts(&stats_field_ids, DataFile::null_value_counts);
+        let nan_free = self.mark_zero_counts(&nan_counted_field_ids, DataFile::nan_value_counts);
         let sort_order_ids = Int32Array::from(sort_order_ids);
         let file_uris = file_uris.finish();
         let heap_bytes = measure_shared_allocation(size_of::<CachedPartitionFiles>())
@@ -914,7 +968,9 @@ impl PartitionEntries {
             + measure_allocation(size_of_val(commit_sequences.as_slice()))
             + estimate_array_heap_bytes(&sort_order_ids)
             + measure_allocation(size_of_val(stats_field_ids.as_slice()))
-            + estimate_bitmap_heap_bytes(&null_free);
+            + estimate_bitmap_heap_bytes(&null_free)
+            + measure_allocation(size_of_val(nan_counted_field_ids.as_slice()))
+            + estimate_bitmap_heap_bytes(&nan_free);
         Ok(CachedPartitionFiles {
             schema_id: self.schema_id,
             file_uris,
@@ -925,8 +981,34 @@ impl PartitionEntries {
             sort_order_ids,
             stats_field_ids,
             null_free,
+            nan_counted_field_ids,
+            nan_free,
             heap_bytes: heap_bytes as u64,
         })
+    }
+
+    /// A bit for each entry under each of `field_ids`, which are in order,
+    /// field after field: set where `read_counts` has a count of zero of the
+    /// field in the entry.
+    fn mark_zero_counts(
+        &self,
+        field_ids: &[i32],
+        read_counts: fn(&DataFile) -> &HashMap<i32, u64>,
+    ) -> BooleanBuffer {
+        let entry_count = self.entries.len();
+        let bit_count = entry_count * field_ids.len();
+        let mut is_zero = BooleanBufferBuilder::new(bit_count);
+        is_zero.append_n(bit_count, false);
+        for (position, entry) in self.entries.iter().enumerate() {
+            for (field_id, count) in read_counts(entry.data_file()) {
+                if *count == 0
+                    && let Ok(field_position) = field_ids.binary_search(field_id)
+                {
+                    is_zero.set_bit(field_position * entry_count + position, true);
+                }
+            }
+        }
+        is_zero.finish()
     }
 
     /// What the entries record of each of the fields `field_ids`, entry for

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_arith::aggregate::{bool_and, bool_or, max, min};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Datum, Decimal64Array,
     Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
@@ -108,6 +110,23 @@ pub(super) fn column_min_max(array: &ArrayRef) -> Option<(ArrayRef, ArrayRef)> {
     }
 }
 
+/// How many of `values`, a leaf's present values, are NaN. `None` for a type
+/// that has no NaN.
+pub(super) fn count_nans(values: &ArrayRef) -> Option<i64> {
+    let count = match values.data_type() {
+        DataType::Float32 => {
+            let values = values.as_primitive::<Float32Type>().values();
+            values.iter().filter(|value| value.is_nan()).count()
+        }
+        DataType::Float64 => {
+            let values = values.as_primitive::<Float64Type>().values();
+            values.iter().filter(|value| value.is_nan()).count()
+        }
+        _ => return None,
+    };
+    Some(count as i64)
+}
+
 /// Encode a single-element stats array (a column's min or max, from
 /// [`column_min_max`]) into the Parquet `min_value`/`max_value` bytes.
 ///
@@ -198,8 +217,9 @@ fn decimal_stat_bytes(unscaled: i128, precision: u8) -> Vec<u8> {
 /// Aggregate a file's per-column Parquet statistics over its row groups into the
 /// [`FileStats`](crate::FileStats) suitable for a table format's file metadata:
 /// the row count, and each column's min (min of the groups' mins), max (max of
-/// the maxes), and null count (their sum). A column's bound is kept only when
-/// every row group carries it, so a bound is never claimed from partial coverage.
+/// the maxes), and null and NaN counts (their sums). A column's bound or count is
+/// kept only when every row group carries it, so none is ever claimed from
+/// partial coverage.
 /// A column whose type has no decodable min/max records none, which is sound: it
 /// is simply never pruned by range.
 pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crate::FileStats {
@@ -210,6 +230,7 @@ pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crat
     let mut min_values = HashMap::new();
     let mut max_values = HashMap::new();
     let mut null_counts = HashMap::new();
+    let mut nan_counts = HashMap::new();
 
     let Some(first) = row_groups.first() else {
         return crate::FileStats {
@@ -217,11 +238,12 @@ pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crat
             min_values,
             max_values,
             null_counts,
+            nan_counts,
         };
     };
     for (column, field) in first.schema.fields().iter().enumerate() {
         // Fold the row groups' stats into the file's: the smallest group min, the
-        // largest group max, and the sum of null counts. Each running bound is a
+        // largest group max, and the sums of null and NaN counts. Each running bound is a
         // single-value stat array sliced out of its file's column of bounds; a
         // bound or count is kept only when every group carries it, so it is never
         // claimed from partial coverage.
@@ -230,6 +252,8 @@ pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crat
         let mut every_group_has_bounds = true;
         let mut null_sum: i64 = 0;
         let mut every_group_has_null_count = true;
+        let mut nan_sum: i64 = 0;
+        let mut every_group_has_nan_count = true;
         for rg in row_groups {
             match rg.column_statistics(column) {
                 Some(stats) => {
@@ -248,10 +272,15 @@ pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crat
                         Some(n) => null_sum += n,
                         None => every_group_has_null_count = false,
                     }
+                    match stats.nan_count {
+                        Some(n) => nan_sum += n,
+                        None => every_group_has_nan_count = false,
+                    }
                 }
                 None => {
                     every_group_has_bounds = false;
                     every_group_has_null_count = false;
+                    every_group_has_nan_count = false;
                 }
             }
         }
@@ -262,12 +291,16 @@ pub fn aggregate_file_stats(row_groups: &[Arc<crate::RowGroupMetadata>]) -> crat
         if every_group_has_null_count {
             null_counts.insert(field.name().clone(), null_sum);
         }
+        if every_group_has_nan_count {
+            nan_counts.insert(field.name().clone(), nan_sum);
+        }
     }
     crate::FileStats {
         num_records,
         min_values,
         max_values,
         null_counts,
+        nan_counts,
     }
 }
 

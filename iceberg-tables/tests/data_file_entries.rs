@@ -468,6 +468,7 @@ fn stats(
             .iter()
             .map(|(name, count)| (name.to_string(), *count))
             .collect(),
+        nan_counts: HashMap::new(),
     })
 }
 

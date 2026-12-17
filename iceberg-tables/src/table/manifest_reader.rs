@@ -38,7 +38,11 @@ use crate::files::manifest_parts::{
     CachedColumnBounds, CachedPartitionFiles, GroupedManifest, ManifestPartitions, PartitionEntries,
 };
 use crate::files::partition::Partition;
+use crate::files::pruning::{self, ComparedColumn};
 use crate::maintenance::compaction_input::{CompactionInput, SortColumns};
+use arrow_buffer::BooleanBuffer;
+use iceberg::expr::PredicateOperator;
+use iceberg::spec::Datum;
 use parquet_engine::BoundSide;
 
 /// The files of one partition in one manifest, with what a plan reads of
@@ -81,6 +85,37 @@ impl PartitionSlice {
     pub(crate) fn find_bounds(&self, field_id: i32) -> Option<&CachedColumnBounds> {
         let position = self.field_ids.binary_search(&field_id).ok()?;
         self.bounds[position].as_deref()
+    }
+
+    /// A bit for each file: whether it may hold a value of `column` that
+    /// satisfies `<operator> constant` for one of `constants`; `None` for a
+    /// column [`find_bounds`](Self::find_bounds) finds nothing of. A file
+    /// may unless what the manifest records of the column rules the
+    /// comparison out ([`CachedColumnBounds::may_match_comparison`]).
+    /// Bounds leave NaNs out, so they rule out a comparison a NaN may match
+    /// only in a file the manifest counts no NaN of the column in.
+    pub(crate) fn may_match_comparison<'c>(
+        &self,
+        column: &ComparedColumn,
+        operator: PredicateOperator,
+        constants: impl Iterator<Item = &'c Datum>,
+    ) -> Option<BooleanBuffer> {
+        let bounds = self.find_bounds(column.field_id())?;
+        // The files that may hold a NaN the bounds leave out, where one may
+        // match.
+        let is_nan_left_out = bounds.may_leave_out_nans() && pruning::may_match_nan(operator);
+        let may_hold_nan = is_nan_left_out.then(|| {
+            let nan_free = self.files.select_nan_free(column.field_id());
+            !&(&nan_free | &bounds.only_nulls)
+        });
+        let unsatisfied = BooleanBuffer::new_unset(self.files.count_files());
+        Some(constants.fold(unsatisfied, |satisfied, constant| {
+            let may_match = bounds.may_match_comparison(column, operator, constant);
+            match &may_hold_nan {
+                Some(may_hold_nan) => &satisfied | &(&may_match | may_hold_nan),
+                None => &satisfied | &may_match,
+            }
+        }))
     }
 
     /// The files, in the manifest's order, each as the record maintenance

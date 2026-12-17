@@ -121,7 +121,7 @@ impl BoundTable for ExternalParquetTable {
             &parquet,
             projection,
             emit_row_group_metadata,
-            crate::row_group_filter_from(dynamic_filters),
+            parquet.build_row_group_filter(dynamic_filters),
             None,
             Arc::new(equality_predicates),
         ))

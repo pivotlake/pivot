@@ -62,8 +62,8 @@ pub(crate) struct ListedManifest {
 struct PartitionFieldSummary {
     /// The field's place in a partition's tuple.
     position: usize,
-    /// The field's id, its lowest and highest non-null values, and whether
-    /// every value is NULL.
+    /// The field's id, its lowest and highest values, whether one may be a
+    /// NaN, and whether every value is NULL.
     range: FieldRange,
     /// Whether any file's value is NULL.
     contains_null: bool,
@@ -177,6 +177,7 @@ impl ListedManifest {
                         field_id: field.field_id,
                         lower,
                         upper,
+                        may_hold_nan,
                         all_null: is_all_null,
                     },
                     contains_null: summary.contains_null,

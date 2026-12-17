@@ -74,6 +74,11 @@ pub struct ParquetTable {
     /// empty schema for a fully-pruned table, panicking any scan that projects a
     /// column.
     schema: SchemaRef,
+    /// Whether the table format's metadata counts no NaN of each column, in
+    /// the schema's order, in any of the files the row groups come from: what
+    /// a row group whose footer has no NaN count is taken to hold. `false`
+    /// for every column of a table whose format counts no NaNs.
+    nan_free_columns: Arc<[bool]>,
 }
 
 impl Debug for ParquetTable {
@@ -91,7 +96,11 @@ impl ParquetTable {
             .first()
             .map(|rg| rg.schema.clone())
             .unwrap_or_else(|| EMPTY_SCHEMA.clone());
-        Self { row_groups, schema }
+        Self {
+            row_groups,
+            nan_free_columns: vec![false; schema.fields().len()].into(),
+            schema,
+        }
     }
 
     /// A table of `schema` without row groups: a scan whose files were all
@@ -99,8 +108,28 @@ impl ParquetTable {
     pub fn empty(schema: SchemaRef) -> Self {
         Self {
             row_groups: Vec::new(),
+            nan_free_columns: vec![false; schema.fields().len()].into(),
             schema,
         }
+    }
+
+    /// This table, told what its format's metadata counts: whether each
+    /// column, in the schema's order, holds no NaN in any of the files the
+    /// row groups come from.
+    pub fn with_nan_free_columns(mut self, nan_free_columns: Vec<bool>) -> Self {
+        assert_eq!(
+            nan_free_columns.len(),
+            self.schema.fields().len(),
+            "every column of the schema has a flag"
+        );
+        self.nan_free_columns = nan_free_columns.into();
+        self
+    }
+
+    /// Whether the table format's metadata counts no NaN of each column, in
+    /// the schema's order, in any of the files the row groups come from.
+    pub(crate) fn nan_free_columns(&self) -> Arc<[bool]> {
+        Arc::clone(&self.nan_free_columns)
     }
 
     /// Read-only view of this table's row groups.
@@ -401,6 +430,7 @@ fn absent_leaf_statistics(row_counts: &[i64]) -> FileLeafStatistics {
         max_is_exact: vec![false; row_counts.len()],
         null_counts: row_counts.iter().map(|rows| Some(*rows)).collect(),
         distinct_counts: row_counts.iter().map(|_| Some(0)).collect(),
+        nan_counts: Vec::new(),
     }
 }
 
@@ -546,8 +576,13 @@ fn decode_leaf_statistics(
     let mut max_is_exact = Vec::with_capacity(chunks.len());
     let mut null_counts = Vec::with_capacity(chunks.len());
     let mut distinct_counts = Vec::with_capacity(chunks.len());
+    let mut nan_counts = Vec::new();
+    let is_float = matches!(data_type, DataType::Float32 | DataType::Float64);
     let mut recorded = false;
     for chunk in chunks {
+        if is_float {
+            nan_counts.push(chunk.as_ref().and_then(|stats| stats.nan_count));
+        }
         let (min, max, null_count, distinct_count) = match chunk {
             Some(stats) => {
                 let min_exact_flag = stats.min_value.as_ref().and(stats.is_min_value_exact);
@@ -584,6 +619,7 @@ fn decode_leaf_statistics(
         max_is_exact,
         null_counts,
         distinct_counts,
+        nan_counts,
     })
 }
 
@@ -1061,6 +1097,7 @@ pub fn is_variant_field(field: &Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PushedPredicate;
     use crate::test_utils::deleted_rows;
     use crate::types::metadata::ColumnStatistics;
     use arrow_array::{
@@ -1068,10 +1105,12 @@ mod tests {
         StringViewArray,
     };
     use arrow_schema::Field;
-    use dispatch::{DataFlowDispatcher, Dispatch};
+    use dispatch::{BoundarySlot, DataFlowDispatcher, Dispatch};
     use parquet::arrow::ArrowWriter;
     use parquet::basic::{Compression, ZstdLevel};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use planner::catalog::DynamicScanPredicate;
+    use planner::expression::{Compare, CompareType, Expression, Ref};
     use std::fs::File;
     use std::sync::{Arc, OnceLock};
     use tempfile::TempDir;
@@ -1505,6 +1544,41 @@ mod tests {
 
         assert_eq!(table.schema(), &schema);
         assert_eq!(table.schema().fields().len(), 2);
+    }
+
+    #[test]
+    fn a_row_group_without_a_nan_count_is_skipped_by_its_bounds_only_in_a_nan_free_column() {
+        let readings: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        let batch = RecordBatch::try_from_iter([("reading", readings)]).unwrap();
+        let (_dir, uncounted) = write_parquet(&batch, EnabledStatistics::Chunk);
+        let nan_free = uncounted.clone().with_nan_free_columns(vec![true]);
+        let hundred: ArrayRef = Arc::new(Float64Array::from(vec![100.0]));
+        let above_hundred = PushedPredicate::from_filter(&Expression::Compare(Compare {
+            left: Box::new(Expression::Ref(Ref {
+                column_idx: 0,
+                return_type: Type::Float64,
+                name: None,
+            })),
+            right: Box::new(Expression::Constant(Scalar::new(Arc::clone(&hundred)))),
+            compare_type: CompareType::Greater,
+            return_type: Type::Boolean,
+        }));
+        let slot = Arc::new(BoundarySlot::new());
+        slot.publish_value(hundred);
+
+        let [of_uncounted, of_nan_free] = [&uncounted, &nan_free].map(|table| {
+            let top_n = DynamicScanPredicate {
+                column_idx: 0,
+                compare_type: CompareType::Greater,
+                slot: Arc::clone(&slot),
+            };
+            let top_n = table.build_row_group_filter(vec![top_n]).unwrap();
+            let kept_by_filter = table.prune_row_groups(&above_hundred).row_groups().len();
+            (kept_by_filter, top_n(&table.row_groups()[0]))
+        });
+
+        assert_eq!(of_uncounted, (1, true));
+        assert_eq!(of_nan_free, (0, false));
     }
 
     /// All data pages dictionary-encoded → prunable.

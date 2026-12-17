@@ -122,6 +122,7 @@ impl Table {
             min_values: Default::default(),
             max_values: Default::default(),
             null_counts: Default::default(),
+            nan_counts: Default::default(),
         };
         for column in self.columns() {
             let Some(field_id) = schema.field_id_by_name(&column.name) else {
@@ -143,6 +144,10 @@ impl Table {
             let null_count = data.null_value_counts().get(&field_id);
             if let Some(nulls) = null_count.and_then(|nulls| i64::try_from(*nulls).ok()) {
                 stats.null_counts.insert(column.name.clone(), nulls);
+            }
+            let nan_count = data.nan_value_counts().get(&field_id);
+            if let Some(nans) = nan_count.and_then(|nans| i64::try_from(*nans).ok()) {
+                stats.nan_counts.insert(column.name.clone(), nans);
             }
         }
         stats
