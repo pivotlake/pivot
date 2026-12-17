@@ -3,17 +3,27 @@
 //! datastore's own store and in the store of a catalog table that spells
 //! its root and names its paths itself.
 
+mod support;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use iceberg::spec::{
-    FormatVersion, NestedField, PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Type,
+    DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, ManifestWriterBuilder,
+    NestedField, PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Type,
     UnboundPartitionSpec,
 };
+use iceberg_tables::commit::TableCreation;
 use iceberg_tables::metadata::layout::METADATA_PATH_PROPERTY;
-use iceberg_tables::{Error, MetadataFile, TableLocation};
+use iceberg_tables::test_support::MemoryMetadataStore;
+use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
 use object_storage::{DataFile, DataFileLocation, LocalStore, ObjectPath, ObjectStore};
 use planner::catalog::SchemaQualifiedTableName;
+use support::{
+    Fixture, append, choose_next_snapshot_id, columns, commit_manifests, commit_replace, entry,
+    live_entry, lower_manifest_merge_threshold, paths, table_name, test_pool, v_equals,
+};
+use uuid::Uuid;
 
 /// The location of a catalog table whose metadata names `table_uri` as the
 /// table's own and sets `properties`, read through a store opened on the
@@ -168,6 +178,195 @@ fn a_table_spelling_its_root_another_way_names_its_files_that_way() {
         format!("file:{}/t1/pivot-1.parquet", dir.path().display())
     );
     assert_eq!(path_of_other_spelling, relative);
+}
+
+/// Two writers merge their files into one manifest. The filesystem root
+/// stands in for the bucket, which each writer can spell independently.
+async fn create_two_file_table(first: &str, second: &str) -> (Fixture, Arc<Table>, String) {
+    let mut fixture = Fixture::new();
+    let directory = fixture.location.table_uri();
+    let directory = directory.strip_prefix("file://").unwrap();
+    let writer = open_catalog_table(&format!("{first}{directory}"), HashMap::new());
+    fixture.location = open_catalog_table(&format!("{second}{directory}"), HashMap::new());
+    fixture.metadata_store = MemoryMetadataStore::new(fixture.location.clone());
+    let one = fixture.write_data_file(entry("one", 10, 1, 1), 1);
+    let first_uri = writer.build_uri_for_path(&one.file.path).unwrap();
+    Table::create(
+        &test_pool(),
+        fixture.metadata_store.clone(),
+        writer,
+        &table_name(),
+        fixture.cache_slot.clone(),
+        TableCreation {
+            table_uuid: Uuid::new_v4(),
+            columns: &columns(),
+            partition_by: &[],
+            sort_by: &[],
+            adopted: vec![one],
+        },
+    )
+    .await
+    .unwrap();
+    let table = lower_manifest_merge_threshold(&fixture);
+    let two = fixture.write_data_file(entry("two", 10, 2, 2), 2);
+    let merged = append(&table, vec![two]).await;
+    assert_eq!(merged.manifest_list().data_manifests().count(), 1);
+    (fixture, merged, first_uri)
+}
+
+#[tokio::test]
+async fn a_rewrite_removes_each_file_by_the_uri_its_manifest_records() {
+    for (first, second) in [
+        ("s3a://lake", "s3://lake"),
+        ("s3://lake", "s3a://lake"),
+        ("file:", "file://"),
+    ] {
+        let (_fixture, table, _) = create_two_file_table(first, second).await;
+
+        let rewritten = commit_replace(
+            &table,
+            &["one.parquet", "two.parquet"],
+            vec![entry("merged", 20, 1, 2)],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(paths(&rewritten), ["merged.parquet"]);
+    }
+}
+
+#[tokio::test]
+async fn a_scan_shares_the_footer_loaded_by_table_path_across_uri_spellings() {
+    let (_fixture, table, _) = create_two_file_table("s3a://lake", "s3://lake").await;
+    let one = live_entry(&table, "one.parquet");
+    let footers = table.load_footers(&[one.file]).unwrap();
+
+    let scan = table.select_scan(&v_equals(1)).unwrap();
+
+    assert!(Arc::ptr_eq(
+        &footers[0].row_groups[0],
+        &scan.row_groups.row_groups()[0]
+    ));
+}
+
+/// Delete position 4 from each referenced file, with one blob per entry.
+async fn delete_row_four(fixture: &Fixture, table: &Table, references: &[&str]) -> Arc<Table> {
+    // A deletion-vector-v1 blob containing the single position 4.
+    let blob = [
+        0, 0, 0, 34, 209, 211, 57, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 58, 48, 0, 0, 1, 0, 0,
+        0, 0, 0, 0, 0, 16, 0, 0, 0, 4, 0, 147, 202, 113, 177,
+    ];
+    let location = &fixture.location;
+    let path = ObjectPath::new("deletes.puffin");
+    let blobs = blob.repeat(references.len());
+    location
+        .store()
+        .put(&location.resolve_table_path(&path), &blobs)
+        .unwrap();
+    let metadata = table.metadata();
+    let output = location
+        .build_file_io()
+        .new_output(location.build_metadata_uri("deletes.avro"))
+        .unwrap();
+    let mut writer = ManifestWriterBuilder::new(
+        output,
+        Some(choose_next_snapshot_id(table)),
+        metadata.current_schema().clone(),
+        metadata.default_partition_spec().as_ref().clone(),
+    )
+    .build_v3_deletes();
+    for (position, &reference) in references.iter().enumerate() {
+        let vector = DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path(location.build_uri_for_path(&path).unwrap())
+            .file_format(DataFileFormat::Puffin)
+            .file_size_in_bytes(blobs.len() as u64)
+            .record_count(1)
+            .referenced_data_file(Some(reference.to_string()))
+            .content_offset(Some((position * blob.len()) as i64))
+            .content_size_in_bytes(Some(blob.len() as i64))
+            .build()
+            .unwrap();
+        writer
+            .add_file(vector, metadata.last_sequence_number() + 1)
+            .unwrap();
+    }
+    let deletes = writer.write_manifest_file().await.unwrap();
+    let data = table.manifest_list().data_manifests().cloned();
+    commit_manifests(fixture, table, data.chain([deletes]).collect()).await
+}
+
+#[tokio::test]
+async fn a_scan_applies_a_vector_to_a_cached_file_recorded_under_an_alias() {
+    let (fixture, table, first_uri) = create_two_file_table("s3://lake", "s3a://lake").await;
+    table.select_scan(&[]).unwrap();
+    let deleted = delete_row_four(&fixture, &table, &[&first_uri]).await;
+    fixture.delete_data_manifests(&deleted);
+
+    let scan = deleted.select_scan(&v_equals(1)).unwrap();
+    let groups = scan.row_groups.row_groups();
+
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].live_rows(), 9);
+    assert!(groups[0].is_deleted(4));
+    assert_eq!(deleted.count_live_rows(), Some(19));
+}
+
+#[tokio::test]
+async fn a_vector_can_spell_the_root_differently_from_both_the_file_and_the_table() {
+    for (root, alias) in [
+        ("s3://lake", "s3a://lake"),
+        ("s3a://lake", "s3://lake"),
+        ("file://", "file:"),
+    ] {
+        let (fixture, table, uri) = create_two_file_table(root, root).await;
+        let reference = uri.replacen(root, alias, 1);
+        let deleted = delete_row_four(&fixture, &table, &[&reference]).await;
+
+        let scan = deleted.select_scan(&[]).unwrap();
+        let untouched = deleted.select_scan(&v_equals(2)).unwrap();
+
+        assert_eq!(scan.row_groups.total_rows(), 19);
+        assert_eq!(deleted.count_live_rows(), Some(19));
+        assert_eq!(untouched.row_groups.total_rows(), 10);
+    }
+}
+
+#[tokio::test]
+async fn two_vectors_for_one_file_under_different_schemes_cannot_be_counted_twice() {
+    let (fixture, table, uri) = create_two_file_table("s3://lake", "s3a://lake").await;
+    let alias = uri.replacen("s3://", "s3a://", 1);
+    let deleted = delete_row_four(&fixture, &table, &[&uri, &alias]).await;
+
+    let scan = deleted.select_scan(&[]);
+
+    assert!(matches!(scan, Err(Error::DeletionVector { .. })));
+    assert_eq!(deleted.count_live_rows(), None);
+}
+
+#[tokio::test]
+async fn changing_the_scheme_does_not_make_two_different_object_keys_match() {
+    let (fixture, table, uri) = create_two_file_table("s3://lake", "s3://lake").await;
+    // A trailing slash is part of the key in S3.
+    let other = format!("{}/", uri.replacen("s3://", "s3a://", 1));
+    let deleted = delete_row_four(&fixture, &table, &[&other]).await;
+
+    let scan = deleted.select_scan(&v_equals(1)).unwrap();
+
+    assert_eq!(scan.row_groups.total_rows(), 10);
+}
+
+#[tokio::test]
+async fn a_vector_cannot_reference_the_same_key_in_another_bucket() {
+    let (fixture, table, uri) = create_two_file_table("s3://lake", "s3a://lake").await;
+    let other = uri.replacen("s3://lake", "s3://other", 1);
+    let deleted = delete_row_four(&fixture, &table, &[&other]).await;
+
+    let scan = deleted.select_scan(&[]);
+
+    assert!(matches!(scan, Err(Error::FileOutsideTableStore { .. })));
+    assert_eq!(deleted.count_live_rows(), None);
 }
 
 #[test]

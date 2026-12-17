@@ -62,6 +62,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow_array::builder::StringBuilder;
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Datum as ArrowDatum, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int32Array, Int64Array, Scalar, StringArray,
@@ -128,8 +129,12 @@ pub(crate) struct CachedPartitionFiles {
     /// The schema the manifest was written under: the fields its files
     /// have, and the types their bounds are recorded in.
     pub(crate) schema_id: i32,
-    /// Each file's path as the table names it.
-    pub(crate) paths: StringArray,
+    /// The exact URI a rewrite must use to remove each entry, even when
+    /// the table spells the same root differently.
+    pub(crate) file_uris: StringArray,
+    /// Where each file's table path starts in its URI. Both a relative
+    /// path and a store-root-absolute key are suffixes of that URI.
+    pub(crate) path_offsets: Vec<usize>,
     pub(crate) sizes: Vec<u64>,
     /// The rows each file holds, deleted ones included.
     pub(crate) record_counts: Vec<u64>,
@@ -159,9 +164,14 @@ impl CachedPartitionFiles {
         self.schema_id
     }
 
+    /// The URI of the file at `position`, as its manifest records it.
+    pub(crate) fn file_uri(&self, position: usize) -> &str {
+        self.file_uris.value(position)
+    }
+
     /// The path of the file at `position`, as the table names it.
     pub(crate) fn path(&self, position: usize) -> &str {
-        self.paths.value(position)
+        &self.file_uri(position)[self.path_offsets[position]..]
     }
 
     pub(crate) fn size(&self, position: usize) -> u64 {
@@ -848,7 +858,9 @@ impl PartitionEntries {
         location: &TableLocation,
     ) -> Result<CachedPartitionFiles> {
         let entries = &self.entries;
-        let mut paths = Vec::with_capacity(entries.len());
+        let uri_bytes = entries.iter().map(|entry| entry.file_path().len()).sum();
+        let mut file_uris = StringBuilder::with_capacity(entries.len(), uri_bytes);
+        let mut path_offsets = Vec::with_capacity(entries.len());
         let mut sizes = Vec::with_capacity(entries.len());
         let mut record_counts = Vec::with_capacity(entries.len());
         let mut commit_sequences = Vec::with_capacity(entries.len());
@@ -857,7 +869,13 @@ impl PartitionEntries {
         for entry in entries {
             let data = entry.data_file();
             let sequence_number = read_sequence_number(entry, file, metadata)?;
-            paths.push(location.find_path_for_uri(data.file_path())?);
+            let uri = data.file_path();
+            let path = location.find_path_for_uri(uri)?;
+            let prefix = uri
+                .strip_suffix(path.as_str())
+                .expect("the table path is a suffix of the manifest URI");
+            file_uris.append_value(uri);
+            path_offsets.push(prefix.len());
             sizes.push(data.file_size_in_bytes());
             record_counts.push(data.record_count());
             sort_order_ids.push(data.sort_order_id());
@@ -887,9 +905,10 @@ impl PartitionEntries {
         }
         let null_free = BooleanBuffer::from(null_free);
         let sort_order_ids = Int32Array::from(sort_order_ids);
-        let paths = StringArray::from_iter_values(paths.iter().map(|path| path.as_str()));
+        let file_uris = file_uris.finish();
         let heap_bytes = measure_shared_allocation(size_of::<CachedPartitionFiles>())
-            + estimate_array_heap_bytes(&paths)
+            + estimate_array_heap_bytes(&file_uris)
+            + measure_allocation(size_of_val(path_offsets.as_slice()))
             + measure_allocation(size_of_val(sizes.as_slice()))
             + measure_allocation(size_of_val(record_counts.as_slice()))
             + measure_allocation(size_of_val(commit_sequences.as_slice()))
@@ -898,7 +917,8 @@ impl PartitionEntries {
             + estimate_bitmap_heap_bytes(&null_free);
         Ok(CachedPartitionFiles {
             schema_id: self.schema_id,
-            paths,
+            file_uris,
+            path_offsets,
             sizes,
             record_counts,
             commit_sequences,

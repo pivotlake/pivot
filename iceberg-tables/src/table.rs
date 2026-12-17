@@ -583,7 +583,7 @@ impl Table {
         let delete_manifests = self
             .read_manifests(self.manifest_list.delete_manifests())
             .ok()?;
-        let deleted = count_deleted_rows(delete_manifests).ok()?;
+        let deleted = count_deleted_rows(delete_manifests, &self.location).ok()?;
         rows.checked_sub(i64::try_from(deleted).ok()?)
     }
 

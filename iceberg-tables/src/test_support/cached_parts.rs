@@ -29,7 +29,8 @@ pub fn build_text_partition(value: &str) -> Arc<Partition> {
 fn build_empty_files() -> CachedPartitionFiles {
     CachedPartitionFiles {
         schema_id: 0,
-        paths: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        file_uris: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        path_offsets: Vec::new(),
         sizes: Vec::new(),
         record_counts: Vec::new(),
         commit_sequences: Vec::new(),

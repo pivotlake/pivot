@@ -201,6 +201,13 @@ impl TableLocation {
         Ok(address_from_store_root(key.as_str()))
     }
 
+    /// Give `uri` the root used by scans after checking it names this
+    /// store. Keep the key verbatim, including any trailing slash.
+    pub(crate) fn normalize_uri_root(&self, uri: &str) -> Result<String> {
+        let key = key_under_root(&self.table, &self.root_uri, uri)?;
+        Ok(format!("{}{}", self.root_uri, key.as_str()))
+    }
+
     /// The file at `uri`, of `size` bytes, located for reading. Its
     /// identity is the full URI, as the table's metadata names it.
     pub fn locate_file_at_uri(&self, uri: &str, size: u64) -> Result<DataFile> {
@@ -274,7 +281,8 @@ impl TableLocation {
         )
     }
 
-    /// The URI a manifest records the data file at `path` by.
+    /// The URI used for scans, footer lookups and new writes at `path`.
+    /// Removing an existing entry requires the URI its writer recorded.
     pub fn build_uri_for_path(&self, path: &ObjectPath) -> Result<String> {
         Ok(format!("{}{}", self.root_uri, self.key_from_root(path)?))
     }

@@ -1262,6 +1262,43 @@ fn rows_spark_deleted_by_deletion_vector_are_not_read() {
     }
 }
 
+/// Spark writes both the data file and its deletion vector under `s3a://`
+/// while the catalog keeps the table's metadata under `s3://`.
+#[test]
+fn a_deletion_vector_applies_when_the_table_spells_the_bucket_differently() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_alias", "orders", orders_schema());
+    let data_path = WAREHOUSE.replacen("s3://", "s3a://", 1);
+    harness.spark_sql(&format!(
+        "ALTER TABLE dv_alias.orders SET TBLPROPERTIES (
+             'write.data.path' = '{data_path}/dv_alias/data', 'write.delete.mode' = 'merge-on-read');
+         INSERT INTO dv_alias.orders SELECT id, 'ann', 1.0D FROM range(1, 4, 1, 1);
+         DELETE FROM dv_alias.orders WHERE id = 2;"
+    ));
+    let files = harness.live_data_files(&namespace, "orders");
+    let reference = files
+        .iter()
+        .find_map(DataFile::referenced_data_file)
+        .unwrap();
+    assert!(reference.starts_with("s3a://"), "{reference}");
+    assert!(files.iter().any(|file| file.file_path() == reference));
+    let (catalog, mut planner) = harness.pivot();
+
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_alias.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM dv_alias.orders",
+    );
+
+    assert_eq!(int64_column(&scanned, 0), [Some(1), Some(3)]);
+    assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
 /// An INSERT into a table Spark deleted from by deletion vector appends to
 /// it: the snapshot it adds lists the delete manifest as it was, so the
 /// deleted row stays deleted.

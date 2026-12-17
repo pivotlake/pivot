@@ -28,6 +28,8 @@ use crate::{Error, Result};
 /// manifest's path.
 pub(crate) struct ListedFile {
     pub(crate) file: FileRef,
+    /// The data file URI the transaction must match in the manifest.
+    pub(crate) file_uri: String,
     /// The path the manifest list gives the manifest that holds the file.
     pub(crate) manifest_path: Arc<str>,
     /// The rows the file holds, deleted ones included.
@@ -81,6 +83,7 @@ impl Table {
                             path: ObjectPath::new(files.path(position)),
                             size: files.size(position),
                         },
+                        file_uri: files.file_uri(position).to_string(),
                         manifest_path: Arc::clone(&slice.manifest_path),
                         record_count: files.record_count(position),
                         sort_order_id: files.sort_order_id(position),
