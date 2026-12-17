@@ -130,6 +130,9 @@ pub(crate) struct CachedPartitionFiles {
     pub(crate) schema_id: i32,
     /// Each file's path as the table names it.
     pub(crate) paths: StringArray,
+    /// The root each file's entry spells its URI under, null for an entry
+    /// that spells it as the table does; `None` when every entry does.
+    pub(crate) roots_spelled_otherwise: Option<StringArray>,
     pub(crate) sizes: Vec<u64>,
     /// The rows each file holds, deleted ones included.
     pub(crate) record_counts: Vec<u64>,
@@ -162,6 +165,13 @@ impl CachedPartitionFiles {
     /// The path of the file at `position`, as the table names it.
     pub(crate) fn path(&self, position: usize) -> &str {
         self.paths.value(position)
+    }
+
+    /// The root the entry of the file at `position` spells its URI under,
+    /// when that is not how the table spells its root.
+    pub(crate) fn root_spelled_otherwise(&self, position: usize) -> Option<&str> {
+        let roots = self.roots_spelled_otherwise.as_ref()?;
+        roots.is_valid(position).then(|| roots.value(position))
     }
 
     pub(crate) fn size(&self, position: usize) -> u64 {
@@ -550,19 +560,20 @@ impl CachedColumnBounds {
     }
 }
 
-/// The data sequence number of the live `entry` of the manifest `manifest`:
-/// its own, or the manifest's for an ADDED entry, which leaves it implicit.
-fn read_sequence_number(
+/// The data sequence number of the live `entry` of the manifest `manifest`,
+/// of a table of `format_version`: its own, or the manifest's for an ADDED
+/// entry, which leaves it implicit.
+pub(crate) fn read_sequence_number(
     entry: &ManifestEntry,
     manifest: &ManifestFile,
-    metadata: &TableMetadata,
+    format_version: FormatVersion,
 ) -> Result<i64> {
     match entry.sequence_number() {
         Some(number) => Ok(number),
         None if entry.status() == ManifestStatus::Added => Ok(manifest.sequence_number),
         // A version 1 table has no sequence numbers: every entry reads as
         // the spec's inherited 0.
-        None if metadata.format_version() == FormatVersion::V1 => Ok(0),
+        None if format_version == FormatVersion::V1 => Ok(0),
         None => Err(Error::InvalidDataFile {
             file: entry.data_file().file_path().to_string(),
             message: "an existing entry carries no sequence number".to_string(),
@@ -849,6 +860,7 @@ impl PartitionEntries {
     ) -> Result<CachedPartitionFiles> {
         let entries = &self.entries;
         let mut paths = Vec::with_capacity(entries.len());
+        let mut roots_spelled_otherwise = Vec::with_capacity(entries.len());
         let mut sizes = Vec::with_capacity(entries.len());
         let mut record_counts = Vec::with_capacity(entries.len());
         let mut commit_sequences = Vec::with_capacity(entries.len());
@@ -856,8 +868,9 @@ impl PartitionEntries {
         let mut stats_field_ids = Vec::new();
         for entry in entries {
             let data = entry.data_file();
-            let sequence_number = read_sequence_number(entry, file, metadata)?;
+            let sequence_number = read_sequence_number(entry, file, metadata.format_version())?;
             paths.push(location.find_path_for_uri(data.file_path())?);
+            roots_spelled_otherwise.push(location.find_root_spelled_otherwise(data.file_path())?);
             sizes.push(data.file_size_in_bytes());
             record_counts.push(data.record_count());
             sort_order_ids.push(data.sort_order_id());
@@ -888,8 +901,15 @@ impl PartitionEntries {
         let null_free = BooleanBuffer::from(null_free);
         let sort_order_ids = Int32Array::from(sort_order_ids);
         let paths = StringArray::from_iter_values(paths.iter().map(|path| path.as_str()));
+        let roots_spelled_otherwise = roots_spelled_otherwise
+            .iter()
+            .any(Option::is_some)
+            .then(|| StringArray::from(roots_spelled_otherwise));
         let heap_bytes = measure_shared_allocation(size_of::<CachedPartitionFiles>())
             + estimate_array_heap_bytes(&paths)
+            + roots_spelled_otherwise
+                .as_ref()
+                .map_or(0, |roots| estimate_array_heap_bytes(roots))
             + measure_allocation(size_of_val(sizes.as_slice()))
             + measure_allocation(size_of_val(record_counts.as_slice()))
             + measure_allocation(size_of_val(commit_sequences.as_slice()))
@@ -899,6 +919,7 @@ impl PartitionEntries {
         Ok(CachedPartitionFiles {
             schema_id: self.schema_id,
             paths,
+            roots_spelled_otherwise,
             sizes,
             record_counts,
             commit_sequences,

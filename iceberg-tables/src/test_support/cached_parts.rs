@@ -30,6 +30,7 @@ fn build_empty_files() -> CachedPartitionFiles {
     CachedPartitionFiles {
         schema_id: 0,
         paths: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        roots_spelled_otherwise: None,
         sizes: Vec::new(),
         record_counts: Vec::new(),
         commit_sequences: Vec::new(),

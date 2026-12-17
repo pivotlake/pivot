@@ -312,6 +312,29 @@ impl TableLocation {
         Ok(self.name_absolute_key(&format!("/{}", key.as_str())))
     }
 
+    /// The root `uri` is spelled under, when that is not how the table
+    /// spells its root: `s3://lake/` in a table of `s3a://lake/`, `file:/`
+    /// in one of `file:///`. A table two writers committed to may spell one
+    /// root both ways, and a delete file names a data file as the data
+    /// file's own manifest entry spells it.
+    pub(crate) fn find_root_spelled_otherwise<'a>(&self, uri: &'a str) -> Result<Option<&'a str>> {
+        let (root, _) = split_at_root(uri)?;
+        Ok((root != self.root_uri).then_some(root))
+    }
+
+    /// The URI a manifest entry that spells the table's root `root` names
+    /// `file` by, `file` being one
+    /// [`locate_file_at_path`](Self::locate_file_at_path) located.
+    pub(crate) fn spell_uri_under(&self, root: &str, file: &DataFile) -> String {
+        let key = file
+            .file
+            .path
+            .as_str()
+            .strip_prefix(self.root_uri.as_str())
+            .expect("a file located by its path is named under the table's root");
+        format!("{root}{key}")
+    }
+
     /// The path the table names the file at the store-root-absolute key
     /// `absolute` by: relative when the file lives under the table's
     /// directory, else that key.
@@ -603,6 +626,24 @@ mod tests {
             .unwrap();
 
         assert_eq!(file.file.path.as_str(), "s3://lake/data/f.parquet");
+    }
+
+    #[test]
+    fn a_file_named_under_another_spelling_of_the_root_is_named_that_way_again() {
+        let location = lake_table();
+        let uri = "s3://lake/t/data/f.parquet";
+        let path = location.find_path_for_uri(uri).unwrap();
+        let file = location.locate_file_at_path(&path, 7).unwrap();
+
+        let root = location.find_root_spelled_otherwise(uri).unwrap();
+        let own_root = location
+            .find_root_spelled_otherwise("s3a://lake/t/data/f.parquet")
+            .unwrap();
+
+        assert_eq!(root, Some("s3://lake/"));
+        assert_eq!(own_root, None);
+        assert_eq!(file.file.path.as_str(), "s3a://lake/t/data/f.parquet");
+        assert_eq!(location.spell_uri_under("s3://lake/", &file), uri);
     }
 
     #[test]
