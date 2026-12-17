@@ -21,8 +21,8 @@ use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
 use crate::{
-    ParquetTable, PushedPredicate, equality_predicates, materialize, row_group_filter_from,
-    scan_order_from, table_input_with_filter_and_eq_predicates,
+    ParquetTable, PushedPredicate, equality_predicates, materialize, scan_order_from,
+    table_input_with_filter_and_eq_predicates,
 };
 
 /// What a scan over some filters reads of a table version.
@@ -248,7 +248,7 @@ impl BoundTable for ParquetTableBinding {
             &parquet,
             projection,
             emit_row_group_metadata,
-            row_group_filter_from(dynamic_filters),
+            parquet.build_row_group_filter(dynamic_filters),
             scan_order,
             Arc::new(eq_predicates),
         ))

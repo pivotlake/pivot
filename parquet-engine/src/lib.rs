@@ -74,8 +74,7 @@ pub use table_binding::{ParquetBackedTable, ParquetTableBinding, ScanSelection};
 
 mod row_group_stats;
 pub use row_group_stats::{
-    RowGroupFilter, ScanOrder, bounds_eliminate, row_group_eliminated, row_group_filter_from,
-    scan_order_from,
+    RowGroupFilter, ScanOrder, bounds_eliminate, row_group_eliminated, scan_order_from,
 };
 
 pub mod thrift;

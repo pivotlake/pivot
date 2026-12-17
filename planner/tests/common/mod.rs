@@ -12,7 +12,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
-use parquet_engine::{ParquetTable, row_group_filter_from, table_input_with_filter};
+use parquet_engine::{ParquetTable, table_input_with_filter};
 use planner::catalog::{
     BoundTable, CatalogTransaction, Column, DynamicScanPredicate, TableReference, TableRevision,
 };
@@ -138,7 +138,7 @@ impl BoundTable for TestTable {
             &self.parquet_table,
             projection,
             emit_row_group_metadata,
-            row_group_filter_from(dynamic_filters),
+            self.parquet_table.build_row_group_filter(dynamic_filters),
         ))
     }
 

@@ -1252,6 +1252,8 @@ impl<'batch> ScanBatch<'batch> {
             min_values: struct_row_values(self.min_values, row),
             max_values: struct_row_values(self.max_values, row),
             null_counts: struct_row_null_counts(self.null_count, row),
+            // A Delta log counts no NaNs.
+            nan_counts: HashMap::new(),
         })
     }
 
@@ -1773,6 +1775,7 @@ mod tests {
                     Arc::new(Int64Array::from(vec![20])) as ArrayRef,
                 )]),
                 null_counts: HashMap::from([("value".to_string(), 1)]),
+                nan_counts: HashMap::new(),
             })),
             sorted_by: Arc::default(),
         };
@@ -1812,6 +1815,7 @@ mod tests {
                 min_values: HashMap::from([("value".to_string(), value.clone())]),
                 max_values: HashMap::from([("value".to_string(), value)]),
                 null_counts: HashMap::new(),
+                nan_counts: HashMap::new(),
             }));
             entry
         };

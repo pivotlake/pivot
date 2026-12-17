@@ -155,6 +155,9 @@ pub(crate) struct SelectedFiles {
     /// Whether each declared column may hold a NULL in one of the files
     /// (see [`ScanSelection::nullability`]).
     pub(crate) nullability: Vec<bool>,
+    /// Whether the manifest of every one of the files counts no NaN of each
+    /// declared column (see [`ParquetTable::with_nan_free_columns`]).
+    pub(crate) nan_free: Vec<bool>,
 }
 
 impl Table {
@@ -304,10 +307,11 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its
-    /// order, with the rows their
-    /// deletion vectors delete marked on them, and whether each column may
-    /// hold a NULL in those files. The order is fixed by the version, and
+    /// `select_scan_files` selects, in its order, with the rows their
+    /// deletion vectors delete marked on them; whether each column may hold
+    /// a NULL in those files; and whether the manifests of all those files
+    /// count no NaN of it, which is what a row group whose footer has no
+    /// NaN count is taken to hold. The order is fixed by the version, and
     /// with file-local row-group order makes the same filters yield the
     /// same row-group positions for scanning and materialization. Of the
     /// delete manifests, those the partition summaries of their
@@ -334,6 +338,7 @@ impl Table {
             files,
             read_parts,
             nullability,
+            nan_free,
         } = self.select_scan_files(&selector)?;
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
@@ -366,7 +371,7 @@ impl Table {
             ParquetTable::new(row_groups)
         };
         Ok(ScanSelection {
-            row_groups: Arc::new(parquet),
+            row_groups: Arc::new(parquet.with_nan_free_columns(nan_free)),
             nullability,
             files_selected: files.len(),
             files_in_table: self.manifest_list.count_data_files(),

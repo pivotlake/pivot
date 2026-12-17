@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+    Array, ArrayRef, BinaryViewArray, Date32Array, Float64Array, Int64Array, RecordBatch, Scalar,
     StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema};
@@ -25,11 +25,14 @@ use parquet_variant_compute::{
     ShreddedSchemaBuilder, VariantArray, json_to_variant, shred_variant, unshred_variant,
 };
 use parquet_variant_json::VariantToJson;
+use planner::expression::{Compare, CompareType, Expression, Ref};
+use planner::types::Type;
 
 use super::{
     AssembledFile, Partitioning, encode_compaction_batches_spec, encode_record_batches_spec,
     unshred_batches_spec,
 };
+use crate::{ParquetTable, PushedPredicate};
 
 /// A 64 MiB file-cache ring, as the other in-crate write tests use.
 const RING_BUFFERS: usize = 64 * 1024 * 1024 / BUFFER_SIZE;
@@ -724,6 +727,54 @@ fn a_float_column_stays_plain() {
         .values()
         .to_vec();
     assert_eq!(read, values);
+}
+
+/// `bytes`, a Parquet file, with every NaN bound in its footer replaced by
+/// `bound`: the bounds of a writer that leaves NaNs out of them.
+fn replace_nan_bounds(mut bytes: Vec<u8>, bound: f64) -> Vec<u8> {
+    let footer_end = bytes.len() - 8;
+    let footer_len = u32::from_le_bytes(bytes[footer_end..footer_end + 4].try_into().unwrap());
+    let footer = &mut bytes[footer_end - footer_len as usize..footer_end];
+    while let Some(start) = footer
+        .windows(8)
+        .position(|window| window == f64::NAN.to_le_bytes())
+    {
+        footer[start..start + 8].copy_from_slice(&bound.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_row_group_is_kept_for_a_nan_its_footer_counts_and_its_bounds_leave_out() {
+    let measures: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, f64::NAN]));
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let above_hundred = Expression::Compare(Compare {
+        left: Box::new(Expression::Ref(Ref {
+            column_idx: 0,
+            return_type: Type::Float64,
+            name: None,
+        })),
+        right: Box::new(Expression::Constant(Scalar::new(Arc::new(
+            Float64Array::from(vec![100.0]),
+        )))),
+        compare_type: CompareType::Greater,
+        return_type: Type::Boolean,
+    });
+
+    let files = write(vec![ColumnsItem(vec![("measure", measures)])], 2);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), replace_nan_bounds(files[0].clone(), 3.0)).unwrap();
+    let table = ParquetTable::from_files(dispatch.dispatcher(), &[file.path()], &[]).unwrap();
+    let nan_counts: Vec<Option<i64>> = table
+        .row_groups()
+        .iter()
+        .map(|row_group| row_group.column_statistics(0).unwrap().nan_count)
+        .collect();
+    let kept = table.prune_row_groups(&PushedPredicate::from_filter(&above_hundred));
+
+    assert_eq!(nan_counts, [Some(0), Some(1)]);
+    assert_eq!(kept.row_groups().len(), 1);
+    assert_eq!(kept.row_groups()[0].file_row_group_idx, 1);
 }
 
 /// What the fallback buys, measured rather than assumed. A key scattered over

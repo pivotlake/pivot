@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, Scalar};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_schema::{Field, Schema as ArrowSchema};
 use catalog::datastore::DatastoreTableMetadata;
 use dispatch::io::{LocalFile, OpenFile};
 use dispatch::{DataFlowDispatcher, Dispatch};
@@ -191,26 +191,25 @@ impl Fixture {
     /// the file of `entry`, and hand the entry back with the size of what
     /// was written.
     pub fn write_data_file(&self, entry: AddedDataFile, value: i64) -> AddedDataFile {
-        self.write_rows(entry, vec![value; 10])
+        self.write_rows(entry, Arc::new(Int64Array::from(vec![value; 10])))
     }
 
     /// Write a Parquet file of no rows where the table names the file of
     /// `entry`, and hand the entry back with the size of what was written.
     pub fn write_empty_data_file(&self, entry: AddedDataFile) -> AddedDataFile {
-        self.write_rows(entry, Vec::new())
+        self.write_rows(entry, Arc::new(Int64Array::from(Vec::<i64>::new())))
     }
 
-    /// Write a Parquet file of the rows `v = value` for each of `values`
-    /// where the table names the file of `entry`, and hand the entry back
-    /// with the size of what was written.
-    fn write_rows(&self, mut entry: AddedDataFile, values: Vec<i64>) -> AddedDataFile {
+    /// Write a Parquet file of one column `v` that holds `values` where the
+    /// table names the file of `entry`, and hand the entry back with the size
+    /// of what was written.
+    pub fn write_rows(&self, mut entry: AddedDataFile, values: ArrayRef) -> AddedDataFile {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "v",
-            DataType::Int64,
+            values.data_type().clone(),
             false,
         )]));
-        let rows: ArrayRef = Arc::new(Int64Array::from(values));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![rows]).unwrap();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
         writer.write(&batch).unwrap();
@@ -488,6 +487,7 @@ pub fn entry(name: &str, rows: i64, low: i64, high: i64) -> AddedDataFile {
             min_values: HashMap::from([("v".to_string(), bound(low))]),
             max_values: HashMap::from([("v".to_string(), bound(high))]),
             null_counts: HashMap::from([("v".to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }

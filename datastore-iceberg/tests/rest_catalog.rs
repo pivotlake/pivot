@@ -3230,6 +3230,143 @@ fn floating_point_predicates_prune_files_without_nans() {
     }
 }
 
+/// Parquet and Iceberg bounds leave a NaN out, and SQL orders it above every
+/// number: the scan reads the files and row groups that may hold one.
+#[test]
+fn a_nan_outside_a_files_bounds_is_found_by_the_comparisons_it_satisfies() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_files", "orders", orders_schema());
+    harness.append_in_row_groups(
+        &namespace,
+        "orders",
+        orders(
+            &[1, 2, 3, 4],
+            &["ann", "bob", "cy", "dee"],
+            &[2.0, f64::NAN, 2.0, 2.0],
+        ),
+        2,
+    );
+    harness.append(&namespace, "orders", orders(&[5], &["eve"], &[50.0]));
+    let (catalog, mut planner) = harness.pivot();
+
+    for (condition, expected) in [
+        ("amount > 100", vec![2]),
+        ("amount >= 100", vec![2]),
+        ("amount <> 2", vec![2, 5]),
+        ("amount = 'nan'::DOUBLE", vec![2]),
+        ("NOT amount <= 100", vec![2]),
+        ("amount IN (3, 'nan'::DOUBLE)", vec![2]),
+        ("amount < 3", vec![1, 3, 4]),
+        ("amount BETWEEN 40 AND 60", vec![5]),
+    ] {
+        let sql = format!("SELECT id FROM nan_files.orders WHERE {condition} ORDER BY id");
+        let rows = harness.query(&catalog, &mut planner, &sql);
+
+        let expected: Vec<_> = expected.into_iter().map(Some).collect();
+        assert_eq!(int64_column(&rows, 0), expected, "{condition}");
+    }
+}
+
+#[test]
+fn a_nan_outside_a_row_groups_bounds_leads_a_descending_top_n() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_top_n", "orders", orders_schema());
+    let ids: Vec<i64> = (0..2_000).collect();
+    let mut amounts: Vec<f64> = ids.iter().map(|id| -(*id as f64)).collect();
+    amounts[1_999] = f64::NAN;
+    harness.append_in_row_groups(
+        &namespace,
+        "orders",
+        orders(&ids, &["ann"; 2_000], &amounts),
+        2,
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM nan_top_n.orders ORDER BY amount DESC LIMIT 1",
+    );
+
+    assert_eq!(int64_column(&rows, 0), [Some(1_999)]);
+}
+
+#[test]
+fn a_nan_outside_a_files_bounds_is_the_maximum() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_max", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, f64::NAN]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT min(amount), max(amount) FROM nan_max.orders",
+    );
+
+    assert_eq!(float64_column(&rows, 0), [Some(1.0)]);
+    assert!(float64_column(&rows, 1)[0].unwrap().is_nan());
+}
+
+#[test]
+fn a_delete_by_spark_keeps_the_nan_in_a_file_pivot_wrote() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_delete", "orders", orders_schema());
+    let (catalog, mut planner) = harness.pivot();
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO nan_delete.orders
+             VALUES (1, 'ann', 1.0), (2, 'bob', 'nan'::DOUBLE), (3, 'cy', 2.0)",
+        )
+        .unwrap();
+    let written = harness.live_data_files(&namespace, "orders");
+
+    // Spark's vectorized reader has no decoder for the encoding Pivot writes
+    // strings in.
+    harness.spark_sql(
+        "ALTER TABLE nan_delete.orders
+         SET TBLPROPERTIES ('read.parquet.vectorization.enabled' = 'false');
+         DELETE FROM nan_delete.orders WHERE amount < 10;",
+    );
+
+    assert_eq!(*written[0].nan_value_counts(), HashMap::from([(3, 1)]));
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [2]
+    );
+}
+
+#[test]
+fn a_nan_among_low_values_in_a_file_spark_wrote_is_found() {
+    let Some(harness) = harness() else { return };
+    let _namespace = harness.namespace("spark_nan", "orders", orders_schema());
+    // Many small row groups, which a Top-N skips by their bounds.
+    harness.spark_sql(
+        "ALTER TABLE spark_nan.orders SET TBLPROPERTIES (
+             'write.parquet.row-group-size-bytes' = '1',
+             'write.parquet.row-group-check-min-record-count' = '2',
+             'write.parquet.row-group-check-max-record-count' = '2');
+         INSERT INTO spark_nan.orders
+         SELECT /*+ COALESCE(1) */ id, 'ann', if(id = 1999, double('nan'), double(-id))
+         FROM range(2000);",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let found = [
+        "SELECT id FROM spark_nan.orders WHERE amount > 100",
+        "SELECT id FROM spark_nan.orders ORDER BY amount DESC LIMIT 1",
+    ]
+    .map(|sql| int64_column(&harness.query(&catalog, &mut planner, sql), 0));
+
+    assert_eq!(found, [[Some(1_999)], [Some(1_999)]]);
+}
+
 #[test]
 fn floating_partition_values_prune_files_without_nans() {
     let Some(harness) = harness() else { return };

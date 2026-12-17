@@ -212,6 +212,7 @@ async fn a_files_bound_on_a_sort_column_of_any_type_reads_as_a_value_of_that_typ
             min_values: values.clone(),
             max_values: values.clone(),
             null_counts: HashMap::new(),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     };

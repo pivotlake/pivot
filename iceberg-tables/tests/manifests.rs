@@ -394,6 +394,7 @@ fn entry_holding(name: &str, column: &str, value: ArrayRef) -> AddedDataFile {
             min_values: HashMap::from([(column.to_string(), value.clone())]),
             max_values: HashMap::from([(column.to_string(), value)]),
             null_counts: HashMap::from([(column.to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }

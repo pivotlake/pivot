@@ -115,6 +115,7 @@ fn write_entry(
             min_values: bounds(),
             max_values: bounds(),
             null_counts: HashMap::from([("v".to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }

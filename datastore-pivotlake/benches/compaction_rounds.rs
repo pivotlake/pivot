@@ -368,6 +368,7 @@ impl TableFiles<'_> {
                 min_values,
                 max_values,
                 null_counts,
+                nan_counts: Default::default(),
             })),
             sorted_by: Arc::default(),
         }

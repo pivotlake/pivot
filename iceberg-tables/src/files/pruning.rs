@@ -320,6 +320,18 @@ pub(crate) trait ValueRange {
     fn may_match_comparison(&self, operator: PredicateOperator, constant: &Datum) -> bool;
 }
 
+/// May a row whose value is NaN match `<operator> constant`? A NaN orders
+/// above every other value, and the constant is never one here:
+/// [`constant_to_datum`] reads none.
+pub(crate) fn may_match_nan(operator: PredicateOperator) -> bool {
+    matches!(
+        operator,
+        PredicateOperator::NotEq
+            | PredicateOperator::GreaterThan
+            | PredicateOperator::GreaterThanOrEq
+    )
+}
+
 /// Whether a value between two bounds may satisfy `<operator> constant`.
 /// `compare_lower` and `compare_upper` order the bound of their side against
 /// the constant; `None` for a bound that is unknown or does not compare with
@@ -348,10 +360,14 @@ pub(crate) fn may_bounds_match_comparison(
 #[derive(Clone)]
 pub(crate) struct FieldRange {
     pub field_id: i32,
-    /// Every non-null value is at least this. `None` where unknown.
+    /// Every value that is neither NULL nor NaN is at least this. `None`
+    /// where unknown.
     pub lower: Option<Datum>,
-    /// Every non-null value is at most this. `None` where unknown.
+    /// Every value that is neither NULL nor NaN is at most this. `None`
+    /// where unknown.
     pub upper: Option<Datum>,
+    /// Whether a value may be a NaN.
+    pub may_hold_nan: bool,
     /// Whether every value is NULL.
     pub all_null: bool,
 }
@@ -364,6 +380,9 @@ impl ValueRange for FieldRange {
     fn may_match_comparison(&self, operator: PredicateOperator, constant: &Datum) -> bool {
         if self.all_null {
             return false;
+        }
+        if self.may_hold_nan && may_match_nan(operator) {
+            return true;
         }
         let compare = |bound: &Option<Datum>| bound.as_ref()?.partial_cmp(constant);
         may_bounds_match_comparison(operator, || compare(&self.lower), || compare(&self.upper))
@@ -632,6 +651,7 @@ impl PartitionPruner {
                     let value = literal_to_datum(value, &field.value_type);
                     values.push(FieldRange {
                         field_id: field.field_id,
+                        may_hold_nan: value.as_ref().is_some_and(Datum::is_nan),
                         lower: value.clone(),
                         upper: value,
                         all_null: false,
@@ -643,6 +663,7 @@ impl PartitionPruner {
                     field_id: field.field_id,
                     lower: None,
                     upper: None,
+                    may_hold_nan: false,
                     all_null: true,
                 }),
             }

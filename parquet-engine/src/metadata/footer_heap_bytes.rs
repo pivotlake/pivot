@@ -89,7 +89,7 @@ fn estimate_string_map_bytes(map: &std::collections::HashMap<String, String>) ->
 }
 
 /// What a file's statistics take: per leaf, the two arrays of bounds, the
-/// two lists of whether each bound is exact, and the two lists of counts.
+/// two lists of whether each bound is exact, and the three lists of counts.
 fn estimate_statistics_bytes(statistics: &FileStatistics) -> usize {
     measure_shared_allocation(size_of::<FileStatistics>())
         + measure_allocation(statistics.capacity() * size_of::<Option<FileLeafStatistics>>())
@@ -107,6 +107,7 @@ fn estimate_statistics_bytes(statistics: &FileStatistics) -> usize {
                     + measure_allocation(leaf.max_is_exact.capacity())
                     + measure_allocation(leaf.null_counts.capacity() * size_of::<Option<i64>>())
                     + measure_allocation(leaf.distinct_counts.capacity() * size_of::<Option<i64>>())
+                    + measure_allocation(leaf.nan_counts.capacity() * size_of::<Option<i64>>())
             })
             .sum::<usize>()
 }

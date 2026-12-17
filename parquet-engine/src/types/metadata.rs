@@ -41,6 +41,8 @@ pub(crate) struct FileLeafStatistics {
     pub(crate) max_is_exact: Vec<bool>,
     pub(crate) null_counts: Vec<Option<i64>>,
     pub(crate) distinct_counts: Vec<Option<i64>>,
+    /// How many values are NaN; empty for a leaf that is not floating-point.
+    pub(crate) nan_counts: Vec<Option<i64>>,
 }
 
 /// One row group's view of its file's statistics for a single leaf. Bounds come
@@ -55,6 +57,9 @@ pub struct ColumnStatistics<'a> {
     max_is_exact: bool,
     pub null_count: Option<i64>,
     pub distinct_count: Option<i64>,
+    /// How many of a floating-point leaf's values are NaN, which the bounds may
+    /// leave out. `None` where the writer did not count them.
+    pub nan_count: Option<i64>,
 }
 
 impl<'a> ColumnStatistics<'a> {
@@ -356,6 +361,11 @@ impl RowGroupMetadata {
             max_is_exact: leaf.max_is_exact[self.file_row_group_idx],
             null_count: leaf.null_counts[self.file_row_group_idx],
             distinct_count: leaf.distinct_counts[self.file_row_group_idx],
+            nan_count: leaf
+                .nan_counts
+                .get(self.file_row_group_idx)
+                .copied()
+                .flatten(),
         })
     }
 }
