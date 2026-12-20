@@ -189,21 +189,57 @@ fn an_adopted_file_records_no_sort_order() {
     assert_eq!(live[0].1, None);
 }
 
-#[test]
-fn a_file_compacted_from_an_adopted_file_records_the_unsorted_order() {
+fn adopt_with_sort_key(groups: &[&[i64]]) -> Database {
     let mut db = Database::new();
     let adopted = db.path().join("events");
     std::fs::create_dir_all(&adopted).unwrap();
-    write_int_parquet(&adopted.join("a.parquet"), &[3, 1, 2]);
+    let file = std::fs::File::create(adopted.join("a.parquet")).unwrap();
+    let schema = iceberg_support::int_batch(groups[0]).schema();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema, None).unwrap();
+    for group in groups {
+        writer.write(&iceberg_support::int_batch(group)).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
     db.execute(
         "CREATE TABLE events (value BIGINT) \
          SORTED BY (value) WITH (with_pre_existing_parquets = 'events')",
     );
-    db.execute("INSERT INTO events VALUES (5), (4)");
+    db.execute("INSERT INTO events VALUES (5), (2)");
+    db
+}
+
+#[test]
+fn compaction_verifies_adopted_files_and_records_the_merged_order() {
+    let mut db = adopt_with_sort_key(&[&[1, 3], &[3, 4]]);
 
     db.compact("events", true);
 
     let live = read_live_sort_order_ids(&db.table_path("events"));
-    assert_eq!(live.len(), 1, "{live:?}");
-    assert_eq!(live[0].1, Some(0));
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].1, Some(1));
+    assert_eq!(
+        read_values_in_file_order(&live[0].0),
+        [1, 2, 3, 3, 4, 5].map(Some)
+    );
+}
+
+#[test]
+fn compaction_rejects_unordered_adopted_rows_without_replacing_files() {
+    let mut db = adopt_with_sort_key(&[&[3, 1, 2]]);
+    let before = read_live_sort_order_ids(&db.table_path("events"));
+
+    let error = db.try_compact("events", true).unwrap_err();
+
+    assert!(error.contains("declared sort order"), "{error}");
+    assert_eq!(read_live_sort_order_ids(&db.table_path("events")), before);
+}
+
+#[test]
+fn compaction_rejects_a_decreasing_key_between_adopted_groups() {
+    let mut db = adopt_with_sort_key(&[&[1, 4], &[3, 5]]);
+
+    let error = db.try_compact("events", true).unwrap_err();
+
+    assert!(error.contains("declared sort order"), "{error}");
 }

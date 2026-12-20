@@ -263,7 +263,6 @@ mod tests {
                     row_group_count: 1,
                     partition: None,
                     sorted_by: Arc::default(),
-                    max_file_size: None,
                 }),
             }),
             column_index: 0,

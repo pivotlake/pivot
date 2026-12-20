@@ -6,17 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Error;
-use crate::file_entry::{FileEntry, PartitionValues};
+use crate::file_entry::FileEntry;
 use crate::group_commit::CommitLock;
 use crate::table_format::{
     CommitOutcome, DeleteOutcome, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
     RemovedFile, Table,
 };
-use arrow_array::RecordBatch;
 use catalog::datastore::DatastoreTableMetadata;
-use dispatch::{DataFlowDispatcher, Projection};
+use dispatch::DataFlowDispatcher;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use object_storage::{FileRef, ObjectPath, ObjectStore};
+use parquet_engine::writing::compactions::{CompactionSize, InputOrder, compact_to_object_store};
 use parquet_engine::writing::upload::UploadedFiles;
 use parquet_engine::{ParquetTable, RowGroupMetadata, ScanSelection};
 use planner::catalog::{Column, SchemaQualifiedTableName};
@@ -458,19 +458,9 @@ impl CatalogTable {
         self.storage.store.clone()
     }
 
-    /// Re-encode `inputs`' rows into fresh target-sized files and return them,
-    /// uploaded but not yet part of the table: the read half of a compaction,
-    /// which a round's merge then swaps in for the inputs. The merged files
-    /// are written over the
-    /// shared io_uring ring by the same upload operators an INSERT uses, and
-    /// their row groups come straight from the writer's own footer metadata, so
-    /// no footer is re-read.
-    ///
-    /// Nothing here touches the metadata, so it runs off any read copy that
-    /// holds the inputs, and a merge of a large batch never stalls another
-    /// writer's commit. An input the copy no longer lists is a commit conflict:
-    /// another writer swapped it out first.
-    /// `inputs` are files of `partition`: the caller batches them so.
+    /// Compact one partition's inputs before the metadata commit. Each output
+    /// inherits that partition, including keys computed by Iceberg transforms.
+    /// The writer returns row groups from the footer it just encoded.
     pub(crate) fn merge_files(
         &self,
         partition: &PartitionHandle,
@@ -490,154 +480,51 @@ impl CatalogTable {
             .flatten()
             .collect();
         let parquet = Arc::new(ParquetTable::new(row_groups));
-        let columns = parquet.schema().fields().len();
-        let scan = parquet_engine::table_input(
-            &self.dispatcher,
-            &parquet,
-            Projection::all(columns),
-            false,
-        );
         // The selector guarantees that all inputs share one partition, whose
         // tuple the table records for each of them.
         let input_partition = input_entries
             .first()
             .and_then(|first| first.partition.clone());
-        let partition_keys = self.table.plan_partition_keys()?;
-        // The keys the rows carry as columns are read off each output's
-        // rows; the inputs' tuple keys every decoded batch by them without
-        // repartitioning it.
-        let column_keys: Arc<[String]> = partition_keys.list_column_keys().into();
-        let row_partition = input_partition.clone().filter(|_| !column_keys.is_empty());
-        // A key computed from a row (a transform of a column) is in no row.
-        // The outputs hold the inputs' rows and no other, so they sit in the
-        // inputs' partition: its value of each such key is theirs.
-        let derived_partition_values = partition_keys
-            .list_derived_keys()
-            .into_iter()
-            .map(|key| {
-                let value = input_partition
-                    .as_ref()
-                    .and_then(|tuple| tuple.get(&key))
-                    .cloned()
-                    .ok_or_else(|| Error::PartitionValueMissing {
-                        location: self.storage.location.as_str().to_string(),
-                        field: key.clone(),
-                    })?;
-                Ok::<_, Error>((key, value))
-            })
-            .collect::<crate::Result<PartitionValues>>()?;
-        // The merge keeps each input's rows in the order the input had them,
-        // so its outputs are in the table's sort order only when every input
-        // is recorded as written in it: a file adopted as it lay is not.
+        // Delta and adopted files may lack sort metadata. In that case the
+        // merge verifies the declared order before we publish the result.
         let sort_by = self.sort_by();
-        let inputs_are_sorted = !sort_by.is_empty()
-            && input_entries
-                .iter()
-                .all(|input| input.sorted_by.as_ref() == sort_by);
-        // A format that resolves columns by field id gets its outputs stamped
-        // with the declared schema: the inputs are reassembled to the declared
-        // shape (an adopted file may carry no field ids, and a variant column
-        // is re-shredded for the file it lands in) and encoded under it.
-        // Otherwise the outputs keep the inputs' own schema.
-        let (scan, output_schema) = match self.table.field_ids() {
-            None => (scan, parquet.schema().clone()),
-            Some(field_ids) => {
-                let schema = iceberg_tables::io::sink::write_schema(
-                    self.table.columns(),
-                    &self.schema_nullability(),
-                    Some(&field_ids),
-                );
-                let projected = parquet_engine::writing::unshred_batches_spec(scan).project({
-                    let schema = schema.clone();
-                    move || {
-                        let schema = schema.clone();
-                        move |batch: RecordBatch| {
-                            Ok(RecordBatch::try_new(
-                                schema.clone(),
-                                batch.columns().to_vec(),
-                            )?)
-                        }
-                    }
-                });
-                (projected, schema)
-            }
+        let order = if input_entries
+            .iter()
+            .all(|entry| entry.sorted_by.as_ref() == sort_by)
+        {
+            InputOrder::Sorted(sort_by)
+        } else {
+            InputOrder::Unverified(sort_by)
         };
-        let max_output_file_size = usize::try_from(max_output_file_size).unwrap_or(usize::MAX);
-        // Merged files sit flat in the table's directory.
-        let uploaded_files = UploadedFiles::new();
-        let encoded = parquet_engine::writing::encode_compaction_batches_spec(
-            scan,
-            output_schema,
-            row_partition,
-            column_keys,
-            Arc::from(sort_by),
-            inputs_are_sorted,
-            crate::compact::ROW_GROUP_ROWS,
-            max_output_file_size,
-        );
-        let spec = parquet_engine::writing::upload::upload_files_spec(
-            uploaded_files.clone(),
+        let columns = match self.field_ids() {
+            Some(ids) => parquet_engine::TableColumns::by_field_id(self.columns(), ids),
+            None => parquet_engine::TableColumns::by_name(self.columns()),
+        };
+        let files = compact_to_object_store(
+            &self.dispatcher,
+            &parquet,
+            order,
             self.store(),
-            self.storage.location.clone(),
-            self.columns().into(),
-            None,
-            encoded,
-        );
-        // Drive encode → upload to completion; the emitted row-count batch is
-        // ignored, and the uploaded files arrive on `uploaded_files`.
-        let outcome = spec.collect().map(|_| ()).map_err(crate::Error::Merge);
-
-        // The files were written into the table's directory, so the path
-        // each is reported by is the one the table names it by.
-        let added: Vec<TableFile> = uploaded_files
-            .take()
+            &self.storage.location,
+            &columns,
+            CompactionSize {
+                row_group_rows: parquet_engine::writing::ROW_GROUP_ROWS,
+                target_file_bytes: usize::try_from(max_output_file_size).unwrap_or(usize::MAX),
+            },
+        )?;
+        let sorted_by = Arc::<[String]>::from(sort_by);
+        Ok(files
             .into_iter()
-            .map(|uploaded| {
-                let parquet_engine::writing::upload::UploadedFile {
-                    file,
-                    partition,
-                    row_groups,
-                    sorted_by,
-                    ..
-                } = uploaded;
-                let stats = Some(std::sync::Arc::new(parquet_engine::aggregate_file_stats(
-                    &row_groups,
-                )));
-                // What the writer read off the rows, with the keys no row
-                // carries.
-                let partition = if derived_partition_values.is_empty() {
-                    partition
-                } else {
-                    let mut tuple = partition.unwrap_or_default();
-                    tuple.extend(derived_partition_values.clone());
-                    Some(tuple)
-                };
+            .map(|output| {
                 let entry = FileEntry {
-                    file,
-                    partition,
-                    stats,
-                    sorted_by,
+                    file: output.file,
+                    partition: input_partition.clone(),
+                    stats: None,
+                    sorted_by: sorted_by.clone(),
                 };
-                TableFile::new(entry, row_groups)
+                TableFile::new(entry, output.row_groups)
             })
-            .collect();
-
-        // A merge that failed part way has uploaded some of its outputs. They
-        // will never be committed, so delete them rather than leave orphans.
-        if let Err(error) = outcome {
-            for file in &added {
-                if let Err(cleanup_error) = self.delete_data_file(&file.entry.file.path) {
-                    tracing::warn!(
-                        merge_error = %error,
-                        cleanup_error = %cleanup_error,
-                        file = %file.entry.file.path,
-                        "compaction: deleting an output of a merge that will not commit failed (orphan left)"
-                    );
-                }
-            }
-            return Err(error);
-        }
-        Ok(added)
+            .collect())
     }
 
     /// Whether each column (in [`columns`](Self::columns) order) may be

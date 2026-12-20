@@ -712,19 +712,26 @@ fn compaction_merges_registered_files_and_swaps_datastore() {
     dispatch.exit();
 }
 
-/// Small-file compaction uses the same output target as layout work. A
-/// merge of three files whose encoded row groups need two target-sized
-/// files is split rather than becoming one oversized replacement.
+/// Five small inputs leave more than half a file after the first full group.
 #[test]
 fn small_file_compaction_splits_outputs_at_target() {
-    const ROWS_PER_INPUT: usize = 64_000;
+    const ROWS_PER_INPUT: usize = 40_000;
+    const INPUT_COUNT: usize = 5;
     let dispatch = Dispatch::spin_up(2, 8 * RING_BUFFERS, None);
     let db = tempfile::tempdir().unwrap();
     let adopted = db.path().join("events");
     std::fs::create_dir_all(&adopted).unwrap();
-    write_wide_parquet_file(&adopted, "a.parquet", ROWS_PER_INPUT, 11);
-    write_wide_parquet_file(&adopted, "b.parquet", ROWS_PER_INPUT, 29);
-    write_wide_parquet_file(&adopted, "c.parquet", ROWS_PER_INPUT, 47);
+    // The payload generator XORs the seed with the row number. Keep file
+    // bits above row bits so different files cannot repeat the same values.
+    let seed_stride = ROWS_PER_INPUT.next_power_of_two() as u64;
+    for index in 0..INPUT_COUNT {
+        write_wide_parquet_file(
+            &adopted,
+            &format!("{index}.parquet"),
+            ROWS_PER_INPUT,
+            index as u64 * seed_stride,
+        );
+    }
 
     let datastore = PivotlakeDatastore::open_with_format(
         db.path().to_str().unwrap(),
@@ -765,7 +772,7 @@ fn small_file_compaction_splits_outputs_at_target() {
         .iter()
         .map(|group| group.num_rows)
         .sum();
-    assert_eq!(row_count, (3 * ROWS_PER_INPUT) as i64);
+    assert_eq!(row_count, (INPUT_COUNT * ROWS_PER_INPUT) as i64);
     dispatch.exit();
 }
 
@@ -819,13 +826,9 @@ fn layout_optimization_merges_the_highest_overlap_large_pair() {
     dispatch.exit();
 }
 
-/// Two 80%-full files are layout work, not small-file work. Their globally
-/// sorted rewrite is too large for one target file, so it becomes two
-/// balanced, disjoint ranges which neither strategy selects again.
+/// The compressed output exceeds the target by less than half a file.
 #[test]
-fn overlapping_eighty_percent_files_become_two_stable_range_files() {
-    // Exactly four normal compaction row groups across the two inputs, so
-    // the encoded result has a natural balanced boundary for two files.
+fn overlapping_eighty_percent_files_fold_a_small_tail_into_one_stable_file() {
     const ROWS_PER_INPUT: usize = 256_000;
     let dispatch = Dispatch::spin_up(2, 8 * RING_BUFFERS, None);
     let db = tempfile::tempdir().unwrap();
@@ -857,57 +860,15 @@ fn overlapping_eighty_percent_files_become_two_stable_range_files() {
         );
     }
 
-    // Verify that an effectively unbounded encoding, not merely the sum of the
-    // input sizes, requires two files under this target.
-    let partition = find_only_partition(&table);
-    let unbounded = table.merge_files(&partition, &inputs, u64::MAX).unwrap();
-    assert_eq!(unbounded.len(), 1);
-    let unbounded_size = unbounded[0].file_ref().size;
-    for file in unbounded {
-        table.delete_data_file(&file.file_ref().path).unwrap();
-    }
-    assert!(unbounded_size > target);
-    assert!(unbounded_size <= target * 2);
-
     let before_version = table.version();
     run_one_sweep_with_pair_layout(target, datastore.clone());
 
     let compacted = datastore.table_handle(&name).unwrap();
     assert_eq!(compacted.version(), before_version + 1);
     let outputs = compacted.file_refs().unwrap();
-    assert_eq!(
-        outputs.len(),
-        2,
-        "target={target}, unbounded={unbounded_size}, outputs={outputs:?}"
-    );
-    assert!(outputs.iter().all(|file| file.size <= target));
-    assert!(outputs.iter().all(|file| !is_small_file(file.size, target)));
-    assert!(
-        outputs
-            .iter()
-            .all(|file| file.path.name().starts_with("pivot-"))
-    );
-
-    let mut ranges: Vec<(i64, i64)> = compacted
-        .live_entries()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            let stats = entry.stats.as_ref().unwrap();
-            let scalar = |values: &std::collections::HashMap<String, ArrayRef>| {
-                values["Timestamp"]
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0)
-            };
-            (scalar(&stats.min_values), scalar(&stats.max_values))
-        })
-        .collect();
-    ranges.sort_unstable();
-    assert_eq!(ranges.first().unwrap().0, 1);
-    assert_eq!(ranges.last().unwrap().1, ROWS_PER_INPUT as i64);
-    assert!(ranges[0].1 < ranges[1].0, "ranges are disjoint: {ranges:?}");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].size > target);
+    assert!(is_small_file(outputs[0].size - target, target));
 
     let row_count: i64 = compacted
         .select_scan(&[])
@@ -940,7 +901,7 @@ fn overlapping_eighty_percent_files_become_two_stable_range_files() {
             .iter()
             .filter(|action| action.get("add").is_some())
             .count(),
-        2
+        1
     );
 
     let stable_version = compacted.version();
@@ -978,7 +939,7 @@ fn overlapping_eighty_percent_files_become_two_stable_range_files() {
 
 /// Three mutually overlapping 80%-full files are exactly the configured
 /// clique, so a single merge and one commit rewrite all of them together
-/// into sorted, range-disjoint files that no later pass selects again.
+/// into sorted files that touch at just one key and remain stable.
 #[test]
 fn layout_optimization_merges_a_group_of_three_in_one_pass() {
     const ROWS_PER_INPUT: usize = 256_000;
@@ -1020,7 +981,11 @@ fn layout_optimization_merges_a_group_of_three_in_one_pass() {
     );
     let outputs = compacted.file_refs().unwrap();
     assert_eq!(outputs.len(), 2, "target={target}, outputs={outputs:?}");
-    assert!(outputs.iter().all(|file| file.size <= target));
+    // The first file ends at the first row-group boundary after the target.
+    let mut sizes = outputs.iter().map(|file| file.size).collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert!(sizes[0] < target);
+    assert!(sizes[1] >= target && sizes[1] < target + target / 2);
     assert!(outputs.iter().all(|file| !is_small_file(file.size, target)));
     let mut ranges: Vec<(i64, i64)> = compacted
         .live_entries()
@@ -1039,11 +1004,10 @@ fn layout_optimization_merges_a_group_of_three_in_one_pass() {
         })
         .collect();
     ranges.sort_unstable();
-    assert_eq!(ranges.first().unwrap().0, 1);
-    assert_eq!(ranges.last().unwrap().1, ROWS_PER_INPUT as i64);
-    for window in ranges.windows(2) {
-        assert!(window[0].1 < window[1].0, "ranges are disjoint: {ranges:?}");
-    }
+    // Each timestamp occurs three times. The fourth group ends partway
+    // through the three copies of the boundary timestamp.
+    let boundary = (4 * parquet_engine::writing::ROW_GROUP_ROWS).div_ceil(3) as i64;
+    assert_eq!(ranges, [(1, boundary), (boundary, ROWS_PER_INPUT as i64)]);
     let row_count: i64 = compacted
         .select_scan(&[])
         .unwrap()

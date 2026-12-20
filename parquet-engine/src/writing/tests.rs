@@ -1,13 +1,5 @@
-//! End-to-end tests for writing JSON as a shredded variant column: drive the
-//! whole write pipeline ([`encode_record_batches`]) and read the finished files
-//! back with arrow-rs's strict reader — the oracle for "another engine can
-//! read this".
-//!
-//! The two batch shapes that write variants both come through here: unshredded
-//! documents ([`JsonItem`]), and batches read back out of files that each
-//! shredded differently ([`ShreddedItem`], as compaction feeds the pipeline).
-//! The pipeline is the same either way, which is the point of normalizing on the
-//! way in.
+//! Round-trip INSERT output with an independent Parquet reader. Inputs can
+//! contain plain documents or batches shredded on different paths.
 
 use std::sync::Arc;
 
@@ -33,10 +25,7 @@ use planner::types::Type;
 
 use crate::types::page_locations::FilePageLocations;
 
-use super::{
-    AssembledFile, Partitioning, encode_compaction_batches_spec, encode_record_batches_spec,
-    unshred_batches_spec,
-};
+use super::{AssembledFile, Partitioning, encode_record_batches_spec, unshred_batches_spec};
 use crate::{ParquetTable, PushedPredicate};
 
 /// A 64 MiB file-cache ring, as the other in-crate write tests use.
@@ -60,8 +49,7 @@ impl IntoBatch for JsonItem {
     }
 }
 
-/// Documents already shredded on `paths` — what compaction reads back out of a
-/// file that made its own shredding choice.
+/// Documents already shredded on `paths`.
 struct ShreddedItem {
     rows: Vec<String>,
     paths: Vec<&'static str>,
@@ -451,9 +439,7 @@ fn a_column_with_nothing_worth_shredding_stays_unshredded() {
     );
 }
 
-/// The re-shredding compaction depends on: batches that arrive already shredded
-/// — each on a different path, as separate files would be — merge into one file
-/// that shreds to what its own rows favour, not to what any input file chose.
+/// INSERT chooses one shredding layout across differently shredded batches.
 #[test]
 fn already_shredded_input_re_shreds_to_the_merged_rows() {
     let files = write(
@@ -863,49 +849,6 @@ fn a_sort_key_orders_a_files_rows() {
     for (row, key) in read_keys.iter().enumerate() {
         assert_eq!(read_names.value(row), format!("row {key}"));
     }
-}
-
-/// Compaction receives runs that are already sorted within their source files.
-/// It must merge overlapping runs globally, but must not need the INSERT stage
-/// that sorts each incoming batch first.
-#[test]
-fn compaction_merges_presorted_source_runs_into_one_sorted_file() {
-    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
-    let batches = [vec![1, 3, 5, 7], vec![2, 4, 6, 8]]
-        .into_iter()
-        .map(|keys| {
-            ColumnsItem(vec![("key", Arc::new(Int64Array::from(keys)) as ArrayRef)])
-                .into_batch()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let schema = batches[0].schema();
-    let input = values_input(dispatch.dispatcher(), batches).record_batches();
-
-    let files: Vec<Vec<u8>> = encode_compaction_batches_spec(
-        input,
-        schema,
-        None,
-        Arc::from([]),
-        Arc::from(["key".to_string()]),
-        true,
-        3,
-        usize::MAX,
-    )
-    .map_each(|file: AssembledFile| Ok(file.bytes.runs().flatten().copied().collect::<Vec<u8>>()))
-    .collect()
-    .unwrap();
-    dispatch.exit();
-
-    assert_eq!(files.len(), 1);
-    let batch = read_back(&files[0]);
-    let keys = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .values();
-    assert_eq!(keys, &[1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 /// A small in-memory target produces several internally ordered files without

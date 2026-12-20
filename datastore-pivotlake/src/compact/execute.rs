@@ -232,8 +232,8 @@ impl MergeKind {
 /// unknown may have succeeded, so its outputs stay.
 ///
 /// `selection.target_bytes` is a compressed row-group body target for the
-/// outputs. Parquet headers and footers are excluded, and an individually
-/// oversized row group is emitted alone.
+/// outputs. The multipart writer closes a file after the group that
+/// reaches the target, folding a tail below half the target into that file.
 async fn write_and_commit_merges(
     datastore: Arc<PivotlakeDatastore>,
     id: Uuid,

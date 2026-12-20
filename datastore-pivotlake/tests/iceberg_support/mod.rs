@@ -320,6 +320,11 @@ impl Database {
     /// number of passes the round took. A round still running after
     /// [`COMPACTION_DEADLINE`] fails the test instead of hanging it.
     pub fn compact(&mut self, name: &str, final_sweep: bool) -> u64 {
+        self.try_compact(name, final_sweep)
+            .unwrap_or_else(|error| panic!("compacting `{name}` failed: {error}"))
+    }
+
+    pub fn try_compact(&mut self, name: &str, final_sweep: bool) -> Result<u64, String> {
         let transaction = self.catalog.begin_transaction();
         let table = SchemaQualifiedTableName::in_default_schema(name);
         let round = transaction.compact(DEFAULT_DATASTORE_NAME, &table, final_sweep);
@@ -328,7 +333,7 @@ impl Database {
             .unwrap_or_else(|_| {
                 panic!("compacting `{name}` did not settle within {COMPACTION_DEADLINE:?}")
             })
-            .unwrap_or_else(|error| panic!("compacting `{name}` failed: {error}"))
+            .map_err(|error| error.to_string())
     }
 
     /// Run `sql` until its result satisfies `is_seen`, or panic after

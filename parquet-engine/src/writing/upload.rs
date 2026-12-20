@@ -1,10 +1,5 @@
-//! The Parquet upload sink: the worker-side dataflow tail that writes
-//! assembled files into an object store, reports each one for its owner to
-//! commit, and emits the written row count.
-//!
-//! The sink knows nothing about what records the files afterwards: an
-//! INSERT's transaction and a compaction both drain what it uploaded and
-//! commit it through their own table format.
+//! INSERT writes assembled files to the object store and reports them to the
+//! transaction that commits the table changes.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -27,20 +22,14 @@ use planner::catalog::Column;
 use super::AssembledFile;
 use crate::RowGroupMetadata;
 
-/// Upload assembled Parquet files over the ring and push every completion onto
-/// `uploaded_files`. INSERT and compaction prepare files through different front
-/// halves of the write pipeline and share this storage-facing tail. Files are
-/// written into `directory` of `store`, and each is reported by its path
-/// relative to that directory, with the store and the directory themselves.
-/// `on_start` runs once, when the dataflow is built and before any file can
-/// land: an INSERT stages the pending insert its transaction commits there;
-/// compaction, which commits its files itself, has nothing to run.
+/// Run `on_start` once before the first upload, then report each completed
+/// file to `uploaded_files` with its path relative to `directory`.
 pub fn upload_files_spec<OF>(
     uploaded_files: UploadedFiles,
     store: Arc<dyn ObjectStore>,
     directory: ObjectPath,
     declared_columns: Arc<[Column]>,
-    on_start: Option<Box<dyn FnOnce() + Send>>,
+    on_start: Box<dyn FnOnce() + Send>,
     encoded: OperatorSpec<AssembledFile, OF>,
 ) -> RecordBatchOperatorSpec
 where
@@ -56,7 +45,7 @@ where
     // Every file the write uploads names the one directory through this.
     let directory = Arc::new(directory);
     // One factory per worker, but only the first runs `on_start`.
-    let mut on_start = on_start;
+    let mut on_start = Some(on_start);
     let uploads = encoded.chain(
         stealable::<AssembledFile>(topology).into_iter().collect(),
         (0..workers)
@@ -75,7 +64,7 @@ where
 }
 
 /// One finished upload waiting to be committed, drained from `uploaded_files` by
-/// whoever owns it (a statement's transaction, or compaction): the file's
+/// the transaction: the file's
 /// path relative to the directory it was written into, with its size, the
 /// partition values its rows share (`None` for an unpartitioned write), and
 /// the row groups its footer records, and the columns its rows are in order
@@ -216,7 +205,7 @@ pub(super) struct Upload {
     /// footer when its row groups are built (see [`UploadFactory`]).
     declared_columns: Arc<[Column]>,
     /// The shared queue of finished uploads: each is pushed there for its
-    /// owner (a statement's transaction, or compaction) to drain and commit.
+    /// transaction to drain and commit.
     uploaded_files: UploadedFiles,
     /// Where the files are written, the store and the directory in it,
     /// which each finished upload is stamped with.

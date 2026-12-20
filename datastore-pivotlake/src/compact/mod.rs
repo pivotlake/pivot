@@ -6,10 +6,10 @@
 //! below half the configured target are merged as *small files*, files at
 //! least half full are candidates for *layout optimization*. Both rewrite
 //! their inputs into target-sized outputs and swap them into the table in a
-//! single commit. A row group larger than the target stays one oversized
-//! file, since row groups are the smallest independently encoded unit. Each
-//! pass works on one partition, trying its small files first, then its
-//! layout.
+//! single commit. The writer cuts after the first whole row group that
+//! reaches the compressed byte target. A tail below half the target stays
+//! in the last file. Each pass works on one partition, trying its small
+//! files first, then its layout.
 //!
 //! # The files the rounds select from
 //!
@@ -61,10 +61,8 @@
 //! to one another among the partition's small files. Every run of at least
 //! two is weighed whose bytes stay within the most the inputs of one merge
 //! may hold, five times the file target by default: a merge writes as many
-//! files as its rows fill. A
-//! run has at most [`MAX_SMALL_FILES_PER_MERGE`] files, since a merge holds
-//! the rows of all its inputs in memory, or up to a hundred while they hold
-//! no more than 64 MiB between them.
+//! files as its rows fill. A run has at most [`MAX_SMALL_FILES_PER_MERGE`]
+//! files, or up to a hundred when they total at most 64 MiB.
 //!
 //! A run may merge when it has the configured number of files and is
 //! balanced: its bytes are enough times those of its largest file, each
@@ -177,12 +175,10 @@
 //! durable removal from the table. The objects stay in place until whatever
 //! vacuums the table's storage ages them out.
 //!
-//! Merging is **one dataflow** on the dispatch worker pool: the scan stages
-//! decode the inputs' row groups, the encode stages repack them into full-size
-//! row groups, and the upload stage writes each merged file over the shared
-//! io_uring ring, the same operators an INSERT uses. The compacter's own task
-//! only drives that dataflow (from a blocking thread) and, once the uploads
-//! land, commits the swap.
+//! Iceberg and Delta both use [`parquet_engine::writing::compactions::compact_to_object_store`].
+//! Dispatch workers merge the keys, gather each column in that order and
+//! write consecutive parts as they become available. The table format
+//! commits the replacement only after every output file is complete.
 //!
 //! Crash safety comes from the table's metadata, not from ordering tricks: a
 //! file is part of the table iff the current version lists it. The merged
@@ -257,9 +253,6 @@ mod small_files;
 pub(crate) mod sort_key;
 
 use execute::{MergeBatch, MergeKind, MergeOutcome, compact_batch};
-
-/// Rows per row group in a merged file.
-pub const ROW_GROUP_ROWS: usize = 128 * 1024;
 
 /// Default compacted-file size target. Files smaller than half this size enter
 /// small-file compaction; files at least half this size are full enough to

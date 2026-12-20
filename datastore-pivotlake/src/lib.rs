@@ -144,10 +144,6 @@ pub enum Error {
     )]
     AdoptingIntoPartitionTransform { term: String },
     #[error(
-        "table at `{location}` cannot merge files whose partition records no value for the partition field `{field}`"
-    )]
-    PartitionValueMissing { location: String, field: String },
-    #[error(
         "DELETE is supported in tables of the `iceberg` format; table at `{location}` is a Delta table"
     )]
     DeleteFromDeltaTable { location: String },
@@ -189,8 +185,6 @@ pub enum Error {
     },
     #[error("loading table footers: {0}")]
     Load(#[from] DataFlowError),
-    #[error("running a compaction merge: {0}")]
-    Merge(#[source] DataFlowError),
     #[error(transparent)]
     GroupCommit(Arc<Error>),
     #[error("the group writer panicked and the commit outcome is unknown")]
@@ -199,6 +193,8 @@ pub enum Error {
         "the partition layout of the table at `{location}` changed during the write. Retry the statement"
     )]
     PartitionLayoutChanged { location: String },
+    #[error("writing a compaction: {0}")]
+    MultipartCompaction(#[from] parquet_engine::writing::compactions::MultipartError),
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]
     CommitConflict { location: String, file: String },
     #[error(

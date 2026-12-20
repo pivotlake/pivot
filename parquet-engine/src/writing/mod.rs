@@ -1,4 +1,4 @@
-//! Streaming Parquet file construction for INSERT and compaction.
+//! Parquet writing. See [`compactions`] for the column-at-a-time compaction pipeline.
 //!
 //! INSERT prepares files as follows:
 //!
@@ -9,15 +9,6 @@
 //!    groups them by source node. Every worker collects the runs it sorted
 //!    into pending runs all workers share, and the byte target applies to the
 //!    retained Arrow data each partition has pending.
-//!
-//! Compaction replaces those two stages: its selected files already share one
-//! known partition, and every decoded batch retains its source file's row
-//! order. It wraps each batch as a run without partitioning, sorting, or copying,
-//! then collects all selected runs into one file without a memory-size cutoff.
-//! Its outputs are therefore in sort order exactly when every source file
-//! was, which only its caller knows.
-//!
-//! Both paths share the remainder:
 //!
 //! 3. The local planner in [`file_merge`] reads the sort keys of one node's runs
 //!    and divides their k-way merge into independent output slices. It does not
@@ -61,7 +52,6 @@ mod file_collector;
 mod file_merge;
 mod leaves;
 mod partition_sorter;
-mod presorted_run;
 mod row_group_planner;
 mod schema;
 mod shredder;
@@ -81,11 +71,10 @@ use arrow_schema::SchemaRef;
 use dispatch::memory::SlabAllocator;
 use dispatch::{
     DefaultUnaryFactory, OperatorFactory, OperatorSpec, OrderBy, RecordBatchOperatorSpec,
-    node_work_queue, return_to_worker_mpsc, shared_work_queue, stealable, to_single_worker_mpsc,
+    node_work_queue, return_to_worker_mpsc, shared_work_queue, stealable,
 };
 
 use partition_sorter::{PartitionSorterFactory, SortedPartitionRun};
-use presorted_run::PresortedRun;
 use types::{
     ColumnChunkJob, EncodedLeafChunk, FileOrderInput, GlobalMergeJob, LeafChunkJob, LocalMergeJob,
     LocalMergeResult, ReadyFile,
@@ -175,7 +164,6 @@ pub fn encode_record_batches_spec(
                 sort_column_names,
                 target_rows_per_group,
                 target_in_memory_bytes_per_file,
-                None,
                 topology,
             ),
         );
@@ -184,65 +172,6 @@ pub fn encode_record_batches_spec(
 
 /// Target number of rows in each output row group during compaction.
 pub const ROW_GROUP_ROWS: usize = 128 * 1024;
-
-/// Appends Parquet construction to a compaction scan. Every input batch already
-/// belongs to the selected partition and is ordered as it was in its source
-/// file, so the INSERT-only partition/sort/copy stage is skipped. All batches
-/// form one ordered output stream, split at target-sized row-group boundaries;
-/// sorted tables still use the downstream k-way merge to combine
-/// overlapping source-file runs.
-///
-/// The merge orders nothing a source file left unordered. `sources_are_sorted`
-/// says whether every source file's rows are in the order of
-/// `sort_column_names`, ascending with NULLs first: the outputs are reported
-/// sorted by those columns only then.
-#[allow(clippy::too_many_arguments)] // one call per compaction merge; each piece is needed
-pub fn encode_compaction_batches_spec(
-    spec: RecordBatchOperatorSpec,
-    schema: SchemaRef,
-    partition: Option<crate::PartitionValues>,
-    partition_column_names: Arc<[String]>,
-    sort_column_names: Arc<[String]>,
-    sources_are_sorted: bool,
-    target_rows_per_group: usize,
-    max_file_size: usize,
-) -> OperatorSpec<AssembledFile, impl OperatorFactory<AssembledFile> + 'static> {
-    let spec = unshred_batches_spec(spec);
-    let order_by = sort_order(&schema, &sort_column_names);
-    let sorted_by = if sources_are_sorted {
-        sort_column_names
-    } else {
-        Arc::default()
-    };
-    let (dispatcher, heads) = spec.into_parts();
-    let worker_count = heads.len();
-    let file_collector_worker = dispatcher.next_worker();
-    let input_batches = OperatorSpec::new(dispatcher, heads.into_iter().collect::<Vec<_>>());
-    let topology = input_batches.dispatcher().topology();
-    let presorted_runs =
-        PresortedRun::create_for_workers(partition.as_ref(), &partition_column_names, topology);
-    let files = input_batches
-        .chain(
-            stealable::<RecordBatch>(topology).into_iter().collect(),
-            presorted_runs,
-        )
-        .chain(
-            to_single_worker_mpsc::<SortedPartitionRun>(worker_count, file_collector_worker)
-                .into_iter()
-                .collect(),
-            file_collector::factories(
-                partition_column_names,
-                0,
-                order_by.into(),
-                sorted_by,
-                target_rows_per_group,
-                usize::MAX,
-                Some(max_file_size),
-                topology,
-            ),
-        );
-    encode_files_spec(files)
-}
 
 pub fn unshred_batches_spec(spec: RecordBatchOperatorSpec) -> RecordBatchOperatorSpec {
     spec.project(|| {
@@ -270,7 +199,7 @@ fn sort_order(schema: &SchemaRef, sort_column_names: &[String]) -> Vec<OrderBy> 
         .collect()
 }
 
-/// Shared half of INSERT and compaction: merge the already-sorted runs for each
+/// Merge the sorted INSERT runs for each
 /// output file, divide the result into row groups, encode its columns, and
 /// assemble the Parquet bytes.
 fn encode_files_spec<OF>(
