@@ -12,7 +12,9 @@ use thiserror::Error;
 
 static ID: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
 
-fn next_dataflow_id() -> usize {
+/// Allocate the id of a dataflow about to be launched. Ids grow with launch
+/// order, so of two dataflows the one launched first holds the smaller id.
+pub(crate) fn allocate_dataflow_id() -> Identifier {
     ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -220,6 +222,9 @@ impl OperatorGraphBuilder {
 /// one per worker. The worker calls [`build`](DataFlowBuilder::build) to produce a `DataFlow`,
 /// which triggers the recursive factory build chain on the worker thread.
 pub struct DataFlowBuilder {
+    /// The id of the dataflow this builds, the same on every worker it is
+    /// launched on (see [`allocate_dataflow_id`]).
+    dataflow_id: Identifier,
     /// A flag shared across all workers (and the DataFlowHandle) on whether to cancel this query
     cancelled: Arc<AtomicBool>,
     /// A sender for errors that may occur during running
@@ -233,6 +238,9 @@ pub struct DataFlowBuilder {
     /// launching dispatcher was marked (see [`with_profiling`](Self::with_profiling)).
     #[cfg(feature = "perf")]
     profiled: bool,
+    /// Whether the dataflow reads from a client outside the pool (see
+    /// [`DataFlowDispatcher::for_client_fed_dataflow`](crate::DataFlowDispatcher::for_client_fed_dataflow)).
+    is_fed_by_client: bool,
     /// The live stats of this dataflow, which every worker's builder of it
     /// is given a clone of. `None` when the query did not subscribe.
     live_stats: Option<DataFlowLiveStats>,
@@ -241,7 +249,8 @@ pub struct DataFlowBuilder {
 }
 
 impl DataFlowBuilder {
-    pub fn new(
+    pub(crate) fn new(
+        dataflow_id: Identifier,
         build: Box<dyn FnOnce(&mut BuildContext) -> OperatorGraphBuilder + Send>,
         cancelled: Arc<AtomicBool>,
         err_tx: mpsc::Sender<crate::data_flow::Error>,
@@ -249,15 +258,40 @@ impl DataFlowBuilder {
         collect_stats: bool,
     ) -> Self {
         Self {
+            dataflow_id,
             cancelled,
             err_tx,
             stats_tx,
             collect_stats,
             #[cfg(feature = "perf")]
             profiled: false,
+            is_fed_by_client: false,
             live_stats: None,
             build,
         }
+    }
+
+    /// The id of the dataflow this builds.
+    pub(crate) fn id(&self) -> Identifier {
+        self.dataflow_id
+    }
+
+    /// Mark whether the dataflow this builds reads from a client outside
+    /// the pool.
+    pub(crate) fn with_client_feeding(mut self, is_fed_by_client: bool) -> Self {
+        self.is_fed_by_client = is_fed_by_client;
+        self
+    }
+
+    /// Whether the dataflow this builds reads from a client outside the
+    /// pool.
+    pub(crate) fn is_fed_by_client(&self) -> bool {
+        self.is_fed_by_client
+    }
+
+    /// Whether the dataflow this builds was cancelled before it was built.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// Have the dataflow this builds send its live stats. Every worker's
@@ -280,9 +314,7 @@ impl DataFlowBuilder {
     /// Build the full operator graph and convert it into an executable `DataFlow`.
     /// Called on the worker thread.
     pub fn build(self) -> Result<DataFlow> {
-        // The id is chosen before any operator exists, so operators can learn it
-        // from the context while they are being built.
-        let dataflow_id = next_dataflow_id();
+        let dataflow_id = self.dataflow_id;
         let context = BuildContext::new(dataflow_id);
         let mut context = match &self.live_stats {
             Some(live_stats) => context.with_live_stats(live_stats.clone()),

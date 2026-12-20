@@ -77,6 +77,7 @@
 mod build_context;
 pub use build_context::{BuildContext, OperatorBuildContext};
 mod builder;
+pub(crate) use builder::allocate_dataflow_id;
 pub use builder::{DataFlowBuilder, OperatorGraphBuilder};
 
 mod operator_spec;

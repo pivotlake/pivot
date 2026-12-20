@@ -29,9 +29,9 @@ use crate::io::{Completion, DiskCache, IORequester};
 use crate::memory::{MemoryContextFactory, SpillDirectory, init_memory_context, memory_ctx};
 use crate::operations::FinishStatus;
 use crate::waker::{WakerSet, WorkerWaker, init_waker_set, init_worker_waker};
-use ahash::HashMap;
 use core_affinity::CoreId;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -54,6 +54,10 @@ const IN_FLIGHT_SPIN_LIMIT: u32 = 120_000;
 /// How many iterations go without a pass that offers read-ahead room after
 /// one in which no dataflow had a read to issue.
 const IDLE_SATURATING_PASSES_SKIPPED: u32 = 15;
+
+/// How many workers the pool has for each dataflow a worker keeps built at
+/// once (see [`Worker::built_dataflows_limit`]).
+const WORKERS_PER_BUILT_DATAFLOW: usize = 4;
 
 /// The spin budget, overridable through `PIVOT_SPIN_LIMIT` (`0` parks
 /// immediately). Instrumented (PGO) profiling runs set `0`. Profiling runs
@@ -144,8 +148,29 @@ pub struct Worker {
     /// A queue of dataflows for the worker to work on. The worker can work on many dataflows
     /// simultaneously
     data_flow_queue: Receiver<DataFlowBuilder>,
-    /// A mapping of dataflows currently running
-    data_flows: HashMap<Identifier, DataFlow>,
+    /// The dataflows currently running, by id. An id grows with launch order
+    /// and is the same on every worker, so iterating visits the dataflows
+    /// oldest first, in the order every other worker visits them.
+    data_flows: BTreeMap<Identifier, DataFlow>,
+    /// The dataflows taken off the queue and not built yet, by id. The oldest
+    /// of them is built once fewer than
+    /// [`built_dataflows_limit`](Self::built_dataflows_limit) are running.
+    unbuilt_data_flows: BTreeMap<Identifier, DataFlowBuilder>,
+    /// How many dataflows this worker keeps built at once. A dataflow takes
+    /// ring memory when it is built and holds it until it finishes, so
+    /// building every dataflow on arrival has the ring's memory held in
+    /// proportion to how many were launched, and enough of them leave it with
+    /// nothing to evict. Every worker builds its oldest dataflows first, so
+    /// the oldest unfinished dataflow is built on all of them.
+    ///
+    /// A dataflow fed by a client outside the pool is built on arrival and
+    /// not counted (see [`client_fed_data_flows`](Self::client_fed_data_flows)).
+    built_dataflows_limit: usize,
+    /// The running dataflows that read from a client outside the pool. One
+    /// stays open for as long as its client does, with work only when the
+    /// client sends some, so counting it would let idle clients keep
+    /// every other dataflow from being built.
+    client_fed_data_flows: BTreeSet<Identifier>,
     /// Which dataflow is offered read-ahead room first on the next pass.
     next_saturating_flow: usize,
     /// How many of the coming passes that offer read-ahead room are skipped.
@@ -237,7 +262,10 @@ impl Worker {
                 let worker = Self {
                     io: Rc::new(RefCell::new(IORequester::new(disk_cache))),
                     id: core.id,
-                    data_flows: Default::default(),
+                    data_flows: BTreeMap::new(),
+                    unbuilt_data_flows: BTreeMap::new(),
+                    built_dataflows_limit: (num_workers / WORKERS_PER_BUILT_DATAFLOW).max(1),
+                    client_fed_data_flows: BTreeSet::new(),
                     next_saturating_flow: 0,
                     idle_saturating_passes_to_skip: 0,
                     data_flow_queue: receiver,
@@ -497,6 +525,7 @@ impl Worker {
         for id in to_remove {
             debug!("Finished data flow {:?}", id);
             if let Some(mut flow) = self.data_flows.remove(&id) {
+                self.client_fed_data_flows.remove(&id);
                 flow.stats().report();
                 // The threads that carry the result to the client wake about
                 // now, while every worker is busy freeing the dataflow's
@@ -520,7 +549,11 @@ impl Worker {
     /// queued for this worker are built first so they fail the same way.
     fn fail_live_dataflows_for_shutdown(&mut self) {
         self.try_receiving_new_dataflow();
-        let live: Vec<DataFlow> = self.data_flows.drain().map(|(_, flow)| flow).collect();
+        for builder in std::mem::take(&mut self.unbuilt_data_flows).into_values() {
+            self.build_dataflow(builder);
+        }
+        self.client_fed_data_flows.clear();
+        let live = std::mem::take(&mut self.data_flows).into_values();
         for mut flow in live {
             flow.fail_for_shutdown();
             flow.stats().report();
@@ -626,9 +659,12 @@ impl Worker {
             }
         });
         for id in cancelled {
+            self.client_fed_data_flows.remove(&id);
             self.io.borrow_mut().cancel_dataflow(id);
             self.release_live_dataflow();
         }
+        self.unbuilt_data_flows
+            .retain(|_, builder| !builder.is_cancelled());
     }
 
     /// Let any operator that's done with its upstream (e.g. a satisfied `LIMIT`)
@@ -652,14 +688,49 @@ impl Worker {
         // or park waiting for this worker's operator to ever exist).
         while let Ok(builder) = self.data_flow_queue.try_recv() {
             debug!("Received data flow...");
-            match builder.build() {
-                Ok(data_flow) => {
-                    LIVE_DATAFLOWS.fetch_add(1, Ordering::Relaxed);
-                    self.data_flows.insert(data_flow.id(), data_flow);
+            if builder.is_fed_by_client() {
+                let id = builder.id();
+                self.build_dataflow(builder);
+                if self.data_flows.contains_key(&id) {
+                    self.client_fed_data_flows.insert(id);
                 }
-                Err(e) => {
-                    warn!("Failed to build dataflow {:?}", e)
-                }
+            } else {
+                self.unbuilt_data_flows.insert(builder.id(), builder);
+            }
+        }
+    }
+
+    /// Build the oldest unbuilt dataflows until
+    /// [`built_dataflows_limit`](Self::built_dataflows_limit) are running.
+    fn build_oldest_unbuilt_dataflows(&mut self) {
+        while self.count_dataflows_built_toward_limit() < self.built_dataflows_limit {
+            let Some((_, builder)) = self.unbuilt_data_flows.pop_first() else {
+                return;
+            };
+            self.build_dataflow(builder);
+            // The dataflow just built has its first step to take, so the
+            // worker must not park before the next pass.
+            self.did_work_last_iteration = true;
+        }
+    }
+
+    /// How many running dataflows count toward
+    /// [`built_dataflows_limit`](Self::built_dataflows_limit).
+    fn count_dataflows_built_toward_limit(&self) -> usize {
+        self.data_flows
+            .keys()
+            .filter(|id| !self.client_fed_data_flows.contains(id))
+            .count()
+    }
+
+    fn build_dataflow(&mut self, builder: DataFlowBuilder) {
+        match builder.build() {
+            Ok(data_flow) => {
+                LIVE_DATAFLOWS.fetch_add(1, Ordering::Relaxed);
+                self.data_flows.insert(data_flow.id(), data_flow);
+            }
+            Err(e) => {
+                warn!("Failed to build dataflow {:?}", e)
             }
         }
     }
@@ -704,6 +775,11 @@ impl Worker {
             self.step_run_ready_cpu_work();
 
             self.try_finishing_dataflows();
+
+            // A dataflow that finished or was cancelled in this pass left
+            // room for the next one, which must be built before the worker
+            // decides it has nothing to do.
+            self.build_oldest_unbuilt_dataflows();
 
             if !self.did_work_last_iteration {
                 // A worker with nothing to do asks for reads on its very next

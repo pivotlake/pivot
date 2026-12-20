@@ -1,4 +1,4 @@
-use crate::api::BuildContext;
+use crate::api::{BuildContext, allocate_dataflow_id};
 use crate::operations::channels::{
     ChannelFactory, RootChannelFactory, Sender, StealableChannelFactory, mpsc_channel, stealable,
 };
@@ -76,6 +76,10 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         let cancelled = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "perf")]
         let profiled = self.dispatcher.profiled();
+        // Allocated once for the whole launch: every worker knows the
+        // dataflow by this id, and orders it among its dataflows by it.
+        let dataflow_id = allocate_dataflow_id();
+        let is_fed_by_client = self.dispatcher.is_fed_by_client();
         // Made once for the whole launch and shared by its workers, so they
         // all name the dataflow by one id and exactly one of them sends the
         // description of its operators.
@@ -91,12 +95,14 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
                     Box::new(f).build(Box::new(tx), context)
                 });
                 let builder = DataFlowBuilder::new(
+                    dataflow_id,
                     build,
                     cancelled.clone(),
                     err_tx.clone(),
                     stats_tx.clone(),
                     collect_stats,
                 );
+                let builder = builder.with_client_feeding(is_fed_by_client);
                 #[cfg(feature = "perf")]
                 let builder = builder.with_profiling(profiled);
                 match &live_stats {
@@ -244,7 +250,8 @@ pub fn channel_input<T: Send + 'static>(
 ) {
     let (sender, source) =
         ChannelSourceFactory::new(capacity, on_claim, dispatcher.waker_set.clone());
-    (sender, source_input(dispatcher, source))
+    let dispatcher = dispatcher.clone().for_client_fed_dataflow();
+    (sender, source_input(&dispatcher, source))
 }
 
 impl<OF: OperatorFactory<RecordBatch> + 'static> OperatorSpec<RecordBatch, OF> {

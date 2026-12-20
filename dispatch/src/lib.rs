@@ -225,6 +225,11 @@ pub struct DataFlowDispatcher {
     /// query's dataflows; `false` on the shared handle.
     #[cfg(feature = "perf")]
     profiled: bool,
+    /// Whether the dataflows launched through this handle read from a
+    /// client outside the pool (see
+    /// [`for_client_fed_dataflow`](Self::for_client_fed_dataflow));
+    /// `false` on the shared handle.
+    is_fed_by_client: bool,
     /// Who receives the live stats of every dataflow launched through this
     /// handle. Set only on a per-query clone (see
     /// [`with_live_stats`](Self::with_live_stats)); `None` on the shared
@@ -255,6 +260,23 @@ impl DataFlowDispatcher {
 }
 
 impl DataFlowDispatcher {
+    /// Return this dispatcher marked as launching dataflows that read from a
+    /// client outside the pool. Such a dataflow has work only when its
+    /// client sends some and stays open for as long as the client does,
+    /// so a worker builds it on arrival and does not count it toward the
+    /// dataflows it keeps built at once: counted, the ones a slow or idle
+    /// client holds open would keep every other dataflow from being built.
+    pub(crate) fn for_client_fed_dataflow(mut self) -> Self {
+        self.is_fed_by_client = true;
+        self
+    }
+
+    /// Whether the dataflows launched through this handle read from a
+    /// client outside the pool.
+    pub(crate) fn is_fed_by_client(&self) -> bool {
+        self.is_fed_by_client
+    }
+
     /// Return this dispatcher with `subscription` set: every dataflow it
     /// launches sends its live stats there. Clone the shared handle, call
     /// this, and compile and execute one query through the result, so only
@@ -550,6 +572,7 @@ impl Dispatch {
                 shutdown_flag: should_exit.clone(),
                 #[cfg(feature = "perf")]
                 profiled: false,
+                is_fed_by_client: false,
                 live_stats: None,
                 plan_node_id: None,
             },
