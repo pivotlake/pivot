@@ -398,12 +398,18 @@ fn requests_include_whole_pages_covering_the_range() {
 }
 
 /// How many reads compacting one file with these two row groups issues.
+/// Its column chunks have pages of three rows and no dictionary page.
 fn count_reads_compacting(first_group: Range<i64>, second_group: Range<i64>) -> u64 {
     let row_groups = vec![
         row_group_of_keys(first_group),
         row_group_of_keys(second_group),
     ];
-    let (_directory, table) = write_table(&[row_groups]);
+    let properties = WriterProperties::builder()
+        .set_write_batch_size(1)
+        .set_data_page_row_count_limit(3)
+        .set_dictionary_enabled(false)
+        .build();
+    let (_directory, table) = write_table_with(&[row_groups], properties);
     let (_, compaction) = encode_compaction_spec(
         test_dispatcher(),
         &table,
@@ -423,11 +429,11 @@ fn a_page_that_a_fetch_ends_in_is_read_once() {
     let first_fetch = ROWS_IN_FIRST_FETCH as i64;
 
     let ending_between_groups =
-        count_reads_compacting(0..first_fetch, first_fetch..first_fetch + 8);
-    let ending_inside_a_page =
-        count_reads_compacting(0..first_fetch - 4, first_fetch - 4..first_fetch + 8);
+        count_reads_compacting(0..first_fetch, first_fetch..first_fetch + 6);
+    let ending_inside_the_last_page =
+        count_reads_compacting(0..first_fetch - 4, first_fetch - 4..first_fetch + 2);
 
-    assert_eq!(ending_inside_a_page, ending_between_groups);
+    assert_eq!(ending_inside_the_last_page, ending_between_groups);
 }
 
 #[test]

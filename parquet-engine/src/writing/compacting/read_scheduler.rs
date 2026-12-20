@@ -1,19 +1,26 @@
 //! Requests a fetch's non-key reads, and allows its columns to be decoded, as
 //! the output advances.
 //!
-//! Decoded rows take many times the memory of the pages they are read from
-//! and of the pages they are encoded into. So a fetch is worked through
-//! [`OUTPUT_ROW_GROUPS_DECODED_TOGETHER`] output row groups at a time, and
-//! only their rows are decoded: every read is requested once and its pages
-//! are decompressed once, and they wait as pages until their rows' turn.
+//! A column chunk's pages and dictionary, once decompressed, and its decoded
+//! rows take many times the memory of the bytes they are read from and of
+//! the pages they are encoded into. So a fetch is worked through a few
+//! columns at a time: a column is decoded and encoded for every output row
+//! group of the fetch before the next column is started, and only the
+//! columns in progress have input decompressed and rows decoded. Every read
+//! is requested once and waits compressed until its column gets to its rows.
+//!
+//! What waits instead is encoded pages: an output row group can be written
+//! only once its last column is encoded. The next fetch is started when the
+//! last output row group of this one is complete, so only one fetch's pages
+//! wait.
 //!
 //! The columns are of two kinds (see [`FetchReads`]). A column read whole
-//! has each of its column chunks in one read. These are decoded for a few
-//! output row groups, a few columns at once, each encoded as soon as it is
-//! decoded. A column read by page, which is where most of the bytes are, has
-//! its column chunks read a few pages at a time. These follow the others
-//! closely, so an output row group is complete, and leaves memory, as they
-//! pass it.
+//! has each of its column chunks in one read. These go first, the ones with
+//! the fewest bytes before the others, so that few bytes wait long. A column
+//! read by page, which is where most of the bytes are, has its column chunks
+//! read a few pages at a time, so it never has much input in memory. These
+//! go last, close behind the others, so an output row group is complete, and
+//! leaves memory, as they pass it.
 //!
 //! A column is complete for an output row group once its pages for the group
 //! are encoded, which is when its decoded rows are freed. The column
@@ -29,26 +36,26 @@ use dispatch::ChannelInputSender;
 use super::positioned_column_fetcher::FetchOrder;
 use crate::types::metadata::QueryRowGroupMetadata;
 
-/// How many output row groups are decoded together. Fewer hold fewer decoded
-/// rows and fewer encoded pages waiting for the last column, and leave the
-/// workers less to do at once.
-pub(super) const OUTPUT_ROW_GROUPS_DECODED_TOGETHER: usize = 3;
+/// How many output row groups of a column read whole are allowed to be
+/// decoded at a time. A column is allowed its next ones while this many of
+/// the ones before are not encoded yet, so the decoders are not left waiting
+/// for the encoders. Fewer keep fewer decoded rows.
+const OUTPUT_ROW_GROUPS_DECODED_TOGETHER: usize = 3;
 
-/// The most primitive leaves of the columns read whole that are decoded at
-/// one time. A column of more leaves than this is decoded alone.
+/// The most primitive leaves of the columns read whole that are in progress
+/// at one time. A column of more leaves than this is in progress alone.
 const MAX_LEAVES_DECODED_AT_ONCE: usize = 32;
 
-/// How many output row groups past the ones being decoded the reads are
-/// requested. The store takes tens of milliseconds to answer a read, longer
-/// than a few output row groups take, and what has been read waits
+/// How many output row groups past the last one it is complete for a column
+/// read by page is decoded. More are decoded and encoded side by side, and
+/// more decoded rows are kept.
+const OUTPUT_ROW_GROUPS_DECODED_AHEAD_BY_PAGE: usize = 2;
+
+/// How many output row groups past the ones a column may decode its reads
+/// are requested. The store takes tens of milliseconds to answer a read,
+/// longer than a few output row groups take, and what has been read waits
 /// compressed.
 const OUTPUT_ROW_GROUPS_READ_AHEAD: usize = 6;
-
-/// How many output row groups past the last one they are complete for the
-/// columns read by page are decoded. They hold most of the bytes, so fewer
-/// keep less decompressed and decoded, and leave the workers less to do at
-/// once.
-const OUTPUT_ROW_GROUPS_DECODED_AHEAD_BY_PAGE: usize = 1;
 
 /// The reads of one non-key column within a fetch still to request.
 pub(super) struct ColumnReads {
@@ -74,24 +81,17 @@ impl ColumnReads {
     }
 }
 
-/// The non-key reads of one fetch and how far its decoding has got.
+/// The non-key reads of one fetch.
 struct FetchReads {
     order: Arc<FetchOrder>,
     /// For each table column, how many output row groups of the whole
     /// compaction have its pages encoded.
     groups_encoded_by_column: Arc<[AtomicUsize]>,
-    /// The columns whose column chunks are one read each, in schema order.
+    /// The columns whose column chunks are one read each, in the order they
+    /// are started.
     columns_read_whole: Vec<ColumnReads>,
-    /// The columns whose column chunks are read a few pages at a time.
+    /// The columns with column chunks read a few pages at a time.
     columns_read_by_page: Vec<ColumnReads>,
-    /// How many of the fetch's output row groups the columns read whole have
-    /// been started on. Zero before the first ones.
-    groups_started: usize,
-    /// How many columns read whole have been started on those row groups.
-    columns_started: usize,
-    /// How many of the fetch's output row groups the columns read by page
-    /// may decode.
-    groups_allowed_by_page: usize,
 }
 
 impl FetchReads {
@@ -100,8 +100,6 @@ impl FetchReads {
     }
 
     /// How many of the fetch's output row groups `column` is complete for.
-    /// A column is decoded in output order, so the groups encoded are the
-    /// first ones.
     fn count_groups_complete_in(&self, column: &ColumnReads) -> usize {
         self.groups_encoded_by_column[column.column]
             .load(Ordering::Relaxed)
@@ -109,28 +107,16 @@ impl FetchReads {
             .min(self.count_groups())
     }
 
-    /// How many output row groups, from the first, every one of `columns` is
-    /// complete for.
-    fn count_groups_complete_in_every(&self, columns: &[ColumnReads]) -> usize {
-        columns
+    /// How many of the fetch's output row groups `column` may decode.
+    fn count_groups_allowed_in(&self, column: &ColumnReads) -> usize {
+        self.order.groups_allowed_by_column[column.column].load(Ordering::Relaxed)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.columns_read_whole
             .iter()
-            .map(|column| self.count_groups_complete_in(column))
-            .min()
-            .unwrap_or(self.count_groups())
-    }
-
-    fn count_groups_complete_read_whole(&self) -> usize {
-        self.count_groups_complete_in_every(&self.columns_read_whole)
-    }
-
-    fn count_groups_complete_read_by_page(&self) -> usize {
-        self.count_groups_complete_in_every(&self.columns_read_by_page)
-    }
-
-    /// Whether `column` has rows it may decode that are not encoded yet.
-    fn is_being_decoded(&self, column: &ColumnReads) -> bool {
-        self.count_groups_complete_in(column)
-            < self.order.groups_allowed_by_column[column.column].load(Ordering::Relaxed)
+            .chain(&self.columns_read_by_page)
+            .all(|column| self.count_groups_complete_in(column) == self.count_groups())
     }
 
     fn has_reads_to_request(&self) -> bool {
@@ -149,6 +135,7 @@ pub(super) struct ReadScheduler {
     /// compaction have its pages encoded, counted by the column assembler.
     groups_encoded_by_column: Arc<[AtomicUsize]>,
     /// The fetches with reads to request or rows to decode, oldest first.
+    /// The first one is the one being worked through.
     fetches: VecDeque<FetchReads>,
     /// Sequence across all non-key reads, including every column and fetch.
     next_request_number: usize,
@@ -182,8 +169,8 @@ impl ReadScheduler {
         self.follows_output
     }
 
-    /// Take the reads of a fetch: those of the columns read whole, in schema
-    /// order, and those of the columns read by page.
+    /// Take the reads of a fetch: those of the columns read whole, in the
+    /// order to start them, and those of the columns read by page.
     pub(super) fn queue_fetch(
         &mut self,
         order: Arc<FetchOrder>,
@@ -193,11 +180,8 @@ impl ReadScheduler {
         self.fetches.push_back(FetchReads {
             order,
             groups_encoded_by_column: self.groups_encoded_by_column.clone(),
-            columns_started: columns_read_whole.len(),
             columns_read_whole,
             columns_read_by_page,
-            groups_started: 0,
-            groups_allowed_by_page: 0,
         });
         self.request_ready_reads()
     }
@@ -238,115 +222,90 @@ impl ReadScheduler {
     }
 
     fn advance_decoding(&mut self, requests: &mut Vec<QueryRowGroupMetadata>) {
-        while self.fetches.front().is_some_and(|fetch| {
-            fetch.count_groups_complete_read_whole() == fetch.count_groups()
-                && fetch.count_groups_complete_read_by_page() == fetch.count_groups()
-        }) {
+        while self.fetches.front().is_some_and(FetchReads::is_complete) {
             self.fetches.pop_front();
         }
+        let Some(fetch) = self.fetches.front_mut() else {
+            return;
+        };
+        let group_count = fetch.count_groups();
 
-        // Where the columns read by page have got to, in output row groups
-        // of the whole compaction.
-        let position_by_page = self
-            .fetches
+        let mut leaves_in_progress: usize = fetch
+            .columns_read_whole
             .iter()
-            .find(|fetch| fetch.count_groups_complete_read_by_page() < fetch.count_groups())
-            .map(|fetch| {
-                fetch.order.first_output_group + fetch.count_groups_complete_read_by_page()
-            });
-
+            .filter(|column| {
+                fetch.count_groups_allowed_in(column) > 0
+                    && fetch.count_groups_complete_in(column) < group_count
+            })
+            .map(|column| column.leaf_count)
+            .sum();
+        // Once a column has to wait for room, so do the ones after it.
+        let mut is_waiting_for_room = false;
+        let mut leaves_read_ahead_of_their_turn = 0;
         let mut allowed_more_rows = false;
-        if let Some(index) = self
-            .fetches
-            .iter()
-            .position(|fetch| fetch.count_groups_complete_read_whole() < fetch.count_groups())
-        {
-            let fetch = &mut self.fetches[index];
-            let group_count = fetch.count_groups();
-            // The next output row groups are started once every column has
-            // been started on the current ones and the columns read by page
-            // are close enough behind. Their first columns then start while
-            // the current ones' last columns finish, so the workers are not
-            // left waiting for the current ones to drain.
-            if fetch.columns_started == fetch.columns_read_whole.len()
-                && fetch.groups_started < group_count
-            {
-                let next_position = fetch.order.first_output_group + fetch.groups_started;
-                if position_by_page.is_none_or(|position| {
-                    next_position <= position + OUTPUT_ROW_GROUPS_DECODED_TOGETHER
-                }) {
-                    fetch.groups_started = (fetch.groups_started
-                        + OUTPUT_ROW_GROUPS_DECODED_TOGETHER)
-                        .min(group_count);
-                    fetch.columns_started = 0;
-                }
+        for index in 0..fetch.columns_read_whole.len() {
+            let column = &fetch.columns_read_whole[index];
+            let groups_complete = fetch.count_groups_complete_in(column);
+            if groups_complete == group_count {
+                continue;
             }
-
-            // Start the next columns on those row groups as the columns
-            // still being decoded complete.
-            let groups_started = fetch.groups_started;
-            let mut leaves_being_decoded: usize = fetch
-                .columns_read_whole
-                .iter()
-                .filter(|column| fetch.is_being_decoded(column))
-                .map(|column| column.leaf_count)
-                .sum();
-            while let Some(column) = fetch.columns_read_whole.get(fetch.columns_started) {
-                let is_being_decoded = fetch.is_being_decoded(column);
-                if leaves_being_decoded > 0
-                    && !is_being_decoded
-                    && leaves_being_decoded + column.leaf_count > MAX_LEAVES_DECODED_AT_ONCE
-                {
-                    break;
+            let mut groups_allowed = fetch.count_groups_allowed_in(column);
+            if groups_allowed == 0 {
+                is_waiting_for_room |= leaves_in_progress > 0
+                    && leaves_in_progress + column.leaf_count > MAX_LEAVES_DECODED_AT_ONCE;
+                if is_waiting_for_room {
+                    // The first reads of the columns next in turn are
+                    // requested, so they are there when the turn comes.
+                    if leaves_read_ahead_of_their_turn >= MAX_LEAVES_DECODED_AT_ONCE {
+                        break;
+                    }
+                    leaves_read_ahead_of_their_turn += column.leaf_count;
+                    fetch.columns_read_whole[index]
+                        .take_reads_before(OUTPUT_ROW_GROUPS_READ_AHEAD, requests);
+                    continue;
                 }
-                if !is_being_decoded {
-                    leaves_being_decoded += column.leaf_count;
-                }
+                leaves_in_progress += column.leaf_count;
+            }
+            if groups_allowed < group_count
+                && groups_allowed.saturating_sub(groups_complete)
+                    <= OUTPUT_ROW_GROUPS_DECODED_TOGETHER
+            {
+                groups_allowed =
+                    (groups_allowed + OUTPUT_ROW_GROUPS_DECODED_TOGETHER).min(group_count);
                 fetch.order.groups_allowed_by_column[column.column]
-                    .store(groups_started, Ordering::Relaxed);
-                fetch.columns_started += 1;
+                    .store(groups_allowed, Ordering::Relaxed);
                 allowed_more_rows = true;
             }
-
-            // The reads of the columns read whole for the output row groups
-            // ahead, which can reach into the fetches after this one.
-            let read_position =
-                fetch.order.first_output_group + groups_started + OUTPUT_ROW_GROUPS_READ_AHEAD;
-            for fetch in self.fetches.iter_mut().skip(index) {
-                let Some(groups_to_read) =
-                    read_position.checked_sub(fetch.order.first_output_group)
-                else {
-                    break;
-                };
-                for column in &mut fetch.columns_read_whole {
-                    column.take_reads_before(groups_to_read, requests);
-                }
-            }
+            fetch.columns_read_whole[index]
+                .take_reads_before(groups_allowed + OUTPUT_ROW_GROUPS_READ_AHEAD, requests);
         }
 
-        if let Some(fetch) = self
-            .fetches
-            .iter_mut()
-            .find(|fetch| fetch.count_groups_complete_read_by_page() < fetch.count_groups())
-        {
-            // The columns read by page follow the columns read whole, a
-            // little past the output row groups they are complete for.
-            let groups_allowed = fetch.count_groups_complete_read_whole().min(
-                fetch.count_groups_complete_read_by_page()
-                    + OUTPUT_ROW_GROUPS_DECODED_AHEAD_BY_PAGE,
+        // A column read by page follows the slowest column read whole. Its
+        // reads are requested for the output row groups that column has
+        // been started on.
+        let groups_complete_read_whole = fetch
+            .columns_read_whole
+            .iter()
+            .map(|column| fetch.count_groups_complete_in(column))
+            .min()
+            .unwrap_or(group_count);
+        let groups_started_read_whole = fetch
+            .columns_read_whole
+            .iter()
+            .map(|column| fetch.count_groups_allowed_in(column))
+            .min()
+            .unwrap_or(group_count);
+        for index in 0..fetch.columns_read_by_page.len() {
+            let column = &fetch.columns_read_by_page[index];
+            let groups_allowed = groups_complete_read_whole.min(
+                fetch.count_groups_complete_in(column) + OUTPUT_ROW_GROUPS_DECODED_AHEAD_BY_PAGE,
             );
-            if groups_allowed > fetch.groups_allowed_by_page {
-                fetch.groups_allowed_by_page = groups_allowed;
-                for column in &fetch.columns_read_by_page {
-                    fetch.order.groups_allowed_by_column[column.column]
-                        .store(groups_allowed, Ordering::Relaxed);
-                }
-                allowed_more_rows = true;
-            }
-            let groups_to_read = fetch.groups_allowed_by_page + OUTPUT_ROW_GROUPS_READ_AHEAD;
-            for column in &mut fetch.columns_read_by_page {
-                column.take_reads_before(groups_to_read, requests);
-            }
+            let groups_allowed_before = fetch.order.groups_allowed_by_column[column.column]
+                .fetch_max(groups_allowed, Ordering::Relaxed);
+            allowed_more_rows |= groups_allowed > groups_allowed_before;
+            let groups_to_read = groups_started_read_whole
+                .min(groups_allowed.max(groups_allowed_before) + OUTPUT_ROW_GROUPS_READ_AHEAD);
+            fetch.columns_read_by_page[index].take_reads_before(groups_to_read, requests);
         }
 
         // The stages holding those rows look at them again only when told,

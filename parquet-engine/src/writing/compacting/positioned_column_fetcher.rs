@@ -10,14 +10,18 @@
 //! [`ReadScheduler`], which requests them and allows their rows to be
 //! decoded as the output advances.
 //!
-//! A column chunk of one page is one read. A column chunk of many pages,
-//! which is where most of the bytes are, is read a few pages at a time, each
-//! read starting where a page begins, so no page is read twice.
+//! A column chunk is one read, unless it is one leaf of several pages with
+//! no dictionary page. Such a column chunk, which is where most of the bytes
+//! are, is read a few pages at a time, each read starting where a page
+//! begins.
 //!
 //! A fetch usually ends inside an input row group, and inside a page of
-//! each of its columns. The read that brings such a page in runs on to the
-//! end of the page. Its rows past the fetch wait, as pages, for the next
+//! each of its columns. A read of a column chunk read by page runs on to the
+//! end of that page. Its rows past the fetch wait, as pages, for the next
 //! fetch, which allows them to be decoded instead of reading the page again.
+//! A column chunk read whole is read again by the next fetch that takes
+//! rows from it: until that fetch got to its column, all of it would wait
+//! decompressed, and so would every other column's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -428,6 +432,7 @@ impl PositionedColumnFetcher {
             let mut reads = Vec::new();
             let mut leaf_count = 1;
             let mut is_read_by_page = false;
+            let mut compressed_bytes = 0;
             for (&row_group, input_rows) in &order.rows_to_read {
                 let input_projection = super::input_projection(&self.table, row_group, projection)?;
                 let metadata = &self.table.row_groups()[row_group];
@@ -450,6 +455,10 @@ impl PositionedColumnFetcher {
                 }
                 let leaves = &self.leaves_by_schema[&schema_address][non_key_column];
                 leaf_count = leaf_count.max(leaves.len());
+                compressed_bytes += leaves
+                    .iter()
+                    .map(|&leaf| metadata.columns[leaf].total_compressed_size as usize)
+                    .sum::<usize>();
 
                 // An earlier fetch's read may have brought in the first rows
                 // this fetch takes from the column chunk, up to the end of
@@ -462,41 +471,37 @@ impl PositionedColumnFetcher {
                     None => input_rows.start,
                 };
 
-                // The reads end where every leaf of the column begins a page,
-                // so the next fetch reads no page again. Reads requested all
-                // at once have no fetch to wait for, and end with their fetch.
-                let mut last_row_to_read = input_rows.end.max(first_row_to_read);
-                while follows_output {
-                    let page_boundary = leaves
-                        .iter()
-                        .map(|&leaf| {
-                            metadata
-                                .list_pages(leaf)
-                                .iter()
-                                .map(|page| page.first_row)
-                                .find(|&first_row| first_row >= last_row_to_read)
-                                .unwrap_or(metadata.num_rows as u32)
-                        })
-                        .max()
-                        .unwrap_or(metadata.num_rows as u32);
-                    if page_boundary == last_row_to_read {
-                        break;
-                    }
-                    last_row_to_read = page_boundary;
-                }
-
-                // Where the reads of this column chunk begin. A column of
-                // several leaves is one read: its leaves' pages begin at
+                // The pages of a column chunk read by page. A column of
+                // several leaves is read whole: its leaves' pages begin at
                 // different rows. So is a column chunk with a dictionary
                 // page, which every read of it would fetch again.
+                let pages_read_apart = match leaves[..] {
+                    [leaf] if metadata.columns[leaf].dictionary_page_offset.is_none() => {
+                        Some(metadata.list_pages(leaf)).filter(|pages| pages.len() > 1)
+                    }
+                    _ => None,
+                };
+                is_read_by_page |= pages_read_apart.is_some();
+
+                // The reads of a column chunk read by page end where a page
+                // begins, so the next fetch reads no page again. Reads
+                // requested all at once have no fetch to wait for, and end
+                // with their fetch.
+                let mut last_row_to_read = input_rows.end.max(first_row_to_read);
+                if follows_output && let Some(pages) = pages_read_apart {
+                    last_row_to_read = pages
+                        .iter()
+                        .map(|page| page.first_row)
+                        .find(|&first_row| first_row >= last_row_to_read)
+                        .unwrap_or(metadata.num_rows as u32);
+                }
+
+                // Where the reads of this column chunk begin.
                 let mut first_rows = Vec::new();
                 if first_row_to_read < last_row_to_read {
                     first_rows.push(first_row_to_read);
                 }
-                if let [leaf] = leaves[..]
-                    && metadata.columns[leaf].dictionary_page_offset.is_none()
-                {
-                    let pages = metadata.list_pages(leaf);
+                if let Some(pages) = pages_read_apart {
                     let mut bytes_in_read = 0;
                     for (index, page) in pages.iter().enumerate() {
                         let page_end = pages
@@ -518,7 +523,6 @@ impl PositionedColumnFetcher {
                 }
 
                 let output_groups = &output_groups_by_input_group[&(row_group as u32)];
-                is_read_by_page |= first_rows.len() > 1;
                 let first_read_of_column_chunk = reads.len();
                 for (index, &first_row) in first_rows.iter().enumerate() {
                     let end_row = first_rows
@@ -582,12 +586,18 @@ impl PositionedColumnFetcher {
             if is_read_by_page {
                 columns_read_by_page.push(column_reads);
             } else {
-                columns_read_whole.push(column_reads);
+                columns_read_whole.push((compressed_bytes, column_reads));
             }
         }
+        // The encoded pages of a column wait for the columns after it, so
+        // the columns with the fewest bytes go first.
+        columns_read_whole.sort_by_key(|&(compressed_bytes, _)| compressed_bytes);
         self.read_scheduler.lock().unwrap().queue_fetch(
             order.clone(),
-            columns_read_whole,
+            columns_read_whole
+                .into_iter()
+                .map(|(_, column_reads)| column_reads)
+                .collect(),
             columns_read_by_page,
         )
     }
