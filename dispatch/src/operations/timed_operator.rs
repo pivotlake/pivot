@@ -72,6 +72,10 @@ impl Operator for TimedOperator {
         Ok(status)
     }
 
+    fn can_resume_waiting_work(&self) -> bool {
+        self.operator.can_resume_waiting_work()
+    }
+
     fn process_read_response(&mut self, io: &mut OperatorIO, response: ReadResponse) -> Result<()> {
         self.operator.process_read_response(io, response)?;
         self.cpu_times.attribute_elapsed_time_to(self.operator_idx);

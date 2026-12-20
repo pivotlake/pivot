@@ -470,6 +470,38 @@ pub fn init_waker_set(set: WakerSet) {
     });
 }
 
+/// Work an operator keeps waiting until something outside its dataflow says
+/// it may go on: a stage further down that is ready for it, or another
+/// dataflow.
+///
+/// Whoever decides that such work may go on says so with
+/// [`WaitingWork::note_may_resume`], and wakes the workers. A worker then
+/// runs the operators that
+/// [can resume work](crate::operations::Operator::can_resume_waiting_work)
+/// ahead of the stages downstream of them. Those stages could otherwise keep
+/// the worker busy for a long time while every other worker waits for that
+/// work.
+pub struct WaitingWork;
+
+/// How many times waiting work has been told it may go on, over all
+/// dataflows.
+static WAITING_WORK_RESUMPTIONS: AtomicUsize = AtomicUsize::new(0);
+
+impl WaitingWork {
+    /// Record that some waiting work may go on now. Call it after updating
+    /// the state its operator looks at, and before waking the workers.
+    pub fn note_may_resume() {
+        WAITING_WORK_RESUMPTIONS.fetch_add(1, Ordering::Release);
+    }
+
+    /// How many times [`Self::note_may_resume`] has been called. An operator
+    /// that found none of its waiting work could go on looks again only once
+    /// this has moved.
+    pub fn count_resumptions() -> usize {
+        WAITING_WORK_RESUMPTIONS.load(Ordering::Acquire)
+    }
+}
+
 /// Return the cross-node waker set installed on the current worker thread.
 ///
 /// Like [`crate::memory::memory_ctx`], this assumes worker startup or test setup
