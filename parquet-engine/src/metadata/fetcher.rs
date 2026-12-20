@@ -3,13 +3,18 @@
 //! The operator submits logical file ranges through `OperatorIO`; dispatch's
 //! requester resolves cache hits, allocates missing compressed-cache extents,
 //! and immediately performs the physical reads. This
-//! module owns only the footer-specific two-step state machine: probe the tail,
-//! then request the exact footer when it is larger than the probe.
+//! module owns only the footer-specific state machine: read the end of the
+//! file, then the footer if it is longer than that, then the offset indexes if
+//! the bytes read so far do not hold them.
 
 use super::FileRowGroups;
+use crate::thrift::footer::FileMetaData;
 use crate::types::columns::TableColumns;
 use crate::types::metadata::RowGroupMetadata;
-use crate::types::table::{Error, FOOTER_PROBE_BYTES, Result, row_groups_from_footer};
+use crate::types::page_locations::FilePageLocations;
+use crate::types::table::{
+    Error, FOOTER_PROBE_BYTES, Result, parse_footer_thrift, row_groups_from_metadata,
+};
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadRequestId, ReadResponse};
 use dispatch::memory::memory_ctx;
 use dispatch::{Sender, Unary};
@@ -47,16 +52,16 @@ impl FileRowGroupsFetcher {
         }
     }
 
-    fn request_region(
+    fn request_regions(
         &mut self,
         request: FooterRead,
-        range: FileRange,
+        ranges: impl IntoIterator<Item = FileRange>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let id = io.read(
             &memory_ctx().page_caches().compressed,
             request.open_file.clone(),
-            [range],
+            ranges,
         )?;
         self.in_flight.insert(id, request);
         Ok(())
@@ -78,7 +83,7 @@ impl Unary<DataFile, FileRowGroups> for FileRowGroupsFetcher {
         let open_file = source.open_read(file_ref.size).map_err(crate::op_err)?;
         let request = FooterRead::new(file_ref, open_file, size);
         let range = request.probe_range();
-        self.request_region(request, range, io)
+        self.request_regions(request, [range], io)
     }
 
     fn ready_for_more_work(&mut self) -> bool {
@@ -101,13 +106,11 @@ impl Unary<DataFile, FileRowGroups> for FileRowGroupsFetcher {
             .in_flight
             .remove(&response.id())
             .expect("response for an unknown footer request");
-        let bytes = response.into_bytes();
-
         match request
-            .parse_region(&bytes, &self.table_columns)
+            .parse_regions(response, &self.table_columns)
             .map_err(crate::op_err)?
         {
-            FooterProgress::ReadExact(range) => self.request_region(request, range, io)?,
+            FooterProgress::Read(ranges) => self.request_regions(request, ranges, io)?,
             FooterProgress::Done(row_groups) => sender.send(FileRowGroups {
                 file: request.file,
                 row_groups: row_groups.into_iter().map(Arc::new).collect(),
@@ -123,11 +126,22 @@ impl Unary<DataFile, FileRowGroups> for FileRowGroupsFetcher {
 
 /// Domain state for one file's footer read. Physical block accounting lives in
 /// dispatch; this remembers only how the next completed byte range is parsed.
+/// The metadata region requested by the current read.
+enum AwaitedBytes {
+    /// The end of the file. It holds the footer's length and, for most
+    /// files, the whole footer and the offset indexes before it.
+    FileEnd,
+    /// The footer extends beyond the initial read.
+    Footer,
+    /// The initial read did not include all the offset indexes.
+    OffsetIndexes(FileMetaData),
+}
+
 struct FooterRead {
     file: FileRef,
     open_file: OpenFile,
     size: usize,
-    reading_exact: bool,
+    awaited: AwaitedBytes,
 }
 
 impl FooterRead {
@@ -136,7 +150,7 @@ impl FooterRead {
             file,
             open_file,
             size,
-            reading_exact: false,
+            awaited: AwaitedBytes::FileEnd,
         }
     }
 
@@ -145,38 +159,82 @@ impl FooterRead {
         FileRange::new(self.size - probe, probe)
     }
 
-    fn parse_region(
+    /// Parse the response and return the next ranges to read, or the row
+    /// groups if the footer and all offset indexes are available.
+    fn parse_regions(
         &mut self,
-        bytes: &[u8],
+        response: ReadResponse,
         table_columns: &TableColumns,
     ) -> Result<FooterProgress> {
-        let footer = if self.reading_exact {
-            bytes
-        } else {
-            let footer_len = footer_len_from_tail(bytes)?;
-            if footer_len + 8 > self.size {
-                return Err(Error::InvalidFooter(format!(
-                    "footer length {footer_len} exceeds file size {}",
-                    self.size
-                )));
+        let regions: Vec<_> = response
+            .into_locations()
+            .into_iter()
+            .map(|region| {
+                let mut bytes = Vec::with_capacity(region.bytes.iter().map(|run| run.len()).sum());
+                for run in region.bytes {
+                    bytes.extend_from_slice(&run);
+                }
+                (region.offset, bytes)
+            })
+            .collect();
+
+        let awaited = std::mem::replace(&mut self.awaited, AwaitedBytes::FileEnd);
+        let reading_indexes = matches!(awaited, AwaitedBytes::OffsetIndexes(_));
+        let footer = match awaited {
+            AwaitedBytes::FileEnd => {
+                let tail = &regions[0].1;
+                let length = footer_len_from_tail(tail)?;
+                if length + 8 > self.size {
+                    return Err(Error::InvalidFooter(format!(
+                        "footer length {length} exceeds file size {}",
+                        self.size
+                    )));
+                }
+                if length + 8 > tail.len() {
+                    self.awaited = AwaitedBytes::Footer;
+                    return Ok(FooterProgress::Read(vec![FileRange::new(
+                        self.size - 8 - length,
+                        length,
+                    )]));
+                }
+                let end = tail.len() - 8;
+                parse_footer_thrift(&tail[end - length..end])?
             }
-            if footer_len + 8 > bytes.len() {
-                self.reading_exact = true;
-                return Ok(FooterProgress::ReadExact(FileRange::new(
-                    self.size - 8 - footer_len,
-                    footer_len,
-                )));
-            }
-            let start = bytes.len() - 8 - footer_len;
-            &bytes[start..bytes.len() - 8]
+            AwaitedBytes::Footer => parse_footer_thrift(&regions[0].1)?,
+            AwaitedBytes::OffsetIndexes(footer) => footer,
         };
 
-        let row_groups = row_groups_from_footer(footer, self.open_file.clone(), table_columns)?;
+        if !reading_indexes {
+            let (offset, bytes) = &regions[0];
+            let ranges = FilePageLocations::offset_index_ranges(&footer);
+            if ranges
+                .iter()
+                .any(|range| range.offset + range.len > self.size)
+            {
+                return Err(Error::InvalidFooter(
+                    "offset index past the file size".into(),
+                ));
+            }
+            if ranges.iter().any(|range| {
+                range.offset < *offset || range.offset + range.len > offset + bytes.len()
+            }) {
+                self.awaited = AwaitedBytes::OffsetIndexes(footer);
+                return Ok(FooterProgress::Read(ranges));
+            }
+        }
+        let page_locations = FilePageLocations::parse(&footer, &regions)?;
+        let row_groups = row_groups_from_metadata(
+            footer,
+            page_locations,
+            self.open_file.clone(),
+            table_columns,
+        )?;
         Ok(FooterProgress::Done(row_groups))
     }
 }
 
 enum FooterProgress {
-    ReadExact(FileRange),
+    /// Read these file ranges together.
+    Read(Vec<FileRange>),
     Done(Vec<RowGroupMetadata>),
 }

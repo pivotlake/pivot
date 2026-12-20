@@ -16,7 +16,8 @@ use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
     RecordBatchOperatorSpec, RootUnaryOperatorFactory, UnaryOperatorFactory, return_to_worker_mpsc,
-    shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
+    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
+    to_single_worker_mpsc,
 };
 
 use crate::{
@@ -28,19 +29,74 @@ use crate::{
 
 /// Append the index → decompress → cut → decode stages onto a source of
 /// [`RowGroupBuffer`]s, producing decoded `RecordBatch`es.
-pub(crate) fn read_parquet<OF>(
+fn read_parquet<OF>(
     input: OperatorSpec<RowGroupBuffer, OF>,
-    projection: Projection,
-    batch_size: usize,
+    use_page_cache: bool,
+    prefer_request_order: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec
 where
     OF: OperatorFactory<RowGroupBuffer> + Send + 'static,
 {
-    let n = input.dispatcher().worker_count();
-    let topology = input.dispatcher().topology();
+    let workers = input.dispatcher().worker_count();
+    // Match the indexer's page order to the queues. Shared FIFO queues
+    // preserve the fetcher's priority, while local queues pop newest first.
+    // A scan in request order reads far ahead, so its idle workers wait for
+    // their reads and have to be woken for a row group or a page.
+    if prefer_request_order {
+        let pages = input.chain(
+            shared_work_queue_waking_io_waiters(workers)
+                .into_iter()
+                .collect(),
+            super::indexer::FifoIndexerFactory::create_for_workers(workers),
+        );
+        decode_pages(
+            pages,
+            shared_work_queue_waking_io_waiters(workers)
+                .into_iter()
+                .collect(),
+            use_page_cache,
+            add_row_group_metadata,
+            eq_predicates,
+            outstanding_row_groups,
+        )
+    } else {
+        let topology = input.dispatcher().topology();
+        let pages = input.chain(
+            stealable(topology).into_iter().collect(),
+            IndexerFactory::create_for_workers(workers),
+        );
+        decode_pages(
+            pages,
+            stealable(topology).into_iter().collect(),
+            use_page_cache,
+            add_row_group_metadata,
+            eq_predicates,
+            outstanding_row_groups,
+        )
+    }
+}
+
+/// Decompress each page and return it to the worker that claimed the read
+/// so that worker can assemble decode ranges for the entire row group.
+fn decode_pages(
+    pages: OperatorSpec<CompressedPage, impl OperatorFactory<CompressedPage> + 'static>,
+    page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
+    use_page_cache: bool,
+    add_row_group_metadata: bool,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
+) -> RecordBatchOperatorSpec {
+    let n = pages.dispatcher().worker_count();
+    let topology = pages.dispatcher().topology();
+    let decompressed = pages.chain(
+        page_channels,
+        (0..n)
+            .map(|_| DecompressorFactory { use_page_cache })
+            .collect(),
+    );
     // Two allocators per worker: one for the dictionaries its range cutter
     // builds, which live as long as their row group, and one for the batches
     // its decoder emits, which usually die before the next one is built. Kept
@@ -50,15 +106,7 @@ where
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
     let batch_allocators: Vec<Arc<WorkerAllocator>> =
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    let decoded = input
-        .chain(
-            stealable::<RowGroupBuffer>(topology).into_iter().collect(),
-            (0..n).map(|_| IndexerFactory::new()).collect(),
-        )
-        .chain(
-            stealable::<CompressedPage>(topology).into_iter().collect(),
-            (0..n).map(|_| DecompressorFactory::new()).collect(),
-        )
+    let decoded = decompressed
         .chain(
             return_to_worker_mpsc::<DecompressedPage>(n)
                 .into_iter()
@@ -66,7 +114,6 @@ where
             dictionary_allocators
                 .into_iter()
                 .map(|allocator| RangeCutterFactory {
-                    projection: projection.clone(),
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
                     allocator,
@@ -83,7 +130,7 @@ where
             batch_allocators
                 .into_iter()
                 .map(|allocator| DecoderFactory {
-                    batch_size,
+                    batch_size: RECORD_BATCH_SIZE,
                     add_row_group_metadata,
                     allocator,
                 })
@@ -152,32 +199,24 @@ pub fn table_input_with_filter_and_eq_predicates(
     if projection.indices().is_empty() {
         return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
     }
-    // Counts the row groups the whole scan has claimed but not yet cut into
-    // decode ranges. The injector increments it on claim, the range cutters
-    // decrement it, and a Top-N scan throttles its claims against it while
-    // its boundary converges (see `RowGroupInjector`).
-    let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
     let reads_ahead_of_cpu_work = scan_order.is_none();
-    let (in_memory_injector, io_row_groups_injector) =
+    let (in_memory_injector, io_row_groups_injector, outstanding_row_groups) =
         RowGroupInjectorFactory::create_by_expected_need(
             table,
             projection.clone(),
             filter,
             scan_order,
-            outstanding_row_groups.clone(),
             dispatcher.topology().node_count,
         );
     let siblings = Arc::new(AtomicUsize::new(n));
-    let shared_projection = Arc::new(projection.clone());
     let read_medium = table.get_read_medium();
     let factories: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
         .into_iter()
         .map(|uncached_row_groups_channel| {
             RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
-                    shared_projection.clone(),
                     read_medium,
                     reads_ahead_of_cpu_work,
                     io_row_groups_injector.clone(),
@@ -192,8 +231,8 @@ pub fn table_input_with_filter_and_eq_predicates(
     let input = OperatorSpec::new(dispatcher.clone(), factories);
     read_parquet(
         input,
-        projection,
-        RECORD_BATCH_SIZE,
+        true,  // use_page_cache
+        false, // prefer_request_order
         add_row_group_metadata,
         eq_predicates,
         outstanding_row_groups,
@@ -225,7 +264,7 @@ pub fn materialize(
     // all pin one worker.
     let host = dispatcher.next_worker();
     let read_medium = table.get_read_medium();
-    let shared_projection = Arc::new(projection.clone());
+    let shared_projection = Arc::new(projection);
     let factories: Vec<_> = to_single_worker_mpsc::<RecordBatch>(n, host)
         .into_iter()
         .zip(stealable::<QueryRowGroupMetadata>(dispatcher.topology()))
@@ -240,13 +279,16 @@ pub fn materialize(
                 UnaryOperatorFactory::new(
                     UnaryOperatorFactory::new(
                         heads.pop_front().unwrap(),
-                        MaterializerFactory::new(table.clone(), io_row_groups_channel.clone()),
+                        MaterializerFactory::new(
+                            table.clone(),
+                            shared_projection.clone(),
+                            io_row_groups_channel.clone(),
+                        ),
                         rb_ch,
                         siblings_materializer.clone(),
                         dispatcher.plan_node_id(),
                     ),
                     RowGroupFetcherFactory::new(
-                        shared_projection.clone(),
                         read_medium,
                         true,
                         io_row_groups_channel,
@@ -262,12 +304,10 @@ pub fn materialize(
     let input = OperatorSpec::new(dispatcher, factories);
     read_parquet(
         input,
-        projection,
-        RECORD_BATCH_SIZE,
-        false,
+        true,  // use_page_cache
+        false, // prefer_request_order
+        false, // add_row_group_metadata
         Arc::new(Vec::new()),
-        // The materializer path claims by explicit row-group requests, not the
-        // injector, so this count is never consulted.
-        Arc::new(AtomicUsize::new(0)),
+        None,
     )
 }

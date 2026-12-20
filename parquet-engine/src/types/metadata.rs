@@ -9,7 +9,8 @@
 //! decompressor to locate pages on disk.
 
 use crate::thrift::general::CompressionCodec;
-use crate::types::leaves::projected_leaves;
+use crate::types::leaves::{plan_leaves, resolve_output_reads};
+use crate::types::page_locations::{LeafPages, PageLocation};
 use crate::types::table::ParquetTable;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, Scalar, downcast_primitive_array};
@@ -186,6 +187,9 @@ pub struct ColumnChunkMeta {
     ///
     /// [`ColumnResolution::ByFieldId`]: crate::ColumnResolution::ByFieldId
     pub absent: bool,
+    /// Range in the file's page location array for this column chunk.
+    /// Empty when the chunk has no offset index.
+    pub pages: Range<u32>,
 }
 
 impl ColumnChunkMeta {
@@ -205,6 +209,7 @@ impl ColumnChunkMeta {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: true,
+            pages: 0..0,
         }
     }
 }
@@ -226,6 +231,9 @@ pub struct RowGroupMetadata {
     /// The whole file's statistics, shared by every row group in it and read at
     /// this row group's `file_row_group_idx`.
     pub(crate) statistics: Arc<FileStatistics>,
+    /// Data pages shared by all row groups in this file. Each column
+    /// chunk stores its own range in this array.
+    pub(crate) page_locations: Arc<[PageLocation]>,
     /// Total number of rows in this row group, deleted ones included.
     pub num_rows: i64,
     /// The position in the file of this row group's first row: how many rows
@@ -252,6 +260,13 @@ pub struct RowGroupMetadata {
 }
 
 impl RowGroupMetadata {
+    /// Pages in file order for this leaf. Missing chunks and chunks
+    /// without an offset index return an empty slice.
+    pub fn list_pages(&self, leaf: usize) -> &[PageLocation] {
+        let pages = &self.columns[leaf].pages;
+        &self.page_locations[pages.start as usize..pages.end as usize]
+    }
+
     /// How a scan's custom stats name this row group in a query's live
     /// stats: where its file is (see
     /// [`OpenFile::location`](dispatch::io::OpenFile::location)) and its
@@ -375,9 +390,21 @@ impl RowGroupMetadata {
 pub enum RowSelection {
     /// Every row of the row group.
     All,
+    /// Contiguous input positions within the row group, excluding the end.
+    Range(Range<u32>),
     /// The sorted row indices that survived predicate evaluation, shared
     /// by every page and range of the row group.
     Indices(Arc<[u32]>),
+}
+
+/// One allocation per read, shared by its pages and decode ranges.
+/// A second read of the same row group gets independent state.
+#[derive(Default)]
+struct ReadRequest {
+    /// A dictionary ruled out the request, so decompression can stop.
+    pruned: AtomicBool,
+    /// The cutter has emitted the last range or pruned the request.
+    closed: AtomicBool,
 }
 
 /// Row-group metadata augmented with per-query filtering state.
@@ -390,25 +417,48 @@ pub struct QueryRowGroupMetadata {
     pub row_group_metadata: Arc<RowGroupMetadata>,
     /// The rows read through this metadata.
     selection: RowSelection,
+    /// The table columns read through this metadata.
+    projection: Arc<Projection>,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
     pub row_group_index: usize,
-    /// Shared across every page of this row group: flipped once the row group
-    /// is pruned (a dictionary excludes a pushed-down equality constant), so
-    /// the decompressor skips the remaining, not-yet-touched pages instead of
-    /// decompressing them only to be discarded.
-    pruned: Arc<AtomicBool>,
+    /// Position in the producer's request queue when reads share a release order.
+    /// Ordinary scans have no release order and ignore this field.
+    pub(crate) request_number: usize,
+    request: Arc<ReadRequest>,
 }
 
 impl QueryRowGroupMetadata {
-    /// Metadata for reading the `selection` of row group `index`.
-    pub fn new(table: &ParquetTable, index: usize, selection: RowSelection) -> Self {
+    /// Read the projected columns and selected rows of row group `index`.
+    pub fn new(
+        table: &ParquetTable,
+        index: usize,
+        selection: RowSelection,
+        projection: Arc<Projection>,
+    ) -> Self {
         Self {
             row_group_metadata: table.row_groups[index].clone(),
             selection,
+            projection,
             row_group_index: index,
-            pruned: Arc::new(AtomicBool::new(false)),
+            request_number: 0,
+            request: Arc::default(),
         }
+    }
+
+    /// Identifies a read while it is alive. All clones share the allocation.
+    /// The cutter and decoder each hold a clone for as long as they use the
+    /// ID, so a reused address can never match an earlier read.
+    pub(crate) fn request_id(&self) -> usize {
+        Arc::as_ptr(&self.request).addr()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.request.closed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.request.closed.store(true, Ordering::Relaxed);
     }
 
     /// The rows read through this metadata.
@@ -416,16 +466,21 @@ impl QueryRowGroupMetadata {
         &self.selection
     }
 
+    /// The table columns read through this metadata.
+    pub fn projection(&self) -> &Arc<Projection> {
+        &self.projection
+    }
+
     /// Whether this row group has been pruned (no row can match a pushed-down
     /// predicate), so its remaining pages need not be decompressed or decoded.
     pub fn is_pruned(&self) -> bool {
-        self.pruned.load(Ordering::Relaxed)
+        self.request.pruned.load(Ordering::Relaxed)
     }
 
     /// Mark this row group pruned. Visible (best-effort) to every page sharing
     /// this metadata — in particular to the decompressor handling later pages.
     pub fn mark_pruned(&self) {
-        self.pruned.store(true, Ordering::Relaxed);
+        self.request.pruned.store(true, Ordering::Relaxed);
     }
 
     /// Get the corresponding RowGroupMetadata from the table
@@ -445,14 +500,32 @@ impl QueryRowGroupMetadata {
         self.row_group_index
     }
 
-    /// The compressed bytes of the chunks a read of `projection` fetches. A
-    /// nested column counts every leaf chunk under it, and a pushed extract
-    /// counts the leaves it reads.
-    pub fn compute_projected_bytes(&self, projection: &Projection) -> usize {
-        let fields = self.row_group_metadata.schema.fields();
-        projected_leaves(fields, self, projection)
+    /// Distinct file leaf indices in the order the reader fetches them.
+    pub fn projected_leaves(&self) -> Vec<usize> {
+        let fields = self.get_metadata().schema.fields();
+        let reads = resolve_output_reads(fields, self, self.projection());
+        plan_leaves(&reads).file_leaves
+    }
+
+    /// With an offset index a contiguous selection only needs the pages
+    /// it overlaps. Otherwise read the full chunk and filter in the indexer.
+    pub fn selected_pages(&self, leaf: usize) -> Option<LeafPages> {
+        match self.selection() {
+            RowSelection::Range(rows) => LeafPages::for_rows(self.get_metadata(), leaf, rows),
+            _ => None,
+        }
+    }
+
+    /// The compressed bytes of the chunks a read of the projection fetches.
+    /// A nested column counts every leaf chunk under it, and a pushed
+    /// extract counts the leaves it reads.
+    pub fn compute_projected_bytes(&self) -> usize {
+        self.projected_leaves()
             .iter()
-            .map(|&leaf| self.columns()[leaf].total_compressed_size as usize)
+            .map(|&leaf| match self.selected_pages(leaf) {
+                Some(pages) => pages.file_ranges().map(|range| range.len).sum(),
+                None => self.columns()[leaf].total_compressed_size as usize,
+            })
             .sum()
     }
 }
@@ -474,6 +547,7 @@ mod tests {
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
             absent: false,
+            pages: 0..0,
         }
     }
 
@@ -491,10 +565,13 @@ mod tests {
             columns: vec![chunk_of(10), chunk_of(20), chunk_of(300)],
             ..(*crate::test_utils::dummy_row_group()).clone()
         })]);
-        let row_group = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let point = Arc::new(Projection::columns([0]));
+        let label = Arc::new(Projection::columns([1]));
+        let read_of_point = QueryRowGroupMetadata::new(&table, 0, RowSelection::All, point);
+        let read_of_label = QueryRowGroupMetadata::new(&table, 0, RowSelection::All, label);
 
-        let point_bytes = row_group.compute_projected_bytes(&Projection::columns([0]));
-        let label_bytes = row_group.compute_projected_bytes(&Projection::columns([1]));
+        let point_bytes = read_of_point.compute_projected_bytes();
+        let label_bytes = read_of_label.compute_projected_bytes();
 
         assert_eq!(point_bytes, 30);
         assert_eq!(label_bytes, 300);

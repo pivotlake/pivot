@@ -104,25 +104,28 @@ impl UnaryFactory<DataFile, FileRowGroups> for MetadataFetcherFactory {
     }
 }
 
-/// Build the scan metadata for a file a worker has just uploaded, from the footer
-/// metadata the writer already produced. This skips both scheduling a nested
-/// metadata dataflow from a worker and re-parsing a footer we just wrote; only
-/// the open_file has to be bound now, since it names the stored file that future
-/// scans read and exists only once the upload has landed.
+/// Use the writer's footer and page locations to build scan metadata.
+/// Only the file handle needs to be opened after upload. This avoids an
+/// extra read of the file and a nested dataflow on the upload worker.
 pub fn file_row_groups_from_metadata(
     file: FileRef,
     source: DataFileLocation,
     metadata: crate::thrift::footer::FileMetaData,
+    page_locations: crate::types::page_locations::FilePageLocations,
     table_columns: &TableColumns,
 ) -> Result<FileRowGroups, crate::ParquetTableError> {
     let open_file = source
         .open_read(file.size)
         .map_err(crate::ParquetTableError::IO)?;
-    let row_groups =
-        crate::types::table::row_groups_from_metadata(metadata, open_file, table_columns)?
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+    let row_groups = crate::types::table::row_groups_from_metadata(
+        metadata,
+        page_locations,
+        open_file,
+        table_columns,
+    )?
+    .into_iter()
+    .map(Arc::new)
+    .collect();
     Ok(FileRowGroups { file, row_groups })
 }
 

@@ -231,9 +231,8 @@ impl RowGroupInjectorFactory {
         projection: Projection,
         filter: Option<RowGroupFilter>,
         scan_order: Option<ScanOrder>,
-        outstanding_row_groups: Arc<AtomicUsize>,
         node_count: usize,
-    ) -> (Self, Self) {
+    ) -> (Self, Self, Option<Arc<AtomicUsize>>) {
         let in_memory_queues: RowGroupQueues =
             Arc::new((0..node_count).map(|_| Injector::new()).collect());
         let io_row_group_queues: RowGroupQueues =
@@ -242,13 +241,16 @@ impl RowGroupInjectorFactory {
             Some(order) => steal_order(table, order),
             None => plain_scan_order(table, &projection),
         };
+        let projection = Arc::new(projection);
         let row_groups: Vec<QueryRowGroupMetadata> = order
             .iter()
-            .map(|&idx| QueryRowGroupMetadata::new(table, idx, RowSelection::All))
+            .map(|&idx| {
+                QueryRowGroupMetadata::new(table, idx, RowSelection::All, projection.clone())
+            })
             .collect();
         let speculation = scan_order.map(|_| {
             Arc::new(SpeculationGate {
-                outstanding: outstanding_row_groups,
+                outstanding: Arc::new(AtomicUsize::new(0)),
                 admitted_claims: AtomicUsize::new(0),
                 remaining: AtomicUsize::new(row_groups.len()),
             })
@@ -275,13 +277,14 @@ impl RowGroupInjectorFactory {
             filter: filter.clone(),
             speculation: speculation.clone(),
         };
+        let outstanding = speculation.as_ref().map(|gate| gate.outstanding.clone());
         let io_row_groups = Self {
             row_group_queues: io_row_group_queues,
             queues_claimed_first,
             filter,
             speculation,
         };
-        (in_memory_row_groups, io_row_groups)
+        (in_memory_row_groups, io_row_groups, outstanding)
     }
 }
 
@@ -556,12 +559,14 @@ mod tests {
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: false,
                 absent: false,
+                pages: 0..0,
             }],
             statistics: Arc::default(),
             num_rows: 0,
             file_row_offset: 0,
             deleted_rows: None,
             file_row_group_idx: 0,
+            page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })
     }

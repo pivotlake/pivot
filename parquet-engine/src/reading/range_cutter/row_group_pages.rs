@@ -93,7 +93,7 @@ struct RangeContents {
     ranges_left: Arc<AtomicUsize>,
     /// The scan's count of row groups claimed but not yet decoded, released
     /// with the row group's last range.
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
 
 impl DecodeRange {
@@ -122,10 +122,10 @@ impl DecodeRange {
     /// Records the range as decoded, and the row group with it when this was
     /// its last range.
     pub fn decoded(self) {
-        if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0
-                .outstanding_row_groups
-                .fetch_sub(1, Ordering::Relaxed);
+        if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(outstanding) = &self.0.outstanding_row_groups
+        {
+            outstanding.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -139,10 +139,10 @@ struct ColumnPages {
     /// Indexed by page number; `None` until the page arrives, and again
     /// once the last range over it has been cut.
     pages: Vec<Option<Arc<StoredPage>>>,
-    /// How many pages, from the first, have arrived without a gap, and the
-    /// rows they span.
+    /// Number of requested pages received without a gap from the first.
     contiguous_pages: usize,
-    contiguous_rows: u32,
+    /// Exclusive input row position reached by those pages.
+    contiguous_end_row: u32,
 }
 
 /// The pages of one row group as they arrive, and the ranges cut from them.
@@ -156,7 +156,7 @@ pub(crate) struct RowGroupPages {
     /// pages for before the range can be decoded.
     rows_needed: Vec<u32>,
     ranges_left: Arc<AtomicUsize>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
 
 impl RowGroupPages {
@@ -165,18 +165,21 @@ impl RowGroupPages {
     pub(crate) fn new(
         metadata: QueryRowGroupMetadata,
         plan: Arc<DecodePlan>,
-        outstanding_row_groups: Arc<AtomicUsize>,
+        outstanding_row_groups: Option<Arc<AtomicUsize>>,
     ) -> Self {
         let row_group_rows = metadata.num_rows().max(0) as u32;
+        let split_ranges = |rows: Range<u32>| {
+            let end = rows.end;
+            let ranges: Vec<_> = rows
+                .step_by(DECODE_RANGE_ROWS as usize)
+                .map(|start| start..start.saturating_add(DECODE_RANGE_ROWS).min(end))
+                .collect();
+            let rows_needed = ranges.iter().map(|range| range.end).collect();
+            (ranges, rows_needed)
+        };
         let (ranges, rows_needed) = match metadata.selection() {
-            RowSelection::All => {
-                let ranges: Vec<Range<u32>> = (0..row_group_rows)
-                    .step_by(DECODE_RANGE_ROWS as usize)
-                    .map(|start| start..(start + DECODE_RANGE_ROWS).min(row_group_rows))
-                    .collect();
-                let rows_needed = ranges.iter().map(|range| range.end).collect();
-                (ranges, rows_needed)
-            }
+            RowSelection::All => split_ranges(0..row_group_rows),
+            RowSelection::Range(rows) => split_ranges(rows.clone()),
             // The surviving rows of a row group are decoded as one range:
             // their masks address pages by row group position, so the whole
             // row group has to be in place.
@@ -192,7 +195,7 @@ impl RowGroupPages {
                 needs_dictionary: false,
                 pages: Vec::new(),
                 contiguous_pages: 0,
-                contiguous_rows: 0,
+                contiguous_end_row: 0,
             })
             .collect();
         Self {
@@ -243,7 +246,8 @@ impl RowGroupPages {
             content,
         }));
         while let Some(Some(next)) = pages.pages.get(pages.contiguous_pages) {
-            pages.contiguous_rows += next.rows;
+            // A partial read may begin well into the input row group.
+            pages.contiguous_end_row = next.row_span().end;
             pages.contiguous_pages += 1;
         }
     }
@@ -257,7 +261,7 @@ impl RowGroupPages {
                 if pages.needs_dictionary && pages.dictionary.is_none() {
                     0
                 } else {
-                    pages.contiguous_rows
+                    pages.contiguous_end_row
                 }
             })
             .min()
@@ -323,10 +327,10 @@ mod tests {
     use crate::types::table::ParquetTable;
 
     fn pages_of(table: &Arc<ParquetTable>) -> RowGroupPages {
-        let metadata = QueryRowGroupMetadata::new(table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(table, RowSelection::All);
         let plan =
             DecodePlan::new(&metadata, &Projection::all_from_schema(table.schema()), &[]).unwrap();
-        RowGroupPages::new(metadata, Arc::new(plan), Arc::new(AtomicUsize::new(1)))
+        RowGroupPages::new(metadata, Arc::new(plan), None)
     }
 
     fn data_page(rows: u32) -> PageContent {

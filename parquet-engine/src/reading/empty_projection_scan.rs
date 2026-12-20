@@ -43,8 +43,14 @@ pub(crate) fn empty_projection_scan(
 ) -> RecordBatchOperatorSpec {
     let n = dispatcher.worker_count();
     let row_groups = Arc::new(Injector::new());
-    for idx in plain_scan_order(table, &Projection::columns([])) {
-        row_groups.push(QueryRowGroupMetadata::new(table, idx, RowSelection::All));
+    let no_columns = Arc::new(Projection::columns([]));
+    for idx in plain_scan_order(table, &no_columns) {
+        row_groups.push(QueryRowGroupMetadata::new(
+            table,
+            idx,
+            RowSelection::All,
+            no_columns.clone(),
+        ));
     }
     let factories = (0..n).map(|_| EmptyProjectionScanFactory {
         row_groups: row_groups.clone(),
@@ -166,6 +172,7 @@ mod tests {
                     num_rows: *rows,
                     deleted_rows: deleted_rows(0, deleted),
                     file_row_group_idx: index,
+                    page_locations: Arc::from([]),
                     live_decompressed_pages: Arc::default(),
                     ..(*dummy).clone()
                 })

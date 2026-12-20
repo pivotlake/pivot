@@ -210,6 +210,10 @@ impl RowGroupDecoder {
         })
     }
 
+    pub fn request_id(&self) -> usize {
+        self.metadata.request_id()
+    }
+
     pub fn row_group_index(&self) -> usize {
         self.metadata.row_group_index
     }
@@ -290,7 +294,7 @@ impl RowGroupDecoder {
         let data = match &page.content {
             PageContent::Data(data) => {
                 let filter_mask = match self.metadata.selection() {
-                    RowSelection::All if page.first_row < rows.start => {
+                    RowSelection::All | RowSelection::Range(_) if page.first_row < rows.start => {
                         let span = page.row_span();
                         Some(FilterMask::for_row_range(
                             span.start,
@@ -298,7 +302,7 @@ impl RowGroupDecoder {
                             &(rows.start..span.end),
                         ))
                     }
-                    RowSelection::All => None,
+                    RowSelection::All | RowSelection::Range(_) => None,
                     RowSelection::Indices(_) => data.filter_mask.clone(),
                 };
                 DecompressedPageType::Data(DataPage {
@@ -328,7 +332,7 @@ impl RowGroupDecoder {
     fn live_rows_of(&self, rows: &Range<u32>) -> Option<BooleanBuffer> {
         let metadata = self.metadata.get_metadata();
         if metadata.deleted_rows.is_none()
-            || !matches!(self.metadata.selection(), RowSelection::All)
+            || matches!(self.metadata.selection(), RowSelection::Indices(_))
             || metadata.count_deleted_in(rows.clone()) == 0
         {
             return None;

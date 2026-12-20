@@ -20,8 +20,8 @@
 //!   worker has no other work, and asks for the others ahead of the worker's
 //!   CPU work, bounded by the worker's read-ahead budgets of bytes.
 
-/// Builds one worker's [`RowGroupFetcher`], carrying the scan's projection,
-/// the medium its table is read from (see
+/// Builds one worker's [`RowGroupFetcher`], carrying the medium its table
+/// is read from (see
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
 /// the receiver the row groups expected to need a read wait in (a table
@@ -29,27 +29,30 @@
 /// materialization's materializer sends them to), and the queue every
 /// worker's fetcher pushes the uncached row groups to and takes them from.
 pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
-    projection: std::sync::Arc<crate::types::projection::Projection>,
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
     io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
-    uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
+    /// Shared by the workers that release non-key reads in request order.
+    release_order: Option<std::sync::Arc<ReleaseOrder>>,
+    use_page_cache: bool,
+    /// Only scans that probe the cache can discover unexpected misses.
+    cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
 }
 
 impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     pub fn new(
-        projection: std::sync::Arc<crate::types::projection::Projection>,
         read_medium: dispatch::io::ReadMedium,
         reads_ahead_of_cpu_work: bool,
         io_row_groups_receiver_factory: IoRowGroupsReceiverFactory,
         uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
-            projection,
             read_medium,
             reads_ahead_of_cpu_work,
             io_row_groups_receiver_factory,
-            uncached_row_groups_channel,
+            release_order: None,
+            use_page_cache: true,
+            cache_misses: Some(uncached_row_groups_channel),
         }
     }
 }
@@ -65,22 +68,22 @@ where
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        let (uncached_row_groups_sender, uncached_row_groups_receiver) =
-            dispatch::ChannelFactory::build(self.uncached_row_groups_channel);
         Built::new(RowGroupFetcher::new(
-            self.projection,
             self.read_medium,
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
             dispatch::RootChannelFactory::build(self.io_row_groups_receiver_factory, context),
-            uncached_row_groups_sender,
-            uncached_row_groups_receiver,
+            self.use_page_cache,
+            self.cache_misses.map(dispatch::ChannelFactory::build),
+            self.release_order,
             context.create_custom_stat_sender(),
         ))
     }
 }
 mod fetcher;
+mod release_order;
+pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::fetching::fetcher::RowGroupFetcher;

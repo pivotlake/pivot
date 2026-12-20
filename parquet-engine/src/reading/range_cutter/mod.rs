@@ -1,7 +1,7 @@
 //! Cuts each row group's rows into [`DecodeRange`]s as its pages arrive.
 //!
 //! One cutter runs on every worker, fed the decompressed pages of the row
-//! groups that worker claimed. It collects them per row group in a
+//! groups that worker claimed. It collects them per read request in a
 //! [`RowGroupPages`], and as soon as every column has the pages covering
 //! the next range, emits that range as a job carrying those pages for the
 //! decoders. The jobs go out in row order, so the worker's own decoder
@@ -21,8 +21,7 @@ use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DICTIONARY;
 use crate::types::page::{DecompressedPage, DecompressedPageType};
-use crate::types::projection::Projection;
-use ahash::{HashMap, HashSet};
+use ahash::HashMap;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use dispatch::{Sender, Unary, UnaryFactory};
@@ -32,8 +31,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Factory for creating [`RangeCutter`] instances, one per worker thread.
 pub struct RangeCutterFactory {
-    /// Which columns are decoded.
-    pub projection: Projection,
     /// Pushed-down equality predicates for dictionary pruning (may be empty).
     pub eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     /// The scan's claimed-but-not-yet-decoded row-group count, shared with
@@ -41,7 +38,7 @@ pub struct RangeCutterFactory {
     /// unarmed Top-N scan against it. A row group counts until its last
     /// range is decoded, on whichever worker; one that is pruned or empty
     /// is released here.
-    pub outstanding_row_groups: Arc<AtomicUsize>,
+    pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -51,7 +48,6 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
 
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RangeCutter::new(
-            self.projection,
             self.eq_predicates,
             self.outstanding_row_groups,
             self.allocator,
@@ -73,50 +69,46 @@ struct OpenRowGroup {
 /// Collects the pages of this worker's row groups and emits their
 /// [`DecodeRange`]s.
 pub struct RangeCutter {
-    projection: Projection,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     /// Slab allocator for the dictionaries built here, the worker's own.
     allocator: Arc<WorkerAllocator>,
     /// What this cutter reports each row group a dictionary prunes through.
     /// It sends nothing for a query without live stats.
     custom_stat_sender: dispatch::CustomStatSender,
+    /// Reads still waiting for pages, keyed by request ID. One input
+    /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
-    /// Row groups whose ranges are all emitted or that were pruned; a page
-    /// arriving late for one is dropped.
-    closed: HashSet<usize>,
-    outstanding_row_groups: Arc<AtomicUsize>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
 
 impl RangeCutter {
     pub fn new(
-        projection: Projection,
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-        outstanding_row_groups: Arc<AtomicUsize>,
+        outstanding_row_groups: Option<Arc<AtomicUsize>>,
         allocator: Arc<WorkerAllocator>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
-            projection,
             eq_predicates,
             allocator,
             custom_stat_sender,
             open: HashMap::default(),
-            closed: HashSet::default(),
             outstanding_row_groups,
         }
     }
 
-    /// Forgets `row_group_index`: its pages from here on are dropped. A row
-    /// group closed with no range to decode is released from the scan's
-    /// outstanding count here, as no decoder will.
-    fn close(&mut self, row_group_index: usize) {
+    /// Late pages carry the same closed flag. Keeping it on the request
+    /// lets us forget the ID as soon as we emit the last range.
+    fn close(&mut self, request_id: usize) {
         let open = self
             .open
-            .remove(&row_group_index)
-            .expect("a row group is closed once");
-        self.closed.insert(row_group_index);
-        if open.pages.range_count() == 0 || open.pages.metadata().is_pruned() {
-            self.outstanding_row_groups.fetch_sub(1, Ordering::Relaxed);
+            .remove(&request_id)
+            .expect("a request is closed once");
+        open.pages.metadata().mark_closed();
+        if let Some(outstanding) = &self.outstanding_row_groups
+            && (open.pages.range_count() == 0 || open.pages.metadata().is_pruned())
+        {
+            outstanding.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -124,12 +116,12 @@ impl RangeCutter {
     /// last one.
     fn emit_ready_ranges(
         &mut self,
-        row_group_index: usize,
+        request_id: usize,
         sender: &mut dyn Sender<DecodeRange>,
     ) -> dispatch::UnaryResult<()> {
         let open = self
             .open
-            .get_mut(&row_group_index)
+            .get_mut(&request_id)
             .expect("ranges are emitted for an open row group");
         let ready = open.pages.ready_ranges();
         for index in open.emitted..ready {
@@ -137,7 +129,7 @@ impl RangeCutter {
         }
         open.emitted = ready;
         if open.emitted == open.pages.range_count() {
-            self.close(row_group_index);
+            self.close(request_id);
         }
         Ok(())
     }
@@ -151,13 +143,13 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let metadata = page.query_row_group_metadata.clone();
-        let row_group_index = metadata.row_group_index;
-        if self.closed.contains(&row_group_index) {
+        let request_id = metadata.request_id();
+        if metadata.is_closed() {
             return Ok(());
         }
-        if !self.open.contains_key(&row_group_index) {
+        if !self.open.contains_key(&request_id) {
             let plan = Arc::new(
-                DecodePlan::new(&metadata, &self.projection, &self.eq_predicates)
+                DecodePlan::new(&metadata, metadata.projection(), &self.eq_predicates)
                     .map_err(crate::op_err)?,
             );
             let leaf_decoders = plan
@@ -166,7 +158,7 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
             let pages =
                 RowGroupPages::new(metadata.clone(), plan, self.outstanding_row_groups.clone());
             self.open.insert(
-                row_group_index,
+                request_id,
                 OpenRowGroup {
                     pages,
                     emitted: 0,
@@ -174,7 +166,7 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                 },
             );
         }
-        let open = self.open.get_mut(&row_group_index).unwrap();
+        let open = self.open.get_mut(&request_id).unwrap();
         let column = page.column_idx;
         match page.data {
             DecompressedPageType::Dict { header, data } => {
@@ -195,7 +187,7 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                             .report(ROW_GROUP_PRUNED_BY_DICTIONARY, || {
                                 metadata.row_group_metadata.describe_for_live_stats()
                             });
-                        self.close(row_group_index);
+                        self.close(request_id);
                         return Ok(());
                     }
                     BuiltDictionary::Built(dictionary) => {
@@ -224,7 +216,7 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                 );
             }
         }
-        self.emit_ready_ranges(row_group_index, output)
+        self.emit_ready_ranges(request_id, output)
     }
 
     fn finish(&mut self, _output: &mut dyn Sender<DecodeRange>) -> dispatch::UnaryResult<bool> {
@@ -270,12 +262,14 @@ mod tests {
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: true,
                 absent: false,
+                pages: 0..0,
             }],
             statistics: Arc::default(),
             num_rows,
             file_row_offset: 0,
             deleted_rows: None,
             file_row_group_idx: 0,
+            page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })]))
     }
@@ -311,9 +305,9 @@ mod tests {
     fn a_row_group_is_cut_into_ranges_in_row_order() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 40_000);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
 
-        let ranges = cut(&table, row_number_pages(&metadata, 40_000, 20_000));
+        let ranges = cut(row_number_pages(&metadata, 40_000, 20_000));
 
         assert_eq!(range_starts(&ranges), vec![0, 16_384, 32_768]);
         assert_eq!(ranges[2].rows(), 32_768..40_000);
@@ -325,10 +319,10 @@ mod tests {
     fn a_range_waits_for_the_pages_before_it() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 40_000);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let mut pages = row_number_pages(&metadata, 40_000, 20_000);
         let first_page = pages.remove(0);
-        let mut cutter = new_cutter(&table, Vec::new());
+        let mut cutter = new_cutter(Vec::new());
 
         let before = feed_unary(&mut cutter, pages);
         let ranges = feed_unary(&mut cutter, vec![first_page]);
@@ -341,10 +335,10 @@ mod tests {
     fn a_range_waits_for_every_column() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a", "b"]), 3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page_a = make_data_page(metadata.clone(), 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
         let page_b = make_data_page(metadata, 1, encode_i32s(&[40, 50, 60]), 3, 0, 0);
-        let mut cutter = new_cutter(&table, Vec::new());
+        let mut cutter = new_cutter(Vec::new());
 
         let after_one = feed_unary(&mut cutter, vec![page_a]);
         let after_both = feed_unary(&mut cutter, vec![page_b]);
@@ -357,11 +351,11 @@ mod tests {
     fn a_page_arriving_after_the_last_range_is_dropped() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata.clone(), 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
         let late_page = make_data_page(metadata, 0, encode_i32s(&[99]), 1, 1, 3);
 
-        let ranges = cut(&table, vec![page, late_page]);
+        let ranges = cut(vec![page, late_page]);
 
         assert_eq!(ranges.len(), 1);
     }
@@ -372,13 +366,12 @@ mod tests {
     fn the_outstanding_count_is_released_after_the_last_range_is_decoded() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
         let outstanding = Arc::new(AtomicUsize::new(1));
         let cutter = RangeCutter::new(
-            Projection::all_from_schema(table.schema()),
             Arc::new(Vec::new()),
-            outstanding.clone(),
+            Some(outstanding.clone()),
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -396,12 +389,11 @@ mod tests {
     fn a_dictionary_excluding_the_constant_prunes_the_row_group() {
         init_test_free_pool(4);
         let table = i32_dictionary_table(3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let dict = i32_dict_page(metadata.clone(), &[10, 20]);
         let cutter = RangeCutter::new(
-            Projection::all_from_schema(table.schema()),
             Arc::new(vec![i32_eq_predicate(5)]),
-            Arc::new(AtomicUsize::new(1)),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -419,10 +411,10 @@ mod tests {
     fn a_range_waits_for_a_dictionary_the_footer_does_not_record() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 3);
-        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_rle_data_page(metadata.clone(), 0, &[1, 0, 1], 0);
         let dict = i32_dict_page(metadata, &[10, 20]);
-        let mut cutter = new_cutter(&table, Vec::new());
+        let mut cutter = new_cutter(Vec::new());
 
         let before = feed_unary(&mut cutter, vec![page]);
         let ranges = feed_unary(&mut cutter, vec![dict]);

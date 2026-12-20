@@ -1,6 +1,7 @@
 use super::general::{CompressionCodec, Encoding, PageType, TimeUnit};
 use super::parquet_thrift::*;
 use crate::{general_err, thrift_struct, thrift_union_all_empty};
+use dispatch::io::FileRange;
 use std::io::Write;
 
 // LogicalType is a thrift union where most variants are empty structs. We model
@@ -282,6 +283,45 @@ thrift_struct!(
     pub struct ColumnChunk {
         2: required i64 file_offset;
         3: optional ColumnMetaData meta_data;
+        /// Where the chunk's [`OffsetIndex`] starts in the file.
+        4: optional i64 offset_index_offset;
+        /// How many bytes the chunk's [`OffsetIndex`] is.
+        5: optional i32 offset_index_length;
+    }
+);
+
+impl ColumnChunk {
+    /// Where the chunk's offset index is in the file. `None` when the
+    /// footer records none, only one of the two fields, or an empty range.
+    pub fn find_offset_index(&self) -> Option<FileRange> {
+        self.offset_index_offset
+            .zip(self.offset_index_length)
+            .filter(|&(offset, length)| offset > 0 && length > 0)
+            .map(|(offset, length)| FileRange::new(offset as usize, length as usize))
+    }
+}
+
+thrift_struct!(
+    /// Where one data page of a column chunk is, and which row it starts at.
+    pub struct PageLocation {
+        /// The offset in the file of the page's header.
+        1: required i64 offset;
+        /// The page's size in the file: its header and its compressed body.
+        2: required i32 compressed_page_size;
+        /// The page's first row, counted from the first row of its row group.
+        3: required i64 first_row_index;
+    }
+);
+
+thrift_struct!(
+    /// A column chunk's offset index: the location of each of its data
+    /// pages, in file order. It does not list the dictionary page.
+    ///
+    /// A file keeps its offset indexes after its last row group and before
+    /// its footer. With one, a reader can fetch only the pages that hold
+    /// the rows it wants.
+    pub struct OffsetIndex {
+        1: required list<PageLocation> page_locations;
     }
 );
 
