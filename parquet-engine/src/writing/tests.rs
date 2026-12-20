@@ -330,6 +330,30 @@ fn json_writes_as_a_shredded_variant_column() {
     );
 }
 
+#[test]
+fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
+    let expected = rows(&[r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"]);
+    let files = write(vec![JsonItem(expected.clone())], expected.len());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("objects.parquet");
+    std::fs::write(&path, &files[0]).unwrap();
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+
+    let batches = crate::table_input(
+        dispatch.dispatcher(),
+        &Arc::new(table),
+        dispatch::Projection::columns([0]),
+        false,
+    )
+    .collect()
+    .unwrap();
+    let actual = batches.iter().flat_map(documents).collect::<Vec<_>>();
+    dispatch.exit();
+
+    assert_eq!(actual, expected);
+}
+
 /// Shredding never loses a document: the rows read back are the rows written,
 /// both the shredded fields and the ones left in the binary fallback.
 #[test]

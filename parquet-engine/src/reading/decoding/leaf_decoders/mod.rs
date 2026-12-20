@@ -105,6 +105,14 @@ pub enum BuiltDictionary {
 /// [`ColumnDecoder`](super::column_decoder::ColumnDecoder) so that leaves of
 /// different types can be stored in a single `Vec`.
 pub trait LeafDecoder {
+    /// Keep the definition level just below this optional leaf to distinguish
+    /// an empty enclosing object from an absent one.
+    fn track_parent_validity(&mut self) {}
+    /// Validity of that object for the rows returned by the latest read.
+    fn parent_validity(&self) -> Option<&arrow_buffer::NullBuffer> {
+        None
+    }
+
     /// Returns `true` if at least `size` rows can be decoded from the pages
     /// buffered so far.
     fn available(&self) -> usize;

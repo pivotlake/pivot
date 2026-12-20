@@ -16,7 +16,7 @@ use crate::reading::decoding::leaf_decoders::{
 };
 use crate::types::leaves::{OutputRead, reconstruct_column_from_leaves};
 use crate::types::metadata::ColumnChunkMeta;
-use crate::types::table::REPEATED_LEAF_TYPE;
+use crate::types::table::{REPEATED_LEAF_TYPE, unshredded_variant_fields};
 use arrow_array::types::{
     BinaryViewType, Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -83,14 +83,6 @@ impl OutputTransform {
             }),
         }
     }
-}
-
-/// The canonical unshredded layout an all-NULL variant column uses.
-fn unshredded_variant_fields() -> Fields {
-    Fields::from(vec![
-        Field::new("metadata", DataType::BinaryView, false),
-        Field::new("value", DataType::BinaryView, true),
-    ])
 }
 
 /// An all-NULL variant column over the decoded `metadata` blobs.
@@ -248,13 +240,45 @@ impl ColumnDecoder {
         }
     }
 
+    /// A shredded object can be present even when every child is absent.
+    /// Its first field's optional value sits under a required pair, so the
+    /// level immediately below the leaf tells us whether the object exists.
+    pub(super) fn track_object_validity(&self, decoders: &mut [Box<dyn LeafDecoder>]) {
+        if !crate::is_variant_field(&self.pre_transform_field) {
+            return;
+        }
+        let mut positions = self.leaf_positions.iter();
+        let mut fields = vec![(&self.pre_transform_field, false)];
+        while let Some((field, first_in_object)) = fields.pop() {
+            if let DataType::Struct(children) = field.data_type() {
+                // Required wrappers add no definition level. Follow their
+                // first child until we reach the object's first leaf.
+                let track_first = if field.is_nullable() {
+                    field.name() == "typed_value"
+                } else {
+                    first_in_object
+                };
+                for (index, child) in children.iter().enumerate().rev() {
+                    fields.push((child, track_first && index == 0));
+                }
+            } else {
+                let position = *positions.next().expect("one position per decoded leaf");
+                if first_in_object && field.is_nullable() {
+                    decoders[position].track_parent_validity();
+                }
+            }
+        }
+    }
+
     /// Folds this column's share of the row group's `decoded` leaves into its
     /// output array.
-    pub fn read(&self, decoded: &[ArrayRef]) -> Result<ArrayRef> {
-        let mut leaf_arrays = self
-            .leaf_positions
-            .iter()
-            .map(|&position| decoded[position].clone());
+    pub fn read(&self, decoded: &[ArrayRef], leaves: &[Box<dyn LeafDecoder>]) -> Result<ArrayRef> {
+        let mut leaf_arrays = self.leaf_positions.iter().map(|&position| {
+            (
+                decoded[position].clone(),
+                leaves[position].parent_validity().cloned(),
+            )
+        });
         let column = reconstruct_column_from_leaves(&self.pre_transform_field, &mut leaf_arrays);
         match &self.transform {
             Some(transform) => transform.apply(&column),
