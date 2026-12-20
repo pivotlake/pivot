@@ -1247,6 +1247,66 @@ fn a_column_that_repeats_takes_the_dictionary_however_long_its_values() {
     );
 }
 
+/// A column whose first values are all different looks like one that will not
+/// fit a dictionary, and still takes one when the rest of it repeats them.
+#[test]
+fn a_column_that_starts_distinct_and_then_repeats_takes_the_dictionary() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("label {}", i % 4_000))
+        .collect();
+    let column: ArrayRef = Arc::new(StringArray::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
+/// Equal values next to each other are one dictionary entry also when each
+/// row holds its own copy of the bytes.
+#[test]
+fn equal_values_in_separate_copies_share_a_dictionary_entry() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("a value too long to sit inside a view {}", i / 1_000))
+        .collect();
+    let column: ArrayRef = Arc::new(arrow_array::StringViewArray::from_iter_values(&values));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
+/// Stretches of null and non-null rows read back whether they are longer than
+/// the block their levels are compared in or change inside one.
+#[test]
+fn long_and_short_stretches_of_nulls_read_back() {
+    let values: Vec<Option<i64>> = (0..1_000)
+        .map(|row| (row % 100 < 70 || row % 7 == 0).then_some(row))
+        .collect();
+    let column: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("value", column)])], 100_000);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(values)
+    );
+}
+
 /// A date column that falls out of the dictionary still writes: every step of
 /// the encode path has to know the type, not just the value encoders, and a
 /// small row group is enough to tip a column of few distinct dates out.
@@ -1340,4 +1400,182 @@ fn a_written_file_is_handed_on_with_the_page_locations_a_reader_would_parse() {
     let (handed_on, parsed) = &files[0];
     assert!(handed_on.len() > 1);
     assert_eq!(handed_on, parsed);
+}
+
+#[test]
+fn dictionary_runs_survive_partial_groups_of_packed_indices() {
+    let values = [1, 7, 8, 9, 15, 16, 17, 127, 128, 129, 1025]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, count)| std::iter::repeat_n(index as i64 % 3, count));
+    let column = Int64Array::from_iter_values(values);
+    let input = ColumnsItem(vec![("key", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], 4096);
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
+}
+
+#[test]
+fn a_missing_parent_masks_present_children() {
+    use arrow_array::StructArray;
+    let children: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(4)]));
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![true, false, true, true].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(batch.column(0).as_struct(), &parent);
+}
+
+#[test]
+fn nullable_slices_respect_the_first_validity_bit() {
+    let values = Int64Array::from_iter((0..151).map(|row| (row % 5 < 3).then_some(row)));
+    let slice = values.slice(5, 137);
+    let input = ColumnsItem(vec![("value", Arc::new(slice.clone()))]);
+
+    let files = write(vec![input], 137);
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &slice);
+}
+
+#[test]
+fn distinct_strings_with_identical_ends_still_exceed_the_dictionary_limit() {
+    let values = StringArray::from_iter_values(
+        (0..12000).map(|row| format!("common-prefix-{row:05}-common-suffix")),
+    );
+    let input = ColumnsItem(vec![("label", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], 12000);
+
+    assert!(
+        !leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    let labels = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(labels.as_string::<i32>(), &values);
+}
+
+#[test]
+fn long_strings_that_differ_only_at_the_end_stay_distinct() {
+    let labels = ["same prefix and length A", "same prefix and length B"].repeat(64);
+    let views = arrow_array::StringViewArray::from_iter_values(&labels);
+    let input = ColumnsItem(vec![("label", Arc::new(views))]);
+
+    let files = write(vec![input], labels.len());
+
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(stored.as_string::<i32>(), &StringArray::from(labels));
+}
+
+#[test]
+fn recurring_integer_keys_keep_their_indices_after_many_collisions() {
+    let keys = Int64Array::from_iter_values((0..32768).map(|row| row % 4096));
+    let input = ColumnsItem(vec![("key", Arc::new(keys.clone()))]);
+
+    let files = write(vec![input], keys.len());
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &keys);
+}
+
+#[test]
+fn absent_children_keep_their_parents_validity() {
+    use arrow_array::StructArray;
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let children: ArrayRef = Arc::new(Int64Array::new_null(4));
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![false, true, true, false].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    assert_eq!(read_back(&files[0]).column(0).as_struct(), &parent);
+}
+
+#[test]
+fn repeated_fixed_width_values_preserve_their_high_bytes() {
+    let values = Int64Array::from_iter_values(
+        [0, 1i64 << 56, i64::MIN, i64::MAX]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, 33)),
+    );
+    let input = ColumnsItem(vec![("value", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &values);
+}
+
+#[test]
+fn two_binary_values_can_share_a_page_larger_than_a_ring_buffer() {
+    // 768 KiB is below the page target. Adding 1.5 MiB crosses the slab limit.
+    const FIRST_VALUE_BYTES: usize = 768 * 1024;
+    let mut bytes = vec![0; 3 * FIRST_VALUE_BYTES];
+    for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    let (first, second) = bytes.split_at(FIRST_VALUE_BYTES);
+    let values = BinaryViewArray::from_iter_values([first, second]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], 2);
+
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let file = bytes::Bytes::copy_from_slice(&files[0]);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    let pages = reader.metadata().offset_index().unwrap()[0][0].page_locations();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].compressed_page_size as usize > BUFFER_SIZE);
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
+
+#[test]
+fn binary_pages_survive_changes_in_compression_buffer_size() {
+    const PAGE_BYTES: usize = 1024 * 1024;
+    let first = vec![7_u8; PAGE_BYTES];
+    let oversized = vec![9_u8; BUFFER_SIZE + 1];
+    let values =
+        BinaryViewArray::from_iter_values([first.as_slice(), oversized.as_slice(), b"tail"]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
+
+#[test]
+fn nullable_booleans_preserve_levels_and_partial_bytes() {
+    let column = arrow_array::BooleanArray::from_iter(
+        (0..353).map(|row| (row % 5 != 0).then_some(row % 3 == 0)),
+    );
+    let input = ColumnsItem(vec![("flag", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], column.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
 }

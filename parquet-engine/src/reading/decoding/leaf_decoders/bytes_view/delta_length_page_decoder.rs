@@ -197,7 +197,7 @@ mod tests {
 
     fn encode_page(values: &[&str]) -> Vec<Bytes> {
         let mut page = Vec::new();
-        encode_length_byte_array(&StringViewArray::from(values.to_vec()), &mut page).unwrap();
+        encode_length_byte_array(values.iter().map(|value| value.as_bytes()), &mut page);
         vec![Bytes::from(page)]
     }
 

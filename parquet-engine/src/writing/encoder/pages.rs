@@ -1,12 +1,6 @@
-//! Page mechanics shared by both encode strategies ([`plain`](super::plain) and
-//! [`dictionary`](super::dictionary)): cut a leaf into ~1 MiB pages, frame a
-//! page body behind its definition levels, and wrap it into an [`EncodedPage`].
-//!
-//! Pages are cut in *row* space, not value space: a leaf under a nullable path
-//! stores no value for an absent row but still spends a definition level on it,
-//! so a page's row range and its value range are different things. For the flat
-//! required columns that make up most of a table the two coincide, and a page's
-//! values are a zero-copy slice of the column.
+//! Choose page boundaries and assemble compressed Parquet pages.
+//! Nullable leaves have a definition level for every row but store only
+//! present values. Track both ranges so workers can encode pages independently.
 
 use std::ops::Range;
 
@@ -17,18 +11,19 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BinaryViewArray, StringArray, StringViewArray};
 use arrow_schema::{DataType, TimeUnit};
 
-use dispatch::memory::SlabAllocator;
+use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 
-use super::super::compression;
+use super::super::assembler::run_of;
+use super::super::compression::{self, PageCompressor};
 use super::super::error::{WriteError, WriteResult};
-use super::super::leaves::Leaf;
+use super::super::leaves::{DefLevels, Leaf};
 use super::super::types::EncodedPage;
 use super::rle;
 
 /// Target uncompressed size of one data page. Matches Parquet's usual ~1 MiB
 /// data page size: large enough to amortize per-page overhead and compress
 /// well, small enough to be a useful unit of parallel work.
-const TARGET_PAGE_SIZE: usize = 1024 * 1024;
+pub(super) const TARGET_PAGE_SIZE: usize = 1024 * 1024;
 
 /// Bytes a PLAIN-encoded BYTE_ARRAY value spends before its data: a little-endian
 /// `u32` length prefix (matches the BYTE_ARRAY encoding in [`plain`](super::plain)).
@@ -37,13 +32,14 @@ const BYTE_ARRAY_LEN_PREFIX: usize = size_of::<u32>();
 
 /// One page's extent, in rows and in stored values. The two differ only for a
 /// leaf with absent rows, which spend a definition level but no value.
+#[derive(Clone)]
 pub(super) struct PageRange {
     pub(super) rows: Range<usize>,
     pub(super) values: Range<usize>,
 }
 
 /// Cut a leaf into ~[`TARGET_PAGE_SIZE`] pages of contiguous rows.
-pub(super) fn page_ranges(leaf: &Leaf) -> WriteResult<Vec<PageRange>> {
+pub(super) fn page_ranges(leaf: &Leaf<impl super::ColumnValues>) -> WriteResult<Vec<PageRange>> {
     page_ranges_of_size(leaf, TARGET_PAGE_SIZE)
 }
 
@@ -52,19 +48,42 @@ pub(super) fn page_ranges(leaf: &Leaf) -> WriteResult<Vec<PageRange>> {
 /// is what a shredded path's unused `value` fallback looks like.
 ///
 /// The page is measured in bits, since a boolean's PLAIN form is one.
-fn page_ranges_of_size(leaf: &Leaf, target: usize) -> WriteResult<Vec<PageRange>> {
+fn page_ranges_of_size(
+    leaf: &Leaf<impl super::ColumnValues>,
+    target: usize,
+) -> WriteResult<Vec<PageRange>> {
     let rows = leaf.rows();
     if rows == 0 {
         return Ok(Vec::new());
     }
-    let sizes = PlainSizes::new(&leaf.values)?;
+    // No value adds to a page's size, so all the rows are one page and need
+    // no looking at.
+    if leaf.values.value_count() == 0 {
+        return Ok(vec![PageRange {
+            rows: 0..rows,
+            values: 0..0,
+        }]);
+    }
+    let sizes = leaf
+        .values
+        .fragments()
+        .iter()
+        .map(PlainSizes::new)
+        .collect::<WriteResult<Vec<_>>>()?;
     let target_bits = target * 8;
 
+    let mut positions = leaf
+        .values
+        .stretches_from(0)
+        .flat_map(|(fragment, offsets)| offsets.map(move |offset| (fragment, offset)));
     let mut ranges = Vec::new();
     let (mut row_start, mut value_start, mut value, mut page_bits) = (0, 0, 0, 0usize);
     for row in 0..rows {
         if leaf.is_present(row) {
-            page_bits += sizes.bits_at(value);
+            let (fragment, offset) = positions
+                .next()
+                .expect("every present row has a stored value");
+            page_bits += sizes[fragment].bits_at(offset);
             value += 1;
         }
         if page_bits >= target_bits {
@@ -86,23 +105,25 @@ fn page_ranges_of_size(leaf: &Leaf, target: usize) -> WriteResult<Vec<PageRange>
     Ok(ranges)
 }
 
-/// A data page's body: its definition levels, then the encoded values. Parquet
-/// frames a v1 page's levels as an RLE stream behind a 4-byte little-endian
-/// length; a leaf nothing on whose path is nullable carries no level section at
-/// all, which is what the reader assumes when `max_def_level` is 0.
-pub(super) fn data_page_body(
-    def_levels: Option<&[i16]>,
+/// Write definition levels before the page values. Parquet v1 prefixes
+/// the RLE stream with its length in bytes. Required leaves omit it entirely.
+pub(super) fn start_data_page_body(
+    def_levels: Option<&DefLevels>,
+    rows: Range<usize>,
     max_def_level: i16,
-    values: Vec<u8>,
 ) -> Vec<u8> {
     let Some(levels) = def_levels else {
-        return values;
+        return Vec::new();
     };
-    let levels = rle::encode_levels(levels, max_def_level);
-    let mut body = Vec::with_capacity(BYTE_ARRAY_LEN_PREFIX + levels.len() + values.len());
+    let levels = match levels {
+        DefLevels::Same { level, .. } => {
+            rle::encode_repeated_level(*level, rows.len(), max_def_level)
+        }
+        DefLevels::PerRow(levels) => rle::encode_levels(&levels[rows], max_def_level),
+    };
+    let mut body = Vec::with_capacity(BYTE_ARRAY_LEN_PREFIX + levels.len());
     body.extend_from_slice(&(levels.len() as u32).to_le_bytes());
     body.extend_from_slice(&levels);
-    body.extend_from_slice(&values);
     body
 }
 
@@ -163,7 +184,7 @@ impl<'a> PlainSizes<'a> {
 }
 
 /// Which page to build — everything in the page header except the body sizes,
-/// which [`assemble_page`] fills in after compressing.
+/// which [`PageAssembler::assemble_page`] fills in after compressing.
 pub(super) enum PageKind {
     Data {
         num_values: usize,
@@ -174,73 +195,124 @@ pub(super) enum PageKind {
     },
 }
 
-/// Compress `raw` (an encoded page body), prepend the page header, and tally
-/// the sizes into an [`EncodedPage`].
-pub(super) fn assemble_page(
-    num_rows: i64,
-    raw: Vec<u8>,
-    kind: PageKind,
-    codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<EncodedPage> {
-    let compressed = compression::compress(codec, &raw)?;
-    let (page_type, data_page_header, dictionary_page_header) = match kind {
-        PageKind::Data {
-            num_values,
-            encoding,
-        } => (
-            PageType::DATA_PAGE,
-            Some(DataPageHeader {
-                num_values: num_values as i32,
+/// Makes pages out of encoded page bodies, in ring memory.
+pub(in crate::writing) struct PageAssembler {
+    /// Allocates one or more slabs per page, retained until the page is written.
+    page_allocator: SlabAllocator,
+    /// Carves the bytes a page body is compressed into. They are dropped once
+    /// the page is copied behind its header, before the next page asks for its
+    /// own, so every page is compressed into the start of one ring buffer.
+    compressed_allocator: SlabAllocator,
+    compressor: PageCompressor,
+}
+
+impl PageAssembler {
+    /// Takes two ring buffers, so an encoder builds this on its first page.
+    pub(in crate::writing) fn new() -> Self {
+        Self {
+            page_allocator: SlabAllocator::new(false),
+            compressed_allocator: SlabAllocator::new(false),
+            compressor: PageCompressor::new(),
+        }
+    }
+
+    /// Compress `raw` (an encoded page body), prepend the page header, and
+    /// tally the sizes into an [`EncodedPage`].
+    pub(super) fn assemble_page(
+        &mut self,
+        num_rows: i64,
+        raw: Vec<u8>,
+        kind: PageKind,
+        codec: CompressionCodec,
+    ) -> WriteResult<EncodedPage> {
+        // A single value can take a page past the target. Check before
+        // reserving a second, potentially multi-gigabyte compression buffer.
+        let uncompressed_page_size =
+            i32::try_from(raw.len()).map_err(|_| WriteError::PageTooLarge(raw.len()))?;
+        let compression_bound = compression::max_compressed_len(codec, raw.len());
+        let mut scratch_slab;
+        let mut oversized_scratch;
+        let compressed = if compression_bound <= BUFFER_SIZE {
+            scratch_slab = self
+                .compressed_allocator
+                .get_slab_of_size(compression_bound, false);
+            scratch_slab.as_mut_slice()
+        } else {
+            // No ring buffer has room for what this body may compress to.
+            oversized_scratch = vec![0; compression_bound];
+            oversized_scratch.as_mut_slice()
+        };
+        let compressed_len = self.compressor.compress(codec, &raw, compressed)?;
+        let compressed = &compressed[..compressed_len];
+        let (page_type, data_page_header, dictionary_page_header) = match kind {
+            PageKind::Data {
+                num_values,
                 encoding,
-                // The definition levels are RLE (see `data_page_body`); a
-                // required leaf writes none, but the field is required. Nothing
-                // here repeats, so the repetition levels are always absent.
-                definition_level_encoding: Encoding::RLE,
-                repetition_level_encoding: Encoding::RLE,
-                statistics: None,
-            }),
-            None,
-        ),
-        PageKind::Dictionary { num_values } => (
-            PageType::DICTIONARY_PAGE,
-            None,
-            Some(DictionaryPageHeader {
-                num_values: num_values as i32,
-                encoding: Encoding::PLAIN,
-                is_sorted: None,
-            }),
-        ),
-    };
-    let header = PageHeader {
-        r#type: page_type,
-        uncompressed_page_size: raw.len() as i32,
-        compressed_page_size: compressed.len() as i32,
-        crc: None,
-        data_page_header,
-        index_page_header: None,
-        dictionary_page_header,
-        data_page_header_v2: None,
-    };
+            } => (
+                PageType::DATA_PAGE,
+                Some(DataPageHeader {
+                    num_values: num_values as i32,
+                    encoding,
+                    // The definition levels are RLE (see `start_data_page_body`); a
+                    // required leaf writes none, but the field is required. Nothing
+                    // here repeats, so the repetition levels are always absent.
+                    definition_level_encoding: Encoding::RLE,
+                    repetition_level_encoding: Encoding::RLE,
+                    statistics: None,
+                }),
+                None,
+            ),
+            PageKind::Dictionary { num_values } => (
+                PageType::DICTIONARY_PAGE,
+                None,
+                Some(DictionaryPageHeader {
+                    num_values: num_values as i32,
+                    encoding: Encoding::PLAIN,
+                    is_sorted: None,
+                }),
+            ),
+        };
+        let header = PageHeader {
+            r#type: page_type,
+            uncompressed_page_size,
+            compressed_page_size: i32::try_from(compressed_len)
+                .map_err(|_| WriteError::PageTooLarge(compressed_len))?,
+            crc: None,
+            data_page_header,
+            index_page_header: None,
+            dictionary_page_header,
+            data_page_header_v2: None,
+        };
 
-    // The page on the wire is the thrift header followed by the compressed body.
-    // Both are written once, into a slab sized to hold exactly them: this is the
-    // only copy a page's bytes make, since the assembler moves the slab rather
-    // than concatenating what is in it.
-    let mut head = Vec::new();
-    header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
-    let header_len = head.len();
-    let mut bytes = allocator.get_slab_of_size(header_len + compressed.len(), false);
-    let page = bytes.as_mut_slice();
-    page[..header_len].copy_from_slice(&head);
-    page[header_len..].copy_from_slice(&compressed);
+        let mut head = Vec::new();
+        header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
+        let header_len = head.len();
 
-    Ok(EncodedPage {
-        num_rows,
-        uncompressed_size: raw.len(),
-        header_len,
-        bytes,
-    })
+        // We cut a page after a whole value, so the last value can push it
+        // past one ring buffer. Keep the header and as much of the body as
+        // fits together. The remaining slabs still belong to this one page.
+        let (first_body, remaining) =
+            compressed.split_at(compressed.len().min(BUFFER_SIZE - header_len));
+        let mut first_slab = self
+            .page_allocator
+            .get_slab_of_size(header_len + first_body.len(), false);
+        let (header_bytes, body_bytes) = first_slab.as_mut_slice().split_at_mut(header_len);
+        header_bytes.copy_from_slice(&head);
+        body_bytes.copy_from_slice(first_body);
+
+        let mut bytes = FileBytes::new();
+        bytes.push_slab(first_slab);
+        for chunk in remaining.chunks(BUFFER_SIZE) {
+            bytes.push_slab(run_of(chunk, &mut self.page_allocator));
+        }
+
+        Ok(EncodedPage {
+            num_rows,
+            uncompressed_size: raw.len(),
+            header_len,
+            bytes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -330,18 +402,18 @@ mod tests {
         assert_eq!(cuts, vec![(0..4, 0..0)]);
     }
 
-    /// A required leaf's page body is the values alone; a nullable one prefixes
-    /// the RLE levels behind their byte length.
+    /// A required leaf's page body is the values alone; a nullable one starts
+    /// with the RLE levels behind their byte length.
     #[test]
     fn only_a_nullable_leaf_carries_a_level_section() {
-        assert_eq!(data_page_body(None, 0, vec![1, 2, 3]), vec![1, 2, 3]);
+        assert_eq!(start_data_page_body(None, 0..2, 0), Vec::<u8>::new());
 
-        let body = data_page_body(Some(&[1, 1]), 1, vec![9]);
+        let levels = DefLevels::PerRow([1, 0, 1].into());
+        let body = start_data_page_body(Some(&levels), 1..3, 1);
 
-        let levels = rle::encode_levels(&[1, 1], 1);
+        let levels = rle::encode_levels(&[0, 1], 1);
         let mut expected = (levels.len() as u32).to_le_bytes().to_vec();
         expected.extend_from_slice(&levels);
-        expected.push(9);
         assert_eq!(body, expected);
     }
 }

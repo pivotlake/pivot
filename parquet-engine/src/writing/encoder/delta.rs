@@ -26,12 +26,10 @@ use std::borrow::Cow;
 
 use crate::{DecimalWriteStorage, decimal_write_storage};
 
-use dispatch::memory::SlabAllocator;
-
 use super::super::error::WriteResult;
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
-use super::pages::{self, PageKind, PageRange};
+use super::pages::{self, PageAssembler, PageKind, PageRange};
 
 /// Values a block holds, and how many miniblocks it is cut into.
 ///
@@ -45,27 +43,6 @@ const VALUES_PER_BLOCK: usize = 2048;
 const MINIBLOCKS_PER_BLOCK: usize = 8;
 const VALUES_PER_MINIBLOCK: usize = VALUES_PER_BLOCK / MINIBLOCKS_PER_BLOCK;
 
-/// Delta-encode a leaf, or `None` when its type has no delta form: floats are
-/// not whole numbers, and a decimal wide enough to need fixed-length bytes is
-/// stored as bytes rather than as an integer.
-///
-/// Which of the two encodings a leaf takes follows from its type, so the caller
-/// gets it back rather than having to ask again.
-pub(super) fn try_encode_chunk(
-    leaf: &Leaf,
-    codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<Option<(Encoding, Vec<EncodedPage>)>> {
-    let Some(encoding) = encoding_for(leaf.values.data_type()) else {
-        return Ok(None);
-    };
-    let pages = pages::page_ranges(leaf)?
-        .into_iter()
-        .map(|range| encode_data_page(leaf, range, encoding, codec, allocator))
-        .collect::<WriteResult<Vec<_>>>()?;
-    Ok(Some((encoding, pages)))
-}
-
 /// The delta encoding a column of this type takes, or `None` for one that has
 /// none.
 ///
@@ -74,7 +51,7 @@ pub(super) fn try_encode_chunk(
 /// `i64`, so an unsigned value past its signed maximum would need more bits than
 /// the physical type it is annotated as declares. Such a column takes a
 /// dictionary or PLAIN instead, which store its bits at their declared width.
-fn encoding_for(data_type: &DataType) -> Option<Encoding> {
+pub(super) fn encoding_for(data_type: &DataType) -> Option<Encoding> {
     match data_type {
         DataType::Int8
         | DataType::Int16
@@ -99,34 +76,53 @@ fn encoding_for(data_type: &DataType) -> Option<Encoding> {
 
 /// Encode one delta data page: the page's rows' definition levels, then its
 /// values in whichever delta form the leaf's type takes.
-fn encode_data_page(
-    leaf: &Leaf,
+pub(super) fn encode_data_page(
+    leaf: &Leaf<impl super::ColumnValues>,
     range: PageRange,
     encoding: Encoding,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
-    let values = leaf.values.slice(range.values.start, range.values.len());
-    let mut encoded = Vec::new();
+    let values = &leaf.values;
+    let mut body =
+        pages::start_data_page_body(leaf.def_levels.as_ref(), range.rows, leaf.max_def_level);
     match encoding {
         Encoding::DELTA_BINARY_PACKED => {
-            encode_binary_packed(&integers(values.as_ref())?, &mut encoded)
+            encode_binary_packed(&integers(values, range.values)?, &mut body)
         }
-        _ => encode_length_byte_array(values.as_ref(), &mut encoded)?,
+        _ => {
+            macro_rules! encode {
+                ($array:ty) => {{
+                    encode_length_byte_array(
+                        values
+                            .typed::<$array>(range.values)?
+                            .map(|value| value.as_ref()),
+                        &mut body,
+                    );
+                }};
+            }
+            match values.value_type() {
+                DataType::Utf8 => encode!(StringArray),
+                DataType::Utf8View => encode!(StringViewArray),
+                DataType::BinaryView => encode!(BinaryViewArray),
+                other => {
+                    return Err(super::super::error::WriteError::UnsupportedType(
+                        other.clone(),
+                    ));
+                }
+            }
+        }
     }
 
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
-    pages::assemble_page(
+    page_assembler.assemble_page(
         num_rows as i64,
-        raw,
+        body,
         PageKind::Data {
             num_values: num_rows,
             encoding,
         },
         codec,
-        allocator,
     )
 }
 
@@ -137,21 +133,33 @@ fn encode_data_page(
 /// A column already stored as `i64` is handed over as it lies, which is the
 /// common case for a key or a money column: only the narrower and wider
 /// storages have to be walked into a buffer.
-fn integers(array: &dyn Array) -> WriteResult<Cow<'_, [i64]>> {
-    let len = array.len();
-    // A storage of another width is walked into an owned buffer at `i64`.
+fn integers(
+    values: &impl super::ColumnValues,
+    range: std::ops::Range<usize>,
+) -> WriteResult<Cow<'_, [i64]>> {
     macro_rules! widened {
-        ($arr:ty) => {{
-            let a = downcast::<$arr>(array)?;
-            Cow::Owned((0..len).map(|i| a.value(i) as i64).collect())
+        ($array:ty) => {{
+            Cow::Owned(
+                values
+                    .typed::<$array>(range)?
+                    .map(|value| value as i64)
+                    .collect(),
+            )
         }};
     }
-    Ok(match array.data_type() {
-        DataType::Int64 => Cow::Borrowed(downcast::<Int64Array>(array)?.values()),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            Cow::Borrowed(downcast::<TimestampMicrosecondArray>(array)?.values())
-        }
-        DataType::Decimal64(_, _) => Cow::Borrowed(downcast::<Decimal64Array>(array)?.values()),
+    macro_rules! native {
+        ($array:ty) => {{
+            if let [array] = values.fragments() {
+                Cow::Borrowed(&downcast::<$array>(array.as_ref())?.values()[range])
+            } else {
+                widened!($array)
+            }
+        }};
+    }
+    Ok(match values.value_type() {
+        DataType::Int64 => native!(Int64Array),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(TimestampMicrosecondArray),
+        DataType::Decimal64(_, _) => native!(Decimal64Array),
         DataType::Int8 => widened!(Int8Array),
         DataType::Int16 => widened!(Int16Array),
         DataType::Int32 => widened!(Int32Array),
@@ -287,40 +295,17 @@ fn pack_width<const W: usize>(deltas: &[i64], min_delta: i64, out: &mut Vec<u8>)
 
 /// Write a byte-array leaf as `DELTA_LENGTH_BYTE_ARRAY`: the lengths delta
 /// packed, then the values back to back with nothing between them.
-pub(crate) fn encode_length_byte_array(array: &dyn Array, out: &mut Vec<u8>) -> WriteResult<()> {
-    let len = array.len();
-    let mut lengths = Vec::with_capacity(len);
-    // The lengths are written before the bytes, so the values are walked twice:
-    // once to measure them, once to lay them down. Gathering the bytes on the
-    // first pass instead would copy every one of them an extra time.
-    macro_rules! encode {
-        ($arr:ty, |$value:ident| $body:expr) => {{
-            let a = downcast::<$arr>(array)?;
-            for i in 0..len {
-                let $value = a.value(i);
-                let value: &[u8] = $body;
-                lengths.push(value.len() as i64);
-            }
-            encode_binary_packed(&lengths, out);
-            out.reserve(lengths.iter().sum::<i64>() as usize);
-            for i in 0..len {
-                let $value = a.value(i);
-                let value: &[u8] = $body;
-                out.extend_from_slice(value);
-            }
-        }};
+pub(crate) fn encode_length_byte_array<'a>(
+    values: impl Iterator<Item = &'a [u8]> + Clone,
+    out: &mut Vec<u8>,
+) {
+    // Visit the index twice to avoid a temporary copy of every string.
+    let lengths: Vec<_> = values.clone().map(|value| value.len() as i64).collect();
+    encode_binary_packed(&lengths, out);
+    out.reserve(lengths.iter().sum::<i64>() as usize);
+    for value in values {
+        out.extend_from_slice(value);
     }
-    match array.data_type() {
-        DataType::Utf8 => encode!(StringArray, |value| value.as_bytes()),
-        DataType::Utf8View => encode!(StringViewArray, |value| value.as_bytes()),
-        DataType::BinaryView => encode!(BinaryViewArray, |value| value),
-        other => {
-            return Err(super::super::error::WriteError::UnsupportedType(
-                other.clone(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {

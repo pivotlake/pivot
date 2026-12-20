@@ -39,12 +39,20 @@ fn min_repeat_groups(bit_width: u8) -> usize {
     run_cost / bit_width as usize + 1
 }
 
-/// Encode dictionary `indices` as a Parquet RLE/bit-packed hybrid stream at
-/// `bit_width` bits per index (`bit_width >= 1`).
-pub(super) fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
+/// A dictionary index that `count` values in a row have.
+#[derive(Clone, Copy)]
+pub(super) struct IndexRun {
+    pub(super) index: u32,
+    pub(super) count: u32,
+}
+
+/// Encode the dictionary indices that `runs` spell out as a Parquet
+/// RLE/bit-packed hybrid stream at `bit_width` bits per index
+/// (`bit_width >= 1`). Neighbouring runs may hold the same index.
+pub(super) fn encode_index_runs(runs: &[IndexRun], bit_width: u8) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width);
-    for &index in indices {
-        encoder.put(index);
+    for run in runs {
+        encoder.put_run(run.index, run.count as usize);
     }
     encoder.finish()
 }
@@ -55,10 +63,50 @@ pub(super) fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
 /// bytes when they carry no information.
 pub(super) fn encode_levels(levels: &[i16], max_def_level: i16) -> Vec<u8> {
     let mut encoder = RleEncoder::new(bit_width(max_def_level as usize));
-    for &level in levels {
-        encoder.put(level as u32);
+    let mut rest = levels;
+    while let Some(&level) = rest.first() {
+        let run_len = count_leading_repeats(rest);
+        encoder.put_run(level as u32, run_len);
+        rest = &rest[run_len..];
     }
     encoder.finish()
+}
+
+/// Encode `count` definition levels that are all `level`, to the bytes
+/// [`encode_levels`] makes of them.
+pub(super) fn encode_repeated_level(level: i16, count: usize, max_def_level: i16) -> Vec<u8> {
+    let mut encoder = RleEncoder::new(bit_width(max_def_level as usize));
+    encoder.put_run(level as u32, count);
+    encoder.finish()
+}
+
+/// How many of `levels`, from the first on, are the same as the first.
+///
+/// A level mostly repeats for thousands of rows, so whole blocks are compared
+/// first. A block is compared without stopping at the first difference, which
+/// lets the compiler compare many levels in one instruction.
+pub(super) fn count_leading_repeats(levels: &[i16]) -> usize {
+    const BLOCK_LEN: usize = 32;
+    let Some(&first) = levels.first() else {
+        return 0;
+    };
+    let levels_in_equal_blocks = levels
+        .as_chunks::<BLOCK_LEN>()
+        .0
+        .iter()
+        .take_while(|block| {
+            block
+                .iter()
+                .fold(0, |differences, &level| differences | (level ^ first))
+                == 0
+        })
+        .count()
+        * BLOCK_LEN;
+    levels_in_equal_blocks
+        + levels[levels_in_equal_blocks..]
+            .iter()
+            .take_while(|&&level| level == first)
+            .count()
 }
 
 /// Bits needed to encode the values `0..=max` — at least one, so a stream whose
@@ -126,6 +174,18 @@ impl RleEncoder {
         self.num_buffered += 1;
         if self.num_buffered == GROUP {
             self.flush_group();
+        }
+    }
+
+    /// Put `value` `count` times in a row. Once the repeat is long enough to
+    /// be an RLE run, the rest of it is only counted.
+    fn put_run(&mut self, value: u32, count: usize) {
+        for put in 0..count {
+            if value == self.current_value && self.repeat_count >= self.repeat_threshold {
+                self.repeat_count += count - put;
+                return;
+            }
+            self.put(value);
         }
     }
 
@@ -305,6 +365,15 @@ mod tests {
         }
         values.truncate(count);
         values
+    }
+
+    /// Encodes `indices` handed over one at a time.
+    fn encode_indices(indices: &[u32], bit_width: u8) -> Vec<u8> {
+        let runs: Vec<_> = indices
+            .iter()
+            .map(|&index| IndexRun { index, count: 1 })
+            .collect();
+        encode_index_runs(&runs, bit_width)
     }
 
     fn round_trip(indices: &[u32], bit_width: u8) {

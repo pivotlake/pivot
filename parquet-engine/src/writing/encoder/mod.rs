@@ -7,9 +7,6 @@
 //! The [`shredder`](super::shredder) has already split every column into its
 //! primitive leaves, so the encoder's input is one leaf's values in row-ordered
 //! chunks. It materializes them into ring memory and encodes the result.
-//!
-//! Encoding prefers a dictionary when it is beneficial, then a supported delta
-//! encoding, and finally PLAIN. [`pages`] frames and compresses the output.
 
 pub(crate) mod delta;
 mod dictionary;
@@ -17,7 +14,13 @@ mod pages;
 mod plain;
 mod rle;
 
-use std::sync::Arc;
+mod values;
+use crate::thrift::general::CompressionCodec;
+use crate::types::table::scalar_lt;
+use arrow_array::{ArrayRef, Scalar};
+pub(super) use pages::PageAssembler;
+use pages::PageRange;
+pub(super) use values::ColumnValues;
 
 use crate::thrift::footer::Statistics;
 use crate::thrift::general::Encoding;
@@ -26,9 +29,9 @@ use dispatch::{DefaultUnaryFactory, Sender, Unary, UnaryResult};
 
 use super::compression;
 use super::error::{WriteError, WriteResult};
-use super::leaves::Leaf;
+use super::leaves::{DefLevels, Leaf};
 use super::stats;
-use super::types::{EncodedLeaf, EncodedLeafChunk, LeafChunkJob};
+use super::types::{EncodedLeaf, EncodedLeafChunk, EncodedPage, LeafChunkJob};
 use dispatch::arrays::concat_chunks;
 
 pub(super) type LeafEncoderFactory = DefaultUnaryFactory<LeafEncoder>;
@@ -41,6 +44,7 @@ pub(super) fn factories(worker_count: usize) -> Vec<LeafEncoderFactory> {
 pub(super) struct LeafEncoder {
     /// Initialized on first use so an inactive encoder holds no ring buffer.
     allocator: Option<SlabAllocator>,
+    page_assembler: Option<PageAssembler>,
 }
 
 impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
@@ -57,10 +61,13 @@ impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
         let leaf = Leaf {
             path: job.path,
             values,
-            def_levels: job.def_levels.map(Arc::from),
+            def_levels: job
+                .def_levels
+                .map(|levels| DefLevels::PerRow(levels.into())),
             max_def_level: job.max_def_level,
         };
-        let encoded = encode_leaf(leaf, allocator)?;
+        let page_assembler = self.page_assembler.get_or_insert_with(PageAssembler::new);
+        let encoded = encode_leaf(leaf, page_assembler)?;
         sender.send(EncodedLeafChunk {
             context: job.context,
             leaf_index: job.leaf_index,
@@ -70,62 +77,133 @@ impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
     }
 }
 
-/// Encode one leaf, preferring a dictionary, then a delta form, then PLAIN.
-///
-/// The order follows what each one costs the reader. A dictionary is best where
-/// it fits: the values are stored once and the column becomes small integers,
-/// which also lets a reader prune a row group by comparing against the
-/// dictionary alone. Where it does not fit, the leaf used to fall to PLAIN and
-/// pay the full width per value; a delta form instead packs the differences to
-/// the width they need, which is most of the size of a key column. Floats, and
-/// decimals too wide to store as an integer, have no delta form and still take
-/// PLAIN.
-pub(in crate::writing) fn encode_leaf(
-    leaf: Leaf,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<EncodedLeaf> {
-    let physical_type = crate::arrow_to_parquet_physical(leaf.values.data_type())?;
-    let codec = compression::page_codec();
-    let statistics = leaf_statistics(&leaf);
-    let (dictionary_page, data_page_encoding, data_pages) =
-        match dictionary::try_encode(&leaf, codec, allocator)? {
-            Some((dictionary_page, index_page)) => (
-                Some(dictionary_page),
-                Encoding::RLE_DICTIONARY,
-                vec![index_page],
-            ),
-            None => match delta::try_encode_chunk(&leaf, codec, allocator)? {
-                Some((encoding, pages)) => (None, encoding, pages),
-                None => (
-                    None,
-                    Encoding::PLAIN,
-                    plain::encode_chunk(&leaf, codec, allocator)?,
-                ),
-            },
-        };
-    Ok(EncodedLeaf {
-        path: leaf.path,
-        physical_type,
-        statistics,
-        dictionary_page,
-        data_page_encoding,
-        data_pages,
-        codec,
-    })
+/// Release the original fragments as soon as a dictionary replaces them.
+/// Only the definition levels and dictionary IDs are needed for the index page.
+enum Pages<V> {
+    Dictionary {
+        entries: dictionary::DistinctValues,
+        rows: usize,
+        levels: Option<DefLevels>,
+        max_def_level: i16,
+    },
+    Data {
+        leaf: Leaf<V>,
+        ranges: Vec<PageRange>,
+        encoding: Encoding,
+    },
 }
 
-/// This leaf's footer statistics: the range of the values it stores, and how many
-/// of its rows store none at all.
-///
-/// Every leaf gets them, which is what lets a reader prune row groups by any
-/// column instead of only by the sort key. The null count is recorded even for a
-/// leaf with no range to give (a leaf absent on every row has no values to take
-/// one from), because it prunes on its own account: a shredded path's typed leaf
-/// may only be trusted when every `value` fallback beside it is all-null, and the
-/// null count is how a reader establishes that. A floating-point leaf's NaN count
-/// tells a reader whether it holds values other engines' bounds leave out.
-fn leaf_statistics(leaf: &Leaf) -> Statistics {
-    let (min_value, max_value) = match stats::column_min_max(&leaf.values) {
+/// Shared input for workers encoding different pages of one leaf.
+pub(super) struct LeafPlan<V> {
+    pages: Pages<V>,
+    codec: CompressionCodec,
+}
+
+impl<V: ColumnValues> LeafPlan<V> {
+    /// Return the page inputs and the footer fields that describe those pages.
+    pub(super) fn new(mut leaf: Leaf<V>) -> WriteResult<(Self, EncodedLeaf)> {
+        let physical_type = crate::arrow_to_parquet_physical(leaf.values.value_type())?;
+        let path = std::mem::take(&mut leaf.path);
+        let codec = compression::page_codec();
+        let dictionary = dictionary::collect_distinct_values(&leaf.values)?;
+        let (pages, data_page_encoding, statistics) = if let Some(entries) = dictionary {
+            // Distinct values give the same bounds without scanning repeated rows.
+            let statistics = leaf_statistics(&leaf, std::slice::from_ref(&entries.values));
+            let pages = Pages::Dictionary {
+                entries,
+                rows: leaf.rows(),
+                levels: leaf.def_levels,
+                max_def_level: leaf.max_def_level,
+            };
+            (pages, Encoding::RLE_DICTIONARY, statistics)
+        } else {
+            let encoding = delta::encoding_for(leaf.values.value_type()).unwrap_or(Encoding::PLAIN);
+            let statistics = leaf_statistics(&leaf, leaf.values.fragments());
+            let ranges = pages::page_ranges(&leaf)?;
+            (
+                Pages::Data {
+                    leaf,
+                    ranges,
+                    encoding,
+                },
+                encoding,
+                statistics,
+            )
+        };
+        let metadata = EncodedLeaf {
+            path,
+            physical_type,
+            statistics,
+            data_page_encoding,
+            dictionary_page: None,
+            data_pages: Vec::new(),
+            codec,
+        };
+        Ok((Self { pages, codec }, metadata))
+    }
+
+    pub(super) fn count_pages(&self) -> usize {
+        match &self.pages {
+            Pages::Dictionary { .. } => 2, // distinct values, then row indices
+            Pages::Data { ranges, .. } => ranges.len(),
+        }
+    }
+
+    pub(super) fn encode_page(
+        &self,
+        page_index: usize,
+        assembler: &mut PageAssembler,
+    ) -> WriteResult<EncodedPage> {
+        match &self.pages {
+            Pages::Dictionary { entries, .. } if page_index == 0 => {
+                entries.encode_values(self.codec, assembler)
+            }
+            Pages::Dictionary {
+                entries,
+                rows,
+                levels,
+                max_def_level,
+            } => entries.encode_indices(
+                *rows,
+                levels.as_ref(),
+                *max_def_level,
+                self.codec,
+                assembler,
+            ),
+            Pages::Data {
+                leaf,
+                ranges,
+                encoding,
+            } => {
+                let range = ranges[page_index].clone();
+                match *encoding {
+                    Encoding::PLAIN => plain::encode_data_page(leaf, range, self.codec, assembler),
+                    encoding => {
+                        delta::encode_data_page(leaf, range, encoding, self.codec, assembler)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encode a leaf sequentially for a regular write. Compaction distributes
+/// the same page plan across workers.
+pub(in crate::writing) fn encode_leaf<V: ColumnValues>(
+    leaf: Leaf<V>,
+    page_assembler: &mut PageAssembler,
+) -> WriteResult<EncodedLeaf> {
+    let (plan, metadata) = LeafPlan::new(leaf)?;
+    let pages = (0..plan.count_pages())
+        .map(|index| plan.encode_page(index, page_assembler))
+        .collect::<WriteResult<Vec<_>>>()?;
+    Ok(metadata.with_pages(pages))
+}
+
+/// Compute bounds from the original values or their dictionary. An all-null
+/// leaf still needs a null count so readers can skip empty variant fallbacks.
+fn leaf_statistics(leaf: &Leaf<impl ColumnValues>, values_to_bound: &[ArrayRef]) -> Statistics {
+    let (min_value, max_value) = match fragment_bounds(values_to_bound) {
         Some((min, max)) => (stats::stat_bytes(&min), stats::stat_bytes(&max)),
         None => (None, None),
     };
@@ -134,13 +212,33 @@ fn leaf_statistics(leaf: &Leaf) -> Statistics {
         min: None,
         max: None,
         // Absent rows: the leaf spans every row, but stores only the present.
-        null_count: Some((leaf.rows() - leaf.values.len()) as i64),
+        null_count: Some((leaf.rows() - leaf.values.value_count()) as i64),
         distinct_count: None,
         // The bounds are recorded whole, never truncated.
         is_max_value_exact: max_value.as_ref().map(|_| true),
         is_min_value_exact: min_value.as_ref().map(|_| true),
         min_value,
         max_value,
-        nan_count: stats::count_nans(&leaf.values),
+        // A dictionary loses multiplicity. Count every NaN in the original fragments.
+        nan_count: leaf.values.fragments().iter().map(stats::count_nans).sum(),
     }
+}
+
+// The order cannot change the bounds. Skip empty fragments but omit both
+// bounds if any present fragment (e.g. a binary variant) lacks comparable ones.
+fn fragment_bounds(fragments: &[ArrayRef]) -> Option<(ArrayRef, ArrayRef)> {
+    let mut present = fragments.iter().filter(|values| !values.is_empty());
+    let (min, max) = stats::column_min_max(present.next()?)?;
+    let (mut min, mut max) = (Scalar::new(min), Scalar::new(max));
+    for values in present {
+        let (lower, upper) = stats::column_min_max(values)?;
+        let (lower, upper) = (Scalar::new(lower), Scalar::new(upper));
+        if scalar_lt(&lower, &min) {
+            min = lower;
+        }
+        if scalar_lt(&max, &upper) {
+            max = upper;
+        }
+    }
+    Some((min.into_inner(), max.into_inner()))
 }

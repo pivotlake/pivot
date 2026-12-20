@@ -465,7 +465,7 @@ pub(super) fn write_leaf_chunk(
     let dictionary_page_offset = leaf.dictionary_page.map(|dict| {
         let offset = out.len() as i64;
         uncompressed += (dict.header_len + dict.uncompressed_size) as i64;
-        out.push_slab(dict.bytes);
+        out.append(dict.bytes);
         offset
     });
 
@@ -478,9 +478,9 @@ pub(super) fn write_leaf_chunk(
         num_values += page.num_rows;
         uncompressed += (page.header_len + page.uncompressed_size) as i64;
         // The offset index includes the header in its signed page size.
-        let page_size = i32::try_from(page.bytes.size())
-            .map_err(|_| WriteError::PageTooLarge(page.bytes.size()))?;
-        out.push_slab(page.bytes);
+        let page_size = i32::try_from(page.bytes.len())
+            .map_err(|_| WriteError::PageTooLarge(page.bytes.len()))?;
+        out.append(page.bytes);
         page_locations.push(PageLocation {
             offset: page_offset as i64,
             compressed_page_size: page_size,
@@ -647,7 +647,7 @@ mod tests {
     use super::*;
     use crate::ParquetTable;
     use crate::types::arrow_map::CONVERTED_DECIMAL;
-    use crate::writing::encoder::encode_leaf;
+    use crate::writing::encoder::{PageAssembler, encode_leaf};
     use crate::writing::leaves;
     use crate::writing::types::{EncodedLeafChunk, FileAssemblyInfo};
     use arrow_array::cast::AsArray;
@@ -731,7 +731,7 @@ mod tests {
         dispatch::memory::init_test_free_pool(4);
         let field = Field::new("n", DataType::Int64, false);
         let schema = Arc::new(Schema::new(vec![field.clone()]));
-        let mut page_allocator = SlabAllocator::new(false);
+        let mut page_assembler = PageAssembler::new();
         let chunks: Vec<EncodedLeafChunk> = (0..16)
             .map(|file_id| {
                 let values: ArrayRef = Arc::new(Int64Array::from(vec![file_id as i64]));
@@ -741,7 +741,7 @@ mod tests {
                 EncodedLeafChunk {
                     context: file_context(&schema, file_id),
                     leaf_index: 0,
-                    leaf: encode_leaf(leaf, &mut page_allocator).unwrap(),
+                    leaf: encode_leaf(leaf, &mut page_assembler).unwrap(),
                 }
             })
             .collect();
@@ -766,6 +766,7 @@ mod tests {
                 .spawn(|| {
                     dispatch::memory::init_test_free_pool(64);
                     let mut allocator = SlabAllocator::new(false);
+                    let mut page_assembler = PageAssembler::new();
                     let schema = batch.schema();
                     let context = context(&schema);
                     let mut chunks = Vec::new();
@@ -775,7 +776,7 @@ mod tests {
                             chunks.push(EncodedLeafChunk {
                                 context: context.clone(),
                                 leaf_index: chunks.len(),
-                                leaf: encode_leaf(leaf, &mut allocator).unwrap(),
+                                leaf: encode_leaf(leaf, &mut page_assembler).unwrap(),
                             });
                         }
                     }
