@@ -1,10 +1,8 @@
 //! HTTP(S) reads as part of the per-core io_uring, driven by
 //! [`IORequester`](super::IORequester).
 //!
-//! Reads of [`Remote`](super::OpenFile::Remote) cache regions are served by
-//! issuing HTTP `Range` requests whose body lands directly in the pinned cache
-//! slot — exactly like a disk read, just over TLS instead of `pread`. The
-//! transport ([`HttpEngine`]) is ring-less: on Linux it submits its socket SQEs
+//! A remote range GET writes directly into a pinned cache slot or a slab
+//! supplied by the caller. On Linux [`HttpEngine`] submits its socket SQEs
 //! onto the *same* per-core io_uring the file reads use (see [`backend`]); on
 //! other platforms it falls back to synchronous `std::net` + rustls.
 //!
@@ -14,12 +12,14 @@
 //! tracks which dataflow each in-flight request belongs to and commits the block
 //! once its body has fully landed.
 
+pub(crate) use crate::io::HttpUploadRequest as RemoteUpload;
 use crate::io::RemoteFile;
-use crate::memory::FileBytes;
 use std::sync::Arc;
 use thiserror::Error;
 
 mod backend;
+#[cfg(target_os = "linux")]
+mod deadlines;
 #[cfg(target_os = "linux")]
 mod dns;
 mod http1;
@@ -114,10 +114,8 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// One stretch of a remote range read's body, in the order the bytes arrive.
 #[derive(Clone)]
 pub(crate) enum BodyPart {
-    /// `len` bytes that go to `dest`: a pointer into a pinned cache slot, kept
-    /// alive by the pin of the
-    /// [`MissingExtent`](crate::memory::cache::MissingExtent) the
-    /// part fills.
+    /// The HTTP engine's owner holds the cache pin or direct read slab
+    /// backing these `len` bytes until the transport finishes.
     Kept { dest: *mut u8, len: usize },
     /// `len` bytes nobody asked for, lying between two ranges that were: read
     /// off the connection and dropped, so one request serves both ranges.
@@ -169,11 +167,9 @@ impl RemoteRead {
     }
 }
 
-// SAFETY: each kept part's `dest` points into a cache slot kept alive for the
-// read's whole lifetime by the originating block's `Arc<ReadBuffer>` pin; only
-// this read writes to `[dest, dest+len)` (currently-invalid sub-blocks), so
-// moving the descriptor into the engine is sound. Mirrors the file path's
-// PendingRead.
+// SAFETY: the HTTP engine's owner keeps each destination alive through
+// completion, including retries and cancellation. Only the active attempt
+// writes to it. Readers see the bytes only after the request succeeds.
 unsafe impl Send for RemoteRead {}
 
 /// Where the next bytes of a read's body go.
@@ -238,15 +234,6 @@ impl BodyCursor {
     }
 }
 
-/// A whole-object upload. The body is reference counted so the operator-owned
-/// bytes remain stable while socket SQEs point into them, and is held as runs so
-/// it can live on the ring; the transport sends one run at a time.
-#[derive(Clone)]
-pub(crate) struct RemoteUpload {
-    pub remote: Arc<RemoteFile>,
-    pub data: Arc<FileBytes>,
-}
-
 #[derive(Clone)]
 pub(crate) enum RemoteRequest {
     Read(RemoteRead),
@@ -259,6 +246,12 @@ impl RemoteRequest {
             Self::Read(r) => &r.remote,
             Self::Upload(r) => &r.remote,
         }
+    }
+
+    /// A POST may have created a new upload even if we lost its response.
+    /// Replaying that request would leave the first upload unaccounted for.
+    pub fn can_retry(&self) -> bool {
+        !matches!(self, Self::Upload(request) if matches!(request.write, crate::io::HttpWrite::Post(_)))
     }
 
     /// The parts a read's body is made of. An upload's response body has none:
@@ -283,10 +276,11 @@ impl RemoteRequest {
                 &remote.authenticate("GET")?,
             ),
             Self::Upload(upload) => proto::build_upload(
+                upload.write.method(),
                 remote.host_header(),
                 remote.request_target(),
                 upload.data.len(),
-                &remote.authenticate("PUT")?,
+                &remote.authenticate(upload.write.method())?,
             ),
         })
     }

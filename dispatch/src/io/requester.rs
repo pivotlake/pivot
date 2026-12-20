@@ -12,7 +12,7 @@ use crate::io::{
 use crate::memory::cache::MissingExtent;
 use crate::memory::{CacheLookup, FrozenSlab, memory_ctx};
 use crate::stats::StatsCollector;
-use crate::worker::WORKER_IDX;
+use crate::worker::{IO_READS_THIS_TURN, WORKER_IDX};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
@@ -40,6 +40,15 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 /// registration submits through this requester immediately; the backend flushes
 /// each accepted operation to the kernel.
 pub const RING_SIZE: u32 = 64;
+
+/// Tiny reads can take thousands of requests to fill the byte budget.
+/// Give the worker a chance to release completed reads and run CPU work.
+const MAX_IO_READS_PER_TURN: usize = 32;
+
+/// A single socket completion can run a TLS handshake. Spread bursts of
+/// handshakes over multiple turns without reducing HTTP concurrency.
+#[cfg(target_os = "linux")]
+const MAX_SOCKET_COMPLETIONS_PER_TURN: usize = 32;
 
 /// Number of completion-queue entries in each worker's io_uring. It holds
 /// every completion the HTTP engine can have outstanding at its cap on
@@ -103,11 +112,9 @@ enum RangeSource {
     /// -----------------\[found=5\]\[missing=10\]\[found=3\]...
     ///        offset=321
     Cache(Vec<CacheLookup>),
-    /// The slab one direct read fills, here once that read has landed.
-    Direct {
-        physical_read_id: Identifier,
-        filled: Option<FrozenSlab>,
-    },
+    /// The transport owns the writable slab. Only a successful completion
+    /// of every range makes this view available to the operator.
+    Direct(Vec<(FrozenSlab, std::ops::Range<usize>)>),
 }
 
 /// A requested range: the offset in the file where it begins, and where its
@@ -125,9 +132,10 @@ impl RangeLookups {
                 RangeSource::Cache(lookups) => {
                     lookups.into_iter().map(CacheLookup::into_data).collect()
                 }
-                RangeSource::Direct { filled, .. } => vec![Bytes::from_owner(
-                    filled.expect("every direct read of a ready read has landed"),
-                )],
+                RangeSource::Direct(parts) => parts
+                    .into_iter()
+                    .map(|(slab, visible)| Bytes::from_owner(slab).slice(visible))
+                    .collect(),
             },
         }
     }
@@ -138,7 +146,7 @@ struct PendingRead {
     id: ReadRequestId,
     open_file: OpenFile,
     requested_range_lookups: Vec<RangeLookups>,
-    /// Number of physical cache fills this logical request still awaits.
+    /// Number of physical reads this logical request still awaits.
     remaining: usize,
 }
 
@@ -233,6 +241,10 @@ pub struct IORequester {
     /// Local-file operations accepted while their hardware queue was at
     /// capacity, submitted in order as slots free.
     fs_backlog: VecDeque<DataFlowRequest<FsRequest>>,
+    /// Socket results, tags and the time we drained them. A TLS backlog can
+    /// delay processing by many turns and would inflate observed latency.
+    #[cfg(target_os = "linux")]
+    deferred_socket_events: VecDeque<(i32, u64, std::time::Instant)>,
     /// This worker's per-device hardware-queue counters, shared with every
     /// worker whose CPU submits into the same queue.
     fs_queues: WorkerHardwareQueues,
@@ -278,6 +290,8 @@ impl IORequester {
             ready_reads: Vec::new(),
             pending_io_requests: Default::default(),
             fs_backlog: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            deferred_socket_events: VecDeque::new(),
             fs_queues: WorkerHardwareQueues::new(),
             piggybacked_reads: Vec::new(),
             next_id: 0,
@@ -309,6 +323,8 @@ impl IORequester {
             ready_reads: Vec::new(),
             pending_io_requests: Default::default(),
             fs_backlog: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            deferred_socket_events: VecDeque::new(),
             fs_queues: WorkerHardwareQueues::new(),
             piggybacked_reads: Vec::new(),
             next_id: 0,
@@ -358,7 +374,7 @@ impl IORequester {
         self.http.force_receive_rate_limiter(limiter);
     }
 
-    /// Keep the step deadlines of remote reads, before any doubling, between
+    /// Keep the step deadlines of remote reads, before retry backoff, between
     /// `shortest` and `longest`, so a test controls how soon a silent peer is
     /// given up on.
     #[cfg(all(test, target_os = "linux"))]
@@ -534,18 +550,32 @@ impl IORequester {
                 stats.record_issued_disk(std::slice::from_mut(&mut request));
                 self.submit_fs_request_to_backend(request)
             }
-            OpenFile::Remote(remote) => {
-                let mut request = DataFlowRequest::new(
-                    data_flow_id,
-                    operator_idx,
-                    HttpRequest::Upload(HttpUploadRequest { remote, data }),
-                );
-                stats.stamp_issued(std::slice::from_mut(&mut request));
-                let split = self.submit_http_request_to_backend(request)?;
-                stats.record_issued_remote(operator_idx, split);
-                Ok(())
-            }
+            OpenFile::Remote(remote) => self.request_http_write(
+                data_flow_id,
+                operator_idx,
+                HttpUploadRequest {
+                    remote,
+                    data,
+                    write: crate::io::HttpWrite::Put(Default::default()),
+                },
+                stats,
+            ),
         }
+    }
+
+    pub(super) fn request_http_write(
+        &mut self,
+        data_flow_id: Identifier,
+        operator_idx: Identifier,
+        upload: HttpUploadRequest,
+        stats: &mut StatsCollector,
+    ) -> Result<()> {
+        let mut request =
+            DataFlowRequest::new(data_flow_id, operator_idx, HttpRequest::Upload(upload));
+        stats.stamp_issued(std::slice::from_mut(&mut request));
+        let split = self.submit_http_request_to_backend(request)?;
+        stats.record_issued_remote(operator_idx, split);
+        Ok(())
     }
 
     pub(crate) fn take_ready_reads(&mut self) -> Vec<RoutedReadResponse> {
@@ -669,9 +699,8 @@ impl IORequester {
         }
     }
 
-    /// Read ranges of a local file around the compressed cache, into the
-    /// slabs the caller supplied, and track the read until every range has
-    /// landed. Each range is one physical read.
+    /// Track one destination slab per range. The transport keeps its own
+    /// handle until completion, even if the logical read is cancelled.
     pub fn request_read_direct(
         &mut self,
         data_flow_id: Identifier,
@@ -679,46 +708,92 @@ impl IORequester {
         request: PendingDirectReadRequest,
         stats: &mut StatsCollector,
     ) -> Result<()> {
+        let PendingDirectReadRequest { id, file, reads } = request;
+        let ranges = reads
+            .into_iter()
+            .map(|read| (FileRange::new(read.offset, read.slab.size()), [read]))
+            .collect();
+        self.request_direct_ranges(data_flow_id, operator_idx, id, file, ranges, stats)
+    }
+
+    pub(super) fn request_direct_ranges(
+        &mut self,
+        data_flow_id: Identifier,
+        operator_idx: Identifier,
+        id: ReadRequestId,
+        file: OpenFile,
+        reads: Vec<(FileRange, impl IntoIterator<Item = SlabRead>)>,
+        stats: &mut StatsCollector,
+    ) -> Result<()> {
         let route = RequestRoute {
             data_flow_id,
             operator_idx,
         };
-        let PendingDirectReadRequest { id, file, reads } = request;
-        let mut fs_requests = Vec::with_capacity(reads.len());
+        // Only alignment padding may extend beyond the file. Validate all
+        // requested remote bytes before registering any reads.
+        if let OpenFile::Remote(remote) = &file {
+            for (range, _) in &reads {
+                let available = remote.size().saturating_sub(range.offset as u64);
+                if range.len as u64 > available {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "direct read extends past the end of the remote object",
+                    )
+                    .into());
+                }
+            }
+        }
+
         let mut physical_read_ids = Vec::with_capacity(reads.len());
         let mut tracked = Vec::with_capacity(reads.len());
-        for SlabRead { offset, slab } in reads {
-            let physical_read_id = self.next_physical_read_id;
-            self.next_physical_read_id += 1;
-            physical_read_ids.push(physical_read_id);
-            tracked.push(RangeLookups {
-                offset,
-                source: RangeSource::Direct {
-                    physical_read_id,
-                    filled: None,
-                },
-            });
-            fs_requests.push(
-                DataFlowRequest::new(
-                    data_flow_id,
-                    operator_idx,
-                    FsRequest::ReadDirect(FsDirectReadRequest {
-                        file: file.clone(),
-                        offset: offset as u64,
-                        slab,
-                    }),
-                )
-                .with_pending_read_id(physical_read_id),
-            );
-        }
-        self.track_pending_read(
-            route,
-            id,
-            OpenFile::Local(file),
-            tracked,
-            &physical_read_ids,
-        );
+        let mut fs_requests = Vec::new();
+        let mut http_requests = Vec::new();
+        for (range, pieces) in reads {
+            let mut parts = Vec::new();
+            for read in pieces {
+                if read.slab.size() == 0 {
+                    continue;
+                }
+                // The first and last local slabs may include alignment padding.
+                let start = range.offset.saturating_sub(read.offset);
+                let consumed = read.offset.saturating_sub(range.offset);
+                let end = (start + (range.len - consumed)).min(read.slab.size());
+                parts.push((read.slab.shared_view(), start..end));
 
+                let physical_read_id = self.next_physical_read_id;
+                self.next_physical_read_id += 1;
+                physical_read_ids.push(physical_read_id);
+                let request = DataFlowRequest::new(data_flow_id, operator_idx, read)
+                    .with_pending_read_id(physical_read_id);
+                match &file {
+                    OpenFile::Local(file) => fs_requests.push(request.map(|read| {
+                        FsRequest::ReadDirect(FsDirectReadRequest {
+                            file: file.clone(),
+                            offset: read.offset as u64,
+                            slab: read.slab,
+                            required_bytes: end,
+                        })
+                    })),
+                    OpenFile::Remote(_) => http_requests.push(request),
+                }
+            }
+            tracked.push(RangeLookups {
+                offset: range.offset,
+                source: RangeSource::Direct(parts),
+            });
+        }
+        self.track_pending_read(route, id, file.clone(), tracked, &physical_read_ids);
+        if let OpenFile::Remote(remote) = file {
+            stats.stamp_issued(&mut http_requests);
+            let mut split = RemoteSplit::default();
+            for request in http_requests {
+                split.http_bytes += request.request.slab.size() as u64;
+                self.http.get_direct(remote.clone(), request);
+            }
+            split.http_requests = self.http.issue_registered_fetches(&mut self.backend)?;
+            stats.record_issued_remote(operator_idx, split);
+            return Ok(());
+        }
         stats.record_issued_disk(&mut fs_requests);
         let mut fs_queue = fs_requests.into_iter();
         while let Some(request) = fs_queue.next() {
@@ -728,33 +803,6 @@ impl IORequester {
             }
         }
         Ok(())
-    }
-
-    /// Hand the slab a direct read filled to the logical read waiting for
-    /// it. That read may have been cancelled or failed meanwhile, and then
-    /// the slab is simply dropped.
-    fn land_direct_read(&mut self, physical_read_id: Identifier, filled_slab: FrozenSlab) {
-        let Some(slot) = self
-            .physical_read_ids_to_pending_reads_indexes
-            .get(&physical_read_id)
-        else {
-            return;
-        };
-        let Some(pending) = self.pending_reads[*slot].as_mut() else {
-            return;
-        };
-        let filled = pending
-            .requested_range_lookups
-            .iter_mut()
-            .find_map(|range| match &mut range.source {
-                RangeSource::Direct {
-                    physical_read_id: id,
-                    filled,
-                } if *id == physical_read_id => Some(filled),
-                _ => None,
-            })
-            .expect("a tracked direct read has a range waiting for its slab");
-        *filled = Some(filled_slab);
     }
 
     fn insert_pending_read(&mut self, request: PendingRead) -> usize {
@@ -1072,8 +1120,17 @@ impl IORequester {
             || self.http.has_disk_pending()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_deferred_socket_events(&self) -> bool {
+        !self.deferred_socket_events.is_empty()
+    }
+
     /// Returns `true` if any HTTP operation is in flight.
     pub fn has_http_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.has_deferred_socket_events() {
+            return true;
+        }
         self.http.has_network_pending()
     }
 
@@ -1085,17 +1142,16 @@ impl IORequester {
         }
     }
 
-    /// Whether this worker has asked for less than its read-ahead budget for
-    /// `medium`, so its operators may issue more reads from it.
+    /// Whether this turn has room for another read from this medium.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {
-        self.read_ahead_budget(medium).has_room()
+        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+            && self.read_ahead_budget(medium).has_room()
     }
 
-    /// Whether this worker has asked for less than its read-ahead budget for
-    /// disks or for the network. With both budgets full, no operator can
-    /// issue another read.
+    /// Whether this turn has room for another disk or network read.
     pub fn has_any_read_ahead_room(&self) -> bool {
-        self.disk_read_ahead.has_room() || self.network_read_ahead.has_room()
+        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+            && (self.disk_read_ahead.has_room() || self.network_read_ahead.has_room())
     }
 
     /// Count `bytes` against this worker's read-ahead budget for `medium`
@@ -1105,6 +1161,7 @@ impl IORequester {
         medium: crate::io::ReadMedium,
         bytes: usize,
     ) -> crate::io::ReadAheadCharge {
+        IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
         self.read_ahead_budget(medium).charge(bytes)
     }
 
@@ -1198,14 +1255,25 @@ impl IORequester {
     pub fn collect_completions(&mut self) -> Result<()> {
         let raw = self.backend.completions()?;
 
-        // HTTP socket CQEs drive the engine first: they may submit follow-up SQEs
-        // and populate its completed/failed lists. On non-Linux the ring is
-        // disk-only (the engine runs synchronously), so there are none here.
+        // Drain the ring completely, including disk completions. Only the
+        // HTTP engine's work can carry over to the next worker turn.
         #[cfg(target_os = "linux")]
-        for &(result, ud) in &raw {
-            if (ud as u64) & HTTP_TAG != 0 {
+        {
+            let drained_at = std::time::Instant::now();
+            for &(result, user_data) in &raw {
+                let tag = user_data as u64;
+                if tag & HTTP_TAG != 0 {
+                    self.deferred_socket_events
+                        .push_back((result, tag, drained_at));
+                }
+            }
+            for _ in 0..MAX_SOCKET_COMPLETIONS_PER_TURN {
+                let Some((result, tag, drained_at)) = self.deferred_socket_events.pop_front()
+                else {
+                    break;
+                };
                 self.http
-                    .on_socket_completion(&mut self.backend, ud as u64, result)?;
+                    .on_socket_completion(&mut self.backend, tag, result, drained_at)?;
             }
         }
 
@@ -1253,7 +1321,7 @@ impl IORequester {
                 // Zero progress means the file ends before the range does.
                 if let FsRequest::ReadDirect(read) = &request.request {
                     let done = done + result.max(0) as usize;
-                    if result > 0 && done < read.slab.size() {
+                    if result > 0 && done < read.required_bytes {
                         self.submit_rest_of_direct_read(read, done)?;
                         self.pending_io_requests.insert(
                             self.next_id,
@@ -1275,7 +1343,9 @@ impl IORequester {
                     }
                     // A direct read asks for bytes its caller knows are in
                     // the file, so a file that ends short of them is an error.
-                    FsRequest::ReadDirect(read) if done + (result as usize) < read.slab.size() => {
+                    FsRequest::ReadDirect(read)
+                        if done + (result as usize) < read.required_bytes =>
+                    {
                         Some(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "direct read stopped short of the requested range",
@@ -1360,9 +1430,6 @@ impl IORequester {
                         }
                         FsRequest::ReadDirect(read) => {
                             let range = FileRange::new(read.offset as usize, read.slab.size());
-                            if let Some(id) = pending_read_id {
-                                self.land_direct_read(id, read.slab.freeze());
-                            }
                             Completion::FsReadDirect(DataFlowRequest {
                                 data_flow_id,
                                 operator_idx,
@@ -1416,7 +1483,7 @@ impl IORequester {
                         self.complete_pending_read(id);
                     }
                 }
-                Ok(Completion::FsReadDirect(request)) => {
+                Ok(Completion::FsReadDirect(request) | Completion::HttpGetDirect(request, _)) => {
                     if let Some(id) = request.pending_read_id {
                         self.complete_pending_read(id);
                     }
@@ -1438,6 +1505,9 @@ impl IORequester {
     /// Linux both ride one ring, so a single `submit_and_wait` wakes on either.
     #[cfg(target_os = "linux")]
     pub fn wait(&mut self) -> Result<()> {
+        if self.has_deferred_socket_events() {
+            return Ok(());
+        }
         // Nothing registered may be left unissued across a wait: its
         // completion is what the wait would be for.
         self.http.issue_registered_fetches(&mut self.backend)?;
@@ -1673,23 +1743,156 @@ mod tests {
         }
     }
 
-    /// A direct read of `ranges`, each into a slab of its own.
+    fn slab_reads(ranges: &[FileRange]) -> Vec<SlabRead> {
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        ranges
+            .iter()
+            .map(|range| SlabRead {
+                offset: range.offset,
+                slab: allocator.get_slab_of_size(range.len, false),
+            })
+            .collect()
+    }
+
     fn pending_direct_read(
-        file: &crate::io::LocalFile,
+        file: impl Into<OpenFile>,
         ranges: &[FileRange],
     ) -> PendingDirectReadRequest {
-        let mut allocator = crate::memory::SlabAllocator::new(false);
         PendingDirectReadRequest {
             id: ReadRequestId(0),
-            file: file.clone(),
-            reads: ranges
-                .iter()
-                .map(|range| SlabRead {
-                    offset: range.offset,
-                    slab: allocator.get_slab_of_size(range.len, false),
-                })
-                .collect(),
+            file: file.into(),
+            reads: slab_reads(ranges),
         }
+    }
+
+    fn direct_read_ranges(file: OpenFile, ranges: &[FileRange]) -> Vec<ReadData> {
+        let mut operator = crate::io::TestOperatorIO::default();
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        operator
+            .io()
+            .read_direct_ranges(file, ranges.iter().copied(), &mut allocator)
+            .unwrap();
+        let mut response = None;
+        while response.is_none() {
+            operator.deliver_completed_reads(|read| response = Some(read));
+        }
+        response.unwrap().into_locations()
+    }
+
+    #[test]
+    fn unaligned_direct_read_across_buffers_ends_at_eof() {
+        init_test_free_pool(4);
+        let directory = tempfile::tempdir().unwrap();
+        let size = crate::memory::BUFFER_SIZE + 37;
+        let file = patterned_local_file(&directory, size);
+        let range = FileRange::new(17, size - 17);
+
+        let locations = direct_read_ranges(file, &[range]);
+
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].offset, 17);
+        assert_eq!(
+            locations[0].bytes.concat(),
+            (17..size).map(pattern).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn direct_remote_reads_return_the_requested_bytes_in_range_order() {
+        init_test_free_pool(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/object", listener.local_addr().unwrap())).unwrap();
+        let file = OpenFile::Remote(Arc::new(RemoteFile::open(url, None, 1000).unwrap()));
+        let server = thread::spawn(move || serve_one_range(&mut listener.accept().unwrap().0));
+        let ranges = [FileRange::new(37, 63), FileRange::new(100, 900)];
+
+        let locations = direct_read_ranges(file, &ranges);
+        server.join().unwrap();
+
+        assert_eq!(locations.len(), 2);
+        for (range, data) in ranges.iter().zip(locations) {
+            assert_eq!(data.offset, range.offset);
+            assert_eq!(
+                data.bytes.concat(),
+                (range.offset..range.offset + range.len)
+                    .map(pattern)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_gets_bypass_both_caches_even_on_a_repeat_read() {
+        init_test_free_pool(4);
+        let directory = tempfile::tempdir().unwrap();
+        let mut requester = requester_with(cache_in(&directory));
+        let (port, requests) = spawn_recording_server();
+        let file = remote_loc(port);
+        let ranges = [FileRange::new(37, 63), FileRange::new(100, 20)];
+
+        for _ in 0..2 {
+            let read = pending_direct_read(file.clone(), &ranges);
+            requester
+                .request_read_direct(1, 2, read, &mut disabled_stats())
+                .unwrap();
+            settle(&mut requester);
+        }
+
+        assert_eq!(*requests.lock().unwrap(), [(37, 119), (37, 119)]);
+    }
+
+    #[test]
+    fn cancelled_direct_get_keeps_its_slab_until_the_transport_finishes() {
+        use crate::memory::MemoryBlockState::{Free, Pinned};
+
+        init_test_free_pool(1);
+        let mut requester = IORequester::with_http_config(client_config());
+        let read = pending_direct_read(remote_loc(spawn_server(1)), &[FileRange::new(17, 300)]);
+        requester
+            .request_read_direct(1, 2, read, &mut disabled_stats())
+            .unwrap();
+
+        requester.cancel_dataflow(1);
+        let in_flight = memory_ctx().read_all_blocks();
+        settle(&mut requester);
+
+        assert_eq!(in_flight[0].state, Pinned);
+        assert_eq!(memory_ctx().read_all_blocks()[0].state, Free);
+    }
+
+    #[test]
+    fn a_direct_get_rejects_the_whole_request_if_one_range_crosses_eof() {
+        init_test_free_pool(2);
+        let mut requester = IORequester::with_http_config(client_config());
+        let ranges = [FileRange::new(10, 20), FileRange::new((1 << 20) - 1, 2)];
+        let read = pending_direct_read(remote_loc(1), &ranges);
+
+        let result = requester.request_read_direct(1, 2, read, &mut disabled_stats());
+
+        assert!(
+            matches!(result, Err(Error::IO(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        assert!(!requester.has_pending());
+    }
+
+    #[test]
+    fn a_truncated_direct_get_fails_every_joined_range() {
+        init_test_free_pool(2);
+        let mut requester = IORequester::with_http_config(client_config());
+        let file = remote_loc(spawn_truncating_server());
+        let read = pending_direct_read(file, &[FileRange::new(0, 256), FileRange::new(256, 256)]);
+        let mut results = Vec::new();
+
+        requester
+            .request_read_direct(1, 2, read, &mut disabled_stats())
+            .unwrap();
+        while requester.has_pending() {
+            requester.wait().unwrap();
+            results.extend(requester.completions().unwrap());
+        }
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.is_err()));
     }
 
     #[test]
@@ -1706,7 +1909,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &ranges),
+                pending_direct_read(file, &ranges),
                 &mut disabled_stats(),
             )
             .unwrap();
@@ -1750,7 +1953,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &[FileRange::new(500, 1000)]),
+                pending_direct_read(file, &[FileRange::new(500, 1000)]),
                 &mut disabled_stats(),
             )
             .unwrap();
@@ -1798,7 +2001,7 @@ mod tests {
             .request_read_direct(
                 1,
                 2,
-                pending_direct_read(&file, &[FileRange::new(500, 1000)]),
+                pending_direct_read(file, &[FileRange::new(500, 1000)]),
                 &mut disabled_stats(),
             )
             .unwrap();
@@ -2091,6 +2294,7 @@ mod tests {
             7,
             11,
             HttpRequest::Upload(HttpUploadRequest {
+                write: crate::io::HttpWrite::Put(Default::default()),
                 remote,
                 data: data.clone(),
             }),
@@ -2152,6 +2356,7 @@ mod tests {
         let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
         let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
         let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
             remote,
             data: data.clone(),
         });
@@ -2198,20 +2403,13 @@ mod tests {
                 .unwrap();
             (closed, body)
         });
-        // More than the two sockets hold between them, so an upload that
-        // nobody reads cannot finish sending.
-        init_test_free_pool(20);
-        let mut allocator = crate::memory::SlabAllocator::new(false);
-        let mut bytes = crate::memory::FileBytes::new();
-        for _ in 0..16 {
-            bytes.push_slab(allocator.get_slab_of_size(crate::memory::BUFFER_SIZE, true));
-        }
-        let data = Arc::new(bytes);
+        let data = build_upload_payload();
         let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
         let remote = Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap());
         let mut requester = IORequester::default();
         let upload_and_wait = |requester: &mut IORequester| {
             let upload = HttpRequest::Upload(HttpUploadRequest {
+                write: crate::io::HttpWrite::Put(Default::default()),
                 remote: remote.clone(),
                 data: data.clone(),
             });
@@ -2231,10 +2429,138 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         let completion = upload_and_wait(&mut requester);
+        drop(requester);
 
         assert!(matches!(completion, Ok(Completion::HttpUpload(_))));
+        let (mut closed, body) = server.join().unwrap();
+        // A successful retry could hide a write to the half-closed socket.
+        assert_eq!(closed.read(&mut [0]).unwrap(), 0);
         let sent: Vec<u8> = data.runs().flatten().copied().collect();
-        assert_eq!(server.join().unwrap().1, sent);
+        assert_eq!(body, sent);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn upload_larger_than_the_socket_buffers() -> Arc<crate::memory::FileBytes> {
+        crate::memory::init_test_free_pool(8);
+        let mut allocator = crate::memory::SlabAllocator::new(false);
+        let mut bytes = crate::memory::FileBytes::new();
+        // More than an unread connection takes into its buffers.
+        for megabyte in 0..8u8 {
+            let mut run = allocator.get_slab_of_size(1 << 20, false);
+            run.as_mut_slice().fill(megabyte);
+            bytes.push_slab(run);
+        }
+        Arc::new(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn short_deadline_requester() -> IORequester {
+        let mut requester = IORequester::default();
+        let timeout = Duration::from_millis(200);
+        requester.force_step_deadline_bounds(timeout, timeout);
+        requester
+    }
+
+    #[cfg(target_os = "linux")]
+    fn put_and_wait(
+        requester: &mut IORequester,
+        addr: std::net::SocketAddr,
+        data: Arc<crate::memory::FileBytes>,
+    ) -> HttpUploadRequest {
+        let url = Url::parse(&format!("http://{addr}/object.parquet")).unwrap();
+        let upload = HttpRequest::Upload(HttpUploadRequest {
+            write: crate::io::HttpWrite::Put(Default::default()),
+            remote: Arc::new(RemoteFile::open(url, None, data.len() as u64).unwrap()),
+            data,
+        });
+        requester
+            .submit_http_request_to_backend(DataFlowRequest::new(7, 11, upload))
+            .unwrap();
+        loop {
+            if let Some(completion) = requester.completions().unwrap().into_iter().next() {
+                return match completion {
+                    Ok(Completion::HttpUpload(upload)) => upload.request,
+                    Err(failed) => panic!("upload failed: {}", failed.error),
+                    _ => panic!("expected an upload"),
+                };
+            }
+            requester.wait().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answer_put(listener: &TcpListener) -> Vec<u8> {
+        let (mut connection, _) = listener.accept().unwrap();
+        let body = read_upload_body(&mut connection);
+        connection
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nETag: final\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        body
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_restarts_from_the_first_byte_after_two_stalled_sends() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Keep both connections open without draining either socket.
+            let _stalled = [listener.accept().unwrap(), listener.accept().unwrap()];
+            answer_put(&listener)
+        });
+        let data = upload_larger_than_the_socket_buffers();
+
+        put_and_wait(&mut short_deadline_requester(), addr, data.clone());
+
+        let sent: Vec<u8> = data.runs().flatten().copied().collect();
+        assert_eq!(server.join().unwrap(), sent);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_retries_when_the_store_never_starts_its_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut unanswered, _) = listener.accept().unwrap();
+            let original = read_upload_body(&mut unanswered);
+            (original, answer_put(&listener))
+        });
+
+        put_and_wait(
+            &mut short_deadline_requester(),
+            addr,
+            build_upload_payload(),
+        );
+
+        let (original, retry) = server.join().unwrap();
+        assert_eq!(retry, original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_put_stalled_mid_response_only_returns_the_completed_attempts_etag() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut partial, _) = listener.accept().unwrap();
+            read_upload_body(&mut partial);
+            partial
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: stale\r\nContent-Length: 1\r\n\r\n")
+                .unwrap();
+            answer_put(&listener)
+        });
+
+        let upload = put_and_wait(
+            &mut short_deadline_requester(),
+            addr,
+            build_upload_payload(),
+        );
+
+        assert_eq!(upload.etag(), Some("final"));
+        server.join().unwrap();
     }
 
     /// Read one range request and write back its `206` response body.
@@ -2610,6 +2936,249 @@ mod tests {
         assert_cached(&loc, 4096, 4096);
     }
 
+    #[cfg(target_os = "linux")]
+    mod adaptive_deadlines {
+        use super::*;
+        use std::net::TcpStream;
+
+        // Longer than a learned fast response deadline, shorter than the first retry.
+        const SLOW_RESPONSE: Duration = Duration::from_millis(500);
+
+        fn slow_headers(socket: &mut TcpStream) -> std::io::Result<()> {
+            thread::sleep(SLOW_RESPONSE);
+            socket.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\
+                Content-Range: bytes 0-0/1\r\nConnection: close\r\n\r\nx",
+            )
+        }
+
+        fn slow_body(socket: &mut TcpStream) -> std::io::Result<()> {
+            send_headers(socket, 1)?;
+            // Longer than the warm GET deadline for a small range.
+            thread::sleep(Duration::from_millis(510));
+            socket.write_all(b"x")
+        }
+
+        const LARGE_RANGE_BYTES: usize = 1024 * 1024;
+
+        fn steady_transfer(socket: &mut TcpStream) -> std::io::Result<()> {
+            const CHUNKS: usize = 8;
+            send_headers(socket, LARGE_RANGE_BYTES)?;
+            let chunk = vec![0; LARGE_RANGE_BYTES / CHUNKS];
+            for _ in 0..CHUNKS {
+                thread::sleep(Duration::from_millis(100));
+                socket.write_all(&chunk)?;
+            }
+            Ok(())
+        }
+
+        fn send_headers(socket: &mut TcpStream, size: usize) -> std::io::Result<()> {
+            // A fragmented header would itself supply transfer timing samples.
+            let headers = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\n\
+                 Content-Range: bytes 0-{}/{size}\r\nConnection: close\r\n\r\n",
+                size - 1
+            );
+            socket.write_all(headers.as_bytes())
+        }
+
+        /// Serve each attempt independently so a timed-out response never
+        /// delays the retry. An empty connection tells the server to stop.
+        fn get_retries(
+            requester: &mut IORequester,
+            size: usize,
+            connect_pause: Duration,
+            respond: fn(&mut TcpStream) -> std::io::Result<()>,
+        ) -> u64 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let url = Url::parse(&format!("http://{address}/data")).unwrap();
+            let file =
+                OpenFile::Remote(Arc::new(RemoteFile::open(url, None, size as u64).unwrap()));
+            let request = pending_direct_read(file, &[FileRange::new(0, size)]);
+            let server = thread::spawn(move || {
+                thread::scope(|scope| {
+                    for connection in listener.incoming() {
+                        let mut socket = connection.unwrap();
+                        if read_head(&mut socket).is_empty() {
+                            break;
+                        }
+                        scope.spawn(move || {
+                            // The requester closes the previous socket on retry.
+                            let _ = respond(&mut socket);
+                        });
+                    }
+                })
+            });
+            requester
+                .request_read_direct(1, 2, request, &mut disabled_stats())
+                .unwrap();
+            requester.wait().unwrap();
+            // Delay only the worker's observation of the TCP connect.
+            thread::sleep(connect_pause);
+            let completion = loop {
+                if let Some(result) = requester.completions().unwrap().pop() {
+                    break result;
+                }
+                requester.wait().unwrap();
+            };
+            drop(requester.take_ready_reads());
+            drop(TcpStream::connect(address).unwrap());
+            server.join().unwrap();
+            match completion {
+                Ok(Completion::HttpGetDirect(_, timing)) => timing.http_reissues,
+                Err(error) => panic!("GET failed: {}", error.error),
+                _ => panic!("expected a direct GET"),
+            }
+        }
+
+        #[test]
+        fn a_slow_first_response_is_allowed_during_warmup() {
+            init_test_free_pool(4);
+            let mut requester = IORequester::default();
+
+            let retries = get_retries(&mut requester, 1, Duration::ZERO, slow_headers);
+
+            assert_eq!(retries, 0);
+        }
+
+        fn requester_after_fast_gets() -> IORequester {
+            let mut requester = IORequester::default();
+            for _ in 0..64 {
+                get_retries(&mut requester, 1, Duration::ZERO, fast_response);
+            }
+            requester
+        }
+
+        fn fast_response(socket: &mut TcpStream) -> std::io::Result<()> {
+            send_headers(socket, 1)?;
+            socket.write_all(b"x")
+        }
+
+        #[test]
+        fn after_ten_fast_uploads_a_missing_acknowledgement_retries_the_part() {
+            let data = build_upload_payload();
+            let mut requester = IORequester::default();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                for _ in 0..10 {
+                    answer_put(&listener);
+                }
+                let (mut stalled, _) = listener.accept().unwrap();
+                read_upload_body(&mut stalled);
+                stalled
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let bytes_after_upload = stalled.read(&mut [0]).unwrap();
+                (bytes_after_upload, answer_put(&listener))
+            });
+            for _ in 0..10 {
+                put_and_wait(&mut requester, address, data.clone());
+            }
+
+            let upload = put_and_wait(&mut requester, address, data);
+
+            assert_eq!(upload.etag(), Some("final"));
+            let (bytes_after_upload, retried_body) = server.join().unwrap();
+            assert_eq!(bytes_after_upload, 0);
+            assert_eq!(retried_body, b"parquet upload bytes");
+        }
+
+        #[test]
+        fn fast_gets_do_not_shorten_the_put_response_deadline() {
+            let data = build_upload_payload();
+            let mut requester = IORequester::default();
+            for _ in 0..6 {
+                get_retries(&mut requester, 1, Duration::ZERO, fast_response);
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_upload_body(&mut socket);
+                thread::sleep(SLOW_RESPONSE);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nETag: first\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+
+            let upload = put_and_wait(&mut requester, address, data);
+
+            assert_eq!(upload.etag(), Some("first"));
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn fast_small_gets_shorten_only_their_own_size_deadline() {
+            init_test_free_pool(8);
+            let mut requester = requester_after_fast_gets();
+
+            let small = get_retries(&mut requester, 1, Duration::ZERO, slow_body);
+            let large = get_retries(
+                &mut requester,
+                LARGE_RANGE_BYTES,
+                Duration::ZERO,
+                steady_transfer,
+            );
+
+            assert_eq!((small, large), (1, 0));
+        }
+
+        #[test]
+        fn warmup_allows_a_long_transfer_while_the_socket_makes_progress() {
+            init_test_free_pool(4);
+            let mut requester = IORequester::default();
+            let budget = Duration::from_millis(300);
+            requester.force_step_deadline_bounds(budget, budget);
+
+            let retries = get_retries(
+                &mut requester,
+                LARGE_RANGE_BYTES,
+                Duration::ZERO,
+                steady_transfer,
+            );
+
+            assert_eq!(retries, 0);
+        }
+
+        #[test]
+        fn a_slow_connect_does_not_extend_the_first_byte_deadline() {
+            init_test_free_pool(4);
+            let mut requester = requester_after_fast_gets();
+
+            let retries = get_retries(&mut requester, 1, Duration::from_secs(1), slow_headers);
+
+            assert_eq!(retries, 1);
+        }
+
+        #[test]
+        fn the_get_budget_excludes_connection_setup() {
+            init_test_free_pool(4);
+            let mut requester = requester_after_fast_gets();
+
+            let retries = get_retries(&mut requester, 1, Duration::from_secs(1), fast_response);
+
+            assert_eq!(retries, 0);
+        }
+
+        #[test]
+        fn a_large_steady_transfer_does_not_extend_the_next_first_byte_deadline() {
+            init_test_free_pool(4);
+            let mut requester = requester_after_fast_gets();
+
+            let large = get_retries(
+                &mut requester,
+                LARGE_RANGE_BYTES,
+                Duration::ZERO,
+                steady_transfer,
+            );
+            let small = get_retries(&mut requester, 1, Duration::ZERO, slow_headers);
+
+            assert_eq!((large, small), (0, 1));
+        }
+    }
+
     /// A read whose connection goes silent is issued again on another one
     /// rather than left waiting on it.
     #[cfg(target_os = "linux")]
@@ -2618,6 +3187,8 @@ mod tests {
         init_test_free_pool(16);
         let loc = remote_loc(spawn_silent_then_serving_server());
         let mut requester = IORequester::with_http_config(client_config());
+        let timeout = Duration::from_millis(200);
+        requester.force_step_deadline_bounds(timeout, timeout);
 
         fetch(&mut requester, &loc, 0, 4096);
 

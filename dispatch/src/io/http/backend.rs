@@ -10,12 +10,10 @@
 //! connection's state machine (connect → handshake → request → response). Idle
 //! keep-alive connections are pooled per host and reused.
 //!
-//! Each connect and recv of a range read carries a linked timeout, its step
-//! deadline. A lost packet is otherwise recovered only by TCP's own timers,
-//! which start at a second for a connection attempt and double on every repeat,
-//! and one such read holds up the whole scan waiting on it. A step that
-//! outlives its deadline is cancelled by the kernel and the read is issued
-//! again on another connection.
+//! Each worker learns GET latency from 64 successful requests per host.
+//! Whole-range deadlines need 64 completions of the same size class.
+//! Until then a transfer can continue while the socket makes progress.
+//! PUTs learn their own first-byte deadline after upload warmup.
 //!
 //! An object carries its store's host name, not an address. A new connection
 //! takes its address from what the worker last learned for the host. A host
@@ -45,6 +43,9 @@ use super::proto;
 use super::{BodyCursor, BodyWindow, RemoteRead, RemoteRequest, RemoteUpload};
 
 const IO_CHUNK_SIZE: usize = 16 * 1024;
+/// Maximum silence while waiting for a multipart control reply. A live
+/// peer can acknowledge TCP traffic without sending an HTTP response.
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use uring_engine::SHORTEST_BUSY_STORE_WAIT;
@@ -81,7 +82,6 @@ mod blocking_engine {
     /// can't pin a pool thread (and stall the engine's `Drop`) forever. Generous
     /// for a range read against object storage; well above any healthy latency.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// A finished fetch handed back from a pool thread: `Ok` once the body landed
     /// in the slot, `Err` for a terminal transport failure (the engine surfaces it
@@ -223,6 +223,7 @@ mod blocking_engine {
             // timeout; on any error, reconnect once and retry.
             Some(c) => match do_request(c, request) {
                 Ok(c) => c,
+                Err(error) if !request.can_retry() => return Err(error),
                 Err(_) => do_request(connect(client_config, request)?, request)?,
             },
             None => do_request(connect(client_config, request)?, request)?,
@@ -384,7 +385,7 @@ mod blocking_engine {
                 )));
             }
             acc.extend_from_slice(&chunk[..n]);
-            match proto::parse_upload_response_head(&acc)? {
+            match proto::parse_write_response(&acc, &upload.write)? {
                 proto::HeadParse::Complete(head) => break head,
                 proto::HeadParse::Incomplete => continue,
             }
@@ -393,6 +394,7 @@ mod blocking_engine {
         // can't be drained; close the connection instead of pooling it with
         // unread bytes.
         if !head.reuse_connection {
+            proto::record_put_etag(&acc, &upload.write);
             return Ok(None);
         }
         // Nothing currently consumes the upload response body (an object store
@@ -411,6 +413,7 @@ mod blocking_engine {
             }
             body.decode(&chunk[..n], |_| {});
         }
+        proto::record_put_etag(&acc, &upload.write);
         Ok(Some(conn))
     }
 
@@ -539,6 +542,7 @@ mod uring_engine {
     use crate::io::http::completion_tags::{
         BUSY_STORE_WAIT_TAG, HTTP_TAG, LOOKUP_TAG, STEP_DEADLINE_TAG,
     };
+    use crate::io::http::deadlines::{GetDeadlines, GetTimings, MAX_GET_TIMEOUT, PutTimings};
     use crate::io::http::dns::{AddressBook, HostResolver};
     use crate::io::http::http1;
     use crate::io::http::{Error, Result};
@@ -551,82 +555,61 @@ mod uring_engine {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    /// A read's connect or recv that completes nothing for this many typical
-    /// read times is taken for stalled. One step is a fraction of a whole read,
-    /// so a healthy one stays far inside the bound even when reads slow down
-    /// together.
-    const STEP_DEADLINE_MULTIPLIER: u32 = 4;
+    /// Initial estimates for TCP connection and GET response latency.
+    const INITIAL_SOCKET_LATENCY: Duration = Duration::from_millis(100);
+    const DEADLINE_MULTIPLIER: u32 = 4;
+    /// Each latency sample contributes one eighth of its phase's average.
+    const LATENCY_SMOOTHING_FACTOR: u32 = 8;
 
-    /// The shortest step deadline. It sits above the 200 ms floor of a TCP
-    /// retransmission timer, so a packet the peer resends on its first timer
-    /// still arrives in time.
+    /// Leave room for a TCP retransmission before restarting the request.
     const MIN_STEP_DEADLINE: Duration = Duration::from_millis(250);
+    const MAX_LATENCY_DEADLINE: Duration = Duration::from_secs(2);
+    /// Bound gaps while transmitting a PUT body.
+    const PUT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Maximum adaptive PUT deadline after backoff.
+    const MAX_PUT_RETRY_DEADLINE: Duration = Duration::from_secs(8);
+    const MAX_DEADLINE_REISSUES: u32 = 6;
 
-    /// The longest step deadline before any doubling, whatever the typical read
-    /// time: a worker fetching very large ranges must still notice a dead
-    /// connection promptly.
-    const MAX_STEP_DEADLINE: Duration = Duration::from_secs(2);
-
-    /// What a read is assumed to take before this engine has finished one.
-    const INITIAL_TYPICAL_READ_TIME: Duration = Duration::from_millis(100);
-
-    /// Each time a read is issued again for missing its step deadline, its
-    /// deadline doubles, up to this many times. A peer that is slow for every
-    /// attempt is then waited for rather than hammered with new connections.
-    /// A read that misses the deadline after the last doubling is no longer
-    /// issued again for free. That miss is an error and uses one of the read's
-    /// [`MAX_HTTP_RETRIES`], so a peer that never answers fails the read.
-    const MAX_STEP_DEADLINE_DOUBLINGS: u32 = 6;
-
-    /// The shortest and the longest deadline a step gets before any doubling.
+    /// Bounds for each phase before retry backoff.
     #[derive(Clone, Copy)]
     struct StepDeadlineBounds {
         shortest: Duration,
         longest: Duration,
     }
 
-    /// How long one connect or recv of a read may take before the attempt is
-    /// abandoned, given what reads on this engine typically take and how often
-    /// this read has already missed its deadline.
-    ///
-    /// The rule follows the retransmission timer of TCP
-    /// ([RFC 6298](https://www.rfc-editor.org/rfc/rfc6298)). TCP keeps a
-    /// running average of the round-trip time in which each new sample weighs
-    /// one eighth, derives its timeout from that average, never lets the
-    /// timeout fall under a floor (200 ms on Linux), doubles it after every
-    /// expiry, and reports an error after a fixed number of expiries. The
-    /// engine does the same one level up. It averages whole reads the same
-    /// way, allows a step [`STEP_DEADLINE_MULTIPLIER`] average read times,
-    /// keeps that within the bounds ([`MIN_STEP_DEADLINE`] to
-    /// [`MAX_STEP_DEADLINE`]), and doubles it each time the read misses it, up
-    /// to [`MAX_STEP_DEADLINE_DOUBLINGS`] times. A read that misses even the
-    /// longest deadline uses one of its [`MAX_HTTP_RETRIES`] per miss and then
-    /// fails, so a store that has stopped answering ends in an error.
-    ///
-    /// TCP alone recovers slowly from a packet lost while connecting. It has no
-    /// round-trip time for the new connection yet, so it waits a fixed second,
-    /// then two, then four. A deadline learned from earlier reads is far
-    /// shorter than that.
-    ///
-    /// Abandoning a slow request early and sending it again on another
-    /// connection is what AWS recommends for latency-sensitive S3 clients
-    /// ([Timeouts and retries for latency-sensitive
-    /// applications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-design-patterns.html#optimizing-performance-timeouts-retries)):
-    /// the new request is likely to take a different path and succeed quickly.
-    /// Hedged requests, from [The Tail at
-    /// Scale](https://research.google/pubs/the-tail-at-scale/), are the related
-    /// technique. There, a request that has run longer than is typical is sent
-    /// a second time and whichever copy finishes first is used. The engine
-    /// differs in that it cancels the first attempt instead of letting both
-    /// run.
-    fn compute_step_deadline(
-        typical_read_time: Duration,
-        deadline_reissues: u32,
-        bounds: StepDeadlineBounds,
-    ) -> Duration {
-        let base =
-            (typical_read_time * STEP_DEADLINE_MULTIPLIER).clamp(bounds.shortest, bounds.longest);
-        base * 2u32.pow(deadline_reissues.min(MAX_STEP_DEADLINE_DOUBLINGS))
+    impl StepDeadlineBounds {
+        fn allowance(self, base: Duration, retries: u32) -> Duration {
+            (base.clamp(self.shortest, self.longest) * (1 << retries)).min(MAX_PUT_RETRY_DEADLINE)
+        }
+
+        fn latency_deadline(self, average: Duration, retries: u32) -> Duration {
+            self.allowance(
+                (average * DEADLINE_MULTIPLIER).min(MAX_LATENCY_DEADLINE),
+                retries,
+            )
+        }
+    }
+
+    struct HostTimings {
+        connect: Duration,
+        get_first_byte: Duration,
+        gets: GetTimings,
+        puts: PutTimings,
+    }
+
+    impl Default for HostTimings {
+        fn default() -> Self {
+            Self {
+                connect: INITIAL_SOCKET_LATENCY,
+                get_first_byte: INITIAL_SOCKET_LATENCY,
+                gets: GetTimings::default(),
+                puts: PutTimings::default(),
+            }
+        }
+    }
+
+    fn observe_latency(average: &mut Duration, elapsed: Duration) {
+        *average = (*average * (LATENCY_SMOOTHING_FACTOR - 1) + elapsed) / LATENCY_SMOOTHING_FACTOR;
     }
 
     /// The most requests one engine has in flight at once. A request past it
@@ -660,7 +643,7 @@ mod uring_engine {
     /// seconds.
     const MAX_BUSY_STORE_RETRIES: u32 = 5;
 
-    /// How many times a single range read is re-issued on a fresh connection
+    /// How many times a retryable request is re-issued on a fresh connection
     /// before it's reported as failed. Covers the common case — a pooled
     /// keep-alive connection the server closed on its idle timeout — plus a few
     /// genuinely flaky reconnects, without spinning forever on a real outage.
@@ -791,6 +774,8 @@ mod uring_engine {
         request: RemoteRequest,
         retries: u32,
         deadline_reissues: u32,
+        /// The next attempt inherits the original request's budgets with backoff.
+        get_deadlines: Option<GetDeadlines>,
         busy_store_retries: u32,
     }
 
@@ -833,17 +818,21 @@ mod uring_engine {
         /// How many times this request has already been retried on a fresh
         /// connection; bounded by [`MAX_HTTP_RETRIES`].
         retries: u32,
-        /// How many times this read has been issued again because a connect or
-        /// recv missed its step deadline. Counted apart from `retries`: a slow
-        /// step is not an error until the deadline has stopped doubling, so up
-        /// to [`MAX_STEP_DEADLINE_DOUBLINGS`] misses leave `retries` alone.
+        /// Deadline retries before switching to the ordinary HTTP error budget.
         deadline_reissues: u32,
         /// How many times the store has been too busy for this request;
         /// bounded by [`MAX_BUSY_STORE_RETRIES`].
         busy_store_retries: u32,
-        /// When this attempt started, to learn what a read typically takes.
-        started_at: Instant,
-        /// The deadline the timeout linked to the in-flight connect or recv
+        /// Start of the HTTP request, after any TCP and TLS setup.
+        request_started: Option<Instant>,
+        /// Budgets selected when this GET starts, shared by all its socket operations.
+        get_deadlines: Option<GetDeadlines>,
+        /// Keep the PUT response latency until the complete response confirms success.
+        put_first_byte: Option<Duration>,
+        /// Start of the current socket operation. Keep the original start
+        /// across TLS records that deliver no HTTP response bytes.
+        waiting_since: Option<Instant>,
+        /// The deadline the timeout linked to the in-flight socket operation
         /// counts down. Boxed so the address the SQE carries stays put while
         /// the exchange slab grows.
         step_deadline: Box<types::Timespec>,
@@ -888,6 +877,7 @@ mod uring_engine {
                 request,
                 retries,
                 deadline_reissues,
+                get_deadlines,
                 busy_store_retries,
             } = waiting;
             let expected_body_len = match &request {
@@ -905,8 +895,11 @@ mod uring_engine {
                 request,
                 retries,
                 deadline_reissues,
+                get_deadlines,
                 busy_store_retries,
-                started_at: Instant::now(),
+                request_started: None,
+                put_first_byte: None,
+                waiting_since: None,
                 step_deadline: Box::new(types::Timespec::new()),
                 armed_step_deadline: Duration::ZERO,
                 out_pos: 0,
@@ -1130,38 +1123,99 @@ mod uring_engine {
             self.body.as_ref().is_some_and(|b| b.is_complete())
         }
 
-        /// Set the deadline for this exchange's next connect or recv and return
-        /// where the linked timeout reads it from. `None` for an upload, which
-        /// runs without one: its last recv waits on the store committing the
-        /// whole object, and sending it all again is the costlier mistake.
-        fn arm_step_deadline(
+        fn is_multipart_control(&self) -> bool {
+            matches!(&self.request, RemoteRequest::Upload(upload)
+                if !matches!(upload.write, crate::io::HttpWrite::Put(_)))
+        }
+
+        fn waiting_for_first_byte(&self) -> bool {
+            self.request_queued
+                && matches!(self.state, State::Receiving)
+                && self.head_acc.is_empty()
+        }
+
+        fn get_socket_timeout(
             &mut self,
-            typical_read_time: Duration,
+            hosts: &HashMap<String, HostTimings>,
             bounds: StepDeadlineBounds,
-        ) -> Option<*const types::Timespec> {
-            if matches!(self.request, RemoteRequest::Upload(_)) {
-                return None;
+        ) -> Duration {
+            let now = Instant::now();
+            let waiting_since = *self.waiting_since.get_or_insert(now);
+            let waited = now.duration_since(waiting_since);
+            let waiting_for_response = self.waiting_for_first_byte();
+            let deadlines = *self.get_deadlines.get_or_insert_with(|| {
+                let host = &hosts[self.request.remote().host()];
+                host.gets.deadlines(
+                    self.expected_body_len,
+                    bounds.latency_deadline(host.connect, 0),
+                    bounds.latency_deadline(host.get_first_byte, 0),
+                )
+            });
+            if !self.request_queued {
+                return deadlines.connect.min(bounds.longest);
             }
-            let deadline = compute_step_deadline(typical_read_time, self.deadline_reissues, bounds);
+
+            let start = *self.request_started.get_or_insert(now);
+            // During warm-up every new body read gets a fresh stall timer.
+            // Once learned, the range budget runs from the first HTTP send.
+            let remaining = match deadlines.whole {
+                Some(budget) => budget.saturating_sub(now.duration_since(start)),
+                None => MAX_GET_TIMEOUT.min(bounds.longest),
+            };
+            if waiting_for_response {
+                remaining.min(
+                    deadlines
+                        .first_byte
+                        .min(bounds.longest)
+                        .saturating_sub(waited),
+                )
+            } else {
+                remaining
+            }
+        }
+
+        fn put_socket_timeout(
+            &mut self,
+            host: &HostTimings,
+            bounds: StepDeadlineBounds,
+        ) -> Duration {
+            let now = Instant::now();
+            let waiting_since = *self.waiting_since.get_or_insert(now);
+            let waited = now.duration_since(waiting_since);
+            let retries = self.deadline_reissues;
+            if !self.request_queued {
+                return bounds.latency_deadline(host.connect, retries);
+            }
+            self.request_started.get_or_insert(now);
+            if self.waiting_for_first_byte() {
+                let allowance = match host.puts.timeout() {
+                    Some(base) => bounds.allowance(base, retries),
+                    None => IO_TIMEOUT.min(bounds.longest),
+                };
+                return allowance.saturating_sub(waited);
+            }
+            PUT_STALL_TIMEOUT.min(bounds.longest)
+        }
+
+        fn arm_deadline(&mut self, deadline: Duration) -> *const types::Timespec {
             self.armed_step_deadline = deadline;
             *self.step_deadline = types::Timespec::new()
                 .sec(deadline.as_secs())
                 .nsec(deadline.subsec_nanos());
-            Some(&*self.step_deadline as *const types::Timespec)
+            &*self.step_deadline
         }
 
-        /// Build the error for a connect or recv that missed its step deadline
-        /// after the deadline had stopped doubling.
+        /// Report the operation that exhausted its deadline retries.
         fn build_missed_deadline_error(&self) -> Error {
             let step = match self.state {
                 State::Connecting => "connect",
                 State::Receiving => "recv",
-                State::Sending => unreachable!("a send carries no step deadline"),
+                State::Sending => "send",
             };
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "the {step} of a remote read completed nothing within {:?}, its longest deadline",
+                    "remote {step} missed its deadline of {:?}",
                     self.armed_step_deadline
                 ),
             ))
@@ -1185,7 +1239,7 @@ mod uring_engine {
         head_acc.extend_from_slice(chunk);
         let parsed = match request {
             RemoteRequest::Read(_) => proto::parse_get_response_head(head_acc, expected_body_len)?,
-            RemoteRequest::Upload(_) => proto::parse_upload_response_head(head_acc)?,
+            RemoteRequest::Upload(upload) => proto::parse_write_response(head_acc, &upload.write)?,
         };
         if let proto::HeadParse::Complete(h) = parsed {
             *conn_reusable = h.reuse_connection;
@@ -1242,14 +1296,11 @@ mod uring_engine {
         /// Ids whose transport failed terminally (retries exhausted or a
         /// non-retryable error), paired with the error to report to the dataflow.
         failed: Vec<(Identifier, Error)>,
-        /// Ids of reads issued again since the last drain because a step missed
-        /// its deadline, once per re-issue.
+        /// GET and PUT request IDs reissued after a timeout since the last drain.
         reissued: Vec<Identifier>,
-        /// A running average of how long a read takes from the start of its
-        /// successful attempt to its last body byte. Step deadlines scale with
-        /// it, so they follow the store and the network instead of a constant.
-        typical_read_time: Duration,
-        /// The bounds of a step deadline before any doubling.
+        /// Request latency histories local to this worker, keyed by hostname.
+        timings: HashMap<String, HostTimings>,
+        /// The bounds of a step deadline before retry backoff.
         step_deadline_bounds: StepDeadlineBounds,
     }
 
@@ -1271,15 +1322,15 @@ mod uring_engine {
                 completed: Vec::new(),
                 failed: Vec::new(),
                 reissued: Vec::new(),
-                typical_read_time: INITIAL_TYPICAL_READ_TIME,
+                timings: HashMap::new(),
                 step_deadline_bounds: StepDeadlineBounds {
                     shortest: MIN_STEP_DEADLINE,
-                    longest: MAX_STEP_DEADLINE,
+                    longest: IO_TIMEOUT,
                 },
             })
         }
 
-        /// Keep step deadlines, before any doubling, between `shortest` and
+        /// Keep step deadlines, before retry backoff, between `shortest` and
         /// `longest`, so a test controls how soon a silent peer is given up on.
         #[cfg(test)]
         pub fn force_step_deadline_bounds(&mut self, shortest: Duration, longest: Duration) {
@@ -1320,8 +1371,7 @@ mod uring_engine {
             Ok(())
         }
 
-        /// Ids of the reads issued again for a missed step deadline since the
-        /// last call, once per re-issue.
+        /// Return one ID per timeout retry since the last call.
         pub fn take_reissued(&mut self) -> Vec<Identifier> {
             std::mem::take(&mut self.reissued)
         }
@@ -1372,13 +1422,17 @@ mod uring_engine {
             id: Identifier,
             request: RemoteRequest,
         ) -> Result<()> {
-            self.address_book
-                .record_use(request.remote().host(), Instant::now());
+            let host = request.remote().host();
+            self.address_book.record_use(host, Instant::now());
+            if !self.timings.contains_key(host) {
+                self.timings.insert(host.to_owned(), HostTimings::default());
+            }
             let waiting = WaitingRequest {
                 id,
                 request,
                 retries: 0,
                 deadline_reissues: 0,
+                get_deadlines: None,
                 busy_store_retries: 0,
             };
             // A request never overtakes one already waiting for its turn.
@@ -1645,22 +1699,32 @@ mod uring_engine {
         /// or, once that's exhausted, recorded in `failed` so the requester can
         /// fail just the owning dataflow.
         ///
-        /// A read's connect or recv that outlives its step deadline comes back
-        /// cancelled by the timeout linked to it. While the read's deadline can
-        /// still double, that is a stalled attempt rather than a failed one, and
-        /// the read is issued again. A miss of the longest deadline is a
-        /// transport error like the others.
+        /// A linked timeout cancels its socket operation. GETs and PUTs
+        /// restart with a longer allowance until the cap is reached.
+        /// Subsequent timeouts consume the ordinary HTTP retry budget.
         ///
         /// Whatever the completion ended leaves room under the cap, which
         /// the requests waiting for their turn take.
-        pub fn on_cqe(&mut self, ring: &mut IoUring, user_data: u64, result: i32) -> Result<()> {
-            self.route_cqe(ring, user_data, result)?;
+        pub fn on_cqe(
+            &mut self,
+            ring: &mut IoUring,
+            user_data: u64,
+            result: i32,
+            drained_at: Instant,
+        ) -> Result<()> {
+            self.route_cqe(ring, user_data, result, drained_at)?;
             self.start_queued_requests(ring)
         }
 
         /// Hand a completion to the lookups, the waiting request or the
         /// exchange its `user_data` names.
-        fn route_cqe(&mut self, ring: &mut IoUring, user_data: u64, result: i32) -> Result<()> {
+        fn route_cqe(
+            &mut self,
+            ring: &mut IoUring,
+            user_data: u64,
+            result: i32,
+            drained_at: Instant,
+        ) -> Result<()> {
             if user_data & STEP_DEADLINE_TAG != 0 {
                 return Ok(());
             }
@@ -1676,10 +1740,50 @@ mod uring_engine {
 
             if result == -libc::ECANCELED
                 && let Some(exchange) = &self.exchanges[idx]
-                && matches!(exchange.request, RemoteRequest::Read(_))
             {
-                if exchange.deadline_reissues < MAX_STEP_DEADLINE_DOUBLINGS {
-                    return self.reissue_stalled_read(ring, idx);
+                if exchange.is_multipart_control() {
+                    let error = Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "multipart control request timed out",
+                    ));
+                    return self.retry_or_fail(ring, idx, error);
+                }
+                let timings = self
+                    .timings
+                    .get_mut(exchange.request.remote().host())
+                    .unwrap();
+                match &exchange.request {
+                    RemoteRequest::Read(_) => {
+                        if let Some(start) = exchange.request_started {
+                            timings.gets.record_timeout(
+                                exchange.expected_body_len,
+                                drained_at.duration_since(start),
+                            );
+                        }
+                        // A short remaining range budget can expire well before
+                        // the first-byte deadline. It cannot imply a faster store.
+                        if exchange.waiting_for_first_byte()
+                            && exchange.armed_step_deadline > timings.get_first_byte
+                        {
+                            observe_latency(
+                                &mut timings.get_first_byte,
+                                exchange.armed_step_deadline,
+                            );
+                        }
+                    }
+                    RemoteRequest::Upload(_) if exchange.waiting_for_first_byte() => {
+                        timings.puts.record_timeout(exchange.armed_step_deadline);
+                    }
+                    _ => {}
+                }
+                let maximum = match exchange.request {
+                    RemoteRequest::Read(_) => MAX_GET_TIMEOUT,
+                    RemoteRequest::Upload(_) => MAX_PUT_RETRY_DEADLINE,
+                };
+                if exchange.deadline_reissues < MAX_DEADLINE_REISSUES
+                    && exchange.armed_step_deadline < maximum
+                {
+                    return self.reissue_stalled_request(ring, idx);
                 }
                 let missed_deadline = exchange.build_missed_deadline_error();
                 return self.retry_or_fail(ring, idx, missed_deadline);
@@ -1692,7 +1796,7 @@ mod uring_engine {
                 return self.retry_or_fail(ring, idx, err);
             }
 
-            let finished = match self.advance(idx, result as usize) {
+            let finished = match self.advance(idx, result as usize, drained_at) {
                 Ok(f) => f,
                 Err(e) => return self.retry_or_fail(ring, idx, e),
             };
@@ -1702,9 +1806,8 @@ mod uring_engine {
                     .take()
                     .expect("cqe for an active HTTP exchange");
                 self.free_slots.push(idx);
-                if matches!(exchange.request, RemoteRequest::Read(_)) {
-                    self.typical_read_time =
-                        (self.typical_read_time * 7 + exchange.started_at.elapsed()) / 8;
+                if let RemoteRequest::Upload(upload) = &exchange.request {
+                    proto::record_put_etag(&exchange.head_acc, &upload.write);
                 }
                 let reusable = exchange.conn_reusable;
                 let (id, conn) = exchange.into_connection();
@@ -1726,9 +1829,10 @@ mod uring_engine {
         /// state, returning whether the response body is now complete. Errors
         /// (an EOF mid-body, a parse failure) are surfaced to [`on_cqe`](Self::on_cqe), which
         /// turns them into a retry or a recorded failure.
-        fn advance(&mut self, idx: usize, size: usize) -> Result<bool> {
+        fn advance(&mut self, idx: usize, size: usize, drained_at: Instant) -> Result<bool> {
             let exchange = self.exchanges[idx].as_mut().unwrap();
-            Ok(match exchange.state {
+            let waiting_for_response = exchange.waiting_for_first_byte();
+            let finished = match exchange.state {
                 State::Connecting => false, // connected; pump starts the exchange
                 State::Sending => {
                     if exchange.sending_upload_direct {
@@ -1762,19 +1866,48 @@ mod uring_engine {
                     }
                     exchange.request_complete()
                 }
-            })
+            };
+            if waiting_for_response && exchange.head_acc.is_empty() {
+                // TLS session tickets can arrive before the first HTTP byte.
+                // Keep counting from the original receive in that case.
+                return Ok(finished);
+            }
+            let Some(start) = exchange.waiting_since.take() else {
+                return Ok(finished);
+            };
+            let elapsed = drained_at.duration_since(start);
+            if !matches!(exchange.state, State::Connecting) && !waiting_for_response && !finished {
+                return Ok(false);
+            }
+            let timings = self
+                .timings
+                .get_mut(exchange.request.remote().host())
+                .unwrap();
+            if matches!(exchange.state, State::Connecting) {
+                observe_latency(&mut timings.connect, elapsed);
+            } else if waiting_for_response {
+                match exchange.request {
+                    RemoteRequest::Read(_) => observe_latency(&mut timings.get_first_byte, elapsed),
+                    RemoteRequest::Upload(_) => exchange.put_first_byte = Some(elapsed),
+                }
+            }
+            if finished {
+                let duration = drained_at.duration_since(exchange.request_started.unwrap());
+                match exchange.request {
+                    RemoteRequest::Read(_) => {
+                        timings.gets.record(exchange.expected_body_len, duration)
+                    }
+                    RemoteRequest::Upload(_) => timings
+                        .puts
+                        .record_success(duration, exchange.put_first_byte.unwrap()),
+                }
+            }
+            Ok(finished)
         }
 
-        /// Abandon the attempt at slot `idx`, whose connect or recv missed its
-        /// step deadline, and issue the read again from its first byte on
-        /// another connection, an idle keep-alive one when the pool has it. The
-        /// kernel has already cancelled the stalled operation, so nothing still
-        /// points into the attempt's buffers or its destination.
-        ///
-        /// The read keeps its error budget, and its next deadline is twice as
-        /// long, so a store that is slow for every attempt is waited for. Only
-        /// a read whose deadline can still double comes here.
-        fn reissue_stalled_read(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
+        /// The kernel has cancelled the stalled operation. Restart the GET or
+        /// PUT on another connection without spending an HTTP error retry.
+        fn reissue_stalled_request(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
             let stalled = self.exchanges[idx]
                 .take()
                 .expect("cqe for an active HTTP exchange");
@@ -1784,16 +1917,21 @@ mod uring_engine {
                 id,
                 retries,
                 deadline_reissues,
+                get_deadlines,
                 busy_store_retries,
                 request,
                 ..
             } = stalled;
-            self.address_book.record_failure(
-                request.remote().host(),
-                conn.addr.ip(),
-                Instant::now(),
-            );
-            drop(conn); // close the stalled socket before issuing the read again
+            // A slow HTTP response says nothing about whether we can connect
+            // to this address. Penalize it only if TCP could not connect.
+            if matches!(stalled.state, State::Connecting) {
+                self.address_book.record_failure(
+                    request.remote().host(),
+                    conn.addr.ip(),
+                    Instant::now(),
+                );
+            }
+            drop(conn); // close the stalled socket before issuing the request again
             self.reissued.push(id);
 
             self.send_or_connect(
@@ -1803,6 +1941,7 @@ mod uring_engine {
                     request,
                     retries,
                     deadline_reissues: deadline_reissues + 1,
+                    get_deadlines: get_deadlines.map(GetDeadlines::backed_off),
                     busy_store_retries,
                 },
             )
@@ -1825,6 +1964,7 @@ mod uring_engine {
                 id,
                 retries,
                 deadline_reissues,
+                get_deadlines,
                 busy_store_retries,
                 request,
                 state,
@@ -1843,7 +1983,7 @@ mod uring_engine {
 
             // A request the store was too busy for waits before it goes
             // again.
-            if err.is_busy_store_answer() {
+            if request.can_retry() && err.is_busy_store_answer() {
                 if busy_store_retries < MAX_BUSY_STORE_RETRIES {
                     return self.wait_out_busy_store(
                         ring,
@@ -1852,6 +1992,7 @@ mod uring_engine {
                             request,
                             retries,
                             deadline_reissues,
+                            get_deadlines,
                             busy_store_retries: busy_store_retries + 1,
                         },
                     );
@@ -1861,7 +2002,7 @@ mod uring_engine {
                 return Ok(());
             }
 
-            if is_retryable(&err) && retries < MAX_HTTP_RETRIES {
+            if request.can_retry() && is_retryable(&err) && retries < MAX_HTTP_RETRIES {
                 return self.connect_or_await_address(
                     ring,
                     WaitingRequest {
@@ -1869,6 +2010,7 @@ mod uring_engine {
                         request,
                         retries: retries + 1,
                         deadline_reissues,
+                        get_deadlines,
                         busy_store_retries,
                     },
                 );
@@ -1963,8 +2105,6 @@ mod uring_engine {
         }
 
         fn start_connect(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
-            let typical_read_time = self.typical_read_time;
-            let step_deadline_bounds = self.step_deadline_bounds;
             let exchange = self.exchanges[idx].as_mut().unwrap();
             exchange.state = State::Connecting;
             let fd = exchange.conn.fd.as_raw_fd();
@@ -1974,17 +2114,34 @@ mod uring_engine {
             let entry = opcode::Connect::new(types::Fd(fd), addr_ptr, len)
                 .build()
                 .user_data(HTTP_TAG | idx as u64);
-            match exchange.arm_step_deadline(typical_read_time, step_deadline_bounds) {
-                Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
-                None => push(ring, &entry),
-            }
+            self.submit_socket_operation(ring, idx, entry)
+        }
+
+        fn submit_socket_operation(
+            &mut self,
+            ring: &mut IoUring,
+            idx: usize,
+            entry: squeue::Entry,
+        ) -> Result<()> {
+            let exchange = self.exchanges[idx].as_mut().unwrap();
+            let timeout = if exchange.is_multipart_control() {
+                // Preserve the fixed connect and response waits for POST and DELETE.
+                if matches!(exchange.state, State::Sending) {
+                    return push(ring, &entry);
+                }
+                IO_TIMEOUT
+            } else if matches!(exchange.request, RemoteRequest::Read(_)) {
+                exchange.get_socket_timeout(&self.timings, self.step_deadline_bounds)
+            } else {
+                let host = &self.timings[exchange.request.remote().host()];
+                exchange.put_socket_timeout(host, self.step_deadline_bounds)
+            };
+            push_with_step_deadline(ring, entry, exchange.arm_deadline(timeout), idx)
         }
 
         /// Submit the next op (send or recv) for the connection based on its
         /// current send buffer.
         fn pump(&mut self, ring: &mut IoUring, idx: usize) -> Result<()> {
-            let typical_read_time = self.typical_read_time;
-            let step_deadline_bounds = self.step_deadline_bounds;
             let (is_send, addr, len, fd) = {
                 let exchange = self.exchanges[idx].as_mut().unwrap();
                 exchange.fill_out();
@@ -2056,29 +2213,17 @@ mod uring_engine {
             // length field goes out over successive sends; `advance` resumes each
             // one at `upload_pos`/`out_pos`.
             let len = len.min(crate::io::backend::MAX_IO_OP_LEN);
-            if is_send {
-                // A send completes as soon as the socket buffer takes the bytes,
-                // so the peer going quiet shows up at the recv that follows.
-                let entry = opcode::Send::new(types::Fd(fd), addr as *const u8, len as u32)
-                    .build()
-                    .user_data(HTTP_TAG | idx as u64);
-                return push(ring, &entry);
-            }
-            let entry = opcode::Recv::new(types::Fd(fd), addr as *mut u8, len as u32)
-                .build()
-                .user_data(HTTP_TAG | idx as u64);
-            let exchange = self.exchanges[idx].as_mut().unwrap();
-            match exchange.arm_step_deadline(typical_read_time, step_deadline_bounds) {
-                Some(deadline) => push_with_step_deadline(ring, entry, deadline, idx),
-                None => push(ring, &entry),
-            }
+            let operation = if is_send {
+                opcode::Send::new(types::Fd(fd), addr as *const u8, len as u32).build()
+            } else {
+                opcode::Recv::new(types::Fd(fd), addr as *mut u8, len as u32).build()
+            };
+            self.submit_socket_operation(ring, idx, operation.user_data(HTTP_TAG | idx as u64))
         }
     }
 
-    /// Push a read's connect or recv together with the timeout that cancels it
-    /// if it has not completed by `deadline`, and flush. The pair is linked, so
-    /// the kernel does the cancelling and the operation's own CQE reports it
-    /// (`-ECANCELED`); the timeout's CQE carries [`STEP_DEADLINE_TAG`].
+    /// The kernel cancels a stalled operation with ECANCELED. The timeout's
+    /// own completion is tagged separately so it cannot advance the exchange.
     fn push_with_step_deadline(
         ring: &mut IoUring,
         operation: squeue::Entry,

@@ -1,16 +1,14 @@
 //! HTTP(S) range reads backed by an optional on-disk cache.
 //!
-//! Every remote read becomes one [`RequestedRead`], satisfied by one or more
-//! pieces and completed once every piece has landed:
+//! Each cache-backed [`RequestedRead`] completes once all its pieces land.
 //!
 //! * With a [`DiskCache`], the requested run is split against what's on disk -
 //!   resident pieces are read from the local cache file, holes are fetched over
 //!   HTTP and written back.
 //! * With no cache, it's a single piece fetched from the network.
 //!
-//! The original request is held by its [`RequestedRead`] and handed back
-//! unchanged once the last piece lands, so the operator sees exactly the request
-//! it submitted regardless of how it was satisfied.
+//! Direct reads skip both caches. They share the same network scheduling,
+//! range joining and retry logic, with each destination slab owned by `HttpRead`.
 //!
 //! Like [`HttpEngine`], this is **ring-less**: the owning [`IORequester`] lends
 //! it the worker's shared [`IOBackend`] (and the disk-op id counter) at submit
@@ -26,8 +24,8 @@ use crate::io::backend::IOBackend;
 use crate::io::disk_cache::{DiskCache, Object, Segment};
 use crate::io::http::{BodyPart, HttpEngine, RemoteRead, RemoteUpload, default_client_config};
 use crate::io::{
-    Completion, DataFlowRequest, FailedIO, HttpGetRequest, HttpUploadRequest, OpenFile,
-    RemoteReadTime, RemoteSplit,
+    Completion, DataFlowRequest, FailedIO, FileRange, HttpGetRequest, HttpUploadRequest, OpenFile,
+    RemoteFile, RemoteReadTime, RemoteSplit, SlabRead,
 };
 use crate::memory::cache::MissingExtent;
 use std::collections::HashMap;
@@ -154,9 +152,16 @@ struct CacheRead {
     _object: Arc<Object>,
 }
 
+/// Keep the destination alive until the transport has stopped writing,
+/// even when the issuing dataflow is cancelled.
+enum HttpRead {
+    Cached(CachedRead),
+    Direct(DataFlowRequest<SlabRead>, RemoteReadTime),
+}
+
 /// One piece fetched over HTTP. `object` is `Some` when it should be written back
 /// to that cache file once it lands, `None` for an uncached read.
-struct HttpRead {
+struct CachedRead {
     read: Identifier,
     block: MissingExtent,
     object: Option<Arc<Object>>,
@@ -219,7 +224,7 @@ impl CachedHttpEngine {
         self.receive_limiter = limiter;
     }
 
-    /// Keep the step deadlines of network fetches, before any doubling, between
+    /// Keep the step deadlines of network fetches, before retry backoff, between
     /// `shortest` and `longest`, so a test controls how soon a silent peer is
     /// given up on.
     #[cfg(all(test, target_os = "linux"))]
@@ -355,12 +360,12 @@ impl CachedHttpEngine {
                 self.unissued_fetches.push((id, remote_read));
                 self.http_reads.insert(
                     id,
-                    HttpRead {
+                    HttpRead::Cached(CachedRead {
                         read,
                         block,
                         object: object.clone(),
                         expected_body_len,
-                    },
+                    }),
                 );
             }
             // Flush each segment as we go: one block can split into more pieces
@@ -381,6 +386,25 @@ impl CachedHttpEngine {
             },
         );
         Ok(split)
+    }
+
+    /// Queue an exact object range for the same transport as cache fills.
+    /// Holding the writable slab here keeps its address valid through
+    /// coalescing, throttling and retries.
+    pub fn get_direct(&mut self, remote: Arc<RemoteFile>, request: DataFlowRequest<SlabRead>) {
+        let id = self.next_http_id;
+        self.next_http_id += 1;
+        let read = RemoteRead {
+            remote,
+            offset: request.request.offset as u64,
+            parts: vec![BodyPart::Kept {
+                dest: request.request.slab.ptr,
+                len: request.request.slab.size(),
+            }],
+        };
+        self.http_reads
+            .insert(id, HttpRead::Direct(request, RemoteReadTime::default()));
+        self.unissued_fetches.push((id, read));
     }
 
     /// Issue the network pieces registered since the last call, and return how
@@ -429,7 +453,18 @@ impl CachedHttpEngine {
             }
             // Flushed as we go: one logical read can make more requests than
             // the ring's submission queue holds.
-            backend.submit()?;
+            if let Err(error) = backend.submit() {
+                // The transport may already own the current fetch. Only the
+                // remaining pieces are guaranteed never to get a completion.
+                // Route them through the same cleanup as a failed start.
+                for (unissued_id, _) in pieces {
+                    self.failed_starts.push((
+                        unissued_id,
+                        std::io::Error::new(error.kind(), error.to_string()).into(),
+                    ));
+                }
+                return Err(error.into());
+            }
         }
         Ok(requests)
     }
@@ -560,10 +595,7 @@ impl CachedHttpEngine {
     ) -> Result<()> {
         let id = self.next_http_id;
         self.next_http_id += 1;
-        let upload = RemoteUpload {
-            remote: request.request.remote.clone(),
-            data: request.request.data.clone(),
-        };
+        let upload = request.request.clone();
         self.start_upload(backend, id, upload)?;
         self.http_uploads.insert(id, request);
         Ok(())
@@ -596,13 +628,15 @@ impl CachedHttpEngine {
         backend: &mut IOBackend,
         user_data: u64,
         result: i32,
+        drained_at: Instant,
     ) -> Result<()> {
         if user_data == RECEIVE_ALLOWANCE_TIMER {
             // The drain of this pass issues what the allowance now covers.
             self.allowance_timer_armed = false;
             return Ok(());
         }
-        self.http.on_cqe(&mut backend.ring, user_data, result)?;
+        self.http
+            .on_cqe(&mut backend.ring, user_data, result, drained_at)?;
         Ok(())
     }
 
@@ -661,10 +695,14 @@ impl CachedHttpEngine {
         // a sibling piece already failed is gone, with nothing left to bill.
         #[cfg(target_os = "linux")]
         for id in self.http.take_reissued() {
-            if let Some(http_read) = self.http_reads.get(&id)
-                && let Some(read) = self.requested_reads.get_mut(&http_read.read)
-            {
-                read.time.http_reissues += 1;
+            match self.http_reads.get_mut(&id) {
+                Some(HttpRead::Direct(_, time)) => time.http_reissues += 1,
+                Some(HttpRead::Cached(piece)) => {
+                    if let Some(read) = self.requested_reads.get_mut(&piece.read) {
+                        read.time.http_reissues += 1;
+                    }
+                }
+                None => {}
             }
         }
         for id in self.http.take_completed() {
@@ -675,8 +713,19 @@ impl CachedHttpEngine {
             // Every piece the request served has landed with it.
             let joined = self.joined_fetches.remove(&id);
             for piece in joined.as_deref().unwrap_or(std::slice::from_ref(&id)) {
-                if let Some(http_read) = self.http_reads.remove(piece) {
-                    self.complete_http_read(backend, disk_id, http_read, out)?;
+                match self.http_reads.remove(piece) {
+                    Some(HttpRead::Cached(read)) => {
+                        self.complete_http_read(backend, disk_id, read, out)?
+                    }
+                    Some(HttpRead::Direct(request, mut time)) => {
+                        if let Some(start) = request.submitted_at {
+                            time.http = start.elapsed();
+                        }
+                        let range =
+                            request.map(|read| FileRange::new(read.offset, read.slab.size()));
+                        out.push(Ok(Completion::HttpGetDirect(range, time)));
+                    }
+                    None => {}
                 }
             }
         }
@@ -710,25 +759,31 @@ impl CachedHttpEngine {
         }
     }
 
-    /// Fail the read the network piece `id` belongs to: its extent leaves the
-    /// cache so the next reader starts a fill of its own, and the owning
-    /// dataflow is told. A read a sibling piece already failed is gone, and
-    /// has been reported.
+    /// Drop the direct read's slab or withdraw a failed cache fill. Only
+    /// report a cache-backed read once, even when several pieces fail.
     fn fail_http_read(&mut self, id: Identifier, error: Error, out: &mut Vec<ReadResult>) {
-        if let Some(http_read) = self.http_reads.remove(&id)
-            && let Some(request) = self.fail_read(http_read.read)
-        {
-            request
-                .request
-                .block
-                .remove_from_cache(&crate::io::OpenFile::Remote(request.request.remote.clone()));
-            out.push(Err(FailedIO {
-                data_flow_id: request.data_flow_id,
-                operator_idx: request.operator_idx,
-                pending_read_id: request.pending_read_id,
-                error,
-            }));
-        }
+        let Some(read) = self.http_reads.remove(&id) else {
+            return;
+        };
+        let request = match read {
+            HttpRead::Direct(request, _) => request.map(|_| ()),
+            HttpRead::Cached(piece) => {
+                let Some(request) = self.fail_read(piece.read) else {
+                    return;
+                };
+                request
+                    .request
+                    .block
+                    .remove_from_cache(&OpenFile::Remote(request.request.remote.clone()));
+                request.map(|_| ())
+            }
+        };
+        out.push(Err(FailedIO {
+            data_flow_id: request.data_flow_id,
+            operator_idx: request.operator_idx,
+            pending_read_id: request.pending_read_id,
+            error,
+        }));
     }
 
     /// `true` while any HTTP GET or upload is in flight or held back.
@@ -815,7 +870,7 @@ impl CachedHttpEngine {
         &mut self,
         backend: &mut IOBackend,
         disk_id: &mut Identifier,
-        http_read: HttpRead,
+        http_read: CachedRead,
         out: &mut Vec<ReadResult>,
     ) -> Result<()> {
         // The transport reports completion only after exactly `expected_body_len`

@@ -185,6 +185,12 @@ pub enum OpenFile {
     Remote(Arc<RemoteFile>),
 }
 
+impl From<LocalFile> for OpenFile {
+    fn from(file: LocalFile) -> Self {
+        Self::Local(file)
+    }
+}
+
 impl OpenFile {
     /// Where the file is, for telling a person which file this is: the path
     /// a local file was opened at, or a remote object's host and path. A
@@ -473,8 +479,7 @@ pub struct FsWriteRequest {
     /// write, so the operator can match the completion to its own bookkeeping.
     pub id: WriteRequestId,
     pub file: LocalFile,
-    /// Where in the file `data` goes. A file an operator produces is written
-    /// whole at zero; a spill file is appended to, one write after another.
+    /// Byte offset of this write in the file, zero for a whole-file write.
     pub offset: u64,
     pub data: Arc<FileBytes>,
 }
@@ -489,6 +494,9 @@ pub struct FsDirectReadRequest {
     pub file: LocalFile,
     pub offset: u64,
     pub slab: Slab,
+    /// The requested data ends here within the slab. A short read at EOF
+    /// can omit trailing alignment padding.
+    pub required_bytes: usize,
 }
 
 /// A filesystem operation issued by a dataflow operator. Reads and writes use
@@ -525,12 +533,45 @@ pub struct HttpGetRequest {
     pub block: MissingExtent,
 }
 
-/// An object upload driven by the same per-worker HTTP connection pool and
-/// io_uring as range GETs. Always a `PUT`. The body goes out run by run, like a
-/// filesystem write's.
+/// A write through the worker's HTTP pool. PUT streams the object and only
+/// keeps its ETag. POST and DELETE return a short response body to the caller.
+#[derive(Clone)]
+pub enum HttpWrite {
+    Put(Arc<std::sync::OnceLock<String>>),
+    Post(crossbeam_channel::Sender<Vec<u8>>),
+    Delete(crossbeam_channel::Sender<Vec<u8>>),
+}
+
+impl HttpWrite {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Put(_) => "PUT",
+            Self::Post(_) => "POST",
+            Self::Delete(_) => "DELETE",
+        }
+    }
+}
+
+/// The transport delivers the body before notifying the operator. If the
+/// dataflow is cancelled, its owner can still wait for the response or for
+/// the transport to drop its sender on failure.
+pub type HttpResponseBody = crossbeam_channel::Receiver<Vec<u8>>;
+
+#[derive(Clone)]
 pub struct HttpUploadRequest {
+    pub write: HttpWrite,
     pub remote: Arc<RemoteFile>,
     pub data: Arc<FileBytes>,
+}
+
+impl HttpUploadRequest {
+    /// The store's entity tag on a completed PUT, if provided.
+    pub fn etag(&self) -> Option<&str> {
+        match &self.write {
+            HttpWrite::Put(etag) => etag.get().map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 /// An HTTP operation issued by a dataflow operator. GETs pass through the
@@ -673,6 +714,8 @@ pub enum Completion {
     FsReadDirect(DataFlowRequest<FileRange>),
     FsWrite(DataFlowRequest<FsWriteRequest>),
     HttpGet(DataFlowRequest<HttpGetRequest>, RemoteReadTime),
+    /// The requested bytes are in the caller's slab, ready for the logical response.
+    HttpGetDirect(DataFlowRequest<FileRange>, RemoteReadTime),
     HttpUpload(DataFlowRequest<HttpUploadRequest>),
 }
 
