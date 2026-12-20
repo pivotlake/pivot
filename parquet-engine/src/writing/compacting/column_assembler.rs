@@ -6,13 +6,38 @@ use crate::{
     op_err,
     writing::types::{EncodedLeaf, EncodedPage},
 };
-use dispatch::{OperatorIO, Sender, Unary, UnaryResult};
+use dispatch::{
+    Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Default)]
 pub(super) struct ColumnAssembler {
     /// Incomplete columns by output row group and schema column.
     columns: HashMap<(usize, usize), IncompleteColumn>,
+    /// Schema indices of the sort columns.
+    sort_columns: Arc<[usize]>,
+    /// How many sort columns of output row groups have been assembled. The
+    /// sort-key merge waits for the count when it is too far ahead of it.
+    sort_columns_encoded: Arc<AtomicUsize>,
+}
+
+impl ColumnAssembler {
+    pub(super) fn new(sort_columns: Arc<[usize]>, sort_columns_encoded: Arc<AtomicUsize>) -> Self {
+        Self {
+            columns: HashMap::new(),
+            sort_columns,
+            sort_columns_encoded,
+        }
+    }
+}
+
+impl UnaryFactory<ColumnPart, EncodedColumn> for ColumnAssembler {
+    type Unary = Self;
+    fn build_unary(self, _: &OperatorBuildContext) -> BuiltUnary<Self> {
+        Built::new(self)
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +99,13 @@ impl Unary<ColumnPart, EncodedColumn> for ColumnAssembler {
                 column_index: key.1,
                 leaves,
             })?;
+            if self.sort_columns.contains(&key.1) {
+                self.sort_columns_encoded.fetch_add(1, Ordering::Relaxed);
+                // The merge planner may be waiting for this count, asleep or
+                // behind its worker's other work.
+                dispatch::waker::WaitingWork::note_may_resume();
+                dispatch::waker::waker_set().notify_all();
+            }
         }
         Ok(())
     }

@@ -120,6 +120,7 @@ pub use error::SortKeyOrderError;
 pub use multipart::{MultipartError, compact_to_object_store};
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use dispatch::{
     ChannelInputSender, ChannelSourceFactory, DataFlowDispatcher, DefaultUnaryFactory,
@@ -203,6 +204,7 @@ fn encode_columns(
         sort_columns.push(index);
     }
     let sort_columns: Arc<[usize]> = sort_columns.into();
+    let sort_columns_encoded = Arc::new(AtomicUsize::new(0));
     let merge_inputs = (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table));
     let fetch_count =
         PositionedColumnFetcher::count_fetches(table.total_rows() as usize, output_row_group_rows);
@@ -239,6 +241,8 @@ fn encode_columns(
             file_index_by_row_group,
             &sort_columns,
             &layout.declared_schema,
+            output_row_group_rows,
+            sort_columns_encoded.clone(),
         )?;
         Some(
             merged
@@ -256,7 +260,7 @@ fn encode_columns(
         true, // Release non-key reads close to their request order.
     );
 
-    let coordinator_worker = dispatcher.next_worker();
+    let column_assembler = ColumnAssembler::new(sort_columns.clone(), sort_columns_encoded);
     let coordinator = column_coordinator::ColumnCoordinator::new(
         table.total_rows() as usize,
         output_row_group_rows,
@@ -265,6 +269,7 @@ fn encode_columns(
         non_key_column_count,
         fetch_orders,
     );
+    let coordinator_worker = dispatcher.next_worker();
     let jobs = other_columns.merge_on_single_worker(sort_keys, coordinator_worker, coordinator);
     let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
@@ -293,7 +298,7 @@ fn encode_columns(
     Ok(encoded_pages.chain(
         assembler_inputs,
         dispatch::SingleWorkerUnaryFactory::create_for_workers(
-            DefaultUnaryFactory::<ColumnAssembler>::new(),
+            column_assembler,
             workers,
             coordinator_worker,
         ),
@@ -307,6 +312,8 @@ fn merge_sort_keys(
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
     schema: &arrow_schema::Schema,
+    output_row_group_rows: usize,
+    sort_columns_encoded: Arc<AtomicUsize>,
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
     let capacity = (SortKeyMergePlanner::count_key_groups_per_file(files.len()) * files.len())
         .min(table.row_groups().len());
@@ -323,6 +330,8 @@ fn merge_sort_keys(
         ),
         requests,
         dispatcher.topology(),
+        output_row_group_rows,
+        sort_columns_encoded,
     )?;
 
     let workers = dispatcher.worker_count();

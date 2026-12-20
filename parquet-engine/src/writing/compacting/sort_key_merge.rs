@@ -3,8 +3,11 @@
 //! Every input file is sorted. Each file has a *current* row group: its
 //! first row group that still has rows to merge. The scan reads ahead in
 //! each active file. Only the current group participates in the merge,
-//! even if later groups finish decoding first. Throughout this module,
-//! "loaded" means that the planner has admitted the group to the merge.
+//! even if later groups finish decoding first. Once the planner has
+//! admitted a group to the merge, its keys are *loaded* as they arrive, in
+//! row order: a loaded key is one the planner can merge. A group's keys are
+//! decoded only a little ahead of the ones the merge has taken, so a file
+//! usually has part of its current group loaded.
 //!
 //! # Which keys can be merged
 //!
@@ -27,19 +30,23 @@
 //! workers run at the same time.
 //!
 //! The file that gave the current max sort key has no loaded key left
-//! after the merge, so each merge finishes at least one row group.
+//! after the merge. The next merge waits for that file's next keys, unless
+//! the file is at its end or its next row group starts later.
 //!
 //! # Which row groups enter the merge
 //!
-//! A current row group that is not loaded must not hold a key before the
+//! A current row group that is not admitted must not hold a key before the
 //! current max sort key. Its footer says where it starts: the smallest
 //! value of the first sort column. Before planning a merge:
 //!
-//! - If keys are loaded, load every current row group that may start at
+//! - If keys are loaded, admit every current row group that may start at
 //!   or before the current max sort key.
 //! - If no key is loaded, take the current row group that starts first.
-//!   Load every current row group that may start at or before its end.
+//!   Admit every current row group that may start at or before its end.
 //!   That is the row group itself and the ones that overlap it.
+//!
+//! A merge is planned only once every admitted row group that is not at
+//! its end has a loaded key: its next key may sort before any other.
 //!
 //! ```text
 //!   file A:  row group 0 = 1..10    row group 1 = 11..20
@@ -58,8 +65,26 @@
 //! A row group may start anywhere if its footer has no bound for the first
 //! sort column, or if that column has NULLs in it. NULLs sort first, and
 //! the footer's smallest value does not count them.
+//!
+//! # How much one merge takes
+//!
+//! Any key at or before the current max sort key can bound a merge. A merge
+//! of every loaded key up to it can be most of a row group from every file,
+//! and its merged keys are all in memory until they are encoded. So the
+//! planner merges about [`OUTPUT_ROW_GROUPS_PER_MERGE`] output row groups at a
+//! time: it takes as the bound the smallest, over the files, of the last
+//! key of each file's first few loaded batches.
+//!
+//! # How far ahead the merge runs
+//!
+//! Merging is much faster than encoding, and merged keys take many times
+//! the memory of encoded ones. So the planner stops planning while the
+//! merged keys are more than [`OUTPUT_ROW_GROUPS_MERGED_AHEAD_OF_ENCODING`]
+//! output row groups ahead of the ones whose sort columns are encoded, and
+//! goes on when the encoders catch up.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
@@ -68,11 +93,12 @@ use arrow_schema::ArrowError;
 use dispatch::{
     Built, BuiltUnary, ChannelInputSender, KWayMergePlan, MergeRun, OperatorBuildContext,
     OperatorIO, OrderBy, Projection, RowComparer, Sender, Topology, Unary, UnaryFactory,
+    WorkStatus,
 };
 
-use super::input_file::InputFile;
+use super::input_file::{InputFile, KeyDecodeLimit};
 use crate::reading::record_batch_metadata::{global_row_group, row_index};
-use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+use crate::types::metadata::{DecodeLimit, QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
 /// Row groups of sort keys kept requested or loaded over all the files,
@@ -85,6 +111,31 @@ const SORT_KEY_GROUPS_OVER_ALL_FILES: usize = 40;
 /// The current group and one successor, which every active file keeps
 /// however many files there are.
 const MIN_SORT_KEY_GROUPS_PER_FILE: usize = 2;
+
+/// About how many output row groups one merge produces.
+const OUTPUT_ROW_GROUPS_PER_MERGE: usize = 8;
+
+/// How many output row groups of merged keys may wait for their sort
+/// columns to be encoded before the planner stops planning merges. One
+/// merge can still take the keys further than this.
+const OUTPUT_ROW_GROUPS_MERGED_AHEAD_OF_ENCODING: usize = 16;
+
+/// How far the keys of one row group may be decoded: none until the groups
+/// before it in its file are loaded, and then a little ahead of the keys
+/// the merge takes.
+struct KeyGroupDecodeLimit {
+    /// The group's position among its file's nonempty groups.
+    position_in_file: usize,
+    /// How far the file's keys may be decoded, moved on by the planner.
+    file_limit: Arc<KeyDecodeLimit>,
+}
+
+impl DecodeLimit for KeyGroupDecodeLimit {
+    fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
+        self.file_limit
+            .find_end_of_rows_to_decode_from(self.position_in_file, first_row)
+    }
+}
 
 /// All tasks in a merge share the output position of its first row.
 pub(super) enum SortKeyMergeJob {
@@ -126,6 +177,13 @@ pub(super) struct SortKeyMergePlanner {
     /// last loaded keys, as a one-row batch. `None` while no file has a
     /// loaded key.
     current_max_sort_key: Option<RecordBatch>,
+    /// Rows in a full output row group.
+    output_row_group_rows: usize,
+    /// How many sort columns of output row groups have been encoded, counted
+    /// by the column assembler.
+    sort_columns_encoded: Arc<AtomicUsize>,
+    /// Whether planning stopped for the encoders to catch up.
+    is_waiting_for_encoding: bool,
 }
 
 impl SortKeyMergePlanner {
@@ -148,6 +206,8 @@ impl SortKeyMergePlanner {
         key_schema: arrow_schema::SchemaRef,
         sort_key_requests: ChannelInputSender<QueryRowGroupMetadata>,
         topology: Topology,
+        output_row_group_rows: usize,
+        sort_columns_encoded: Arc<AtomicUsize>,
     ) -> dispatch::UnaryResult<Self> {
         let mut merge = Self {
             table,
@@ -163,12 +223,16 @@ impl SortKeyMergePlanner {
             topology,
             next_output_row: 0,
             current_max_sort_key: None,
+            output_row_group_rows,
+            sort_columns_encoded,
+            is_waiting_for_encoding: false,
         };
         merge.request_overlapping_row_groups()?;
         Ok(merge)
     }
 
-    /// Return true when the batch completes the next group in its file.
+    /// Return true when the batch holds the next keys of a file the merge
+    /// may be waiting for.
     ///
     /// After the sort columns the batch has two columns from the scan:
     /// each row's row group and its position in that row group. They stay
@@ -186,6 +250,43 @@ impl SortKeyMergePlanner {
         let first_row = row_index(&batch).value(0);
         let file = self.file_index_by_row_group[row_group];
         self.files[file].store_arrived_keys(row_group, first_row, batch)
+    }
+
+    /// Plan merges until more input is needed or the merged keys are too far
+    /// ahead of the encoders. Returns whether any merge was planned.
+    fn plan_merges(
+        &mut self,
+        sender: &mut dyn Sender<SortKeyMergeJob>,
+    ) -> dispatch::UnaryResult<bool> {
+        let mut planned_a_merge = false;
+        loop {
+            self.is_waiting_for_encoding = self.is_far_ahead_of_encoding();
+            if self.is_waiting_for_encoding {
+                break;
+            }
+            let Some(jobs) = self.plan_next_merge()? else {
+                break;
+            };
+            for job in jobs {
+                sender.send(job)?;
+            }
+            planned_a_merge = true;
+        }
+        if planned_a_merge {
+            // A file that has few keys left lets its next group be decoded,
+            // and the worker holding that group's pages may be asleep.
+            dispatch::waker::waker_set().notify_all();
+        }
+        Ok(planned_a_merge)
+    }
+
+    /// Whether the merged keys are further ahead of the ones whose sort
+    /// columns are encoded than they may be.
+    fn is_far_ahead_of_encoding(&self) -> bool {
+        let merged_groups = self.next_output_row as usize / self.output_row_group_rows;
+        let encoded_groups =
+            self.sort_columns_encoded.load(Ordering::Relaxed) / self.order_by.len();
+        merged_groups > encoded_groups + OUTPUT_ROW_GROUPS_MERGED_AHEAD_OF_ENCODING
     }
 
     /// Merge all keys through the current upper bound and request more input.
@@ -230,15 +331,23 @@ impl SortKeyMergePlanner {
         Ok(Some(jobs))
     }
 
-    /// Set the current max sort key to the smallest of the files' last
-    /// loaded keys, or to `None` if no file has a loaded key.
+    /// Set the current max sort key to the bound of the next merge: the
+    /// smallest, over the files, of the last key of the file's first few
+    /// loaded batches (see the [module](self)), or `None` if no file has a
+    /// loaded key.
     ///
     /// Called when the loaded keys change: a row group finishes loading,
     /// or the planner consumes a sorted prefix.
     fn update_current_max_sort_key(&mut self) -> Result<(), ArrowError> {
         let files_with_keys = self.files.iter().filter(|file| file.has_loaded_keys());
+        let rows_per_merge = OUTPUT_ROW_GROUPS_PER_MERGE * self.output_row_group_rows;
+        let batches_per_file = (rows_per_merge
+            / (files_with_keys.clone().count().max(1) * dispatch::RECORD_BATCH_SIZE))
+            .max(1);
         let mut smallest_last_loaded_key: Option<RecordBatch> = None;
-        for last_key in files_with_keys.map(InputFile::slice_last_loaded_key) {
+        for last_key in
+            files_with_keys.map(|file| file.slice_last_key_of_first_batches(batches_per_file))
+        {
             let is_smaller = match &smallest_last_loaded_key {
                 Some(smallest_last_loaded_key) => {
                     let comparer = RowComparer::try_new(
@@ -274,19 +383,31 @@ impl SortKeyMergePlanner {
         let mut waiting_for_keys = false;
         let mut loaded_keys = false;
         let request = |file: &mut InputFile| -> dispatch::UnaryResult<()> {
-            let row_group = file.request_next_group();
-            self.sort_key_requests.try_send(QueryRowGroupMetadata::new(
+            let (row_group, position_in_file) = file.request_next_group();
+            let mut request = QueryRowGroupMetadata::new(
                 &self.table,
                 row_group,
                 RowSelection::All,
                 super::input_projection(&self.table, row_group, &self.sort_columns)?,
-            ))?;
+            );
+            request.limit_decoding(Arc::new(KeyGroupDecodeLimit {
+                position_in_file,
+                file_limit: file.share_key_decode_limit(),
+            }));
+            self.sort_key_requests.try_send(request)?;
             Ok(())
         };
 
         // Ask every overlapping file for its required keys before reading ahead.
         for file in &mut self.files {
-            if file.needs_keys() {
+            // A group that is admitted goes on loading as its keys arrive.
+            if file.load_arrived_keys() {
+                loaded_keys = true;
+            }
+            if !file.needs_keys() {
+                continue;
+            }
+            if !file.is_loading_a_group() {
                 if let Some(key) = &upper_bound_for_loading
                     && !file.next_row_group_starts_before(first_sort_column, key)?
                 {
@@ -295,11 +416,13 @@ impl SortKeyMergePlanner {
                 if file.groups_in_flight() == 0 {
                     request(file)?;
                 }
-                if file.load_next_group() {
+                file.admit_next_group();
+                if file.load_arrived_keys() {
                     loaded_keys = true;
-                } else {
-                    waiting_for_keys = true;
                 }
+            }
+            if file.needs_keys() {
+                waiting_for_keys = true;
             }
         }
 
@@ -313,6 +436,9 @@ impl SortKeyMergePlanner {
         }
         if loaded_keys {
             self.update_current_max_sort_key()?;
+            // The keys of the groups after the ones loaded may be decoded
+            // now, and the workers holding them may be asleep.
+            dispatch::waker::waker_set().notify_all();
         }
         if !waiting_for_keys && self.current_max_sort_key.is_none() {
             self.sort_key_requests.close();
@@ -365,11 +491,24 @@ impl Unary<RecordBatch, SortKeyMergeJob> for SortKeyMergePlanner {
         if !self.store_arrived_keys(keys) {
             return Ok(());
         }
-        while let Some(jobs) = self.plan_next_merge()? {
-            for job in jobs {
-                sender.send(job)?;
-            }
-        }
+        self.plan_merges(sender)?;
         Ok(())
+    }
+
+    /// Planning stopped for the encoders, and they have caught up.
+    fn can_resume_waiting_work(&self) -> bool {
+        self.is_waiting_for_encoding && !self.is_far_ahead_of_encoding()
+    }
+
+    /// Go on planning once the encoders have caught up with the merged keys.
+    fn run(
+        &mut self,
+        sender: &mut dyn Sender<SortKeyMergeJob>,
+        _io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<WorkStatus> {
+        if self.is_waiting_for_encoding && self.plan_merges(sender)? {
+            return Ok(WorkStatus::Ran);
+        }
+        Ok(WorkStatus::Pending)
     }
 }
