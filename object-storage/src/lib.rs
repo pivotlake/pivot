@@ -30,6 +30,7 @@ mod file_slice_injector;
 mod gcs;
 mod instance_bandwidth;
 mod local;
+mod multipart;
 mod object_fetcher;
 mod object_path;
 mod refreshed_credentials;
@@ -43,6 +44,7 @@ pub use instance_bandwidth::{
     find_instance_type_bandwidth, look_up_instance_bandwidth,
 };
 pub use local::LocalStore;
+pub use multipart::MultipartUpload;
 pub use object_fetcher::{FileSlice, LoadedObject, load_file_slices, load_objects};
 pub use object_path::ObjectPath;
 pub use s3::{S3Access, S3Auth, S3Credentials, S3Keys, S3SigningKeys, S3Store};
@@ -145,7 +147,7 @@ pub struct DataFile {
 /// The same key may map to a different URL per direction — [`source`](ObjectStore::source)
 /// builds the read URL, [`sink`](ObjectStore::sink) the write URL (GCS reads
 /// over its JSON API and writes over its XML one) — so both return this one
-/// type. Uploads are always a `PUT`.
+/// type. The same sink also addresses XML multipart requests.
 #[derive(Clone)]
 pub enum DataFileLocation {
     Local(PathBuf),

@@ -56,7 +56,7 @@ use std::io::Read;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct S3Store {
     /// The `s3://bucket/prefix` URI this store was opened with, kept verbatim
     /// as its addressable root (see [`ObjectStore::location_uri`]).
