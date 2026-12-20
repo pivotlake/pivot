@@ -6,9 +6,8 @@
 //! it is only written out in order. So a file is kept as the runs it was
 //! produced in, each one a slab, and the writer walks them.
 //!
-//! That is what lets the assembler stop copying. A page is written into a slab
-//! once by the encoder, and every stage after that moves the slab rather than
-//! its bytes.
+//! That is what lets the assembler stop copying. The encoder writes each page
+//! into one or more slabs. Later stages move the slabs without copying bytes.
 //!
 //! The two questions the I/O layer asks are the reason this is a type rather
 //! than a bare `Vec<Slab>`: how many bytes there are in total, and which bytes
@@ -55,7 +54,31 @@ impl FileBytes {
         self.runs.extend(other.runs);
     }
 
-    /// Total bytes across every run, which is the size of the file.
+    /// Keep the first `at` bytes and return the rest without copying page data.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        assert!(at <= self.len);
+        let mut remaining = at;
+        let mut index = 0;
+        while remaining > 0 {
+            let run = &mut self.runs[index];
+            if remaining < run.size() {
+                let suffix = run.split_off(remaining);
+                self.runs.insert(index + 1, suffix);
+                index += 1;
+                break;
+            }
+            remaining -= run.size();
+            index += 1;
+        }
+        let suffix = Self {
+            runs: self.runs.split_off(index),
+            len: self.len - at,
+        };
+        self.len = at;
+        suffix
+    }
+
+    /// Total bytes across every run.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -159,6 +182,16 @@ mod tests {
             file.push_slab(run);
         }
         (file, allocator)
+    }
+
+    #[test]
+    fn split_inside_a_run_preserves_both_parts() {
+        let (mut first, _allocator) = file(&[b"abc", b"def", b"ghi"]);
+
+        let second = first.split_off(4);
+
+        assert_eq!(written(&first), b"abcd");
+        assert_eq!(written(&second), b"efghi");
     }
 
     #[test]

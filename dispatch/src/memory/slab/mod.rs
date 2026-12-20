@@ -164,6 +164,16 @@ unsafe impl Send for FrozenSlab {}
 unsafe impl Sync for FrozenSlab {}
 
 impl FrozenSlab {
+    /// Keep the first `at` bytes here and return a view over the remaining bytes.
+    pub(super) fn split_off(&mut self, at: usize) -> Self {
+        assert!(at <= self.size);
+        let mut suffix = self.clone();
+        suffix.ptr = self.ptr.wrapping_add(at);
+        suffix.size -= at;
+        self.size = at;
+        suffix
+    }
+
     /// Bytes this slab holds.
     pub fn size(&self) -> usize {
         self.size
