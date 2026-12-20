@@ -226,6 +226,8 @@ pub(super) struct PartAssembler {
     /// Encoded bytes in all groups that have not yet moved into an output
     /// file, in memory or in the spill file.
     buffered_bytes: usize,
+    /// Encoded bytes of the groups before `next_group`.
+    finished_group_bytes: usize,
     /// The part of `buffered_bytes` that is in the groups' `buffered`.
     bytes_buffered_in_memory: usize,
     /// How many bytes later groups may hold in `buffered` before they are
@@ -272,6 +274,7 @@ impl PartAssembler {
             groups: (0..group_count).map(|_| RowGroup::default()).collect(),
             next_group: 0,
             buffered_bytes: 0,
+            finished_group_bytes: 0,
             bytes_buffered_in_memory: 0,
             max_bytes_buffered_in_memory,
             spill_directory,
@@ -445,28 +448,39 @@ impl PartAssembler {
         let allocator = self
             .allocator
             .get_or_insert_with(|| SlabAllocator::new(false));
+        let group_count = self.groups.len();
         while let Some(group) = self.groups.get_mut(self.next_group) {
             if !group.has_waiting_bytes() {
                 break;
             }
             // After reaching the target, keep the upload open until the
-            // remaining groups can fill at least half a file. Even columns
-            // from incomplete groups count toward that lower bound.
+            // remaining groups can fill at least half a file. They can if
+            // the columns that have arrived for them already do. They are
+            // also taken to if, at the size of the groups so far, they would
+            // fill it with a quarter to spare: waiting for their columns
+            // would hold half a file of finished groups in memory. For the
+            // same reason they are taken to stay in this file if they would
+            // miss half a file by a quarter, and go to it as they finish.
             if self
                 .current_file
                 .as_ref()
                 .is_some_and(|file| file.body_bytes >= self.target_file_bytes)
             {
-                if self.buffered_bytes >= self.target_file_bytes.div_ceil(2) {
+                let half_a_file = self.target_file_bytes.div_ceil(2);
+                let expected_bytes_to_come = (group_count - self.next_group)
+                    .saturating_mul(self.finished_group_bytes / self.next_group.max(1));
+                if self.buffered_bytes >= half_a_file
+                    || expected_bytes_to_come >= half_a_file.saturating_add(half_a_file / 4)
+                {
                     self.current_file.take().unwrap().finish(
                         self.layout.planned_schema(),
                         allocator,
                         output,
                     )?;
-                } else if !end_of_input {
+                } else if !end_of_input && expected_bytes_to_come > half_a_file - half_a_file / 4 {
                     break;
                 }
-                // At end of input a smaller tail stays in the current file.
+                // A smaller tail stays in the current file.
             }
 
             let Some(file) = &mut self.current_file else {
@@ -490,6 +504,7 @@ impl PartAssembler {
                 .collect();
             file.groups.push((group.byte_length, columns));
             file.body_bytes += group.byte_length;
+            self.finished_group_bytes += group.byte_length;
             self.next_group += 1;
         }
         Ok(())
