@@ -1262,6 +1262,55 @@ impl<'chunks> KeyOrdering<'chunks> {
         })
     }
 
+    /// Fast equality check for two rows of the same chunk. Identical string
+    /// views guarantee equal values without reading the strings. Different
+    /// views can point at copies of the same bytes, so a negative result
+    /// still requires a full comparison.
+    pub(super) fn rows_hold_the_same_bits(
+        &self,
+        chunk: usize,
+        first_row: usize,
+        second_row: usize,
+    ) -> bool {
+        self.columns.iter().all(|column| {
+            if let Some(validity) = column.left_validity[chunk] {
+                let first_is_valid = validity.is_valid(first_row);
+                if first_is_valid != validity.is_valid(second_row) {
+                    return false;
+                }
+                if !first_is_valid {
+                    // Two nulls tie, whatever their slots hold.
+                    return true;
+                }
+            }
+            match &column.values {
+                KeyColumnValues::FixedWidth { left, read_key, .. } => {
+                    let first_value = left[chunk].first_value;
+                    read_key(first_value, first_row) == read_key(first_value, second_row)
+                }
+                KeyColumnValues::Int128 { left, .. } => {
+                    left[chunk].read_int128(first_row) == left[chunk].read_int128(second_row)
+                }
+                KeyColumnValues::Boolean { left, .. } => {
+                    left[chunk].value(first_row) == left[chunk].value(second_row)
+                }
+                KeyColumnValues::ViewBytes { left, .. } => {
+                    let views = left[chunk].views;
+                    // SAFETY: both rows are in bounds of the chunk's views.
+                    // A view that points at bytes names a buffer of its own
+                    // chunk, so equal views of one chunk are of equal bytes.
+                    unsafe {
+                        views.add(first_row).read_unaligned()
+                            == views.add(second_row).read_unaligned()
+                    }
+                }
+                KeyColumnValues::OffsetStrings { left, .. } => {
+                    left[chunk].value(first_row) == left[chunk].value(second_row)
+                }
+            }
+        })
+    }
+
     /// How the left run's row at `left` orders against the right run's row
     /// at `right`. `Equal` means either row may be emitted first.
     #[inline]
