@@ -122,6 +122,13 @@ impl<V: Cached> Cache<V> {
         }
     }
 
+    /// Whether the cache keeps what is inserted: not under its kill switch,
+    /// when [`insert`](Self::insert) builds into working memory and
+    /// [`get`](Self::get) always misses.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Build the entry for `key` straight into the cache and return it. The
     /// builder carves slabs from the fill and writes them; the slabs it
     /// carved, in order, are what the value is rebuilt over. A builder error
@@ -192,6 +199,24 @@ impl<V: Cached> Cache<V> {
                     .get(&key.offset)
                     .filter(|entry| entry.span == key.span)
                     .and_then(Entry::pin_and_rebuild)
+            })
+            .flatten()
+    }
+
+    /// What the cache keeps beside the entry for `key`, as `read` sees it.
+    /// Misses as [`get`](Self::get) does, short of a slot mid-reclaim.
+    /// Nothing is pinned and no slot's clock is touched, so asking leaves
+    /// the cache as it was, and the entry may be evicted right after.
+    pub fn read_meta<R>(&self, key: &CacheKey, read: impl FnOnce(&V::Meta) -> R) -> Option<R> {
+        if !self.enabled {
+            return None;
+        }
+        self.files
+            .with_table(&key.file, |table| {
+                table
+                    .get(&key.offset)
+                    .filter(|entry| entry.span == key.span)
+                    .map(|entry| read(&entry.meta))
             })
             .flatten()
     }

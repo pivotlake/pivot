@@ -46,6 +46,7 @@ use crate::types::requests::RowGroupRequest;
 use crate::types::table::ParquetTable;
 use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
+use dispatch::io::OpenFile;
 use dispatch::memory::PageCaches;
 use dispatch::{Receiver, RootChannelFactory};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
@@ -173,6 +174,13 @@ impl FileAwaitingDeletes {
 
     pub fn row_groups(&self) -> &[QueryRowGroupMetadata] {
         &self.row_groups
+    }
+
+    /// The data file, as the caches identify it.
+    pub fn open_file(&self) -> &OpenFile {
+        let row_group = self.row_groups.first();
+        let row_group = row_group.expect("a file is claimed with a row group left to read");
+        &row_group.get_metadata().open_file
     }
 
     /// Whether the decompressed cache held, when the scan was planned, every

@@ -1,7 +1,9 @@
 use crate::Identifier;
 use crate::WriteRequestId;
 use crate::io::{Completion, IORequester};
-use crate::memory::cache::{CacheId, CacheSetup, Caches, FillCursor, PageCaches};
+use crate::memory::cache::{
+    Cache, CacheId, CacheSetup, Caches, DeletedRows, FillCursor, PageCaches,
+};
 use crate::memory::clock::{Clock, Sweep};
 use crate::memory::evict::{DataflowEvict, Evicted};
 use crate::memory::free_pool::{FreePool, PoolFactory};
@@ -170,6 +172,12 @@ impl MemoryContextFactory {
         self.caches.pages.clone()
     }
 
+    /// The cache of deleted rows every context of the pool this factory
+    /// belongs to shares.
+    pub fn deleted_rows_cache(&self) -> Arc<Cache<DeletedRows>> {
+        self.caches.deleted_rows.clone()
+    }
+
     pub fn create_memory_ctx(self) -> MemoryContext {
         let fill_cursors = self
             .caches
@@ -181,6 +189,7 @@ impl MemoryContextFactory {
             ring: self.ring,
             caches: self.caches.caches,
             page_caches: self.caches.pages,
+            deleted_rows_cache: self.caches.deleted_rows,
             clock: self.clock,
             dirty_pool: self.dirty_pool_factory.create_pool(),
             zeroed_pool: self.zeroed_pool_factory.create_pool(),
@@ -204,6 +213,9 @@ pub struct MemoryContext {
     caches: Arc<Caches>,
     /// The same caches, typed, for the readers that fill and consult them.
     page_caches: PageCaches,
+    /// The rows table formats deleted from data files, as scans gathered
+    /// them.
+    deleted_rows_cache: Arc<Cache<DeletedRows>>,
     /// The CLOCK eviction policy over all ring slots, shared by every cache.
     clock: Arc<Clock>,
     dirty_pool: FreePool,
@@ -296,6 +308,10 @@ impl MemoryContext {
 
     pub fn page_caches(&self) -> &PageCaches {
         &self.page_caches
+    }
+
+    pub fn deleted_rows_cache(&self) -> &Cache<DeletedRows> {
+        &self.deleted_rows_cache
     }
 
     pub fn clock(&self) -> &Clock {

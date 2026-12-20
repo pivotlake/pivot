@@ -19,18 +19,23 @@
 //! # Deleted rows
 //!
 //! A file whose deleted positions planning left to the scan is counted
-//! without them when the table's metadata says how many there are and
-//! nothing asks which rows they are: the file's rows less that many are
-//! emitted (see [`count_live_rows_per_row_group`]). Otherwise the positions
-//! are read first ([`awaits_deleted_positions`] tells which it is), as any
-//! scan reads them: the row groups go through the scan's fetcher, which
-//! reads the positions and nothing of a row group, and hands each row group
-//! to the [`LiveRowEmitter`] that ends the chain, which emits its live rows.
+//! without them when it is known how many there are and nothing asks which
+//! rows they are: the file's rows less that many are emitted (see
+//! [`count_live_rows_per_row_group`]). The table's metadata may say how
+//! many, and so does the cache of deleted rows while it keeps those a scan
+//! gathered of the file (see [`crate::reading::deleted_positions`]).
+//! Otherwise the positions are read first ([`count_rows_to_emit`] tells
+//! which it is), as any scan reads them: the row groups go through the
+//! scan's fetcher, which reads the positions and nothing of a row group, and
+//! hands each row group to the [`LiveRowEmitter`] that ends the chain, which
+//! emits its live rows.
 
+use dispatch::memory::{Cache, DeletedRows};
 use dispatch::{
     Built, BuiltNullary, BuiltUnary, OperatorBuildContext, OperatorIO, Unary, UnaryFactory,
 };
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
@@ -42,6 +47,7 @@ use dispatch::{
 };
 
 use crate::RowGroupFilter;
+use crate::reading::deleted_positions::find_kept_deleted_row_count;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
 use crate::types::deletes::FileDeletes;
@@ -52,14 +58,18 @@ use crate::types::table::ParquetTable;
 
 /// How many rows each row group of `table` emits, by its index, when that is
 /// known with no deleted position read beyond those already read: `None`
-/// when a file's deleted positions are still to be read and the table's
-/// metadata does not say how many there are, or `table` is short of a row
-/// group of such a file, whose share of them is not known.
+/// when a file's deleted positions are still to be read and neither the
+/// table's metadata nor `deleted_rows_cache` says how many there are, or
+/// `table` is short of a row group of such a file, whose share of them is
+/// not known.
 ///
 /// Which of a file's rows are deleted is not known here, only how many: they
 /// are taken off the file's row groups in order, so the rows emitted per row
 /// group add up to the file's live rows and say nothing of where those are.
-fn count_live_rows_per_row_group(table: &ParquetTable) -> Option<Vec<usize>> {
+fn count_live_rows_per_row_group(
+    table: &ParquetTable,
+    deleted_rows_cache: &Cache<DeletedRows>,
+) -> Option<Vec<usize>> {
     /// A file whose deleted positions are still to be read.
     struct CountedFile {
         /// The rows of the file's row groups in the table.
@@ -78,14 +88,19 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Option<Vec<usize>> {
         let Some(deletes) = unread_deletes(index) else {
             continue;
         };
-        let deleted_rows = deletes.deleted_row_count()?;
-        files
-            .entry(Arc::as_ptr(deletes))
-            .or_insert(CountedFile {
-                stored_rows: 0,
-                deleted_rows_left: deleted_rows,
-            })
-            .stored_rows += row_group.num_rows as u64;
+        let file = match files.entry(Arc::as_ptr(deletes)) {
+            Entry::Occupied(file) => file.into_mut(),
+            Entry::Vacant(file) => {
+                let deleted_rows = deletes.deleted_row_count().or_else(|| {
+                    find_kept_deleted_row_count(deleted_rows_cache, &row_group.open_file, deletes)
+                })?;
+                file.insert(CountedFile {
+                    stored_rows: 0,
+                    deleted_rows_left: deleted_rows,
+                })
+            }
+        };
+        file.stored_rows += row_group.num_rows as u64;
     }
     for (index, _) in table.row_groups.iter().enumerate() {
         if let Some(deletes) = unread_deletes(index) {
@@ -120,39 +135,42 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Option<Vec<usize>> {
     Some(live_rows)
 }
 
-/// Whether a scan of `table` with no data column has deleted positions to
-/// read before it can emit its rows: when a file's are still to be read and
-/// the scan is asked which rows it emits (`add_row_group_metadata`), may
-/// leave row groups out (`filter`), or cannot count the file's live rows
-/// from the table's metadata.
-pub(crate) fn awaits_deleted_positions(
+/// How many rows a scan of `table` with no data column emits of each row
+/// group, by its index, with no deleted position read first. `None` when the
+/// scan has some to read before it can emit its rows: when a file's are
+/// still to be read and the scan is asked which rows it emits
+/// (`add_row_group_metadata`), may leave row groups out (`filter`), or
+/// cannot count the file's live rows (see
+/// [`count_live_rows_per_row_group`]).
+pub(crate) fn count_rows_to_emit(
+    dispatcher: &DataFlowDispatcher,
     table: &ParquetTable,
     filter: &Option<RowGroupFilter>,
     add_row_group_metadata: bool,
-) -> bool {
+) -> Option<Vec<usize>> {
     let has_unread_deletes = table.row_groups.iter().any(|row_group| {
         row_group
             .deletes
             .as_ref()
             .is_some_and(|deletes| !deletes.is_read())
     });
-    has_unread_deletes
-        && (add_row_group_metadata
-            || filter.is_some()
-            || count_live_rows_per_row_group(table).is_none())
+    if has_unread_deletes && (add_row_group_metadata || filter.is_some()) {
+        return None;
+    }
+    count_live_rows_per_row_group(table, dispatcher.deleted_rows_cache())
 }
 
 /// Build a scan that emits the rows of an empty (zero-data-column) projection
-/// of a `table` that [awaits no deleted position](awaits_deleted_positions).
+/// of `table`: `live_rows` of each row group, by its index, as
+/// [`count_rows_to_emit`] counted them.
 pub(crate) fn empty_projection_scan(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     filter: Option<RowGroupFilter>,
     add_row_group_metadata: bool,
+    live_rows: Vec<usize>,
 ) -> RecordBatchOperatorSpec {
     let n = dispatcher.worker_count();
-    let live_rows = count_live_rows_per_row_group(table)
-        .expect("a scan that awaits no deleted position counts every row group's live rows");
     let row_groups = Arc::new(Injector::new());
     for idx in plain_scan_order(table, &Projection::columns([])) {
         row_groups.push(CountedRowGroup {
@@ -349,12 +367,24 @@ mod tests {
         Arc::new(ParquetTable::new(row_groups))
     }
 
+    /// The scan of no column of `table`, none of whose deleted positions is
+    /// still to be read.
+    fn scan_no_column(
+        dispatcher: &DataFlowDispatcher,
+        table: &Arc<ParquetTable>,
+        add_row_group_metadata: bool,
+    ) -> RecordBatchOperatorSpec {
+        let live_rows = count_rows_to_emit(dispatcher, table, &None, add_row_group_metadata);
+        let live_rows = live_rows.expect("no deleted position is still to be read");
+        empty_projection_scan(dispatcher, table, None, add_row_group_metadata, live_rows)
+    }
+
     #[test]
     fn deleted_rows_are_left_out_of_the_count() {
         let dispatch = Dispatch::spin_up(1, 32, None);
         let table = table_of_row_groups(&[5, 4], &[&[1, 3], &[]]);
 
-        let batches = empty_projection_scan(dispatch.dispatcher(), &table, None, false)
+        let batches = scan_no_column(dispatch.dispatcher(), &table, false)
             .collect()
             .unwrap();
 
@@ -370,7 +400,7 @@ mod tests {
             .live_decompressed_pages
             .store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let batches = empty_projection_scan(dispatch.dispatcher(), &table, None, true)
+        let batches = scan_no_column(dispatch.dispatcher(), &table, true)
             .collect()
             .unwrap();
 
@@ -388,7 +418,7 @@ mod tests {
         let dispatch = Dispatch::spin_up(1, 32, None);
         let table = table_of_row_groups(&[5], &[&[1, 3]]);
 
-        let batches = empty_projection_scan(dispatch.dispatcher(), &table, None, true)
+        let batches = scan_no_column(dispatch.dispatcher(), &table, true)
             .collect()
             .unwrap();
 

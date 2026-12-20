@@ -3,9 +3,10 @@
 //!
 //! Planning says where a file's deleted positions are stored
 //! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
-//! reaches the file, and holds them only while it reads the file's row
-//! groups. Positions planning did read arrive already read, and a scan takes
-//! them as they are.
+//! reaches the file, unless the cache of deleted rows keeps what a scan
+//! before it gathered of them, and holds them only while it reads the file's
+//! row groups. Positions planning did read arrive already read, and a scan
+//! takes them as they are.
 
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
@@ -84,7 +85,8 @@ impl UnreadDeletes {
 pub struct FileDeletes {
     /// The deleted positions already read, by position in the file.
     read_positions: Option<Arc<DeletionBitmap>>,
-    /// Where the rest are stored. A scan reads them when it reaches the file.
+    /// Where the rest are stored. A scan reads them when it reaches the
+    /// file, or takes the rows they delete from the cache of deleted rows.
     unread: Option<UnreadDeletes>,
     /// How many of the file's rows are deleted in all, when the table's
     /// metadata counts them exactly.

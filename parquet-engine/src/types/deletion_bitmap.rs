@@ -6,24 +6,50 @@
 //! with word operations, whatever the density of the deletes, and a file's
 //! bitmap costs one bit per row it stores while the scan reads the file.
 //!
-//! A scan gathers a file's bitmap anew each time it reads the file, so the
-//! words of one it gathers are ring memory, which is already mapped: a bitmap
-//! is megabytes for a large file, and the heap hands memory of that size back
-//! to the operating system once freed, to be mapped again, a page fault at a
-//! time, for the next file.
+//! The words of a bitmap a scan gathers are ring memory, which is already
+//! mapped: a bitmap is megabytes for a large file, and the heap hands memory
+//! of that size back to the operating system once freed, to be mapped again,
+//! a page fault at a time, for the next file. The scan then keeps the words
+//! in the cache of deleted rows, where it and the scans after it read them
+//! (see [`crate::reading::deleted_positions`]).
 
 use arrow_buffer::{BooleanBuffer, Buffer};
-use dispatch::memory::{MultiSlabBuffer, SlabAllocator};
+use dispatch::memory::{FrozenSlab, MultiSlabBuffer, SlabAllocator};
 use roaring::RoaringTreemap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WORD_BITS: u64 = u64::BITS as u64;
+const WORD_BYTES: usize = size_of::<u64>();
 
-/// The words of a bitmap, zero when none of their positions is deleted. They
-/// are atomic for the threads gathering the positions to set bits side by
-/// side, and are read once those are done.
+/// The words of a bitmap a scan kept in a cache, in the machine's byte
+/// order: each slab holds a whole number of them. The slabs are pinned, and
+/// letting go of them reaches the memory context of the thread dropping
+/// them.
+struct CachedWords {
+    slabs: Vec<FrozenSlab>,
+    count: usize,
+}
+
+impl CachedWords {
+    /// Word `index`, which is one of the words.
+    fn load(&self, index: usize) -> u64 {
+        let mut first_byte = index * WORD_BYTES;
+        for slab in &self.slabs {
+            if first_byte < slab.size() {
+                let word = &slab.as_slice()[first_byte..first_byte + WORD_BYTES];
+                return u64::from_ne_bytes(word.try_into().expect("a whole word"));
+            }
+            first_byte -= slab.size();
+        }
+        panic!("word {index} of {}", self.count)
+    }
+}
+
+/// The words of a bitmap, zero when none of their positions is deleted.
+/// Those being gathered are atomic for the threads gathering the positions
+/// to set bits side by side, and are read once those are done.
 enum Words {
     /// On the heap, for a bitmap gathered where there is no ring memory to
     /// take: on a thread that is not a worker's.
@@ -36,6 +62,9 @@ enum Words {
         words: MultiSlabBuffer<AtomicU64>,
         count: usize,
     },
+    /// In a cache's slots, gathered already and only read. The last holder
+    /// of the words has to drop them on a worker.
+    Cached(CachedWords),
 }
 
 impl Words {
@@ -43,10 +72,11 @@ impl Words {
         match self {
             Words::Heap(words) => words.len(),
             Words::Ring { count, .. } => *count,
+            Words::Cached(words) => words.count,
         }
     }
 
-    /// Word `index`, which is one of the words.
+    /// Word `index`, which is one of the words being gathered.
     fn at(&self, index: usize) -> &AtomicU64 {
         match self {
             Words::Heap(words) => &words[index],
@@ -54,15 +84,18 @@ impl Words {
                 assert!(index < *count, "word {index} of {count}");
                 &words[index]
             }
+            Words::Cached(_) => panic!("the words a cache holds are only read"),
         }
     }
 
     /// Word `index`, zero past the last.
     fn load(&self, index: u64) -> u64 {
-        if index < self.count() as u64 {
-            self.at(index as usize).load(Ordering::Relaxed)
-        } else {
-            0
+        if index >= self.count() as u64 {
+            return 0;
+        }
+        match self {
+            Words::Cached(words) => words.load(index as usize),
+            Words::Heap(_) | Words::Ring { .. } => self.at(index as usize).load(Ordering::Relaxed),
         }
     }
 }
@@ -80,8 +113,9 @@ pub struct PositionOutsideFile {
 /// A position past the last word is not deleted.
 ///
 /// One [gathered in ring memory](DeletionBitmapBuilder::new_in_ring_memory)
-/// holds that memory until it is dropped, and its last holder has to drop it
-/// on a worker.
+/// holds that memory until it is dropped, and one
+/// [read from a cache](Self::from_cached_words) the cache's slots: the last
+/// holder of either has to drop it on a worker.
 pub struct DeletionBitmap {
     words: Arc<Words>,
 }
@@ -114,6 +148,37 @@ impl DeletionBitmap {
             .add_treemap(positions)
             .expect("every position is below the last one plus one");
         builder.finish()
+    }
+
+    /// The bitmap whose words are the bytes of `slabs` in order, as
+    /// [`copy_words_into`](Self::copy_words_into) wrote them into a cache's
+    /// slots. It holds the slabs, and so their slots, until it is dropped.
+    pub(crate) fn from_cached_words(slabs: Vec<FrozenSlab>) -> Self {
+        let bytes: usize = slabs.iter().map(FrozenSlab::size).sum();
+        let count = bytes / WORD_BYTES;
+        Self {
+            words: Arc::new(Words::Cached(CachedWords { slabs, count })),
+        }
+    }
+
+    /// How many bytes the bitmap's words take.
+    pub(crate) fn count_word_bytes(&self) -> usize {
+        self.words.count() * WORD_BYTES
+    }
+
+    /// Write the words from word `first_word` on into `bytes`, as many whole
+    /// words as it holds, in the machine's byte order, and count the
+    /// positions they delete.
+    pub(crate) fn copy_words_into(&self, first_word: usize, bytes: &mut [u8]) -> u64 {
+        let (words, rest) = bytes.as_chunks_mut::<WORD_BYTES>();
+        assert!(rest.is_empty(), "whole words");
+        let mut deleted = 0;
+        for (offset, bytes) in words.iter_mut().enumerate() {
+            let word = self.words.load((first_word + offset) as u64);
+            *bytes = word.to_ne_bytes();
+            deleted += word.count_ones() as u64;
+        }
+        deleted
     }
 
     /// Whether `position` is deleted.

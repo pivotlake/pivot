@@ -58,6 +58,10 @@ fn compressed() -> &'static CompressedCache {
     &pages().compressed
 }
 
+fn deleted_rows() -> &'static Cache<DeletedRows> {
+    memory_ctx().deleted_rows_cache()
+}
+
 fn clock() -> &'static crate::memory::Clock {
     memory_ctx().clock()
 }
@@ -100,6 +104,19 @@ fn insert_page_counting(
             Ok::<_, Infallible>(DecompressedPageMeta::new(header(pattern), live_pages))
         })
         .unwrap()
+}
+
+/// Keep `word_count` words of deleted rows under `key`, with nothing they
+/// were gathered from, as deleting `deleted_row_count` rows.
+fn insert_deleted_rows(key: CacheKey, word_count: usize, deleted_row_count: u64) -> DeletedRows {
+    let kept = deleted_rows().insert(key, |fill| {
+        fill.get_bytes(word_count * size_of::<u64>());
+        Ok::<_, Infallible>(DeletedRowsMeta {
+            sources: Arc::new([]),
+            deleted_row_count,
+        })
+    });
+    kept.unwrap()
 }
 
 fn all_bytes_are(page: &DecompressedPage, expected: u8) -> bool {
@@ -516,7 +533,59 @@ fn asking_whether_a_range_is_covered_leaves_its_slot_unpinned_and_unaged() {
     assert!(decompressed().reclaim(slot).is_some());
 }
 
+#[test]
+fn what_is_kept_beside_an_entry_is_read_with_its_slot_left_unpinned_and_unaged() {
+    init_test_free_pool(2);
+    insert_deleted_rows(key(7), 4, 3);
+    let slot = cursor_slot(deleted_rows());
+    release_cursor(deleted_rows());
+    let lives_before = clock().lives(slot);
+
+    let deleted_row_count = deleted_rows().read_meta(&key(7), |meta| meta.deleted_row_count);
+
+    assert_eq!(deleted_row_count, Some(3));
+    assert_eq!(clock().lives(slot), lives_before);
+    assert!(deleted_rows().reclaim(slot).is_some());
+}
+
+#[test]
+fn nothing_is_read_beside_an_entry_the_cache_does_not_hold() {
+    init_test_free_pool(2);
+    insert_deleted_rows(key_in(&shared_file(), 7, 0), 4, 3);
+
+    let at_another_offset = deleted_rows().read_meta(&key_in(&shared_file(), 8, 0), |_| ());
+    let of_another_span = deleted_rows().read_meta(&key_in(&shared_file(), 7, 1), |_| ());
+
+    assert_eq!((at_another_offset, of_another_span), (None, None));
+}
+
 // -- the caches together --
+
+#[test]
+fn evict_takes_the_deleted_rows_no_reader_holds() {
+    init_test_free_pool(2);
+    drop(insert_deleted_rows(key(7), 4, 3));
+    release_cursor(deleted_rows());
+
+    drop(memory_ctx().evict());
+
+    assert_eq!(clock().count_owned(deleted_rows().id()), 0);
+    assert!(deleted_rows().get(&key(7)).is_none());
+}
+
+#[test]
+fn evict_takes_a_page_while_a_reader_holds_the_deleted_rows() {
+    init_test_free_pool(4);
+    let held = insert_deleted_rows(key(7), 4, 3);
+    release_cursor(deleted_rows());
+    insert_decompressed_slot(4096, 4096);
+
+    drop(memory_ctx().evict());
+
+    assert_eq!(clock().count_owned(decompressed().id()), 0);
+    assert_eq!(held.meta.deleted_row_count, 3);
+    assert!(deleted_rows().get(&key(7)).is_some());
+}
 
 #[test]
 fn evict_takes_decompressed_while_compressed_is_under_target() {

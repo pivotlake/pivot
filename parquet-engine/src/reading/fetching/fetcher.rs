@@ -53,6 +53,14 @@
 //! any other: on its input channel when expected to be in memory, and among
 //! what is expected to need a read otherwise.
 //!
+//! A file whose deleted rows the cache of deleted rows keeps has none of
+//! this done (see [`crate::reading::deleted_positions`]): the fetcher that
+//! claims it takes the rows from the cache and queues the file's row groups
+//! at once, with nothing read and nothing counted against the budget. So
+//! the files with a row group that waits for nothing else, which are claimed
+//! first, are all queued before such a scan asks for a read, each row group
+//! holding its file's rows in the cache until it is worked on.
+//!
 //! The order of the next read asked for is then:
 //!
 //! 1. the positions of a file with a row group whose every page of the
@@ -94,7 +102,7 @@
 //! 5. Take an in-memory row group of another node.
 
 use crate::reading::deleted_positions::{
-    FetchedPositions, GatheredPositions, PositionsObject, fail_to_read,
+    DeletedRowsKey, FetchedPositions, GatheredPositions, OpenedPositionsObject, PositionsObject,
 };
 use crate::reading::fetching::table_source::{FileAwaitingDeletes, FilesAwaitingDeletes, NextRead};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
@@ -311,20 +319,33 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         Ok(())
     }
 
-    /// Ask for every object the deleted positions of `file` are stored in.
-    /// The file's row groups are queued once the positions of the last one
-    /// are gathered, and the file counts against the read-ahead budget, and
-    /// holds its place in a Top-N scan's allowance, until then.
+    /// Queue the row groups of `file` with the deleted positions the cache
+    /// of deleted rows keeps for it. Otherwise ask for every object they are
+    /// stored in: the file's row groups are queued once the positions of
+    /// the last one are gathered, and the file counts against the
+    /// read-ahead budget, and holds its place in a Top-N scan's allowance,
+    /// until then.
     fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
+        let objects = OpenedPositionsObject::open_all(file.deletes())
+            .map_err(dispatch::UnaryError::Operator)?;
+        let key = DeletedRowsKey::new(file.open_file(), file.deletes(), &objects);
+        let kept = key
+            .as_ref()
+            .and_then(|key| key.find_deleted_rows(memory_ctx().deleted_rows_cache()));
+        if let Some(deleted) = kept {
+            let reads = self.deleted_positions.as_ref();
+            let reads = reads.expect("a file is claimed by a scan with deleted positions to read");
+            reads.files.release(file, &Arc::new(deleted));
+            return Ok(());
+        }
         let unread = file
             .deletes()
             .unread()
             .expect("a file is claimed for the deleted positions it still has to have read");
-        let objects = PositionsObject::list(unread);
         let position_bytes = unread.count_bytes();
         // The row groups of a file with none whose columns are all in memory
         // are asked for as soon as its positions are gathered, so their
@@ -343,17 +364,10 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             file,
             read_ahead_charge,
             objects.len(),
+            key,
         ));
-        for object in objects {
+        for OpenedPositionsObject { object, open_file } in objects {
             let slice = object.locate();
-            let open_file = slice
-                .file
-                .source
-                .clone()
-                .open_read(slice.file.file.size)
-                .map_err(|error| {
-                    dispatch::UnaryError::Operator(fail_to_read(&slice.file, error))
-                })?;
             if slice.range.len == 0 {
                 // The ring is never asked for an empty range.
                 self.keep_fetched_positions(FetchedPositions {

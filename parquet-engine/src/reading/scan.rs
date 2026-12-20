@@ -19,7 +19,7 @@ use crate::reading::deleted_positions::{
     PositionsRangeDecoderFactory, count_positions_file_columns,
 };
 use crate::reading::empty_projection_scan::{
-    LiveRowEmitterFactory, awaits_deleted_positions, empty_projection_scan,
+    LiveRowEmitterFactory, count_rows_to_emit, empty_projection_scan,
 };
 use crate::reading::fetching::{
     DeletedPositionsReadsFactory, FetchedPositionsQueues, FilesAwaitingDeletes,
@@ -234,11 +234,19 @@ pub fn table_input_with_filter_and_eq_predicates(
     // a late-materialized plain `LIMIT` (metadata, for the downstream
     // `Materialize`) and any other zero-column scan (a row count). Such a scan
     // still goes through the fetcher when it has deleted positions to read
-    // first: the fetcher reads them and hands each of the table's row groups
-    // on with nothing else read, for its live rows to be emitted.
+    // first: the fetcher reads them, or finds the rows they delete in the
+    // cache of deleted rows, and hands each of the table's row groups on with
+    // nothing else read, for its live rows to be emitted.
     if projection.indices().is_empty() {
-        if !awaits_deleted_positions(table, &filter, add_row_group_metadata) {
-            return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
+        let rows_to_emit = count_rows_to_emit(dispatcher, table, &filter, add_row_group_metadata);
+        if let Some(live_rows) = rows_to_emit {
+            return empty_projection_scan(
+                dispatcher,
+                table,
+                filter,
+                add_row_group_metadata,
+                live_rows,
+            );
         }
         let outstanding_row_groups = Arc::new(AtomicUsize::new(0));
         let fetched = fetch_row_groups(

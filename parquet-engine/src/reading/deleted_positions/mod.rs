@@ -21,6 +21,11 @@
 //! to claim like the row groups of the files with nothing to read (see
 //! [`FilesAwaitingDeletes::release`]).
 //!
+//! That worker first keeps the positions in the cache of deleted rows (see
+//! [`cache`]). A fetcher that claims a file whose positions are kept there
+//! takes them from it and queues the file's row groups at once: it reads no
+//! object, and none of these stages hears of the file.
+//!
 //! # Where the stages stand in a scan
 //!
 //! No row group of the table passes through these stages: the fetcher sends
@@ -31,8 +36,10 @@
 //! nearest the end of the scan that has work, so positions the fetcher
 //! handed on are gathered before the fetcher is asked for anything else.
 
+mod cache;
 mod parquet_files;
 
+pub(crate) use cache::{DeletedRowsKey, OpenedPositionsObject, find_kept_deleted_row_count};
 pub(crate) use parquet_files::{
     DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
 };
@@ -45,7 +52,7 @@ use crate::types::deletion_bitmap::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
-use dispatch::memory::SlabAllocator;
+use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use object_storage::{DataFile, FileSlice};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,6 +113,10 @@ pub(crate) struct GatheredPositions {
     /// holds none yet.
     deleted: OnceLock<DeletionBitmapBuilder>,
     parts_left: AtomicUsize,
+    /// What the positions are kept under in the cache of deleted rows once
+    /// they are all gathered; `None` for a file whose positions are not
+    /// kept.
+    key: Option<DeletedRowsKey>,
     /// The data file with what it counts against the read-ahead budget of
     /// the worker that claimed it; `None` once it is released.
     claimed: Mutex<Option<ClaimedFile>>,
@@ -117,17 +128,19 @@ struct ClaimedFile {
 }
 
 impl GatheredPositions {
-    /// The positions of `file`, to be gathered from `object_count` objects.
-    /// The file counts `read_ahead_charge` against the budget of the worker
-    /// that claimed it until it is released.
+    /// The positions of `file`, to be gathered from `object_count` objects
+    /// and kept under `key`. The file counts `read_ahead_charge` against the
+    /// budget of the worker that claimed it until it is released.
     pub(crate) fn new(
         file: FileAwaitingDeletes,
         read_ahead_charge: ReadAheadCharge,
         object_count: usize,
+        key: Option<DeletedRowsKey>,
     ) -> Self {
         Self {
             deleted: OnceLock::new(),
             parts_left: AtomicUsize::new(object_count),
+            key,
             claimed: Mutex::new(Some(ClaimedFile {
                 file,
                 read_ahead_charge,
@@ -168,10 +181,10 @@ impl GatheredPositions {
     }
 
     /// Count one part as gathered: an object decoded, or a row group of a
-    /// Parquet file decoded to its last row. The last one releases the data
-    /// file to `files`. A part adds its positions before it counts as
-    /// gathered, so the count orders every part's positions before the
-    /// release.
+    /// Parquet file decoded to its last row. The last one keeps the
+    /// positions in the cache of deleted rows and releases the data file to
+    /// `files`. A part adds its positions before it counts as gathered, so
+    /// the count orders every part's positions before the release.
     fn finish_part(
         &self,
         files: &FilesAwaitingDeletes,
@@ -182,6 +195,12 @@ impl GatheredPositions {
         }
         // A file whose every object held no position has none started yet.
         let deleted = self.start_or_continue(allocator)?.finish();
+        // The file's row groups read the positions the cache keeps, and the
+        // ring memory they were gathered in is given back with `self`.
+        let deleted = match &self.key {
+            Some(key) => key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), deleted),
+            None => deleted,
+        };
         let claimed = self.claimed.lock().unwrap().take();
         let ClaimedFile {
             file,

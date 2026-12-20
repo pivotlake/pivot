@@ -223,6 +223,10 @@ pub struct DataFlowDispatcher {
     /// The page caches the pool's workers share, for a thread that is not one
     /// of them to ask what they hold (see [`page_caches`](Self::page_caches)).
     page_caches: memory::PageCaches,
+    /// The cache of deleted rows the pool's workers share, for a thread that
+    /// is not one of them to ask what it holds (see
+    /// [`deleted_rows_cache`](Self::deleted_rows_cache)).
+    deleted_rows_cache: Arc<memory::Cache<memory::DeletedRows>>,
     /// Whether every dataflow launched through this handle is marked profiled.
     /// Set only on a per-query clone (see [`with_profiling`](Self::with_profiling))
     /// so profiling (and the exclusive execution it triggers) is scoped to one
@@ -366,6 +370,15 @@ impl DataFlowDispatcher {
     /// as [`covers_range`](memory::Cache::covers_range) is.
     pub fn page_caches(&self) -> &memory::PageCaches {
         &self.page_caches
+    }
+
+    /// The cache of deleted rows the pool's workers share, for the thread
+    /// that plans a dataflow, under the rule of
+    /// [`page_caches`](Self::page_caches): only what neither pins a slot nor
+    /// allocates one may be asked, as
+    /// [`read_meta`](memory::Cache::read_meta) is.
+    pub fn deleted_rows_cache(&self) -> &memory::Cache<memory::DeletedRows> {
+        &self.deleted_rows_cache
     }
 
     /// Ship a `FnOnce() -> T` to one worker and return its result.
@@ -524,6 +537,7 @@ impl Dispatch {
         let should_exit = Arc::new(AtomicBool::new(false));
         let memory_factories = MemoryContextFactory::create_for_layout(layout);
         let page_caches = memory_factories[0].page_caches();
+        let deleted_rows_cache = memory_factories[0].deleted_rows_cache();
         let mut memory_factories = memory_factories.into_iter();
         let node_wakers: Vec<Arc<WorkerWaker>> = (0..topology.node_count)
             .map(|_| Arc::new(WorkerWaker::new(topology.workers_per_node)))
@@ -564,6 +578,7 @@ impl Dispatch {
                 next_worker: Arc::new(AtomicUsize::new(0)),
                 shutdown_flag: should_exit.clone(),
                 page_caches,
+                deleted_rows_cache,
                 #[cfg(feature = "perf")]
                 profiled: false,
                 live_stats: None,
