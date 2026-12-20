@@ -4,28 +4,39 @@
 //! merges.
 //!
 //! The merge preserves each input file's order. Even when files interleave,
-//! each input row group contributes one contiguous range per fetch. Queue each
-//! column in full before moving to the next one.
+//! each input row group contributes one contiguous range per fetch.
+//!
+//! The fetcher lists each fetch's reads and hands them to the
+//! [`ReadScheduler`], which requests them and allows their rows to be
+//! decoded as the output advances.
+//!
+//! A column chunk of one page is one read. A column chunk of many pages,
+//! which is where most of the bytes are, is read a few pages at a time, each
+//! read starting where a page begins, so no page is read twice.
+//!
+//! A fetch usually ends inside an input row group, and inside a page of
+//! each of its columns. The read that brings such a page in runs on to the
+//! end of the page. Its rows past the fetch wait, as pages, for the next
+//! fetch, which allows them to be decoded instead of reading the page again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
 use crossbeam_queue::ArrayQueue;
-use dispatch::{
-    Built, BuiltUnary, ChannelInputSender, OperatorBuildContext, OperatorIO, Sender, Unary,
-    UnaryFactory, WorkStatus,
-};
+use dispatch::{Built, BuiltUnary, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory};
 use indexmap::IndexMap;
 
 use super::MergedRows;
+use super::read_scheduler::{ColumnReads, ReadScheduler};
 use crate::reading::record_batch_metadata::{
     global_row_group, global_row_group_column, row_index, row_position_column,
 };
-use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+use crate::types::metadata::{DecodeLimit, QueryRowGroupMetadata, RowSelection};
 use crate::writing::encoder::SourceRun;
 use crate::{ParquetTable, op_err};
 
@@ -40,6 +51,66 @@ const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 64;
 /// columns can be encoded, so it is small and the other columns start early.
 const OUTPUT_ROW_GROUPS_IN_FIRST_FETCH: usize = 16;
 
+/// The most compressed bytes one read of a column chunk of many pages asks
+/// for, when that is more than one page. The rows a read brings in beyond the
+/// output row group being filled wait decoded for the next ones, for every
+/// input file at once, so a smaller read holds less.
+const MAX_BYTES_OF_A_READ_BY_PAGE: usize = 512 * 1024;
+
+/// How far the rows of one column chunk may be decoded: up to the end of
+/// the output row groups the scheduler has allowed the column to decode.
+/// Every read of the column chunk shares it.
+struct OutputOrderLimit {
+    /// The column's index in the table schema.
+    column: usize,
+    /// The rows each fetch takes from the input row group, in row order. A
+    /// fetch that takes rows a read of an earlier fetch already brought in
+    /// adds itself here, which is what allows those rows to be decoded.
+    rows_by_fetch: RwLock<Vec<FetchRows>>,
+}
+
+/// The rows one fetch takes from an input row group.
+struct FetchRows {
+    /// For each table column, how many of the fetch's output row groups,
+    /// from the first, the scheduler has allowed the column to decode.
+    groups_allowed_by_column: Arc<[AtomicUsize]>,
+    /// The rows go to consecutive output row groups of the fetch: the
+    /// exclusive end row of each run, and which output row group takes it.
+    output_groups: Arc<[(u32, usize)]>,
+}
+
+impl DecodeLimit for OutputOrderLimit {
+    /// The rows of every output row group allowed so far, and never past
+    /// the fetch that takes `first_row`.
+    fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
+        let rows_by_fetch = self.rows_by_fetch.read().unwrap();
+        // No fetch has taken the rows a read brought in past its own fetch.
+        let fetch_rows = rows_by_fetch.iter().find(|fetch_rows| {
+            fetch_rows
+                .output_groups
+                .last()
+                .is_some_and(|&(end_row, _)| end_row > first_row)
+        })?;
+        let runs = &fetch_rows.output_groups;
+        let first_run = runs.partition_point(|&(end_row, _)| end_row <= first_row);
+        let groups_allowed =
+            fetch_rows.groups_allowed_by_column[self.column].load(Ordering::Relaxed);
+        runs[first_run..]
+            .iter()
+            .take_while(|&&(_, output_group)| output_group < groups_allowed)
+            .last()
+            .map(|&(end_row, _)| end_row)
+    }
+}
+
+/// A column chunk some read has brought in further than the fetches so far
+/// take its rows.
+struct ColumnChunkReadPastItsFetch {
+    limit: Arc<OutputOrderLimit>,
+    /// The exclusive end row of the column chunk's last read.
+    end_row: u32,
+}
+
 pub(super) struct FetchOrder {
     /// One contiguous row range per input group, in order of first appearance
     /// in the merged output. Every non-key column requests groups in this order.
@@ -48,6 +119,9 @@ pub(super) struct FetchOrder {
     pub(super) output_groups: Vec<OutputRowGroupOrder>,
     /// First output row group in this fetch, relative to the whole compaction.
     pub(super) first_output_group: usize,
+    /// For each table column, how many of the fetch's output row groups, from
+    /// the first, the scheduler has allowed the column to decode.
+    pub(super) groups_allowed_by_column: Arc<[AtomicUsize]>,
 }
 
 /// For sources [(2, 10..12), (7, 4..5)], one row of source 0, one of source
@@ -71,8 +145,8 @@ pub(super) struct PositionedColumnFetcher {
     output_row_group_rows: usize,
     /// One single-column projection per non-key column, in schema order.
     non_key_projections: Vec<Arc<dispatch::Projection>>,
-    /// Sends one range request per input row group contributing to a column.
-    non_key_request_sender: ChannelInputSender<QueryRowGroupMetadata>,
+    /// Requests the reads of each fetch as the output advances.
+    read_scheduler: Arc<Mutex<ReadScheduler>>,
 
     /// Merged batches waiting for earlier output rows, keyed by their first
     /// output row. Forward each batch when its key matches `next_output_row`.
@@ -89,14 +163,14 @@ pub(super) struct PositionedColumnFetcher {
     current_source_runs: Vec<SourceRun>,
     /// Indexed by global input row group. Only sources in the current group have an index.
     source_index_by_input_group: Vec<Option<usize>>,
-    /// Input ranges with columns still to request, oldest first.
-    fetches_to_request: VecDeque<Arc<FetchOrder>>,
     /// Orders published to the coordinator before the corresponding reads.
     fetch_orders: Arc<FetchOrderQueue>,
-    /// Index in non_key_projections for the oldest fetch still being requested.
-    next_non_key_column: usize,
-    /// Sequence across all non-key reads, including every column and fetch.
-    next_request_number: usize,
+    /// For each input file schema, by its address, the leaves each non-key
+    /// column is stored in.
+    leaves_by_schema: HashMap<usize, Vec<Vec<usize>>>,
+    /// The column chunks read further than the fetches so far take, by
+    /// column and input row group.
+    column_chunks_read_past_their_fetch: HashMap<(usize, u32), ColumnChunkReadPastItsFetch>,
 }
 
 impl PositionedColumnFetcher {
@@ -105,7 +179,7 @@ impl PositionedColumnFetcher {
         output_row_group_rows: usize,
         non_key_projections: Vec<Arc<dispatch::Projection>>,
         fetch_orders: Arc<FetchOrderQueue>,
-        non_key_request_sender: ChannelInputSender<QueryRowGroupMetadata>,
+        read_scheduler: Arc<Mutex<ReadScheduler>>,
     ) -> Self {
         let input_group_count = table.row_groups().len();
         Self {
@@ -113,16 +187,15 @@ impl PositionedColumnFetcher {
             output_row_group_rows,
             fetch_orders,
             non_key_projections,
-            non_key_request_sender,
+            read_scheduler,
             out_of_order_batches: BTreeMap::new(),
             next_output_row: 0,
             current_output_groups: Vec::new(),
             current_source_ranges: Vec::new(),
             current_source_runs: Vec::new(),
             source_index_by_input_group: vec![None; input_group_count],
-            fetches_to_request: VecDeque::new(),
-            next_non_key_column: 0,
-            next_request_number: 0,
+            leaves_by_schema: HashMap::new(),
+            column_chunks_read_past_their_fetch: HashMap::new(),
         }
     }
 
@@ -169,11 +242,7 @@ impl PositionedColumnFetcher {
         }
         self.finish_output_group();
         self.queue_fetch()?;
-        while !self.fetches_to_request.is_empty() {
-            self.request_non_key_columns()?;
-        }
-        self.non_key_request_sender.close();
-        Ok(())
+        self.read_scheduler.lock().unwrap().finish_queuing()
     }
 
     /// Record where each row of the current output group comes from.
@@ -316,43 +385,211 @@ impl PositionedColumnFetcher {
         // Include the final group even when it is only partially filled.
         let groups_so_far = (self.next_output_row as usize).div_ceil(self.output_row_group_rows);
         let first_output_group = groups_so_far - output_groups.len();
+        let column_count = self.table.schema().fields().len();
         let order = Arc::new(FetchOrder {
             rows_to_read,
             output_groups,
             first_output_group,
+            groups_allowed_by_column: (0..column_count).map(|_| AtomicUsize::new(0)).collect(),
         });
 
         // A read can reach the coordinator as soon as its request is queued.
         self.fetch_orders
             .push(order.clone())
             .map_err(|_| op_err(std::io::Error::other("fetch order queue full")))?;
-        self.fetches_to_request.push_back(order);
-        Ok(())
+        self.queue_reads_of(&order)
     }
 
-    /// Visit columns in schema order for each fetch, oldest first.
-    fn request_non_key_columns(&mut self) -> dispatch::UnaryResult<WorkStatus> {
-        let Some(order) = self.fetches_to_request.front() else {
-            return Ok(WorkStatus::Pending);
-        };
-        let projection = &self.non_key_projections[self.next_non_key_column];
-        for (&row_group, input_rows) in &order.rows_to_read {
-            let mut request = QueryRowGroupMetadata::new(
-                &self.table,
-                row_group,
-                RowSelection::Range(input_rows.clone()),
-                super::input_projection(&self.table, row_group, projection)?,
-            );
-            request.request_number = self.next_request_number;
-            self.non_key_request_sender.try_send(request)?;
-            self.next_request_number += 1;
+    /// List the reads of a fetch's non-key columns and hand them to the
+    /// scheduler.
+    fn queue_reads_of(&mut self, order: &Arc<FetchOrder>) -> dispatch::UnaryResult<()> {
+        // Input rows stay in order across output groups, so each input row
+        // group's rows go to consecutive output groups: the exclusive end row
+        // of each, and which output group of the fetch it is.
+        let mut output_group_runs = HashMap::<u32, Vec<(u32, usize)>>::new();
+        for (output_group, group) in order.output_groups.iter().enumerate() {
+            for (input_group, rows) in &group.source_ranges {
+                output_group_runs
+                    .entry(*input_group)
+                    .or_default()
+                    .push((rows.end, output_group));
+            }
         }
-        self.next_non_key_column += 1;
-        if self.next_non_key_column == self.non_key_projections.len() {
-            self.fetches_to_request.pop_front();
-            self.next_non_key_column = 0;
+        let output_groups_by_input_group: HashMap<u32, Arc<[(u32, usize)]>> = output_group_runs
+            .into_iter()
+            .map(|(input_group, runs)| (input_group, runs.into()))
+            .collect();
+        let follows_output = self.read_scheduler.lock().unwrap().follows_output();
+
+        let mut columns_read_whole = Vec::new();
+        let mut columns_read_by_page = Vec::new();
+        for (non_key_column, projection) in self.non_key_projections.iter().enumerate() {
+            let column = projection.indices()[0];
+            let mut reads = Vec::new();
+            let mut leaf_count = 1;
+            let mut is_read_by_page = false;
+            for (&row_group, input_rows) in &order.rows_to_read {
+                let input_projection = super::input_projection(&self.table, row_group, projection)?;
+                let metadata = &self.table.row_groups()[row_group];
+                let schema_address = Arc::as_ptr(&metadata.schema).addr();
+                if !self.leaves_by_schema.contains_key(&schema_address) {
+                    let mut leaves_by_column = Vec::with_capacity(self.non_key_projections.len());
+                    for projection in &self.non_key_projections {
+                        leaves_by_column.push(
+                            QueryRowGroupMetadata::new(
+                                &self.table,
+                                row_group,
+                                RowSelection::All,
+                                super::input_projection(&self.table, row_group, projection)?,
+                            )
+                            .projected_leaves(),
+                        );
+                    }
+                    self.leaves_by_schema
+                        .insert(schema_address, leaves_by_column);
+                }
+                let leaves = &self.leaves_by_schema[&schema_address][non_key_column];
+                leaf_count = leaf_count.max(leaves.len());
+
+                // An earlier fetch's read may have brought in the first rows
+                // this fetch takes from the column chunk, up to the end of
+                // the page that fetch ended in.
+                let read_past_earlier_fetch = self
+                    .column_chunks_read_past_their_fetch
+                    .remove(&(column, row_group as u32));
+                let first_row_to_read = match &read_past_earlier_fetch {
+                    Some(read) => read.end_row,
+                    None => input_rows.start,
+                };
+
+                // The reads end where every leaf of the column begins a page,
+                // so the next fetch reads no page again. Reads requested all
+                // at once have no fetch to wait for, and end with their fetch.
+                let mut last_row_to_read = input_rows.end.max(first_row_to_read);
+                while follows_output {
+                    let page_boundary = leaves
+                        .iter()
+                        .map(|&leaf| {
+                            metadata
+                                .list_pages(leaf)
+                                .iter()
+                                .map(|page| page.first_row)
+                                .find(|&first_row| first_row >= last_row_to_read)
+                                .unwrap_or(metadata.num_rows as u32)
+                        })
+                        .max()
+                        .unwrap_or(metadata.num_rows as u32);
+                    if page_boundary == last_row_to_read {
+                        break;
+                    }
+                    last_row_to_read = page_boundary;
+                }
+
+                // Where the reads of this column chunk begin. A column of
+                // several leaves is one read: its leaves' pages begin at
+                // different rows. So is a column chunk with a dictionary
+                // page, which every read of it would fetch again.
+                let mut first_rows = Vec::new();
+                if first_row_to_read < last_row_to_read {
+                    first_rows.push(first_row_to_read);
+                }
+                if let [leaf] = leaves[..]
+                    && metadata.columns[leaf].dictionary_page_offset.is_none()
+                {
+                    let pages = metadata.list_pages(leaf);
+                    let mut bytes_in_read = 0;
+                    for (index, page) in pages.iter().enumerate() {
+                        let page_end = pages
+                            .get(index + 1)
+                            .map_or(u32::MAX, |next_page| next_page.first_row);
+                        if page_end <= first_row_to_read || page.first_row >= last_row_to_read {
+                            continue;
+                        }
+                        // The page holding the first row begins the first read.
+                        if page.first_row > first_row_to_read
+                            && bytes_in_read + page.compressed_size as usize
+                                > MAX_BYTES_OF_A_READ_BY_PAGE
+                        {
+                            first_rows.push(page.first_row);
+                            bytes_in_read = 0;
+                        }
+                        bytes_in_read += page.compressed_size as usize;
+                    }
+                }
+
+                let output_groups = &output_groups_by_input_group[&(row_group as u32)];
+                is_read_by_page |= first_rows.len() > 1;
+                let first_read_of_column_chunk = reads.len();
+                for (index, &first_row) in first_rows.iter().enumerate() {
+                    let end_row = first_rows
+                        .get(index + 1)
+                        .copied()
+                        .unwrap_or(last_row_to_read);
+                    let (_, first_output_group) = output_groups
+                        [output_groups.partition_point(|&(end_row, _)| end_row <= first_row)];
+                    reads.push((
+                        first_output_group,
+                        QueryRowGroupMetadata::new(
+                            &self.table,
+                            row_group,
+                            RowSelection::Range(first_row..end_row),
+                            input_projection.clone(),
+                        ),
+                    ));
+                }
+
+                // The column chunk's limit learns which rows this fetch
+                // takes. A column chunk read past them keeps its limit for
+                // the fetch that takes the rest.
+                if follows_output {
+                    let fetch_rows = FetchRows {
+                        groups_allowed_by_column: order.groups_allowed_by_column.clone(),
+                        output_groups: output_groups.clone(),
+                    };
+                    let limit = match read_past_earlier_fetch {
+                        Some(read) => {
+                            read.limit.rows_by_fetch.write().unwrap().push(fetch_rows);
+                            read.limit
+                        }
+                        None => Arc::new(OutputOrderLimit {
+                            column,
+                            rows_by_fetch: RwLock::new(vec![fetch_rows]),
+                        }),
+                    };
+                    for (_, request) in &mut reads[first_read_of_column_chunk..] {
+                        request.limit_decoding(limit.clone());
+                    }
+                    if last_row_to_read > input_rows.end {
+                        self.column_chunks_read_past_their_fetch.insert(
+                            (column, row_group as u32),
+                            ColumnChunkReadPastItsFetch {
+                                limit,
+                                end_row: last_row_to_read,
+                            },
+                        );
+                    }
+                }
+            }
+            // Stable, so reads that start in the same output row group stay
+            // in the order their input row groups first appear in the output.
+            reads.sort_by_key(|&(first_output_group, _)| first_output_group);
+            let reads = reads.into_iter().collect();
+            let column_reads = ColumnReads {
+                column,
+                leaf_count,
+                reads,
+            };
+            if is_read_by_page {
+                columns_read_by_page.push(column_reads);
+            } else {
+                columns_read_whole.push(column_reads);
+            }
         }
-        Ok(WorkStatus::Ran)
+        self.read_scheduler.lock().unwrap().queue_fetch(
+            order.clone(),
+            columns_read_whole,
+            columns_read_by_page,
+        )
     }
 }
 
@@ -381,17 +618,7 @@ impl Unary<MergedRows, RecordBatch> for PositionedColumnFetcher {
             self.send_sort_columns(&batch.rows, sender)?;
             next_batch = self.out_of_order_batches.remove(&self.next_output_row);
         }
-        self.request_non_key_columns()?;
         Ok(())
-    }
-
-    // Queue one column per turn even when no new keys arrive.
-    fn run(
-        &mut self,
-        _sender: &mut dyn Sender<RecordBatch>,
-        _io: &mut OperatorIO,
-    ) -> dispatch::UnaryResult<WorkStatus> {
-        self.request_non_key_columns()
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RecordBatch>) -> dispatch::UnaryResult<bool> {
@@ -403,11 +630,12 @@ impl Unary<MergedRows, RecordBatch> for PositionedColumnFetcher {
         }
         self.finish_output_group();
         self.queue_fetch()?;
-        self.request_non_key_columns()?;
-        if !self.fetches_to_request.is_empty() {
-            return Ok(false);
+        if let Some((column, row_group)) = self.column_chunks_read_past_their_fetch.keys().next() {
+            return Err(op_err(std::io::Error::other(format!(
+                "rows of column {column} of input row group {row_group} were read and never merged"
+            ))));
         }
-        self.non_key_request_sender.close();
+        self.read_scheduler.lock().unwrap().finish_queuing()?;
         Ok(true)
     }
 }

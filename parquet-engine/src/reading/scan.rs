@@ -38,11 +38,12 @@ pub(crate) fn compaction_scan(
     table: &ParquetTable,
     requests: dispatch::ChannelSourceFactory<QueryRowGroupMetadata>,
     prefer_request_order: bool,
+    releases_in_request_order: bool,
 ) -> RecordBatchOperatorSpec {
     let workers = dispatcher.worker_count();
     let siblings_left = Arc::new(AtomicUsize::new(workers));
     let release_order =
-        prefer_request_order.then(|| Arc::new(super::fetching::ReleaseOrder::default()));
+        releases_in_request_order.then(|| Arc::new(super::fetching::ReleaseOrder::default()));
     let fetchers = (0..workers).map(|_| {
         RootUnaryOperatorFactory::new(
             RowGroupFetcherFactory::direct(
