@@ -46,6 +46,18 @@ const OUTPUT_ROW_GROUPS_DECODED_TOGETHER: usize = 3;
 /// at one time. A column of more leaves than this is in progress alone.
 const MAX_LEAVES_DECODED_AT_ONCE: usize = 32;
 
+/// The most bytes the columns read whole that are in progress at one time
+/// have decompressed. A column chunk stays decompressed from the first
+/// output row group that takes its rows to the last, so a column of files
+/// that all overlap has all of them decompressed at once. A column of more
+/// bytes than this is in progress alone.
+const MAX_BYTES_DECOMPRESSED_AT_ONCE: usize = 512 * 1024 * 1024;
+
+/// The most compressed bytes requested for the columns read whole that are
+/// next in turn, so that they are there when their turn comes. The first of
+/// them is always requested.
+const MAX_BYTES_READ_AHEAD_OF_THEIR_TURN: usize = 256 * 1024 * 1024;
+
 /// How many output row groups past the last one it is complete for a column
 /// read by page is decoded. More are decoded and encoded side by side, and
 /// more decoded rows are kept.
@@ -63,6 +75,10 @@ pub(super) struct ColumnReads {
     pub column: usize,
     /// How many primitive leaves the column is stored in.
     pub leaf_count: usize,
+    /// The bytes of the column chunks the reads are of, as stored.
+    pub compressed_bytes: usize,
+    /// The most bytes those column chunks hold decompressed at one time.
+    pub most_bytes_decompressed_at_once: usize,
     /// Each read with the first output row group of the fetch that takes
     /// any of its rows, in that order.
     pub reads: VecDeque<(usize, QueryRowGroupMetadata)>,
@@ -230,18 +246,21 @@ impl ReadScheduler {
         };
         let group_count = fetch.count_groups();
 
-        let mut leaves_in_progress: usize = fetch
-            .columns_read_whole
-            .iter()
-            .filter(|column| {
-                fetch.count_groups_allowed_in(column) > 0
-                    && fetch.count_groups_complete_in(column) < group_count
-            })
+        let columns_in_progress = fetch.columns_read_whole.iter().filter(|column| {
+            fetch.count_groups_allowed_in(column) > 0
+                && fetch.count_groups_complete_in(column) < group_count
+        });
+        let mut leaves_in_progress: usize = columns_in_progress
+            .clone()
             .map(|column| column.leaf_count)
+            .sum();
+        let mut bytes_in_progress: usize = columns_in_progress
+            .map(|column| column.most_bytes_decompressed_at_once)
             .sum();
         // Once a column has to wait for room, so do the ones after it.
         let mut is_waiting_for_room = false;
         let mut leaves_read_ahead_of_their_turn = 0;
+        let mut bytes_read_ahead_of_their_turn = 0;
         let mut allowed_more_rows = false;
         for index in 0..fetch.columns_read_whole.len() {
             let column = &fetch.columns_read_whole[index];
@@ -252,19 +271,27 @@ impl ReadScheduler {
             let mut groups_allowed = fetch.count_groups_allowed_in(column);
             if groups_allowed == 0 {
                 is_waiting_for_room |= leaves_in_progress > 0
-                    && leaves_in_progress + column.leaf_count > MAX_LEAVES_DECODED_AT_ONCE;
+                    && (leaves_in_progress + column.leaf_count > MAX_LEAVES_DECODED_AT_ONCE
+                        || bytes_in_progress + column.most_bytes_decompressed_at_once
+                            > MAX_BYTES_DECOMPRESSED_AT_ONCE);
                 if is_waiting_for_room {
                     // The first reads of the columns next in turn are
                     // requested, so they are there when the turn comes.
-                    if leaves_read_ahead_of_their_turn >= MAX_LEAVES_DECODED_AT_ONCE {
+                    if leaves_read_ahead_of_their_turn >= MAX_LEAVES_DECODED_AT_ONCE
+                        || (bytes_read_ahead_of_their_turn > 0
+                            && bytes_read_ahead_of_their_turn + column.compressed_bytes
+                                > MAX_BYTES_READ_AHEAD_OF_THEIR_TURN)
+                    {
                         break;
                     }
                     leaves_read_ahead_of_their_turn += column.leaf_count;
+                    bytes_read_ahead_of_their_turn += column.compressed_bytes;
                     fetch.columns_read_whole[index]
                         .take_reads_before(OUTPUT_ROW_GROUPS_READ_AHEAD, requests);
                     continue;
                 }
                 leaves_in_progress += column.leaf_count;
+                bytes_in_progress += column.most_bytes_decompressed_at_once;
             }
             if groups_allowed < group_count
                 && groups_allowed.saturating_sub(groups_complete)

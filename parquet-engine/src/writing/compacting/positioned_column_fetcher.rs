@@ -433,6 +433,11 @@ impl PositionedColumnFetcher {
             let mut leaf_count = 1;
             let mut is_read_by_page = false;
             let mut compressed_bytes = 0;
+            // A column chunk is decompressed from the first output row group
+            // that takes its rows to the last. The bytes that begin to be
+            // decompressed at each output row group of the fetch, less the
+            // ones that were for the last time at the one before.
+            let mut change_in_decompressed_bytes = vec![0isize; order.output_groups.len() + 1];
             for (&row_group, input_rows) in &order.rows_to_read {
                 let input_projection = super::input_projection(&self.table, row_group, projection)?;
                 let metadata = &self.table.row_groups()[row_group];
@@ -455,10 +460,11 @@ impl PositionedColumnFetcher {
                 }
                 let leaves = &self.leaves_by_schema[&schema_address][non_key_column];
                 leaf_count = leaf_count.max(leaves.len());
-                compressed_bytes += leaves
-                    .iter()
-                    .map(|&leaf| metadata.columns[leaf].total_compressed_size as usize)
-                    .sum::<usize>();
+                let mut uncompressed_bytes = 0;
+                for &leaf in leaves {
+                    compressed_bytes += metadata.columns[leaf].total_compressed_size as usize;
+                    uncompressed_bytes += metadata.columns[leaf].total_uncompressed_size as isize;
+                }
 
                 // An earlier fetch's read may have brought in the first rows
                 // this fetch takes from the column chunk, up to the end of
@@ -523,6 +529,10 @@ impl PositionedColumnFetcher {
                 }
 
                 let output_groups = &output_groups_by_input_group[&(row_group as u32)];
+                let (_, first_output_group) = output_groups[0];
+                let (_, last_output_group) = output_groups[output_groups.len() - 1];
+                change_in_decompressed_bytes[first_output_group] += uncompressed_bytes;
+                change_in_decompressed_bytes[last_output_group + 1] -= uncompressed_bytes;
                 let first_read_of_column_chunk = reads.len();
                 for (index, &first_row) in first_rows.iter().enumerate() {
                     let end_row = first_rows
@@ -581,23 +591,29 @@ impl PositionedColumnFetcher {
             let column_reads = ColumnReads {
                 column,
                 leaf_count,
+                compressed_bytes,
+                most_bytes_decompressed_at_once: change_in_decompressed_bytes
+                    .iter()
+                    .scan(0, |bytes, change| {
+                        *bytes += change;
+                        Some(*bytes as usize)
+                    })
+                    .max()
+                    .unwrap(),
                 reads,
             };
             if is_read_by_page {
                 columns_read_by_page.push(column_reads);
             } else {
-                columns_read_whole.push((compressed_bytes, column_reads));
+                columns_read_whole.push(column_reads);
             }
         }
         // The encoded pages of a column wait for the columns after it, so
         // the columns with the fewest bytes go first.
-        columns_read_whole.sort_by_key(|&(compressed_bytes, _)| compressed_bytes);
+        columns_read_whole.sort_by_key(|column| column.compressed_bytes);
         self.read_scheduler.lock().unwrap().queue_fetch(
             order.clone(),
-            columns_read_whole
-                .into_iter()
-                .map(|(_, column_reads)| column_reads)
-                .collect(),
+            columns_read_whole,
             columns_read_by_page,
         )
     }
