@@ -63,7 +63,7 @@ const MIN_PRESENCE: f64 = 0.05;
 /// The set is deliberately narrow, and every integer width unifies to `Int64`
 /// (every float to `Float64`), so a path holding a mix of widths still shreds
 /// into one leaf instead of splitting its rows across the fallback.
-fn shred_data_type(value: &Variant) -> Option<DataType> {
+pub(super) fn shred_data_type(value: &Variant) -> Option<DataType> {
     match value {
         Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) => {
             Some(DataType::Int64)
@@ -205,7 +205,7 @@ pub(super) fn infer_shredding_type(arrays: &[VariantArray]) -> Option<DataType> 
 
 /// The rows to sample: every row of a small column, else [`SAMPLE_ROWS`] spread
 /// evenly across the whole of a large one.
-fn sample_rows(rows: usize) -> impl Iterator<Item = usize> {
+pub(in crate::writing) fn sample_rows(rows: usize) -> impl Iterator<Item = usize> {
     let stride = rows.div_ceil(SAMPLE_ROWS).max(1);
     (0..rows).step_by(stride)
 }

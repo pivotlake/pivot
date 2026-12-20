@@ -47,6 +47,13 @@ pub fn row_index(batch: &RecordBatch) -> &UInt32Array {
         .expect("Metadata not set correctly")
 }
 
+/// The scan appends source coordinates after the projected columns.
+pub(crate) fn schema_with_positions(schema: Schema) -> Arc<Schema> {
+    let mut fields = schema.fields().to_vec();
+    fields.extend([GLOBAL_ROW_GROUP_FIELD.clone(), ROW_IDX_FIELD.clone()]);
+    Arc::new(Schema::new(fields))
+}
+
 /// Add row group metadata to the record batch, receiving a new RecordBatch with a column for global
 /// row group, and another for index within the group: the batch's rows are
 /// the row group's consecutive rows from `offset` on.

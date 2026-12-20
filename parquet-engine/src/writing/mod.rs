@@ -53,6 +53,7 @@
 //! memory.
 
 mod assembler;
+pub mod compactions;
 mod compression;
 pub(crate) mod encoder;
 pub(crate) mod error;
@@ -62,6 +63,7 @@ mod leaves;
 mod partition_sorter;
 mod presorted_run;
 mod row_group_planner;
+mod schema;
 mod shredder;
 mod shredding;
 mod stats;
@@ -69,6 +71,7 @@ pub use stats::aggregate_file_stats;
 mod types;
 pub mod upload;
 
+pub use schema::write_schema;
 pub use types::AssembledFile;
 
 use std::sync::Arc;
@@ -178,6 +181,9 @@ pub fn encode_record_batches_spec(
         );
     encode_files_spec(files)
 }
+
+/// Target number of rows in each output row group during compaction.
+pub const ROW_GROUP_ROWS: usize = 128 * 1024;
 
 /// Appends Parquet construction to a compaction scan. Every input batch already
 /// belongs to the selected partition and is ordered as it was in its source

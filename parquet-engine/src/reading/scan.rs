@@ -15,9 +15,9 @@ use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection, RECORD_BATCH_SIZE,
-    RecordBatchOperatorSpec, RootUnaryOperatorFactory, UnaryOperatorFactory, return_to_worker_mpsc,
-    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
-    to_single_worker_mpsc,
+    RecordBatchOperatorSpec, RootUnaryOperatorFactory, SingleWorkerUnaryFactory,
+    UnaryOperatorFactory, return_to_worker_mpsc, shared_work_queue,
+    shared_work_queue_waking_io_waiters, stealable, stealable_fifo, to_single_worker_mpsc,
 };
 
 use crate::{
@@ -26,6 +26,53 @@ use crate::{
     RowGroupFetcherFactory, RowGroupInjectorFactory, ScanEqualityPredicate, ScanOrder,
     WorkerAllocator,
 };
+
+/// Builds a scan from requests that specify the columns and rows to read
+/// from each input row group. It bypasses both page caches and emits decoded
+/// batches with the input row group and position of each row.
+///
+/// Non-key reads prefer earlier requests so the coordinator can assemble
+/// output groups sooner. Parallel workers can still finish out of order.
+pub(crate) fn compaction_scan(
+    dispatcher: &DataFlowDispatcher,
+    table: &ParquetTable,
+    requests: dispatch::ChannelSourceFactory<QueryRowGroupMetadata>,
+    non_key_coordinator: Option<usize>,
+) -> RecordBatchOperatorSpec {
+    let workers = dispatcher.worker_count();
+    let siblings_left = Arc::new(AtomicUsize::new(workers));
+    let prefer_request_order = non_key_coordinator.is_some();
+    let release_order =
+        prefer_request_order.then(|| Arc::new(super::fetching::ReleaseOrder::default()));
+    let fetchers = (0..workers).map(|worker| {
+        // I/O completions run before the coordinator, and decompressed pages
+        // return to the worker that claimed the read. Leave both to its peers.
+        let fetcher = if workers > 1 && non_key_coordinator == Some(worker) {
+            SingleWorkerUnaryFactory::Idle
+        } else {
+            SingleWorkerUnaryFactory::Operator(RowGroupFetcherFactory::direct(
+                table.get_read_medium(),
+                requests.clone(),
+                release_order.clone(),
+            ))
+        };
+        RootUnaryOperatorFactory::new(
+            fetcher,
+            (), // Direct scans only receive I/O requests.
+            siblings_left.clone(),
+            dispatcher.plan_node_id(),
+        )
+    });
+    let buffers = OperatorSpec::new(dispatcher.clone(), fetchers);
+    read_parquet(
+        buffers,
+        false, // use_page_cache
+        prefer_request_order,
+        true, // add_row_group_metadata
+        Arc::new(Vec::new()),
+        None,
+    )
+}
 
 /// Append the index → decompress → cut → decode stages onto a source of
 /// [`RowGroupBuffer`]s, producing decoded `RecordBatch`es.

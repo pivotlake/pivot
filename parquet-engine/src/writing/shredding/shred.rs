@@ -1,9 +1,8 @@
 //! Shreds a variant column into typed leaves on slab memory.
 //!
 //! [`shred_into_slabs`] is the write-side counterpart of
-//! `parquet_variant_compute::shred_variant`, and produces the same array: the
-//! `{metadata, value, typed_value{..}}` struct the reader expects, with the
-//! same nullability at every level. The difference is where the memory lives.
+//! `parquet_variant_compute::shred_variant`. Both produce the
+//! `{metadata, value, typed_value{..}}` layout the reader expects.
 //! Shredding builds one pair of columns (a typed leaf and a binary fallback)
 //! for every shredded path, for every row of the row group, and the encode
 //! workers do it for a row group each at the same time. Those columns are the
@@ -14,9 +13,9 @@
 //!
 //! Only the leaf types [`super::infer`] can choose are shredded: `Int64`,
 //! `Float64`, `Utf8View`, and nested objects. A value that does not fit its
-//! path's type keeps its bytes in the fallback column, exactly as the
-//! reference implementation does; the differential tests below hold the two
-//! to array equality.
+//! path's type keeps its bytes in the fallback column. This includes values
+//! the reference implementation would cast, such as a boolean on a path
+//! sampled as an integer.
 //!
 //! Routing a row's fields to their columns never decodes a field name as a
 //! string. A document refers to its fields by their ids in its metadata
@@ -27,6 +26,8 @@
 //! routes by indexing a table with its id; a sparse document over an oversized
 //! dictionary instead looks each of its fields up in a byte-keyed map. See
 //! [`merge_routes_cheaper`].
+
+pub(super) mod fallback;
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -148,26 +149,26 @@ impl FieldShredder {
     ) -> WriteResult<()> {
         self.presence.append(true);
         match &mut self.typed {
-            TypedShredder::Int64(leaf) => match value.as_int64() {
-                Some(typed) => {
-                    leaf.append(typed);
+            // Numeric accessors also cast booleans and truncate floats. Only
+            // widen values of the kind that selected this leaf during sampling.
+            TypedShredder::Int64(leaf) => {
+                if super::infer::shred_data_type(&value) == Some(DataType::Int64) {
+                    leaf.append(value.as_int64().expect("integer variant"));
                     self.fallback.append_null();
-                }
-                None => {
+                } else {
                     leaf.append_null();
                     self.fallback.append_variant(&value, allocator);
                 }
-            },
-            TypedShredder::Float64(leaf) => match value.as_f64() {
-                Some(typed) => {
-                    leaf.append(typed);
+            }
+            TypedShredder::Float64(leaf) => {
+                if super::infer::shred_data_type(&value) == Some(DataType::Float64) {
+                    leaf.append(value.as_f64().expect("floating-point variant"));
                     self.fallback.append_null();
-                }
-                None => {
+                } else {
                     leaf.append_null();
                     self.fallback.append_variant(&value, allocator);
                 }
-            },
+            }
             TypedShredder::Utf8View(column) => match value.as_string() {
                 Some(typed) => {
                     column.append_value(typed.as_bytes(), allocator);
@@ -468,6 +469,11 @@ impl FallbackColumn {
     }
 }
 
+/// Other writers can omit the binary fallback when every value is typed.
+pub(super) fn empty_fallback(rows: usize, allocator: &mut SlabAllocator) -> ArrayRef {
+    Arc::new(SharedNullColumn::new(rows).all_null(allocator))
+}
+
 /// The one all-null fallback array every position without fallbacks shares:
 /// a zeroed views buffer and an all-null bitmap, built on first use.
 struct SharedNullColumn {
@@ -566,38 +572,49 @@ impl<V: ByteViewType> ByteViewColumn<V> {
     }
 
     fn append_value(&mut self, bytes: &[u8], allocator: &mut SlabAllocator) {
-        let view = if bytes.len() <= 12 {
-            make_view(bytes, 0, 0)
+        self.write_value(bytes.len(), allocator, |output| {
+            output.copy_from_slice(bytes)
+        });
+    }
+
+    /// Reserve the final location before writing, so an object can put its
+    /// header before its payload without shifting or copying either again.
+    fn write_value(
+        &mut self,
+        length: usize,
+        allocator: &mut SlabAllocator,
+        write: impl FnOnce(&mut [u8]),
+    ) {
+        let view = if length <= arrow_data::MAX_INLINE_VIEW_LEN as usize {
+            let mut inline = [0; arrow_data::MAX_INLINE_VIEW_LEN as usize];
+            write(&mut inline[..length]);
+            make_view(&inline[..length], 0, 0)
+        } else if length > BUFFER_SIZE {
+            // A value no slab can hold takes a block of its own on the heap.
+            self.seal_open_block();
+            let mut bytes = vec![0; length];
+            write(&mut bytes);
+            let view = make_view(&bytes, self.blocks.len() as u32, 0);
+            self.blocks.push(Buffer::from(bytes));
+            view
         } else {
-            let (block, offset) = self.copy_out_of_line(bytes, allocator);
-            make_view(bytes, block, offset)
+            let fits = self
+                .open_block
+                .as_ref()
+                .is_some_and(|(block, capacity)| capacity - block.len() >= length);
+            if !fits {
+                self.seal_open_block();
+                let capacity = VALUE_BLOCK_BYTES.max(length);
+                self.open_block = Some((SlabColumn::with_capacity(allocator, capacity), capacity));
+            }
+            let (block, _) = self.open_block.as_mut().expect("a block was just opened");
+            let offset = block.len();
+            let bytes = block.spare_mut(length);
+            write(bytes);
+            make_view(bytes, self.blocks.len() as u32, offset as u32)
         };
         self.views.push(view);
         self.validity.append(true);
-    }
-
-    /// Copy `bytes` into the open block, sealing it first when they do not
-    /// fit, and return where they landed.
-    fn copy_out_of_line(&mut self, bytes: &[u8], allocator: &mut SlabAllocator) -> (u32, u32) {
-        // A value no slab can hold takes a block of its own on the heap.
-        if bytes.len() > BUFFER_SIZE {
-            self.seal_open_block();
-            self.blocks.push(Buffer::from(bytes.to_vec()));
-            return ((self.blocks.len() - 1) as u32, 0);
-        }
-        let fits = self
-            .open_block
-            .as_ref()
-            .is_some_and(|(block, capacity)| capacity - block.len() >= bytes.len());
-        if !fits {
-            self.seal_open_block();
-            let capacity = VALUE_BLOCK_BYTES.max(bytes.len());
-            self.open_block = Some((SlabColumn::with_capacity(allocator, capacity), capacity));
-        }
-        let (block, _) = self.open_block.as_mut().expect("a block was just opened");
-        let offset = block.len();
-        block.spare_mut(bytes.len()).copy_from_slice(bytes);
-        (self.blocks.len() as u32, offset as u32)
     }
 
     fn seal_open_block(&mut self) {
@@ -730,7 +747,7 @@ mod tests {
                 r#"{"id": 1, "name": "ab", "ratio": 0.5, "user": {"age": 30, "city": "a city name longer than twelve bytes"}}"#,
             ),
             Some(
-                r#"{"id": 9007199254740993, "name": "a name longer than twelve bytes", "ratio": 2, "extra": [1, 2], "user": {"age": "old"}}"#,
+                r#"{"id": 9007199254740993, "name": "a name longer than twelve bytes", "ratio": 2.0, "extra": [1, 2], "user": {"age": "old"}}"#,
             ),
             Some(r#"{"id": "not a number", "ratio": "x", "user": 5, "other": {"k": null}}"#),
             Some(r#"{"name": null, "user": {}}"#),

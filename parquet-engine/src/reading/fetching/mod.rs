@@ -55,6 +55,22 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             cache_misses: Some(uncached_row_groups_channel),
         }
     }
+
+    /// Direct reads come exclusively from the I/O receiver.
+    pub(crate) fn direct(
+        read_medium: dispatch::io::ReadMedium,
+        requests: IoRowGroupsReceiverFactory,
+        release_order: Option<std::sync::Arc<ReleaseOrder>>,
+    ) -> Self {
+        Self {
+            read_medium,
+            reads_ahead_of_cpu_work: true,
+            io_row_groups_receiver_factory: requests,
+            release_order,
+            use_page_cache: false,
+            cache_misses: None,
+        }
+    }
 }
 
 impl<IoRowGroupsReceiverFactory>
