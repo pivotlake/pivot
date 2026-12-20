@@ -266,6 +266,10 @@ pub(super) struct PartAssembler {
     opening: Option<Arc<Upload>>,
     current_file: Option<OutputFile>,
     allocator: Option<SlabAllocator>,
+    /// The group of each column that arrived for a later group than the one
+    /// whose turn it was, oldest first. Columns of groups whose turn has
+    /// come since are still listed.
+    waiting_columns: VecDeque<usize>,
 }
 
 impl PartAssembler {
@@ -301,6 +305,7 @@ impl PartAssembler {
             opening: None,
             current_file: None,
             allocator: None,
+            waiting_columns: VecDeque::new(),
         }
     }
 
@@ -331,12 +336,10 @@ impl PartAssembler {
     /// Once more bytes wait in memory for later groups' turns than memory
     /// may hold, move the oldest of them to the spill file.
     ///
-    /// The oldest columns go first, one of every group and then the next of
-    /// every group. They are the last to be needed, since a group's bytes go
-    /// out in the order they arrived. And they are what gives memory back:
-    /// pages encoded at the same time share blocks of memory whichever group
-    /// they belong to, and a block is released only when none of its pages
-    /// is held.
+    /// The columns that arrived first go first, whichever group they are
+    /// of. That is what gives memory back: columns that arrived at the same
+    /// time share blocks of memory whichever group they belong to, and a
+    /// block is released only when none of them is held.
     fn spill_buffered_bytes(&mut self, io: &mut OperatorIO) -> UnaryResult<()> {
         let Some(spill_directory) = &self.spill_directory else {
             return Ok(());
@@ -360,25 +363,19 @@ impl PartAssembler {
         let mut columns_to_spill = vec![0; later_groups.len()];
         let mut group_bytes_to_spill = vec![0; later_groups.len()];
         let mut planned_bytes = 0;
-        let mut column_age = 0;
         while planned_bytes < bytes_to_spill {
-            let mut any_group_has_column = false;
-            for (later_index, group) in later_groups.iter().enumerate() {
-                let Some(column_bytes) = group.buffered_columns.get(column_age) else {
-                    continue;
-                };
-                any_group_has_column = true;
-                columns_to_spill[later_index] += 1;
-                group_bytes_to_spill[later_index] += column_bytes;
-                planned_bytes += column_bytes;
-                if planned_bytes >= bytes_to_spill {
-                    break;
-                }
-            }
-            if !any_group_has_column {
+            let Some(group_index) = self.waiting_columns.pop_front() else {
                 break;
-            }
-            column_age += 1;
+            };
+            // The columns of a group whose turn has come are in the file.
+            let Some(later_index) = group_index.checked_sub(self.next_group + 1) else {
+                continue;
+            };
+            let column_bytes =
+                later_groups[later_index].buffered_columns[columns_to_spill[later_index]];
+            columns_to_spill[later_index] += 1;
+            group_bytes_to_spill[later_index] += column_bytes;
+            planned_bytes += column_bytes;
         }
         let spill_file = match &mut self.spill_file {
             Some(spill_file) => spill_file,
@@ -545,6 +542,9 @@ impl Unary<EncodedColumn, Part> for PartAssembler {
     ) -> UnaryResult<()> {
         let index = column.row_group_index;
         let column_bytes = self.groups[index].append(column)?;
+        if index > self.next_group {
+            self.waiting_columns.push_back(index);
+        }
         self.buffered_bytes += column_bytes;
         self.bytes_buffered_in_memory += column_bytes;
         self.send_ready_parts(output)?;
