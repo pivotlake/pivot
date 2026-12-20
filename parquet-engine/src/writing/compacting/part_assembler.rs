@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::EncodedColumn;
 use super::multipart::{FileTrailer, Part, Upload};
@@ -34,7 +35,9 @@ const MAX_PART_NUMBER: usize = 10_000;
 
 /// Spilled bytes read back ahead of the group whose turn it is, so that the
 /// groups after it go into the file without each waiting for its own read.
-/// Never more than may wait in memory.
+/// Never more than may wait in memory. The bytes the store has not answered
+/// for yet count too: the disk can give bytes back faster than the store
+/// takes them, and they would pile up in memory on their way out.
 const RELOAD_AHEAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// How far below what may wait in memory a spill takes the waiting bytes, so
@@ -248,6 +251,9 @@ pub(super) struct PartAssembler {
     reloads_in_flight: HashMap<ReadRequestId, usize>,
     /// Bytes read back, or being read back, that are not yet in an output file.
     reloaded_bytes: usize,
+    /// The bytes of the parts sent to upload that the store has not answered
+    /// for yet, counted by the uploads.
+    bytes_in_upload: Arc<AtomicUsize>,
     /// Whether every column has arrived.
     end_of_input: bool,
     /// Compressed row group bytes to aim for before considering a split.
@@ -286,6 +292,7 @@ impl PartAssembler {
             spill_writes_in_flight: HashMap::new(),
             reloads_in_flight: HashMap::new(),
             reloaded_bytes: 0,
+            bytes_in_upload: Arc::default(),
             end_of_input: false,
             target_file_bytes,
             store,
@@ -313,6 +320,7 @@ impl PartAssembler {
             self.store.as_ref(),
             &self.directory,
             self.opened_uploads.len(),
+            self.bytes_in_upload.clone(),
             io,
         )?;
         self.opened_uploads.push(upload.clone());
@@ -419,7 +427,13 @@ impl PartAssembler {
         let reload_ahead_bytes = RELOAD_AHEAD_BYTES.min(self.max_bytes_buffered_in_memory);
         let mut status = WorkStatus::Pending;
         for index in self.next_group..self.groups.len() {
-            if index > self.next_group && self.reloaded_bytes >= reload_ahead_bytes {
+            // The group whose turn it is is read back whatever was read
+            // back before it, unless parts are in upload: the answer for one
+            // of them then runs this again.
+            let bytes_in_upload = self.bytes_in_upload.load(Ordering::Relaxed);
+            if (index > self.next_group || bytes_in_upload > 0)
+                && self.reloaded_bytes + bytes_in_upload >= reload_ahead_bytes
+            {
                 break;
             }
             let group = &mut self.groups[index];

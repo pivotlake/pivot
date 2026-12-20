@@ -17,6 +17,7 @@ use dispatch::{
 };
 use object_storage::{FileRef, MultipartUpload, ObjectPath, ObjectStore, StoreError};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +153,10 @@ pub(super) struct Upload {
     creation: HttpResponseBody,
     id: OnceLock<String>,
     completion: OnceLock<HttpResponseBody>,
+    /// The bytes of the parts made for the uploads of this compaction that
+    /// the store has not answered for yet. They stay in memory until it
+    /// has. Shared by all of the compaction's uploads.
+    bytes_in_upload: Arc<AtomicUsize>,
 }
 
 impl Upload {
@@ -159,6 +164,7 @@ impl Upload {
         store: &dyn ObjectStore,
         directory: &ObjectPath,
         file_index: usize,
+        bytes_in_upload: Arc<AtomicUsize>,
         io: &mut OperatorIO,
     ) -> UnaryResult<Arc<Self>> {
         let path = ObjectPath::new(format!("pivot-{}.parquet", uuid::Uuid::new_v4()));
@@ -173,6 +179,7 @@ impl Upload {
             creation,
             id: OnceLock::new(),
             completion: OnceLock::new(),
+            bytes_in_upload,
         }))
     }
 
@@ -284,6 +291,9 @@ pub(super) struct Part {
 
 impl Part {
     pub(super) fn new(upload: &Arc<Upload>, number: usize, bytes: FileBytes) -> Self {
+        upload
+            .bytes_in_upload
+            .fetch_add(bytes.len(), Ordering::Relaxed);
         Self {
             upload: upload.clone(),
             number,
@@ -339,6 +349,12 @@ impl Unary<Part, Receipt> for PartUploader {
             .etag()
             .map(str::to_owned)
             .ok_or_else(|| op_err(std::io::Error::other("UploadPart returned no ETag")))?;
+        part.upload
+            .bytes_in_upload
+            .fetch_sub(part.bytes.len(), Ordering::Relaxed);
+        // The part assembler may be waiting for this to read more bytes
+        // back, on a worker that is asleep.
+        dispatch::waker::waker_set().notify_all();
         output.send(Receipt {
             upload: part.upload,
             number: part.number,
