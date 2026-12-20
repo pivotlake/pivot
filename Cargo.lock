@@ -4296,6 +4296,7 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-queue",
  "dispatch",
+ "hashbrown 0.17.1",
  "indexmap 2.14.0",
  "lz4_flex 0.13.1 (git+https://github.com/pivotlake/lz4_flex.git?rev=a5cc41c918bbe0a2266db4cb7a1d16a406844d18)",
  "object-storage",

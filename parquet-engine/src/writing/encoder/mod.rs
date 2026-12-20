@@ -182,7 +182,7 @@ pub(in crate::writing) fn start_encoding_leaf<V: ColumnValues>(
     // has collected and which are far fewer than its values.
     let values_to_bound = dictionary.as_ref().map_or_else(
         || leaf.values.fragments(),
-        |dictionary| std::slice::from_ref(&dictionary.distinct_values),
+        |dictionary| dictionary.values_to_bound.as_slice(),
     );
     let statistics = leaf_statistics(&leaf, values_to_bound);
     Ok(match dictionary {

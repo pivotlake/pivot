@@ -39,8 +39,10 @@ pub(super) struct DictionaryEncodedLeaf {
     pub(super) dictionary_page: EncodedPage,
     /// Each row's value as its place among the distinct values.
     pub(super) index_page: EncodedPage,
-    /// The leaf's distinct values, in the order the leaf first holds them.
-    pub(super) distinct_values: ArrayRef,
+    /// Values that include the leaf's lowest and its highest: those two
+    /// where collecting the distinct values found them, otherwise all the
+    /// distinct values.
+    pub(super) values_to_bound: Vec<ArrayRef>,
 }
 
 /// Dictionary-encode a leaf if it pays: collect its distinct values, and
@@ -71,10 +73,17 @@ pub(super) fn try_encode(
         codec,
         page_assembler,
     )?;
+    let values_to_bound = match collected.bounds {
+        Some((lowest, highest)) => vec![
+            distinct.slice(lowest as usize, 1),
+            distinct.slice(highest as usize, 1),
+        ],
+        None => vec![collected.values],
+    };
     Ok(Some(DictionaryEncodedLeaf {
         dictionary_page,
         index_page,
-        distinct_values: collected.values,
+        values_to_bound,
     }))
 }
 
