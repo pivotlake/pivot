@@ -164,6 +164,12 @@ impl MemoryContextFactory {
         Self::create_for_layout(RingLayout::single_node(count, buffers))
     }
 
+    /// The page caches every context of the pool this factory belongs to
+    /// shares.
+    pub fn page_caches(&self) -> PageCaches {
+        self.caches.pages.clone()
+    }
+
     pub fn create_memory_ctx(self) -> MemoryContext {
         let fill_cursors = self
             .caches

@@ -92,7 +92,7 @@ use planner::expression::Expression;
 use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
-use crate::files::deletes::{count_deleted_rows, read_deletion_vectors};
+use crate::files::deletes::{DeleteManifest, ScannedFile, count_deleted_rows, locate_file_deletes};
 use crate::files::manifest_list::ManifestList;
 use crate::maintenance::compaction_input::SortColumns;
 use crate::metadata::layout::TableLocation;
@@ -149,6 +149,13 @@ pub struct Table {
 pub(crate) struct SelectedFiles {
     /// The files, each located for reading, in the order they are scanned.
     pub(crate) files: Vec<DataFile>,
+    /// The URI the manifest entry of each of `files` records, where that
+    /// is not the URI the file is located under: an entry may spell the
+    /// table's root another way than the table does.
+    pub(crate) uris_spelled_otherwise: Vec<Option<String>>,
+    /// The data sequence number of each of `files`, which decides the
+    /// position-delete files applying to it.
+    pub(crate) sequence_numbers: Vec<u64>,
     /// Where the parts of the table's manifests the files were selected
     /// through are.
     read_parts: Vec<CachedPartKey>,
@@ -304,25 +311,33 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its
-    /// order, with the rows their
-    /// deletion vectors delete marked on them, and whether each column may
-    /// hold a NULL in those files. The order is fixed by the version, and
-    /// with file-local row-group order makes the same filters yield the
-    /// same row-group positions for scanning and materialization. Of the
-    /// delete manifests, those the partition summaries of their
-    /// manifest-list entries cannot rule out are read. The filters are
-    /// bound once, and projected once onto each partition spec, for the
-    /// data manifests, the partitions and the delete manifests alike.
+    /// `select_scan_files` selects, in its order, with what their deletion
+    /// vectors and position-delete files delete marked on them, and whether
+    /// each column may hold a NULL in those files. The order is fixed by
+    /// the version, and with file-local row-group order makes the same
+    /// filters yield the same row-group positions for scanning and
+    /// materialization. Of the delete manifests, those the partition
+    /// summaries of their manifest-list entries cannot rule out are read.
+    /// The filters are bound once, and projected once onto each partition
+    /// spec, for the data manifests, the partitions and the delete
+    /// manifests alike.
+    ///
+    /// The delete files are matched to the files here, from those manifests
+    /// alone, and the positions they delete are read by the scan when it
+    /// reaches each file, so a scan that stops early reads the deletes of
+    /// the files it read and of no other: a file's row groups come with
+    /// where the positions are stored. Only a position-delete file that may
+    /// name several data files is read here, and its positions come already
+    /// read.
     ///
     /// The footers are taken from the cache, where those read are kept: a
-    /// file whose footer is held and which has no deleted row is read
+    /// file whose footer is held and which nothing deletes from is read
     /// through the row groups the cache holds, as they are, and a file with
-    /// deleted rows from copies of those that hold one. While the footers
-    /// read are stored, the cache lets go of none of the parts of the
-    /// manifests the files were selected through, and once the footers are
-    /// taken those parts count as used again, so the cache lets go of the
-    /// footers before them.
+    /// deletes from copies of those that may hold a deleted row. While the
+    /// footers read are stored, the cache lets go of none of the parts of
+    /// the manifests the files were selected through, and once the footers
+    /// are taken those parts count as used again, so the cache lets go of
+    /// the footers before them.
     pub fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection> {
         let invalid_partition_metadata = |source| Error::InvalidPartitionMetadata {
             table: self.name.to_string(),
@@ -332,18 +347,39 @@ impl Table {
             .map_err(invalid_partition_metadata)?;
         let SelectedFiles {
             files,
+            uris_spelled_otherwise,
+            sequence_numbers,
             read_parts,
             nullability,
         } = self.select_scan_files(&selector)?;
         // A scan no delete manifest applies to reads none.
         let selected_deletes =
             selector.select_manifests(self.manifest_list.list_delete_manifests());
-        let deletion_vectors = if selected_deletes.is_empty() {
+        let file_deletes = if selected_deletes.is_empty() {
             Vec::new()
         } else {
             let selected_deletes = selected_deletes.iter().map(|manifest| manifest.file());
-            let delete_manifests = self.read_manifests(selected_deletes)?;
-            read_deletion_vectors(delete_manifests, &files, &self.location, &self.dispatcher)?
+            let delete_manifests = self.read_delete_manifests(selected_deletes)?;
+            let scanned: Vec<ScannedFile> = files
+                .iter()
+                .zip(&uris_spelled_otherwise)
+                .zip(sequence_numbers)
+                .map(|((file, uri_spelled_otherwise), sequence_number)| {
+                    let scan_uri = file.file.path.as_str();
+                    ScannedFile {
+                        scan_uri,
+                        file_uri: uri_spelled_otherwise.as_deref().unwrap_or(scan_uri),
+                        sequence_number,
+                    }
+                })
+                .collect();
+            locate_file_deletes(
+                &delete_manifests,
+                self.format_version(),
+                &scanned,
+                &self.location,
+                &self.dispatcher,
+            )?
         };
         let mut footers = self.open_footers(&files, true, &read_parts)?;
         self.cache_slot.cache.mark_manifest_parts_used(
@@ -351,9 +387,9 @@ impl Table {
             self.format_version(),
             &read_parts,
         );
-        for (footer, deleted) in footers.iter_mut().zip(deletion_vectors) {
-            if let Some(deleted) = deleted {
-                footer.mark_deleted_rows(deleted);
+        for (footer, deletes) in footers.iter_mut().zip(file_deletes) {
+            if let Some(deletes) = deletes {
+                footer.mark_deletes(deletes);
             }
         }
         let row_groups: Vec<_> = footers
@@ -375,8 +411,8 @@ impl Table {
 
     /// The row groups of each of `files`, distinct files of the table each
     /// under the path the table names it by, in the order given, with no
-    /// row deleted. The footers are taken from the cache, where those read
-    /// are kept.
+    /// deletes marked on them. The footers are taken from the cache, where
+    /// those read are kept.
     pub fn load_footers(&self, files: &[FileRef]) -> Result<Vec<FileRowGroups>> {
         self.open_footers(&self.locate_files(files)?, true, &[])
     }
@@ -402,16 +438,17 @@ impl Table {
     }
 
     /// The row groups of each of `files`, distinct files of the table, in
-    /// the order given, with no row deleted, shared with the cache and with
-    /// whatever else took them. A file whose footer the cache holds is
-    /// neither opened nor read; the others' footers are read and parsed in
-    /// one pass over the pool, which is not run when the cache holds them
-    /// all. With `updates_cache`, every footer the cache holds is counted as
-    /// used now and those read are cached, which costs the cache none of
-    /// `selected_through`: the parts of the table's manifests a scan
-    /// selected the files through, none for files no scan selected. Without
-    /// it the cache is left as it was: a footer it holds stays where it
-    /// stood in the order of last use, and none read is stored.
+    /// the order given, with no deletes marked on them, shared with the
+    /// cache and with whatever else took them. A file whose footer the
+    /// cache holds is neither opened nor read; the others' footers are read
+    /// and parsed in one pass over the pool, which is not run when the
+    /// cache holds them all. With `updates_cache`, every footer the cache
+    /// holds is counted as used now and those read are cached, which costs
+    /// the cache none of `selected_through`: the parts of the table's
+    /// manifests a scan selected the files through, none for files no scan
+    /// selected. Without it the cache is left as it was: a footer it holds
+    /// stays where it stood in the order of last use, and none read is
+    /// stored.
     fn open_footers(
         &self,
         files: &[DataFile],
@@ -563,6 +600,21 @@ impl Table {
         Ok(parsed)
     }
 
+    /// Read and parse the delete manifests `manifests` of the table, in the
+    /// order given, each kept with its entry of the manifest list.
+    fn read_delete_manifests<'a>(
+        &self,
+        manifests: impl IntoIterator<Item = &'a ManifestFile>,
+    ) -> Result<Vec<DeleteManifest<'a>>> {
+        let listed: Vec<&ManifestFile> = manifests.into_iter().collect();
+        let parsed = self.read_manifests(listed.iter().copied())?;
+        Ok(listed
+            .into_iter()
+            .zip(parsed)
+            .map(|(listed, manifest)| DeleteManifest { listed, manifest })
+            .collect())
+    }
+
     /// Parse `bytes`, the manifest of the table at `path`.
     fn parse_manifest(&self, path: &str, bytes: &[u8]) -> Result<Manifest> {
         Manifest::parse_avro(bytes).map_err(|source| Error::MalformedMetadataObject {
@@ -574,16 +626,18 @@ impl Table {
 
     /// The live rows, deleted ones excluded: the rows of the data files less
     /// the rows their deletion vectors delete, read from the manifests
-    /// alone. Older writers may omit counts, and a delete manifest may fail
-    /// to read or hold a delete file that is not applied; planning then has
-    /// no statistic and COUNT uses the ordinary scan, which reports what is
-    /// wrong.
+    /// alone. Older writers may omit counts, a position-delete file's rows
+    /// are not countable without reading them, and a delete manifest may
+    /// fail to read or hold a delete file that is not applied; planning then
+    /// has no statistic and COUNT uses the ordinary scan, which applies the
+    /// deletes or reports what is wrong.
     pub fn count_live_rows(&self) -> Option<i64> {
         let rows = self.manifest_list.count_rows()?;
         let delete_manifests = self
-            .read_manifests(self.manifest_list.delete_manifests())
+            .read_delete_manifests(self.manifest_list.delete_manifests())
             .ok()?;
-        let deleted = count_deleted_rows(delete_manifests, &self.location).ok()?;
+        let deleted =
+            count_deleted_rows(&delete_manifests, self.format_version(), &self.location).ok()??;
         rows.checked_sub(i64::try_from(deleted).ok()?)
     }
 

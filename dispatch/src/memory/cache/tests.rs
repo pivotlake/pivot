@@ -472,6 +472,50 @@ fn get_range_has_no_gap_between_adjacent_hits() {
     );
 }
 
+// -- covers_range --
+
+#[test]
+fn a_range_is_covered_when_adjacent_entries_span_all_of_it() {
+    init_test_free_pool(2);
+    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
+    insert_page(decompressed(), key_in(&shared_file(), 5, 5), 8, 2);
+    release_cursor(decompressed());
+
+    let is_covered = decompressed().covers_range(&shared_file(), 0, 10);
+
+    assert!(is_covered);
+}
+
+#[test]
+fn a_range_with_a_stretch_no_entry_holds_is_not_covered() {
+    init_test_free_pool(2);
+    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
+    insert_page(decompressed(), key_in(&shared_file(), 7, 3), 8, 2);
+    release_cursor(decompressed());
+
+    let covered: Vec<bool> = [(0, 10), (7, 5), (20, 4)]
+        .into_iter()
+        .map(|(offset, len)| decompressed().covers_range(&shared_file(), offset, len))
+        .collect();
+
+    assert_eq!(covered, vec![false, false, false]);
+}
+
+#[test]
+fn asking_whether_a_range_is_covered_leaves_its_slot_unpinned_and_unaged() {
+    init_test_free_pool(2);
+    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
+    let slot = cursor_slot(decompressed());
+    release_cursor(decompressed());
+    let lives_before = clock().lives(slot);
+
+    let is_covered = decompressed().covers_range(&shared_file(), 0, 5);
+
+    assert!(is_covered);
+    assert_eq!(clock().lives(slot), lives_before);
+    assert!(decompressed().reclaim(slot).is_some());
+}
+
 // -- the caches together --
 
 #[test]
