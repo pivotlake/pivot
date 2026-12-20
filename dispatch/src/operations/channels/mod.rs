@@ -36,7 +36,7 @@ mod stealable;
 pub use node_work_queue::{NodeIdOutput, NodeWorkQueueChannelFactory, node_work_queue};
 pub use shared_work_queue::{
     SharedWorkQueueChannelFactory, SharedWorkQueueReceiver, SharedWorkQueueSender,
-    shared_work_queue,
+    shared_work_queue, shared_work_queue_waking_io_waiters,
 };
 pub use stealable::{StealableChannelFactory, stealable, stealable_fifo};
 
@@ -103,6 +103,24 @@ pub trait Receiver<I> {
     /// Try to steal a message from a peer worker's queue.
     /// Returns `None` if stealing is not supported or no work is available.
     fn steal(&self) -> Option<I>;
+}
+
+/// A root driven entirely by its own I/O has no upstream channel.
+impl<T> RootChannelFactory<T> for () {
+    type Receiver = ();
+    fn build(self, _: &crate::OperatorBuildContext) {}
+}
+
+impl<T> Receiver<T> for () {
+    fn is_empty(&self) -> bool {
+        true
+    }
+    fn try_recv(&self) -> Option<T> {
+        None
+    }
+    fn steal(&self) -> Option<T> {
+        None
+    }
 }
 
 impl<T> Sender<T> for Injector<T> {

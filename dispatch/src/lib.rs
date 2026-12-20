@@ -134,13 +134,15 @@ pub use operations::channels::{
     Receiver, ReturnToWorkerMpscFactory, RootChannelFactory, SharedWorkQueueChannelFactory,
     SharedWorkQueueReceiver, SharedWorkQueueSender, StealableChannelFactory, WorkerAwareSender,
     WorkerIdOutput, fan_in, mpsc_channel, node_work_queue, return_to_worker_mpsc,
-    shared_work_queue, stealable, stealable_fifo, to_single_worker_mpsc,
+    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
+    to_single_worker_mpsc,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use operations::unary::test_utils;
 pub use operations::unary::{Error as UnaryError, Result as UnaryResult, copy_out};
 pub use operations::unary::{
-    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, batch_sort_indices,
+    KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, RowComparer,
+    batch_sort_indices,
 };
 pub use operations::unary::{WindowFunction, WindowRowLimit, WindowSpec};
 pub use operations::{
@@ -152,8 +154,9 @@ pub use operations::{
     StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, WideSum,
 };
 pub use operations::{
-    ChannelInputFull, ChannelInputSender, Consumer, DefaultUnaryFactory, MapFactory, OutputStatus,
-    Outputter, PipelineBreaker, RootUnaryOperatorFactory, Unary, UnaryFactory, UnaryOperator,
+    ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,
+    MapFactory, OutputStatus, Outputter, PipelineBreaker, RootUnaryOperatorFactory,
+    SingleWorkerUnary, SingleWorkerUnaryFactory, Unary, UnaryFactory, UnaryOperator,
     UnaryOperatorFactory,
 };
 
@@ -335,6 +338,11 @@ impl DataFlowDispatcher {
     /// worker.
     pub fn worker_count(&self) -> usize {
         self.topology.total_workers()
+    }
+
+    /// Wake workers when shared state changes outside a dispatch channel.
+    pub fn waker_set(&self) -> WakerSet {
+        self.waker_set.clone()
     }
 
     /// Choose the next worker for a stage that needs one arbitrary host.
