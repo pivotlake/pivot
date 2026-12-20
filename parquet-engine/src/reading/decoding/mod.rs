@@ -257,8 +257,25 @@ impl Decoder {
         let group = decoder.row_group_index();
         if decoder.exhausted() {
             let mut decoder = self.active.take().unwrap();
-            decoder.finish_range().decoded();
-            self.idle.push(decoder);
+            let range = decoder.finish_range();
+            if range.metadata().has_decode_limit() {
+                let kept_decoder = range.kept_decoder().clone();
+                range.decoded();
+                // Ranges allowed at the same time are decoded at the same
+                // time. The decoder that got furthest is the one the next
+                // range continues from.
+                let mut kept_decoder = kept_decoder.lock().unwrap();
+                if !decoder.row_group_done()
+                    && kept_decoder
+                        .as_ref()
+                        .is_none_or(|kept| kept.end_row() < decoder.end_row())
+                {
+                    *kept_decoder = Some(decoder);
+                }
+            } else {
+                range.decoded();
+                self.idle.push(decoder);
+            }
             // A row group whose ranges are all decoded gets no further range
             // on any worker; its decoders go, and with them the pages they
             // still hold.
@@ -284,12 +301,20 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
     ) -> dispatch::UnaryResult<()> {
         assert!(self.active.is_none(), "a decoder takes one range at a time");
         let request_id = range.metadata().request_id();
-        let mut decoder = match self
-            .idle
-            .iter()
-            .position(|idle| idle.request_id() == request_id)
-        {
-            Some(pos) => self.idle.swap_remove(pos),
+        // A read with a decode limit has its ranges cut one after another,
+        // each decoded by whichever worker is free, so its decoder waits
+        // with the read. Any other read's ranges are all out at once, and
+        // each worker keeps the decoder it follows the read with.
+        let kept_decoder = if range.metadata().has_decode_limit() {
+            range.kept_decoder().lock().unwrap().take()
+        } else {
+            self.idle
+                .iter()
+                .position(|idle| idle.request_id() == request_id)
+                .map(|position| self.idle.swap_remove(position))
+        };
+        let mut decoder = match kept_decoder {
+            Some(decoder) => decoder,
             None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
                 .map_err(crate::op_err)?,
         };

@@ -367,6 +367,10 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
         self.parent_validity.as_ref()
     }
 
+    fn forget_parent_validity(&mut self) {
+        self.parent_validity = None;
+    }
+
     fn set_eq_constant(&mut self, value: &Scalar<ArrayRef>) {
         self.eq_const = L::ContiguousDict::eq_constant_from_scalar(value);
     }

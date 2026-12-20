@@ -9,14 +9,15 @@
 //! long as a job holds it.
 
 use crate::reading::decoding::DecodePlan;
+use crate::reading::decoding::RowGroupDecoder;
 use crate::reading::decoding::leaf_decoders::SharedDictionary;
 use crate::thrift::general::Encoding;
 use crate::thrift::headers::DataPageHeader;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::page::DataPage;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Rows per decode range. A range is the unit another worker can take over,
 /// and a worker taking one over skips into its first page of every column,
@@ -94,9 +95,19 @@ struct RangeContents {
     /// The scan's count of row groups claimed but not yet decoded, released
     /// with the row group's last range.
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// The decoder that stopped where a later range of the read begins, left
+    /// here by whichever worker decoded the range before. Used for a read
+    /// with a decode limit, whose ranges are cut one after another and each
+    /// decoded by whichever worker is free: that worker goes on from the
+    /// open page instead of skipping to the range from the top of it.
+    kept_decoder: Arc<Mutex<Option<RowGroupDecoder>>>,
 }
 
 impl DecodeRange {
+    pub(crate) fn kept_decoder(&self) -> &Arc<Mutex<Option<RowGroupDecoder>>> {
+        &self.0.kept_decoder
+    }
+
     pub fn metadata(&self) -> &QueryRowGroupMetadata {
         &self.0.metadata
     }
@@ -164,6 +175,8 @@ pub(crate) struct RowGroupPages {
     /// the count reaches zero only with the read's last range.
     ranges_left: Arc<AtomicUsize>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// Shared by every range cut (see [`RangeContents::kept_decoder`]).
+    kept_decoder: Arc<Mutex<Option<RowGroupDecoder>>>,
 }
 
 impl RowGroupPages {
@@ -226,6 +239,7 @@ impl RowGroupPages {
             rows_needed,
             rows_not_yet_allowed,
             outstanding_row_groups,
+            kept_decoder: Arc::default(),
         }
     }
 
@@ -365,6 +379,7 @@ impl RowGroupPages {
             columns,
             ranges_left: self.ranges_left.clone(),
             outstanding_row_groups: self.outstanding_row_groups.clone(),
+            kept_decoder: self.kept_decoder.clone(),
         }))
     }
 

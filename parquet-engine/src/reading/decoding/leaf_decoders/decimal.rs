@@ -40,14 +40,14 @@ use dispatch::memory::{
 
 /// How a decimal column's unscaled integer is stored on disk. Each storage
 /// decodes through the same sign-extended `i128`.
-pub trait DecimalStorage: 'static {
+pub trait DecimalStorage: Send + 'static {
     /// Bytes one value occupies on disk.
     const PHYSICAL_SIZE: usize;
 
     /// The decoder of a `DELTA_BINARY_PACKED` page in this storage. The
     /// encoding is defined for `INT32` and `INT64`, whose unscaled integers
     /// pack like any other integer's, and not for fixed-length bytes.
-    type DeltaBinaryPacked<T: DecimalCarrier>: DecodeEncoding<Builder = PrimitiveBuilder<T>>;
+    type DeltaBinaryPacked<T: DecimalCarrier>: DecodeEncoding<Builder = PrimitiveBuilder<T>> + Send;
 
     /// Decodes one value from its exactly-`PHYSICAL_SIZE`-byte slice,
     /// sign-extending to 128 bits.
