@@ -153,6 +153,25 @@ fn nonexistent_table() {
     }
 }
 
+/// Pivot tables carry no indexes, so creating one is refused while the
+/// statement binds, and the planner goes on to plan the statements after it.
+#[test]
+fn create_index_is_rejected() {
+    let mut p = create_simple_context();
+
+    let result = plan(&mut p, "CREATE INDEX name_index ON t (name)");
+
+    match result {
+        Ok(_) => panic!("Expected error"),
+        Err(Error::DuckDBPlanning(e)) => assert_eq!(
+            e.exception_message,
+            "CREATE INDEX is not supported: Pivot tables have no indexes"
+        ),
+        Err(e) => panic!("Unexpected error: {e}"),
+    }
+    plan(&mut p, "SELECT name FROM t").unwrap();
+}
+
 /// The catalog holding DuckDB's built-in functions and types carries an
 /// internal name in our fork, so `system` names nothing but Pivot's virtual
 /// schema and no query reaches the built-in catalog by naming it.

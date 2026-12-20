@@ -46,6 +46,13 @@ public:
 	duckdb::PhysicalOperator &PlanUpdate(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &,
 	                                     duckdb::LogicalUpdate &, duckdb::PhysicalOperator &) override;
 
+	// Pivot tables have no indexes, so the statement is refused. DuckDB's own binding must not run:
+	// it takes the scan under the index for one of its native table scans and writes a flag into
+	// the scan's bind data, which for a Pivot scan lands inside the reference to the bound table.
+	duckdb::unique_ptr<duckdb::LogicalOperator> BindCreateIndex(duckdb::Binder &binder, duckdb::CreateStatement &stmt,
+	                                                            duckdb::TableCatalogEntry &table,
+	                                                            duckdb::unique_ptr<duckdb::LogicalOperator> plan) override;
+
 	duckdb::DatabaseSize GetDatabaseSize(duckdb::ClientContext &context) override;
 	bool InMemory() override;
 	std::string GetDBPath() override;

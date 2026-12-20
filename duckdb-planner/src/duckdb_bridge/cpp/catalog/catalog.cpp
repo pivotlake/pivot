@@ -3,6 +3,8 @@
 #include "duckdb-planner/src/duckdb_bridge/cpp/storage_info.h"
 
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -86,6 +88,11 @@ PhysicalOperator &PivotCatalog::PlanCreateTableAs(ClientContext &, PhysicalPlanG
 PhysicalOperator &PivotCatalog::PlanInsert(ClientContext &, PhysicalPlanGenerator &, LogicalInsert &, optional_ptr<PhysicalOperator>) { RUST_NOT_IMPLEMENTED; }
 PhysicalOperator &PivotCatalog::PlanDelete(ClientContext &, PhysicalPlanGenerator &, LogicalDelete &, PhysicalOperator &) { RUST_NOT_IMPLEMENTED; }
 PhysicalOperator &PivotCatalog::PlanUpdate(ClientContext &, PhysicalPlanGenerator &, LogicalUpdate &, PhysicalOperator &) { RUST_NOT_IMPLEMENTED; }
+
+unique_ptr<LogicalOperator> PivotCatalog::BindCreateIndex(Binder &, CreateStatement &, TableCatalogEntry &,
+                                                          unique_ptr<LogicalOperator>) {
+	throw NotImplementedException("CREATE INDEX is not supported: Pivot tables have no indexes");
+}
 
 DatabaseSize PivotCatalog::GetDatabaseSize(ClientContext &context) { return DatabaseSize(); }
 bool PivotCatalog::InMemory() { return true; }
