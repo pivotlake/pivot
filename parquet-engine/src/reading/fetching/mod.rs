@@ -24,11 +24,12 @@
 //!   CPU work, bounded by the worker's read-ahead budgets of bytes.
 
 /// Builds what one worker's fetcher reads deleted positions with: the files
-/// of a table scan whose positions are still to be read, and the worker's
-/// end of the queue a read of positions that has come back is handed on
-/// through.
+/// of a table scan whose positions are still to be read, where the reads
+/// that have come back wait, and the worker's end of the queue such a read
+/// is handed on through.
 pub struct DeletedPositionsReadsFactory {
     pub(crate) files: FilesAwaitingDeletes,
+    pub(crate) waiting_positions: Arc<FetchedPositionsQueues>,
     pub(crate) fetched_channel: dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
 }
 
@@ -94,6 +95,7 @@ where
             uncached_row_groups_receiver,
             self.deleted_positions.map(|reads| DeletedPositionsReads {
                 files: reads.files,
+                waiting_positions: reads.waiting_positions,
                 fetched_sender: reads.fetched_channel.build_sender(),
                 numa_node_idx: dispatch::worker::current_node(),
             }),
@@ -105,10 +107,12 @@ mod fetcher;
 
 mod table_source;
 use crate::reading::deleted_positions::FetchedPositions;
+pub(crate) use crate::reading::fetching::fetcher::FetchedPositionsQueues;
 use crate::reading::fetching::fetcher::{DeletedPositionsReads, RowGroupFetcher};
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
+use std::sync::Arc;
 pub(crate) use table_source::plain_scan_order;
 pub use table_source::{
     FileAwaitingDeletes, FilesAwaitingDeletes, NextRead, RowGroupInjectorFactory,

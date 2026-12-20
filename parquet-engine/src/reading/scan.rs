@@ -22,7 +22,8 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, awaits_deleted_positions, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    DeletedPositionsReadsFactory, FilesAwaitingDeletes, RowGroupReadsFactory, create_scan_source,
+    DeletedPositionsReadsFactory, FetchedPositionsQueues, FilesAwaitingDeletes,
+    RowGroupReadsFactory, create_scan_source,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -380,6 +381,9 @@ fn fetch_row_groups(
     };
     let (mut fetched_positions, mut gatherers) =
         (fetched_positions.into_iter(), gatherers.into_iter());
+    let waiting_positions = Arc::new(FetchedPositionsQueues::new(
+        dispatcher.topology().node_count,
+    ));
     let siblings = Arc::new(AtomicUsize::new(n));
     let shared_projection = Arc::new(projection);
     let read_medium = table.get_read_medium();
@@ -396,6 +400,7 @@ fn fetch_row_groups(
                     uncached_row_groups_channel,
                     fetched_channel.map(|fetched_channel| DeletedPositionsReadsFactory {
                         files: files_awaiting_deletes.clone(),
+                        waiting_positions: waiting_positions.clone(),
                         fetched_channel,
                     }),
                 ),
