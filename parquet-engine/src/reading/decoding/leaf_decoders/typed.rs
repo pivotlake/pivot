@@ -203,7 +203,7 @@ enum DictStorage<DC, DS> {
 
 impl<DC: DictFromBytes, DS: DictFromVecBytes> DictStorage<DC, DS> {
     fn build(mut data: Vec<Bytes>, size: usize, allocator: &mut SlabAllocator) -> Self {
-        if data.len() == 1 {
+        if data.len() == 1 && size <= DC::MAX_ENTRIES {
             let bytes = data.pop().expect("data holds one buffer");
             Self::Contiguous(DC::new_from_bytes(bytes, size, allocator))
         } else {
