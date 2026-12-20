@@ -8,6 +8,11 @@
 //! follows the row group as one stream while idle peers take the ranges it
 //! has not reached.
 //!
+//! A read can come with a limit on how far it may be decoded yet (see
+//! [`DecodeLimit`](crate::types::metadata::DecodeLimit)). The cutter then
+//! keeps a ready range until the limit allows its rows, and looks again
+//! when more rows have been allowed.
+//!
 //! The cutter builds each column's dictionary as its page arrives, once for
 //! the row group; every range carries it for its decoder to read through.
 //! A dictionary that excludes a pushed-down equality constant prunes the
@@ -78,6 +83,12 @@ pub struct RangeCutter {
     /// Reads still waiting for pages, keyed by request ID. One input
     /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
+    /// The open reads with rows their decode limit does not allow yet.
+    reads_waiting_to_be_allowed: Vec<usize>,
+    /// The count of [`WaitingWork`](dispatch::waker::WaitingWork) resumptions
+    /// when those reads were last looked at. They are looked at again only
+    /// once it has moved.
+    resumptions_seen: usize,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 }
 
@@ -93,6 +104,8 @@ impl RangeCutter {
             allocator,
             custom_stat_sender,
             open: HashMap::default(),
+            reads_waiting_to_be_allowed: Vec::new(),
+            resumptions_seen: 0,
             outstanding_row_groups,
         }
     }
@@ -112,26 +125,38 @@ impl RangeCutter {
         }
     }
 
-    /// Emits the ranges that became ready, closing the row group after its
-    /// last one.
+    /// Emits the ranges that became ready and that the read's decode limit
+    /// allows, closing the row group after its last one. Returns how many it
+    /// emitted.
     fn emit_ready_ranges(
         &mut self,
         request_id: usize,
         sender: &mut dyn Sender<DecodeRange>,
-    ) -> dispatch::UnaryResult<()> {
+    ) -> dispatch::UnaryResult<usize> {
         let open = self
             .open
             .get_mut(&request_id)
             .expect("ranges are emitted for an open row group");
+        open.pages.add_ranges_now_allowed();
         let ready = open.pages.ready_ranges();
-        for index in open.emitted..ready {
-            sender.send(open.pages.cut_range(index))?;
+        let first_emitted = open.emitted;
+        while open.emitted < ready {
+            sender.send(open.pages.cut_range(open.emitted))?;
+            open.emitted += 1;
         }
-        open.emitted = ready;
-        if open.emitted == open.pages.range_count() {
+        let emitted = open.emitted - first_emitted;
+        let is_waiting = open.pages.has_rows_not_yet_allowed();
+        let was_waiting = self.reads_waiting_to_be_allowed.contains(&request_id);
+        if is_waiting && !was_waiting {
+            self.reads_waiting_to_be_allowed.push(request_id);
+        } else if !is_waiting && was_waiting {
+            self.reads_waiting_to_be_allowed
+                .retain(|&waiting| waiting != request_id);
+        }
+        if !is_waiting && open.emitted == open.pages.range_count() {
             self.close(request_id);
         }
-        Ok(())
+        Ok(emitted)
     }
 }
 
@@ -216,7 +241,38 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                 );
             }
         }
-        self.emit_ready_ranges(request_id, output)
+        self.emit_ready_ranges(request_id, output)?;
+        Ok(())
+    }
+
+    /// More rows have been allowed since the cutter last looked. They are
+    /// in the reads waiting here, or in pages on their way here: a read is
+    /// sent on from the fetcher when its first rows are allowed.
+    fn can_resume_waiting_work(&self) -> bool {
+        dispatch::waker::WaitingWork::count_resumptions() != self.resumptions_seen
+    }
+
+    /// Emit the ranges whose rows have been allowed since they were last
+    /// looked at.
+    fn run(
+        &mut self,
+        output: &mut dyn Sender<DecodeRange>,
+        _io: &mut dispatch::OperatorIO,
+    ) -> dispatch::UnaryResult<dispatch::WorkStatus> {
+        let resumptions = dispatch::waker::WaitingWork::count_resumptions();
+        if resumptions == self.resumptions_seen {
+            return Ok(dispatch::WorkStatus::Pending);
+        }
+        self.resumptions_seen = resumptions;
+        let mut emitted = 0;
+        for request_id in self.reads_waiting_to_be_allowed.clone() {
+            emitted += self.emit_ready_ranges(request_id, output)?;
+        }
+        Ok(if emitted > 0 {
+            dispatch::WorkStatus::Ran
+        } else {
+            dispatch::WorkStatus::Pending
+        })
     }
 
     fn finish(&mut self, _output: &mut dyn Sender<DecodeRange>) -> dispatch::UnaryResult<bool> {

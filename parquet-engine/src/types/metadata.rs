@@ -401,6 +401,22 @@ struct ReadRequest {
     closed: AtomicBool,
 }
 
+/// How far a read's rows may be decoded yet, decided by whoever takes the
+/// rows. The rows past it wait as the pages they were read as, which take
+/// far less memory than the decoded rows.
+///
+/// Whoever moves a limit on records it with
+/// [`WaitingWork::note_may_resume`](dispatch::waker::WaitingWork::note_may_resume)
+/// and wakes the workers: the stages that have the read's pages look at the
+/// limit again only then.
+pub(crate) trait DecodeLimit: Send + Sync {
+    /// Where the rows that may be decoded now, together, from `first_row` of
+    /// the read's row group on, end: a row after `first_row`, which may lie
+    /// past the read's last row. `None` while `first_row` has to wait. A
+    /// row that may be decoded stays so.
+    fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32>;
+}
+
 /// Row-group metadata augmented with per-query filtering state.
 ///
 /// Wraps a shared [`RowGroupMetadata`] and the [`RowSelection`] describing
@@ -420,6 +436,9 @@ pub struct QueryRowGroupMetadata {
     /// Ordinary scans have no release order and ignore this field.
     pub(crate) request_number: usize,
     request: Arc<ReadRequest>,
+    /// How far this read's rows may be decoded yet. `None` for a read whose
+    /// rows are decoded as its pages arrive.
+    decode_limit: Option<Arc<dyn DecodeLimit>>,
 }
 
 impl QueryRowGroupMetadata {
@@ -438,6 +457,48 @@ impl QueryRowGroupMetadata {
             row_group_index: index,
             request_number: 0,
             request: Arc::default(),
+            decode_limit: None,
+        }
+    }
+
+    /// Have `limit` decide how far this read's rows may be decoded.
+    pub(crate) fn limit_decoding(&mut self, limit: Arc<dyn DecodeLimit>) {
+        self.decode_limit = Some(limit);
+    }
+
+    /// Whether something limits how far this read's rows may be decoded.
+    pub(crate) fn has_decode_limit(&self) -> bool {
+        self.decode_limit.is_some()
+    }
+
+    /// Whether this read selects a small part of its row group's rows. A
+    /// consumer that takes a row group's rows in order is through with such
+    /// a read soon after it starts on it, while a read over most of the row
+    /// group lasts as long as the row group does.
+    pub(crate) fn selects_few_of_its_rows(&self) -> bool {
+        match &self.selection {
+            RowSelection::Range(rows) => (rows.len() as i64) * 8 < self.num_rows(),
+            RowSelection::All | RowSelection::Indices(_) => false,
+        }
+    }
+
+    /// Whether the first rows this read selects may be decoded now.
+    pub(crate) fn allows_decoding_its_first_rows(&self) -> bool {
+        let first_row = match &self.selection {
+            RowSelection::Range(rows) => rows.start,
+            RowSelection::All | RowSelection::Indices(_) => 0,
+        };
+        self.find_end_of_rows_to_decode_from(first_row).is_some()
+    }
+
+    /// Where the rows of this read that may be decoded now, together, from
+    /// `first_row` on, end (see
+    /// [`DecodeLimit::find_end_of_rows_to_decode_from`]). A read without a
+    /// limit may be decoded to its end.
+    pub(crate) fn find_end_of_rows_to_decode_from(&self, first_row: u32) -> Option<u32> {
+        match &self.decode_limit {
+            Some(limit) => limit.find_end_of_rows_to_decode_from(first_row),
+            None => Some(u32::MAX),
         }
     }
 
