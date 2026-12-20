@@ -9,9 +9,10 @@
 //! - A [`FetchedPositionsDecoder`] decodes a blob into the file's positions.
 //!   A Parquet file of positions it cuts into its row groups, which it sends
 //!   on.
-//! - Those row groups go through the stages that decode any Parquet row
-//!   group, and a [`parquet_files::DeletedPositionsCollector`] takes the
-//!   positions out of each decoded batch.
+//! - Those row groups go through the stages that cut any Parquet row group
+//!   into the ranges it is decoded by, and a
+//!   [`parquet_files::PositionsRangeDecoder`] decodes each range and takes
+//!   the positions out of each batch it decodes.
 //!
 //! The positions of one data file are gathered in one
 //! [`GatheredPositions`], by whichever workers decode its objects. The worker
@@ -33,7 +34,7 @@
 mod parquet_files;
 
 pub(crate) use parquet_files::{
-    DecodingRowGroups, DeletedPositionsCollectorFactory, count_positions_file_columns,
+    DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
 };
 
 use crate::reading::fetching::{FileAwaitingDeletes, FilesAwaitingDeletes};

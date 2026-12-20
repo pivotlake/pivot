@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::deleted_positions::{
-    DecodingRowGroups, DeletedPositionsCollectorFactory, FetchedPositions,
-    FetchedPositionsDecoderFactory, PositionsFileDecoding, count_positions_file_columns,
+    DecodingRowGroups, FetchedPositions, FetchedPositionsDecoderFactory, PositionsFileDecoding,
+    PositionsRangeDecoderFactory, count_positions_file_columns,
 };
 use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, awaits_deleted_positions, empty_projection_scan,
@@ -111,15 +111,45 @@ where
 {
     let n = indexed.dispatcher().worker_count();
     let topology = indexed.dispatcher().topology();
-    // Two allocators per worker: one for the dictionaries its range cutter
-    // builds, which live as long as their row group, and one for the batches
-    // its decoder emits, which usually die before the next one is built. Kept
-    // apart, a dictionary never pins the buffer the batches cycle through, so
-    // the decoder keeps rewriting the same cache-resident bytes.
-    let dictionary_allocators: Vec<Arc<WorkerAllocator>> =
-        (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    let batch_allocators: Vec<Arc<WorkerAllocator>> =
-        (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
+    let ranges = cut_indexed_row_groups(indexed, projection, eq_predicates, outstanding_row_groups);
+    // A worker takes its own row groups' ranges oldest first, so it
+    // follows each row group as one stream; a peer with nothing to do
+    // takes the oldest range waiting on another worker.
+    ranges.chain(
+        stealable_fifo::<DecodeRange>(topology)
+            .into_iter()
+            .collect(),
+        (0..n)
+            .map(|_| DecoderFactory {
+                batch_size,
+                add_row_group_metadata,
+                deleted_rows,
+                allocator: Arc::new(WorkerAllocator::new()),
+            })
+            .collect(),
+    )
+}
+
+/// The decompress → cut stages, appended onto the stage that splits each row
+/// group into its compressed pages: the ranges each row group is decoded by.
+///
+/// A worker's cutter builds its dictionaries, which live as long as their
+/// row group, out of an allocator of its own, apart from the one the stage
+/// decoding the ranges builds its batches out of, which usually die before
+/// the next one is built. Kept apart, a dictionary never pins the buffer the
+/// batches cycle through, so the decoder keeps rewriting the same
+/// cache-resident bytes.
+fn cut_indexed_row_groups<OF>(
+    indexed: OperatorSpec<CompressedPage, OF>,
+    projection: Projection,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    outstanding_row_groups: Arc<AtomicUsize>,
+) -> OperatorSpec<DecodeRange, impl OperatorFactory<DecodeRange> + 'static>
+where
+    OF: OperatorFactory<CompressedPage> + Send + 'static,
+{
+    let n = indexed.dispatcher().worker_count();
+    let topology = indexed.dispatcher().topology();
     indexed
         .chain(
             stealable::<CompressedPage>(topology).into_iter().collect(),
@@ -129,30 +159,12 @@ where
             return_to_worker_mpsc::<DecompressedPage>(n)
                 .into_iter()
                 .collect(),
-            dictionary_allocators
-                .into_iter()
-                .map(|allocator| RangeCutterFactory {
+            (0..n)
+                .map(|_| RangeCutterFactory {
                     projection: projection.clone(),
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
-                    allocator,
-                })
-                .collect(),
-        )
-        // A worker takes its own row groups' ranges oldest first, so it
-        // follows each row group as one stream; a peer with nothing to do
-        // takes the oldest range waiting on another worker.
-        .chain(
-            stealable_fifo::<DecodeRange>(topology)
-                .into_iter()
-                .collect(),
-            batch_allocators
-                .into_iter()
-                .map(|allocator| DecoderFactory {
-                    batch_size,
-                    add_row_group_metadata,
-                    deleted_rows,
-                    allocator,
+                    allocator: Arc::new(WorkerAllocator::new()),
                 })
                 .collect(),
         )
@@ -434,34 +446,34 @@ fn gather_deleted_positions(
             .map(|decoder| Box::new(decoder) as Box<dyn OperatorFactory<RowGroupBuffer>>)
             .collect();
     };
-    // The batches name the row group each was decoded from, which the
-    // collector finds their data file by.
-    let batches = decode_row_groups(
-        decoded,
+    let topology = dispatcher.topology();
+    let indexed = decoded.chain(
+        stealable::<RowGroupBuffer>(topology).into_iter().collect(),
+        (0..n).map(|_| IndexerFactory::new()).collect(),
+    );
+    let ranges = cut_indexed_row_groups(
+        indexed,
         Projection::all(file_column_count),
-        RECORD_BATCH_SIZE,
-        true,
-        DeletedRowDelivery::Dropped,
         Arc::new(Vec::new()),
         // No scan throttles its claims against the row groups of these
         // files, so this count is never consulted.
         Arc::new(AtomicUsize::new(0)),
     );
-    let collected = batches.chain(
-        stealable::<RecordBatch>(dispatcher.topology())
+    let gathered = ranges.chain(
+        stealable_fifo::<DecodeRange>(topology)
             .into_iter()
             .collect(),
         (0..n)
-            .map(|_| DeletedPositionsCollectorFactory {
+            .map(|_| PositionsRangeDecoderFactory {
                 files: files.clone(),
-                file_column_count,
                 decoding: decoding_row_groups.clone(),
+                batch_allocator: Arc::new(WorkerAllocator::new()),
             })
             .collect(),
     );
-    let collectors = collected.factories().into_iter();
-    collectors
-        .map(|collector| Box::new(collector) as Box<dyn OperatorFactory<RowGroupBuffer>>)
+    let gatherers = gathered.factories().into_iter();
+    gatherers
+        .map(|gatherer| Box::new(gatherer) as Box<dyn OperatorFactory<RowGroupBuffer>>)
         .collect()
 }
 
