@@ -20,7 +20,7 @@ use dispatch::memory::SlabAllocator;
 use dispatch::{DefaultUnaryFactory, RECORD_BATCH_SIZE, Sender, Unary, UnaryResult, WorkStatus};
 
 use super::error::WriteResult;
-use super::leaves::{self, Leaf};
+use super::leaves::{self, Leaf, RepetitionLevels};
 use super::shredding;
 use super::types::{ColumnChunkJob, LeafChunkJob};
 
@@ -120,6 +120,7 @@ struct HeldColumn {
 struct LeafAccumulator {
     path: Vec<String>,
     value_chunks: Vec<ArrayRef>,
+    repetition: Option<RepetitionLevels>,
     def_levels: Option<Vec<i16>>,
     max_def_level: i16,
 }
@@ -198,6 +199,7 @@ impl HeldColumn {
                 leaf_index: job.first_leaf_index + leaf_offset,
                 path: leaf.path,
                 value_chunks: leaf.value_chunks,
+                repetition: leaf.repetition,
                 def_levels: leaf.def_levels,
                 max_def_level: leaf.max_def_level,
                 target_node: job.target_node,
@@ -210,6 +212,7 @@ impl LeafAccumulator {
         Self {
             path: piece.path,
             value_chunks: vec![piece.values],
+            repetition: piece.repetition,
             def_levels: piece.def_levels.map(|levels| levels.to_vec()),
             max_def_level: piece.max_def_level,
         }
@@ -219,6 +222,11 @@ impl LeafAccumulator {
         debug_assert_eq!(piece.path, self.path);
         debug_assert_eq!(piece.max_def_level, self.max_def_level);
         self.value_chunks.push(piece.values);
+        if let Some(repetition) = &mut self.repetition {
+            let more = piece.repetition.expect("a list repeats in every batch");
+            debug_assert_eq!(repetition.max, more.max);
+            repetition.levels.extend(more.levels);
+        }
         if let Some(levels) = &mut self.def_levels {
             let more = piece
                 .def_levels
@@ -251,6 +259,7 @@ mod tests {
         ColumnChunkJob {
             context: Arc::new(RowGroupContext {
                 row_group_id: 0,
+                row_count: batches.iter().map(|array| array.len()).sum(),
                 assembly_worker: 0,
                 schema: Arc::new(Schema::new(vec![field])),
                 leaf_count,

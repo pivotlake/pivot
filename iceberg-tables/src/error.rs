@@ -59,6 +59,8 @@ pub enum Error {
     },
     #[error("SORTED BY column `{column}` is not a declared column of the table")]
     UnknownSortColumn { column: String },
+    #[error("LIST column `{column}` cannot be a sort key")]
+    ListSortColumn { column: String },
     #[error("PARTITIONED BY term `{term}` cannot partition the table: {message}")]
     InvalidPartitionTerm { term: String, message: String },
     #[error(

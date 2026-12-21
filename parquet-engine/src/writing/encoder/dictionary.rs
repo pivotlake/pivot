@@ -134,13 +134,7 @@ fn dictionary_page(
     codec: CompressionCodec,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<EncodedPage> {
-    pages::assemble_page(
-        0,
-        raw,
-        PageKind::Dictionary { num_values },
-        codec,
-        allocator,
-    )
+    pages::assemble_page(raw, PageKind::Dictionary { num_values }, codec, allocator)
 }
 
 /// Encode the index data page: the leaf's definition levels, then a one-byte
@@ -158,13 +152,12 @@ fn index_page(
     encoded.push(bit_width);
     encoded.extend_from_slice(&rle::encode_indices(indices, bit_width));
 
-    let num_rows = leaf.rows();
-    let raw = pages::data_page_body(leaf.def_levels.as_deref(), leaf.max_def_level, encoded);
+    let num_values = leaf.entries();
+    let raw = pages::data_page_body(leaf, 0..num_values, encoded);
     pages::assemble_page(
-        num_rows as i64,
         raw,
         PageKind::Data {
-            num_values: num_rows,
+            num_values,
             encoding: Encoding::RLE_DICTIONARY,
         },
         codec,

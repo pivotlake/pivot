@@ -275,6 +275,9 @@ fn assert_round_trips(cases: Vec<Case>) {
         assert_column_matches(case, pivot.column(column), "pivot's reader");
         assert_column_matches(case, arrow.column(column), "arrow-rs's reader");
         let took = encodings(bytes.clone(), column);
+        if matches!(case.values.data_type(), DataType::List(_)) {
+            assert!(took.iter().any(|encoding| encoding == "RLE"), "{took:?}");
+        }
         assert!(
             took.contains(&case.encoding.to_string()),
             "{} took {took:?}, not {}",
@@ -302,6 +305,69 @@ fn in_lists(values: ArrayRef) -> ArrayRef {
         values,
         Some(NullBuffer::from_iter((0..ROWS).map(|row| row % 4 != 0))),
     ))
+}
+
+#[test]
+fn nested_lists_distinguish_null_empty_and_null_elements_at_both_depths() {
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let mut inner =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
+    inner.append_null();
+    inner.append(true);
+    inner.append_value([None]);
+    inner.append_value([Some(12), None, Some(-1)]);
+    inner.append_value([Some(42)]);
+    let inner = inner.finish();
+    let values = ListArray::new(
+        Arc::new(Field::new("item", inner.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([0, 0, 4, 1]),
+        Arc::new(inner),
+        Some(NullBuffer::from(vec![false, true, true, true])),
+    );
+    let case = Case {
+        name: "matrix".into(),
+        values: Arc::new(values),
+        encoding: PLAIN,
+    };
+
+    let bytes = write_cases(&dispatch, std::slice::from_ref(&case));
+    let arrow = read_with_arrow(bytes.clone());
+    let pivot = read_with_pivot(&dispatch, bytes, 1);
+
+    assert_column_matches(&case, arrow.column(0), "Arrow");
+    assert_column_matches(&case, pivot.column(0), "Pivot");
+}
+
+#[test]
+fn sliced_list_skips_child_ranges_hidden_under_a_null_row() {
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Int32, true)),
+        OffsetBuffer::from_lengths([2, 1, 2, 2, 1]),
+        Arc::new(arrow_array::Int32Array::from(vec![
+            0, 0, 7, 8, 9, 10, 11, 0,
+        ])),
+        Some(NullBuffer::from(vec![true, true, false, true, true])),
+    );
+    let case = Case {
+        name: "items".into(),
+        values: Arc::new(list.slice(1, 3)),
+        encoding: PLAIN,
+    };
+
+    let bytes = write_cases(&dispatch, std::slice::from_ref(&case));
+    let arrow = read_with_arrow(bytes.clone());
+    let pivot = read_with_pivot(&dispatch, bytes, 1);
+
+    for batch in [arrow, pivot] {
+        let items = batch.column(0).as_list::<i32>();
+        assert_eq!(items.value_offsets(), [0, 1, 1, 3]);
+        assert!(items.is_null(1));
+        assert_eq!(
+            items.values().as_primitive::<Int32Type>().values(),
+            &[7, 10, 11]
+        );
+    }
 }
 
 #[test]
@@ -345,6 +411,92 @@ fn legacy_lists_decode_repeated_primitives_with_and_without_a_list_group() {
             &[1, 2, 3]
         );
     }
+}
+
+#[test]
+fn lists_with_no_physical_values_survive_both_writers_and_readers() {
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        None,
+        Some(vec![]),
+        Some(vec![None]),
+        Some(vec![None, None]),
+    ]);
+    let case = Case {
+        name: "items".into(),
+        values: Arc::new(lists),
+        encoding: PLAIN,
+    };
+    let batch = RecordBatch::try_from_iter([("items", case.values.clone())]).unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+
+    let reference = writer.into_inner().unwrap();
+    let bytes = write_cases(&dispatch, std::slice::from_ref(&case));
+    let arrow = read_with_arrow(bytes.clone());
+    let pivot = read_with_pivot(&dispatch, bytes, 1);
+    let external = read_with_pivot(&dispatch, reference, 1);
+
+    assert_column_matches(&case, arrow.column(0), "Arrow");
+    assert_column_matches(&case, pivot.column(0), "Pivot");
+    assert_column_matches(&case, external.column(0), "Pivot reading Arrow");
+}
+
+#[test]
+fn one_list_larger_than_a_slab_round_trips() {
+    let dispatch = Dispatch::spin_up(1, 48, None);
+    let count = dispatch::BUFFER_SIZE / size_of::<f64>() + 31;
+    let values = arrow_array::Float64Array::from_iter_values((0..count).map(|i| {
+        let bits = (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        f64::from_bits(0x3ff0000000000000 | (bits >> 12))
+    }));
+    let list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Float64, false)),
+        OffsetBuffer::from_lengths([count, 0]),
+        Arc::new(values),
+        None,
+    );
+    let case = Case {
+        name: "samples".into(),
+        values: Arc::new(list),
+        encoding: PLAIN,
+    };
+
+    let bytes = write_cases(&dispatch, std::slice::from_ref(&case));
+    let arrow = read_with_arrow(bytes.clone());
+    let pivot = read_with_pivot(&dispatch, bytes, 1);
+
+    assert_column_matches(&case, arrow.column(0), "Arrow");
+    assert_column_matches(&case, pivot.column(0), "Pivot");
+}
+
+#[test]
+fn one_list_with_more_views_than_a_slab_round_trips() {
+    let dispatch = Dispatch::spin_up(1, 48, None);
+    let count = dispatch::BUFFER_SIZE / 16 + 31;
+    let values = StringViewArray::from_iter((0..count).map(|i| match i % 3 {
+        0 => Some("a long out-of-line value"),
+        1 => Some("inline"),
+        _ => None,
+    }));
+    let list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Utf8View, true)),
+        OffsetBuffer::from_lengths([count]),
+        Arc::new(values),
+        None,
+    );
+    let case = Case {
+        name: "labels".into(),
+        values: Arc::new(list),
+        encoding: DICTIONARY,
+    };
+
+    let bytes = write_cases(&dispatch, std::slice::from_ref(&case));
+    let arrow = read_with_arrow(bytes.clone());
+    let pivot = read_with_pivot(&dispatch, bytes, 1);
+
+    assert_column_matches(&case, arrow.column(0), "Arrow");
+    assert_column_matches(&case, pivot.column(0), "Pivot");
 }
 
 /// The annotation an annotated leaf is written under, as another engine
@@ -537,6 +689,20 @@ macro_rules! type_tests {
         /// types, and no single-column file exercises that.
         #[test]
         fn every_type_shares_one_file() {
+            assert_round_trips(all_cases());
+        }
+
+        #[test]
+        fn lists_of_each_scalar_type_use_the_same_encodings_as_flat_columns() {
+            let mut cases = all_cases();
+            for case in &mut cases {
+                case.values = in_lists(case.values.clone());
+            }
+
+            assert_round_trips(cases);
+        }
+
+        fn all_cases() -> Vec<Case> {
             let mut cases = Vec::new();
             $(
                 let spec = $spec;
@@ -548,7 +714,7 @@ macro_rules! type_tests {
                     cases.push(spec.case(stringify!($type_name), shape, shape_name));
                 }
             )*
-            assert_round_trips(cases);
+            cases
         }
     };
 }

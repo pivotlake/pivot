@@ -9,9 +9,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_schema::{Field, Schema};
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, UInt32Array};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{RecordBatchOperatorSpec, UnaryError};
+use iceberg::spec::{NestedField, Schema as IcebergSchema, Type as IcebergType};
 use object_storage::{ObjectPath, ObjectStore};
 use parquet_engine::writing::upload::{UploadedFiles, upload_files_spec};
 use parquet_engine::writing::{encode_record_batches_spec, unshred_batches_spec};
@@ -20,45 +22,129 @@ use planner::catalog::Column;
 use crate::Result;
 use crate::types::partitioning::PartitionKeys;
 
-/// The Arrow schema a table's files are written under: its declared columns
-/// in order, each tagged the way the writer and the readers need. A column
-/// `nullability` marks as not nullable is written REQUIRED, so a NULL in it
-/// fails the write rather than landing in a file other readers trust. With
-/// `field_ids`, each field also carries the Parquet field id (in `columns`
-/// order) a format that resolves columns by id assigned it.
-pub fn write_schema(
-    columns: &[Column],
-    nullability: &[bool],
-    field_ids: Option<&[i32]>,
-) -> Arc<Schema> {
+/// The file schema. A managed table without Iceberg metadata has optional
+/// fields. For Iceberg, follow the table's actual ids and required flags all
+/// the way down to the innermost element.
+pub fn write_schema(columns: &[Column], iceberg: Option<&IcebergSchema>) -> Arc<Schema> {
+    fn field(name: &str, data_type: DataType, source: Option<&NestedField>) -> Field {
+        let mut metadata = HashMap::new();
+        let mut nullable = true;
+        let mut data_type = data_type;
+        if let Some(source) = source {
+            nullable = !source.required;
+            metadata.insert(
+                parquet_engine::PARQUET_FIELD_ID_METADATA_KEY.to_string(),
+                source.id.to_string(),
+            );
+            if let (DataType::List(element), IcebergType::List(list)) =
+                (&data_type, source.field_type.as_ref())
+            {
+                data_type = DataType::List(Arc::new(field(
+                    "element",
+                    element.data_type().clone(),
+                    Some(&list.element_field),
+                )));
+            }
+        }
+        Field::new(name, data_type, nullable).with_metadata(metadata)
+    }
+
     let fields = columns
         .iter()
-        .enumerate()
-        .map(|(position, column)| {
-            let field = Field::new(
-                column.name.clone(),
+        .map(|column| {
+            let source = iceberg.map(|schema| {
+                schema
+                    .as_struct()
+                    .field_by_name(&column.name)
+                    .expect("declared column belongs to the Iceberg schema")
+                    .as_ref()
+            });
+            let mut field = field(
+                &column.name,
                 planner::types::physical_arrow_type(&column.col_type),
-                nullability[position],
+                source,
             );
-            // The Arrow extension tag lives on the field, not on the data
-            // type, so a variant built from `physical_arrow_type` alone is
-            // indistinguishable from any other struct. Put the tag back, or
-            // the shredding stage further down this pipeline does not
-            // recognize the column and writes the documents unshredded.
-            let mut metadata = match column.col_type {
-                planner::types::Type::Variant => parquet_engine::variant_extension_metadata(),
-                _ => HashMap::new(),
-            };
-            if let Some(field_ids) = field_ids {
-                metadata.insert(
-                    parquet_engine::PARQUET_FIELD_ID_METADATA_KEY.to_string(),
-                    field_ids[position].to_string(),
-                );
+            // The variant extension tag lives on the field. The shredder needs
+            // it to recognize a variant among other Arrow structs.
+            if column.col_type == planner::types::Type::Variant {
+                field
+                    .metadata_mut()
+                    .extend(parquet_engine::variant_extension_metadata());
             }
-            field.with_metadata(metadata)
+            field
         })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
+}
+
+/// Apply the target schema by position, also stamping the element fields
+/// stored *inside* Arrow list arrays. The checked constructors enforce the
+/// required fields of the target, including its required list elements.
+pub fn write_batch(
+    schema: Arc<Schema>,
+    mut columns: Vec<ArrayRef>,
+) -> Result<RecordBatch, ArrowError> {
+    fn stamp(array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef, ArrowError> {
+        let (Some(list), DataType::List(element)) =
+            (array.as_any().downcast_ref::<ListArray>(), data_type)
+        else {
+            return Ok(array.clone());
+        };
+        let (offsets, values) = visible_children(list)?;
+        let values = stamp(&values, element.data_type())?;
+        Ok(Arc::new(ListArray::try_new(
+            element.clone(),
+            offsets,
+            values,
+            list.nulls().cloned(),
+        )?))
+    }
+
+    for (column, field) in columns.iter_mut().zip(schema.fields()) {
+        if matches!(field.data_type(), DataType::List(_)) {
+            *column = stamp(column, field.data_type())?;
+        }
+    }
+    RecordBatch::try_new(schema, columns)
+}
+
+/// Child values outside a slice or under null lists are not part of the
+/// insert. In particular, a null there cannot violate a required element.
+fn visible_children(list: &ListArray) -> Result<(OffsetBuffer<i32>, ArrayRef), ArrowError> {
+    let offsets = list.offsets();
+    if list.null_count() > 0
+        && (0..list.len()).any(|i| list.is_null(i) && list.value_length(i) != 0)
+    {
+        let lengths = (0..list.len()).map(|i| {
+            if list.is_valid(i) {
+                list.value_length(i) as usize
+            } else {
+                0
+            }
+        });
+        let indices = UInt32Array::from_iter_values(
+            (0..list.len())
+                .filter(|&i| list.is_valid(i))
+                .flat_map(|i| offsets[i] as u32..offsets[i + 1] as u32),
+        );
+        let values = arrow_select::take::take(list.values(), &indices, None)?;
+        return Ok((OffsetBuffer::from_lengths(lengths), values));
+    }
+    let start = offsets[0];
+    let end = offsets[list.len()];
+    let values = list.values().slice(start as usize, (end - start) as usize);
+    let offsets = if start == 0 {
+        offsets.clone()
+    } else {
+        OffsetBuffer::new(
+            offsets
+                .iter()
+                .map(|offset| offset - start)
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    Ok((offsets, values))
 }
 
 /// Where an INSERT's files go and what shape they take: everything the sink
@@ -73,11 +159,8 @@ pub struct InsertTarget {
     /// The directory of the store the files are written into.
     pub directory: ObjectPath,
     pub columns: Vec<Column>,
-    /// Per column, in `columns` order, whether a NULL may be written.
-    pub nullability: Vec<bool>,
-    /// The field id each column is written under, in `columns` order, for a
-    /// table format that resolves columns by id.
-    pub field_ids: Option<Vec<i32>>,
+    /// Arrow fields including ids and nullability at every depth.
+    pub schema: Arc<Schema>,
     /// How the files are cut by the table's partition spec, and what each
     /// file's partition values are.
     pub partition_keys: PartitionKeys,
@@ -106,10 +189,8 @@ impl InsertTarget {
         // planner has already bound and cast each expression to its target column
         // by position, so stamp the table's declared schema onto the batches, and
         // append the derived partition keys after it.
-        let written_schema =
-            write_schema(&self.columns, &self.nullability, self.field_ids.as_deref());
         let batch_schema = Arc::new(Schema::new(
-            written_schema
+            self.schema
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
@@ -135,7 +216,7 @@ impl InsertTarget {
                     );
                     // The checked constructor refuses a NULL under a REQUIRED
                     // column, which fails the INSERT rather than storing it.
-                    Ok(RecordBatch::try_new(batch_schema.clone(), columns)?)
+                    Ok(write_batch(batch_schema.clone(), columns)?)
                 }
             }
         });

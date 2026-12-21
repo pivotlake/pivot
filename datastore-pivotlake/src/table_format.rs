@@ -370,6 +370,11 @@ pub(crate) trait Table: Send + Sync {
     /// version holds, with nothing read; `None` when that metadata does not
     /// count them.
     fn count_files(&self) -> Option<u64>;
+    /// The declared file schema for formats with field ids. Formats that
+    /// match by name can keep the input schema during compaction.
+    fn file_schema(&self) -> Option<Arc<arrow_schema::Schema>> {
+        None
+    }
     /// The field id each column (in `columns` order) is written under in new
     /// Parquet files, for a format that resolves columns by id; `None` for one
     /// that resolves them by name.

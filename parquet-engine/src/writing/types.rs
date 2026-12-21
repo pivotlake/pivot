@@ -13,7 +13,7 @@ use crate::thrift::footer::Statistics;
 use crate::thrift::general::Encoding;
 use arrow_array::ArrayRef;
 use arrow_schema::SchemaRef;
-use dispatch::memory::{FileBytes, Slab};
+use dispatch::memory::FileBytes;
 use dispatch::{
     Identifier, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, NodeIdOutput, OrderBy,
     WorkerIdOutput,
@@ -60,6 +60,7 @@ pub struct AssembledFile {
 /// group.
 pub(crate) struct RowGroupContext {
     pub(crate) row_group_id: RowGroupId,
+    pub(crate) row_count: usize,
     pub(crate) assembly_worker: usize,
     pub(crate) schema: SchemaRef,
     /// Primitive leaves across every column of `schema`: the number of encoded
@@ -220,8 +221,8 @@ pub(crate) struct LeafChunkJob {
     /// The present rows' values in row order, one chunk per shredder step. The
     /// encoder concatenates them before encoding the leaf.
     pub(crate) value_chunks: Vec<ArrayRef>,
-    /// One level per row of the row group; `None` when nothing on the path is
-    /// nullable.
+    pub(crate) repetition: Option<super::leaves::RepetitionLevels>,
+    /// One level per entry when the path has optional or repeated fields.
     pub(crate) def_levels: Option<Vec<i16>>,
     pub(crate) max_def_level: i16,
     pub(crate) target_node: usize,
@@ -235,10 +236,10 @@ impl NodeIdOutput for LeafChunkJob {
 
 /// One encoded Parquet page, including its Thrift header and compressed body.
 pub(crate) struct EncodedPage {
-    pub(crate) num_rows: i64,
+    pub(crate) num_values: i64,
     pub(crate) uncompressed_size: usize,
     pub(crate) header_len: usize,
-    pub(crate) bytes: Slab,
+    pub(crate) bytes: FileBytes,
 }
 
 /// Encoded pages and footer data for one primitive Parquet leaf.
@@ -248,6 +249,7 @@ pub(crate) struct EncodedLeaf {
     pub(crate) statistics: Statistics,
     pub(crate) dictionary_page: Option<EncodedPage>,
     pub(crate) data_page_encoding: Encoding,
+    pub(crate) repeated: bool,
     pub(crate) data_pages: Vec<EncodedPage>,
     /// The codec this leaf's pages were compressed with, which the footer
     /// records per column chunk.

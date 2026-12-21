@@ -463,6 +463,13 @@ impl Table for IcebergTable {
         Some(self.table.field_ids())
     }
 
+    fn file_schema(&self) -> Option<Arc<arrow_schema::Schema>> {
+        Some(iceberg_tables::io::sink::write_schema(
+            self.table.columns(),
+            Some(self.table.metadata().current_schema()),
+        ))
+    }
+
     /// The row groups the table metadata cache holds for each file, shared
     /// with it and with no row deleted; a footer is read only when the
     /// cache does not hold it, and is then kept there.

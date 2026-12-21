@@ -38,6 +38,10 @@ Unqualified names use the default datastore and schema.
 Each column has a name and a [data type](/docs/reference/data-types/).
 `IF NOT EXISTS` leaves an existing table in place.
 
+Iceberg tables accept [list columns](/docs/reference/data-types/#lists)
+such as `samples DOUBLE[]` and `tags VARCHAR[]`. Choose scalar columns for
+sort and partition keys.
+
 ## Partitioning
 
 `PARTITIONED BY` keeps the rows of each partition in files of their own. A

@@ -2,7 +2,7 @@
 //! lowering into an ingest dataflow.
 
 use crate::catalog::{BoundTable, Error as CatalogError};
-use crate::expression::json_to_canonical_variant;
+use crate::expression::{json_to_canonical_variant, json_to_list};
 use crate::operator::copy_arrow::ArrowFrameDecoder;
 use crate::operator::copy_text::{TextFormat, TextFrameDecoder};
 use crate::types::{Type, physical_arrow_type, type_from_physical};
@@ -279,17 +279,21 @@ fn is_text_type(data_type: &DataType) -> bool {
 
 /// Cast one incoming column to its table field's physical type, with a loud
 /// error naming the column when a value does not convert. Text into a
-/// VARIANT column parses each value as a JSON document, as a cast does, and
-/// text into any other non-text column ignores surrounding whitespace.
+/// VARIANT or LIST column parses each value as JSON. Text into any other
+/// non-text column ignores surrounding whitespace.
 fn cast_to_field(array: &ArrayRef, field: &Field) -> Result<ArrayRef, String> {
     if field.data_type() == array.data_type() {
         return Ok(array.clone());
     }
-    let into_variant = type_from_physical(field.data_type()) == Some(Type::Variant)
-        && is_text_type(array.data_type());
-    if into_variant {
-        return json_to_canonical_variant(array)
-            .map_err(|e| format!("column \"{}\": {e}", field.name()));
+    if is_text_type(array.data_type()) {
+        if matches!(field.data_type(), DataType::List(_)) {
+            return json_to_list(array, field.data_type())
+                .map_err(|e| format!("column \"{}\": {e}", field.name()));
+        }
+        if type_from_physical(field.data_type()) == Some(Type::Variant) {
+            return json_to_canonical_variant(array)
+                .map_err(|e| format!("column \"{}\": {e}", field.name()));
+        }
     }
     let options = arrow::compute::CastOptions {
         safe: false,

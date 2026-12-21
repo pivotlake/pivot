@@ -200,11 +200,7 @@ fn a_delete_reports_how_many_rows_it_removed() {
     assert_eq!(count, vec![vec![Some("1".to_string())]]);
 }
 
-/// A COPY writes through the path an INSERT does: its rows land in a file
-/// per day, the table shows the term it was created by, and a filter on the
-/// timestamp returns the rows of the days it keeps.
-#[test]
-fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
+fn iceberg_server() -> (TempDir, u16) {
     let location = TempDir::new().unwrap();
     let config = format!(
         "datastores:
@@ -218,6 +214,15 @@ fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
         location.path().display()
     );
     let port = start_server_from_config(&config);
+    (location, port)
+}
+
+/// A COPY writes through the path an INSERT does: its rows land in a file
+/// per day, the table shows the term it was created by, and a filter on the
+/// timestamp returns the rows of the days it keeps.
+#[test]
+fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
+    let (_location, port) = iceberg_server();
 
     let (copied, partition_key, partitions, march) = block_on(async {
         let client = connect_client(port).await;
@@ -270,5 +275,121 @@ fn a_copy_into_a_table_partitioned_by_day_lands_a_file_per_day() {
     assert_eq!(
         march,
         vec![vec![Some("2".to_string())], vec![Some("3".to_string())]]
+    );
+}
+
+async fn copy_lists(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    data: impl Into<bytes::Bytes>,
+) -> Result<u64, tokio_postgres::Error> {
+    use futures::SinkExt;
+    let mut sink = Box::pin(client.copy_in(sql).await?);
+    sink.send(data.into()).await?;
+    sink.as_mut().finish().await
+}
+
+#[tokio::test]
+async fn copy_text_list_columns_accept_one_json_array_per_field() {
+    let (_location, port) = iceberg_server();
+    let client = connect_client(port).await;
+    client
+        .simple_query("CREATE TABLE events (n BIGINT, tags VARCHAR[], matrix INTEGER[][])")
+        .await
+        .unwrap();
+    let input = concat!(
+        "1\t\\N\t[]\n",
+        "2\t[]\t\\N\n",
+        "3\t[\"a,b\",null,\"雪\"]\t[[1,null],[],null,[9]]\n",
+    );
+
+    let copied = copy_lists(&client, "COPY events FROM STDIN", input)
+        .await
+        .unwrap();
+    let rows = select_rows(&client, "SELECT tags, matrix FROM events ORDER BY n").await;
+
+    assert_eq!(copied, 3);
+    assert_eq!(
+        rows,
+        vec![
+            vec![None, Some("[]".into())],
+            vec![Some("[]".into()), None],
+            vec![
+                Some(r#"["a,b",null,"雪"]"#.into()),
+                Some("[[1,null],[],null,[9]]".into())
+            ],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn copy_text_invalid_list_rolls_back() {
+    let (_location, port) = iceberg_server();
+    let client = connect_client(port).await;
+    client
+        .simple_query("CREATE TABLE events (tags VARCHAR[])")
+        .await
+        .unwrap();
+
+    for input in [
+        "[\"ok\"]\n[\"one\"][\"two\"]\n",
+        "[]\n[\n",
+        "\"single\"\n",
+        "\n",
+    ] {
+        let error = copy_lists(&client, "COPY events FROM STDIN", input)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .contains("column \"tags\""),
+            "{error:?}"
+        );
+    }
+    let rows = select_rows(&client, "SELECT count(*) FROM events").await;
+    assert_eq!(rows, vec![vec![Some("0".into())]]);
+}
+
+#[tokio::test]
+async fn copy_arrow_list_elements_are_cast_to_the_target_type() {
+    use arrow_array::{ArrayRef, ListArray, RecordBatch, types::Int32Type};
+    let (_location, port) = iceberg_server();
+    let client = connect_client(port).await;
+    client
+        .simple_query("CREATE TABLE events (samples BIGINT[])")
+        .await
+        .unwrap();
+    let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(12), None, Some(-3)]),
+        None,
+        Some(vec![]),
+    ]);
+    let batch =
+        RecordBatch::try_from_iter([("client_name", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        arrow::ipc::writer::StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+
+    let copied = copy_lists(&client, "COPY events FROM STDIN WITH (FORMAT arrow)", bytes)
+        .await
+        .unwrap();
+    let mut rows = select_rows(&client, "SELECT samples FROM events").await;
+
+    assert_eq!(copied, 3);
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            vec![None],
+            vec![Some("[12,null,-3]".into())],
+            vec![Some("[]".into())]
+        ]
     );
 }

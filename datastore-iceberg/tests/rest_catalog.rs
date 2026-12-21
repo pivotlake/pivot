@@ -6531,20 +6531,50 @@ fn reads_lists_written_by_iceberg() {
 }
 
 #[test]
-fn inserts_into_tables_with_list_columns_are_refused() {
+fn writes_lists_for_icebergs_reader_and_enforces_required_elements() {
+    use arrow_array::Array;
+
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("list_writes", "orders", list_schema());
     let (catalog, mut planner) = harness.pivot();
-    let error = harness.plan_error(
-        &catalog,
-        &mut planner,
-        "INSERT INTO list_writes.orders (id) VALUES (1)",
-    );
+    let error = harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO list_writes.orders VALUES (4, [1, NULL])",
+        )
+        .unwrap_err();
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO list_writes.orders VALUES (2, [12, 13]), (3, []), (4, NULL)",
+        )
+        .unwrap();
+    let loaded = harness.load(&namespace, "orders");
+    let reference: Vec<RecordBatch> = harness.block_on(async {
+        loaded
+            .scan()
+            .with_filter(Reference::new("id").equal_to(Datum::long(2)))
+            .select(["items"])
+            .build()
+            .unwrap()
+            .to_arrow()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    });
 
     harness.drop_table(&namespace, "orders");
     harness.drop_namespace(&namespace);
-    assert!(
-        error.contains("cannot write") && error.contains("items"),
-        "{error}"
+    assert!(error.to_lowercase().contains("null"), "{error}");
+    assert_eq!(total_rows(&reference), 1);
+    let items = reference[0].column(0).as_list::<i32>();
+    assert_eq!(
+        items.value(0).as_primitive::<Int64Type>().values(),
+        &[12, 13]
     );
+    assert_eq!(items.null_count(), 0);
 }

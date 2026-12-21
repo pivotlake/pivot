@@ -36,6 +36,8 @@ const REPETITION_REQUIRED: i32 = 0;
 /// Parquet repetition type for an optional (nullable) field — a field whose rows
 /// carry definition levels.
 const REPETITION_OPTIONAL: i32 = 1;
+/// The repeated group between a LIST and its element.
+const REPETITION_REPEATED: i32 = 2;
 /// Parquet format version written into the footer.
 const PARQUET_VERSION: i32 = 1;
 
@@ -108,7 +110,7 @@ impl Unary<EncodedLeafChunk, AssembledFile> for FileAssembler {
             items: chunks,
             ..
         } = self.chunks_by_row_group.remove(&row_group_id).unwrap();
-        let group = AssembledRowGroup::new(row_group_id, chunks)?;
+        let group = AssembledRowGroup::new(&context, chunks)?;
 
         let file_id = context.file_info.file_id;
         let row_group_count = context.file_info.row_group_count;
@@ -153,13 +155,14 @@ impl Unary<EncodedLeafChunk, AssembledFile> for FileAssembler {
 /// are relative to the row group until `build_file` rebases them.
 struct AssembledRowGroup {
     row_group_id: RowGroupId,
+    row_count: usize,
     bytes: FileBytes,
     columns: Vec<ColumnChunk>,
 }
 
 impl AssembledRowGroup {
     /// Writes a row group's encoded leaves in schema order.
-    fn new(row_group_id: RowGroupId, mut chunks: Vec<EncodedLeafChunk>) -> WriteResult<Self> {
+    fn new(context: &RowGroupContext, mut chunks: Vec<EncodedLeafChunk>) -> WriteResult<Self> {
         // Workers may return leaves in any order.
         chunks.sort_by_key(|chunk| chunk.leaf_index);
 
@@ -169,7 +172,8 @@ impl AssembledRowGroup {
             columns.push(write_leaf_chunk(&mut bytes, chunk.leaf)?);
         }
         Ok(Self {
-            row_group_id,
+            row_group_id: context.row_group_id,
+            row_count: context.row_count,
             bytes,
             columns,
         })
@@ -308,10 +312,10 @@ fn build_file(
         let base = out.len() as i64;
         out.append(group.bytes);
 
-        // Rebase each column's page offsets to the file, and tally the row
-        // group's size and (from any column — all cover the same rows) row count.
+        // A repeated leaf's num_values counts entries. Only the input
+        // tells us how many rows the group covers.
+        let group_rows = group.row_count as i64;
         let mut total_byte_size = 0i64;
-        let mut group_rows = 0i64;
         let columns: Vec<ColumnChunk> = group
             .columns
             .into_iter()
@@ -323,7 +327,6 @@ fn build_file(
                         *dict_offset += base;
                     }
                     total_byte_size += meta.total_uncompressed_size;
-                    group_rows = meta.num_values;
                 }
                 chunk
             })
@@ -371,27 +374,29 @@ fn write_leaf_chunk(out: &mut FileBytes, leaf: EncodedLeaf) -> WriteResult<Colum
     let dictionary_page_offset = leaf.dictionary_page.map(|dict| {
         let offset = out.len() as i64;
         uncompressed += (dict.header_len + dict.uncompressed_size) as i64;
-        out.push_slab(dict.bytes);
+        out.append(dict.bytes);
         offset
     });
 
     let data_page_offset = out.len() as i64;
     let mut num_values = 0i64;
     for page in leaf.data_pages {
-        num_values += page.num_rows;
+        num_values += page.num_values;
         uncompressed += (page.header_len + page.uncompressed_size) as i64;
-        out.push_slab(page.bytes);
+        out.append(page.bytes);
     }
     let compressed = out.len() as i64 - chunk_start;
 
-    // A dictionary chunk encodes its data pages as RLE_DICTIONARY indices and
-    // its dictionary page as PLAIN; any other chunk reports the one encoding
-    // its data pages carry.
-    let encodings = if dictionary_page_offset.is_some() {
+    // Report both the dictionary and index encodings when present, and
+    // the RLE streams that encode the shape of a repeated column.
+    let mut encodings = if dictionary_page_offset.is_some() {
         vec![Encoding::PLAIN as i32, Encoding::RLE_DICTIONARY as i32]
     } else {
         vec![leaf.data_page_encoding as i32]
     };
+    if leaf.repeated {
+        encodings.push(Encoding::RLE as i32);
+    }
     Ok(ColumnChunk {
         file_offset: chunk_start,
         meta_data: Some(ColumnMetaData {
@@ -464,6 +469,37 @@ fn push_schema_element(field: &FieldRef, elements: &mut Vec<SchemaElement>) -> W
     });
     let field_id = declared_field_id(field)?;
     match field.data_type() {
+        DataType::List(element) => {
+            // Only the outer group and element are fields in Iceberg. The
+            // intervening repeated group has no field id.
+            let list = SchemaElement {
+                name: field.name().clone(),
+                repetition_type,
+                num_children: Some(1),
+                field_id,
+                logical_type: Some(LogicalType::List),
+                converted_type: Some(crate::types::arrow_map::CONVERTED_LIST),
+                physical_type: None,
+                type_length: None,
+                scale: None,
+                precision: None,
+            };
+            elements.push(list);
+            elements.push(SchemaElement {
+                name: "list".to_string(),
+                repetition_type: Some(REPETITION_REPEATED),
+                num_children: Some(1),
+                field_id: None,
+                logical_type: None,
+                converted_type: None,
+                physical_type: None,
+                type_length: None,
+                scale: None,
+                precision: None,
+            });
+            let child = element.as_ref().clone().with_name("element");
+            push_schema_element(&Arc::new(child), elements)?;
+        }
         DataType::Struct(children) => {
             elements.push(SchemaElement {
                 physical_type: None,
@@ -547,14 +583,11 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::sync::Arc;
 
-    fn context(schema: &SchemaRef) -> Arc<RowGroupContext> {
-        file_context(schema, 0)
-    }
-
     /// The context of the only row group of file `file_id`.
-    fn file_context(schema: &SchemaRef, file_id: FileId) -> Arc<RowGroupContext> {
+    fn file_context(schema: &SchemaRef, file_id: FileId, row_count: usize) -> Arc<RowGroupContext> {
         Arc::new(RowGroupContext {
             row_group_id: file_id,
+            row_count,
             assembly_worker: 0,
             schema: schema.clone(),
             leaf_count: schema
@@ -626,7 +659,7 @@ mod tests {
                     .unwrap()
                     .remove(0);
                 EncodedLeafChunk {
-                    context: file_context(&schema, file_id),
+                    context: file_context(&schema, file_id, 1),
                     leaf_index: 0,
                     leaf: encode_leaf(leaf, &mut page_allocator).unwrap(),
                 }
@@ -654,7 +687,7 @@ mod tests {
                     dispatch::memory::init_test_free_pool(64);
                     let mut allocator = SlabAllocator::new(false);
                     let schema = batch.schema();
-                    let context = context(&schema);
+                    let context = file_context(&schema, 0, batch.num_rows());
                     let mut chunks = Vec::new();
                     for (column, field) in schema.fields().iter().enumerate() {
                         for leaf in leaves::to_parquet_leaves(field, batch.column(column)).unwrap()
@@ -666,7 +699,7 @@ mod tests {
                             });
                         }
                     }
-                    let group = AssembledRowGroup::new(0, chunks).unwrap();
+                    let group = AssembledRowGroup::new(&context, chunks).unwrap();
                     build_file(&schema, vec![group], &mut allocator)
                         .unwrap()
                         .0

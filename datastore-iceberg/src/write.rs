@@ -56,9 +56,8 @@ fn plan_insert_target(table: &Table) -> Result<InsertTarget> {
         uploaded_files: UploadedFiles::new(),
         store: table.location().store().clone(),
         directory: data_directory,
+        schema: iceberg_tables::io::sink::write_schema(&columns, Some(metadata.current_schema())),
         columns,
-        nullability: table.schema_nullability(),
-        field_ids: Some(table.field_ids()),
         partition_keys,
         sort_by: table.sort_by().to_vec(),
     })

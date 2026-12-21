@@ -17,6 +17,8 @@ arrow-buffer = { workspace = true }
 # The kernels a column's bounds are compared with a filter's constant by.
 arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
+# Dropping child ranges hidden under null lists before checking required fields.
+arrow-select = { workspace = true }
 # Casting a column to the Arrow type its partition transform takes.
 arrow-cast = { workspace = true }
 # The day a year or a month of a partition value starts on.

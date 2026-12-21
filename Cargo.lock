@@ -3053,6 +3053,7 @@ dependencies = [
  "arrow-cast",
  "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
  "bytes",
  "catalog",

@@ -44,18 +44,16 @@ fn encode_data_page(
     codec: CompressionCodec,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<EncodedPage> {
-    let num_rows = range.rows.len();
+    let num_values = range.entries.len();
     let values = leaf.values.slice(range.values.start, range.values.len());
     let mut encoded = Vec::new();
     encode_into(values.as_ref(), &mut encoded)?;
 
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
+    let raw = pages::data_page_body(leaf, range.entries, encoded);
     pages::assemble_page(
-        num_rows as i64,
         raw,
         PageKind::Data {
-            num_values: num_rows,
+            num_values,
             encoding: Encoding::PLAIN,
         },
         codec,

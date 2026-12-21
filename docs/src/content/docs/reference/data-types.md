@@ -70,14 +70,21 @@ See [date functions](/docs/reference/functions/datetime/) and [interval arithmet
 | --- | --- | :---: | :---: |
 | `T[]` | Variable-length list of elements of type `T`. | ✓ | ✓ |
 
-The suffix `[]` indicates a variable-length list. A type such as `INTEGER[][]`
-indicates a nested list. Lists can contain any stored scalar
+Append `[]` to an element type to declare a variable-length list. Repeat it
+for a nested list such as `INTEGER[][]`. Lists can contain any stored scalar
 type supported by the table, or more lists. Each list and each element can
 be null independently.
 
 ```sql
+CREATE TABLE readings (id BIGINT, samples INTEGER[], tags VARCHAR[]);
+INSERT INTO readings VALUES
+  (1, NULL, ['offline']),
+  (2, [], []),
+  (3, [NULL], ['pending']),
+  (4, [10, NULL, 30], ['checked', 'indoor']);
+
 SELECT id, samples, length(samples) AS sample_count
-FROM read_parquet('readings.parquet')
+FROM readings
 ORDER BY id;
 ```
 
@@ -91,12 +98,13 @@ ORDER BY id;
 Use `IS NULL` to find missing lists and `length(samples) = 0` to find empty
 ones. `length`, `len`, and `array_length` count outer elements, including
 null elements. A list can contain expressions, as in `[id, id + 1]`.
-An explicit cast such as `[]::VARCHAR[]` gives an empty list its type.
+An explicit cast such as `[]::VARCHAR[]` gives an empty list its type
+outside an insert.
 
 Iceberg tables and [Parquet files](/docs/reference/functions/table-functions/#read_parquet)
-support reading lists. Pivot cannot write list columns.
-The shell and PostgreSQL clients display non-null lists as JSON arrays.
-Non-finite floats appear as the
+support lists. If the Iceberg schema marks the element as required, an
+insert containing a null element fails. The shell and PostgreSQL clients
+display non-null lists as JSON arrays. Non-finite floats appear as the
 strings `"NaN"`, `"Infinity"`, and `"-Infinity"`. Arrow results keep the list type.
 
 Lists cannot contain structs, maps, or variants. Delta tables do not

@@ -539,20 +539,15 @@ impl CatalogTable {
         // shape (an adopted file may carry no field ids, and a variant column
         // is re-shredded for the file it lands in) and encoded under it.
         // Otherwise the outputs keep the inputs' own schema.
-        let (scan, output_schema) = match self.table.field_ids() {
+        let (scan, output_schema) = match self.table.file_schema() {
             None => (scan, parquet.schema().clone()),
-            Some(field_ids) => {
-                let schema = iceberg_tables::io::sink::write_schema(
-                    self.table.columns(),
-                    &self.schema_nullability(),
-                    Some(&field_ids),
-                );
+            Some(schema) => {
                 let projected = parquet_engine::writing::unshred_batches_spec(scan).project({
                     let schema = schema.clone();
                     move || {
                         let schema = schema.clone();
                         move |batch: RecordBatch| {
-                            Ok(RecordBatch::try_new(
+                            Ok(iceberg_tables::io::sink::write_batch(
                                 schema.clone(),
                                 batch.columns().to_vec(),
                             )?)
@@ -640,13 +635,6 @@ impl CatalogTable {
         Ok(added)
     }
 
-    /// Whether each column (in [`columns`](Self::columns) order) may be
-    /// written a NULL: every one, as this datastore declares every column
-    /// optional whatever the files written so far hold.
-    fn schema_nullability(&self) -> Vec<bool> {
-        vec![true; self.table.columns().len()]
-    }
-
     /// What an INSERT into this table writes: files directly in the table's
     /// directory, in the declared columns, with the field ids the format
     /// assigns when it resolves columns by id, cut by the keys of the
@@ -660,8 +648,9 @@ impl CatalogTable {
             store: self.store(),
             directory: self.storage.location.clone(),
             columns: self.columns(),
-            nullability: self.schema_nullability(),
-            field_ids: self.field_ids(),
+            schema: self.table.file_schema().unwrap_or_else(|| {
+                iceberg_tables::io::sink::write_schema(self.table.columns(), None)
+            }),
             partition_keys: self.table.plan_partition_keys()?,
             sort_by: self.sort_by().to_vec(),
         })

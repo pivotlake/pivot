@@ -28,27 +28,29 @@ use crate::{Error, IcebergDatastore, Result};
 /// type Iceberg stores it as: a signed integer narrower than 32 bits and an
 /// unsigned one of 8 or 16 bits as `Int32`, an unsigned one of 32 bits as
 /// `Int64`, every other type as declared. An unsigned 64-bit integer is
-/// refused, since Iceberg's `long` does not hold its upper half.
+/// refused, since Iceberg's `long` does not hold its upper half. The same
+/// rules apply to list elements at every depth.
 pub(crate) fn widen_to_native_columns(table: &str, columns: Vec<Column>) -> Result<Vec<Column>> {
     columns
         .into_iter()
-        .map(|column| {
-            let col_type = match column.col_type {
-                Type::Int8 | Type::Int16 | Type::UInt8 | Type::UInt16 => Type::Int32,
-                Type::UInt32 => Type::Int64,
+        .map(|mut column| {
+            let mut leaf = &mut column.col_type;
+            while let Type::List(element) = leaf {
+                leaf = element;
+            }
+            match leaf {
+                Type::Int8 | Type::Int16 | Type::UInt8 | Type::UInt16 => *leaf = Type::Int32,
+                Type::UInt32 => *leaf = Type::Int64,
                 Type::UInt64 => {
                     return Err(Error::UnsignedBigintColumn {
                         table: table.to_string(),
                         column: column.name,
-                        declared: sql_type_name(&Type::UInt64),
+                        declared: sql_type_name(&column.col_type),
                     });
                 }
-                declared => declared,
-            };
-            Ok(Column {
-                name: column.name,
-                col_type,
-            })
+                _ => {}
+            }
+            Ok(column)
         })
         .collect()
 }
@@ -223,6 +225,19 @@ mod tests {
                 Type::Int64
             ]
         );
+    }
+
+    #[test]
+    fn list_elements_follow_the_catalogs_integer_rules() {
+        let matrix = |element| Type::List(Box::new(Type::List(Box::new(element))));
+
+        let widened =
+            widen_to_native_columns("main.t", vec![column("m", matrix(Type::UInt32))]).unwrap();
+        let error =
+            widen_to_native_columns("main.t", vec![column("m", matrix(Type::UInt64))]).unwrap_err();
+
+        assert_eq!(widened, [column("m", matrix(Type::Int64))]);
+        assert!(error.to_string().contains("UBIGINT[][]"), "{error}");
     }
 
     #[test]

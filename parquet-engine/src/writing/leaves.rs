@@ -17,22 +17,33 @@
 //! line the slices' leaves up index by index. [`count_leaves`] is that count
 //! without any rows.
 //!
-//! ## Definition levels
+//! ## Definition and repetition levels
 //!
 //! A nested leaf can be absent because it is null itself or because an ancestor
 //! is, and Parquet stores only the values that are present. A definition level
-//! per row says how far down the path the row got: `max_def_level` means the
+//! per entry says how far down the path it got. `max_def_level` means the
 //! leaf itself holds a value, anything less means it went missing at that depth.
 //! Levels are what let a shredded `typed_value` be absent on exactly the rows
 //! that fell back to the binary `value`.
+//!
+//! Lists add a repeated group at each depth. One row contributes an entry
+//! per element, with a placeholder for each absent or empty list. The
+//! repetition level says which list each new entry belongs to.
 
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, BooleanArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, UInt32Array};
 use arrow_schema::{DataType, Field};
 
 use super::error::{WriteError, WriteResult};
+
+/// One repetition level per entry. Zero starts a row. A positive level
+/// starts another element of the list at that depth (outermost is one).
+pub(crate) struct RepetitionLevels {
+    pub(super) levels: Vec<i16>,
+    pub(super) max: i16,
+}
 
 /// One primitive leaf of a column, ready to encode.
 pub(super) struct Leaf {
@@ -40,33 +51,33 @@ pub(super) struct Leaf {
     /// "typed_value", "user", "typed_value"]` — the column chunk's
     /// `path_in_schema` in the footer.
     pub(super) path: Vec<String>,
-    /// The present rows' values, in order and with the absent rows dropped —
+    /// The present entries' values, in order and with missing entries dropped —
     /// exactly the values Parquet stores.
     pub(super) values: ArrayRef,
-    /// One level per row of the column (not per stored value). `None` when
-    /// nothing on the path is nullable, which is the flat, required case: every
-    /// row is present, so the pages carry no level section at all.
+    /// A list contributes one entry per element, or one placeholder when
+    /// null or empty. Other columns have one entry per row.
+    pub(super) repetition: Option<RepetitionLevels>,
+    /// One definition level per entry. A path with no optional or repeated
+    /// fields needs no levels and uses `None`.
     pub(super) def_levels: Option<Arc<[i16]>>,
-    /// The level meaning "this leaf holds a value" — the number of nullable
-    /// fields on the path. Zero exactly when `def_levels` is `None`.
+    /// The level meaning "this leaf holds a value" — the number of optional
+    /// and repeated fields on the path. Zero exactly when `def_levels` is `None`.
     pub(super) max_def_level: i16,
 }
 
 impl Leaf {
-    /// Rows this leaf spans, absent ones included. Parquet counts a page's
-    /// values in rows rather than in stored values, because the definition
-    /// levels cover every row.
-    pub(super) fn rows(&self) -> usize {
+    /// Parquet's num_values, including null and empty placeholders.
+    pub(super) fn entries(&self) -> usize {
         match &self.def_levels {
             Some(levels) => levels.len(),
             None => self.values.len(),
         }
     }
 
-    /// Whether row `row` holds a stored value.
-    pub(super) fn is_present(&self, row: usize) -> bool {
+    /// Whether this entry holds a stored value.
+    pub(super) fn is_present(&self, entry: usize) -> bool {
         match &self.def_levels {
-            Some(levels) => levels[row] == self.max_def_level,
+            Some(levels) => levels[entry] == self.max_def_level,
             None => true,
         }
     }
@@ -83,6 +94,9 @@ pub(super) fn count_leaves(field: &Field) -> usize {
 
 /// Convert `field` and its values into Parquet leaves, depth-first.
 pub(super) fn to_parquet_leaves(field: &Field, values: &ArrayRef) -> WriteResult<Vec<Leaf>> {
+    if matches!(field.data_type(), DataType::List(_)) {
+        return Ok(vec![build_list_leaf(field, values)?]);
+    }
     let mut leaves = Vec::new();
     // A top-level column starts defined at level 0 on every row: it has no
     // ancestor that could be absent.
@@ -163,6 +177,7 @@ fn append_leaves(
                 append_leaves(child.as_ref(), child_values, path, &defined, leaves)?;
             }
         }
+        DataType::List(_) => return Err(WriteError::UnsupportedType(field.data_type().clone())),
         _ => leaves.push(build_leaf(path.clone(), values, defined)?),
     }
 
@@ -197,8 +212,134 @@ fn build_leaf(path: Vec<String>, values: &ArrayRef, defined: Defined) -> WriteRe
     Ok(Leaf {
         path,
         values,
+        repetition: None,
         def_levels: defined.levels,
         max_def_level: defined.max,
+    })
+}
+
+/// The offsets of one list level and the definition level a present
+/// list reaches, before its repeated group contributes a level.
+struct ListLevel<'a> {
+    array: &'a ListArray,
+    nullable: bool,
+    defined: i16,
+}
+
+#[derive(Default)]
+struct ListEntries {
+    repetition: Vec<i16>,
+    definition: Vec<i16>,
+    /// Positions of stored values in the innermost child array. Arrow
+    /// permits a null list to cover a nonempty, invisible range of values.
+    present: Vec<u32>,
+}
+
+impl ListEntries {
+    fn push(&mut self, repetition: i16, definition: i16) {
+        self.repetition.push(repetition);
+        self.definition.push(definition);
+    }
+
+    /// The first child inherits its parent's repetition. Every later
+    /// child starts a new element at this list's depth.
+    fn append(
+        &mut self,
+        lists: &[ListLevel<'_>],
+        depth: usize,
+        index: usize,
+        repetition: i16,
+        values: &ArrayRef,
+        max_definition: i16,
+    ) -> WriteResult<()> {
+        let Some(list) = lists.get(depth) else {
+            if values.is_null(index) {
+                if max_definition == lists[depth - 1].defined + 1 {
+                    return Err(WriteError::NullsInRequiredColumn { nulls: 1 });
+                }
+                self.push(repetition, max_definition - 1);
+            } else {
+                self.push(repetition, max_definition);
+                self.present.push(index as u32);
+            }
+            return Ok(());
+        };
+        if list.array.is_null(index) {
+            if !list.nullable {
+                return Err(WriteError::NullsInRequiredColumn { nulls: 1 });
+            }
+            self.push(repetition, list.defined - 1);
+            return Ok(());
+        }
+        let offsets = list.array.value_offsets();
+        let start = offsets[index] as usize;
+        let end = offsets[index + 1] as usize;
+        if start == end {
+            self.push(repetition, list.defined);
+        }
+        for child in start..end {
+            let level = if child == start {
+                repetition
+            } else {
+                depth as i16 + 1
+            };
+            self.append(lists, depth + 1, child, level, values, max_definition)?;
+        }
+        Ok(())
+    }
+}
+
+/// Walk the offsets of a (possibly nested) LIST down to its single
+/// primitive leaf. Use absolute child indices so sliced lists and lists
+/// with hidden children under nulls both work.
+fn build_list_leaf(mut field: &Field, mut values: &ArrayRef) -> WriteResult<Leaf> {
+    let rows = values.len();
+    let mut path = vec![field.name().clone()];
+    let mut lists = Vec::new();
+    let mut definition = 0;
+    while let DataType::List(element) = field.data_type() {
+        if path.len() + 1 >= crate::types::table::MAX_SCHEMA_DEPTH {
+            return Err(WriteError::Schema(
+                "LIST exceeds maximum schema depth".into(),
+            ));
+        }
+        let array = values.as_list::<i32>();
+        definition += i16::from(field.is_nullable());
+        lists.push(ListLevel {
+            array,
+            nullable: field.is_nullable(),
+            defined: definition,
+        });
+        definition += 1;
+        path.extend(["list".to_string(), "element".to_string()]);
+        field = element;
+        values = array.values();
+    }
+    if field.data_type().is_nested() {
+        return Err(WriteError::UnsupportedType(field.data_type().clone()));
+    }
+    definition += i16::from(field.is_nullable());
+    let mut entries = ListEntries::default();
+    for row in 0..rows {
+        entries.append(&lists, 0, row, 0, values, definition)?;
+    }
+    let positions = entries.present;
+    let values = match (positions.first(), positions.last()) {
+        (Some(&first), Some(&last)) if (last - first) as usize + 1 == positions.len() => {
+            values.slice(first as usize, positions.len())
+        }
+        (None, _) => values.slice(0, 0),
+        _ => arrow_select::take::take(values, &UInt32Array::from(positions), None)?,
+    };
+    Ok(Leaf {
+        path,
+        values,
+        def_levels: Some(entries.definition.into()),
+        max_def_level: definition,
+        repetition: Some(RepetitionLevels {
+            levels: entries.repetition,
+            max: lists.len() as i16,
+        }),
     })
 }
 
@@ -214,8 +355,7 @@ mod tests {
         Field::new(name, data_type, nullable)
     }
 
-    /// A flat required column is its own leaf with no levels at all — the path
-    /// every non-variant column still takes.
+    /// A flat required column is its own leaf with no levels at all.
     #[test]
     fn a_flat_required_column_is_one_leaf_without_levels() {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
@@ -259,7 +399,7 @@ mod tests {
             leaves[0].values.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![1, 3])
         );
-        assert_eq!(leaves[0].rows(), 3);
+        assert_eq!(leaves[0].entries(), 3);
     }
 
     /// A struct contributes no leaf of its own; its children come out

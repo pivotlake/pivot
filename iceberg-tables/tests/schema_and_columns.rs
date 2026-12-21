@@ -438,3 +438,112 @@ fn columns_named_by_a_table_key_identity_fields_with_nothing_derived() {
     assert_eq!(partitioning.unwritten_trailing_columns, 0);
     assert_eq!(keys.derived_fields().count(), 0);
 }
+
+#[tokio::test]
+async fn list_element_ids_and_narrow_types_survive_metadata_round_trip() {
+    let columns = [
+        column(
+            "groups",
+            Type::List(Box::new(Type::List(Box::new(Type::UInt16)))),
+        ),
+        column("ids", Type::List(Box::new(Type::Int64))),
+        column("id", Type::Int32),
+    ];
+    let schema = build_schema(&columns).unwrap();
+
+    let (fixture, created) = create_table_of(&columns, &[], &[]).await;
+    let loaded = load(&fixture);
+    let mapping: serde_json::Value = serde_json::from_str(&name_mapping_property(&schema)).unwrap();
+
+    assert_eq!(schema.highest_field_id(), 6);
+    assert_eq!(mapping[0]["fields"][0]["field-id"], 4);
+    assert_eq!(mapping[0]["fields"][0]["fields"][0]["field-id"], 5);
+    assert_eq!(mapping[1]["fields"][0]["field-id"], 6);
+    assert_eq!(
+        mapping[1]["fields"][0]["names"],
+        serde_json::json!(["element"])
+    );
+    assert_eq!(
+        created.metadata().properties()[LOGICAL_TYPES_PROPERTY],
+        r#"{"5":"UInt16"}"#
+    );
+    assert_eq!(loaded.columns(), columns);
+}
+
+#[test]
+fn required_list_elements_are_checked_only_for_visible_values() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{Array, Int32Array, ListArray};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field};
+    use iceberg::spec::ListType;
+    use iceberg_tables::io::sink::{write_batch, write_schema};
+    use parquet_engine::PARQUET_FIELD_ID_METADATA_KEY as FIELD_ID;
+
+    let items = NestedField::optional(
+        7,
+        "items",
+        IcebergType::List(ListType::new(Arc::new(NestedField::list_element(
+            42,
+            IcebergType::Primitive(PrimitiveType::Int),
+            true,
+        )))),
+    );
+    let iceberg = Schema::builder()
+        .with_fields([Arc::new(items)])
+        .build()
+        .unwrap();
+    let columns = [column("items", Type::List(Box::new(Type::Int32)))];
+    let schema = write_schema(&columns, Some(&iceberg));
+    let lists = ListArray::new(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        OffsetBuffer::from_lengths([1, 1, 2, 1, 1]),
+        Arc::new(Int32Array::from(vec![
+            None,
+            Some(8),
+            None,
+            None,
+            Some(9),
+            None,
+        ])),
+        Some(NullBuffer::from(vec![true, true, false, true, true])),
+    );
+
+    let batch = write_batch(schema.clone(), vec![Arc::new(lists.slice(1, 3))]).unwrap();
+    let invalid = write_batch(schema, vec![Arc::new(lists)]);
+
+    let items = batch.column(0).as_list::<i32>();
+    let DataType::List(element) = items.data_type() else {
+        unreachable!()
+    };
+    assert_eq!(batch.schema().field(0).metadata()[FIELD_ID], "7");
+    assert_eq!(element.metadata()[FIELD_ID], "42");
+    assert!(!element.is_nullable());
+    assert_eq!(items.value_offsets(), [0, 1, 1, 2]);
+    assert!(items.is_null(1));
+    assert_eq!(items.values().as_primitive::<Int32Type>().values(), &[8, 9]);
+    assert!(invalid.unwrap_err().to_string().contains("null"));
+}
+
+#[test]
+fn list_columns_cannot_be_partition_or_sort_keys() {
+    let schema = build_schema(&[column("ids", Type::List(Box::new(Type::Int32)))]).unwrap();
+
+    let partition = build_partition_spec(&schema, &["ids".into()]);
+    let sort = build_sort_order(&schema, &["ids".into()]);
+
+    assert!(matches!(partition, Err(Error::InvalidPartitionTerm { .. })));
+    assert!(matches!(sort, Err(Error::ListSortColumn { .. })));
+}
+
+#[test]
+fn list_elements_are_not_independent_key_columns() {
+    let schema = build_schema(&[column("ids", Type::List(Box::new(Type::Int32)))]).unwrap();
+
+    let partition = build_partition_spec(&schema, &["ids.element".into()]);
+    let sort = build_sort_order(&schema, &["ids.element".into()]);
+
+    assert!(matches!(partition, Err(Error::InvalidPartitionTerm { .. })));
+    assert!(matches!(sort, Err(Error::UnknownSortColumn { .. })));
+}

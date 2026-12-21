@@ -74,11 +74,17 @@ dates (`2024-02-29`), timestamps (`2024-02-29 13:45:00`, with an optional
 fraction and zone offset), and JSON documents for `VARIANT` columns. A value
 that does not parse fails the whole copy.
 
+For list columns, write one JSON array per field after text escaping. For
+example, `[10,null,30]` contains three elements and `[]` is empty. Use the
+text NULL string (`\N` by default) for a missing list. A nested list can
+contain arrays of different lengths, as in `[[1,2],[],null]`.
+
 ## Arrow format
 
 Batches conform to the table by position: the stream carries one column per
 targeted column, and each is cast to the column's type. A `VARIANT` column
 accepts a variant-encoded column or a string column of JSON documents.
+List columns accept native Arrow lists and strings containing JSON arrays.
 
 ## Failure
 

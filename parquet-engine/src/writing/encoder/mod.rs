@@ -53,10 +53,30 @@ impl Unary<LeafChunkJob, EncodedLeafChunk> for LeafEncoder {
         let allocator = self
             .allocator
             .get_or_insert_with(|| SlabAllocator::new(false));
-        let values = concat_chunks(allocator, &job.value_chunks).map_err(WriteError::from)?;
+        // A row group fits a slab at one value per row. A repeated leaf
+        // can be much larger, so concatenate it in Arrow when needed.
+        let values = if job.repetition.is_some()
+            && job
+                .value_chunks
+                .iter()
+                .map(|array| array.len())
+                .sum::<usize>()
+                > dispatch::BUFFER_SIZE / 16
+        {
+            let arrays = job
+                .value_chunks
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>();
+            arrow_select::concat::concat(&arrays)
+        } else {
+            concat_chunks(allocator, &job.value_chunks)
+        }
+        .map_err(WriteError::from)?;
         let leaf = Leaf {
             path: job.path,
             values,
+            repetition: job.repetition,
             def_levels: job.def_levels.map(Arc::from),
             max_def_level: job.max_def_level,
         };
@@ -109,13 +129,14 @@ pub(in crate::writing) fn encode_leaf(
         statistics,
         dictionary_page,
         data_page_encoding,
+        repeated: leaf.repetition.is_some(),
         data_pages,
         codec,
     })
 }
 
-/// This leaf's footer statistics: the range of the values it stores, and how many
-/// of its rows store none at all.
+/// This leaf's footer statistics cover its stored values and the number
+/// of missing entries, including placeholders for empty and null lists.
 ///
 /// Every leaf gets them, which is what lets a reader prune row groups by any
 /// column instead of only by the sort key. The null count is recorded even for a
@@ -133,8 +154,8 @@ fn leaf_statistics(leaf: &Leaf) -> Statistics {
         // The deprecated pair, superseded by `min_value`/`max_value`.
         min: None,
         max: None,
-        // Absent rows: the leaf spans every row, but stores only the present.
-        null_count: Some((leaf.rows() - leaf.values.len()) as i64),
+        // A null or empty list also contributes a missing leaf entry.
+        null_count: Some((leaf.entries() - leaf.values.len()) as i64),
         distinct_count: None,
         // The bounds are recorded whole, never truncated.
         is_max_value_exact: max_value.as_ref().map(|_| true),

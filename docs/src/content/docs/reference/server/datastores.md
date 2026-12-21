@@ -143,9 +143,8 @@ and vacuum are the catalog's, not Pivot's. An `INSERT` into, or a `DELETE` from,
 version 1 table is refused; a `NULL` in a column the table declares `required`
 fails the statement.
 
-Pivot reads [lists](/docs/reference/data-types/#lists) of supported
-scalar types, including nested lists. Pivot rejects `INSERT` and `COPY` for
-tables with list columns. Columns of unsupported types (`map`,
+Pivot reads and writes [lists](/docs/reference/data-types/#lists) of supported
+scalar types, including nested lists. Columns of unsupported types (`map`,
 `struct`, `binary`, `fixed`, `uuid`, `time`, nanosecond timestamps, and lists
 with unsupported elements) still appear in the schema. A query that reads
 one fails at planning and names the column. Queries over the other columns

@@ -95,7 +95,8 @@ fn emit_column_chunk_jobs(
     let mut batch_index = 0;
     let mut rows_consumed_from_batch = 0;
     for row_group_index in 0..row_group_count {
-        let mut rows_remaining_in_group = plan.target_rows_per_group.min(rows_remaining);
+        let group_rows = plan.target_rows_per_group.min(rows_remaining);
+        let mut rows_remaining_in_group = group_rows;
         rows_remaining -= rows_remaining_in_group;
         let mut row_group_batches = Vec::new();
         let mut rows_by_node = vec![0usize; node_count];
@@ -123,6 +124,7 @@ fn emit_column_chunk_jobs(
 
         let context = Arc::new(RowGroupContext {
             row_group_id: plan.base_row_group_id + row_group_index as u64,
+            row_count: group_rows,
             assembly_worker: plan.assembly_worker,
             schema: shredding_plan.schema.clone(),
             leaf_count,

@@ -950,7 +950,7 @@ pub(super) fn refuse_insert_into_unwritable_table(
 fn refuse_write_to_unreadable_columns(table_columns: &[Column]) -> Result<(), OperatorError> {
     match table_columns
         .iter()
-        .find(|column| !column.col_type.is_scannable() || matches!(column.col_type, Type::List(_)))
+        .find(|column| !column.col_type.is_scannable())
     {
         Some(column) => Err(OperatorError::Unsupported(format!(
             "cannot write to a table whose column \"{}\" has type {}, \

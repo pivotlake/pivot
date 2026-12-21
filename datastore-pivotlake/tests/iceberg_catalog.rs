@@ -534,3 +534,152 @@ fn a_variant_column_is_declared_as_a_variant_field_and_reads_back_after_a_reopen
     assert_eq!(metadata["last-column-id"], 2);
     assert!(metadata["properties"].get("pivot.logical-types").is_none());
 }
+
+#[test]
+fn list_columns_keep_nulls_empty_values_and_element_ids_after_a_reopen() {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    let mut db = Database::new();
+    db.execute("CREATE TABLE readings (id BIGINT, samples INTEGER[], labels VARCHAR[][])");
+    db.execute(
+        "INSERT INTO readings VALUES
+         (1, NULL, NULL), (2, [], []), (3, [NULL], [NULL, []]),
+         (4, [1, NULL, -2], [['a', NULL], [], ['longer than twelve characters']])",
+    );
+    let table_path = db.table_path("readings");
+    let metadata = metadata_json(&table_path, 2);
+    let file = table_path.join(&parquet_files_in(&table_path)[0]);
+    let reader = SerializedFileReader::new(std::fs::File::open(file).unwrap()).unwrap();
+    let mut reopened = Database::reopen(db.close());
+
+    let result = reopened.execute("SELECT samples, labels FROM readings ORDER BY id");
+    let rows = arrow_select::concat::concat_batches(&result[0].schema(), &result).unwrap();
+    let null_rows = reopened.execute("SELECT id FROM readings WHERE samples IS NULL");
+
+    let samples = rows.column(0).as_list::<i32>();
+    assert!(samples.is_null(0));
+    assert_eq!(samples.value_offsets(), [0, 0, 0, 1, 4]);
+    assert_eq!(samples.null_count(), 1);
+    assert_eq!(
+        samples
+            .values()
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [None, Some(1), None, Some(-2)]
+    );
+    let labels = rows.column(1).as_list::<i32>();
+    assert!(labels.is_null(0));
+    assert_eq!(labels.value_offsets(), [0, 0, 0, 2, 5]);
+    let groups = labels.values().as_list::<i32>();
+    assert!(groups.is_null(0));
+    assert_eq!(groups.value_offsets(), [0, 0, 0, 2, 2, 3]);
+    assert_eq!(
+        groups.values().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("a"), None, Some("longer than twelve characters")]
+    );
+    assert_eq!(collect_i64s(&null_rows, 0), [1]);
+    let fields = &metadata["schemas"][0]["fields"];
+    let file_schema = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema();
+    let mut item = &file_schema.get_fields()[2];
+    let mut list = &fields[2]["type"];
+    assert_eq!(item.get_basic_info().id(), fields[2]["id"]);
+    for _ in 0..2 {
+        let repeated = &item.get_fields()[0];
+        assert_eq!(repeated.name(), "list");
+        assert!(!repeated.get_basic_info().has_id());
+        item = &repeated.get_fields()[0];
+        assert_eq!(item.name(), "element");
+        assert_eq!(item.get_basic_info().id(), list["element-id"]);
+        assert_eq!(list["element-required"], false);
+        list = &list["element"];
+    }
+}
+
+#[test]
+fn list_values_built_from_columns_survive_insert_select_filtering_and_compaction() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+
+    let mut db = Database::new();
+    db.execute("CREATE TABLE ids (id BIGINT)");
+    db.execute("INSERT INTO ids VALUES (1), (2), (3), (4)");
+    db.execute("CREATE TABLE pairs (id BIGINT, pair BIGINT[]) SORTED BY (id)");
+    db.execute("INSERT INTO pairs SELECT id, [id, NULL, id + 10] FROM ids WHERE id < 3");
+    db.execute("INSERT INTO pairs SELECT id, [id, NULL, id + 10] FROM ids WHERE id >= 3");
+
+    db.compact("pairs", true);
+    let result = db.execute("SELECT pair FROM pairs WHERE id IN (2, 4) ORDER BY id");
+    let rows = arrow_select::concat::concat_batches(&result[0].schema(), &result).unwrap();
+
+    let lists = rows.column(0).as_list::<i32>();
+    assert_eq!(lists.value_offsets(), [0, 3, 6]);
+    assert_eq!(
+        lists
+            .values()
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(2), None, Some(12), Some(4), None, Some(14)]
+    );
+}
+
+#[test]
+fn an_adopted_list_without_field_ids_combines_with_new_files_and_compacts() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Array, ListArray, RecordBatch};
+    use parquet::arrow::ArrowWriter;
+
+    let mut db = Database::new();
+    let adopted = db.path().join("incoming");
+    std::fs::create_dir_all(&adopted).unwrap();
+    let values = ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(8), None, Some(9)]),
+        None,
+        Some(vec![]),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        ("samples", Arc::new(values) as ArrayRef),
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+    ])
+    .unwrap();
+    let file = std::fs::File::create(adopted.join("readings.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    db.execute("CREATE TABLE readings (id BIGINT, samples BIGINT[]) WITH (with_pre_existing_parquets = 'incoming')");
+    db.execute("INSERT INTO readings VALUES (4, [NULL]), (5, [71])");
+
+    let mut db = Database::reopen(db.close());
+    let before = db.execute("SELECT samples FROM readings ORDER BY id");
+    db.compact("readings", true);
+    let after = db.execute("SELECT samples FROM readings ORDER BY id");
+
+    let expected = ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(8), None, Some(9)]),
+        None,
+        Some(vec![]),
+        Some(vec![None]),
+        Some(vec![Some(71)]),
+    ]);
+    for result in [before, after] {
+        let rows = arrow_select::concat::concat_batches(&result[0].schema(), &result).unwrap();
+        let lists = rows.column(0).as_list::<i32>();
+        assert_eq!(lists.value_offsets(), expected.value_offsets());
+        assert_eq!(lists.nulls(), expected.nulls());
+        assert_eq!(lists.values(), expected.values());
+    }
+    assert_eq!(
+        live_data_file_names(&db.root_uri(), &db.table_directory("readings"))
+            .unwrap()
+            .len(),
+        1
+    );
+}

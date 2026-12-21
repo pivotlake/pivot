@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use iceberg::spec::{
-    NestedField, NullOrder, PrimitiveType, Schema, SortDirection, SortField, SortOrder,
+    ListType, NestedField, NullOrder, PrimitiveType, Schema, SortDirection, SortField, SortOrder,
     TableMetadata, Transform, Type as IcebergType, UnboundPartitionSpec, VariantType,
 };
 use planner::catalog::Column;
@@ -31,15 +31,19 @@ pub(crate) fn holds_primitive_field(schema: &Schema, field_id: i32) -> bool {
 pub const NAME_MAPPING_PROPERTY: &str = "schema.name-mapping.default";
 
 /// `columns` as an Iceberg schema: every field optional (the catalog carries
-/// no NOT NULL), field ids 1.. in column order.
+/// no NOT NULL). Number all top-level fields first, then assign distinct
+/// ids to list elements in depth-first order.
 pub fn build_schema(columns: &[Column]) -> Result<Schema> {
     let mut fields = Vec::with_capacity(columns.len());
+    let mut next_element_id = i32::try_from(columns.len() + 1).expect("a table has few columns");
     for (position, column) in columns.iter().enumerate() {
         let id = i32::try_from(position + 1).expect("a table has few columns");
         let field_type =
-            to_iceberg_type(&column.col_type).ok_or_else(|| Error::UnsupportedPivotType {
-                column: column.name.clone(),
-                pivot_type: column.col_type.to_string(),
+            iceberg_type_with_ids(&column.col_type, &mut next_element_id).ok_or_else(|| {
+                Error::UnsupportedPivotType {
+                    column: column.name.clone(),
+                    pivot_type: column.col_type.to_string(),
+                }
             })?;
         fields.push(Arc::new(NestedField::optional(
             id,
@@ -60,7 +64,22 @@ pub fn build_schema(columns: &[Column]) -> Result<Schema> {
 /// Iceberg's own `variant`: one field with one id, whose Parquet group of
 /// `metadata`, `value` and shredded `typed_value` the format defines.
 pub fn to_iceberg_type(pivot_type: &Type) -> Option<IcebergType> {
+    iceberg_type_with_ids(pivot_type, &mut 1)
+}
+
+fn iceberg_type_with_ids(pivot_type: &Type, next_id: &mut i32) -> Option<IcebergType> {
     let primitive = match pivot_type {
+        Type::List(element) => {
+            if **element == Type::Variant {
+                return None;
+            }
+            let id = *next_id;
+            *next_id = id.checked_add(1)?;
+            let element_type = iceberg_type_with_ids(element, next_id)?;
+            return Some(IcebergType::List(ListType::new(Arc::new(
+                NestedField::list_element(id, element_type, false),
+            ))));
+        }
         Type::Boolean => PrimitiveType::Boolean,
         Type::Int8 | Type::Int16 | Type::Int32 | Type::UInt8 | Type::UInt16 => PrimitiveType::Int,
         Type::Int64 | Type::UInt32 | Type::UInt64 => PrimitiveType::Long,
@@ -80,7 +99,7 @@ pub fn to_iceberg_type(pivot_type: &Type) -> Option<IcebergType> {
         Type::TimestampNs => PrimitiveType::TimestampNs,
         Type::TimestampTzNs => PrimitiveType::TimestamptzNs,
         Type::Uuid => PrimitiveType::Uuid,
-        Type::Int128 | Type::Interval | Type::Struct(_) | Type::List(_) | Type::Map { .. } => {
+        Type::Int128 | Type::Interval | Type::Struct(_) | Type::Map { .. } => {
             return None;
         }
     };
@@ -103,10 +122,17 @@ fn needs_logical_type_record(pivot_type: &Type) -> bool {
 pub fn logical_types_property(schema: &Schema, columns: &[Column]) -> Option<String> {
     let recorded: BTreeMap<String, String> = columns
         .iter()
-        .filter(|column| needs_logical_type_record(&column.col_type))
         .filter_map(|column| {
-            let id = schema.field_id_by_name(&column.name)?;
-            Some((id.to_string(), column.col_type.to_string()))
+            let mut field = schema.as_struct().field_by_name(&column.name)?.as_ref();
+            let mut data_type = &column.col_type;
+            while let (IcebergType::List(list), Type::List(child)) =
+                (field.field_type.as_ref(), data_type)
+            {
+                field = &list.element_field;
+                data_type = child;
+            }
+            needs_logical_type_record(data_type)
+                .then(|| (field.id.to_string(), data_type.to_string()))
         })
         .collect();
     (!recorded.is_empty())
@@ -136,14 +162,22 @@ pub fn build_partition_spec(
             field_name,
         } = PartitionTerm::parse(term)?;
         let source = schema
+            .as_struct()
             .field_by_name(&column)
             .ok_or_else(|| refuse(format!("`{column}` is not a declared column of the table")))?;
+        if matches!(source.field_type.as_ref(), IcebergType::List(_)) {
+            return Err(refuse(format!(
+                "LIST column `{column}` cannot be a partition key"
+            )));
+        }
         transform
             .result_type(&source.field_type)
             .map_err(|error| refuse(error.message().to_string()))?;
         // A field named like a column could not be told from it: Iceberg
         // lets only a column's own identity field share its name.
-        if transform != Transform::Identity && schema.field_by_name(&field_name).is_some() {
+        if transform != Transform::Identity
+            && schema.as_struct().field_by_name(&field_name).is_some()
+        {
             return Err(refuse(format!(
                 "its partition field would be named `{field_name}`, as a column of the table is"
             )));
@@ -164,14 +198,20 @@ pub fn build_sort_order(schema: &Schema, sort_by: &[String]) -> Result<SortOrder
     let mut builder = SortOrder::builder();
     builder.with_order_id(1);
     for column in sort_by {
-        let source_id =
+        let source =
             schema
-                .field_id_by_name(column)
+                .as_struct()
+                .field_by_name(column)
                 .ok_or_else(|| Error::UnknownSortColumn {
                     column: column.clone(),
                 })?;
+        if matches!(source.field_type.as_ref(), IcebergType::List(_)) {
+            return Err(Error::ListSortColumn {
+                column: column.clone(),
+            });
+        }
         builder.with_sort_field(SortField {
-            source_id,
+            source_id: source.id,
             transform: Transform::Identity,
             direction: SortDirection::Ascending,
             null_order: NullOrder::First,
@@ -206,7 +246,7 @@ pub fn find_writer_sort_order_id(metadata: &TableMetadata, columns: &[Column]) -
             && schema
                 .name_by_field_id(field.source_id)
                 .and_then(|name| columns.iter().find(|column| column.name == name))
-                .is_some_and(|column| column.col_type != Type::UInt64)
+                .is_some_and(|column| !matches!(column.col_type, Type::UInt64 | Type::List(_)))
     };
     if !order.fields.iter().all(is_written_in_order) {
         return None;
@@ -214,19 +254,25 @@ pub fn find_writer_sort_order_id(metadata: &TableMetadata, columns: &[Column]) -
     i32::try_from(order.order_id).ok()
 }
 
-/// The [`NAME_MAPPING_PROPERTY`] value for `schema`: every top-level field
-/// resolvable by its name, for files written without field ids.
+/// The name mapping for files written without field ids. An element has
+/// its own id and is resolved relative to its enclosing list.
 pub fn name_mapping_property(schema: &Schema) -> String {
-    let mapping: Vec<serde_json::Value> = schema
+    fn mapping(field: &NestedField) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "field-id": field.id,
+            "names": [&field.name],
+        });
+        if let IcebergType::List(list) = field.field_type.as_ref() {
+            entry["fields"] = serde_json::Value::Array(vec![mapping(&list.element_field)]);
+        }
+        entry
+    }
+
+    let fields = schema
         .as_struct()
         .fields()
         .iter()
-        .map(|field| {
-            serde_json::json!({
-                "field-id": field.id,
-                "names": [field.name.clone()],
-            })
-        })
+        .map(|field| mapping(field))
         .collect();
-    serde_json::Value::Array(mapping).to_string()
+    serde_json::Value::Array(fields).to_string()
 }
