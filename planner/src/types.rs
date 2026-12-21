@@ -16,11 +16,12 @@
 
 use arrow_array::{
     ArrayRef, BooleanArray, Decimal64Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, Scalar, StringViewArray,
-    StructArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int16Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, ListArray, Scalar,
+    StringViewArray, StructArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
-use arrow_buffer::IntervalMonthDayNano;
-use arrow_schema::{DataType, IntervalUnit, TimeUnit};
+use arrow_buffer::{IntervalMonthDayNano, OffsetBuffer};
+use arrow_schema::{DataType, Field, IntervalUnit, TimeUnit};
 use duckdb_planner::duckdb_bridge::duckdb_types::LogicalTypeId;
 use duckdb_planner::{BoundLogicalType, ExtraTypeInfo, ScalarValue};
 use std::fmt;
@@ -124,8 +125,8 @@ pub enum Type {
     TimestampTzNs,
     /// DuckDB `UUID`. Declarable but not yet read, like [`Type::Binary`].
     Uuid,
-    /// DuckDB `LIST`: any number of values of one type per row. Declarable
-    /// but not yet read, like [`Type::Binary`].
+    /// A variable-length sequence of values of one type. The list and its
+    /// elements can independently be NULL.
     List(Box<Type>),
     /// DuckDB `MAP`: any number of key and value pairs per row. Declarable
     /// but not yet read, like [`Type::Binary`].
@@ -141,6 +142,13 @@ impl Type {
     /// a query that reads a column a scan cannot decode is refused when it
     /// is planned.
     pub fn is_scannable(&self) -> bool {
+        if let Type::List(element) = self {
+            return element.is_scannable()
+                && !matches!(
+                    element.as_ref(),
+                    Type::Variant | Type::Interval | Type::Int128
+                );
+        }
         !matches!(
             self,
             Type::Struct(_)
@@ -149,7 +157,6 @@ impl Type {
                 | Type::TimestampNs
                 | Type::TimestampTzNs
                 | Type::Uuid
-                | Type::List(_)
                 | Type::Map { .. }
         )
     }
@@ -254,6 +261,16 @@ pub const MICROS_PER_DAY: i64 = NANOS_PER_DAY / NANOS_PER_MICRO;
 /// field intact instead of folding it through this.
 pub(crate) const DAYS_PER_MONTH: i32 = 30;
 
+/// A standalone empty or null-only list can reach the bridge with an
+/// unresolved element type. DuckDB exposes these results as INTEGER[].
+fn list_element_type(bound: BoundLogicalType) -> Result<Type, Error> {
+    if bound.id == LogicalTypeId::SQLNULL {
+        Ok(Type::Int32)
+    } else {
+        type_from_logical(bound)
+    }
+}
+
 /// DuckDB [`BoundLogicalType`] -> Pivot [`Type`] (fallible, returns `Err` for
 /// unmapped DuckDB types, including an id whose [`ExtraTypeInfo`] payload
 /// does not match it).
@@ -286,6 +303,9 @@ pub fn type_from_logical(bound: BoundLogicalType) -> Result<Type, Error> {
         (LogicalTypeId::TIMESTAMP_TZ, ExtraTypeInfo::None) => Ok(Type::TimestampTz),
         (LogicalTypeId::INTERVAL, ExtraTypeInfo::None) => Ok(Type::Interval),
         (LogicalTypeId::VARIANT, ExtraTypeInfo::None) => Ok(Type::Variant),
+        (LogicalTypeId::LIST, ExtraTypeInfo::List(element)) => {
+            Ok(Type::List(Box::new(list_element_type(*element)?)))
+        }
         (LogicalTypeId::STRUCT, ExtraTypeInfo::Struct(fields)) => Ok(Type::Struct(
             fields
                 .into_iter()
@@ -510,6 +530,9 @@ pub fn type_from_physical(data_type: &DataType) -> Option<Type> {
         }
         DataType::Interval(IntervalUnit::MonthDayNano) => Some(Type::Interval),
         other if *other == variant_struct_type() => Some(Type::Variant),
+        DataType::List(element) => Some(Type::List(Box::new(type_from_physical(
+            element.data_type(),
+        )?))),
         DataType::Struct(fields) => Some(Type::Struct(
             fields
                 .iter()
@@ -700,6 +723,31 @@ pub fn build_scalar_value(value: ScalarValue) -> Result<Scalar<ArrayRef>, Error>
                 .into_inner(),
             )
         }
+        ScalarValue::List {
+            element_type,
+            elements,
+        } => {
+            let data_type = physical_arrow_type(&list_element_type(element_type)?);
+            let values = if elements.is_empty() {
+                arrow_array::new_empty_array(&data_type)
+            } else {
+                let arrays = elements
+                    .into_iter()
+                    .map(|element| match element {
+                        ScalarValue::Null(_) => Ok(arrow_array::new_null_array(&data_type, 1)),
+                        value => Ok(build_scalar_value(value)?.into_inner()),
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                let arrays = arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+                arrow::compute::concat(&arrays)?
+            };
+            Arc::new(ListArray::try_new(
+                Arc::new(Field::new("element", data_type, true)),
+                OffsetBuffer::from_lengths([values.len()]),
+                values,
+                None,
+            )?)
+        }
         // A struct constant is a one-row struct column whose child columns are
         // the field constants. Each field is declared nullable, matching
         // `physical_arrow_type`, so a constant struct and a computed one of
@@ -770,6 +818,11 @@ mod tests {
             Type::TimestampTz,
             Type::Interval,
             Type::Variant,
+            Type::List(Box::new(Type::Utf8)),
+            Type::List(Box::new(Type::List(Box::new(Type::Decimal {
+                precision: 10,
+                scale: 2,
+            })))),
             Type::Struct(vec![
                 StructField {
                     name: "label".to_string(),

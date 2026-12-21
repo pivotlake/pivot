@@ -205,23 +205,27 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
             }
             DecompressedPageType::Data(data) => {
                 let rows = data.header.num_values as u32;
-                open.pages.insert_page(
-                    column,
-                    page.idx,
-                    page.first_row,
-                    rows,
-                    PageContent::Data(data),
-                );
+                open.pages
+                    .insert_page(
+                        column,
+                        page.idx,
+                        page.first_row,
+                        rows,
+                        PageContent::Data(data),
+                    )
+                    .map_err(crate::op_err)?;
             }
             DecompressedPageType::SkippedData { header } => {
                 let rows = header.num_values as u32;
-                open.pages.insert_page(
-                    column,
-                    page.idx,
-                    page.first_row,
-                    rows,
-                    PageContent::Skipped(header),
-                );
+                open.pages
+                    .insert_page(
+                        column,
+                        page.idx,
+                        page.first_row,
+                        rows,
+                        PageContent::Skipped(header),
+                    )
+                    .map_err(crate::op_err)?;
             }
         }
         self.emit_ready_ranges(row_group_index, output)
@@ -266,6 +270,7 @@ mod tests {
                 total_compressed_size: 0,
                 total_uncompressed_size: 0,
                 max_def_level: 0,
+                list: None,
                 physical_type: 0,
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: true,

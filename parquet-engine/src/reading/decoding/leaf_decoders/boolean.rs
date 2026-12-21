@@ -354,6 +354,7 @@ mod tests {
             idx: 0,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data,
                 filter_mask,

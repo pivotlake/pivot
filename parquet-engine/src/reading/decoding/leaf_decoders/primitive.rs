@@ -399,6 +399,8 @@ where
 {
     type Builder = PrimitiveBuilder<T>;
 
+    const BYTE_STREAM_WIDTH: Option<usize> = Some(T::Native::PHYSICAL_SIZE);
+
     type Plain = PrimitivePlainDecoder<T>;
     type DeltaBinaryPacked = <T::Native as DeltaPacking>::Decoder<T>;
     type DeltaLengthByteArray = Unsupported<PrimitiveBuilder<T>>;
@@ -611,6 +613,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: None,
@@ -632,6 +635,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: buffers.into_iter().map(Bytes::from).collect(),
                 filter_mask: None,
@@ -848,6 +852,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: Some(filter_mask),

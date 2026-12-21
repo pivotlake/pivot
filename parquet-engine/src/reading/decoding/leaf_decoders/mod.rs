@@ -38,6 +38,10 @@ pub(crate) mod delta_binary_packed;
 pub use delta_binary_packed::{DeltaDecoder, DeltaPacking, FromDelta};
 
 mod levels;
+pub(crate) use levels::decode_list_levels;
+
+mod list;
+pub use list::ListDecoder;
 
 mod primitive;
 pub use primitive::{PrimitiveLeafDecoder, TimestampMicrosecondLeafDecoder};
@@ -59,6 +63,14 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Invalid Parquet LIST: {0}")]
+    InvalidList(&'static str),
+    #[error("Invalid Parquet level stream: {0}")]
+    InvalidLevels(&'static str),
+    #[error("BYTE_STREAM_SPLIT page has {actual} value bytes, expected {expected}")]
+    ByteStreamLength { actual: usize, expected: usize },
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
     #[error("No pages are ready")]
     NoPagesReady,
     #[error("Dict page empty")]
@@ -169,6 +181,10 @@ pub use dispatch::arrays::ArrayBuilder;
 /// buffer shape allowed (see [`DictFromBytes`] and [`DictFromVecBytes`]).
 pub trait LeafType {
     type Builder: ArrayBuilder;
+
+    /// Physical width of a value in bytes for BYTE_STREAM_SPLIT. Boolean
+    /// and variable-width leaves cannot use that encoding.
+    const BYTE_STREAM_WIDTH: Option<usize> = None;
 
     type Plain: DecodePlain<Builder = Self::Builder>;
     type DeltaBinaryPacked: DecodeEncoding<Builder = Self::Builder>;

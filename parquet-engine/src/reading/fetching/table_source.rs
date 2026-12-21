@@ -552,6 +552,7 @@ mod tests {
                 total_compressed_size: compressed_size,
                 total_uncompressed_size: compressed_size,
                 max_def_level: 0,
+                list: None,
                 physical_type: 0,
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: false,

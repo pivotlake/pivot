@@ -8,7 +8,7 @@ use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::types::metadata::{
-    ColumnChunkMeta, FileLeafStatistics, FileStatistics, RowGroupMetadata,
+    ColumnChunkMeta, FileLeafStatistics, FileStatistics, ListChunk, RowGroupMetadata,
 };
 
 /// An estimate of the memory `row_groups`, those one footer read produced
@@ -25,12 +25,24 @@ pub fn estimate_footer_heap_bytes(row_groups: &[Arc<RowGroupMetadata>]) -> u64 {
                     + measure_allocation(
                         row_group.columns.capacity() * size_of::<ColumnChunkMeta>(),
                     )
+                    + row_group
+                        .columns
+                        .iter()
+                        .filter(|chunk| chunk.list.is_some())
+                        .count()
+                        * measure_shared_allocation(size_of::<ListChunk>())
                     + measure_shared_allocation(size_of::<AtomicUsize>())
             })
             .sum::<usize>();
     let shared_bytes = row_groups.first().map_or(0, |row_group| {
         row_group.open_file.heap_bytes()
             + estimate_schema_bytes(&row_group.schema)
+            + row_group
+                .columns
+                .iter()
+                .filter_map(|chunk| chunk.list.as_ref())
+                .map(|list| measure_shared_allocation(list.defined.len()))
+                .sum::<usize>()
             + estimate_statistics_bytes(&row_group.statistics)
     });
     (own_bytes + shared_bytes) as u64

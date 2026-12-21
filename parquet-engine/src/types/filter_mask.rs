@@ -107,6 +107,37 @@ impl FilterMask {
         }
     }
 
+    /// A repeated page expands its row selection into a selection of leaf
+    /// entries. Avoid allocating a mask for a page with every entry kept.
+    pub(crate) fn from_selection(selection: impl Iterator<Item = bool>) -> Option<Self> {
+        let mut previous = true;
+        let mut run_ends = Vec::new();
+        let mut values = Vec::new();
+        let mut total_rows = 0;
+        let mut len = 0;
+        for keep in selection {
+            if keep != previous {
+                if len > 0 {
+                    run_ends.push(len);
+                    values.push(previous);
+                }
+                previous = keep;
+            }
+            len += 1;
+            total_rows += usize::from(keep);
+        }
+        if len as usize == total_rows {
+            return None;
+        }
+        run_ends.push(len);
+        values.push(previous);
+        Some(Self {
+            total_rows,
+            filters: RunArray::try_new(&Int32Array::from(run_ends), &BooleanArray::from(values))
+                .expect("selection emits one value per non-empty run"),
+        })
+    }
+
     /// Returns `true` when every run is `false` (no rows to keep).
     pub fn all_false(&self) -> bool {
         self.filters

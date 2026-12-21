@@ -2,6 +2,7 @@
 //! them when its footer is read.
 
 use planner::catalog::Column;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The columns a table declares, paired with the rule that matches a file's
@@ -11,6 +12,8 @@ use std::sync::Arc;
 pub struct TableColumns {
     columns: Arc<[Column]>,
     resolution: ColumnResolution,
+    /// For a list field id, the id of its element, itself possibly a list.
+    list_elements: Arc<HashMap<i32, i32>>,
 }
 
 /// How a file's columns are matched to the declared ones.
@@ -34,6 +37,7 @@ impl TableColumns {
         Self {
             columns: columns.into(),
             resolution: ColumnResolution::ByName,
+            list_elements: Default::default(),
         }
     }
 
@@ -53,7 +57,18 @@ impl TableColumns {
         Self {
             columns,
             resolution: ColumnResolution::ByFieldId(field_ids),
+            list_elements: Default::default(),
         }
+    }
+
+    /// Check the element ids of lists in files that carry field ids.
+    pub fn with_list_elements(mut self, elements: HashMap<i32, i32>) -> Self {
+        self.list_elements = Arc::new(elements);
+        self
+    }
+
+    pub(crate) fn element_id(&self, list_id: i32) -> Option<i32> {
+        self.list_elements.get(&list_id).copied()
     }
 
     pub fn columns(&self) -> &[Column] {

@@ -21,6 +21,15 @@ read_parquet(path)
 
 Reads Parquet files from local disk, Amazon S3 (`s3://`), or Google Cloud
 Storage (`gs://`). The result has the files' own column names and types.
+Parquet `LIST` columns appear as [lists](/docs/reference/data-types/#lists),
+including nested lists. You can select a list directly or filter rows by
+its length.
+
+```sql
+SELECT id, samples
+FROM read_parquet('readings.parquet')
+WHERE length(samples) > 0;
+```
 
 ```sql
 SELECT count(*)

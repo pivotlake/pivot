@@ -1866,12 +1866,16 @@ fn missing_tables_and_nested_namespaces_do_not_bind() {
 }
 
 /// `id BIGINT NOT NULL` beside one column of every kind no scan reads: a
-/// list, a map, a struct, a uuid and a binary.
+/// list of binary values, a map, a struct, a uuid and a binary.
 fn unreadable_columns_schema() -> Schema {
     // The ids are the ones a catalog assigns: the columns first, then the
     // fields nested in them.
     let string = || Type::Primitive(PrimitiveType::String);
-    let tags = ListType::new(Arc::new(NestedField::list_element(7, string(), true)));
+    let tags = ListType::new(Arc::new(NestedField::list_element(
+        7,
+        Type::Primitive(PrimitiveType::Binary),
+        true,
+    )));
     let labels = MapType::new(
         Arc::new(NestedField::map_key_element(8, string())),
         Arc::new(NestedField::map_value_element(9, string(), true)),
@@ -1935,10 +1939,7 @@ fn a_query_reading_a_column_no_scan_reads_is_refused_naming_it() {
     harness.drop_table(&namespace, "events");
     harness.drop_namespace(&namespace);
 
-    assert!(
-        errors[0].contains("\"tags\" has type VARCHAR[]"),
-        "{errors:?}"
-    );
+    assert!(errors[0].contains("\"tags\" has type BLOB[]"), "{errors:?}");
     assert!(
         errors[1].contains("\"labels\" has type MAP(VARCHAR, VARCHAR)"),
         "{errors:?}"
@@ -6465,6 +6466,85 @@ fn a_table_whose_property_names_a_variant_is_refused() {
 
     assert!(
         error.contains("pivot.logical-types") && error.contains("Variant"),
+        "{error}"
+    );
+}
+
+fn list_schema() -> Schema {
+    schema(
+        0,
+        vec![
+            field(1, "id", PrimitiveType::Long),
+            Arc::new(NestedField::optional(
+                2,
+                "items",
+                Type::List(ListType::new(Arc::new(NestedField::list_element(
+                    3,
+                    Type::Primitive(PrimitiveType::Long),
+                    true,
+                )))),
+            )),
+        ],
+    )
+}
+
+#[test]
+fn reads_lists_written_by_iceberg() {
+    use arrow_array::builder::{Int64Builder, ListBuilder};
+
+    let Some(harness) = harness() else { return };
+    let lists = list_schema();
+    let arrow = Arc::new(schema_to_arrow_schema(&lists).unwrap());
+    let arrow_schema::DataType::List(element) = arrow.field(1).data_type() else {
+        unreachable!()
+    };
+    let mut builder = ListBuilder::new(Int64Builder::new()).with_field(element.clone());
+    builder.append_value([Some(8), Some(9)]);
+    builder.append(true);
+    builder.append_null();
+    let data = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap();
+    let namespace = harness.namespace("list_values", "orders", lists);
+    harness.append(&namespace, "orders", data);
+    let (catalog, mut planner) = harness.pivot();
+
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT items FROM list_values.orders ORDER BY id",
+    );
+
+    harness.drop_table(&namespace, "orders");
+    harness.drop_namespace(&namespace);
+    let items: Vec<_> = rows
+        .iter()
+        .flat_map(|batch| batch.column(0).as_list::<i32>().iter())
+        .map(|row| row.map(|values| values.as_primitive::<Int64Type>().values().to_vec()))
+        .collect();
+    assert_eq!(items, [Some(vec![8, 9]), Some(vec![]), None]);
+}
+
+#[test]
+fn inserts_into_tables_with_list_columns_are_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("list_writes", "orders", list_schema());
+    let (catalog, mut planner) = harness.pivot();
+    let error = harness.plan_error(
+        &catalog,
+        &mut planner,
+        "INSERT INTO list_writes.orders (id) VALUES (1)",
+    );
+
+    harness.drop_table(&namespace, "orders");
+    harness.drop_namespace(&namespace);
+    assert!(
+        error.contains("cannot write") && error.contains("items"),
         "{error}"
     );
 }

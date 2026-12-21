@@ -613,3 +613,37 @@ fn binding_captures_the_matching_file_set() {
     assert_eq!(first_int64(&batches), 1);
     assert_eq!(first_int64(&run_sql(&sql)), 2);
 }
+
+#[test]
+fn read_parquet_infers_nullable_list_columns_and_filters_by_their_length() {
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::cast::AsArray;
+
+    let external = TempDir::new().unwrap();
+    let path = external.path().join("readings.parquet");
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    tags.append_null();
+    tags.append(true);
+    tags.append_value([Some("indoor"), None]);
+    tags.append_value([Some("outdoor")]);
+    let batch =
+        RecordBatch::try_from_iter([("tags", Arc::new(tags.finish()) as arrow_array::ArrayRef)])
+            .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let sql = format!(
+        "SELECT tags FROM read_parquet({}) WHERE length(tags) = 2",
+        quote_sql_string(&path.to_string_lossy())
+    );
+
+    let batches = run_sql(&sql);
+
+    assert_eq!(batches[0].num_rows(), 1);
+    let tags = batches[0].column(0).as_list::<i32>();
+    assert_eq!(
+        tags.value(0).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("indoor"), None]
+    );
+}

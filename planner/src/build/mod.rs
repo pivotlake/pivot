@@ -49,22 +49,30 @@ use context::BuildCtx;
 pub(crate) fn build_plan(root: LogicalOp<'_>) -> Result<PlanNode, plan::Error> {
     let mut ctx = BuildCtx::default();
     let plan = build_statement(root, &mut ctx)?;
-    reject_struct_outputs(&plan)?;
+    validate_output_types(&plan)?;
     Ok(render_variant_outputs(plan)?)
 }
 
-/// Refuse a query whose result has a struct column. A struct exists only
-/// inside a query, and the result encoders have no form for one.
-fn reject_struct_outputs(plan: &PlanNode) -> Result<(), plan::Error> {
-    if plan
-        .output_types()?
-        .iter()
-        .any(|column_type| matches!(column_type, Type::Struct(_)))
-    {
-        return Err(OperatorError::Unsupported(
-            "A query cannot return a struct; select its fields instead".to_string(),
-        )
-        .into());
+/// Structs exist only inside a query. Only top-level VARIANT values go
+/// through the JSON projection below, so never expose their storage as
+/// the elements of a list.
+fn validate_output_types(plan: &PlanNode) -> Result<(), plan::Error> {
+    for mut column_type in plan.output_types()?.iter() {
+        while let Type::List(element) = column_type {
+            if **element == Type::Variant {
+                return Err(OperatorError::Unsupported(
+                    "A query cannot return a LIST of VARIANT values".into(),
+                )
+                .into());
+            }
+            column_type = element;
+        }
+        if matches!(column_type, Type::Struct(_)) {
+            return Err(OperatorError::Unsupported(
+                "A query cannot return a struct; select its fields instead".to_string(),
+            )
+            .into());
+        }
     }
     Ok(())
 }

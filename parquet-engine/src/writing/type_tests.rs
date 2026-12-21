@@ -14,14 +14,16 @@ use std::sync::Arc;
 
 use crate::{ParquetTable, table_input};
 use arrow::compute::cast;
+use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
     Int32Type, Int64Type, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, BinaryViewArray, BooleanArray, Date32Array,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryViewArray, BooleanArray, Date32Array, ListArray,
     PrimitiveArray, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
 };
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dispatch::{Dispatch, Projection, values_input};
 
@@ -290,6 +292,61 @@ fn assert_round_trips(cases: Vec<Case>) {
     }
 }
 
+/// A nullable list with empty rows and differently sized nonempty rows.
+/// The pattern consumes four elements for every four rows.
+fn in_lists(values: ArrayRef) -> ArrayRef {
+    let lengths = [0, 0, 3, 1].into_iter().cycle().take(ROWS);
+    Arc::new(ListArray::new(
+        Arc::new(Field::new("element", values.data_type().clone(), true)),
+        OffsetBuffer::from_lengths(lengths),
+        values,
+        Some(NullBuffer::from_iter((0..ROWS).map(|row| row % 4 != 0))),
+    ))
+}
+
+#[test]
+fn legacy_lists_decode_repeated_primitives_with_and_without_a_list_group() {
+    use parquet::data_type::Int32Type as ParquetInt32;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let schema = parse_message_type(
+        "message legacy {
+            REPEATED INT32 required_list;
+            OPTIONAL group optional_list (LIST) { REPEATED INT32 array; }
+        }",
+    )
+    .unwrap();
+    let mut writer =
+        SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    // Both columns hold [1, 2], [], either [] or NULL, and [3].
+    for definitions in [[1, 1, 0, 0, 1], [2, 2, 1, 0, 2]] {
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<ParquetInt32>()
+            .write_batch(&[1, 2, 3], Some(&definitions), Some(&[0, 1, 0, 0, 0]))
+            .unwrap();
+        column.close().unwrap();
+    }
+    group.close().unwrap();
+    let bytes = writer.into_inner().unwrap();
+
+    let batch = read_with_pivot(&dispatch, bytes, 2);
+
+    for (i, column) in batch.columns().iter().enumerate() {
+        let lists = column.as_list::<i32>();
+        assert_eq!(lists.value_offsets(), [0, 2, 2, 2, 3]);
+        assert_eq!(lists.null_count(), i);
+        assert_eq!(lists.is_null(2), i == 1);
+        assert_eq!(
+            lists.values().as_primitive::<Int32Type>().values(),
+            &[1, 2, 3]
+        );
+    }
+}
+
 /// The annotation an annotated leaf is written under, as another engine
 /// resolves it. `assert_round_trips` cannot see this: it casts each column back
 /// to the type that went in before comparing, and an integer casts to its
@@ -410,6 +467,27 @@ fn booleans_stored_as_runs_by_another_engine_read_back() {
     let read = read_with_pivot(&dispatch, bytes, 1);
 
     assert_eq!(read.column(0).as_ref(), &values);
+}
+
+#[test]
+fn byte_stream_split_lists_use_only_present_values_for_the_stream_length() {
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let values = arrow_array::Float64Array::from_iter(
+        (0..ROWS).map(|row| (!row.is_multiple_of(7)).then_some(row as f64 * -0.25)),
+    );
+    let lists = in_lists(Arc::new(values));
+    let batch = RecordBatch::try_from_iter([("samples", lists.clone())]).unwrap();
+    let properties = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::BYTE_STREAM_SPLIT)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = writer.into_inner().unwrap();
+
+    let read = read_with_pivot(&dispatch, bytes, 1);
+
+    assert_eq!(read.column(0).as_ref(), lists.as_ref());
 }
 
 /// Every type the writer accepts, one test per type and shape. A type added to

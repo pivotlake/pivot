@@ -64,6 +64,46 @@ See [string and regular expression functions](/docs/reference/functions/strings/
 
 See [date functions](/docs/reference/functions/datetime/) and [interval arithmetic](/docs/reference/functions/arithmetic/#date-and-time-arithmetic) for supported operations.
 
+## Lists
+
+| SQL type | Description | Column | Expression |
+| --- | --- | :---: | :---: |
+| `T[]` | Variable-length list of elements of type `T`. | ✓ | ✓ |
+
+The suffix `[]` indicates a variable-length list. A type such as `INTEGER[][]`
+indicates a nested list. Lists can contain any stored scalar
+type supported by the table, or more lists. Each list and each element can
+be null independently.
+
+```sql
+SELECT id, samples, length(samples) AS sample_count
+FROM read_parquet('readings.parquet')
+ORDER BY id;
+```
+
+| `id` | `samples` | `sample_count` |
+| --- | --- | --- |
+| 1 | `NULL` | `NULL` |
+| 2 | `[]` | 0 |
+| 3 | `[null]` | 1 |
+| 4 | `[10,null,30]` | 3 |
+
+Use `IS NULL` to find missing lists and `length(samples) = 0` to find empty
+ones. `length`, `len`, and `array_length` count outer elements, including
+null elements. A list can contain expressions, as in `[id, id + 1]`.
+An explicit cast such as `[]::VARCHAR[]` gives an empty list its type.
+
+Iceberg tables and [Parquet files](/docs/reference/functions/table-functions/#read_parquet)
+support reading lists. Pivot cannot write list columns.
+The shell and PostgreSQL clients display non-null lists as JSON arrays.
+Non-finite floats appear as the
+strings `"NaN"`, `"Infinity"`, and `"-Infinity"`. Arrow results keep the list type.
+
+Lists cannot contain structs, maps, or variants. Delta tables do not
+support list columns. Use scalar columns for ordering, grouping, join
+keys, and partition keys. [`unnest`](/docs/reference/statements/select/#unnesting-a-list)
+accepts lists written out in the query. It cannot expand a stored list column.
+
 ## VARIANT
 
 | SQL type | Description | Column | Expression |

@@ -21,6 +21,7 @@ impl TextBatch {
     /// Turn a ring-backed Arrow batch into owned display cells while still on
     /// its dispatch worker.
     pub fn from_record_batch(batch: &RecordBatch) -> dispatch::UnaryResult<Self> {
+        let batch = crate::execution::lists_as_text(batch)?;
         let fallback_options = FormatOptions::default();
         let fallback_formatters = batch
             .columns()

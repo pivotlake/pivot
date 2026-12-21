@@ -5,12 +5,14 @@
 //! Thrift footer, converts the Parquet schema to Arrow, and collects
 //! `RowGroupMetadata` entries with globally unique row-group indices.
 
-use crate::thrift::footer::{FileMetaData, PageEncodingStats, Statistics};
+use crate::thrift::footer::{
+    FileMetaData, LogicalType, PageEncodingStats, SchemaElement, Statistics,
+};
 use crate::thrift::general::{Encoding, PageType};
 use crate::thrift::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
 use crate::types::columns::{ColumnResolution, TableColumns};
 use crate::types::leaves::leaf_count;
-use crate::types::metadata::{ColumnChunkMeta, FileLeafStatistics, RowGroupMetadata};
+use crate::types::metadata::{ColumnChunkMeta, FileLeafStatistics, ListChunk, RowGroupMetadata};
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -298,7 +300,8 @@ pub(crate) fn row_groups_from_metadata(
     open_file: dispatch::io::OpenFile,
     table_columns: &TableColumns,
 ) -> Result<Vec<RowGroupMetadata>> {
-    let (file_schema, file_field_ids, leaf_infos) = schema_elements_to_arrow(&file_meta.schema)?;
+    let (file_schema, file_field_ids, leaf_infos) =
+        schema_elements_to_arrow(&file_meta.schema, table_columns)?;
     let file_leaf_count = leaf_infos.len();
     let ColumnLayout {
         schema,
@@ -355,6 +358,12 @@ pub(crate) fn row_groups_from_metadata(
                     total_compressed_size: meta.total_compressed_size,
                     total_uncompressed_size: meta.total_uncompressed_size,
                     max_def_level: leaf_infos[j].def_level,
+                    list: leaf_infos[j].list.as_ref().map(|defined| {
+                        Arc::new(ListChunk {
+                            num_values: meta.num_values,
+                            defined: defined.clone(),
+                        })
+                    }),
                     physical_type,
                     fixed_len_byte_width: leaf_infos[j].type_length,
                     data_pages_all_dictionary,
@@ -388,6 +397,9 @@ pub(crate) fn row_groups_from_metadata(
             .enumerate()
             .map(|(leaf, source)| match source {
                 LeafSource::File(_) if *leaves[leaf].data_type() == REPEATED_LEAF_TYPE => None,
+                // A LIST leaf records element bounds and absent entries,
+                // neither of which describes the list column's rows.
+                LeafSource::File(file_leaf) if leaf_infos[*file_leaf].list.is_some() => None,
                 LeafSource::File(file_leaf) => decode_leaf_statistics(
                     std::mem::take(&mut leaf_stats[*file_leaf]),
                     leaves[leaf].data_type(),
@@ -857,8 +869,10 @@ fn parse_footer_thrift(buf: &[u8]) -> Result<FileMetaData> {
 /// elements, in depth-first (column-chunk) order.
 #[derive(Debug)]
 struct LeafSchemaInfo {
-    /// Maximum definition level (one per optional ancestor plus the leaf).
+    /// One level per optional or repeated node, including the leaf.
     def_level: i16,
+    /// For a LIST, the level of a present list at each depth.
+    list: Option<Arc<[u8]>>,
     /// The element's `type_length` (the byte width of a FIXED_LEN_BYTE_ARRAY
     /// value).
     type_length: Option<i32>,
@@ -868,6 +882,7 @@ struct LeafSchemaInfo {
 /// column's Parquet field id (in schema order), and per-leaf schema facts.
 fn schema_elements_to_arrow(
     elements: &[crate::thrift::footer::SchemaElement],
+    table_columns: &TableColumns,
 ) -> Result<(Schema, Vec<Option<i32>>, Vec<LeafSchemaInfo>)> {
     if elements.is_empty() {
         return Err(Error::IO(io::Error::new(
@@ -880,8 +895,26 @@ fn schema_elements_to_arrow(
     let mut fields = Vec::new();
     let mut field_ids = Vec::new();
     for _ in 0..elements[0].num_children.unwrap_or(0) {
-        field_ids.push(elements.get(cursor).and_then(|element| element.field_id));
-        let (field, next) = parse_schema_element(elements, cursor, 0, 0, false, &mut leaf_infos)?;
+        let element = elements.get(cursor).ok_or_else(|| {
+            Error::InvalidFooter("schema group claims more children than the footer holds".into())
+        })?;
+        field_ids.push(element.field_id);
+        // A top-level repeated primitive is the legacy encoding of a
+        // required list with required elements.
+        let (field, next) = if is_list(element)
+            || (element.repetition_type == Some(2) && element.physical_type.is_some())
+        {
+            match parse_list(elements, cursor, &mut leaf_infos, table_columns) {
+                // Keep unsupported element shapes in the schema so scans
+                // can still read the file's other columns.
+                Err(Error::UnsupportedType(_)) => {
+                    parse_schema_element(elements, cursor, 0, 0, false, &mut leaf_infos)?
+                }
+                result => result?,
+            }
+        } else {
+            parse_schema_element(elements, cursor, 0, 0, false, &mut leaf_infos)?
+        };
         fields.push(field);
         cursor = next;
     }
@@ -893,7 +926,7 @@ fn schema_elements_to_arrow(
 /// a malformed or hostile footer can't overflow the stack through
 /// [`parse_schema_element`]'s per-level recursion, which would abort the
 /// process rather than fail the load.
-const MAX_SCHEMA_DEPTH: usize = 128;
+pub(crate) const MAX_SCHEMA_DEPTH: usize = 128;
 
 /// Reconcile a file's parsed schema with the table's declared column types,
 /// matched by column name: a file may carry more columns than the table
@@ -923,43 +956,16 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
             let Some(declared) = declared_by_name.get(&field.name().to_lowercase()) else {
                 return Ok(field.clone());
             };
+            if !declared.is_scannable() {
+                return Ok(field.clone());
+            }
             let file_type = field.data_type();
-            if **declared == Type::Utf8 && *file_type == DataType::BinaryView {
-                return Ok(Arc::new(
-                    field.as_ref().clone().with_data_type(DataType::Utf8View),
-                ));
-            }
-            // A pivot timestamp counts microseconds (see `Type::Timestamp`),
-            // and both timestamp types share that INT64 storage: the file's
-            // `is_adjusted_to_utc` flag and the declaration disagree only
-            // about zone-ness, which the declaration decides. So a declared
-            // timestamp column accepts any microsecond-timestamp leaf, and
-            // also a bare INT64 one (which says nothing about its own unit),
-            // re-labelling it to the declared type; that is how a file written
-            // by another engine, or by an older pivot, reads. A leaf in any
-            // other timestamp unit falls through to the mismatch below.
-            if matches!(declared, Type::Timestamp | Type::TimestampTz)
-                && matches!(
-                    file_type,
-                    DataType::Int64 | DataType::Timestamp(TimeUnit::Microsecond, _)
-                )
-            {
-                return Ok(Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(planner::types::physical_arrow_type(declared)),
-                ));
-            }
-            let matches_declared = match declared {
-                Type::Variant => matches!(file_type, DataType::Struct(_)),
-                // No scan reads the column, so whatever the file stores for
-                // it is left as the file describes it.
-                unreadable if !unreadable.is_scannable() => true,
-                _ => *file_type == planner::types::physical_arrow_type(declared),
-            };
-            if matches_declared {
-                Ok(field.clone())
+            if let Some(data_type) = reconcile_type(file_type, declared) {
+                if &data_type == file_type {
+                    Ok(field.clone())
+                } else {
+                    Ok(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+                }
             } else {
                 Err(Error::DeclaredTypeMismatch {
                     column: field.name().clone(),
@@ -972,16 +978,36 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
     Ok(Schema::new(fields))
 }
 
+/// Apply the same declared-type rules to a list element as to a scalar.
+/// A timestamp declaration determines the zone of a file's microsecond
+/// timestamp or bare INT64. Other timestamp units fail footer parsing.
+fn reconcile_type(file_type: &DataType, declared: &Type) -> Option<DataType> {
+    match (file_type, declared) {
+        (DataType::List(field), Type::List(element)) => {
+            let child = reconcile_type(field.data_type(), element)?;
+            Some(DataType::List(Arc::new(
+                field.as_ref().clone().with_data_type(child),
+            )))
+        }
+        (DataType::BinaryView, Type::Utf8) => Some(DataType::Utf8View),
+        (
+            DataType::Int64 | DataType::Timestamp(TimeUnit::Microsecond, _),
+            Type::Timestamp | Type::TimestampTz,
+        ) => Some(planner::types::physical_arrow_type(declared)),
+        (DataType::Struct(_), Type::Variant) => Some(file_type.clone()),
+        _ if *file_type == planner::types::physical_arrow_type(declared) => Some(file_type.clone()),
+        _ => None,
+    }
+}
+
 /// Parse the subtree rooted at `elements[idx]`. `parent_def` is the definition
 /// level contributed by ancestors (each optional ancestor adds one). Returns
 /// the Arrow field and the index just past this subtree, appending one entry
 /// per leaf to `leaf_infos` in depth-first (column-chunk) order.
 ///
-/// A leaf at or under a REPEATED element (the LIST/MAP encodings) needs
-/// repetition-level decoding, which the page decoder does not do. It keeps
-/// its place among the leaves as a [`REPEATED_LEAF_TYPE`] field, so a file
-/// holding one still serves its other columns; `under_repeated` says an
-/// ancestor is REPEATED.
+/// Outside the LIST shapes handled by [`parse_list`], a leaf at or under
+/// a REPEATED element keeps its place as a [`REPEATED_LEAF_TYPE`] field so
+/// the file still serves its other columns.
 fn parse_schema_element(
     elements: &[crate::thrift::footer::SchemaElement],
     idx: usize,
@@ -990,7 +1016,6 @@ fn parse_schema_element(
     under_repeated: bool,
     leaf_infos: &mut Vec<LeafSchemaInfo>,
 ) -> Result<(Field, usize)> {
-    use crate::thrift::footer::LogicalType;
     // The cursor is driven by each group's *claimed* child count, so a
     // malformed footer can point past the element list; fail the load
     // instead of panicking mid-fetch.
@@ -1046,6 +1071,7 @@ fn parse_schema_element(
         _ => {
             leaf_infos.push(LeafSchemaInfo {
                 def_level,
+                list: None,
                 type_length: elem.type_length,
             });
             let data_type = if under_repeated {
@@ -1058,10 +1084,115 @@ fn parse_schema_element(
     }
 }
 
-/// The Arrow type standing for a file leaf at or under a REPEATED element. A
+/// Placeholder for a leaf under an unsupported REPEATED element. A
 /// leaf there cannot keep its own type: its pages carry repetition levels, so
 /// a decoder built for that type would misread them.
 pub const REPEATED_LEAF_TYPE: DataType = DataType::Null;
+
+fn is_list(element: &SchemaElement) -> bool {
+    element.logical_type == Some(LogicalType::List)
+        || element.converted_type == Some(super::arrow_map::CONVERTED_LIST)
+}
+
+/// A LIST has one repeated group and one element, which may itself be
+/// a LIST. Its element's name is conventional, not significant. Keep the
+/// file's nullability in the levels and expose the same nullable element
+/// type across files so batches from different writers can be combined.
+fn parse_list(
+    elements: &[SchemaElement],
+    start: usize,
+    leaf_infos: &mut Vec<LeafSchemaInfo>,
+    table_columns: &TableColumns,
+) -> Result<(Field, usize)> {
+    let outer = &elements[start];
+    let invalid = || Error::InvalidFooter(format!("malformed LIST column '{}'", outer.name));
+    let mut index = start;
+    let mut defined = Vec::new();
+    let mut level = 0u8;
+    let mut field = outer;
+    while is_list(field) {
+        if index - start + 2 >= MAX_SCHEMA_DEPTH {
+            return Err(Error::InvalidFooter(format!(
+                "schema nesting exceeds {MAX_SCHEMA_DEPTH} levels"
+            )));
+        }
+        if !matches!(field.repetition_type, Some(0 | 1))
+            || field.num_children != Some(1)
+            || field.physical_type.is_some()
+        {
+            return Err(invalid());
+        }
+        level += u8::from(field.repetition_type == Some(1));
+        defined.push(level);
+        level += 1;
+        index += 1;
+        let repeated = elements.get(index).ok_or_else(invalid)?;
+        if repeated.repetition_type != Some(2) {
+            return Err(invalid());
+        }
+        let expected_id = field.field_id.and_then(|id| table_columns.element_id(id));
+        let check_id = |element: &SchemaElement| -> Result<()> {
+            if let (Some(expected), Some(actual)) = (expected_id, element.field_id)
+                && expected != actual
+            {
+                return Err(Error::InvalidFooter(format!(
+                    "LIST column '{}' expected element field id {expected}, found {actual}",
+                    outer.name
+                )));
+            }
+            Ok(())
+        };
+        if repeated.physical_type.is_some() {
+            // Legacy two-level LIST with a repeated primitive.
+            check_id(repeated)?;
+            field = repeated;
+            break;
+        }
+        // A group called array or <parent>_tuple denotes a struct
+        // element under the Parquet compatibility rules.
+        if repeated.num_children != Some(1)
+            || repeated.name == "array"
+            || repeated.name == format!("{}_tuple", field.name)
+            || is_list(repeated)
+        {
+            return Err(Error::UnsupportedType(format!(
+                "LIST of groups in '{}'",
+                outer.name
+            )));
+        }
+        index += 1;
+        field = elements.get(index).ok_or_else(invalid)?;
+        check_id(field)?;
+        if !matches!(field.repetition_type, Some(0 | 1)) {
+            return Err(invalid());
+        }
+    }
+    if field.physical_type.is_none() || field.num_children.unwrap_or(0) != 0 || is_list(field) {
+        return Err(Error::UnsupportedType(format!(
+            "LIST element in '{}' is not a primitive or LIST",
+            outer.name
+        )));
+    }
+    if defined.is_empty() {
+        // Unannotated repeated primitive.
+        defined.push(0);
+        level = 1;
+    }
+    level += u8::from(field.repetition_type == Some(1));
+    let mut data_type = super::arrow_map::parquet_to_arrow(field)?;
+    for _ in &defined {
+        data_type = DataType::List(Arc::new(Field::new("element", data_type, true)));
+    }
+    leaf_infos.push(LeafSchemaInfo {
+        def_level: i16::from(level),
+        list: Some(defined.into()),
+        type_length: field.type_length,
+    });
+    Ok((
+        Field::new(&outer.name, data_type, outer.repetition_type == Some(1)),
+        index + 1,
+    ))
+}
 
 /// The canonical Arrow extension type name for a Parquet variant. The reader
 /// stamps it onto a VARIANT group's field and the writer looks for it to decide
@@ -1458,10 +1589,98 @@ mod tests {
         }
     }
 
-    /// The page decoder has no repetition-level support, so a leaf under a
-    /// REPEATED element (the LIST/MAP encoding) is kept as one no scan reads.
     #[test]
-    fn a_leaf_under_a_repeated_element_is_unreadable() {
+    fn legacy_list_layouts_preserve_their_definition_levels() {
+        let mut annotated = schema_element("tags", Some(1), Some(1), None);
+        annotated.converted_type = Some(super::super::arrow_map::CONVERTED_LIST);
+        let elements = [
+            schema_element("root", None, Some(3), None),
+            annotated.clone(),
+            schema_element("item", Some(2), None, Some(2)),
+            schema_element("ids", Some(2), None, Some(2)),
+            SchemaElement {
+                name: "values".into(),
+                ..annotated
+            },
+            schema_element("bag", Some(2), Some(1), None),
+            schema_element("whatever", Some(1), None, Some(2)),
+        ];
+
+        let (schema, _, leaves) =
+            schema_elements_to_arrow(&elements, &TableColumns::by_name(vec![])).unwrap();
+
+        let list = planner::types::physical_arrow_type(&Type::List(Box::new(Type::Int64)));
+        assert!(
+            schema
+                .fields()
+                .iter()
+                .all(|field| field.data_type() == &list)
+        );
+        assert!(schema.field(0).is_nullable());
+        assert!(!schema.field(1).is_nullable());
+        assert_eq!(leaves[0].list.as_deref().unwrap(), [1]);
+        assert_eq!(leaves[0].def_level, 2);
+        assert_eq!(leaves[1].list.as_deref().unwrap(), [0]);
+        assert_eq!(leaves[1].def_level, 1);
+        assert_eq!(leaves[2].list.as_deref().unwrap(), [1]);
+        assert_eq!(leaves[2].def_level, 3);
+    }
+
+    #[test]
+    fn malformed_lists_fail_the_load_but_struct_elements_remain_in_the_schema() {
+        let mut list = schema_element("tags", Some(1), Some(1), None);
+        list.logical_type = Some(LogicalType::List);
+        let mut elements = vec![
+            schema_element("root", None, Some(1), None),
+            list,
+            schema_element("list", Some(2), Some(1), None),
+            schema_element("element", Some(1), None, Some(2)),
+        ];
+        let load = |schema: &[SchemaElement]| {
+            schema_elements_to_arrow(schema, &TableColumns::by_name(vec![]))
+        };
+
+        assert!(matches!(load(&elements[..3]), Err(Error::InvalidFooter(_))));
+        elements[2].repetition_type = Some(1);
+        assert!(matches!(load(&elements), Err(Error::InvalidFooter(_))));
+        elements[2].repetition_type = Some(2);
+        for name in ["array", "tags_tuple"] {
+            elements[2].name = name.into();
+            let (schema, _, _) = load(&elements).unwrap();
+            let leaves = crate::types::leaves::leaf_fields(schema.fields());
+            assert_eq!(*leaves[0].data_type(), REPEATED_LEAF_TYPE);
+        }
+        elements[2].name = "list".into();
+        elements[1].num_children = Some(2);
+        assert!(matches!(load(&elements), Err(Error::InvalidFooter(_))));
+    }
+
+    #[test]
+    fn list_element_ids_are_checked_even_after_a_rename() {
+        let mut elements = [
+            schema_element("root", None, Some(1), None),
+            schema_element("old_name", Some(0), Some(1), None),
+            schema_element("list", Some(2), Some(1), None),
+            schema_element("element", Some(0), None, Some(2)),
+        ];
+        elements[1].logical_type = Some(LogicalType::List);
+        elements[1].field_id = Some(7);
+        elements[3].field_id = Some(8);
+        let declared = declared_by_field_id(vec![("tags", Type::List(Box::new(Type::Int64)), 7)])
+            .with_list_elements([(7, 42)].into());
+
+        let err = schema_elements_to_arrow(&elements, &declared).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("expected element field id 42, found 8"),
+            "{err}"
+        );
+    }
+
+    /// A repeated group with no LIST annotation is not a list of scalars.
+    #[test]
+    fn a_leaf_under_an_unannotated_repeated_group_is_unreadable() {
         let elements = vec![
             schema_element("root", None, Some(1), None),
             schema_element("tags", Some(1), Some(1), None),
@@ -1469,7 +1688,8 @@ mod tests {
             schema_element("element", Some(1), None, Some(2)),
         ];
 
-        let (schema, _, leaf_infos) = schema_elements_to_arrow(&elements).unwrap();
+        let (schema, _, leaf_infos) =
+            schema_elements_to_arrow(&elements, &TableColumns::by_name(vec![])).unwrap();
 
         let leaves = crate::types::leaves::leaf_fields(schema.fields());
         assert_eq!(leaf_infos.len(), 1);
@@ -1477,19 +1697,23 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_list_column_accepts_a_file_column_the_decoder_cannot_read() {
+    fn only_an_unscannable_list_accepts_an_unreadable_file_column() {
         let elements = vec![
             schema_element("root", None, Some(1), None),
             schema_element("tags", Some(1), Some(1), None),
             schema_element("list", Some(2), Some(1), None),
             schema_element("element", Some(1), None, Some(2)),
         ];
-        let (schema, _, _) = schema_elements_to_arrow(&elements).unwrap();
+        let (schema, _, _) =
+            schema_elements_to_arrow(&elements, &TableColumns::by_name(vec![])).unwrap();
         let declared = [column("tags", Type::List(Box::new(Type::Int64)))];
 
-        let reconciled = apply_declared_types(schema, &declared);
-
-        assert!(reconciled.is_ok(), "{reconciled:?}");
+        assert!(matches!(
+            apply_declared_types(schema.clone(), &declared),
+            Err(Error::DeclaredTypeMismatch { .. })
+        ));
+        let unsupported = [column("tags", Type::List(Box::new(Type::Binary)))];
+        apply_declared_types(schema, &unsupported).unwrap();
     }
 
     /// A group claiming more children than the footer holds is malformed and
@@ -1501,7 +1725,7 @@ mod tests {
             schema_element("a", Some(1), None, Some(2)),
         ];
 
-        let err = schema_elements_to_arrow(&elements).unwrap_err();
+        let err = schema_elements_to_arrow(&elements, &TableColumns::by_name(vec![])).unwrap_err();
 
         assert!(err.to_string().contains("more children"), "{err}");
     }
@@ -1516,7 +1740,7 @@ mod tests {
         }
         elements.push(schema_element("leaf", Some(1), None, Some(2)));
 
-        let err = schema_elements_to_arrow(&elements).unwrap_err();
+        let err = schema_elements_to_arrow(&elements, &TableColumns::by_name(vec![])).unwrap_err();
 
         assert!(err.to_string().contains("nesting"), "{err}");
     }
@@ -1981,6 +2205,11 @@ mod tests {
             ("c", Type::Int64, 3),
             ("b", Type::Int64, 2),
             ("v", Type::Variant, 4),
+            (
+                "tags",
+                Type::List(Box::new(Type::List(Box::new(Type::Utf8)))),
+                5,
+            ),
         ]);
         let loaded = crate::load_file_row_groups(
             test_dispatcher(),
@@ -2033,6 +2262,23 @@ mod tests {
                 .values(),
             &[10, 20, 30]
         );
+    }
+
+    #[test]
+    fn an_absent_nested_list_scans_as_null_rows() {
+        let dir = TempDir::new().unwrap();
+        let table = write_evolved_file(&dir);
+
+        let batch = scan(&table, vec![0, 4]);
+
+        let list = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .unwrap();
+        assert_eq!(list.null_count(), 3);
+        assert_eq!(list.values().len(), 0);
+        assert!(matches!(list.value_type(), DataType::List(_)));
     }
 
     #[test]

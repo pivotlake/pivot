@@ -56,6 +56,8 @@ pub struct PGRowBatch {
 pub enum EncodeError {
     #[error(transparent)]
     Wire(#[from] PgWireError),
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
     /// The stored value is outside the range the Rust date/time type it is
     /// read through can hold, so it has no rendering.
     #[error("{data_type} value {stored} is out of range")]
@@ -68,6 +70,7 @@ pub enum EncodeError {
 
 /// Encode every row of `batch` in the wire `format`.
 pub fn encode_batch(batch: &RecordBatch, format: FieldFormat) -> Result<PGRowBatch, EncodeError> {
+    let batch = crate::execution::lists_as_text(batch)?;
     let fields = build_field_info(&batch.schema(), format);
     let mut encoder = DataRowEncoder::new(fields.clone());
     let mut rows = Vec::with_capacity(batch.num_rows());
@@ -548,6 +551,58 @@ mod tests {
         assert_eq!(decoded[0], vec![Some("hello".to_string())]);
         assert_eq!(decoded[1], vec![Some("".to_string())]);
         assert_eq!(decoded[2], vec![Some("héllo".to_string())]);
+    }
+
+    #[test]
+    fn lists_render_as_json_in_both_wire_formats() {
+        use arrow_array::builder::{ListBuilder, StringViewBuilder};
+
+        let mut lists = ListBuilder::new(StringViewBuilder::new());
+        lists.append_null();
+        lists.append(true);
+        lists.append_value([None::<&str>]);
+        lists.append_value([Some("null"), Some("a,b"), Some("β")]);
+        let values: ArrayRef = Arc::new(lists.finish());
+        let batch = batch(vec![("tags", values.data_type().clone())], vec![values]);
+
+        let text = rows(&batch);
+        let binary = binary_cells(&batch);
+
+        let expected = [
+            None,
+            Some("[]"),
+            Some("[null]"),
+            Some(r#"["null","a,b","β"]"#),
+        ];
+        for (index, value) in expected.into_iter().enumerate() {
+            assert_eq!(text[index][0].as_deref(), value);
+            assert_eq!(binary[index].as_deref(), value.map(str::as_bytes));
+        }
+    }
+
+    #[test]
+    fn list_text_distinguishes_non_finite_floats_from_null_elements() {
+        let values =
+            arrow_array::ListArray::from_iter_primitive::<arrow_array::types::Float64Type, _, _>([
+                Some(vec![
+                    Some(1.5),
+                    None,
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                ]),
+            ]);
+        let batch = batch(
+            vec![("v", values.data_type().clone())],
+            vec![Arc::new(values)],
+        );
+
+        let text = rows(&batch);
+
+        assert_eq!(
+            text[0][0].as_deref(),
+            Some(r#"[1.5,null,"NaN","Infinity","-Infinity"]"#)
+        );
     }
 
     #[test]

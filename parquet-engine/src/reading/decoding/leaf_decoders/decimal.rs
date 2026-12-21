@@ -346,6 +346,8 @@ pub struct DecimalLeaf<T, S>(PhantomData<(T, S)>);
 impl<T: DecimalCarrier, S: DecimalStorage> LeafType for DecimalLeaf<T, S> {
     type Builder = PrimitiveBuilder<T>;
 
+    const BYTE_STREAM_WIDTH: Option<usize> = Some(S::PHYSICAL_SIZE);
+
     type Plain = DecimalPlainDecoder<T, S>;
     type DeltaBinaryPacked = S::DeltaBinaryPacked<T>;
     type DeltaLengthByteArray = Unsupported<PrimitiveBuilder<T>>;

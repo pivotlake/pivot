@@ -367,6 +367,7 @@ pub(crate) mod tests {
                     total_compressed_size: 0,
                     total_uncompressed_size: 0,
                     max_def_level: 0,
+                    list: None,
                     physical_type: 0,
                     fixed_len_byte_width: None,
                     data_pages_all_dictionary: false,
@@ -402,6 +403,7 @@ pub(crate) mod tests {
             idx: page_idx,
             first_row,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: None,
@@ -463,6 +465,7 @@ pub(crate) mod tests {
             total_compressed_size: 0,
             total_uncompressed_size: 0,
             max_def_level: 0,
+            list: None,
             physical_type: 0,
             fixed_len_byte_width: None,
             data_pages_all_dictionary: all_dictionary,
@@ -526,6 +529,7 @@ pub(crate) mod tests {
             idx: page_idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: None,
@@ -611,6 +615,124 @@ pub(crate) mod tests {
                 )
             })
             .collect()
+    }
+
+    fn list_table(rows: i64, num_values: i64) -> Arc<ParquetTable> {
+        use crate::types::metadata::ListChunk;
+        let list = DataType::List(Arc::new(Field::new("element", DataType::Int32, true)));
+        let schema = Arc::new(Schema::new(vec![Field::new("items", list, true)]));
+        let mut table = make_test_table(schema, rows);
+        let group = &mut Arc::get_mut(&mut table).unwrap().row_groups_mut()[0];
+        let chunk = &mut Arc::get_mut(group).unwrap().columns[0];
+        chunk.max_def_level = 3;
+        chunk.list = Some(Arc::new(ListChunk {
+            num_values,
+            defined: Arc::from([1]),
+        }));
+        table
+    }
+
+    fn list_page(
+        metadata: &QueryRowGroupMetadata,
+        idx: usize,
+        reps: &[u8],
+        defs: &[u8],
+        values: &[i32],
+    ) -> DecompressedPage {
+        let mut data = Vec::new();
+        for levels in [reps, defs] {
+            data.extend_from_slice(&(2 * levels.len() as u32).to_le_bytes());
+            for &level in levels {
+                data.extend_from_slice(&[2, level]);
+            }
+        }
+        data.extend(encode_i32s(values));
+        make_data_page(metadata.clone(), 0, data, reps.len(), idx, 0)
+    }
+
+    /// A worker taking the middle range starts on the continuation of
+    /// an earlier row. Its first selected row also crosses a page boundary.
+    #[test]
+    fn a_stolen_list_range_skips_continuations_but_keeps_its_whole_first_row() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+
+        init_test_free_pool(4);
+        let table = list_table(40_000, 80_000);
+        let metadata = QueryRowGroupMetadata::new(&table, 0, RowSelection::All);
+        let cuts = [0, 20_001, 32_769, 40_003, 65_537, 80_000];
+        let pages = cuts
+            .windows(2)
+            .enumerate()
+            .rev()
+            .map(|(idx, range)| {
+                let values = (range[0]..range[1]).collect::<Vec<i32>>();
+                let reps = values.iter().map(|i| (i % 2) as u8).collect::<Vec<_>>();
+                list_page(&metadata, idx, &reps, &vec![3; values.len()], &values)
+            })
+            .collect();
+        let mut ranges = cut(&table, pages);
+        let middle = ranges.remove(1);
+
+        let first_worker = run_unary_to_completion(new_decoder(8192), ranges);
+        let second_worker = run_unary_to_completion(new_decoder(8192), vec![middle]);
+
+        let elements = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let lists = b.column(0).as_list::<i32>();
+                    assert!(
+                        lists
+                            .value_offsets()
+                            .windows(2)
+                            .all(|pair| pair[1] - pair[0] == 2)
+                    );
+                    lists
+                        .values()
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            elements(&first_worker),
+            (0..32_768).chain(65_536..80_000).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            elements(&second_worker),
+            (32_768..65_536).collect::<Vec<_>>()
+        );
+    }
+
+    /// A V1 page boundary can split a list, even twice in the same row.
+    /// Feed the pages out of order, and keep two of the five rows.
+    #[test]
+    fn a_selected_list_continues_across_pages() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+
+        init_test_free_pool(4);
+        let table = list_table(5, 9);
+        let selection = RowSelection::Indices(Arc::from([1, 3]));
+        let metadata = QueryRowGroupMetadata::new(&table, 0, selection);
+        let pages = vec![
+            list_page(&metadata, 2, &[1, 0, 0, 0], &[3, 1, 2, 3], &[5, 6]),
+            list_page(&metadata, 0, &[0, 0, 1], &[0, 3, 3], &[1, 2]),
+            list_page(&metadata, 1, &[1, 1], &[2, 3], &[4]),
+        ];
+
+        let batches = decode(&table, pages, 1, Vec::new());
+
+        let output = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let lists = output.column(0).as_list::<i32>();
+        assert_eq!(lists.value_offsets(), [0, 5, 6]);
+        assert_eq!(
+            lists.values().as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(1), Some(2), None, Some(4), Some(5), None])
+        );
     }
 
     /// A pushed string equality filters emitted batches down to matching rows

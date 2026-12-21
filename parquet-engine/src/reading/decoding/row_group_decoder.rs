@@ -302,6 +302,7 @@ impl RowGroupDecoder {
                     RowSelection::Indices(_) => data.filter_mask.clone(),
                 };
                 DecompressedPageType::Data(DataPage {
+                    list_levels: data.list_levels.clone(),
                     header: data.header.clone(),
                     data: data.data.clone(),
                     filter_mask,

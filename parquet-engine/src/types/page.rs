@@ -20,7 +20,9 @@ use crate::types::filter_mask::FilterMask;
 use crate::types::metadata::QueryRowGroupMetadata;
 use bytes::Bytes;
 use dispatch::WorkerIdOutput;
+use dispatch::memory::ReaderPosition;
 use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
 
 /// A page read from disk whose payload is still compressed.
 ///
@@ -67,12 +69,22 @@ pub struct CompressedPage {
     pub filter_mask: Option<FilterMask>,
 }
 
+/// The levels of a repeated leaf, shared by every range crossing the page.
+/// Each entry has one of each level. Only repetition zero starts a row.
+pub(crate) struct ListLevels {
+    pub repetition: Vec<u8>,
+    pub definition: Vec<u8>,
+    pub values_start: ReaderPosition,
+}
+
 /// A decompressed data page ready for decoding.
 ///
 /// Contains the page header, the uncompressed byte buffers, and an optional
 /// [`FilterMask`]. Decoders use [`rows`](Self::rows) to determine how many
 /// output rows to produce.
 pub struct DataPage {
+    /// Decoded when cutting a repeated page into row ranges.
+    pub(crate) list_levels: Option<Arc<ListLevels>>,
     /// Parsed data-page header (num values, encoding, etc.).
     pub header: DataPageHeader,
     /// Uncompressed page body buffers.

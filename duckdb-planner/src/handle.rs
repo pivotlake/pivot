@@ -57,15 +57,14 @@ fn i128_from_halves(hi: i64, lo: u64) -> i128 {
     ((hi as i128) << 64) | (lo as i128)
 }
 
-/// Decode the FFI type struct into a [`BoundLogicalType`].
-fn bound_type_from(raw: ffi::BridgeLogicalType) -> BoundLogicalType {
-    BoundLogicalType::from_bridge(raw)
-}
-
-/// Read a DuckDB type in full, including the fields of a `STRUCT`, which the
-/// flat FFI type struct cannot carry.
+/// Read the child types of a LIST or STRUCT from the same bound plan.
 fn bound_type_from_logical_type(raw: &ffi::LogicalType) -> Result<BoundLogicalType> {
-    let flat = bound_type_from(ffi::logical_type_flat(raw)?);
+    let mut flat = BoundLogicalType::from_bridge(ffi::logical_type_flat(raw)?);
+    if flat.id == LogicalTypeId::LIST {
+        let child = ffi::logical_type_list_element(raw)?;
+        flat.extra = ExtraTypeInfo::List(Box::new(bound_type_from_logical_type(child)?));
+        return Ok(flat);
+    }
     if flat.id != LogicalTypeId::STRUCT {
         return Ok(flat);
     }
@@ -81,6 +80,12 @@ fn bound_type_from_logical_type(raw: &ffi::LogicalType) -> Result<BoundLogicalTy
         id: LogicalTypeId::STRUCT,
         extra: ExtraTypeInfo::Struct(fields),
     })
+}
+
+fn list_elements(list: &ffi::Value) -> Result<Vec<ScalarValue>> {
+    (0..ffi::value_list_element_count(list)?)
+        .map(|i| scalar_from_value(ffi::value_list_element(list, i)?))
+        .collect()
 }
 
 /// Decode a DuckDB [`Value`](ffi::Value) into a typed [`ScalarValue`]: read its
@@ -125,6 +130,15 @@ pub(crate) fn scalar_from_value(v: &ffi::Value) -> Result<ScalarValue> {
         // variant-to-VARCHAR is a direct string conversion, not a JSON render),
         // so `value_string` recovers the document the variant was built from.
         L::VARIANT => ScalarValue::Variant(ffi::value_string(v)?),
+        L::LIST => {
+            let ExtraTypeInfo::List(element_type) = value_type.extra else {
+                unreachable!("a LIST type is read with its element type")
+            };
+            ScalarValue::List {
+                element_type: *element_type,
+                elements: list_elements(v)?,
+            }
+        }
         L::STRUCT => {
             let ExtraTypeInfo::Struct(field_types) = value_type.extra else {
                 unreachable!("a STRUCT type is read with its fields")
@@ -832,7 +846,7 @@ fn scan_output_columns(
                 .collect::<std::result::Result<_, _>>()?;
             Ok((
                 ffi::lo_get_output_column(raw, i)?,
-                bound_type_from(ffi::lo_get_output_type(raw, i)?),
+                bound_type_from_logical_type(ffi::lo_get_output_type(raw, i)?)?,
                 path,
             ))
         })
@@ -1038,7 +1052,7 @@ impl<'plan> CreateTable<'plan> {
             .map(|i| {
                 Ok((
                     ffi::lo_create_column_name(self.raw, i)?,
-                    bound_type_from(ffi::lo_create_column_type(self.raw, i)?),
+                    bound_type_from_logical_type(ffi::lo_create_column_type(self.raw, i)?)?,
                 ))
             })
             .collect()
@@ -1312,7 +1326,7 @@ impl<'plan> DelimGet<'plan> {
     /// order (matching the enclosing delim join's `delim_columns`).
     pub fn column_types(self) -> Result<Vec<BoundLogicalType>> {
         (0..ffi::lo_delim_get_column_count(self.raw)?)
-            .map(|i| Ok(bound_type_from(ffi::lo_delim_get_column_type(self.raw, i)?)))
+            .map(|i| bound_type_from_logical_type(ffi::lo_delim_get_column_type(self.raw, i)?))
             .collect()
     }
 }
@@ -1591,10 +1605,7 @@ impl<'plan> Constant<'plan> {
     /// The elements of a constant list, in list order. Only valid on a
     /// non-NULL constant of a `LIST` type.
     pub fn list_elements(self) -> Result<Vec<ScalarValue>> {
-        let list = ffi::expr_constant(self.raw)?;
-        (0..ffi::value_list_element_count(list)?)
-            .map(|i| scalar_from_value(ffi::value_list_element(list, i)?))
-            .collect()
+        list_elements(ffi::expr_constant(self.raw)?)
     }
 
     /// The constant's logical type, without decoding its value.

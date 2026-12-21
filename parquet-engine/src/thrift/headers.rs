@@ -326,18 +326,46 @@ impl PageHeader {
         })
     }
 
+    pub fn is_data_page(&self) -> bool {
+        matches!(self.r#type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
+    }
+
     pub fn data_page_num_values(&self) -> i32 {
         self.data_page_header
             .as_ref()
+            .map(|header| header.num_values)
+            .or_else(|| {
+                self.data_page_header_v2
+                    .as_ref()
+                    .map(|header| header.num_values)
+            })
             .expect("called data_page_num_values on a non-data page")
-            .num_values
     }
 
     pub fn data_page_encoding(&self) -> Encoding {
         self.data_page_header
             .as_ref()
+            .map(|header| header.encoding)
+            .or_else(|| {
+                self.data_page_header_v2
+                    .as_ref()
+                    .map(|header| header.encoding)
+            })
             .expect("called data_page_encoding on a non-data page")
-            .encoding
+    }
+
+    /// A common decoder header once V2 levels have been length-prefixed.
+    pub fn into_data_page_header(self) -> DataPageHeader {
+        self.data_page_header.unwrap_or_else(|| {
+            let v2 = self.data_page_header_v2.expect("expected a data page");
+            DataPageHeader {
+                num_values: v2.num_values,
+                encoding: v2.encoding,
+                definition_level_encoding: Encoding::RLE,
+                repetition_level_encoding: Encoding::RLE,
+                statistics: v2.statistics,
+            }
+        })
     }
 
     pub fn dict_page_num_values(&self) -> i32 {

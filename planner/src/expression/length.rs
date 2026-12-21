@@ -1,16 +1,17 @@
-//! [`Length`] — SQL `length(string)`, the number of characters in the string.
+//! [`Length`] — SQL `length` over strings and lists.
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
 use crate::types::Type;
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, Scalar};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
 /// SQL `length(string)`, also spelled `len`: the number of Unicode code points
 /// in the string, as `BIGINT`. This is how DuckDB counts when it folds a
-/// constant argument, so a column and a constant agree.
+/// constant argument, so a column and a constant agree. For a list it
+/// counts elements at the outermost depth, including null elements.
 #[derive(Debug, Clone)]
 pub struct Length {
     pub input: Box<Expression>,
@@ -41,13 +42,26 @@ impl Length {
             let mut input_expr = input_builder();
             Box::new(move |batch: &RecordBatch| {
                 let input = input_expr(batch);
-                let (arr, _) = input.as_datum().get();
-                let lengths: Int64Array = arr
-                    .as_string_view()
-                    .iter()
-                    .map(|string| string.map(count_characters))
-                    .collect();
-                ExprResult::Array(Arc::new(lengths) as ArrayRef)
+                let (arr, is_scalar) = input.as_datum().get();
+                let lengths: Int64Array = if let Some(lists) = arr.as_list_opt::<i32>() {
+                    let lengths = lists
+                        .value_offsets()
+                        .windows(2)
+                        .map(|pair| i64::from(pair[1] - pair[0]))
+                        .collect();
+                    Int64Array::new(lengths, lists.nulls().cloned())
+                } else {
+                    arr.as_string_view()
+                        .iter()
+                        .map(|string| string.map(count_characters))
+                        .collect()
+                };
+                let output: ArrayRef = Arc::new(lengths);
+                if is_scalar {
+                    ExprResult::Scalar(Scalar::new(output))
+                } else {
+                    ExprResult::Array(output)
+                }
             }) as ExprEvalFn
         }))
     }

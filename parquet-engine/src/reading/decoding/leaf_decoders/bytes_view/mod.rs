@@ -93,6 +93,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: None,

@@ -173,6 +173,11 @@ pub enum ScalarValue {
     /// string by wrapping the raw text, and hands it back as that same text
     /// under a variant-to-VARCHAR cast, so the consumer parses it as JSON.
     Variant(String),
+    /// The child type is needed even when the list has no values.
+    List {
+        element_type: BoundLogicalType,
+        elements: Vec<ScalarValue>,
+    },
     /// A `STRUCT`: each field's name and value, in field order.
     Struct(Vec<(String, ScalarValue)>),
     /// A NULL, carrying the type the binder resolved for it (an INSERT's NULL
@@ -213,6 +218,16 @@ impl fmt::Display for ScalarValue {
                 micros,
             } => write!(f, "INTERVAL {months} months {days} days {micros} micros"),
             ScalarValue::Variant(v) => write!(f, "{v}"),
+            ScalarValue::List { elements, .. } => {
+                f.write_str("[")?;
+                for (index, element) in elements.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{element}")?;
+                }
+                f.write_str("]")
+            }
             ScalarValue::Struct(fields) => {
                 f.write_str("{")?;
                 for (field_idx, (name, value)) in fields.iter().enumerate() {

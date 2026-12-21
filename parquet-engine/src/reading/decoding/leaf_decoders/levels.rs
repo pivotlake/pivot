@@ -1,4 +1,5 @@
-//! Decodes Parquet definition levels from the RLE/bit-packed hybrid encoding.
+//! Decodes Parquet definition and repetition levels from RLE/bit-packed
+//! hybrid streams.
 //!
 //! In Parquet, nullable columns prefix each data page with definition levels:
 //! a row holds a value when its level equals the column's `max_def_level`, and
@@ -7,7 +8,11 @@
 //! under nesting (e.g. a variant's shredded `typed_value` leaves), where a row
 //! can be null at several depths.
 //!
-//! The result is the page's [`Presence`], one bit per row. For a column with
+//! Lists also have a repetition stream. [`decode_list_levels`] keeps the
+//! exact levels so the reader can locate row boundaries and rebuild offsets
+//! before converting the definitions into a [`Presence`] bit per entry.
+//!
+//! For a flat column the result is one bit per row. For a column with
 //! one level the stream is the presence bitmap itself, stored as runs the way
 //! an RLE boolean page stores its values, and it is decoded a word at a time:
 //! a repeated run shifts ones or zeros into the word, a bit-packed run shifts
@@ -19,6 +24,9 @@ use dispatch::arrays::{BitSink, append_bits, count_set, set_run};
 use dispatch::memory::{MultiBufferReader, ReaderPosition};
 
 use super::boolean::decode_varint;
+use super::{Error, Result};
+use crate::thrift::general::Encoding;
+use crate::types::page::{DataPage, ListLevels};
 
 /// Which rows of a page hold a value, one bit per row, `1` for present.
 pub struct Presence {
@@ -32,6 +40,19 @@ impl Presence {
             bytes: vec![0; rows.div_ceil(8)],
             len: 0,
         }
+    }
+
+    /// Repeated pages already have their levels decoded for row boundaries.
+    pub fn from_levels(levels: &[u8], max: u8) -> Option<Self> {
+        if levels.iter().all(|&level| level == max) {
+            return None;
+        }
+        let mut presence = Self::with_capacity(levels.len());
+        for (index, &level) in levels.iter().enumerate() {
+            presence.bytes[index / 8] |= u8::from(level == max) << (index % 8);
+        }
+        presence.len = levels.len();
+        Some(presence)
     }
 
     /// The bitmap's bytes, least significant bit first.
@@ -73,6 +94,23 @@ impl BitSink for Presence {
     }
 }
 
+/// The byte length of a V1 level stream, excluding the prefix itself.
+/// A prefix normally fits in one buffer. A split prefix may span up to four.
+fn level_stream_length(reader: &mut MultiBufferReader, available: usize) -> Result<usize> {
+    if available < 4 {
+        return Err(Error::InvalidLevels("missing length"));
+    }
+    let len = if reader.remaining_in_cur() >= 4 {
+        reader.read_u32_le()
+    } else {
+        u32::from_le_bytes(std::array::from_fn(|_| reader.read_u8()))
+    } as usize;
+    if len > available - 4 {
+        return Err(Error::InvalidLevels("truncated level stream"));
+    }
+    Ok(len)
+}
+
 /// Decodes the definition levels at `position` in a page: the 4-byte length
 /// prefix and the RLE/bit-packed hybrid stream after it, `num_values` levels
 /// long. Leaves `position` at the values that follow the levels, which the
@@ -85,33 +123,46 @@ pub fn decode_def_levels(
     position: &mut ReaderPosition,
     num_values: usize,
     max_def_level: i16,
-) -> Option<Presence> {
+) -> Result<Option<Presence>> {
     let levels_start = *position;
-    let byte_len = MultiBufferReader::new(data, position).read_u32_le() as usize;
+    let available = data[position.buffer_index..]
+        .iter()
+        .map(Bytes::len)
+        .sum::<usize>()
+        - position.offset;
+    let mut reader = MultiBufferReader::new(data, position);
+    let byte_len = level_stream_length(&mut reader, available)?;
+    if num_values == 0 {
+        reader.skip(byte_len);
+        return Ok(None);
+    }
+    if byte_len == 0 {
+        return Err(Error::InvalidLevels("empty level stream"));
+    }
     let presence = if max_def_level == 1 {
         let presence = decode_one_bit_levels(data, position, num_values);
         // The stream is read until it has yielded every row, so one that
         // declares too few runs would read on into the values after it.
-        assert!(
-            bytes_between(data, levels_start, *position) <= 4 + byte_len,
-            "definition levels overrun their declared length"
-        );
+        if bytes_between(data, levels_start, *position) > 4 + byte_len {
+            return Err(Error::InvalidLevels(
+                "definition levels overrun their declared length",
+            ));
+        }
         presence
     } else {
         let mut presence = Presence::with_capacity(num_values);
-        let mut reader = MultiBufferReader::new(data, position);
         decode_nested_levels(
             &mut reader,
             num_values,
             byte_len,
             max_def_level,
-            &mut presence,
-        );
+            |value, count| presence.append_run(value == max_def_level as u32, count),
+        )?;
         (presence.count_present() < num_values).then_some(presence)
     };
     *position = levels_start;
     MultiBufferReader::new(data, position).skip(4 + byte_len);
-    presence
+    Ok(presence)
 }
 
 /// Decodes `num_values` one-bit levels, the stream a column with one level
@@ -309,49 +360,114 @@ impl<'a> WordBits<'a> {
     }
 }
 
-/// Decodes `num_values` levels of more than one bit each, present where a
-/// level equals `max_def_level`, into `presence`.
+/// Decode the two length-prefixed level streams at the beginning of a
+/// repeated page once. Their end is the start of the encoded scalar values.
+pub(crate) fn decode_list_levels(
+    page: &DataPage,
+    max_rep: i16,
+    max_def: i16,
+) -> Result<ListLevels> {
+    let header = &page.header;
+    if header.definition_level_encoding != Encoding::RLE
+        || header.repetition_level_encoding != Encoding::RLE
+    {
+        return Err(Error::InvalidLevels("LIST requires RLE level encoding"));
+    }
+    if header.num_values <= 0 {
+        return Err(Error::InvalidList("empty data page"));
+    }
+    let entries = header.num_values as usize;
+    let mut position = ReaderPosition::default();
+    let mut reader = MultiBufferReader::new(&page.data, &mut position);
+    let total: usize = page.data.iter().map(Bytes::len).sum();
+    let mut levels = |max| -> Result<Vec<u8>> {
+        let available = total - reader.consumed();
+        let bytes = level_stream_length(&mut reader, available)?;
+        let mut values = Vec::with_capacity(entries);
+        decode_nested_levels(&mut reader, entries, bytes, max, |value, count| {
+            values.resize(values.len() + count, value as u8);
+        })?;
+        Ok(values)
+    };
+    Ok(ListLevels {
+        repetition: levels(max_rep)?,
+        definition: levels(max_def)?,
+        values_start: position,
+    })
+}
+
+/// Decode an RLE/bit-packed hybrid stream, emitting (level, run length).
+/// Writers may pad the final run to a whole block. The page header
+/// determines the number of entries and the byte length locates the values.
 fn decode_nested_levels(
     reader: &mut MultiBufferReader,
     num_values: usize,
     byte_len: usize,
-    max_def_level: i16,
-    presence: &mut Presence,
-) {
-    let bit_width = bit_width_for(max_def_level);
-    let max = max_def_level as u32;
-    let mut bytes_read = 0usize;
-    let mut len = 0usize;
-
-    while len < num_values && bytes_read < byte_len {
-        let header = read_varint_tracked(reader, &mut bytes_read);
-
-        if header & 1 == 0 {
-            // RLE run: `count` copies of one `bit_width`-bit level.
-            let count = ((header >> 1) as usize).min(num_values - len);
-            let value = read_le(reader, bit_width.div_ceil(8) as usize, &mut bytes_read);
-            presence.append_run(value == max, count);
-            len += count;
-        } else {
-            // Bit-packed run: (header >> 1) groups of 8 `bit_width`-bit levels,
-            // little-endian within the run.
-            let (mut acc, mut acc_bits) = (0u64, 0u32);
-            for _ in 0..(header >> 1) as usize * 8 {
-                while acc_bits < bit_width {
-                    acc |= (reader.read_u8() as u64) << acc_bits;
-                    bytes_read += 1;
-                    acc_bits += 8;
-                }
-                let value = (acc & ((1u64 << bit_width) - 1)) as u32;
-                acc >>= bit_width;
-                acc_bits -= bit_width;
-                if len < num_values {
-                    presence.append_run(value == max, 1);
-                    len += 1;
-                }
+    max_level: i16,
+    mut emit: impl FnMut(u32, usize),
+) -> Result<()> {
+    let width = bit_width_for(max_level);
+    let mut bytes_left = byte_len;
+    let mut left = num_values;
+    let mut next_byte = |bytes_left: &mut usize| {
+        *bytes_left = bytes_left
+            .checked_sub(1)
+            .ok_or(Error::InvalidLevels("truncated run"))?;
+        Ok::<_, Error>(reader.read_u8())
+    };
+    while left > 0 {
+        let mut header = 0_u32;
+        for shift in (0..=28).step_by(7) {
+            let byte = next_byte(&mut bytes_left)?;
+            if shift == 28 && byte > 15 {
+                return Err(Error::InvalidLevels("run header overflow"));
+            }
+            header |= u32::from(byte & 127) << shift;
+            if byte < 128 {
+                break;
             }
         }
+        let count = (header >> 1) as usize;
+        if count == 0 {
+            return Err(Error::InvalidLevels("zero-length run"));
+        }
+        if header & 1 == 0 {
+            let mut value = 0;
+            for byte in 0..width.div_ceil(8) {
+                value |= u32::from(next_byte(&mut bytes_left)?) << (byte * 8);
+            }
+            if value > max_level as u32 {
+                return Err(Error::InvalidLevels("level exceeds schema maximum"));
+            }
+            let count = count.min(left);
+            emit(value, count);
+            left -= count;
+        } else {
+            // A group of eight levels takes exactly `width` bytes. DuckDB
+            // writes full 256-entry blocks even at the end of a short page.
+            if count > bytes_left / width as usize {
+                return Err(Error::InvalidLevels("truncated packed levels"));
+            }
+            let (mut acc, mut acc_bits) = (0u32, 0u32);
+            let entries = left.min(count * 8);
+            for _ in 0..entries {
+                while acc_bits < width {
+                    acc |= u32::from(next_byte(&mut bytes_left)?) << acc_bits;
+                    acc_bits += 8;
+                }
+                let value = acc & ((1u32 << width) - 1);
+                acc >>= width;
+                acc_bits -= width;
+                if value > max_level as u32 {
+                    return Err(Error::InvalidLevels("level exceeds schema maximum"));
+                }
+                emit(value, 1);
+            }
+            left -= entries;
+        }
     }
+    reader.skip(bytes_left);
+    Ok(())
 }
 
 /// Bits needed to encode the levels `0..=max_def_level`.
@@ -359,32 +475,6 @@ fn bit_width_for(max_def_level: i16) -> u32 {
     (max_def_level as u32 + 1)
         .next_power_of_two()
         .trailing_zeros()
-}
-
-/// Read a little-endian unsigned value of `nbytes` (an RLE run's repeated level).
-fn read_le(reader: &mut MultiBufferReader, nbytes: usize, bytes_read: &mut usize) -> u32 {
-    let mut value = 0u32;
-    for i in 0..nbytes {
-        value |= (reader.read_u8() as u32) << (i * 8);
-        *bytes_read += 1;
-    }
-    value
-}
-
-/// Reads an unsigned LEB128 (varint) from `reader`, incrementing
-/// `bytes_read` by the number of bytes consumed.
-fn read_varint_tracked(reader: &mut MultiBufferReader, bytes_read: &mut usize) -> u32 {
-    let mut result = 0u32;
-    let mut shift = 0;
-    loop {
-        let byte = reader.read_u8();
-        *bytes_read += 1;
-        result |= ((byte & 0x7F) as u32) << shift;
-        if byte & 0x80 == 0 {
-            return result;
-        }
-        shift += 7;
-    }
 }
 
 #[cfg(test)]
@@ -446,7 +536,7 @@ mod tests {
         let data = vec![Bytes::from(page)];
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, num_values, max_def_level);
+        let presence = decode_def_levels(&data, &mut position, num_values, max_def_level).unwrap();
 
         assert_eq!(position.offset, 4 + stream.len());
         presence.map(|presence| {
@@ -454,6 +544,83 @@ mod tests {
                 .map(|row| presence.is_present(row))
                 .collect()
         })
+    }
+
+    fn list_page(num_values: i32, data: Vec<Bytes>) -> DataPage {
+        DataPage {
+            header: crate::thrift::headers::DataPageHeader {
+                num_values,
+                encoding: Encoding::PLAIN,
+                definition_level_encoding: Encoding::RLE,
+                repetition_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            list_levels: None,
+            data,
+            filter_mask: None,
+        }
+    }
+
+    #[test]
+    fn list_levels_and_length_prefixes_can_cross_buffers() {
+        let repetition = [0, 0, 0, 1, 2, 2, 1, 0, 1];
+        let definition = [0, 1, 2, 5, 4, 5, 3, 5, 2];
+        let mut data = Vec::new();
+        for stream in [bit_packed(&repetition, 2), rle(&definition)] {
+            data.extend((stream.len() as u32).to_le_bytes());
+            data.extend(stream);
+        }
+        data.push(42);
+        let page = list_page(9, data.chunks(1).map(Bytes::copy_from_slice).collect());
+
+        let mut levels = decode_list_levels(&page, 2, 5).unwrap();
+
+        assert_eq!(levels.repetition, repetition);
+        assert_eq!(levels.definition, definition);
+        let mut reader = MultiBufferReader::new(&page.data, &mut levels.values_start);
+        assert_eq!(reader.read_u8(), 42);
+    }
+
+    #[test]
+    fn list_level_streams_can_end_in_padded_256_entry_blocks() {
+        let mut data = Vec::new();
+        for (levels, width) in [([0, 1, 0], 1), ([3, 2, 1], 2)] {
+            let mut padded = [0; 256];
+            padded[..3].copy_from_slice(&levels);
+            let stream = bit_packed(&padded, width);
+            data.extend((stream.len() as u32).to_le_bytes());
+            data.extend(stream);
+        }
+        data.push(42);
+        let page = list_page(3, vec![Bytes::from(data)]);
+
+        let mut levels = decode_list_levels(&page, 1, 3).unwrap();
+
+        assert_eq!(levels.repetition, [0, 1, 0]);
+        assert_eq!(levels.definition, [3, 2, 1]);
+        assert_eq!(
+            MultiBufferReader::new(&page.data, &mut levels.values_start).read_u8(),
+            42
+        );
+    }
+
+    #[test]
+    fn invalid_list_levels_are_rejected() {
+        for data in [
+            vec![],
+            vec![3, 0, 0, 0, 2, 0],                   // missing run bytes
+            vec![1, 0, 0, 0, 128],                    // unterminated run header
+            vec![2, 0, 0, 0, 0, 0],                   // zero-length run
+            vec![2, 0, 0, 0, 2, 3],                   // repetition exceeds two
+            vec![2, 0, 0, 0, 2, 0],                   // missing definition levels
+            vec![2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 6], // definition exceeds five
+        ] {
+            let page = list_page(1, vec![Bytes::from(data)]);
+
+            let result = decode_list_levels(&page, 2, 5);
+
+            assert!(matches!(result, Err(Error::InvalidLevels(_))));
+        }
     }
 
     #[test]
@@ -591,7 +758,7 @@ mod tests {
         }
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, num_values, 1);
+        let presence = decode_def_levels(&data, &mut position, num_values, 1).unwrap();
 
         assert_eq!(
             bytes_between(&data, ReaderPosition::default(), position),
@@ -627,11 +794,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overrun their declared length")]
-    fn a_stream_short_of_the_rows_panics() {
-        let bytes = rle(&[1, 1]);
+    fn a_stream_short_of_the_rows_is_rejected() {
+        let data = [Bytes::from_static(&[2, 0, 0, 0, 4, 1, 16, 1])];
 
-        decode(&bytes, 10, 1);
+        let result = decode_def_levels(&data, &mut ReaderPosition::default(), 10, 1);
+
+        assert!(matches!(result, Err(Error::InvalidLevels(_))));
     }
 
     #[test]
@@ -645,7 +813,9 @@ mod tests {
         let data = vec![Bytes::from(page)];
         let mut position = ReaderPosition::default();
 
-        let presence = decode_def_levels(&data, &mut position, 93, 1).unwrap();
+        let presence = decode_def_levels(&data, &mut position, 93, 1)
+            .unwrap()
+            .unwrap();
 
         assert_eq!(presence.count_present_in(0, 93), 90);
         assert_eq!(presence.count_present_in(68, 7), 4);

@@ -129,6 +129,7 @@ impl DecimalWriteStorage {
 // Parquet `ConvertedType` ids: the legacy width/temporal annotation, read
 // alongside the modern `LogicalType`.
 pub(crate) const CONVERTED_UTF8: i32 = 0;
+pub(crate) const CONVERTED_LIST: i32 = 3;
 pub(crate) const CONVERTED_UINT_8: i32 = 11;
 pub(crate) const CONVERTED_UINT_16: i32 = 12;
 pub(crate) const CONVERTED_UINT_32: i32 = 13;

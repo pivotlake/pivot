@@ -264,7 +264,7 @@ impl Aggregate {
             groups: view
                 .groups()?
                 .into_iter()
-                .map(Expression::from_handle)
+                .map(|group| scalar_key(group, "GROUP BY"))
                 .collect::<Result<Vec<_>, _>>()?,
             expressions: view
                 .expressions()?
@@ -295,7 +295,7 @@ impl Distinct {
         let mut keys = view
             .targets()?
             .into_iter()
-            .map(|target| match Expression::from_handle(target)? {
+            .map(|target| match scalar_key(target, "DISTINCT")? {
                 Expression::Ref(r) => Ok((r.column_idx, r.return_type)),
                 other => Err(OperatorError::Unsupported(format!(
                     "DISTINCT over a computed expression is not supported: {other}"
@@ -343,11 +343,11 @@ fn build_unnested_list(unnested: UnnestedListView<'_>) -> Result<UnnestedList, O
         DuckExpression::Constant(list) => match list.value()? {
             // A NULL list unnests to no rows, the same as an empty one.
             ScalarValue::Null(_) => Vec::new(),
-            _ => list
-                .list_elements()?
+            ScalarValue::List { elements, .. } => elements
                 .into_iter()
                 .map(|element| Ok(Expression::Constant(build_scalar_value(element)?)))
                 .collect::<Result<Vec<_>, OperatorError>>()?,
+            _ => return Err(OperatorError::Unsupported("UNNEST requires a list".into())),
         },
         DuckExpression::Function(list) if list.name()? == "list_value" => list
             .children()?
@@ -536,7 +536,10 @@ impl Window {
             let partition_by = expression
                 .partitions()?
                 .into_iter()
-                .map(|key| computed_keys.find_key_column(key))
+                .map(|key| {
+                    check_key_type(key, "PARTITION BY")?;
+                    computed_keys.find_key_column(key)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let order_keys = expression.order_keys()?;
             let order_key_handles: Vec<Expr<'_>> =
@@ -873,6 +876,22 @@ impl CreateUser {
     }
 }
 
+/// Lists can travel alongside a grouping or ordering key, but the key
+/// kernels require scalar inputs.
+fn check_key_type(key: Expr<'_>, operation: &str) -> Result<(), ExpressionError> {
+    if key.return_type()?.id == duckdb_planner::LogicalTypeId::LIST {
+        return Err(ExpressionError::UnsupportedListOperation(
+            operation.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn scalar_key(key: Expr<'_>, operation: &str) -> Result<Expression, ExpressionError> {
+    check_key_type(key, operation)?;
+    Expression::from_handle(key)
+}
+
 /// Lower a sequence of handle sort keys into Pivot [`OrderByNode`]s. Shared by the
 /// `OrderBy` and `TopN` constructors and the window translation.
 fn build_orders(keys: Vec<OrderKey<'_>>) -> Result<Vec<OrderByNode>, ExpressionError> {
@@ -886,7 +905,7 @@ fn build_orders(keys: Vec<OrderKey<'_>>) -> Result<Vec<OrderByNode>, ExpressionE
             Ok(OrderByNode {
                 direction: key.direction.into(),
                 nulls_first,
-                expression: Expression::from_handle(key.expression)?,
+                expression: scalar_key(key.expression, "ORDER BY")?,
             })
         })
         .collect()
@@ -931,7 +950,7 @@ pub(super) fn refuse_insert_into_unwritable_table(
 fn refuse_write_to_unreadable_columns(table_columns: &[Column]) -> Result<(), OperatorError> {
     match table_columns
         .iter()
-        .find(|column| !column.col_type.is_scannable())
+        .find(|column| !column.col_type.is_scannable() || matches!(column.col_type, Type::List(_)))
     {
         Some(column) => Err(OperatorError::Unsupported(format!(
             "cannot write to a table whose column \"{}\" has type {}, \

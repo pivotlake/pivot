@@ -88,8 +88,12 @@ impl Cast {
                 // The failure is data-dependent and a compiled expression has
                 // no error channel, so it panics and the dataflow fails the
                 // query with the kernel's message naming the offending value.
-                let out = arrow::compute::cast_with_options(arr, &target, &options)
-                    .unwrap_or_else(|e| panic!("{e}"));
+                let out = if matches!(target, DataType::List(_)) && arr.data_type().is_string() {
+                    super::json_to_list(arr, &target)
+                } else {
+                    arrow::compute::cast_with_options(arr, &target, &options)
+                }
+                .unwrap_or_else(|e| panic!("{e}"));
                 if is_scalar {
                     ExprResult::Scalar(Scalar::new(out))
                 } else {

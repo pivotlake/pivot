@@ -206,7 +206,7 @@ pub mod ffi {
         /// and `value_is_null`.
         type Value;
         /// A DuckDB `LogicalType`. Opaque; read via `logical_type_flat` and,
-        /// for a `STRUCT`, the `logical_type_struct_field_*` accessors.
+        /// for a LIST or STRUCT, the child type accessors.
         type LogicalType;
 
         fn new_context(catalog: Box<CatalogContext>) -> Result<UniquePtr<DuckPlannerContext>>;
@@ -369,7 +369,7 @@ pub mod ffi {
         /// each a storage column index + its type.
         fn lo_get_output_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_get_output_column(op: &LogicalOperator, index: usize) -> Result<usize>;
-        fn lo_get_output_type(op: &LogicalOperator, index: usize) -> Result<BridgeLogicalType>;
+        fn lo_get_output_type(op: &LogicalOperator, index: usize) -> Result<&LogicalType>;
         /// For an output column carrying a pushed field extract (`variant_extract`
         /// / `struct_extract`), the referenced path: `depth` segments, each a
         /// field name via `lo_get_output_extract_field`. `depth` 0 means the whole
@@ -418,7 +418,7 @@ pub mod ffi {
         fn lo_create_table_schema(op: &LogicalOperator) -> Result<String>;
         fn lo_create_column_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_create_column_name(op: &LogicalOperator, index: usize) -> Result<String>;
-        fn lo_create_column_type(op: &LogicalOperator, index: usize) -> Result<BridgeLogicalType>;
+        fn lo_create_column_type(op: &LogicalOperator, index: usize) -> Result<&LogicalType>;
         fn lo_create_option_count(op: &LogicalOperator) -> Result<usize>;
         fn lo_create_option_key(op: &LogicalOperator, index: usize) -> Result<String>;
         fn lo_create_option_value(op: &LogicalOperator, index: usize) -> Result<String>;
@@ -593,10 +593,7 @@ pub mod ffi {
         /// True: the join was flipped and the roles reverse.
         fn lo_delim_join_is_flipped(op: &LogicalOperator) -> Result<bool>;
         fn lo_delim_get_column_count(op: &LogicalOperator) -> Result<usize>;
-        fn lo_delim_get_column_type(
-            op: &LogicalOperator,
-            index: usize,
-        ) -> Result<BridgeLogicalType>;
+        fn lo_delim_get_column_type(op: &LogicalOperator, index: usize) -> Result<&LogicalType>;
 
         // ---- ExpressionList (owned synthesized expressions) ----
         fn expr_list_count(list: &ExpressionList) -> Result<usize>;
@@ -664,6 +661,7 @@ pub mod ffi {
         // ---- LogicalType ----
         /// The type's id, plus the width and scale of a `DECIMAL`.
         fn logical_type_flat(logical_type: &LogicalType) -> Result<BridgeLogicalType>;
+        fn logical_type_list_element(logical_type: &LogicalType) -> Result<&LogicalType>;
         // The fields of a STRUCT type. A field of an unnamed struct, such
         // as a `(a, b)` tuple, has an empty name.
         fn logical_type_struct_field_count(logical_type: &LogicalType) -> Result<usize>;

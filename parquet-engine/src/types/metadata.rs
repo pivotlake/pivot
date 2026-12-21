@@ -146,6 +146,16 @@ impl<'a> ColumnStatistics<'a> {
     }
 }
 
+/// A repeated leaf's row boundaries are in the data pages. The entry
+/// count from the footer tells us when its final row is complete.
+#[derive(Debug)]
+pub(crate) struct ListChunk {
+    pub num_values: i64,
+    /// Definition level of a present (possibly empty) list, at each
+    /// depth from outermost to innermost.
+    pub defined: Arc<[u8]>,
+}
+
 /// Byte-level layout of a single column chunk within a row group.
 ///
 /// Used by the decompressor to seek directly to the dictionary and data pages
@@ -167,6 +177,7 @@ pub struct ColumnChunkMeta {
     pub total_uncompressed_size: i64,
     /// Maximum definition level for this column (indicates nesting / nullability depth).
     pub max_def_level: i16,
+    pub(crate) list: Option<Arc<ListChunk>>,
     /// The chunk's Parquet physical type id, disambiguating storages that
     /// share an arrow type (e.g. a decimal chunk may be INT32, INT64, or
     /// FIXED_LEN_BYTE_ARRAY).
@@ -201,6 +212,7 @@ impl ColumnChunkMeta {
             total_compressed_size: 0,
             total_uncompressed_size: 0,
             max_def_level: 1,
+            list: None,
             physical_type: 0,
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,
@@ -470,6 +482,7 @@ mod tests {
             total_compressed_size,
             total_uncompressed_size: total_compressed_size,
             max_def_level: 0,
+            list: None,
             physical_type: 0,
             fixed_len_byte_width: None,
             data_pages_all_dictionary: false,

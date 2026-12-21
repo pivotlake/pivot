@@ -26,6 +26,7 @@ enum ColumnReference {
     /// entry recorded so the buffer tags the column's parts with it.
     InFile {
         codec: CompressionCodec,
+        list_entries: Option<i64>,
         parts: Vec<ColumnChunkReference>,
     },
     /// The file has no chunk for the leaf (see [`ColumnChunkMeta::absent`]):
@@ -89,6 +90,7 @@ impl RowGroupRequest {
                 let len = meta.total_compressed_size as usize;
                 ColumnReference::InFile {
                     codec: meta.codec,
+                    list_entries: meta.list.as_ref().map(|list| list.num_values),
                     parts: memory_ctx()
                         .page_caches()
                         .decompressed
@@ -189,8 +191,13 @@ impl RowGroupRequest {
             .columns
             .into_iter()
             .map(|column| match column {
-                ColumnReference::InFile { codec, parts } => ColumnBuffer::Resolved {
+                ColumnReference::InFile {
                     codec,
+                    list_entries,
+                    parts,
+                } => ColumnBuffer::Resolved {
+                    codec,
+                    list_entries,
                     parts: parts
                         .into_iter()
                         .map(|part| match part {
@@ -246,6 +253,7 @@ pub enum ColumnBuffer {
     /// pages were written with (from the column chunk's footer metadata).
     Resolved {
         codec: CompressionCodec,
+        list_entries: Option<i64>,
         parts: Vec<CachedColumnChunk>,
     },
     /// A leaf the file has no chunk for (see [`ColumnChunkMeta::absent`]):

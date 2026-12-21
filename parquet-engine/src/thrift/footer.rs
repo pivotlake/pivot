@@ -5,10 +5,11 @@ use std::io::Write;
 
 // LogicalType is a thrift union where most variants are empty structs. We model
 // the ones whose arrow type pivot decodes natively: String, Integer, Date,
-// Timestamp, Decimal, and Variant; everything else is `Other`.
+// Timestamp, Decimal, List, and Variant; everything else is `Other`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LogicalType {
     String,
+    List,
     Integer {
         bit_width: i8,
         is_signed: bool,
@@ -43,6 +44,10 @@ impl<'a, R: ThriftCompactInputProtocol<'a>> ReadThrift<'a, R> for LogicalType {
             1 => {
                 prot.skip_empty_struct()?;
                 LogicalType::String
+            }
+            3 => {
+                prot.skip_empty_struct()?;
+                LogicalType::List
             }
             // INTEGER: struct { 1: i8 bitWidth, 2: bool isSigned }
             10 => {
@@ -155,6 +160,9 @@ impl WriteThrift for LogicalType {
 
     fn write_thrift<W: Write>(&self, writer: &mut ThriftCompactOutputProtocol<W>) -> Result<()> {
         match self {
+            LogicalType::List => {
+                writer.write_empty_struct(3, 0)?;
+            }
             // INTEGER union member: field 10, an IntType struct with required
             // bitWidth (field 1) and isSigned (field 2). A bool field writes as
             // its field header alone, so it contributes no value bytes.

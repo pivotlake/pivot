@@ -50,6 +50,7 @@ pub struct Indexer {}
 struct PageCursor {
     data_page_idx: usize,
     row_offset: u32,
+    repeated: bool,
 }
 
 impl PageCursor {
@@ -57,9 +58,13 @@ impl PageCursor {
     /// page (dictionary pages don't count).
     fn advance(&mut self, header: &PageHeader) -> (usize, u32) {
         let at = (self.data_page_idx, self.row_offset);
-        if header.r#type == PageType::DATA_PAGE {
+        if header.is_data_page() {
             self.data_page_idx += 1;
-            self.row_offset += header.data_page_num_values() as u32;
+            // A repeated column's row positions are known only after
+            // decompressing its repetition levels.
+            if !self.repeated {
+                self.row_offset += header.data_page_num_values() as u32;
+            }
         }
         at
     }
@@ -98,7 +103,7 @@ impl ColumnPageBuilder {
         let (page_idx, row_offset) = self.cursor.advance(&header);
         // A whole row group carries no mask; the materializer's row groups
         // mask down to their surviving rows.
-        let filter_mask = (header.r#type == PageType::DATA_PAGE)
+        let filter_mask = (!self.cursor.repeated && header.is_data_page())
             .then(|| {
                 let page_end = row_offset + header.data_page_num_values() as u32;
                 match self.query_row_group_metadata.selection() {
@@ -144,18 +149,42 @@ impl ColumnPageBuilder {
         pages: &mut Vec<CompressedPage>,
     ) -> Result<(), ParquetError> {
         let mut position = ReaderPosition::default();
-        let buffers_length = buffers.len();
+        let total_bytes: usize = buffers.iter().map(Bytes::len).sum();
         let mut reader = MultiBufferReader::new(buffers, &mut position);
-        loop {
-            // Bytes consumed so far = this page's offset within the part, which the
-            // part's own file offset turns into the page's absolute file offset.
-            let page_start = reader.consumed();
+        // The part's own file offset turns this cursor into an absolute one.
+        let mut page_start = 0;
+        while page_start < total_bytes {
             let header = {
                 let mut prot = ThriftReadInputProtocol::new(&mut reader);
                 PageHeader::read_thrift_without_stats(&mut prot)?
             };
+            let has_header = match header.r#type {
+                PageType::DATA_PAGE => header.data_page_header.is_some(),
+                PageType::DATA_PAGE_V2 => {
+                    header.data_page_header_v2.is_some() && header.data_page_header.is_none()
+                }
+                PageType::DICTIONARY_PAGE => header.dictionary_page_header.is_some(),
+                _ => false,
+            };
+            if !has_header {
+                return Err(ParquetError::General(format!(
+                    "unsupported or missing page header for {}",
+                    header.r#type
+                )));
+            }
+            if header.is_data_page() && header.data_page_num_values() < 0 {
+                return Err(ParquetError::General("negative page entry count".into()));
+            }
+            let body_start = reader.consumed();
+            if header.uncompressed_page_size < 0
+                || header.compressed_page_size < 0
+                || header.compressed_page_size as usize > total_bytes - body_start
+            {
+                return Err(ParquetError::General("invalid Parquet page size".into()));
+            }
             let data = reader.copy_out_buffers(header.compressed_page_size as usize);
-            let span = reader.consumed() - page_start;
+            let end = body_start + header.compressed_page_size as usize;
+            let span = end - page_start;
 
             pages.push(self.build_page(
                 part_offset + page_start,
@@ -164,11 +193,7 @@ impl ColumnPageBuilder {
                 PagePayload::Compressed(data),
             ));
 
-            if reader.remaining_in_cur() == 0
-                && reader.position().buffer_index == buffers_length - 1
-            {
-                break;
-            }
+            page_start = end;
         }
         Ok(())
     }
@@ -186,8 +211,12 @@ fn build_column_pages(
     column: ColumnBuffer,
     worker_id: usize,
 ) -> Result<Vec<CompressedPage>, ParquetError> {
-    let (codec, parts) = match column {
-        ColumnBuffer::Resolved { codec, parts } => (codec, parts),
+    let (codec, list_entries, parts) = match column {
+        ColumnBuffer::Resolved {
+            codec,
+            list_entries,
+            parts,
+        } => (codec, list_entries, parts),
         ColumnBuffer::Absent => {
             let mut builder = ColumnPageBuilder {
                 col_idx,
@@ -226,7 +255,10 @@ fn build_column_pages(
         codec,
         query_row_group_metadata,
         worker_id,
-        cursor: PageCursor::default(),
+        cursor: PageCursor {
+            repeated: list_entries.is_some(),
+            ..Default::default()
+        },
     };
     let mut pages = Vec::with_capacity(128);
     for part in parts {
@@ -245,6 +277,19 @@ fn build_column_pages(
                 *header,
                 PagePayload::Decompressed(data),
             )),
+        }
+    }
+    if let Some(expected) = list_entries {
+        let actual: i64 = pages
+            .iter()
+            .filter(|page| page.header.is_data_page())
+            .map(|page| i64::from(page.header.data_page_num_values()))
+            .sum();
+        if expected != actual || expected < builder.query_row_group_metadata.num_rows() {
+            return Err(ParquetError::General(format!(
+                "LIST column {col_idx} has {actual} entries, footer declares {expected} for {} rows",
+                builder.query_row_group_metadata.num_rows()
+            )));
         }
     }
     Ok(pages)
@@ -389,11 +434,34 @@ mod tests {
                 .into_iter()
                 .map(|parts| ColumnBuffer::Resolved {
                     codec: CompressionCodec::SNAPPY,
+                    list_entries: None,
                     parts,
                 })
                 .collect(),
             worker_id: 0,
             read_ahead_charge: None,
+        }
+    }
+
+    #[test]
+    fn malformed_pages_fail_before_decompression() {
+        let mut v2 = data_page_header(3, 4);
+        v2.r#type = PageType::DATA_PAGE_V2;
+        for header in [
+            v2,
+            data_page_header(3, -1),
+            data_page_header(3, 5),
+            data_page_header(-1, 4),
+        ] {
+            let column = ColumnBuffer::Resolved {
+                codec: CompressionCodec::UNCOMPRESSED,
+                list_entries: Some(3),
+                parts: make_column_buffer(&[(header, vec![0; 4])]),
+            };
+
+            let result = build_column_pages(0, dummy_metadata(RowSelection::All), column, 0);
+
+            assert!(result.is_err());
         }
     }
 
@@ -515,10 +583,7 @@ mod tests {
         let pages = run_unary(Indexer {}, vec![buffer]);
 
         assert_eq!(pages.len(), 2);
-        let data_page = pages
-            .iter()
-            .find(|p| p.header.r#type == PageType::DATA_PAGE)
-            .unwrap();
+        let data_page = pages.iter().find(|p| p.header.is_data_page()).unwrap();
         let dict_page = pages
             .iter()
             .find(|p| p.header.r#type == PageType::DICTIONARY_PAGE)
@@ -552,7 +617,7 @@ mod tests {
 
         let mut data_page_indices: Vec<usize> = pages
             .iter()
-            .filter(|p| p.header.r#type == PageType::DATA_PAGE)
+            .filter(|p| p.header.is_data_page())
             .map(|p| p.page_idx)
             .collect();
         data_page_indices.sort();

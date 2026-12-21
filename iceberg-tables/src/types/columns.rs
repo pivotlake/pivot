@@ -87,23 +87,36 @@ fn read_schema_columns(
 ) -> Result<TableColumns> {
     let mut columns = Vec::new();
     let mut field_ids = Vec::new();
+    let mut list_elements = HashMap::new();
     for field in schema.as_struct().fields() {
-        let col_type = match logical_types.get(&field.id) {
-            Some(recorded) => recorded.clone(),
-            None => {
-                to_pivot_type(&field.field_type).ok_or_else(|| Error::UnsupportedColumnType {
+        let mut leaf = field.as_ref();
+        let mut depth = 0;
+        loop {
+            if let Some(default) = &leaf.initial_default {
+                return Err(Error::UnsupportedColumnDefault {
                     table: table.to_string(),
                     column: field.name.clone(),
-                    iceberg_type: field.field_type.to_string(),
-                })?
+                    default: format!("{default:?}"),
+                });
             }
-        };
-        if let Some(default) = &field.initial_default {
-            return Err(Error::UnsupportedColumnDefault {
+            let IcebergType::List(list) = leaf.field_type.as_ref() else {
+                break;
+            };
+            list_elements.insert(leaf.id, list.element_field.id);
+            leaf = &list.element_field;
+            depth += 1;
+        }
+        let mut col_type = logical_types
+            .get(&leaf.id)
+            .cloned()
+            .or_else(|| to_pivot_type(&leaf.field_type))
+            .ok_or_else(|| Error::UnsupportedColumnType {
                 table: table.to_string(),
                 column: field.name.clone(),
-                default: format!("{default:?}"),
-            });
+                iceberg_type: field.field_type.to_string(),
+            })?;
+        for _ in 0..depth {
+            col_type = Type::List(Box::new(col_type));
         }
         columns.push(Column {
             name: field.name.clone(),
@@ -111,7 +124,7 @@ fn read_schema_columns(
         });
         field_ids.push(field.id);
     }
-    Ok(TableColumns::by_field_id(columns, field_ids))
+    Ok(TableColumns::by_field_id(columns, field_ids).with_list_elements(list_elements))
 }
 
 /// The Pivot type an Iceberg type reads as. Every Iceberg type has one, so a
@@ -178,7 +191,13 @@ pub(crate) fn identity_columns<'a>(
 ) -> Vec<String> {
     fields
         .filter(|(_, transform)| **transform == Transform::Identity)
-        .filter_map(|(source_id, _)| schema.name_by_field_id(source_id))
+        .filter_map(|(source_id, _)| {
+            schema
+                .as_struct()
+                .field_by_id(source_id)
+                .filter(|field| !matches!(field.field_type.as_ref(), IcebergType::List(_)))
+                .map(|field| field.name.as_str())
+        })
         .map(str::to_string)
         .collect()
 }
@@ -249,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_field_is_declared_with_its_element_type() {
+    fn a_list_field_keeps_its_column_id_and_element_type() {
         let schema = schema(vec![
             NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long)),
             NestedField::optional(
@@ -268,6 +287,9 @@ mod tests {
         assert_eq!(
             columns.columns()[1].col_type,
             Type::List(Box::new(Type::Utf8))
+        );
+        assert!(
+            matches!(columns.resolution(), ColumnResolution::ByFieldId(ids) if **ids == [1, 2])
         );
     }
 }

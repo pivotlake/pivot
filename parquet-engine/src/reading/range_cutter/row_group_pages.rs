@@ -9,9 +9,13 @@
 //! long as a job holds it.
 
 use crate::reading::decoding::DecodePlan;
-use crate::reading::decoding::leaf_decoders::SharedDictionary;
+use crate::reading::decoding::leaf_decoders::{
+    Error, Result, SharedDictionary, decode_list_levels,
+};
 use crate::thrift::general::Encoding;
 use crate::thrift::headers::DataPageHeader;
+use crate::types::filter_mask::FilterMask;
+use crate::types::metadata::ListChunk;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::page::DataPage;
 use std::ops::Range;
@@ -51,7 +55,7 @@ pub struct StoredPage {
     pub idx: usize,
     /// The row group row of the page's first value.
     pub first_row: u32,
-    /// The page's values, which are its row group rows.
+    /// Rows touched by this page, including a row continued from a prior page.
     pub rows: u32,
     pub content: PageContent,
 }
@@ -143,6 +147,63 @@ struct ColumnPages {
     /// rows they span.
     contiguous_pages: usize,
     contiguous_rows: u32,
+    list: ListProgress,
+}
+
+/// A V1 page may end partway through a list. Track the final entry across
+/// pages so a row is released only once its last element is known.
+#[derive(Default)]
+struct ListProgress {
+    started_rows: u32,
+    entries: i64,
+    last_definition: u8,
+}
+
+impl ListProgress {
+    fn advance(
+        &mut self,
+        page: &mut StoredPage,
+        layout: &ListChunk,
+        max_def: i16,
+        metadata: &QueryRowGroupMetadata,
+    ) -> Result<u32> {
+        let PageContent::Data(data) = &mut page.content else {
+            return Err(Error::InvalidList(
+                "page skipped before decoding repetition levels",
+            ));
+        };
+        let levels = decode_list_levels(data, layout.defined.len() as i16, max_def)?;
+        let continues = levels.repetition[0] != 0;
+        page.first_row = self
+            .started_rows
+            .checked_sub(u32::from(continues))
+            .ok_or(Error::InvalidList("first page continues an earlier row"))?;
+        for (&rep, &def) in levels.repetition.iter().zip(&levels.definition) {
+            if rep == 0 {
+                self.started_rows += 1;
+            } else {
+                let defined = layout.defined[rep as usize - 1];
+                if self.last_definition <= defined || def <= defined {
+                    return Err(Error::InvalidList("continuation of an empty or null list"));
+                }
+            }
+            self.last_definition = def;
+        }
+        page.rows = self.started_rows - page.first_row;
+        self.entries += levels.repetition.len() as i64;
+        let complete = self.entries == layout.num_values;
+        let expected = metadata.num_rows();
+        if i64::from(self.started_rows) > expected
+            || (complete && i64::from(self.started_rows) != expected)
+        {
+            return Err(Error::InvalidList("row count differs from the row group"));
+        }
+        if let RowSelection::Indices(indices) = metadata.selection() {
+            data.filter_mask = Some(FilterMask::new(page.first_row, self.started_rows, indices));
+        }
+        data.list_levels = Some(Arc::new(levels));
+        Ok(self.started_rows - u32::from(!complete))
+    }
 }
 
 /// The pages of one row group as they arrive, and the ranges cut from them.
@@ -193,6 +254,7 @@ impl RowGroupPages {
                 pages: Vec::new(),
                 contiguous_pages: 0,
                 contiguous_rows: 0,
+                list: ListProgress::default(),
             })
             .collect();
         Self {
@@ -227,7 +289,8 @@ impl RowGroupPages {
         first_row: u32,
         rows: u32,
         content: PageContent,
-    ) {
+    ) -> Result<()> {
+        let chunk = &self.metadata.columns()[self.plan.file_leaves[column]];
         let pages = &mut self.columns[column];
         if pages.pages.len() <= idx {
             pages.pages.resize_with(idx + 1, || None);
@@ -242,10 +305,20 @@ impl RowGroupPages {
             rows,
             content,
         }));
-        while let Some(Some(next)) = pages.pages.get(pages.contiguous_pages) {
-            pages.contiguous_rows += next.rows;
+        while let Some(Some(next)) = pages.pages.get_mut(pages.contiguous_pages) {
+            if let Some(layout) = &chunk.list {
+                // No range can have taken a page beyond the contiguous prefix.
+                let page = Arc::get_mut(next).expect("newly contiguous page is unshared");
+                pages.contiguous_rows =
+                    pages
+                        .list
+                        .advance(page, layout, chunk.max_def_level, &self.metadata)?;
+            } else {
+                pages.contiguous_rows += next.rows;
+            }
             pages.contiguous_pages += 1;
         }
+        Ok(())
     }
 
     /// How many ranges, from the first, every column has the pages for.
@@ -280,7 +353,7 @@ impl RowGroupPages {
             .iter_mut()
             .map(|column| {
                 let mut pages = Vec::new();
-                for slot in column.pages.iter_mut() {
+                for slot in &mut column.pages[..column.contiguous_pages] {
                     let Some(page) = slot else { continue };
                     if !whole_row_group && !page.overlaps(&rows) {
                         continue;
@@ -336,6 +409,7 @@ mod tests {
     fn encoded_page(rows: u32, encoding: Encoding) -> PageContent {
         let header = PageHeader::for_data_page(rows as i32, encoding);
         PageContent::Data(DataPage {
+            list_levels: None,
             header: header.data_page_header.unwrap(),
             data: Vec::new(),
             filter_mask: None,
@@ -345,11 +419,17 @@ mod tests {
     #[test]
     fn a_range_is_ready_once_every_column_has_contiguous_pages_over_it() {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a", "b"]), 40_000));
-        pages.insert_page(0, 1, 20_000, 20_000, data_page(20_000));
-        pages.insert_page(1, 0, 0, 40_000, data_page(40_000));
+        pages
+            .insert_page(0, 1, 20_000, 20_000, data_page(20_000))
+            .unwrap();
+        pages
+            .insert_page(1, 0, 0, 40_000, data_page(40_000))
+            .unwrap();
 
         let before = pages.ready_ranges();
-        pages.insert_page(0, 0, 0, 20_000, data_page(20_000));
+        pages
+            .insert_page(0, 0, 0, 20_000, data_page(20_000))
+            .unwrap();
         let after = pages.ready_ranges();
 
         assert_eq!((before, after), (0, 3));
@@ -360,14 +440,16 @@ mod tests {
     #[test]
     fn a_dictionary_encoded_column_is_not_ready_before_its_dictionary() {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a", "b"]), 1_000));
-        pages.insert_page(
-            0,
-            0,
-            0,
-            1_000,
-            encoded_page(1_000, Encoding::RLE_DICTIONARY),
-        );
-        pages.insert_page(1, 0, 0, 1_000, data_page(1_000));
+        pages
+            .insert_page(
+                0,
+                0,
+                0,
+                1_000,
+                encoded_page(1_000, Encoding::RLE_DICTIONARY),
+            )
+            .unwrap();
+        pages.insert_page(1, 0, 0, 1_000, data_page(1_000)).unwrap();
 
         let before = pages.ready_ranges();
         pages.insert_dictionary(0, Arc::new(0u8));
@@ -382,8 +464,12 @@ mod tests {
     #[test]
     fn a_range_takes_its_pages_and_the_last_range_over_a_page_forgets_it() {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 40_000));
-        pages.insert_page(0, 0, 0, 20_000, data_page(20_000));
-        pages.insert_page(0, 1, 20_000, 20_000, data_page(20_000));
+        pages
+            .insert_page(0, 0, 0, 20_000, data_page(20_000))
+            .unwrap();
+        pages
+            .insert_page(0, 1, 20_000, 20_000, data_page(20_000))
+            .unwrap();
 
         let first = pages.cut_range(0);
         let held_after_first = pages.held_pages(0);
@@ -403,7 +489,9 @@ mod tests {
     #[test]
     fn the_row_group_counts_as_decoded_with_its_last_range() {
         let mut pages = pages_of(&make_test_table(i32_schema(&["a"]), 20_000));
-        pages.insert_page(0, 0, 0, 20_000, data_page(20_000));
+        pages
+            .insert_page(0, 0, 0, 20_000, data_page(20_000))
+            .unwrap();
         let ranges: Vec<DecodeRange> = (0..pages.range_count())
             .map(|i| pages.cut_range(i))
             .collect();

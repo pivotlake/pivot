@@ -954,25 +954,31 @@ fn scan_multiple_parquet_files() {
 }
 
 #[test]
-fn a_scan_of_a_list_column_fails() {
+fn reads_nullable_lists_written_by_arrow() {
     use arrow_array::Array;
     use arrow_array::builder::{Int64Builder, ListBuilder};
 
-    // The decoder has no repetition-level support, so a scan of a LIST column
-    // must fail cleanly rather than misdecode its pages.
     let dispatch = dispatch(1);
     let mut tags = ListBuilder::new(Int64Builder::new());
     tags.append_value([Some(1), Some(2)]);
-    tags.append_value([Some(3)]);
-    let tags = tags.finish();
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new(
-            "tags",
-            tags.data_type().clone(),
-            true,
-        )])),
-        vec![Arc::new(tags) as _],
-    )
+    tags.append_null();
+    tags.append(true);
+    tags.append_value([None]);
+    tags.append_value([Some(3), None, Some(4)]);
+    let mut matrix = ListBuilder::new(ListBuilder::new(Int64Builder::new()));
+    matrix.append_null();
+    matrix.append(true);
+    matrix.values().append_null();
+    matrix.values().append(true);
+    matrix.append(true);
+    matrix.values().append_value([None, Some(4)]);
+    matrix.append(true);
+    matrix.values().append_value([Some(-1)]);
+    matrix.append(true);
+    let batch = RecordBatch::try_from_iter([
+        ("tags", Arc::new(tags.finish()) as ArrayRef),
+        ("matrix", Arc::new(matrix.finish()) as ArrayRef),
+    ])
     .unwrap();
     let dir = TempDir::new().unwrap();
     let file = std::fs::File::create(dir.path().join("lists.parquet")).unwrap();
@@ -981,11 +987,38 @@ fn a_scan_of_a_list_column_fails() {
     writer.close().unwrap();
 
     let table = parquet_table_from_dir(&dispatch, dir.path());
+    let results = table_input(&dispatch, &table, Projection::all(2), false)
+        .collect()
+        .unwrap();
 
-    let result = table_input(&dispatch, &table, Projection::all(1), false).collect();
-
-    let error = result.expect_err("a LIST column must not scan").to_string();
-    assert!(error.contains("LIST"), "{error}");
+    let lists = results[0].column(0).as_list::<i32>();
+    assert_eq!(lists.value_offsets(), [0, 2, 2, 2, 3, 6]);
+    assert!(lists.is_null(1));
+    assert!(lists.is_valid(2));
+    assert_eq!(
+        lists
+            .values()
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2), None, Some(3), None, Some(4)],
+    );
+    let matrix = results[0].column(1).as_list::<i32>();
+    assert_eq!(matrix.value_offsets(), [0, 0, 0, 2, 3, 4]);
+    assert!(matrix.is_null(0));
+    assert!(matrix.is_valid(1));
+    let children = matrix.values().as_list::<i32>();
+    assert_eq!(children.value_offsets(), [0, 0, 0, 2, 3]);
+    assert!(children.is_null(0));
+    assert!(children.is_valid(1));
+    assert_eq!(
+        children
+            .values()
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [None, Some(4), Some(-1)]
+    );
 }
 
 /// Writes a one-column timestamp file at `unit`, the way another engine would,
@@ -2020,4 +2053,88 @@ fn materialize_reads_a_row_group_split_across_batches_exactly_once() {
 
     let total: usize = results.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total, 400_000);
+}
+
+#[test]
+fn list_pages_preserve_row_positions_across_workers_and_sparse_materialization() {
+    use arrow_array::{Array, ListArray};
+    use parquet::file::properties::WriterVersion;
+    use parquet_engine::materialize;
+
+    let dispatch = dispatch(4);
+    let rows = 40_003_i64;
+    let ids = Int64Array::from_iter_values(0..rows);
+    let items =
+        ListArray::from_iter_primitive::<Int64Type, _, _>((0..rows).map(|id| match id % 5 {
+            0 => None,
+            1 => Some(vec![]),
+            2 => Some(vec![None]),
+            3 => Some(vec![Some(id)]),
+            _ => Some(vec![Some(id), None, Some(-id)]),
+        }));
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids) as ArrayRef),
+        ("items", Arc::new(items) as ArrayRef),
+    ])
+    .unwrap();
+    for (version, codec, dictionary) in [
+        (WriterVersion::PARQUET_1_0, Compression::SNAPPY, true),
+        (WriterVersion::PARQUET_2_0, Compression::UNCOMPRESSED, false),
+        (WriterVersion::PARQUET_2_0, Compression::SNAPPY, true),
+        (
+            WriterVersion::PARQUET_2_0,
+            Compression::ZSTD(ZstdLevel::default()),
+            false,
+        ),
+    ] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(codec)
+            .set_dictionary_enabled(dictionary)
+            .set_data_page_row_count_limit(733)
+            .set_write_batch_size(133)
+            .set_max_row_group_row_count(Some(35_000))
+            .build();
+        let dir = TempDir::new().unwrap();
+        let file = std::fs::File::create(dir.path().join("items.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let table = parquet_table_from_dir(&dispatch, dir.path());
+
+        let all = table_input(&dispatch, &table, Projection::columns([1, 0]), false)
+            .collect()
+            .unwrap();
+        let narrow = table_input(&dispatch, &table, Projection::columns([0]), true).project(|| {
+            |batch| {
+                let ids = batch.column(0).as_primitive::<Int64Type>();
+                let mask = arrow_array::BooleanArray::from_iter(
+                    ids.iter().map(|id| id.map(|v| v % 997 == 0)),
+                );
+                Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?)
+            }
+        });
+        let selected = materialize(narrow, table, Projection::columns([1, 0]))
+            .collect()
+            .unwrap();
+
+        for (batches, stride) in [(all, 1), (selected, 997)] {
+            let mut seen = Vec::new();
+            for result in batches {
+                let items = result.column(0).as_list::<i32>();
+                let ids = result.column(1).as_primitive::<Int64Type>();
+                for (row, &id) in ids.values().iter().enumerate() {
+                    let expected = batch.column(1).as_list::<i32>();
+                    assert_eq!(items.is_null(row), expected.is_null(id as usize));
+                    assert_eq!(
+                        items.value(row).to_data(),
+                        expected.value(id as usize).to_data()
+                    );
+                    seen.push(id);
+                }
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..rows).step_by(stride).collect::<Vec<_>>());
+        }
+    }
 }

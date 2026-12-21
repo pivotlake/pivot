@@ -11,6 +11,7 @@ use arrow_schema::DataType;
 use bytes::Bytes;
 use dispatch::arrays::{SlabColumn, ValidityBuilder};
 use dispatch::memory::SlabAllocator;
+use std::sync::Arc;
 
 /// Emits an all-NULL array of `data_type` for whatever row count is asked of
 /// it, carved from the batch's slabs like every other decoder's output. The
@@ -26,12 +27,13 @@ impl AbsentLeafDecoder {
         Self { data_type }
     }
 
-    /// Whether an all-NULL array of `data_type` can be laid out: a leaf type
-    /// that is fixed-width, boolean or bytes.
+    /// Whether an all-NULL array of `data_type` can be laid out: a list or a
+    /// leaf type that is fixed-width, boolean or bytes.
     pub fn supports(data_type: &DataType) -> bool {
         matches!(
             data_type,
-            DataType::Boolean
+            DataType::List(_)
+                | DataType::Boolean
                 | DataType::Utf8
                 | DataType::Binary
                 | DataType::LargeUtf8
@@ -84,6 +86,9 @@ fn null_array_on_slabs(
     data_type: &DataType,
     len: usize,
 ) -> ArrayRef {
+    if let DataType::List(element) = data_type {
+        return Arc::new(arrow_array::ListArray::new_null(element.clone(), len));
+    }
     let mut validity = ValidityBuilder::with_capacity(allocator, len);
     validity.append_n(len, false);
     let nulls = NullBuffer::new(BooleanBuffer::new(validity.into_buffer(), 0, len));

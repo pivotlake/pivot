@@ -3,9 +3,9 @@
 
 use super::{
     Arithmetic, ByteLength, Concat, Contains, DatePart, DateTrunc, Divide, FormatBytes,
-    IntervalArithmetic, Length, Like, Logarithm, NormalizedInterval, Prefix, RegexpExtract,
-    RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round, StructExtract, StructPack, Substring,
-    Suffix, TemporalConvert, TimeBucket, VariantGet,
+    IntervalArithmetic, Length, Like, ListValue, Logarithm, NormalizedInterval, Prefix,
+    RegexpExtract, RegexpFullMatch, RegexpJitReplace, RegexpReplace, Round, StructExtract,
+    StructPack, Substring, Suffix, TemporalConvert, TimeBucket, VariantGet,
 };
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
 use crate::expression::Expression;
@@ -111,6 +111,8 @@ pub enum Function {
     /// A variant (JSON) path read: `doc->'key'` chains, optionally typed by a
     /// fused `CAST`.
     VariantGet(VariantGet),
+    /// A list built from its elements, such as `[a, b + 1]`.
+    ListValue(ListValue),
     /// A struct built from its field values, such as `(name, n)`.
     StructPack(StructPack),
     /// One field of a struct, such as `pair.label` or `pair[1]`.
@@ -167,6 +169,7 @@ impl Function {
             Function::NormalizedInterval(n) => visit(&n.input),
             Function::DropCache => {}
             Function::VariantGet(v) => visit(&v.input),
+            Function::ListValue(s) => s.elements.iter().for_each(visit),
             Function::StructPack(s) => s.fields.iter().for_each(visit),
             Function::StructExtract(s) => visit(&s.input),
         }
@@ -220,6 +223,7 @@ impl Function {
             Function::NormalizedInterval(n) => visit(&mut n.input),
             Function::DropCache => {}
             Function::VariantGet(v) => visit(&mut v.input),
+            Function::ListValue(s) => s.elements.iter_mut().for_each(visit),
             Function::StructPack(s) => s.fields.iter_mut().for_each(visit),
             Function::StructExtract(s) => visit(&mut s.input),
         }
@@ -254,6 +258,7 @@ impl Display for Function {
             Function::NormalizedInterval(n) => write!(f, "{n}"),
             Function::DropCache => write!(f, "drop_cache()"),
             Function::VariantGet(v) => write!(f, "{v}"),
+            Function::ListValue(list) => write!(f, "{list}"),
             Function::StructPack(s) => write!(f, "{s}"),
             Function::StructExtract(s) => write!(f, "{s}"),
         }
@@ -273,9 +278,8 @@ impl Function {
         match self {
             // A path that a document does not have reads as NULL.
             Function::VariantGet(_) => true,
-            // Building a struct always yields a struct, whatever its fields
-            // hold.
-            Function::StructPack(_) => false,
+            // NULL fields or elements still produce a present container.
+            Function::StructPack(_) | Function::ListValue(_) => false,
             Function::StructExtract(s) => s.nullability(input),
             _ => {
                 let mut any_argument_nullable = false;
@@ -330,6 +334,7 @@ impl Function {
             // bare); a JSON-text render always yields a string.
             Function::VariantGet(v) => v.result_type(),
             // A struct and a field read carry DuckDB's bound result type.
+            Function::ListValue(s) => s.return_type.clone(),
             Function::StructPack(s) => s.return_type.clone(),
             Function::StructExtract(s) => s.return_type.clone(),
             // `drop_cache()` returns the evicted-entry count.
@@ -363,6 +368,7 @@ impl Function {
             Function::TemporalConvert(c) => c.compile(),
             Function::NormalizedInterval(n) => n.compile(),
             Function::VariantGet(v) => v.compile(),
+            Function::ListValue(s) => s.compile(),
             Function::StructPack(s) => s.compile(),
             Function::StructExtract(s) => s.compile(),
             // `drop_cache()` evicts every in-memory cache *and* the on-disk cache

@@ -8,8 +8,8 @@
 //! each DuckDB expression variant to its kind's `from_handle`. Scalar-function
 //! calls go through [`Function::from_handle`], which routes on the function name.
 
-use arrow_array::Datum;
 use arrow_array::cast::AsArray;
+use arrow_array::{Datum, Scalar};
 use arrow_schema::{DataType, TimeUnit};
 use duckdb_planner::duckdb_bridge::duckdb_types::ExpressionType;
 use duckdb_planner::handle::{
@@ -24,10 +24,10 @@ use crate::expression::{
     AggregateFunc, Arithmetic, ArithmeticOp, Between, BucketGrid, ByteLength, Case, CaseCheck,
     Cast, Compare, Concat, Conjunction, ConjunctionOp, Contains, CountStar, DatePart, DatePartKind,
     DateTrunc, Divide, Error, Expression, FormatBytes, Function, InList, IntervalArithmetic,
-    IsNull, Length, Like, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
+    IsNull, Length, Like, ListValue, Logarithm, LogarithmBase, MaybeError, NormalizedInterval, Not,
     NumericAggregate, Prefix, Ref, RegexpExtract, RegexpFullMatch, RegexpJitReplace, RegexpReplace,
     Round, Rounding, StructExtract, StructPack, Substring, Suffix, TemporalConvert, TimeBucket,
-    VariantGet, count_epoch_months,
+    VariantGet, count_epoch_months, json_to_list,
 };
 use crate::types::{
     MICROS_PER_DAY, StructField, Type, build_scalar_value, physical_arrow_type, type_from_logical,
@@ -82,19 +82,19 @@ impl Ref {
     }
 }
 
-/// Refuse `operation` over an operand that is a whole struct. The kernels
-/// behind comparisons and casts do not take a struct, and would fail on the
-/// first batch instead of when the query is planned.
-fn reject_struct_operand(operand: Expr<'_>, operation: &str) -> Result<(), Error> {
-    if operand.return_type()?.id == LogicalTypeId::STRUCT {
-        return Err(Error::UnsupportedStructOperation(operation.to_string()));
+/// A scalar kernel cannot compare a whole struct or list. Reject these
+/// operands during planning, before the first batch reaches the kernel.
+fn require_scalar_operand(operand: Expr<'_>, operation: &str) -> Result<(), Error> {
+    match operand.return_type()?.id {
+        LogicalTypeId::STRUCT => Err(Error::UnsupportedStructOperation(operation.to_string())),
+        LogicalTypeId::LIST => Err(Error::UnsupportedListOperation(operation.to_string())),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 impl Compare {
     pub(crate) fn from_handle(view: CompareHandle<'_>) -> Result<Compare, Error> {
-        reject_struct_operand(view.left()?, "A comparison")?;
+        require_scalar_operand(view.left()?, "A comparison")?;
         Ok(Compare {
             left: Box::new(Expression::from_handle(view.left()?)?),
             right: Box::new(Expression::from_handle(view.right()?)?),
@@ -106,7 +106,7 @@ impl Compare {
 
 impl Between {
     pub(crate) fn from_handle(view: BetweenHandle<'_>) -> Result<Between, Error> {
-        reject_struct_operand(view.input()?, "BETWEEN")?;
+        require_scalar_operand(view.input()?, "BETWEEN")?;
         Ok(Between {
             input: Box::new(Expression::from_handle(view.input()?)?),
             lower: Box::new(Expression::from_handle(view.lower()?)?),
@@ -147,7 +147,7 @@ impl InList {
     pub(crate) fn from_handle(view: InListHandle<'_>) -> Result<InList, Error> {
         // Child 0 is the tested expression, children 1.. are the list values.
         let children: Vec<Expr<'_>> = view.children()?;
-        reject_struct_operand(children[0], "IN")?;
+        require_scalar_operand(children[0], "IN")?;
         Ok(InList {
             input: Box::new(Expression::from_handle(children[0])?),
             values: children[1..]
@@ -217,12 +217,22 @@ impl Cast {
         }
         // A `BoundCastExpression`'s target is its own result type.
         let target = type_from_logical(view.return_type()?)?;
-        // A struct casts to a struct field by field; nothing converts a
-        // whole struct to or from another type.
-        if !matches!(target, Type::Struct(_)) {
-            reject_struct_operand(view.child()?, "A cast to another type")?;
+        // Lists and structs coerce their children independently.
+        if !matches!(target, Type::Struct(_) | Type::List(_)) {
+            require_scalar_operand(view.child()?, "A cast to another type")?;
         }
         let source = Expression::from_handle(view.child()?)?;
+
+        // A text literal can be parsed once, before any workers start.
+        // Invalid input then reports a planning error even for an INSERT.
+        if matches!(target, Type::List(_))
+            && let Expression::Constant(value) = &source
+            && value.get().0.data_type().is_string()
+        {
+            let list = json_to_list(value.get().0, &physical_arrow_type(&target))
+                .map_err(crate::types::Error::from)?;
+            return Ok(Expression::Constant(Scalar::new(list)));
+        }
 
         // Fold a cast and its `->` chain into one typed read. This lets the
         // kernel read a shredded leaf without building intermediate variants.
@@ -276,6 +286,18 @@ impl AggregateFunc {
             .into_iter()
             .map(Expression::from_handle)
             .collect::<Result<Vec<_>, _>>()?;
+
+        if (function != "count" || distinct)
+            && params
+                .iter()
+                .any(|param| matches!(param.result_type(), Ok(Type::List(_))))
+        {
+            return Err(Error::UnsupportedListOperation(if distinct {
+                format!("{function}(DISTINCT ...)")
+            } else {
+                function
+            }));
+        }
 
         // DISTINCT is only supported for `COUNT` so far; reject `SUM(DISTINCT)`
         // etc. rather than silently computing the non-distinct aggregate.
@@ -395,7 +417,7 @@ impl Function {
             },
             "*" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             "||" => Ok(Function::Concat(Concat::from_handle(func)?)),
-            "length" | "len" => Ok(Function::Length(Length::from_handle(func)?)),
+            "length" | "len" | "array_length" => Ok(Function::Length(Length::from_handle(func)?)),
             "strlen" => Ok(Function::ByteLength(ByteLength::from_handle(func)?)),
             "format_bytes" => Ok(Function::FormatBytes(FormatBytes::from_handle(func)?)),
             // The `substring(x FROM a FOR b)` syntax binds to the same call.
@@ -428,6 +450,14 @@ impl Function {
             "variant_extract" | "json_extract" => {
                 Ok(Function::VariantGet(VariantGet::from_handle(func)?))
             }
+            "list_value" => Ok(Function::ListValue(ListValue {
+                return_type: type_from_logical(func.return_type()?)?,
+                elements: func
+                    .children()?
+                    .into_iter()
+                    .map(Expression::from_handle)
+                    .collect::<Result<Vec<_>, _>>()?,
+            })),
             // `{'a': x, 'b': y}` binds to `struct_pack` and the unnamed
             // `(x, y)` to `row`. The field names are in the result type.
             "struct_pack" | "row" => Ok(Function::StructPack(StructPack::from_handle(func)?)),
@@ -482,6 +512,7 @@ impl VariantGet {
 impl Contains {
     pub(crate) fn from_handle(func: FunctionHandle<'_>) -> Result<Contains, Error> {
         let params = function_args(func, 2)?;
+        require_scalar_operand(params[0], "contains")?;
         Ok(Contains {
             needle: Box::new(Expression::from_handle(params[1])?),
             haystack: Box::new(Expression::from_handle(params[0])?),

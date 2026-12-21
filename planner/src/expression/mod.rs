@@ -30,6 +30,7 @@ mod interval;
 mod is_null;
 mod length;
 mod like;
+mod list_value;
 mod logarithm;
 mod maybe_error;
 mod normalized_interval;
@@ -71,6 +72,8 @@ pub use interval::IntervalArithmetic;
 pub use is_null::IsNull;
 pub use length::Length;
 pub use like::Like;
+pub use list_value::ListValue;
+pub(crate) use list_value::json_to_list;
 pub use logarithm::{Logarithm, LogarithmBase};
 pub use maybe_error::MaybeError;
 pub use normalized_interval::NormalizedInterval;
@@ -124,6 +127,8 @@ pub enum Error {
     /// An operation over a whole struct that only its fields support.
     #[error("{0} is not supported on a struct; read its fields instead")]
     UnsupportedStructOperation(String),
+    #[error("{0} is not supported on a LIST")]
+    UnsupportedListOperation(String),
     /// A sort key whose null placement the binder left unresolved.
     #[error("Unsupported null order: {0}")]
     UnsupportedNullOrder(OrderByNullType),

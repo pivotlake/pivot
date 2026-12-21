@@ -18,7 +18,9 @@ use bytes::Bytes;
 use dispatch::DefaultUnaryFactory;
 use dispatch::Sender;
 use dispatch::Unary;
-use dispatch::memory::{CacheKey, DecompressedPageMeta, memory_ctx};
+use dispatch::memory::{
+    CacheKey, DecompressedPageMeta, MultiBufferReader, ReaderPosition, memory_ctx,
+};
 use snap::raw::Decoder;
 use thiserror::Error;
 use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
@@ -33,6 +35,8 @@ pub enum Error {
     Zstd(&'static str),
     #[error("{0}")]
     UnsupportedPageType(PageType),
+    #[error("invalid lengths in Parquet V2 data page")]
+    InvalidPageLengths,
     /// A page compressed with a codec the engine cannot decompress (e.g. GZIP
     /// in an external file). Surfaces only when such a page is actually read;
     /// pruned or unprojected chunks never get here.
@@ -68,6 +72,13 @@ impl Default for Decompressor {
 
 impl Decompressor {
     fn decompress(&mut self, mut page: CompressedPage) -> Result<DecompressedPage> {
+        // V2 leaves the levels uncompressed. Cache the decoded page in the
+        // same layout as V1, so a cache hit never needs to reframe it.
+        let levels = if page.header.r#type == PageType::DATA_PAGE_V2 {
+            prepare_v2(&mut page)?
+        } else {
+            Vec::new()
+        };
         let is_dict = match page.header.r#type {
             PageType::DATA_PAGE => false,
             PageType::DICTIONARY_PAGE => true,
@@ -86,6 +97,9 @@ impl Decompressor {
             // backed by the compressed cache), skipping the reservation and the
             // decompressed cache entirely - caching a byte-identical copy of
             // already-resident bytes would be pure waste.
+            if !levels.is_empty() {
+                page.data.insert(0, Bytes::from(levels));
+            }
             let written: usize = page.data.iter().map(|b| b.len()).sum();
             let expected = page.header.uncompressed_page_size as usize;
             if written != expected {
@@ -129,21 +143,32 @@ impl Decompressor {
                     let zstd_decoder = &mut self.zstd_decoder;
                     let decompressed_page = cache.insert(key, |fill| {
                         let mut slabs = fill.get_bytes(uncompressed_size);
-                        let mut outputs: Vec<&mut [u8]> =
-                            slabs.iter_mut().map(|slab| slab.as_mut_slice()).collect();
-                        let written = match codec {
-                            CompressionCodec::SNAPPY => {
-                                snappy_decoder.decompress_scattered(&input, outputs)?
-                            }
-                            CompressionCodec::LZ4_RAW => {
-                                lz4_flex::block::decompress_scattered(&input, &mut outputs)?
-                            }
-                            CompressionCodec::ZSTD => {
-                                decompress_zstd_scattered(zstd_decoder, &input, &mut outputs)?
-                            }
-                            // UNCOMPRESSED took the zero-copy passthrough above.
-                            other => return Err(Error::UnsupportedCodec(other)),
-                        };
+                        let mut prefix = levels.as_slice();
+                        let mut outputs: Vec<&mut [u8]> = slabs
+                            .iter_mut()
+                            .filter_map(|slab| {
+                                let take = prefix.len().min(slab.size());
+                                let (head, rest) = slab.as_mut_slice().split_at_mut(take);
+                                head.copy_from_slice(&prefix[..take]);
+                                prefix = &prefix[take..];
+                                (!rest.is_empty()).then_some(rest)
+                            })
+                            .collect();
+                        let written = levels.len()
+                            + match codec {
+                                _ if levels.len() == uncompressed_size => 0,
+                                CompressionCodec::SNAPPY => {
+                                    snappy_decoder.decompress_scattered(&input, outputs)?
+                                }
+                                CompressionCodec::LZ4_RAW => {
+                                    lz4_flex::block::decompress_scattered(&input, &mut outputs)?
+                                }
+                                CompressionCodec::ZSTD => {
+                                    decompress_zstd_scattered(zstd_decoder, &input, &mut outputs)?
+                                }
+                                // UNCOMPRESSED took the zero-copy passthrough above.
+                                other => return Err(Error::UnsupportedCodec(other)),
+                            };
                         // Verify the decoded byte count against the footer's
                         // recorded size before publishing anything.
                         if written != uncompressed_size {
@@ -166,7 +191,8 @@ impl Decompressor {
             }
         } else {
             DecompressedPageType::Data(DataPage {
-                header: page.header.data_page_header.unwrap(),
+                list_levels: None,
+                header: page.header.into_data_page_header(),
                 data,
                 filter_mask: page.filter_mask,
             })
@@ -181,6 +207,64 @@ impl Decompressor {
             first_row: page.first_row,
         })
     }
+}
+
+/// Separate a V2 page's raw level streams from its (possibly compressed)
+/// values. Their lengths live in the V2 header. Move them into the payload
+/// as V1 length prefixes, one for each level stream present in the schema.
+/// The on-disk span identifying the page stays unchanged.
+fn prepare_v2(page: &mut CompressedPage) -> Result<Vec<u8>> {
+    let v2 = page
+        .header
+        .data_page_header_v2
+        .take()
+        .ok_or(Error::InvalidPageLengths)?;
+    let sizes = [
+        v2.repetition_levels_byte_length,
+        v2.definition_levels_byte_length,
+    ];
+    let raw = sizes[0]
+        .checked_add(sizes[1])
+        .ok_or(Error::InvalidPageLengths)?;
+    if sizes.iter().any(|&len| len < 0)
+        || raw > page.header.compressed_page_size
+        || raw > page.header.uncompressed_page_size
+    {
+        return Err(Error::InvalidPageLengths);
+    }
+    let mut position = ReaderPosition::default();
+    let mut reader = MultiBufferReader::new(&page.data, &mut position);
+    let mut levels = Vec::with_capacity(raw as usize + 8);
+    for size in sizes {
+        if size > 0 {
+            levels.extend_from_slice(&size.to_le_bytes());
+            for part in reader.copy_out_buffers(size as usize) {
+                levels.extend_from_slice(&part);
+            }
+        }
+    }
+    page.data = reader
+        .copy_out_buffers((page.header.compressed_page_size - raw) as usize)
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if v2.is_compressed == Some(false) {
+        page.codec = CompressionCodec::UNCOMPRESSED;
+    }
+    let extra = (levels.len() - raw as usize) as i32;
+    let mut header = PageHeader::for_data_page(v2.num_values, v2.encoding);
+    header.compressed_page_size = page
+        .header
+        .compressed_page_size
+        .checked_add(extra)
+        .ok_or(Error::InvalidPageLengths)?;
+    header.uncompressed_page_size = page
+        .header
+        .uncompressed_page_size
+        .checked_add(extra)
+        .ok_or(Error::InvalidPageLengths)?;
+    page.header = header;
+    Ok(levels)
 }
 
 /// Decompress one zstd frame (a page body) from `inputs` into `outputs`,
@@ -272,15 +356,15 @@ impl Unary<CompressedPage, DecompressedPage> for Decompressor {
         // wait), so a dropped page can't stall it. Dictionary pages carry no
         // `data_page_header` and still decompress (needed for the membership
         // scan).
-        if page.header.data_page_header.is_some() && page.row_group.is_pruned() {
+        if page.header.is_data_page() && page.row_group.is_pruned() {
             return Ok(());
         }
 
         // Skip decompression for a data page whose rows are all filtered out by a filter
         // mask: the decoder still needs the page slot for accounting, so emit a
         // SkippedData marker instead of paying decompression.
-        let skip = page.header.data_page_header.is_some()
-            && page.filter_mask.as_ref().is_some_and(|f| f.all_false());
+        let skip =
+            page.header.is_data_page() && page.filter_mask.as_ref().is_some_and(|f| f.all_false());
         let decompressed_page = if skip {
             DecompressedPage {
                 worker_id: page.worker_id,
@@ -289,7 +373,7 @@ impl Unary<CompressedPage, DecompressedPage> for Decompressor {
                 idx: page.page_idx,
                 first_row: page.first_row,
                 data: DecompressedPageType::SkippedData {
-                    header: page.header.data_page_header.unwrap(),
+                    header: page.header.into_data_page_header(),
                 },
             }
         } else {
@@ -351,6 +435,63 @@ mod tests {
             decompressed: None,
             filter_mask,
         }
+    }
+
+    fn v2_list_page() -> CompressedPage {
+        // One list containing a single 42. The chunk's codec is SNAPPY
+        // but the page says its values were left uncompressed.
+        let mut page = compressed_data_page(&[], 1, None);
+        page.header.r#type = PageType::DATA_PAGE_V2;
+        page.header.data_page_header = None;
+        page.header.data_page_header_v2 = Some(crate::thrift::headers::DataPageHeaderV2 {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: Encoding::PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 2,
+            is_compressed: Some(false),
+            statistics: None,
+        });
+        page.data = vec![
+            Bytes::from_static(&[2]),
+            Bytes::from_static(&[0, 2]),
+            Bytes::from_static(&[3, 42, 0, 0, 0]),
+        ];
+        page.header.uncompressed_page_size = 8;
+        page.header.compressed_page_size = 8;
+        page
+    }
+
+    #[test]
+    fn v2_list_page_can_opt_out_of_compression() {
+        init_test_free_pool(4);
+        let page = v2_list_page();
+
+        let decompressed = Decompressor::default().decompress(page).unwrap();
+
+        let DecompressedPageType::Data(data) = decompressed.data else {
+            panic!("expected data")
+        };
+        assert_eq!(
+            data.data.concat(),
+            [2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 3, 42, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn v2_list_page_levels_must_fit_the_declared_page() {
+        init_test_free_pool(4);
+        let mut page = v2_list_page();
+        page.header
+            .data_page_header_v2
+            .as_mut()
+            .unwrap()
+            .definition_levels_byte_length = 8;
+
+        let result = Decompressor::default().decompress(page);
+
+        assert!(matches!(result, Err(Error::InvalidPageLengths)));
     }
 
     /// LZ4-compress `data` and return a CompressedPage tagged LZ4_RAW, its

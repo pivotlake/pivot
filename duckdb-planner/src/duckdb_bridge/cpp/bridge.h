@@ -179,7 +179,7 @@ bool lo_get_has_table(const LogicalOperator &op);
 rust::Box<OptionalTableWrapper> lo_get_take_table(const LogicalOperator &op);
 size_t lo_get_output_count(const LogicalOperator &op);
 size_t lo_get_output_column(const LogicalOperator &op, size_t index);
-BridgeLogicalType lo_get_output_type(const LogicalOperator &op, size_t index);
+const LogicalType &lo_get_output_type(const LogicalOperator &op, size_t index);
 size_t lo_get_output_extract_depth(const LogicalOperator &op, size_t index);
 rust::String lo_get_output_extract_field(const LogicalOperator &op, size_t index, size_t seg);
 std::unique_ptr<ExpressionList> lo_get_pushed_conditions(const LogicalOperator &op);
@@ -218,7 +218,7 @@ bool lo_drop_cascade(const LogicalOperator &op);
 bool lo_explain_is_analyze(const LogicalOperator &op);
 size_t lo_create_column_count(const LogicalOperator &op);
 rust::String lo_create_column_name(const LogicalOperator &op, size_t index);
-BridgeLogicalType lo_create_column_type(const LogicalOperator &op, size_t index);
+const LogicalType &lo_create_column_type(const LogicalOperator &op, size_t index);
 size_t lo_create_option_count(const LogicalOperator &op);
 rust::String lo_create_option_key(const LogicalOperator &op, size_t index);
 rust::String lo_create_option_value(const LogicalOperator &op, size_t index);
@@ -298,7 +298,7 @@ size_t lo_delim_join_column_count(const LogicalOperator &op);
 const Expression &lo_delim_join_column(const LogicalOperator &op, size_t index);
 bool lo_delim_join_is_flipped(const LogicalOperator &op);
 size_t lo_delim_get_column_count(const LogicalOperator &op);
-BridgeLogicalType lo_delim_get_column_type(const LogicalOperator &op, size_t index);
+const LogicalType &lo_delim_get_column_type(const LogicalOperator &op, size_t index);
 
 // ---- ExpressionList ----
 size_t expr_list_count(const ExpressionList &list);
@@ -314,6 +314,7 @@ const Value &expr_constant(const Expression &expr);
 
 // ---- LogicalType ----
 BridgeLogicalType logical_type_flat(const LogicalType &type);
+const LogicalType &logical_type_list_element(const LogicalType &type);
 size_t logical_type_struct_field_count(const LogicalType &type);
 rust::String logical_type_struct_field_name(const LogicalType &type, size_t index);
 const LogicalType &logical_type_struct_field_type(const LogicalType &type, size_t index);

@@ -503,7 +503,7 @@ static bool is_struct_or_tuple(const duckdb::LogicalType &type) {
 // Read a DuckDB LogicalType into the FFI struct: the id discriminant plus the
 // width/scale that complete a DECIMAL (zero for every other id). A TUPLE is
 // reported as the STRUCT it is laid out as.
-static BridgeLogicalType bridge_logical_type(const duckdb::LogicalType &type) {
+BridgeLogicalType logical_type_flat(const LogicalType &type) {
 	BridgeLogicalType out;
 	out.id = static_cast<uint8_t>(is_struct_or_tuple(type) ? duckdb::LogicalTypeId::STRUCT : type.id());
 	out.decimal_width = 0;
@@ -515,8 +515,11 @@ static BridgeLogicalType bridge_logical_type(const duckdb::LogicalType &type) {
 	return out;
 }
 
-BridgeLogicalType logical_type_flat(const LogicalType &type) {
-	return bridge_logical_type(type);
+const LogicalType &logical_type_list_element(const LogicalType &type) {
+	if (type.id() != duckdb::LogicalTypeId::LIST) {
+		throw duckdb::InternalException("expected a LIST type, got %s", type.ToString());
+	}
+	return duckdb::ListType::GetChildType(type);
 }
 
 // The fields of a STRUCT type. The type is checked here because DuckDB's own
@@ -812,9 +815,9 @@ size_t lo_get_output_column(const LogicalOperator &op, size_t index) {
 	return get.GetColumnIds()[get_output_source(get, index)].GetPrimaryIndex();
 }
 
-BridgeLogicalType lo_get_output_type(const LogicalOperator &op, size_t index) {
+const LogicalType &lo_get_output_type(const LogicalOperator &op, size_t index) {
 	auto &get = as<duckdb::LogicalGet>(op);
-	return bridge_logical_type(get.types[get_output_source(get, index)]);
+	return get.types[get_output_source(get, index)];
 }
 
 // Depth of the field path DuckDB's pushdown-extract pass attached to a projected
@@ -1112,9 +1115,9 @@ rust::String lo_create_column_name(const LogicalOperator &op, size_t index) {
 	return rust::String::lossy(col.GetName().GetIdentifierName());
 }
 
-BridgeLogicalType lo_create_column_type(const LogicalOperator &op, size_t index) {
+const LogicalType &lo_create_column_type(const LogicalOperator &op, size_t index) {
 	auto &col = create_table_info(op).columns.GetColumn(duckdb::LogicalIndex(index));
-	return bridge_logical_type(col.Type());
+	return col.Type();
 }
 
 static string create_table_option_to_string(duckdb::ParsedExpression &expr) {
@@ -1490,8 +1493,8 @@ size_t lo_delim_get_column_count(const LogicalOperator &op) {
 	return as<duckdb::LogicalDelimGet>(op).chunk_types.size();
 }
 
-BridgeLogicalType lo_delim_get_column_type(const LogicalOperator &op, size_t index) {
-	return bridge_logical_type(as<duckdb::LogicalDelimGet>(op).chunk_types[index]);
+const LogicalType &lo_delim_get_column_type(const LogicalOperator &op, size_t index) {
+	return as<duckdb::LogicalDelimGet>(op).chunk_types[index];
 }
 
 // ---- ExpressionList ----

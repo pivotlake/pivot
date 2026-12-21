@@ -9,6 +9,7 @@
 
 mod copy;
 mod dataflow;
+mod list_text;
 mod planning;
 mod types;
 
@@ -25,6 +26,7 @@ use planner::operator::TransactionStatement;
 use planning::{PlanCache, PlannerPool, plan_query};
 
 pub use copy::CopyIngest;
+pub(crate) use list_text::lists_as_text;
 pub use types::{
     Command, Error, ExecuteOptions, Execution, ExecutionStats, LIVE_STATS_INTERVAL_VARIABLE,
     Result, ResultColumn, STATS_VARIABLE, StatementOutput, is_truthy,

@@ -31,10 +31,36 @@ use dispatch::arrays::ValidityBuilder;
 use dispatch::memory::{MultiBufferReader, ReaderPosition, SlabAllocator};
 use std::sync::Arc;
 
+/// BYTE_STREAM_SPLIT stores the first byte of every present value, then
+/// the second byte of every value, etc. Interleave those streams back
+/// into PLAIN order, leaving physical conversions to the leaf's decoder.
+fn join_byte_streams(
+    data: &[Bytes],
+    position: ReaderPosition,
+    width: usize,
+    values: usize,
+) -> Result<Bytes> {
+    let data = &data[position.buffer_index..];
+    let actual = data.iter().map(Bytes::len).sum::<usize>() - position.offset;
+    let expected = values * width;
+    if actual != expected {
+        return Err(Error::ByteStreamLength { actual, expected });
+    }
+    let mut plain = vec![0; actual];
+    let mut input = data.iter().flatten().skip(position.offset);
+    for lane in 0..width {
+        for (dest, &source) in plain.iter_mut().skip(lane).step_by(width).zip(&mut input) {
+            *dest = source;
+        }
+    }
+    Ok(Bytes::from(plain))
+}
+
 /// The decoder of a data page's values, one variant per encoding a page may
 /// carry: PLAIN, indices into the dictionary, or one of the encodings the
 /// leaf type names a decoder for.
 pub enum ValueDecoder<L: LeafType> {
+    AllNull,
     Plain(L::Plain),
     Dictionary(RleDecoder),
     DeltaBinaryPacked(L::DeltaBinaryPacked),
@@ -54,6 +80,7 @@ fn decode_run<D, L>(
     L: LeafType,
 {
     match decoder {
+        ValueDecoder::AllNull => unreachable!("no values in an all-null page"),
         ValueDecoder::Plain(p) => p.read(builder, n),
         ValueDecoder::Dictionary(r) => r.read(builder, dict.expect("No dict available!"), n),
         ValueDecoder::DeltaBinaryPacked(d) => d.read(builder, n),
@@ -65,6 +92,7 @@ fn decode_run<D, L>(
 /// Advance past `n` values without decoding them (a filtered-out run).
 fn skip_run<L: LeafType>(decoder: &mut ValueDecoder<L>, n: usize) {
     match decoder {
+        ValueDecoder::AllNull => unreachable!("no values in an all-null page"),
         ValueDecoder::Plain(p) => p.skip(n),
         ValueDecoder::Dictionary(r) => r.skip(n),
         ValueDecoder::DeltaBinaryPacked(d) => d.skip(n),
@@ -258,9 +286,21 @@ impl<L: LeafType> TypedLeafDecoder<L> {
         header: DataPageHeader,
         data: Vec<Bytes>,
         mut position: ReaderPosition,
+        presence: Option<&Presence>,
     ) -> Result<ValueDecoder<L>> {
         let decoder = match header.encoding {
             Encoding::PLAIN => Some(ValueDecoder::Plain(L::Plain::new(data, position))),
+            Encoding::BYTE_STREAM_SPLIT => {
+                let width =
+                    L::BYTE_STREAM_WIDTH.ok_or(Error::UnsupportedEncoding(header.encoding))?;
+                let count = header.num_values as usize;
+                let present = presence.map_or(count, |p| p.count_present_in(0, count));
+                let plain = join_byte_streams(&data, position, width, present)?;
+                Some(ValueDecoder::Plain(L::Plain::new(
+                    vec![plain],
+                    ReaderPosition::default(),
+                )))
+            }
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if self.dict.is_none() {
                     return Err(Error::NoPagesReady);
@@ -316,18 +356,30 @@ impl<L: LeafType> TypedLeafDecoder<L> {
         // A nullable column's pages prefix the values with definition levels;
         // decode them (advancing `position` past them). An all-present page
         // yields `None` and decodes by the fast, non-null path below.
-        let def_levels = if self.max_def_level > 0 {
-            decode_def_levels(&page.data, &mut position, num_values, self.max_def_level)
-                .map(|presence| DefLevels { presence, pos: 0 })
+        let presence = if let Some(levels) = &page.list_levels {
+            position = levels.values_start;
+            Presence::from_levels(&levels.definition, self.max_def_level as u8)
+        } else if self.max_def_level > 0 {
+            decode_def_levels(&page.data, &mut position, num_values, self.max_def_level)?
         } else {
             None
         };
-
+        // A list page can contain only null elements and placeholders,
+        // with no encoded value stream, even for dictionary encoding.
+        let decoder = if page.list_levels.is_some()
+            && presence
+                .as_ref()
+                .is_some_and(|p| p.count_present_in(0, num_values) == 0)
+        {
+            ValueDecoder::AllNull
+        } else {
+            self.create_decoder(page.header, page.data, position, presence.as_ref())?
+        };
         self.read_page = Some(ReadPage {
-            decoder: self.create_decoder(page.header, page.data, position)?,
+            decoder,
             running_filter_mask_opt: page.filter_mask.map(RunningFilterMask::new),
             remaining: kept,
-            def_levels,
+            def_levels: presence.map(|presence| DefLevels { presence, pos: 0 }),
         });
 
         Ok(Some(()))
@@ -522,6 +574,25 @@ mod tests {
 
     // -- Helpers --
 
+    #[test]
+    fn byte_stream_split_after_levels_crosses_buffers() {
+        let data = [
+            Bytes::from_static(&[0, 1, 2, 3]),
+            Bytes::from_static(&[4, 5, 6]),
+            Bytes::from_static(&[7, 8]),
+        ];
+        let position = ReaderPosition {
+            buffer_index: 0,
+            offset: 1,
+        };
+
+        let plain = join_byte_streams(&data, position, 4, 2).unwrap();
+        let truncated = join_byte_streams(&data, position, 4, 3);
+
+        assert_eq!(plain.as_ref(), [1, 3, 5, 7, 2, 4, 6, 8]);
+        assert!(matches!(truncated, Err(Error::ByteStreamLength { .. })));
+    }
+
     fn encode_i32s(values: &[i32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
@@ -544,6 +615,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: None,
@@ -565,6 +637,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(data)],
                 filter_mask: Some(mask),
@@ -659,6 +732,7 @@ mod tests {
             idx: 0,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(encode_i32s(&[1, 2, 3]))],
                 filter_mask: None,
@@ -687,6 +761,7 @@ mod tests {
             idx: 0,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(vec![2u8, 3, 0x00, 0x00])],
                 filter_mask: None,
@@ -868,6 +943,7 @@ mod tests {
             idx: 0,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(vec![2u8, 3, 0x24, 0x24])],
                 filter_mask: None,
@@ -893,6 +969,7 @@ mod tests {
             idx,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(vec![2u8, 3, 0x24, 0x24])],
                 filter_mask: None,
@@ -942,6 +1019,7 @@ mod tests {
             idx: 0,
             first_row: 0,
             data: DecompressedPageType::Data(DataPage {
+                list_levels: None,
                 header: header.data_page_header.unwrap(),
                 data: vec![Bytes::from(vec![2u8, 3, 0x24, 0x24])],
                 filter_mask: None,

@@ -143,12 +143,13 @@ and vacuum are the catalog's, not Pivot's. An `INSERT` into, or a `DELETE` from,
 version 1 table is refused; a `NULL` in a column the table declares `required`
 fails the statement.
 
-A table is served whatever types its columns have. Columns of the types
-Pivot does not read yet (`list`, `map`, `struct`, `binary`, `fixed`, `uuid`,
-`time`, and the nanosecond timestamps) appear in the table's schema, and a
-query that reads one fails when it is planned, naming the column; queries
-over the table's other columns run as usual. An `INSERT` or `COPY` into a
-table with such a column is refused.
+Pivot reads [lists](/docs/reference/data-types/#lists) of supported
+scalar types, including nested lists. Pivot rejects `INSERT` and `COPY` for
+tables with list columns. Columns of unsupported types (`map`,
+`struct`, `binary`, `fixed`, `uuid`, `time`, nanosecond timestamps, and lists
+with unsupported elements) still appear in the schema. A query that reads
+one fails at planning and names the column. Queries over the other columns
+run as usual. An `INSERT` or `COPY` into a table with such a column is refused.
 
 Format version 3 deletion vectors are supported. A table carrying any other
 kind of delete file is refused rather than read with the deleted rows present.

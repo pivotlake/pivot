@@ -35,7 +35,7 @@ use thiserror::Error;
 pub enum Error {
     #[error("Unsupported column type: {0:?}")]
     UnsupportedColumnType(DataType),
-    #[error("the column is stored as a LIST or MAP, which Pivot cannot read yet")]
+    #[error("the column has an unsupported repeated field in a LIST or MAP")]
     RepeatedLeaf,
     #[error("{0}")]
     LeafDecoder(#[from] leaf_decoders::Error),
@@ -297,6 +297,27 @@ pub fn create_leaf_decoder(
         };
     }
     match data_type {
+        DataType::List(_) => {
+            let mut fields = Vec::new();
+            let mut scalar = data_type;
+            while let DataType::List(field) = scalar {
+                fields.push(field.clone());
+                scalar = field.data_type();
+            }
+            let layout = chunk
+                .list
+                .as_ref()
+                .filter(|layout| layout.defined.len() == fields.len())
+                .ok_or(leaf_decoders::Error::InvalidList(
+                    "schema and column depths disagree",
+                ))?;
+            let inner = create_leaf_decoder(scalar, chunk)?;
+            Ok(Box::new(leaf_decoders::ListDecoder::new(
+                inner,
+                fields,
+                &layout.defined,
+            )))
+        }
         DataType::Boolean => Ok(Box::new(BooleanLeafDecoder::new(max_def_level))),
         DataType::UInt8 => Ok(primitive!(UInt8Type)),
         DataType::UInt16 => Ok(primitive!(UInt16Type)),
