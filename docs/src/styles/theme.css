@@ -1,91 +1,95 @@
-/*
- * Monospace-first documentation theme: JetBrains Mono for body text, Space
- * Grotesk for headings, a neutral ink palette (no colour cast in the greys)
- * with a single accent reserved for links and the active sidebar entry, and
- * hairline borders instead of shadows or fills.
- */
-
 :root {
   --sl-font: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
     monospace;
   --sl-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
-  --docs-font-display: "Space Grotesk", var(--sl-font);
+  --docs-font-display: var(--sl-font);
 
   --sl-content-width: 48rem;
-  --sl-sidebar-width: 18.5rem;
+  --sl-sidebar-width: 15.5rem;
   --sl-nav-height: 3.75rem;
-  --sl-text-body: 0.9375rem;
-  --sl-text-code: 0.8125rem;
+  --sl-text-body: 0.875rem;
+  --sl-text-code: 0.78125rem;
+  --sl-text-h1: clamp(1.75rem, 3vw, 2.25rem);
+  --sl-text-h2: 1.5rem;
+  --sl-text-h3: 1.3125rem;
+  --sl-text-h4: 1.125rem;
+  --sl-text-h5: 0.9375rem;
+  --sl-text-h6: 0.875rem;
+  --docs-apricot: #ffc37e;
   --sl-line-height: 1.7;
 }
 
-/* Dark theme, the default for a reader who has not used the toggle. */
+.sl-markdown-content {
+  font-size: var(--sl-text-body);
+}
+
+/* Dark theme. New readers start in light mode. */
 :root {
-  --sl-color-white: #f0f0f0;
-  --sl-color-gray-1: #d8d8d8;
-  --sl-color-gray-2: #b9b9b9;
-  --sl-color-gray-3: #7e7e7e;
-  --sl-color-gray-4: #5a5a5a;
-  --sl-color-gray-5: #282828;
-  --sl-color-gray-6: #151515;
-  --sl-color-gray-7: #111111;
-  --sl-color-black: #0d0d0d;
+  --sl-color-white: #f4f3ec;
+  --sl-color-gray-1: #e3e7ee;
+  --sl-color-gray-2: #c9cdd7;
+  --sl-color-gray-3: #a1acc2;
+  --sl-color-gray-4: #798396;
+  --sl-color-gray-5: #344059;
+  --sl-color-gray-6: #1a2439;
+  --sl-color-gray-7: #101729;
+  --sl-color-black: #0c1322;
 
-  --sl-color-bg: #0d0d0d;
-  --sl-color-bg-nav: #111111;
-  --sl-color-bg-sidebar: #111111;
-  --sl-color-bg-inline-code: #151515;
-  --sl-color-bg-accent: #78d18b;
+  --sl-color-bg: #0c1322;
+  --sl-color-bg-nav: #101729;
+  --sl-color-bg-sidebar: #101729;
+  --sl-color-bg-inline-code: #1a2439;
+  --sl-color-bg-accent: #ffc37e;
 
-  --sl-color-hairline: #282828;
-  --sl-color-hairline-light: #333333;
-  --sl-color-hairline-shade: #1f1f1f;
+  --sl-color-hairline: #344059;
+  --sl-color-hairline-light: #39465e;
+  --sl-color-hairline-shade: #28334b;
 
-  --sl-color-accent-low: #16301d;
-  --sl-color-accent: #4fae67;
-  --sl-color-accent-high: #a8e3b6;
-  --sl-color-text-accent: #78d18b;
+  --sl-color-accent-low: #443426;
+  --sl-color-accent: #ffc37e;
+  --sl-color-accent-high: #ffd8ab;
+  --sl-color-text-accent: #ffc37e;
 
   /* Code block surfaces. Expressive Code reads these through styleOverrides
      in astro.config.mjs, so they flip with the theme instead of being frozen
      to one palette. The title bar must differ from the code area below it. */
-  --docs-code-bg: #151515;
-  --docs-code-titlebar-bg: #111111;
-  --docs-code-titlebar-fg: #7e7e7e;
-  --docs-code-border: #282828;
+  --docs-code-bg: #1a2439;
+  --docs-code-titlebar-bg: #101729;
+  --docs-code-titlebar-fg: #a1acc2;
+  --docs-code-border: #344059;
 }
 
 :root[data-theme="light"] {
-  --sl-color-white: #17181b;
-  --sl-color-gray-1: #26272c;
-  --sl-color-gray-2: #4a4b52;
-  --sl-color-gray-3: #82848c;
-  --sl-color-gray-4: #a8aab1;
-  --sl-color-gray-5: #dcdad4;
-  --sl-color-gray-6: #e2e0da;
-  --sl-color-gray-7: #eae8e3;
-  --sl-color-black: #f7f6f4;
+  --sl-color-white: #101729;
+  --sl-color-gray-1: #202b42;
+  --sl-color-gray-2: #37445c;
+  --sl-color-gray-3: #59657b;
+  --sl-color-gray-4: #798396;
+  --sl-color-gray-5: #d8deea;
+  --sl-color-gray-6: #e8ecf3;
+  --sl-color-gray-7: #eff2f8;
+  --sl-color-black: #ffffff;
 
-  --sl-color-bg: #f7f6f4;
-  --sl-color-bg-nav: #efeeea;
-  --sl-color-bg-sidebar: #efeeea;
-  --sl-color-bg-inline-code: #eae8e3;
-  --sl-color-bg-accent: #3049c9;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #101729;
+  --sl-color-bg-sidebar: #f6f8fb;
+  --sl-color-bg-inline-code: #eff2f8;
+  --sl-color-bg-accent: #284d89;
 
-  --sl-color-hairline: #dcdad4;
-  --sl-color-hairline-light: #e6e4de;
-  --sl-color-hairline-shade: #d3d1ca;
+  --sl-color-hairline: #d8deea;
+  --sl-color-hairline-light: #e5e9f0;
+  --sl-color-hairline-shade: #c5cedd;
 
-  --sl-color-accent-low: #dfe3f8;
-  --sl-color-accent: #3049c9;
-  --sl-color-accent-high: #22349a;
-  --sl-color-text-accent: #3049c9;
+  --sl-color-accent-low: #e5ebf7;
+  --sl-color-accent: #284d89;
+  --sl-color-accent-high: #1c3764;
+  --sl-color-text-accent: #284d89;
 
-  --docs-code-bg: #eae8e3;
-  --docs-code-titlebar-bg: #e2e0da;
-  --docs-code-titlebar-fg: #82848c;
-  --docs-code-border: #dcdad4;
+  --docs-code-bg: #f6f8fb;
+  --docs-code-titlebar-bg: #e8ecf3;
+  --docs-code-titlebar-fg: #59657b;
+  --docs-code-border: #d8deea;
 }
 
 /* Architecture diagram. Colours come from the theme so the drawing follows
@@ -233,7 +237,7 @@
   height: 1em;
 }
 
-/* Headings and chrome carry the display face; prose stays monospace. */
+
 .sl-markdown-content h1,
 .sl-markdown-content h2,
 .sl-markdown-content h3,
@@ -244,7 +248,7 @@
 .content-panel h1 {
   font-family: var(--docs-font-display);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.035em;
 }
 
 .site-title {
@@ -285,7 +289,12 @@
 /* Sidebar: small, quiet, with the active entry marked by a rule rather than
    a filled pill. */
 #starlight__sidebar .sidebar-content {
+  padding-inline: 0.75rem;
   font-size: 0.8125rem;
+}
+
+#starlight__sidebar ul {
+  --sl-sidebar-item-padding-inline: 0.375rem;
 }
 
 /* Only top-level section headings use small caps. Nested groups read like
@@ -294,15 +303,16 @@
   font-family: var(--docs-font-display);
   font-size: 0.75rem;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.04em;
   color: var(--sl-color-gray-3);
 }
 
 #starlight__sidebar a,
 #starlight__sidebar .top-level ul summary {
   border-radius: 0;
+  font-size: 0.8125rem;
   border-left: 1px solid transparent;
-  padding-left: 0.75rem;
+  padding-left: 0.5rem;
   color: var(--sl-color-gray-2);
 }
 
@@ -316,17 +326,6 @@
   color: inherit;
 }
 
-@media (min-width: 50rem) {
-  #starlight__sidebar .top-level ul summary {
-    font-size: var(--sl-text-sm);
-  }
-}
-
-/* Top-level page links carry Starlight's `.large` class, which sets 1rem at
-   weight 600. Against the 0.8125rem of the entries nested under a group, that
-   jump reads as a different typeface rather than a level of hierarchy. Match
-   the size and separate the levels by weight and colour instead. Declared
-   before the active-page rule so that rule still wins on colour. */
 #starlight__sidebar a.large {
   font-size: 0.8125rem;
   font-weight: 500;
@@ -342,7 +341,7 @@
 
 #starlight__sidebar a[aria-current="page"],
 #starlight__sidebar a[aria-current="page"]:hover {
-  background-color: transparent;
+  background-color: var(--sl-color-accent-low);
   border-left-color: var(--sl-color-text-accent);
   color: var(--sl-color-text-accent);
   font-weight: 500;
@@ -353,21 +352,33 @@
    rule draws the line twice, the inner one landing a couple of pixels off the
    search field's own border. */
 header.header {
-  border-bottom: 1px solid var(--sl-color-hairline);
+  color: #f4f3ec;
+  background: #101729;
+  border-bottom: 1px solid #344059;
   box-shadow: none;
 }
 
-/* Search field. Colours, size and position are Starlight's; only the corners
-   and the type size are ours. */
-site-search button {
-  border-radius: 2px;
+/* Keep the search dialog in the reader's selected theme. */
+header.header :is(site-search button[data-open-modal], .social-icons, starlight-theme-select, starlight-menu-button) {
+  --sl-color-gray-1: #f4f3ec;
+  --sl-color-gray-2: #c9cdd7;
+  --sl-color-gray-5: #536078;
+  --sl-color-gray-6: #27334a;
+  --sl-color-black: #090f1e;
+  --sl-color-white: #f4f3ec;
+  --sl-color-text-accent: var(--docs-apricot);
+  color-scheme: dark;
+}
+
+site-search button[data-open-modal] {
+  border-radius: 0;
   font-size: 0.8125rem;
 }
 
 /* Right-hand table of contents. */
 starlight-toc a {
   border-radius: 0;
-  font-size: 0.75rem;
+  font-size: 0.8125rem;
 }
 
 /* ASCII diagrams in fenced blocks need to keep their alignment. */
@@ -421,6 +432,44 @@ starlight-toc a {
 }
 
 /* Previous/next page links at the foot of each page. */
+.pagination-links {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  border-top: 1px solid var(--sl-color-hairline);
+  padding-top: 0.5rem;
+}
+
+.pagination-links a {
+  gap: 0.5rem;
+  padding: 0.5rem 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--sl-color-gray-3);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.pagination-links a[rel="next"] {
+  grid-column: 2;
+  justify-content: flex-start;
+}
+
+.pagination-links svg {
+  width: 1rem;
+  height: 1rem;
+}
+
 .pagination-links .link-title {
-  font-size: var(--sl-text-xl);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.pagination-links a:is(:hover, :focus-visible) :is(svg, .link-title) {
+  color: var(--sl-color-text-accent);
+}
+
+.pagination-links a:is(:hover, :focus-visible) .link-title {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }

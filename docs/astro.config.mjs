@@ -13,6 +13,9 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "pivotdb",
+      social: [
+        { icon: "github", label: "GitHub", href: "https://github.com/pivotlake/pivot" },
+      ],
       description: "Documentation for pivotdb, a columnar analytics engine.",
       favicon: "/pivot-favicon.png",
       customCss: ["./src/styles/theme.css"],
@@ -67,7 +70,7 @@ export default defineConfig({
           tag: "link",
           attrs: {
             rel: "stylesheet",
-            href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@500;600;700&display=swap",
+            href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap",
           },
         },
         // Privacy-friendly analytics by Plausible.

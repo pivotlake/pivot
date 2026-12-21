@@ -1,22 +1,9 @@
 ---
-// The supplied logo includes transparent canvas around the artwork. It is
-// clipped at render time so the visible wordmark retains the header's original
-// size without modifying the source asset.
-import wordmark from "../assets/pivot-wordmark.png";
-
 const { siteTitleHref } = Astro.locals.starlightRoute;
 ---
 
-<a href={siteTitleHref} class="site-title sl-flex" aria-label="pivotdb">
-  <span class="wordmark">
-    <span class="logo-crop">
-      <img class="dark-logo light:sl-hidden print:hidden" alt="" src={wordmark.src} />
-      <img class="dark:sl-hidden print:block" alt="" src={wordmark.src} />
-      <span class="dark-accents light:sl-hidden print:hidden" aria-hidden="true">
-        <span class="accent-cursor"></span>
-      </span>
-    </span>
-  </span>
+<a href={siteTitleHref} class="site-title sl-flex" aria-label="Pivot">
+  <span class="wordmark">pivot</span>
 </a>
 
 <style>
@@ -27,45 +14,26 @@ const { siteTitleHref } = Astro.locals.starlightRoute;
   }
 
   .wordmark {
-    --logo-height: 1.375rem;
-    display: block;
+    display: inline-flex;
+    align-items: center;
+    color: #f4f3ec;
+    font: 700 1.375rem/1 "JetBrains Mono", monospace;
+    letter-spacing: -0.055em;
   }
 
-  .logo-crop {
-    position: relative;
-    display: block;
-    height: var(--logo-height);
-    width: calc(var(--logo-height) * 3.644);
-    overflow: hidden;
+  .wordmark::before {
+    content: "_";
+    color: #ffc37e;
+    margin-right: 0.24em;
+    padding: 0 0.23em 0.19em;
+    border: 1px solid #394962;
+    border-radius: 0.2em;
+    background: #202d44;
+    letter-spacing: 0;
   }
 
-  .logo-crop img {
-    position: absolute;
-    top: calc(var(--logo-height) * -0.238);
-    left: calc(var(--logo-height) * -0.079);
-    height: calc(var(--logo-height) * 1.366);
-    width: auto;
-  }
 
-  .dark-logo {
-    filter: invert(1);
-  }
-
-  .dark-accents,
-  .accent-cursor {
-    position: absolute;
-    display: block;
-  }
-
-  .dark-accents {
-    inset: 0;
-  }
-
-  .accent-cursor {
-    top: calc(var(--logo-height) * 0.832);
-    left: calc(var(--logo-height) * 3.089);
-    width: calc(var(--logo-height) * 0.554);
-    height: calc(var(--logo-height) * 0.099);
-    background-color: #3b4fe0;
+  @media (max-width: 430px) {
+    .wordmark { font-size: 1.125rem; }
   }
 </style>
