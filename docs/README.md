@@ -60,10 +60,12 @@ Editing markdown or CSS does not need this.
 
 ## Theme
 
-`src/styles/theme.css` holds the whole visual design as overrides of
-Starlight's CSS variables: JetBrains Mono for body text, Space Grotesk for
-headings, a slate palette, hairline borders and square corners. Nothing else
-in the site is styled by hand.
+The docs use JetBrains Mono for headings and body text. The navy header
+stays the same in light and dark mode. Readers start in light mode and
+can switch themes from the header.
+
+Edit `src/styles/theme.css` for Starlight styles and
+`src/components/SiteTitle.astro` for the Pivot wordmark.
 
 ## Serving path
 
