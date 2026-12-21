@@ -21,10 +21,12 @@ use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
     DeletedPositionsBlob, DeletedPositionsFile, DeletedRowDelivery, FileDeletes, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, UnreadDeletes, table_input,
-    table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    ParquetBackedTable, ParquetTable, ParquetTableBinding, RowGroupFilter, ScanOrder,
+    ScanSelection, TableColumns, UnreadDeletes, table_input, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };
-use planner::catalog::Column;
+use planner::catalog::{BoundTable, Column, TableReference, TableRevision};
+use planner::expression::Expression;
 use planner::types::Type;
 use roaring::RoaringTreemap;
 use tempfile::TempDir;
@@ -249,9 +251,9 @@ fn drop_kept_deleted_rows(dispatcher: &DataFlowDispatcher) {
 }
 
 /// Leave nothing to read of the deleted positions stored under `dir`, in
-/// the objects named `deleted-…`: each is emptied where it is, and the
-/// page caches of `dispatcher`'s pool let go of what they hold. A scan that
-/// reads one fails, or deletes none of its positions.
+/// the objects named `deleted-…`: each is removed, and the page caches of
+/// `dispatcher`'s pool let go of what they hold. A scan that opens one
+/// fails.
 fn leave_no_deleted_positions_to_read(dir: &TempDir, dispatcher: &DataFlowDispatcher) {
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let path = entry.unwrap().path();
@@ -261,7 +263,7 @@ fn leave_no_deleted_positions_to_read(dir: &TempDir, dispatcher: &DataFlowDispat
             .to_string_lossy()
             .starts_with("deleted-")
         {
-            File::create(path).unwrap();
+            std::fs::remove_file(path).unwrap();
         }
     }
     dispatcher
@@ -551,6 +553,82 @@ fn a_scan_of_no_column_counts_live_rows_from_the_deleted_rows_a_scan_before_it_k
 
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, list_values_left_by_positions_stored_both_ways().len());
+    pool.exit();
+}
+
+/// A table of the row groups it holds, whose metadata counts no rows.
+#[derive(Debug)]
+struct TableOfUncountedRows(Arc<ParquetTable>);
+
+impl ParquetBackedTable for TableOfUncountedRows {
+    fn revision(&self) -> TableRevision {
+        TableRevision {
+            identity: "uncounted".to_string(),
+            version: "1".to_string(),
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column {
+            name: "v".to_string(),
+            col_type: Type::Int64,
+        }]
+    }
+
+    fn declared_nullability(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn select_scan(&self, _filters: &[Expression]) -> planner::catalog::Result<ScanSelection> {
+        Ok(ScanSelection {
+            row_groups: Arc::clone(&self.0),
+            nullability: vec![false],
+            files_selected: 12,
+            files_in_table: None,
+        })
+    }
+
+    fn count_rows(&self) -> Option<i64> {
+        None
+    }
+
+    fn estimate_row_count(&self) -> Option<u64> {
+        None
+    }
+
+    fn compile_insert(
+        &self,
+        _input: RecordBatchOperatorSpec,
+    ) -> planner::catalog::Result<RecordBatchOperatorSpec> {
+        unimplemented!("the tests write through no binding")
+    }
+}
+
+/// A query's binding to `table`, as a table whose metadata counts no rows.
+fn bind_table_of_uncounted_rows(table: &Arc<ParquetTable>) -> ParquetTableBinding {
+    let reference = TableReference {
+        datastore: "datastore".to_string(),
+        schema: "schema".to_string(),
+        table: "table".to_string(),
+    };
+    ParquetTableBinding::new(reference, TableOfUncountedRows(Arc::clone(table)))
+}
+
+#[test]
+fn a_tables_rows_are_counted_with_no_scan_once_a_scan_kept_the_deleted_rows_of_its_files() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let table = write_files_with_positions_stored_both_ways(&dir);
+    let binding = bind_table_of_uncounted_rows(&table);
+    let counted_before_any_scan = binding.row_count(pool.dispatcher());
+    table_input(pool.dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    let counted = binding.row_count(pool.dispatcher());
+
+    let live_rows = list_values_left_by_positions_stored_both_ways().len() as i64;
+    assert_eq!((counted_before_any_scan, counted), (None, Some(live_rows)));
     pool.exit();
 }
 

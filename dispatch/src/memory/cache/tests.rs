@@ -183,6 +183,15 @@ fn compressed_has_misses(offset: usize, len: usize) -> bool {
         .any(|l| l.missing_extent().is_some())
 }
 
+/// Read `page_count` pages of `shared_file()` through the pool, from its
+/// page `first_page` on: each takes a slot by itself and is let go of as soon
+/// as it is read, so the ones read before give way to it.
+fn read_pages_through_the_pool(first_page: usize, page_count: usize) {
+    for page in first_page..first_page + page_count {
+        insert_decompressed_slot(page * BUFFER_SIZE, BUFFER_SIZE);
+    }
+}
+
 /// Take every slot still in the free pool as working memory, so the next
 /// request has to evict.
 fn take_every_free_slot() -> Vec<crate::memory::WriteBuffer> {
@@ -534,17 +543,18 @@ fn asking_whether_a_range_is_covered_leaves_its_slot_unpinned_and_unaged() {
 }
 
 #[test]
-fn what_is_kept_beside_an_entry_is_read_with_its_slot_left_unpinned_and_unaged() {
+fn what_is_kept_beside_an_entry_is_read_as_a_use_of_it_with_its_slot_left_unpinned() {
     init_test_free_pool(2);
     insert_deleted_rows(key(7), 4, 3);
     let slot = cursor_slot(deleted_rows());
     release_cursor(deleted_rows());
     let lives_before = clock().lives(slot);
 
-    let deleted_row_count = deleted_rows().read_meta(&key(7), |meta| meta.deleted_row_count);
+    let deleted_row_count =
+        deleted_rows().read_meta(&key(7), clock(), |meta| meta.deleted_row_count);
 
     assert_eq!(deleted_row_count, Some(3));
-    assert_eq!(clock().lives(slot), lives_before);
+    assert_eq!(clock().lives(slot), lives_before + 1);
     assert!(deleted_rows().reclaim(slot).is_some());
 }
 
@@ -552,11 +562,13 @@ fn what_is_kept_beside_an_entry_is_read_with_its_slot_left_unpinned_and_unaged()
 fn nothing_is_read_beside_an_entry_the_cache_does_not_hold() {
     init_test_free_pool(2);
     insert_deleted_rows(key_in(&shared_file(), 7, 0), 4, 3);
+    let at_another_offset = key_in(&shared_file(), 8, 0);
+    let of_another_span = key_in(&shared_file(), 7, 1);
 
-    let at_another_offset = deleted_rows().read_meta(&key_in(&shared_file(), 8, 0), |_| ());
-    let of_another_span = deleted_rows().read_meta(&key_in(&shared_file(), 7, 1), |_| ());
+    let read = [at_another_offset, of_another_span]
+        .map(|key| deleted_rows().read_meta(&key, clock(), |_| ()));
 
-    assert_eq!((at_another_offset, of_another_span), (None, None));
+    assert_eq!(read, [None, None]);
 }
 
 // -- the caches together --
@@ -585,6 +597,58 @@ fn evict_takes_a_page_while_a_reader_holds_the_deleted_rows() {
     assert_eq!(clock().count_owned(decompressed().id()), 0);
     assert_eq!(held.meta.deleted_row_count, 3);
     assert!(deleted_rows().get(&key(7)).is_some());
+}
+
+#[test]
+fn deleted_rows_within_their_reserve_outlast_pages_read_through_the_pool_many_times_over() {
+    init_test_free_pool(16);
+    drop(insert_deleted_rows(key(7), 4, 3));
+    release_cursor(deleted_rows());
+
+    let found_by_each_query: Vec<bool> = (0..8)
+        .map(|query| {
+            let found = deleted_rows().get(&key(7)).is_some();
+            read_pages_through_the_pool(query * 32, 32);
+            found
+        })
+        .collect();
+
+    assert_eq!(found_by_each_query, vec![true; 8]);
+    assert!(deleted_rows().get(&key(7)).is_some());
+}
+
+#[test]
+fn deleted_rows_beyond_their_reserve_give_way_to_pages_the_unused_first() {
+    init_test_free_pool(32);
+    for slot_number in 0..14 {
+        drop(insert_deleted_rows(key(slot_number), 4, 3)); // 14 of 128: over the reserve
+        release_cursor(deleted_rows());
+    }
+    let used_keys = 0..12;
+    for used in used_keys.clone() {
+        drop(deleted_rows().get(&key(used)));
+    }
+
+    read_pages_through_the_pool(0, 64);
+
+    let is_kept = |slot_number| deleted_rows().get(&key(slot_number)).is_some();
+    assert!(used_keys.clone().all(is_kept));
+    assert!(!(12..14).any(is_kept));
+}
+
+/// The one page slot is this worker's to fill, so it counts as a slot the
+/// pages could give and is never given.
+#[test]
+fn deleted_rows_within_their_reserve_give_way_once_the_pages_give_nothing() {
+    init_test_free_pool(2);
+    drop(insert_deleted_rows(key(7), 4, 3));
+    release_cursor(deleted_rows());
+    insert_page(decompressed(), key_in(&shared_file(), 4096, 4096), 8, 0);
+
+    drop(memory_ctx().evict());
+
+    assert_eq!(clock().count_owned(deleted_rows().id()), 0);
+    assert_eq!(clock().count_owned(decompressed().id()), 1);
 }
 
 #[test]

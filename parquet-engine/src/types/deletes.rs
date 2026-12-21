@@ -11,6 +11,7 @@
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
 use arrow_array::RecordBatch;
+use dispatch::io::FileRange;
 use object_storage::{DataFile, FileSlice};
 use roaring::RoaringTreemap;
 use std::error::Error;
@@ -69,6 +70,20 @@ pub enum UnreadDeletes {
 }
 
 impl UnreadDeletes {
+    /// Hand `visit` each object the positions are stored in: its file and
+    /// the bytes of it a scan reads, a blob's slice of its file and a
+    /// Parquet file whole.
+    pub(crate) fn visit_objects(&self, mut visit: impl FnMut(&DataFile, FileRange)) {
+        match self {
+            Self::Blob(blob) => visit(&blob.slice.file, blob.slice.range),
+            Self::ParquetFiles(files) => {
+                for file in files {
+                    visit(&file.file, FileRange::new(0, file.file.file.size as usize));
+                }
+            }
+        }
+    }
+
     /// The bytes a scan reads for these positions.
     pub(crate) fn count_bytes(&self) -> usize {
         match self {

@@ -15,12 +15,22 @@
 //!   holding more than its target, so the balance between the forms is held
 //!   to the targets instead of being whatever their lifetimes add up to.
 //!   Shares are judged within the family only; the family's total against the
-//!   rest of the ring is left to recency and weight.
+//!   rest of the ring is left to recency and weight, and to its reserve.
 //! - **Reinforcement.** When a member drops an entry, every sibling's entry
 //!   over the same file range is reinforced: with one copy gone the others are
 //!   closer to being the last, and losing the last turns the next read into IO.
 //!
 //! A family with a single member has neither; it is just a cache with a weight.
+//!
+//! ## Reserve
+//!
+//! A family may be given a reserve: a share of a region's slots. While it
+//! holds no more than that there, the evictor takes none of its slots for as
+//! long as another family has one to give (see
+//! [`FamilySpec::holds_within_reserve`]). It is for a family whose slots cost
+//! far more to build again than the room they take: left to recency and
+//! weight, its hand passes its few slots as often as the hands of a family
+//! that fills the region pass theirs, however much harder those are to take.
 
 use crate::memory::cache::id::CacheId;
 
@@ -35,11 +45,14 @@ pub struct FamilyMember {
 #[derive(Clone, Debug)]
 pub struct FamilySpec {
     members: Vec<FamilyMember>,
+    /// The share of a region's slots the family keeps while another family
+    /// has a slot to give, in percent.
+    reserved_share_pct: u8,
 }
 
 impl FamilySpec {
     /// `members` are `(cache, target share percent)`; the shares must sum to
-    /// 100.
+    /// 100. The family has no reserve.
     pub fn new(members: impl IntoIterator<Item = (CacheId, u8)>) -> Self {
         let members: Vec<FamilyMember> = members
             .into_iter()
@@ -54,7 +67,36 @@ impl FamilySpec {
             .map(|member| member.target_share_pct as u32)
             .sum();
         assert_eq!(total, 100, "a family's target shares must sum to 100");
-        Self { members }
+        Self {
+            members,
+            reserved_share_pct: 0,
+        }
+    }
+
+    /// The family with `reserved_share_pct` percent of a region's slots as
+    /// its reserve.
+    pub fn with_reserve(mut self, reserved_share_pct: u8) -> Self {
+        assert!(
+            reserved_share_pct <= 100,
+            "a family's reserve is a percentage, got {reserved_share_pct}"
+        );
+        self.reserved_share_pct = reserved_share_pct;
+        self
+    }
+
+    /// Whether the family has a reserve and holds no more than it of a
+    /// region of `region_slots` slots. `slots_held` reports how many slots a
+    /// member holds in that region.
+    pub fn holds_within_reserve(
+        &self,
+        slots_held: impl Fn(CacheId) -> usize,
+        region_slots: usize,
+    ) -> bool {
+        if self.reserved_share_pct == 0 {
+            return false;
+        }
+        let family_slots: usize = self.members().map(slots_held).sum();
+        family_slots * 100 <= self.reserved_share_pct as usize * region_slots
     }
 
     pub fn members(&self) -> impl Iterator<Item = CacheId> + '_ {
@@ -222,6 +264,24 @@ mod tests {
         let chosen = family.choose_member_to_evict(slots, everyone_can_give, 0);
 
         assert_eq!(chosen, Some(DECOMPRESSED));
+    }
+
+    #[test]
+    fn a_family_holds_within_its_reserve_up_to_that_share_of_the_region() {
+        let family = FamilySpec::new([(DECODED, 100)]).with_reserve(10);
+
+        let held_within_reserve = [1, 5, 6].map(|slots| family.holds_within_reserve(|_| slots, 50));
+
+        assert_eq!(held_within_reserve, [true, true, false]);
+    }
+
+    #[test]
+    fn a_family_with_no_reserve_holds_nothing_within_one() {
+        let family = pages();
+
+        let holds_within_reserve = family.holds_within_reserve(held(1, 1), 100);
+
+        assert!(!holds_within_reserve);
     }
 
     #[test]

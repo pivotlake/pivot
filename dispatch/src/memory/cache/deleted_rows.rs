@@ -4,16 +4,15 @@
 //! A table format stores the rows it deleted from a data file in objects of
 //! its own, and a scan gathers them into one bit per row of the data file.
 //! The cached form is those bits, whole 64-bit words in the machine's byte
-//! order, which may be split across slots. Beside them the cache keeps the
-//! objects they were gathered from and how many rows they delete, so a count
-//! of the file's rows needs none of the bits.
+//! order, which may be split across slots. Beside them the cache keeps what
+//! names the objects they were gathered from and how many rows they delete,
+//! so a count of the file's rows needs none of the bits.
 //!
 //! An entry is derived from the objects of deletes and not from the bytes of
 //! the data file, so it is no other form of what the pages family holds: the
 //! cache is a family of its own.
 
 use crate::memory::cache::cached::Cached;
-use crate::memory::cache::ring_cache::SourceRange;
 use crate::memory::slab::FrozenSlab;
 use std::sync::Arc;
 
@@ -27,8 +26,9 @@ pub struct DeletedRows {
 /// What the cache keeps beside the bits of a file's deleted rows.
 #[derive(Clone)]
 pub struct DeletedRowsMeta {
-    /// The objects the rows were gathered from, every one of them.
-    pub sources: Arc<[SourceRange]>,
+    /// The objects the rows were gathered from, every one of them, as
+    /// whoever keeps the rows names them.
+    pub sources: Arc<[u8]>,
     /// How many of the file's rows are deleted.
     pub deleted_row_count: u64,
 }

@@ -330,9 +330,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         file: FileAwaitingDeletes,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let objects = OpenedPositionsObject::open_all(file.deletes())
-            .map_err(dispatch::UnaryError::Operator)?;
-        let key = DeletedRowsKey::new(file.open_file(), file.deletes(), &objects);
+        let key = DeletedRowsKey::new(file.open_file(), file.deletes());
         let kept = key
             .as_ref()
             .and_then(|key| key.find_deleted_rows(memory_ctx().deleted_rows_cache()));
@@ -342,6 +340,8 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
             reads.files.release(file, &Arc::new(deleted));
             return Ok(());
         }
+        let objects = OpenedPositionsObject::open_all(file.deletes())
+            .map_err(dispatch::UnaryError::Operator)?;
         let unread = file
             .deletes()
             .unread()

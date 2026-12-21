@@ -26,6 +26,7 @@ use crate::memory::cache::fill::{CacheFill, CarvedSlab, SlotExtent};
 use crate::memory::cache::id::CacheId;
 use crate::memory::cache::ring_cache::{Reclaimed, RingCache, SourceRange};
 use crate::memory::cache::slot_tenants::SlotTenants;
+use crate::memory::clock::Clock;
 use crate::memory::context::memory_ctx;
 use crate::memory::slab::{FrozenSlab, Slab, SlabBacking};
 use crate::memory::write_buffer::ProbedSlot;
@@ -205,18 +206,29 @@ impl<V: Cached> Cache<V> {
 
     /// What the cache keeps beside the entry for `key`, as `read` sees it.
     /// Misses as [`get`](Self::get) does, short of a slot mid-reclaim.
-    /// Nothing is pinned and no slot's clock is touched, so asking leaves
-    /// the cache as it was, and the entry may be evicted right after.
-    pub fn read_meta<R>(&self, key: &CacheKey, read: impl FnOnce(&V::Meta) -> R) -> Option<R> {
+    ///
+    /// The read is a use of the entry: its slots are touched on `clock`, the
+    /// clock of the cache's pool, as a hit touches them. Nothing is pinned,
+    /// so the entry may be evicted right after, and a thread that is no
+    /// worker of the pool may ask.
+    pub fn read_meta<R>(
+        &self,
+        key: &CacheKey,
+        clock: &Clock,
+        read: impl FnOnce(&V::Meta) -> R,
+    ) -> Option<R> {
         if !self.enabled {
             return None;
         }
         self.files
             .with_table(&key.file, |table| {
-                table
+                let entry = table
                     .get(&key.offset)
-                    .filter(|entry| entry.span == key.span)
-                    .map(|entry| read(&entry.meta))
+                    .filter(|entry| entry.span == key.span)?;
+                for extent in &entry.extents {
+                    clock.touch(extent.slot as usize);
+                }
+                Some(read(&entry.meta))
             })
             .flatten()
     }

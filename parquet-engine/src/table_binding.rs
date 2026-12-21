@@ -17,6 +17,7 @@ use planner::catalog::{
 };
 use planner::expression::Expression;
 
+use crate::reading::count_rows_of_no_column_scan;
 use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
@@ -70,7 +71,7 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> CatalogResult<ScanSelection>;
 
     /// The rows a scan of the whole table returns, when this version's
-    /// metadata counts them exactly; `None` when only a scan can.
+    /// metadata counts them exactly; `None` when it does not.
     fn count_rows(&self) -> Option<i64>;
 
     /// The size of the whole table as the cost model takes it; `None` when
@@ -361,13 +362,22 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self, dispatcher: &DataFlowDispatcher) -> Option<i64> {
         // Only sound for the whole, unfiltered table: a pushed-down filter
         // means the scan this binding stands for excludes rows.
         if !self.is_unfiltered() {
             return None;
         }
-        self.table.count_rows()
+        // Where the table's metadata has no count, the rows are those a scan
+        // of no column would emit, when it has nothing to read to know them:
+        // the cache of deleted rows may keep how many each file has lost. A
+        // view that cannot be selected means "scan", which reports what is
+        // wrong.
+        self.table.count_rows().or_else(|| {
+            let parquet = self.load_pruned_parquet().ok()?;
+            let rows = count_rows_of_no_column_scan(dispatcher, &parquet)?;
+            i64::try_from(rows).ok()
+        })
     }
 
     fn estimate_row_count(&self) -> Option<u64> {

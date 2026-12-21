@@ -178,6 +178,12 @@ impl MemoryContextFactory {
         self.caches.deleted_rows.clone()
     }
 
+    /// The clock over the ring every context of the pool this factory
+    /// belongs to shares.
+    pub fn clock(&self) -> Arc<Clock> {
+        self.clock.clone()
+    }
+
     pub fn create_memory_ctx(self) -> MemoryContext {
         let fill_cursors = self
             .caches
@@ -484,7 +490,10 @@ impl MemoryContext {
     /// spends a life or, at zero, is reclaimed from its cache, which then
     /// reinforces its siblings over what it dropped. The families' hands move
     /// in step, so between families a slot goes sooner the fewer lives it
-    /// holds.
+    /// holds. A family holding no more of the region than its reserve is the
+    /// exception: its hands stay where they are while another family moves
+    /// one, until a sweep of this eviction ends with nothing to give (see
+    /// [`FamilySpec::holds_within_reserve`]).
     ///
     /// A member with no slot to give in this region, because it owns none or
     /// because readers hold every slot it owns, is not swept at all, and when
@@ -495,6 +504,7 @@ impl MemoryContext {
     /// swept again.
     ///
     /// [`FamilySpec::choose_member_to_evict`]: crate::memory::cache::FamilySpec::choose_member_to_evict
+    /// [`FamilySpec::holds_within_reserve`]: crate::memory::cache::FamilySpec::holds_within_reserve
     pub(crate) fn evict(&self) -> WriteBuffer {
         let ring_len = self.layout.node_slots(self.node).len() as u64;
         let max_lives = self.clock.max_lives() as u64;
@@ -520,12 +530,13 @@ impl MemoryContext {
         // progress, and the loop has no cancellation point). A healthy hand finds
         // a victim within the lives ceiling's worth of revolutions (a counter
         // reaches zero in at most that many), so more than a full drain of
-        // every member of a family in turn is abnormal: warn and sleep to let
-        // peer workers / ingest release slots; if it still finds nothing, the
-        // cache is genuinely exhausted, so panic to abort the offending query.
-        // The sweep covers only this worker's node region, so every bound is
-        // region-sized.
-        let warn_at = members_to_try as u64 * drain;
+        // every member of a family in turn, and one more of a family whose
+        // reserve was spared until a sweep was given up, is abnormal: warn
+        // and sleep to let peer workers / ingest release slots; if it still
+        // finds nothing, the cache is genuinely exhausted, so panic to abort
+        // the offending query. The sweep covers only this worker's node
+        // region, so every bound is region-sized.
+        let warn_at = (members_to_try as u64 + 1) * drain;
         let mut iterations: u64 = 0;
         let mut panic_at: Option<u64> = None;
         let mut rounds_without_a_slot: u64 = 0;
@@ -595,7 +606,11 @@ impl MemoryContext {
     }
 
     /// One round of cache sweeping in `node`'s region: a step of one hand for
-    /// each family with a slot to give there.
+    /// each family with a slot to give there. The families holding no more
+    /// of the region than their reserve move a hand only in a round no other
+    /// family moved one in, or once a sweep has been given up
+    /// (`sweeps_given_up`), which says the others are not giving what they
+    /// seem to hold.
     ///
     /// A hand can only take a slot its cache owns and no reader holds. The
     /// counts of those are shared with peer workers, so a slot may be bound
@@ -611,16 +626,40 @@ impl MemoryContext {
     /// each would be a visible part of it.
     #[inline(always)]
     fn sweep_caches_of_node_once(&self, node: usize, sweeps_given_up: usize) -> CacheSweepRound {
+        if sweeps_given_up == 0 {
+            let round = self.sweep_families_of_node_once(node, sweeps_given_up, true);
+            if !matches!(round, CacheSweepRound::NothingToSweep) {
+                return round;
+            }
+        }
+        self.sweep_families_of_node_once(node, sweeps_given_up, false)
+    }
+
+    /// A step of one hand for each family with a slot to give in `node`'s
+    /// region, but for those holding within their reserve there when
+    /// `spare_reserves` is set.
+    #[inline(always)]
+    fn sweep_families_of_node_once(
+        &self,
+        node: usize,
+        sweeps_given_up: usize,
+        spare_reserves: bool,
+    ) -> CacheSweepRound {
         let mut moved_a_hand = false;
         let mut aged_slots = 0;
         for family in self.caches.families() {
+            let slots_held = |member| self.clock.count_owned_in_region(member, node);
             let Some(cache) = family.choose_member_to_evict(
-                |member| self.clock.count_owned_in_region(member, node),
+                slots_held,
                 |member| self.clock.count_unpinned_in_region(member, node) > 0,
                 sweeps_given_up,
             ) else {
                 continue;
             };
+            let region_slots = self.layout.node_slots(node).len();
+            if spare_reserves && family.holds_within_reserve(slots_held, region_slots) {
+                continue;
+            }
             moved_a_hand = true;
             let step = self.clock.sweep(cache, node);
             if let Sweep::Candidate(slot) = step

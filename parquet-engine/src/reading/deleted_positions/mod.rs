@@ -39,14 +39,15 @@
 mod cache;
 mod parquet_files;
 
-pub(crate) use cache::{DeletedRowsKey, OpenedPositionsObject, find_kept_deleted_row_count};
+pub(crate) use cache::{DeletedRowsKey, find_kept_deleted_row_count};
 pub(crate) use parquet_files::{
     DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
 };
 
 use crate::reading::fetching::{FileAwaitingDeletes, FilesAwaitingDeletes};
 use crate::types::deletes::{
-    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes, UnreadableDeletesError,
+    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, UnreadDeletes,
+    UnreadableDeletesError,
 };
 use crate::types::deletion_bitmap::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
@@ -86,6 +87,33 @@ impl PositionsObject {
                 range: FileRange::new(0, file.file.file.size as usize),
             },
         }
+    }
+}
+
+/// One object of a data file's deleted positions, opened: where its bytes
+/// are read from.
+pub(crate) struct OpenedPositionsObject {
+    pub(crate) object: PositionsObject,
+    pub(crate) open_file: OpenFile,
+}
+
+impl OpenedPositionsObject {
+    /// Open every object the positions `deletes` leaves unread are stored
+    /// in. Nothing of a remote object is asked of its store.
+    pub(crate) fn open_all(deletes: &FileDeletes) -> Result<Vec<Self>, DeleteError> {
+        let unread = deletes
+            .unread()
+            .expect("the objects opened are those of positions still to be read");
+        let open = |object: PositionsObject| {
+            let file = object.locate().file;
+            let open_file = file.source.clone().open_read(file.file.size);
+            let open_file = open_file.map_err(|error| fail_to_read(&file, error))?;
+            Ok(Self { object, open_file })
+        };
+        PositionsObject::list(unread)
+            .into_iter()
+            .map(open)
+            .collect()
     }
 }
 

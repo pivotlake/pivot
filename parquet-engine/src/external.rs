@@ -164,7 +164,7 @@ impl BoundTable for ExternalParquetTable {
         Ok(false)
     }
 
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self, _dispatcher: &DataFlowDispatcher) -> Option<i64> {
         if !self.predicates.is_empty() {
             return None;
         }

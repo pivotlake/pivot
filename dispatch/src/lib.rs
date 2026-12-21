@@ -227,6 +227,10 @@ pub struct DataFlowDispatcher {
     /// is not one of them to ask what it holds (see
     /// [`deleted_rows_cache`](Self::deleted_rows_cache)).
     deleted_rows_cache: Arc<memory::Cache<memory::DeletedRows>>,
+    /// The clock over the ring the pool's workers share, for a thread that
+    /// is not one of them to count what it found in a cache as used (see
+    /// [`clock`](Self::clock)).
+    clock: Arc<memory::Clock>,
     /// Whether every dataflow launched through this handle is marked profiled.
     /// Set only on a per-query clone (see [`with_profiling`](Self::with_profiling))
     /// so profiling (and the exclusive execution it triggers) is scoped to one
@@ -379,6 +383,13 @@ impl DataFlowDispatcher {
     /// [`read_meta`](memory::Cache::read_meta) is.
     pub fn deleted_rows_cache(&self) -> &memory::Cache<memory::DeletedRows> {
         &self.deleted_rows_cache
+    }
+
+    /// The clock over the ring the pool's workers share, for the thread that
+    /// plans a dataflow to count as used what it read of a cache, as
+    /// [`read_meta`](memory::Cache::read_meta) does.
+    pub fn clock(&self) -> &memory::Clock {
+        &self.clock
     }
 
     /// Ship a `FnOnce() -> T` to one worker and return its result.
@@ -538,6 +549,7 @@ impl Dispatch {
         let memory_factories = MemoryContextFactory::create_for_layout(layout);
         let page_caches = memory_factories[0].page_caches();
         let deleted_rows_cache = memory_factories[0].deleted_rows_cache();
+        let clock = memory_factories[0].clock();
         let mut memory_factories = memory_factories.into_iter();
         let node_wakers: Vec<Arc<WorkerWaker>> = (0..topology.node_count)
             .map(|_| Arc::new(WorkerWaker::new(topology.workers_per_node)))
@@ -579,6 +591,7 @@ impl Dispatch {
                 shutdown_flag: should_exit.clone(),
                 page_caches,
                 deleted_rows_cache,
+                clock,
                 #[cfg(feature = "perf")]
                 profiled: false,
                 live_stats: None,

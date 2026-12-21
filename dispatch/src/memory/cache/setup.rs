@@ -1,18 +1,22 @@
 //! The caches this engine runs with, declared in one place.
 //!
 //! ```text
-//!   family         member               lives (insert / touch / reinforce)   share
-//!   ──────         ──────               ──────────────────────────────────   ─────
-//!   pages          compressed_cache     1 / 1 / 6                            30 %
+//!   family         member               lives (insert / touch / reinforce)   share   reserve
+//!   ──────         ──────               ──────────────────────────────────   ─────   ───────
+//!   pages          compressed_cache     1 / 1 / 6                            30 %    -
 //!                  decompressed_cache   1 / 1 / 6                            70 %
-//!   deleted rows   deleted_rows_cache   1 / 1 / -                            100 %
+//!   deleted rows   deleted_rows_cache   1 / 1 / -                            100 %   10 %
 //! ```
 //!
-//! The deleted-rows cache has no sibling, so nothing reinforces it: its slots
-//! compete with the pages on recency alone.
+//! The deleted-rows cache has no sibling, so nothing reinforces it. Its
+//! entries take one bit per row of a data file, and gathering one again
+//! reads and decodes every object the file's deleted positions are stored
+//! in, so the family has a reserve: pages read through the pool take none of
+//! its slots while it holds no more than that share of the region's. Beyond
+//! it, its slots compete with the pages on recency alone.
 //!
-//! The compressed share and the reinforce value are the defaults of the
-//! environment variables below.
+//! The compressed share, the reinforce value and the reserve are the
+//! defaults of the environment variables below.
 
 use crate::env::get_env_var_with_default;
 use crate::memory::cache::decompressed_page::PageCaches;
@@ -38,6 +42,13 @@ fn get_compressed_share_pct() -> u8 {
 /// copy of the same bytes (env `PIVOT_REINFORCE_BUMP`, default 6).
 fn get_lives_at_reinforce() -> u8 {
     get_env_var_with_default("PIVOT_REINFORCE_BUMP", 6)
+}
+
+/// Reads the share of a region's slots the deleted-rows family keeps while
+/// the pages have a slot to give, in percent (env
+/// `PIVOT_DELETED_ROWS_RESERVE_PCT`, default 10).
+fn get_deleted_rows_reserve_pct() -> u8 {
+    get_env_var_with_default("PIVOT_DELETED_ROWS_RESERVE_PCT", 10)
 }
 
 /// Every cache, as the registry the evictor uses and as the typed handles the
@@ -77,7 +88,8 @@ impl CacheSetup {
                 "PIVOT_DECOMPRESSED_CACHE",
             ),
         });
-        let deleted_rows = builder.add_family(|family| {
+        let deleted_rows_reserve_pct = get_deleted_rows_reserve_pct();
+        let deleted_rows = builder.add_family_with_reserve(deleted_rows_reserve_pct, |family| {
             family.add_derived(
                 CachePolicy {
                     name: "deleted_rows_cache",

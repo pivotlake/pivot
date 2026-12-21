@@ -30,7 +30,7 @@
 //! hands each row group to the [`LiveRowEmitter`] that ends the chain, which
 //! emits its live rows.
 
-use dispatch::memory::{Cache, DeletedRows};
+use dispatch::memory::{Cache, Clock, DeletedRows};
 use dispatch::{
     Built, BuiltNullary, BuiltUnary, OperatorBuildContext, OperatorIO, Unary, UnaryFactory,
 };
@@ -69,6 +69,7 @@ use crate::types::table::ParquetTable;
 fn count_live_rows_per_row_group(
     table: &ParquetTable,
     deleted_rows_cache: &Cache<DeletedRows>,
+    clock: &Clock,
 ) -> Option<Vec<usize>> {
     /// A file whose deleted positions are still to be read.
     struct CountedFile {
@@ -92,7 +93,8 @@ fn count_live_rows_per_row_group(
             Entry::Occupied(file) => file.into_mut(),
             Entry::Vacant(file) => {
                 let deleted_rows = deletes.deleted_row_count().or_else(|| {
-                    find_kept_deleted_row_count(deleted_rows_cache, &row_group.open_file, deletes)
+                    let data_file = &row_group.open_file;
+                    find_kept_deleted_row_count(deleted_rows_cache, clock, data_file, deletes)
                 })?;
                 file.insert(CountedFile {
                     stored_rows: 0,
@@ -157,7 +159,17 @@ pub(crate) fn count_rows_to_emit(
     if has_unread_deletes && (add_row_group_metadata || filter.is_some()) {
         return None;
     }
-    count_live_rows_per_row_group(table, dispatcher.deleted_rows_cache())
+    count_live_rows_per_row_group(table, dispatcher.deleted_rows_cache(), dispatcher.clock())
+}
+
+/// How many rows a scan of `table` with no data column emits in all, when it
+/// has no deleted position to read to know (see [`count_rows_to_emit`]).
+pub(crate) fn count_rows_of_no_column_scan(
+    dispatcher: &DataFlowDispatcher,
+    table: &ParquetTable,
+) -> Option<usize> {
+    let live_rows = count_rows_to_emit(dispatcher, table, &None, false)?;
+    Some(live_rows.iter().sum())
 }
 
 /// Build a scan that emits the rows of an empty (zero-data-column) projection

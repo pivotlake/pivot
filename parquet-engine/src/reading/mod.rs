@@ -44,6 +44,7 @@ mod record_batch_metadata;
 pub mod scan_live_stats;
 
 mod empty_projection_scan;
+pub(crate) use empty_projection_scan::count_rows_of_no_column_scan;
 
 mod scan;
 pub use scan::{
