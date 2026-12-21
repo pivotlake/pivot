@@ -467,6 +467,34 @@ pub trait BoundTable: Debug + Send + Sync {
         emit_row_group_metadata: bool,
     ) -> Result<RecordBatchOperatorSpec>;
 
+    /// Whether a scan of this table that feeds a filter leaves the rows the
+    /// table's format deleted for that filter to drop (see
+    /// [`compile_scan_into_filter`](BoundTable::compile_scan_into_filter)).
+    /// `false` unless the table says otherwise: a table with no deleted row
+    /// has none to leave.
+    fn marks_deleted_rows_for_filter(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// [`compile_scan`](BoundTable::compile_scan) for a scan whose batches a
+    /// filter sees first, one whose conditions cannot fail on any row, with
+    /// no row-group metadata asked for. Asked only of a table that
+    /// [`marks_deleted_rows_for_filter`](BoundTable::marks_deleted_rows_for_filter).
+    ///
+    /// The rows the table's format deleted stay in the batches, and every
+    /// batch ends in a column marking the rows left live, as
+    /// [`dispatch::with_live_rows`] adds it. The filter, built to expect the
+    /// column, drops them with the rows its conditions drop, so they cost no
+    /// copy of their own.
+    fn compile_scan_into_filter(
+        &self,
+        _dispatcher: &DataFlowDispatcher,
+        _projection: Projection,
+        _dynamic_filters: Vec<DynamicScanPredicate>,
+    ) -> Result<RecordBatchOperatorSpec> {
+        unreachable!("asked only of a table that marks its deleted rows for a filter")
+    }
+
     /// Whether a scan of this table applies the variant field extracts carried
     /// in its [`Projection`].
     ///

@@ -84,29 +84,66 @@ impl Input {
         )
     }
 
+    /// Whether this input, right below a filter whose conditions cannot
+    /// fail, leaves the rows its table's format deleted for that filter to
+    /// drop: the table marks them (see
+    /// [`BoundTable::marks_deleted_rows_for_filter`]), and the filter is
+    /// first to see the scan's batches, this input adding nothing between
+    /// them: no row-group metadata, no key-bitset filter, no projection of
+    /// extracts, no placeholder column.
+    pub(crate) fn marks_deleted_rows_for_filter(&self) -> Result<bool, Error> {
+        if self.emit_row_group_metadata
+            || !self.key_bitset_filters.is_empty()
+            || self.has_placeholder_columns()
+        {
+            return Ok(false);
+        }
+        let (_, extract_projection) = plan_scan_projection(&self.columns, self.table.as_ref())?;
+        Ok(extract_projection.is_none()
+            && self
+                .table
+                .marks_deleted_rows_for_filter()
+                .map_err(Error::TableScan)?)
+    }
+
+    /// `marks_deleted_rows` is set for the scan of an input that
+    /// [`marks_deleted_rows_for_filter`](Self::marks_deleted_rows_for_filter),
+    /// compiled under the filter that takes them.
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
+        marks_deleted_rows: bool,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
-        let scan = self
-            .table
-            .compile_scan(
+        let scan = if marks_deleted_rows {
+            self.table
+                .compile_scan_into_filter(dispatcher, projection, dynamic_filters)
+        } else {
+            self.table.compile_scan(
                 dispatcher,
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
             )
-            .map_err(Error::TableScan)?;
+        }
+        .map_err(Error::TableScan)?;
         let scan = self.attach_key_bitset_filters(scan, slots);
         let scan = match extract_projection {
             Some(extract_projection) => extract_projection.compile(scan)?,
             None => scan,
         };
         Ok(self.add_placeholder_columns(scan))
+    }
+
+    /// Whether a placeholder is among `columns` (see
+    /// [`add_placeholder_columns`](Self::add_placeholder_columns)).
+    fn has_placeholder_columns(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| matches!(column, Expression::Ref(r) if r.column_idx == usize::MAX))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

@@ -66,10 +66,10 @@ use crate::operations::{
     AggregateFactory, AggregationSlot, AggregationValue, CteFactory, CteScanFactory, Distinct,
     DynamicRowKey, F64Cell, FilterFactory, GroupFactory, GroupLimit, IntCell, JoinKey, JoinKind,
     JoinRecordBatchOperatorFactory, JoinSpec, KeyExtractor, LimitFactory, MapFactory,
-    MergedInputsFactory, NoOpNullaryFactory, NullaryFactory, NullaryOperatorFactory, OrderBy,
-    OrderByFactory, OrderByLimitFactory, PackedKey, RangeJoinSpec, SingleColumnKey,
-    SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory, UnionAll, UnnestFactory,
-    WideCell, WindowFactory, WindowSpec, copy_out, create_join_factories,
+    MarkedRowsFilterFactory, MergedInputsFactory, NoOpNullaryFactory, NullaryFactory,
+    NullaryOperatorFactory, OrderBy, OrderByFactory, OrderByLimitFactory, PackedKey, RangeJoinSpec,
+    SingleColumnKey, SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory, UnionAll,
+    UnnestFactory, WideCell, WindowFactory, WindowSpec, copy_out, create_join_factories,
     create_normalizing_join_factories, create_normalizing_order_by_factories,
     create_range_join_factories,
 };
@@ -557,6 +557,31 @@ impl RecordBatchOperatorSpec {
     {
         let worker_count = self.worker_count();
         self.unary((0..worker_count).map(|_| FilterFactory(builder(), delivery)))
+    }
+
+    /// [`filter_with_delivery`](Self::filter_with_delivery) over batches that
+    /// each end in the column [`with_live_rows`](crate::with_live_rows) adds,
+    /// as a scan leaves the rows its table's format deleted for the filter
+    /// to drop. The filter takes the column off before `builder`'s closure
+    /// sees a batch, and keeps of the rows the closure selects those the
+    /// column marks live.
+    pub fn filter_marked_rows_with_delivery<F, FB>(
+        self,
+        builder: FB,
+        delivery: crate::RowDelivery,
+    ) -> Self
+    where
+        F: FnMut(
+                &RecordBatch,
+                &mut crate::memory::SlabAllocator,
+                &mut crate::SelectionScratch,
+            ) -> crate::UnaryResult<crate::RowSelection>
+            + Send
+            + 'static,
+        FB: Fn() -> F,
+    {
+        let worker_count = self.worker_count();
+        self.unary((0..worker_count).map(|_| MarkedRowsFilterFactory(builder(), delivery)))
     }
 
     /// Apply a per-batch 1→1 transform that can change the output type.

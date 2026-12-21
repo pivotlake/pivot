@@ -19,9 +19,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    BlobChecksum, DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes,
-    FileRowGroups, ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns,
-    UnreadDeletes, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    BlobChecksum, DeletedPositionsBlob, DeletedPositionsFile, DeletedRowDelivery, DeletionBitmap,
+    FileDeletes, FileRowGroups, ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes,
+    TableColumns, UnreadDeletes, table_input, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -1100,6 +1101,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
             descending: false,
         }),
         Arc::default(),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1142,6 +1144,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
             descending: false,
         }),
         Arc::default(),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1707,6 +1710,7 @@ fn a_scan_in_a_keys_order_has_the_deleted_positions_read_that_the_caches_let_go_
                 descending: false,
             }),
             Arc::default(),
+            DeletedRowDelivery::Dropped,
         )
         .collect()
         .unwrap();

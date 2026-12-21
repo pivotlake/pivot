@@ -37,8 +37,8 @@ use dispatch::{
 
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
-    IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory, RowGroupBuffer,
-    RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
+    DeletedRowDelivery, IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory,
+    RowGroupBuffer, RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
 };
 
 /// Builds a scan from requests that specify the columns and rows to read
@@ -84,6 +84,7 @@ pub(crate) fn compaction_scan(
         false, // populate_page_cache
         prefer_request_order,
         true, // add_row_group_metadata
+        DeletedRowDelivery::Dropped,
         Arc::new(Vec::new()),
         None,
     )
@@ -96,6 +97,7 @@ fn read_parquet<OF>(
     populate_page_cache: bool,
     prefer_request_order: bool,
     add_row_group_metadata: bool,
+    deleted_rows: DeletedRowDelivery,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec
@@ -121,6 +123,7 @@ where
                 .collect(),
             populate_page_cache,
             add_row_group_metadata,
+            deleted_rows,
             eq_predicates,
             outstanding_row_groups,
         )
@@ -135,6 +138,7 @@ where
             stealable(topology).into_iter().collect(),
             populate_page_cache,
             add_row_group_metadata,
+            deleted_rows,
             eq_predicates,
             outstanding_row_groups,
         )
@@ -148,6 +152,7 @@ fn decode_pages(
     page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
     populate_page_cache: bool,
     add_row_group_metadata: bool,
+    deleted_rows: DeletedRowDelivery,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec {
@@ -171,6 +176,7 @@ fn decode_pages(
             .map(|_| DecoderFactory {
                 batch_size: RECORD_BATCH_SIZE,
                 add_row_group_metadata,
+                deleted_rows,
                 allocator: Arc::new(WorkerAllocator::new()),
             })
             .collect(),
@@ -235,6 +241,7 @@ pub fn table_input(
         None,
         None,
         Arc::new(Vec::new()),
+        DeletedRowDelivery::Dropped,
     )
 }
 
@@ -255,12 +262,17 @@ pub fn table_input_with_filter(
         filter,
         None,
         Arc::new(Vec::new()),
+        DeletedRowDelivery::Dropped,
     )
 }
 
 /// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
 /// pushed-down equality predicates (the decoder pruning row groups by
 /// dictionary contents). Either can be inert (`None` / empty `Vec`).
+/// `deleted_rows` says what the scan does with the rows a table format
+/// deleted; a scan that emits no column has none to mark them in, and is
+/// asked to drop them.
+#[allow(clippy::too_many_arguments)]
 pub fn table_input_with_filter_and_eq_predicates(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -269,6 +281,7 @@ pub fn table_input_with_filter_and_eq_predicates(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    deleted_rows: DeletedRowDelivery,
 ) -> RecordBatchOperatorSpec {
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
@@ -282,6 +295,11 @@ pub fn table_input_with_filter_and_eq_predicates(
     // and hands each of the table's row groups on with nothing else read,
     // for its live rows to be emitted.
     if projection.indices().is_empty() {
+        assert_eq!(
+            deleted_rows,
+            DeletedRowDelivery::Dropped,
+            "a scan that emits no column marks no row"
+        );
         let rows_to_emit = count_rows_to_emit(table, &filter, add_row_group_metadata);
         if rows_to_emit.iter().all(Option::is_some) {
             return empty_projection_scan(
@@ -309,6 +327,7 @@ pub fn table_input_with_filter_and_eq_predicates(
         stealable(dispatcher.topology()).into_iter().collect(),
         true, // populate_page_cache
         add_row_group_metadata,
+        deleted_rows,
         eq_predicates,
         outstanding_row_groups,
     )
@@ -588,6 +607,7 @@ pub fn materialize(
         true,  // populate_page_cache
         false, // prefer_request_order
         false, // add_row_group_metadata
+        DeletedRowDelivery::Dropped,
         Arc::new(Vec::new()),
         None,
     )

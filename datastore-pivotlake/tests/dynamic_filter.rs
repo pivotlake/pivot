@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use common::*;
 use dispatch::Projection;
 use parquet_engine::{
-    RowGroupFilter, RowGroupMetadata, ScanOrder, table_input_with_filter,
+    DeletedRowDelivery, RowGroupFilter, RowGroupMetadata, ScanOrder, table_input_with_filter,
     table_input_with_filter_and_eq_predicates,
 };
 
@@ -88,6 +88,7 @@ fn scan_sorted_values(
         filter,
         scan_order,
         Arc::new(Vec::new()),
+        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
