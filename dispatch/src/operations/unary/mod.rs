@@ -76,7 +76,7 @@ mod aggregate;
 pub use aggregate::AggregateFactory;
 
 pub mod filter;
-pub use filter::FilterFactory;
+pub use filter::{FilterFactory, MarkedRowsFilterFactory};
 
 mod map;
 pub use map::MapFactory;

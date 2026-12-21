@@ -1210,6 +1210,13 @@ fn float64_column(batches: &[RecordBatch], column_index: usize) -> Vec<Option<f6
     column::<Float64Type>(batches, column_index)
 }
 
+fn boolean_column(batches: &[RecordBatch], column: usize) -> Vec<Option<bool>> {
+    batches
+        .iter()
+        .flat_map(|batch| batch.column(column).as_boolean().iter())
+        .collect()
+}
+
 fn string_column(batches: &[RecordBatch], column: usize) -> Vec<Option<String>> {
     batches
         .iter()
@@ -1318,6 +1325,131 @@ fn a_deletion_vector_applies_when_the_table_spells_the_bucket_differently() {
 
     assert_eq!(int64_column(&scanned, 0), [Some(1), Some(3)]);
     assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
+/// A filter whose condition fails on a value only a deleted row holds does
+/// not fail the query, while a filter that cannot fail sees the deleted rows
+/// dropped all the same.
+#[test]
+fn a_filter_that_would_fail_on_a_deleted_row_reads_the_rows_left() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_cast", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2, 3], &["10", "not a number", "30"], &[1.0, 2.0, 3.0]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let casting = "SELECT id FROM dv_cast.orders WHERE CAST(customer AS INTEGER) > 5 ORDER BY id";
+    let before_the_delete = harness.try_query(&catalog, &mut planner, casting);
+    harness.spark_sql(
+        "ALTER TABLE dv_cast.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM dv_cast.orders WHERE id = 2;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let cast = harness.query(&catalog, &mut planner, casting);
+    let compared = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_cast.orders WHERE amount > 0.5 ORDER BY id",
+    );
+
+    assert!(before_the_delete.is_err(), "{before_the_delete:?}");
+    assert_eq!(int64_column(&cast, 0), [Some(1), Some(3)]);
+    assert_eq!(int64_column(&compared, 0), [Some(1), Some(3)]);
+}
+
+/// Two tables of `id BIGINT, __pivot_live_rows`, a column of type `primitive`
+/// named as a scan names the column it marks a batch's live rows in. Each
+/// holds the ids 1 to 3 with `value`, a Spark SQL expression over `id`,
+/// beside them: `deleted_from`, whose row 2 a deletion vector deletes, and
+/// `whole`.
+fn create_tables_with_a_column_named_as_the_live_rows_column(
+    harness: &Harness,
+    namespace: &str,
+    primitive: PrimitiveType,
+    value: &str,
+) {
+    let columns = || {
+        let live_rows = field(2, "__pivot_live_rows", primitive.clone());
+        schema(0, vec![field(1, "id", PrimitiveType::Long), live_rows])
+    };
+    let created = harness.v3_namespace(namespace, "deleted_from", columns());
+    harness.create_table(&created, "whole", columns());
+    harness.spark_sql(&format!(
+        "ALTER TABLE {namespace}.deleted_from SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         INSERT INTO {namespace}.deleted_from SELECT id, {value} FROM range(1, 4, 1, 1);
+         INSERT INTO {namespace}.whole SELECT id, {value} FROM range(1, 4, 1, 1);
+         DELETE FROM {namespace}.deleted_from WHERE id = 2;"
+    ));
+}
+
+/// A table's own boolean column named as the column a scan marks its live
+/// rows in is read as any other column, by a filter fed the deleted rows of
+/// its scan marked and by one whose scan has none.
+#[test]
+fn a_boolean_column_named_as_the_live_rows_column_is_read_as_the_tables_own() {
+    let Some(harness) = harness() else { return };
+    create_tables_with_a_column_named_as_the_live_rows_column(
+        &harness,
+        "live_flag",
+        PrimitiveType::Boolean,
+        "id > 1",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let deleted_from = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id, __pivot_live_rows FROM live_flag.deleted_from WHERE id > 0 ORDER BY id",
+    );
+    let whole = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id, __pivot_live_rows FROM live_flag.whole WHERE id > 0 ORDER BY id",
+    );
+
+    assert_eq!(int64_column(&deleted_from, 0), [Some(1), Some(3)]);
+    assert_eq!(boolean_column(&deleted_from, 1), [Some(false), Some(true)]);
+    assert_eq!(int64_column(&whole, 0), [Some(1), Some(2), Some(3)]);
+    assert_eq!(
+        boolean_column(&whole, 1),
+        [Some(false), Some(true), Some(true)]
+    );
+}
+
+/// A table's own column of another type than boolean, named as the column a
+/// scan marks its live rows in, is read as any other column all the same.
+#[test]
+fn a_string_column_named_as_the_live_rows_column_is_read_as_the_tables_own() {
+    let Some(harness) = harness() else { return };
+    create_tables_with_a_column_named_as_the_live_rows_column(
+        &harness,
+        "live_label",
+        PrimitiveType::String,
+        "concat('label-', id)",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let deleted_from = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id, __pivot_live_rows FROM live_label.deleted_from WHERE id > 0 ORDER BY id",
+    );
+    let whole = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id, __pivot_live_rows FROM live_label.whole WHERE id > 0 ORDER BY id",
+    );
+
+    let labels = |ids: &[i64]| -> Vec<Option<String>> {
+        ids.iter().map(|id| Some(format!("label-{id}"))).collect()
+    };
+    assert_eq!(int64_column(&deleted_from, 0), [Some(1), Some(3)]);
+    assert_eq!(string_column(&deleted_from, 1), labels(&[1, 3]));
+    assert_eq!(int64_column(&whole, 0), [Some(1), Some(2), Some(3)]);
+    assert_eq!(string_column(&whole, 1), labels(&[1, 2, 3]));
 }
 
 /// An INSERT into a table Spark deleted from by deletion vector appends to

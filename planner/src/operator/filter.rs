@@ -36,23 +36,29 @@ impl fmt::Display for Filter {
 }
 
 impl Filter {
+    /// `input_marks_deleted_rows` says whether every batch of `input` ends
+    /// in the column marking its live rows, as the scan right below leaves
+    /// it for this filter (see
+    /// [`crate::catalog::BoundTable::compile_scan_into_filter`]).
     pub(crate) fn compile(
         &self,
         input: RecordBatchOperatorSpec,
+        input_marks_deleted_rows: bool,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let plan = Arc::new(ConditionPlan::new(&self.conditions)?);
-        let delivery = self.delivery;
-        Ok(input.filter_with_delivery(
-            move || {
-                let mut selector = plan.selector();
-                move |batch: &RecordBatch,
-                      allocator: &mut SlabAllocator,
-                      scratch: &mut SelectionScratch| {
-                    selector.select(batch, allocator, scratch)
-                }
-            },
-            delivery,
-        ))
+        let build_selector = move || {
+            let mut selector = plan.selector();
+            move |batch: &RecordBatch,
+                  allocator: &mut SlabAllocator,
+                  scratch: &mut SelectionScratch| {
+                selector.select(batch, allocator, scratch)
+            }
+        };
+        Ok(if input_marks_deleted_rows {
+            input.filter_marked_rows_with_delivery(build_selector, self.delivery)
+        } else {
+            input.filter_with_delivery(build_selector, self.delivery)
+        })
     }
 }
 

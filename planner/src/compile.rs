@@ -309,6 +309,41 @@ impl PlanNode {
         slots: &mut RuntimeFilterSlots,
         plan_node_id: usize,
     ) -> Result<RecordBatchOperatorSpec, Error> {
+        self.compile_feeding(dispatcher, transaction, slots, plan_node_id, false)
+    }
+
+    /// Whether this node is a filter fed the rows a table format deleted,
+    /// marked, by the scan right below it: none of the filter's conditions
+    /// can fail, and the scan leaves those rows for it (see
+    /// `Input::marks_deleted_rows_for_filter`).
+    ///
+    /// The scan and the filter are compiled by this one answer: the scan to
+    /// end every batch in the column marking its live rows, the filter to
+    /// take that column off every batch. Under a condition that can fail the
+    /// deleted rows are dropped first: a condition failing on a value only a
+    /// deleted row holds would fail a query that reads no such row.
+    fn takes_marked_deleted_rows(&self) -> Result<bool, Error> {
+        let crate::Operator::Filter(filter) = &self.operator else {
+            return Ok(false);
+        };
+        let crate::Operator::Input(input) = &self.inputs[0].operator else {
+            return Ok(false);
+        };
+        Ok(filter.conditions.iter().all(Expression::never_fails)
+            && input.marks_deleted_rows_for_filter()?)
+    }
+
+    /// [`PlanNode::compile`], for a node whose parent is a filter that takes
+    /// the deleted rows this node's scan leaves marked when
+    /// `marks_deleted_rows` is set.
+    fn compile_feeding(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        transaction: &dyn CatalogTransaction,
+        slots: &mut RuntimeFilterSlots,
+        plan_node_id: usize,
+        marks_deleted_rows: bool,
+    ) -> Result<RecordBatchOperatorSpec, Error> {
         // What this node creates from a dispatcher (a source, a statement
         // that runs as one operator) is created for this node. Only live
         // stats read an operator's plan node, so a query without them
@@ -352,21 +387,27 @@ impl PlanNode {
         // An input's id follows the ids of this node and of every node under
         // the inputs before it. Once an input is compiled, what this node
         // adds on top of it is created for this node.
+        let takes_marked_deleted_rows = self.takes_marked_deleted_rows()?;
         let mut inputs = Vec::with_capacity(self.inputs.len());
         let mut input_plan_node_id = plan_node_id + 1;
         for input in &self.inputs {
-            let compiled_input =
-                input.compile(dispatcher, transaction, slots, input_plan_node_id)?;
+            let compiled_input = input.compile_feeding(
+                dispatcher,
+                transaction,
+                slots,
+                input_plan_node_id,
+                takes_marked_deleted_rows,
+            )?;
             inputs.push(compiled_input.for_plan_node(Some(plan_node_id)));
             input_plan_node_id += input.count_nodes();
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, marks_deleted_rows),
             crate::Operator::Values(o) => o.compile(dispatcher),
             crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),
-            crate::Operator::Filter(o) => o.compile(inputs.remove(0)),
+            crate::Operator::Filter(o) => o.compile(inputs.remove(0), takes_marked_deleted_rows),
             crate::Operator::Aggregate(o) => {
                 o.compile(inputs.remove(0), self.inputs[0].output_nullability())
             }
