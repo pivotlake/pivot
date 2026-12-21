@@ -111,7 +111,7 @@ mod selection;
 pub(crate) use live_files::ListedFile;
 pub use manifest_files::ManifestPartitionFiles;
 pub(crate) use manifest_reader::ManifestReader;
-pub(crate) use selection::FileSelector;
+pub(crate) use selection::{FileSelector, WholeFileSelector};
 
 /// How many manifests are read, and held parsed, at a time.
 pub(crate) const MANIFESTS_PER_READ: usize = 16;

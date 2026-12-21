@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use arrow_array::{ArrayRef, BooleanArray, Float64Array, Scalar};
+use arrow_array::{ArrayRef, BooleanArray, Float64Array, Scalar, TimestampMicrosecondArray};
 use async_trait::async_trait;
 use iceberg::TableCommit;
 use iceberg::spec::{
@@ -16,11 +16,12 @@ use iceberg::spec::{
     Transform, UnboundPartitionSpec,
 };
 use iceberg::table::Table as SpecTable;
+use iceberg::transform::create_transform_function;
 use iceberg_tables::delete::DeleteOutcome;
 use iceberg_tables::test_support::{Faults, MemoryMetadataStore};
 use iceberg_tables::types::schema::build_schema;
 use iceberg_tables::{Error, MetadataFile, MetadataStore, Table};
-use parquet_engine::FileStats;
+use parquet_engine::{FileStats, PartitionValues};
 use planner::catalog::SchemaQualifiedTableName;
 use planner::expression::{
     Compare, CompareType, Conjunction, ConjunctionOp, Expression, IsNull, Ref,
@@ -287,28 +288,30 @@ async fn a_file_without_column_bounds_is_judged_by_its_partition() {
     assert_eq!(paths(&deleted), ["b.parquet"]);
 }
 
-#[tokio::test]
-async fn conditions_neither_the_partition_nor_the_bounds_settle_together_are_refused() {
+/// A table of the columns `v` and `w` laid out by `v`, holding a file of the
+/// partition `v = value` for each `(name, value, low, high)` of `files`,
+/// whose manifest bounds only its `w`, between `low` and `high`.
+async fn create_table_bounded_by_w(files: &[(&str, i64, i64, i64)]) -> (Fixture, Arc<Table>) {
     let columns = [column("v", Type::Int64), column("w", Type::Int64)];
-    let (_fixture, created) = create_table_of(&columns, &["v".to_string()], &[]).await;
-    let bounded_by_w = |name, value, w: i64| {
+    let (fixture, created) = create_table_of(&columns, &["v".to_string()], &[]).await;
+    let bound_w = |&(name, value, low, high): &(&str, i64, i64, i64)| {
         let mut entry = partition_entry(name, value, 0);
-        let bound = int_scalar(w).into_inner();
+        let bound = |w: i64| HashMap::from([("w".to_string(), int_scalar(w).into_inner())]);
         entry.stats = Some(Arc::new(FileStats {
             num_records: Some(10),
-            min_values: HashMap::from([("w".to_string(), Arc::clone(&bound))]),
-            max_values: HashMap::from([("w".to_string(), bound)]),
+            min_values: bound(low),
+            max_values: bound(high),
             null_counts: HashMap::from([("w".to_string(), 0)]),
             nan_counts: HashMap::new(),
         }));
         entry
     };
-    let entries = vec![
-        bounded_by_w("a", 1, 7),
-        bounded_by_w("b", 1, 8),
-        bounded_by_w("c", 2, 7),
-    ];
-    let filled = append(&created, entries).await;
+    let filled = append(&created, files.iter().map(bound_w).collect()).await;
+    (fixture, filled)
+}
+
+/// The conditions `v = 1` and `w = 7`.
+fn v_is_one_and_w_is_seven() -> Arc<[Expression]> {
     let w_is_seven = Expression::Compare(Compare {
         left: Box::new(Expression::Ref(Ref {
             column_idx: 1,
@@ -319,11 +322,138 @@ async fn conditions_neither_the_partition_nor_the_bounds_settle_together_are_ref
         compare_type: CompareType::Equal,
         return_type: Type::Boolean,
     });
-    let conditions = [v_is(1)[0].clone(), w_is_seven].into();
+    [v_is(1)[0].clone(), w_is_seven].into()
+}
+
+#[tokio::test]
+async fn a_condition_the_partition_settles_and_one_the_bounds_settle_take_a_file_together() {
+    let files = [("a", 1, 7, 7), ("b", 1, 8, 8), ("c", 2, 7, 7)];
+    let (_fixture, filled) = create_table_bounded_by_w(&files).await;
+
+    let (deleted, deleted_rows) = delete(&filled, &v_is_one_and_w_is_seven()).await;
+
+    assert_eq!(deleted_rows, 10);
+    assert_eq!(paths(&deleted), ["b.parquet", "c.parquet"]);
+}
+
+#[tokio::test]
+async fn a_condition_neither_the_partition_nor_the_bounds_settle_is_refused() {
+    let (_fixture, filled) = create_table_bounded_by_w(&[("a", 1, 7, 8)]).await;
+    let conditions = v_is_one_and_w_is_seven();
 
     let refused = filled.delete_rows(&conditions, &filled.field_ids()).await;
 
     assert!(matches!(refused, Err(Error::PartlyMatchingFiles { .. })));
+}
+
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// A table of the columns `v` and `at` partitioned by `transform` of `at`,
+/// holding a file for each of `instants`, microseconds after the epoch,
+/// named by its place among them and in the partition its instant has. No
+/// file records bounds of `at`.
+async fn create_table_by_time(transform: Transform, instants: &[i64]) -> (Fixture, Arc<Table>) {
+    let columns = [column("v", Type::Int64), column("at", Type::Timestamp)];
+    let (fixture, _created) = create_table_of(&columns, &[], &[]).await;
+    let repartitioned = repartition(&fixture, &[("at", "at_period", transform)]);
+    let in_period = |(position, instant): (usize, &i64)| {
+        let instant: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![*instant]));
+        let period = create_transform_function(&transform)
+            .unwrap()
+            .transform(instant)
+            .unwrap();
+        let mut entry = entry(&position.to_string(), 10, 0, 0);
+        let period = ("at_period".to_string(), Scalar::new(period));
+        entry.partition = Some(PartitionValues::from([period]));
+        entry
+    };
+    let files = instants.iter().enumerate().map(in_period);
+    let filled = append(&repartitioned, files.collect()).await;
+    (fixture, filled)
+}
+
+/// The conditions that `at` is from `first` to before `end`, each in
+/// microseconds after the epoch.
+fn at_within(first: i64, end: i64) -> Arc<[Expression]> {
+    let compare = |compare_type, micros: i64| {
+        let instant: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![micros]));
+        Expression::Compare(Compare {
+            left: Box::new(Expression::Ref(Ref {
+                column_idx: 1,
+                return_type: Type::Timestamp,
+                name: Some("at".to_string()),
+            })),
+            right: Box::new(Expression::Constant(Scalar::new(instant))),
+            compare_type,
+            return_type: Type::Boolean,
+        })
+    };
+    [
+        compare(CompareType::GreaterEqual, first),
+        compare(CompareType::Less, end),
+    ]
+    .into()
+}
+
+#[tokio::test]
+async fn a_file_without_bounds_of_a_time_is_taken_with_the_whole_period_it_is_of() {
+    // The first days of 2000, 2001 and 2002, of February and March 2000,
+    // and the first hours of 2000, each counted from the epoch.
+    let cases = [
+        (
+            Transform::Year,
+            [10_957, 11_323, 11_688].map(|day| day * DAY_MICROS),
+        ),
+        (
+            Transform::Month,
+            [10_957, 10_988, 11_017].map(|day| day * DAY_MICROS),
+        ),
+        (
+            Transform::Day,
+            [10_957, 10_958, 10_959].map(|day| day * DAY_MICROS),
+        ),
+        (
+            Transform::Hour,
+            [262_968, 262_969, 262_970].map(|hour| hour * DAY_MICROS / 24),
+        ),
+    ];
+
+    for (transform, starts) in cases {
+        let (_fixture, filled) = create_table_by_time(transform, &starts).await;
+
+        let (deleted, _) = delete(&filled, &at_within(starts[1], starts[2])).await;
+
+        assert_eq!(paths(&deleted), ["0.parquet", "2.parquet"], "{transform}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_from_inside_a_period_of_a_file_without_bounds_of_the_time_is_refused() {
+    let days = [10_957, 10_958].map(|day| day * DAY_MICROS);
+    let (_fixture, filled) = create_table_by_time(Transform::Day, &days).await;
+    let from_inside = at_within(days[0] + 1, days[1]);
+
+    let refused = filled.delete_rows(&from_inside, &filled.field_ids()).await;
+
+    assert!(matches!(refused, Err(Error::PartlyMatchingFiles { .. })));
+}
+
+#[tokio::test]
+async fn a_period_up_to_the_epoch_may_hold_times_of_the_period_before_it() {
+    let days = [-1, 0, 1].map(|day| day * DAY_MICROS);
+    let (_fixture, filled) = create_table_by_time(Transform::Day, &days).await;
+
+    let day_before = filled
+        .delete_rows(&at_within(days[0], days[1]), &filled.field_ids())
+        .await;
+    let first_day = filled
+        .delete_rows(&at_within(days[1], days[2]), &filled.field_ids())
+        .await;
+    let (deleted, _) = delete(&filled, &at_within(days[2], days[2] + DAY_MICROS)).await;
+
+    assert!(matches!(day_before, Err(Error::PartlyMatchingFiles { .. })));
+    assert!(matches!(first_day, Err(Error::PartlyMatchingFiles { .. })));
+    assert_eq!(paths(&deleted), ["0.parquet", "1.parquet"]);
 }
 
 #[tokio::test]

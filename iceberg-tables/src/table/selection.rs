@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use arrow_buffer::BooleanBuffer;
 use iceberg::expr::{BoundPredicate, PredicateOperator};
-use iceberg::spec::{Datum, Schema, TableMetadata};
+use iceberg::spec::{Datum, PartitionSpecRef, Schema, SchemaRef, TableMetadata};
 use object_storage::ObjectPath;
 use planner::expression::Expression;
 
@@ -196,60 +196,26 @@ pub(crate) struct FileSelector {
     /// What the filters require of a tuple of each partition spec the table
     /// lists, in spec id order.
     partition_pruners: Vec<(i32, PartitionPruner)>,
-    /// How the files of each schema the table lists record the columns the
-    /// filters compare, in schema id order.
-    columns_per_schema: Vec<(i32, Vec<ComparedColumn>)>,
-    columns_of_unlisted_schema: Vec<ComparedColumn>,
+    /// How the table's files record the columns the filters compare.
+    columns: ColumnsByFileSchema,
 }
 
 impl FileSelector {
     /// What `filters` require of the files of the table `metadata`
     /// describes.
     pub(crate) fn new(metadata: &TableMetadata, filters: &[Expression]) -> iceberg::Result<Self> {
-        let row_filters = pruning::bind_filters(metadata.current_schema(), filters);
-        Self::of_row_filters(metadata, row_filters)
-    }
-
-    /// What a row one of `filters` is false or NULL of requires of the files
-    /// of the table `metadata` describes: the filters are all true of every
-    /// row of a file this rules out.
-    pub(crate) fn new_not_matching(
-        metadata: &TableMetadata,
-        filters: &[Expression],
-    ) -> iceberg::Result<Self> {
-        let not_matching = pruning::bind_not_matching(metadata.current_schema(), filters);
-        Self::of_row_filters(metadata, vec![not_matching])
-    }
-
-    fn of_row_filters(
-        metadata: &TableMetadata,
-        row_filters: Vec<BoundPredicate>,
-    ) -> iceberg::Result<Self> {
         let schema = metadata.current_schema();
+        let row_filters = pruning::bind_filters(schema, filters);
         let mut partition_pruners = Vec::new();
         for partition_spec in metadata.partition_specs_iter() {
             let pruner = PartitionPruner::new(schema, partition_spec, &row_filters)?;
             partition_pruners.push((partition_spec.spec_id(), pruner));
         }
         partition_pruners.sort_unstable_by_key(|(spec_id, _)| *spec_id);
-        let compared_columns = pruning::list_compared_fields(&row_filters);
-        let resolve_columns = |file_schema: Option<&Schema>| -> Vec<ComparedColumn> {
-            compared_columns
-                .iter()
-                .map(|column| ComparedColumn::resolve(column, file_schema))
-                .collect()
-        };
-        let mut columns_per_schema: Vec<(i32, Vec<ComparedColumn>)> = metadata
-            .schemas_iter()
-            .map(|file_schema| (file_schema.schema_id(), resolve_columns(Some(file_schema))))
-            .collect();
-        columns_per_schema.sort_unstable_by_key(|(schema_id, _)| *schema_id);
-        let columns_of_unlisted_schema = resolve_columns(None);
         Ok(Self {
+            columns: ColumnsByFileSchema::resolve(metadata, &row_filters),
             row_filters,
             partition_pruners,
-            columns_per_schema,
-            columns_of_unlisted_schema,
         })
     }
 
@@ -285,9 +251,7 @@ impl FileSelector {
     /// The ids of the fields the filters read, each once:
     /// the columns whose bounds [`select_files`](Self::select_files) reads.
     pub(crate) fn compared_field_ids(&self) -> impl Iterator<Item = i32> {
-        self.columns_of_unlisted_schema
-            .iter()
-            .map(ComparedColumn::field_id)
+        self.columns.list_field_ids()
     }
 
     /// The files of `slice`, those of one partition whose tuple the
@@ -295,17 +259,8 @@ impl FileSelector {
     /// columns, whose column bounds may hold a row satisfying every filter:
     /// a bit for each file, set for one that is.
     pub(crate) fn select_files(&self, slice: &PartitionSlice) -> BooleanBuffer {
-        let files = &slice.files;
-        let columns = match find_by_id(&self.columns_per_schema, files.schema_id()) {
-            Some(columns) => columns,
-            None => &self.columns_of_unlisted_schema,
-        };
-        let selection = BoundsSelection {
-            columns,
-            file_count: files.count_files(),
-            slice,
-        };
-        let mut selected = BooleanBuffer::new_set(files.count_files());
+        let selection = self.columns.select_bounds(slice);
+        let mut selected = BooleanBuffer::new_set(selection.file_count);
         for row_filter in &self.row_filters {
             selected &= &selection.may_match_predicate(row_filter);
         }
@@ -313,9 +268,131 @@ impl FileSelector {
     }
 }
 
-/// What one manifest records of the columns a scan's filters compare, in
-/// the files of one partition: which of those files may hold something a
-/// predicate is true for.
+/// What a deletion's conditions require of a file for all of them to be true
+/// of its every row, resolved once for all files: a condition is true of
+/// every row by the values of the file's partition, of the spec it was
+/// written under when the table lists that spec, or by the bounds its
+/// manifest records for its columns.
+pub(crate) struct WholeFileSelector {
+    /// What makes each condition true of a row.
+    conditions: Vec<BoundPredicate>,
+    /// The table's current schema, which the conditions are bound to.
+    schema: SchemaRef,
+    /// The partition specs the table lists, in spec id order.
+    partition_specs: Vec<(i32, PartitionSpecRef)>,
+    /// How the table's files record the columns the conditions read.
+    columns: ColumnsByFileSchema,
+}
+
+impl WholeFileSelector {
+    /// What `conditions` require of a file of the table `metadata`
+    /// describes to be true of its every row.
+    pub(crate) fn new(metadata: &TableMetadata, conditions: &[Expression]) -> Self {
+        let schema = metadata.current_schema();
+        let conditions = pruning::bind_conditions_strictly(schema, conditions);
+        let mut partition_specs: Vec<(i32, PartitionSpecRef)> = metadata
+            .partition_specs_iter()
+            .map(|partition_spec| (partition_spec.spec_id(), partition_spec.clone()))
+            .collect();
+        partition_specs.sort_unstable_by_key(|(spec_id, _)| *spec_id);
+        Self {
+            columns: ColumnsByFileSchema::resolve(metadata, &conditions),
+            conditions,
+            schema: schema.clone(),
+            partition_specs,
+        }
+    }
+
+    /// The ids of the fields the conditions read, each once: the columns
+    /// whose bounds [`select_files`](Self::select_files) reads.
+    pub(crate) fn compared_field_ids(&self) -> impl Iterator<Item = i32> {
+        self.columns.list_field_ids()
+    }
+
+    /// The files of `slice`, those of one partition in one manifest, read
+    /// with the bounds of the compared columns, whose every row the
+    /// conditions are all true of: a bit for each file, set for one that is.
+    /// Each condition is so by the partition's tuple or by the file's
+    /// bounds. `partition_values` is scratch space the caller keeps from one
+    /// slice to the next.
+    pub(crate) fn select_files(
+        &self,
+        slice: &PartitionSlice,
+        partition_values: &mut Vec<FieldRange>,
+    ) -> iceberg::Result<BooleanBuffer> {
+        partition_values.clear();
+        let partition = &slice.partition;
+        if let Some(partition_spec) = find_by_id(&self.partition_specs, partition.spec_id()) {
+            let tuple = partition.tuple();
+            pruning::read_source_ranges(&self.schema, partition_spec, tuple, partition_values)?;
+        }
+        let selection = self.columns.select_bounds(slice);
+        let mut selected = BooleanBuffer::new_set(selection.file_count);
+        for condition in &self.conditions {
+            if !pruning::must_match_predicate(condition, partition_values) {
+                selected &= &selection.must_match_predicate(condition);
+            }
+        }
+        Ok(selected)
+    }
+}
+
+/// How files record the columns some predicates read, by the schema a file
+/// was written under.
+struct ColumnsByFileSchema {
+    /// The columns for each schema the table lists, in schema id order.
+    by_schema_id: Vec<(i32, Vec<ComparedColumn>)>,
+    /// The columns for a file whose schema the table no longer lists.
+    for_unlisted_schema: Vec<ComparedColumn>,
+}
+
+impl ColumnsByFileSchema {
+    /// The columns `predicates` read, as the files of the table `metadata`
+    /// describes record them.
+    fn resolve(metadata: &TableMetadata, predicates: &[BoundPredicate]) -> Self {
+        let compared_columns = pruning::list_compared_fields(predicates);
+        let resolve_columns = |file_schema: Option<&Schema>| -> Vec<ComparedColumn> {
+            compared_columns
+                .iter()
+                .map(|column| ComparedColumn::resolve(column, file_schema))
+                .collect()
+        };
+        let mut by_schema_id: Vec<(i32, Vec<ComparedColumn>)> = metadata
+            .schemas_iter()
+            .map(|file_schema| (file_schema.schema_id(), resolve_columns(Some(file_schema))))
+            .collect();
+        by_schema_id.sort_unstable_by_key(|(schema_id, _)| *schema_id);
+        Self {
+            by_schema_id,
+            for_unlisted_schema: resolve_columns(None),
+        }
+    }
+
+    /// The ids of the columns, each once.
+    fn list_field_ids(&self) -> impl Iterator<Item = i32> {
+        self.for_unlisted_schema
+            .iter()
+            .map(ComparedColumn::field_id)
+    }
+
+    /// What the manifest of `slice` records of the columns in its files.
+    fn select_bounds<'s>(&'s self, slice: &'s PartitionSlice) -> BoundsSelection<'s> {
+        let files = &slice.files;
+        let columns = match find_by_id(&self.by_schema_id, files.schema_id()) {
+            Some(columns) => columns,
+            None => &self.for_unlisted_schema,
+        };
+        BoundsSelection {
+            columns,
+            file_count: files.count_files(),
+            slice,
+        }
+    }
+}
+
+/// What one manifest records of the columns some predicates read, in the
+/// files of one partition: which of those files may hold something a
+/// predicate is true for, and which hold nothing else.
 struct BoundsSelection<'s> {
     /// How the files of the manifest record the compared columns.
     columns: &'s [ComparedColumn],
@@ -362,6 +439,47 @@ impl BoundsSelection<'_> {
                     set.literals().iter(),
                 ),
             _ => BooleanBuffer::new_set(self.file_count),
+        }
+    }
+
+    /// A bit for each file: whether `predicate` is true of its every row,
+    /// what [`pruning::must_match_predicate`] answers of the file's manifest
+    /// entry.
+    fn must_match_predicate(&self, predicate: &BoundPredicate) -> BooleanBuffer {
+        match predicate {
+            BoundPredicate::AlwaysTrue => BooleanBuffer::new_set(self.file_count),
+            BoundPredicate::And(children) => {
+                let [left, right] = children.inputs();
+                &self.must_match_predicate(left) & &self.must_match_predicate(right)
+            }
+            BoundPredicate::Or(children) => {
+                let [left, right] = children.inputs();
+                &self.must_match_predicate(left) | &self.must_match_predicate(right)
+            }
+            BoundPredicate::Unary(test) => {
+                let field_id = test.term().field().id;
+                match test.op() {
+                    PredicateOperator::IsNull => !&self.may_hold_value(field_id),
+                    PredicateOperator::NotNull => !&self.may_hold_null(field_id),
+                    _ => BooleanBuffer::new_unset(self.file_count),
+                }
+            }
+            // The field satisfies a comparison in every row when it is NULL
+            // in none, and no value may satisfy the opposite comparison.
+            BoundPredicate::Binary(comparison) => {
+                let field = comparison.term().field();
+                let may_satisfy_opposite = self.may_match_comparison(
+                    field.id,
+                    comparison.op().negate(),
+                    std::iter::once(comparison.literal()),
+                );
+                if field.required {
+                    !&may_satisfy_opposite
+                } else {
+                    !&(&self.may_hold_null(field.id) | &may_satisfy_opposite)
+                }
+            }
+            _ => BooleanBuffer::new_unset(self.file_count),
         }
     }
 

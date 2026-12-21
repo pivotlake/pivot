@@ -7,8 +7,8 @@ use super::*;
 use crate::files::manifest_parts::GroupedManifest;
 use crate::files::pruning::ComparedColumn;
 use crate::metadata::layout::TableLocation;
-use crate::table::FileSelector;
 use crate::table::manifest_reader::PartitionSlice;
+use crate::table::{FileSelector, WholeFileSelector};
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int32Array,
     Int64Array, Scalar, StringViewArray, TimestampMicrosecondArray,
@@ -429,10 +429,61 @@ impl ListedManifests {
     /// manifest and then by name, each manifest cut into the parts a scan
     /// selects its files through.
     fn select_through_parts(&self, selector: &FileSelector) -> iceberg::Result<Vec<String>> {
-        // The files of each partition in each manifest, by the manifest's
-        // place among the table's, with what the manifest records of the
-        // columns the filters compare.
-        type PartitionSlices = (Arc<Partition>, Vec<(usize, PartitionSlice)>);
+        let compared_field_ids: Vec<i32> = selector.compared_field_ids().collect();
+        let mut tuple_values = Vec::new();
+        let mut selected = Vec::new();
+        for (partition, slices) in self.build_slices(&compared_field_ids).values() {
+            if !selector.may_partition_match(partition, &mut tuple_values)? {
+                continue;
+            }
+            let mut selected_of_partition = Vec::new();
+            for (manifest_position, slice) in slices {
+                let is_selected = selector.select_files(slice);
+                for position in is_selected.set_indices() {
+                    selected_of_partition.push((*manifest_position, slice.files.path(position)));
+                }
+            }
+            selected_of_partition.sort_unstable();
+            selected.extend(
+                selected_of_partition
+                    .into_iter()
+                    .map(|(_, path)| name_file(path)),
+            );
+        }
+        Ok(selected)
+    }
+
+    /// The names of the files `selector` takes whole, in the order of
+    /// [`select_through_parts`](Self::select_through_parts).
+    fn select_whole_files(&self, selector: &WholeFileSelector) -> Vec<String> {
+        let compared_field_ids: Vec<i32> = selector.compared_field_ids().collect();
+        let mut partition_values = Vec::new();
+        let mut selected = Vec::new();
+        for (_, slices) in self.build_slices(&compared_field_ids).values() {
+            let mut selected_of_partition = Vec::new();
+            for (manifest_position, slice) in slices {
+                let is_selected = selector.select_files(slice, &mut partition_values);
+                for position in is_selected.unwrap().set_indices() {
+                    selected_of_partition.push((*manifest_position, slice.files.path(position)));
+                }
+            }
+            selected_of_partition.sort_unstable();
+            selected.extend(
+                selected_of_partition
+                    .into_iter()
+                    .map(|(_, path)| name_file(path)),
+            );
+        }
+        selected
+    }
+
+    /// The files of each partition in each manifest, by the manifest's
+    /// place among the table's, with what the manifest records of the
+    /// fields `compared_field_ids`.
+    fn build_slices(
+        &self,
+        compared_field_ids: &[i32],
+    ) -> BTreeMap<Arc<Partition>, PartitionSlices> {
         let mut partitions: BTreeMap<Arc<Partition>, PartitionSlices> = BTreeMap::new();
         for (manifest_position, (file, manifest)) in self.manifests.iter().enumerate() {
             let manifest = Manifest::new(manifest.metadata().clone(), entries_of(manifest));
@@ -441,8 +492,9 @@ impl ListedManifests {
                 let files = partition
                     .build_files(file, &self.table_metadata, &self.location)
                     .unwrap();
-                let mut compared: Vec<i32> = selector
-                    .compared_field_ids()
+                let mut compared: Vec<i32> = compared_field_ids
+                    .iter()
+                    .copied()
                     .filter(|field_id| files.find_stats_field(*field_id).is_some())
                     .collect();
                 compared.sort_unstable();
@@ -464,30 +516,13 @@ impl ListedManifests {
                     .push((manifest_position, slice));
             }
         }
-
-        let mut tuple_values = Vec::new();
-        let mut selected = Vec::new();
-        for (partition, slices) in partitions.values() {
-            if !selector.may_partition_match(partition, &mut tuple_values)? {
-                continue;
-            }
-            let mut selected_of_partition = Vec::new();
-            for (manifest_position, slice) in slices {
-                let is_selected = selector.select_files(slice);
-                for position in is_selected.set_indices() {
-                    selected_of_partition.push((*manifest_position, slice.files.path(position)));
-                }
-            }
-            selected_of_partition.sort_unstable();
-            selected.extend(
-                selected_of_partition
-                    .into_iter()
-                    .map(|(_, path)| name_file(path)),
-            );
-        }
-        Ok(selected)
+        partitions
     }
 }
+
+/// A partition and its files in each manifest that holds some, by the
+/// manifest's place among the table's.
+type PartitionSlices = (Arc<Partition>, Vec<(usize, PartitionSlice)>);
 
 /// The entries of `manifest`, each its own.
 fn entries_of(manifest: &Manifest) -> Vec<ManifestEntry> {
@@ -521,18 +556,17 @@ fn select_files(
     listed.select_both_ways(&selector, &row_filters)
 }
 
-/// The names of the files of `manifests` that may hold a row `filter` is
-/// false or NULL of, in the order of [`select_files`].
-fn select_not_matching(
+/// The names of the files of `manifests` whose every row `condition` is true
+/// of, in the order of [`select_files`].
+fn select_whole_files(
     current: &SchemaRef,
     manifests: &[Manifest],
-    filter: &Expression,
+    condition: &Expression,
 ) -> Vec<String> {
     let listed = ListedManifests::new(current, manifests);
-    let filters = std::slice::from_ref(filter);
-    let selector = FileSelector::new_not_matching(&listed.table_metadata, filters).unwrap();
-    let not_matching = pruning::bind_not_matching(listed.table_metadata.current_schema(), filters);
-    listed.select_both_ways(&selector, &[not_matching]).unwrap()
+    let conditions = std::slice::from_ref(condition);
+    let selector = WholeFileSelector::new(&listed.table_metadata, conditions);
+    listed.select_whole_files(&selector)
 }
 
 /// The names of the files of `manifests` that `filters` keep.
@@ -604,11 +638,11 @@ fn a_file_with_bounds_for_a_column_its_manifests_schema_lacks_is_kept() {
 
     let equal = selected(&current, &manifests, &long_predicate(CompareType::Equal, 5));
     let not_null = selected(&current, &manifests, &[is_null(true)]);
-    let not_matching_null = select_not_matching(&current, &manifests, &is_null(false));
+    let whole_null = select_whole_files(&current, &manifests, &is_null(false));
 
     assert_eq!(equal, ["bounded"]);
     assert_eq!(not_null, ["bounded"]);
-    assert_eq!(not_matching_null, ["bounded"]);
+    assert!(whole_null.is_empty());
 }
 
 #[test]
@@ -918,7 +952,7 @@ fn list_evaluated_conditions() -> Vec<EvaluatedCondition> {
 }
 
 #[test]
-fn a_file_is_kept_for_a_condition_or_its_absence_exactly_when_a_held_value_calls_for_it() {
+fn a_file_is_kept_for_a_condition_a_held_value_meets_and_whole_when_every_one_does() {
     let schema = schema(1, "id", PrimitiveType::Long);
     let all_null = file("ids")
         .record_count(2)
@@ -944,16 +978,12 @@ fn a_file_is_kept_for_a_condition_or_its_absence_exactly_when_a_held_value_calls
         let manifests = [manifest(&schema, unpartitioned(&schema), vec![ids])];
         for (condition, evaluate) in list_evaluated_conditions() {
             let kept = selected(&schema, &manifests, std::slice::from_ref(&condition));
-            let kept_as_not_matching = select_not_matching(&schema, &manifests, &condition);
+            let whole = select_whole_files(&schema, &manifests, &condition);
 
             let mut outcomes = values.iter().map(|value| evaluate(*value) == Some(true));
             let case = format!("{condition} over {values:?}");
             assert_eq!(!kept.is_empty(), outcomes.clone().any(|met| met), "{case}");
-            assert_eq!(
-                !kept_as_not_matching.is_empty(),
-                outcomes.any(|met| !met),
-                "{case}"
-            );
+            assert_eq!(!whole.is_empty(), outcomes.all(|met| met), "{case}");
         }
     }
 }
@@ -966,22 +996,18 @@ fn a_file_that_records_nothing_of_a_column_may_hold_any_value_of_it() {
 
     for (condition, evaluate) in list_evaluated_conditions() {
         let kept = selected(&schema, &manifests, std::slice::from_ref(&condition));
-        let kept_as_not_matching = select_not_matching(&schema, &manifests, &condition);
+        let whole = select_whole_files(&schema, &manifests, &condition);
 
         let values = (10..=15).map(Some).chain([None]);
         let mut outcomes = values.map(|value| evaluate(value) == Some(true));
         let is_ever_met = outcomes.clone().any(|met| met);
         assert_eq!(!kept.is_empty(), is_ever_met, "{condition}");
-        assert_eq!(
-            !kept_as_not_matching.is_empty(),
-            outcomes.any(|met| !met),
-            "{condition}"
-        );
+        assert_eq!(!whole.is_empty(), outcomes.all(|met| met), "{condition}");
     }
 }
 
 #[test]
-fn a_condition_without_an_iceberg_form_may_be_unmet_in_every_file() {
+fn a_condition_without_an_iceberg_form_takes_no_file_whole() {
     let (schema, manifests) = ten_twenty_thirty();
     let ten_equals_id = Expression::Compare(Compare {
         left: Box::new(long_constant(Some(10))),
@@ -993,12 +1019,8 @@ fn a_condition_without_an_iceberg_form_may_be_unmet_in_every_file() {
     let equals_text = predicate(CompareType::Equal, of_another_type).remove(0);
 
     for condition in [ten_equals_id, equals_text] {
-        let kept_as_not_matching = select_not_matching(&schema, &manifests, &condition);
-        assert_eq!(
-            kept_as_not_matching,
-            ["ten", "thirty", "twenty"],
-            "{condition}"
-        );
+        let whole = select_whole_files(&schema, &manifests, &condition);
+        assert!(whole.is_empty(), "{condition}");
     }
 }
 
@@ -1017,13 +1039,30 @@ fn a_column_added_after_a_file_was_written_is_null_in_all_of_it() {
 
     let null = selected(&current, &manifests, &[is_null(false)]);
     let not_null = selected(&current, &manifests, &[is_null(true)]);
-    let not_matching_null = select_not_matching(&current, &manifests, &is_null(false));
-    let not_matching_five = select_not_matching(&current, &manifests, &equals(5));
+    let whole_null = select_whole_files(&current, &manifests, &is_null(false));
+    let whole_five = select_whole_files(&current, &manifests, &equals(5));
 
     assert_eq!(null, ["older"]);
     assert!(not_null.is_empty());
-    assert!(not_matching_null.is_empty());
-    assert_eq!(not_matching_five, ["older"]);
+    assert_eq!(whole_null, ["older"]);
+    assert!(whole_five.is_empty());
+}
+
+#[test]
+fn a_column_that_takes_no_null_meets_a_comparison_in_a_file_that_counts_none() {
+    let required = NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long));
+    let schema = Schema::builder().with_fields(vec![Arc::new(required)]);
+    let schema = Arc::new(schema.build().unwrap());
+    let five = file("five")
+        .lower_bounds(HashMap::from([(1, Datum::long(5))]))
+        .upper_bounds(HashMap::from([(1, Datum::long(5))]))
+        .build()
+        .unwrap();
+    let manifests = [manifest(&schema, unpartitioned(&schema), vec![five])];
+
+    let whole = select_whole_files(&schema, &manifests, &equals(5));
+
+    assert_eq!(whole, ["five"]);
 }
 
 #[test]
@@ -1039,10 +1078,10 @@ fn a_comparison_of_a_float_column_is_met_by_every_row_of_no_file() {
 
     for condition in [above_one, not_below_one] {
         // A NaN leaves no trace in the bounds.
-        let kept_as_not_matching = select_not_matching(&schema, &manifests, &condition);
+        let whole = select_whole_files(&schema, &manifests, &condition);
         let kept = selected(&schema, &manifests, std::slice::from_ref(&condition));
 
-        assert_eq!(kept_as_not_matching, ["two"], "{condition}");
+        assert!(whole.is_empty(), "{condition}");
         assert_eq!(kept, ["two"], "{condition}");
     }
 }
@@ -1092,8 +1131,8 @@ fn the_period_of_the_epoch_may_hold_the_times_before_it() {
                 assert_eq!(kept, ["epoch"], "{transform} {compare_type:?}");
             }
             let from_epoch = before_epoch(CompareType::GreaterEqual, zone, 0).remove(0);
-            let kept_as_not_matching = select_not_matching(&schema, &manifests, &from_epoch);
-            assert_eq!(kept_as_not_matching, ["epoch"], "{transform}");
+            let whole = select_whole_files(&schema, &manifests, &from_epoch);
+            assert_eq!(whole, ["next"], "{transform}");
         }
     }
 }
@@ -1117,10 +1156,10 @@ fn a_constant_at_the_end_of_its_type_leaves_a_partition_undecided() {
     ] {
         let filter = long_predicate(compare_type, value);
         let kept = selected(&schema, &manifests, &filter);
-        let kept_as_not_matching = select_not_matching(&schema, &manifests, &filter[0]);
+        let whole = select_whole_files(&schema, &manifests, &filter[0]);
 
         assert_eq!(kept, ["tens"], "{}", filter[0]);
-        assert_eq!(kept_as_not_matching, ["tens"], "{}", filter[0]);
+        assert!(whole.is_empty(), "{}", filter[0]);
     }
 }
 
@@ -1142,11 +1181,9 @@ fn a_truncated_string_is_before_a_constant_as_long_as_the_string_is() {
     };
 
     let before_b = selected(&schema, &manifests, &before("b"));
-    let not_matching_before_b = select_not_matching(&schema, &manifests, &before("b")[0]);
     let before_bb = selected(&schema, &manifests, &before("bb"));
 
     assert_eq!(before_b, ["a"]);
-    assert_eq!(not_matching_before_b, ["b", "c"]);
     assert_eq!(before_bb, ["a", "b"]);
 }
 

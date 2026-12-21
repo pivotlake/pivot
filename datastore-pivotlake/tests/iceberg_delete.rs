@@ -119,6 +119,8 @@ fn a_filter_on_whole_days_deletes_the_rows_it_selects() {
             "ts BETWEEN '2026-01-01' AND '2026-01-01 23:59:59.999999'",
             "ts < '2026-01-01' OR ts >= '2026-01-03'",
             "NOT (ts >= '2026-01-01' AND ts < '2026-01-02')",
+            "NOT (ts::DATE = '2026-01-01' OR id = 2)",
+            "NOT (ts::DATE >= '2026-01-01' AND ts::DATE < '2026-01-02')",
             "ts::DATE = '2026-01-02'",
             "ts::DATE <> '2026-01-02'",
             "ts::DATE <= '2026-01-01'",
@@ -350,6 +352,16 @@ fn a_filter_on_partition_columns_deletes_values_longer_than_the_bounds_keep() {
             "region = 'a region with a very long name: west'",
             "region = 'a region with a very long name: west' AND code = 10",
         ],
+    );
+}
+
+#[test]
+fn a_condition_the_partition_decides_and_one_the_bounds_decide_delete_a_file_together() {
+    check_deletes_what_select_returns(
+        "(id BIGINT, region VARCHAR) PARTITIONED BY (region)",
+        "(1, 'a region with a very long name: east'),
+         (2, 'a region with a very long name: west')",
+        &["region = 'a region with a very long name: west' AND id = 2"],
     );
 }
 

@@ -19,6 +19,8 @@ arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
 # Casting a column to the Arrow type its partition transform takes.
 arrow-cast = { workspace = true }
+# The day a year or a month of a partition value starts on.
+chrono = { version = "0.4", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Storage calls that block run on the caller's blocking pool.

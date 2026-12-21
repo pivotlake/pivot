@@ -1,18 +1,20 @@
 //! Which manifests and data files may hold a row a filter is true of, and
-//! which may hold one it is not true of: the filters as Iceberg predicates,
-//! checked against what the snapshot's metadata says about each one.
+//! which hold no other row: the filters as Iceberg predicates, checked
+//! against what the snapshot's metadata says about each one.
 //!
 //! A scan skips the files without a row its filters are true of, and a
-//! deletion takes whole those without one its conditions are not true of
-//! ([`delete`](crate::delete)). Everything unknown answers that a file may:
-//! an expression with no Iceberg form, a column without bounds, a bound that
-//! does not compare with the constant.
+//! deletion takes whole those its conditions are true of every row of
+//! ([`delete`](crate::delete)). Everything unknown answers that a file may
+//! hold such a row, and that it may hold another: an expression with no
+//! Iceberg form, a column without bounds, a bound that does not compare with
+//! the constant.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray, Datum as _, Scalar};
+use chrono::NaiveDate;
 use iceberg::expr::{
     BinaryExpression, Bind, BoundPredicate, Predicate, PredicateOperator, Reference,
 };
@@ -36,61 +38,74 @@ pub(crate) fn bind_filters(schema: &SchemaRef, filters: &[Expression]) -> Vec<Bo
     filters
         .iter()
         .filter_map(|filter| {
-            build_predicate(schema, filter, Outcome::TRUE)
+            build_predicate(schema, filter, false, Approximation::Inclusive)
                 .bind(schema.clone(), true)
                 .ok()
         })
         .collect()
 }
 
-/// What a row of `schema` satisfies when one of `filters` is false or NULL of
-/// it: no row when there are none. A filter without an Iceberg form the schema
-/// accepts may be so of any row.
-pub(crate) fn bind_not_matching(schema: &SchemaRef, filters: &[Expression]) -> BoundPredicate {
-    let not_true = filters
+/// What makes each of `conditions` true of a row of `schema`, one predicate
+/// per condition: the condition is true of every row its predicate is true
+/// of. A condition without an Iceberg form the schema accepts has a predicate
+/// true of no row.
+pub(crate) fn bind_conditions_strictly(
+    schema: &SchemaRef,
+    conditions: &[Expression],
+) -> Vec<BoundPredicate> {
+    conditions
         .iter()
-        .map(|filter| build_predicate(schema, filter, Outcome::NOT_TRUE));
-    combine(not_true.collect(), Predicate::AlwaysFalse, Predicate::or)
-        .bind(schema.clone(), true)
-        .unwrap_or(BoundPredicate::AlwaysTrue)
+        .map(|condition| {
+            build_predicate(schema, condition, false, Approximation::Strict)
+                .bind(schema.clone(), true)
+                .unwrap_or(BoundPredicate::AlwaysFalse)
+        })
+        .collect()
 }
 
-/// What an expression is to evaluate to: `value`, or also NULL.
-#[derive(Clone, Copy, PartialEq)]
-struct Outcome {
-    value: bool,
-    or_null: bool,
+/// What a predicate may get wrong where part of its expression has no
+/// Iceberg form. An expression matches the rows it is true of, not those it
+/// is NULL of.
+#[derive(Clone, Copy)]
+enum Approximation {
+    /// Matches every row the expression matches, and possibly more:
+    /// a file it rejects holds no matching row, so the file can be skipped.
+    Inclusive,
+    /// Matches only rows the expression matches, and possibly fewer:
+    /// a file it accepts in full holds only matching rows, so the file can
+    /// be dropped whole.
+    Strict,
 }
 
-impl Outcome {
-    const TRUE: Self = Self {
-        value: true,
-        or_null: false,
-    };
-    const NOT_TRUE: Self = Self {
-        value: false,
-        or_null: true,
-    };
-
-    /// What `x` is to be for `NOT x` to be this.
-    fn negate(self) -> Self {
-        Self {
-            value: !self.value,
-            ..self
+impl Approximation {
+    /// What stands for a part of an expression that has no Iceberg form,
+    /// and for its negation.
+    fn build_unreadable(self) -> Predicate {
+        match self {
+            Self::Inclusive => Predicate::AlwaysTrue,
+            Self::Strict => Predicate::AlwaysFalse,
         }
     }
 }
 
-/// `expression` evaluating to `outcome`, as an Iceberg predicate: true
-/// wherever it may.
-fn build_predicate(schema: &Schema, expression: &Expression, outcome: Outcome) -> Predicate {
-    let compare = |input: &Expression, operator, constant: &Expression| {
-        compare_with_constant(schema, input, operator, constant, outcome)
+/// `expression` as an Iceberg predicate, `NOT expression` when `negated`:
+/// true of the rows it is true of, give or take what `approximation` allows.
+fn build_predicate(
+    schema: &Schema,
+    expression: &Expression,
+    negated: bool,
+    approximation: Approximation,
+) -> Predicate {
+    // NOT of a comparison is the opposite comparison: both are NULL of a
+    // NULL.
+    let compare = |input: &Expression, operator: PredicateOperator, constant: &Expression| {
+        let operator = if negated { operator.negate() } else { operator };
+        compare_with_constant(schema, input, operator, constant, approximation)
     };
-    // AND is true when every side is and false when one is, and OR the other
-    // way around.
+    // NOT of an AND is the OR of the NOT of every side, and the other way
+    // around.
     let join = |op: ConjunctionOp, sides: Vec<Predicate>| {
-        if matches!(op, ConjunctionOp::And) == outcome.value {
+        if matches!(op, ConjunctionOp::And) != negated {
             combine(sides, Predicate::AlwaysTrue, Predicate::and)
         } else {
             combine(sides, Predicate::AlwaysFalse, Predicate::or)
@@ -98,9 +113,10 @@ fn build_predicate(schema: &Schema, expression: &Expression, outcome: Outcome) -
     };
     match expression {
         Expression::Constant(constant) => match constant.get().0.as_boolean_opt() {
-            Some(value) if value.is_null(0) => always(outcome.or_null),
-            Some(value) => always(value.value(0) == outcome.value),
-            None => Predicate::AlwaysTrue,
+            // NULL is not true, and neither is NOT NULL.
+            Some(value) if value.is_null(0) => Predicate::AlwaysFalse,
+            Some(value) => always(value.value(0) != negated),
+            None => approximation.build_unreadable(),
         },
         Expression::Compare(comparison) => compare(
             &comparison.left,
@@ -122,28 +138,35 @@ fn build_predicate(schema: &Schema, expression: &Expression, outcome: Outcome) -
         }
         Expression::Conjunction(conjunction) => {
             let children = conjunction.children.iter();
-            let sides = children.map(|child| build_predicate(schema, child, outcome));
+            let sides =
+                children.map(|child| build_predicate(schema, child, negated, approximation));
             join(conjunction.op, sides.collect())
         }
-        Expression::Not(not) => build_predicate(schema, &not.input, outcome.negate()),
+        Expression::Not(not) => build_predicate(schema, &not.input, !negated, approximation),
         // Either true or false, never NULL.
         Expression::IsNull(is_null) => match find_compared_column(&is_null.input) {
-            Some(column) => test_for_null(schema, column, is_null.negated != outcome.value),
-            None => Predicate::AlwaysTrue,
+            Some(column) => {
+                test_for_null(schema, column, is_null.negated == negated, approximation)
+            }
+            None => approximation.build_unreadable(),
         },
-        // A boolean column on its own is a condition.
-        Expression::Ref(_) => compare(
+        // A boolean column on its own is a condition, and its NOT is true
+        // where the column is false.
+        Expression::Ref(_) => compare_with_constant(
+            schema,
             expression,
             PredicateOperator::Eq,
-            &Expression::Constant(Scalar::new(Arc::new(BooleanArray::from(vec![true])))),
+            &Expression::Constant(Scalar::new(Arc::new(BooleanArray::from(vec![!negated])))),
+            approximation,
         ),
-        // A row is in the list when it equals one of its values.
+        // A row is in the list when it equals one of its values, and not in
+        // it when it differs from every one.
         Expression::InList(list) if list.values.len() <= MAX_IN_LIST_VALUES => {
             let values = list.values.iter();
             let sides = values.map(|value| compare(&list.input, PredicateOperator::Eq, value));
             join(ConjunctionOp::Or, sides.collect())
         }
-        _ => Predicate::AlwaysTrue,
+        _ => approximation.build_unreadable(),
     }
 }
 
@@ -156,11 +179,16 @@ fn always(is_true: bool) -> Predicate {
 }
 
 /// `column IS NULL`, or `column IS NOT NULL` when not `is_null`.
-fn test_for_null(schema: &Schema, column: &Ref, is_null: bool) -> Predicate {
+fn test_for_null(
+    schema: &Schema,
+    column: &Ref,
+    is_null: bool,
+    approximation: Approximation,
+) -> Predicate {
     let field = &schema.as_struct().fields()[column.column_idx];
     // Metadata counts the NULLs of primitive columns only.
     if !field.field_type.is_primitive() {
-        return Predicate::AlwaysTrue;
+        return approximation.build_unreadable();
     }
     let column = Reference::new(&field.name);
     if is_null {
@@ -192,48 +220,44 @@ fn combine(
     predicates.pop().unwrap_or(of_none)
 }
 
-/// `input <operator> constant` evaluating to `outcome`, when `input` reads a
-/// column of the table and `constant` is one. DuckDB normally puts the column
-/// on the left; a constant on the left is not one.
+/// `input <operator> constant`, when `input` reads a column of the table and
+/// `constant` is one. DuckDB normally puts the column on the left; a constant
+/// on the left is not one.
 fn compare_with_constant(
     schema: &Schema,
     input: &Expression,
     operator: PredicateOperator,
     constant: &Expression,
-    outcome: Outcome,
+    approximation: Approximation,
 ) -> Predicate {
     let Expression::Constant(constant) = constant else {
-        return Predicate::AlwaysTrue;
+        return approximation.build_unreadable();
     };
-    // A comparison with NULL is NULL.
+    // A comparison with NULL is NULL, which is not true.
     if constant.get().0.is_null(0) {
-        return always(outcome.or_null);
+        return Predicate::AlwaysFalse;
     }
     let Some(column) = find_compared_column(input) else {
-        return Predicate::AlwaysTrue;
+        return approximation.build_unreadable();
     };
-    // Metadata leaves NaNs out of a column's bounds, so what a comparison is
-    // not true of cannot be told from them.
+    // Metadata leaves NaNs out of a column's bounds, so the bounds do not
+    // tell that a comparison is true of every value.
     let is_float = matches!(column.return_type, Type::Float32 | Type::Float64);
-    if is_float && outcome != Outcome::TRUE {
-        return Predicate::AlwaysTrue;
+    if is_float && matches!(approximation, Approximation::Strict) {
+        return approximation.build_unreadable();
     }
     // The constant is read as its own type, not the column's: the planner
     // widens a constant beyond the column's range rather than refuse it, and
     // the evaluator compares the bounds across that widening.
     let Some(constant) = constant_to_datum(constant.get().0) else {
-        return Predicate::AlwaysTrue;
+        return approximation.build_unreadable();
     };
-    let operator = if outcome.value {
-        operator
-    } else {
-        operator.negate()
-    };
-    let compared = compare_column(schema, input, operator, constant);
-    if outcome.or_null {
-        compared.or(test_for_null(schema, column, true))
-    } else {
-        compared
+    let compared = compare_column(schema, input, operator, constant, approximation);
+    match approximation {
+        Approximation::Inclusive => compared,
+        // Binding settles a comparison with a constant beyond the column's
+        // type for every row, and the comparison is true of no NULL.
+        Approximation::Strict => compared.and(test_for_null(schema, column, false, approximation)),
     }
 }
 
@@ -263,6 +287,7 @@ fn compare_column(
     input: &Expression,
     operator: PredicateOperator,
     constant: Datum,
+    approximation: Approximation,
 ) -> Predicate {
     let source = match input {
         Expression::Ref(column) => {
@@ -274,7 +299,7 @@ fn compare_column(
             ));
         }
         Expression::Cast(cast) => cast.source(),
-        _ => return Predicate::AlwaysTrue,
+        _ => return approximation.build_unreadable(),
     };
     let is_date = matches!(source.result_type(), Ok(Type::Date));
     let (value, move_to_source): (i64, fn(i64) -> Option<Datum>) =
@@ -297,11 +322,11 @@ fn compare_column(
             }),
             // Both sides count the same: in UTC a TIMESTAMP holds the instant
             // the TIMESTAMPTZ it is cast to does.
-            _ => return compare_column(schema, source, operator, constant),
+            _ => return compare_column(schema, source, operator, constant, approximation),
         };
     let compare_source = |operator, value: Option<i64>| match value.and_then(move_to_source) {
-        Some(constant) => compare_column(schema, source, operator, constant),
-        None => Predicate::AlwaysTrue,
+        Some(constant) => compare_column(schema, source, operator, constant, approximation),
+        None => approximation.build_unreadable(),
     };
     let is_before = |value| compare_source(PredicateOperator::LessThan, value);
     let is_from = |value| compare_source(PredicateOperator::GreaterThanOrEq, value);
@@ -313,7 +338,7 @@ fn compare_column(
         PredicateOperator::GreaterThan => is_from(next_value),
         PredicateOperator::Eq => is_from(value).and(is_before(next_value)),
         PredicateOperator::NotEq => is_before(value).or(is_from(next_value)),
-        _ => Predicate::AlwaysTrue,
+        _ => approximation.build_unreadable(),
     }
 }
 
@@ -827,6 +852,50 @@ pub(crate) fn may_match_predicate<Range: ValueRange>(
     }
 }
 
+/// Whether `predicate` is true of every row of an object. `ranges` is what
+/// the object's metadata knows about the fields the predicate reads, of one
+/// field maybe more than once; a field without a range is unknown, and so is
+/// whether the predicate is true of it.
+pub(crate) fn must_match_predicate<Range: ValueRange>(
+    predicate: &BoundPredicate,
+    ranges: &[Range],
+) -> bool {
+    let find_ranges = |field_id: i32| {
+        ranges
+            .iter()
+            .filter(move |range| range.field_id() == field_id)
+    };
+    match predicate {
+        BoundPredicate::AlwaysTrue => true,
+        BoundPredicate::And(children) => {
+            let [left, right] = children.inputs();
+            must_match_predicate(left, ranges) && must_match_predicate(right, ranges)
+        }
+        BoundPredicate::Or(children) => {
+            let [left, right] = children.inputs();
+            must_match_predicate(left, ranges) || must_match_predicate(right, ranges)
+        }
+        BoundPredicate::Unary(test) => {
+            find_ranges(test.term().field().id).any(|range| match test.op() {
+                PredicateOperator::IsNull => !range.may_hold_value(),
+                PredicateOperator::NotNull => !range.may_hold_null(),
+                _ => false,
+            })
+        }
+        // A field satisfies a comparison in every row when it is NULL in
+        // none, and no value may satisfy the opposite comparison.
+        BoundPredicate::Binary(comparison) => {
+            let field = comparison.term().field();
+            let opposite = comparison.op().negate();
+            find_ranges(field.id).any(|range| {
+                (field.required || !range.may_hold_null())
+                    && !range.may_match_comparison(opposite, comparison.literal())
+            })
+        }
+        _ => false,
+    }
+}
+
 /// A field of a partition spec whose values can prune.
 struct PartitionValueField {
     /// Where a tuple of the spec holds the field's value.
@@ -928,5 +997,124 @@ impl PartitionPruner {
             }
         }
         Ok(may_match_predicate(&self.filter, values))
+    }
+}
+
+/// The range of each column of `schema` the fields of `partition_spec`
+/// derive from, in a file whose partition tuple is `partition`, one per
+/// field, into `ranges`: a value that is no NULL comes of none, and tells
+/// the bounds of the values an identity or a period of time comes of.
+pub(crate) fn read_source_ranges(
+    schema: &Schema,
+    partition_spec: &PartitionSpec,
+    partition: &Struct,
+    ranges: &mut Vec<FieldRange>,
+) -> Result<()> {
+    ranges.clear();
+    for (position, field) in partition_spec.fields().iter().enumerate() {
+        if matches!(field.transform, Transform::Void | Transform::Unknown) {
+            continue;
+        }
+        let source = schema.field_by_id(field.source_id);
+        let Some(source_type) = source.and_then(|source| source.field_type.as_primitive_type())
+        else {
+            continue;
+        };
+        let Some(value) = partition.fields().get(position) else {
+            return Err(iceberg::Error::new(
+                ErrorKind::DataInvalid,
+                "file partition does not match its spec",
+            ));
+        };
+        let (lower, upper) = match value {
+            Some(Literal::Primitive(value)) => {
+                find_source_bounds(field.transform, value, source_type)
+            }
+            Some(_) => continue,
+            None => (None, None),
+        };
+        ranges.push(FieldRange {
+            field_id: field.source_id,
+            may_hold_nan: lower.as_ref().is_some_and(Datum::is_nan),
+            lower,
+            upper,
+            contains_null: value.is_none(),
+            all_null: value.is_none(),
+        });
+    }
+    Ok(())
+}
+
+/// The least and the greatest value a column of `source_type` may have where
+/// the partition field that derives from it by `transform` has `value`;
+/// `None` for a bound the value does not tell.
+fn find_source_bounds(
+    transform: Transform,
+    value: &PrimitiveLiteral,
+    source_type: &PrimitiveType,
+) -> (Option<Datum>, Option<Datum>) {
+    if transform == Transform::Identity {
+        let value = literal_to_datum(value, source_type);
+        return (value.clone(), value);
+    }
+    let PrimitiveLiteral::Int(period) = value else {
+        return (None, None);
+    };
+    let period = i64::from(*period);
+    // Some writers put a time before 1970 in the period after its own. The
+    // day of a date is the date, which none does.
+    let is_exact = matches!(
+        (transform, source_type),
+        (Transform::Day, PrimitiveType::Date)
+    );
+    let first_period = if period <= 0 && !is_exact {
+        period - 1
+    } else {
+        period
+    };
+    let read_bound = |bound: Option<i64>| match source_type {
+        PrimitiveType::Date => i32::try_from(bound?).ok().map(Datum::date),
+        PrimitiveType::Timestamp => bound.map(Datum::timestamp_micros),
+        PrimitiveType::Timestamptz => bound.map(Datum::timestamptz_micros),
+        _ => None,
+    };
+    let lower = find_period_start(transform, first_period, source_type);
+    let upper = find_period_start(transform, period + 1, source_type)
+        .and_then(|next_start| next_start.checked_sub(1));
+    (read_bound(lower), read_bound(upper))
+}
+
+/// Where the period `period` of a `transform` of time starts, counted as a
+/// column of `source_type` counts: in days for a date and in microseconds
+/// for a timestamp. `None` for any other transform or type, and for a start
+/// the count does not reach.
+fn find_period_start(
+    transform: Transform,
+    period: i64,
+    source_type: &PrimitiveType,
+) -> Option<i64> {
+    let is_timestamp = matches!(
+        source_type,
+        PrimitiveType::Timestamp | PrimitiveType::Timestamptz
+    );
+    // The day a month starts on, by the months from January 1970 to it.
+    let find_first_day = |month: i64| {
+        let year = i32::try_from(1970 + month.div_euclid(12)).ok()?;
+        let month_of_year = u32::try_from(month.rem_euclid(12) + 1).ok()?;
+        let first_day = NaiveDate::from_ymd_opt(year, month_of_year, 1)?;
+        let epoch = NaiveDate::default();
+        Some(first_day.signed_duration_since(epoch).num_days())
+    };
+    let day = match transform {
+        Transform::Year => find_first_day(period.checked_mul(12)?)?,
+        Transform::Month => find_first_day(period)?,
+        Transform::Day => period,
+        Transform::Hour if is_timestamp => return period.checked_mul(MICROS_PER_DAY / 24),
+        _ => return None,
+    };
+    match source_type {
+        PrimitiveType::Date => Some(day),
+        _ if is_timestamp => day.checked_mul(MICROS_PER_DAY),
+        _ => None,
     }
 }

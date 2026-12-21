@@ -13,14 +13,13 @@
 
 use std::sync::Arc;
 
-use arrow_buffer::BooleanBuffer;
 use iceberg::spec::{DataFile, FormatVersion};
 use iceberg::transaction::ApplyTransactionAction;
 use planner::expression::{Expression, Ref};
 
 use crate::commit::RemovedEntry;
 use crate::table::manifest_reader::ManifestReader;
-use crate::table::{FileSelector, ListedFile, Table};
+use crate::table::{FileSelector, ListedFile, Table, WholeFileSelector};
 use crate::{Error, Result};
 
 /// What a deletion from a version came to.
@@ -101,11 +100,10 @@ impl Table {
         };
         let matching =
             FileSelector::new(self.metadata(), conditions).map_err(invalid_partition_metadata)?;
-        let not_matching = FileSelector::new_not_matching(self.metadata(), conditions)
-            .map_err(invalid_partition_metadata)?;
+        let matching_whole = WholeFileSelector::new(self.metadata(), conditions);
         let read_fields = matching
             .compared_field_ids()
-            .chain(not_matching.compared_field_ids());
+            .chain(matching_whole.compared_field_ids());
         let mut reader = ManifestReader::new(self, read_fields.collect());
         let slices = self.load_matching_slices(&matching, &mut reader)?;
 
@@ -114,21 +112,14 @@ impl Table {
             row_count: 0,
         };
         let mut split_files = Vec::new();
-        let mut tuple_values = Vec::new();
+        let mut partition_values = Vec::new();
         for slice in slices.iter().flatten() {
             let may_match = matching.select_files(slice);
-            // The partition's values may say the conditions are true of its
-            // every row where the bounds of its files do not.
-            let may_hold_rows_to_keep = if not_matching
-                .may_partition_match(&slice.partition, &mut tuple_values)
-                .map_err(invalid_partition_metadata)?
-            {
-                not_matching.select_files(slice)
-            } else {
-                BooleanBuffer::new_unset(may_match.len())
-            };
-            let whole = &may_match & &!&may_hold_rows_to_keep;
-            let split = &may_match & &may_hold_rows_to_keep;
+            let must_match = matching_whole
+                .select_files(slice, &mut partition_values)
+                .map_err(invalid_partition_metadata)?;
+            let whole = &may_match & &must_match;
+            let split = &may_match & &!&must_match;
             split_files.extend(
                 split
                     .set_indices()
