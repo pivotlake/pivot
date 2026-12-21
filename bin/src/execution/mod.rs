@@ -86,8 +86,12 @@ impl Executor {
             Ok(execution) if matches!(execution.output, StatementOutput::CopyFromStdin(_)) => {
                 Ok(execution)
             }
-            Ok(execution) => {
-                transaction.commit().await?;
+            Ok(mut execution) => {
+                let deleted_rows = transaction.commit().await?;
+                // Which rows a DELETE removes is settled by its commit.
+                if let StatementOutput::Command(Command::Delete { rows }) = &mut execution.output {
+                    *rows = deleted_rows;
+                }
                 Ok(execution)
             }
             Err(error) => {
@@ -286,6 +290,9 @@ impl Executor {
                 StatementOutput::Command(Command::Insert {
                     rows: affected_rows(outputs)?,
                 })
+            }
+            (StatementKind::Delete, StatementResults::Batches(_)) => {
+                StatementOutput::Command(Command::Delete { rows: 0 })
             }
             (StatementKind::CreateTable, StatementResults::Batches(_)) => {
                 StatementOutput::Command(Command::CreateTable)

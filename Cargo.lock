@@ -2938,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-starting-manifest-list#67a78501bc2fc92f57e1ff7fcdf642d676fbf1ad"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-files#df82e4a26c29b8afcae01874a8cbca214d3e42cd"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2997,7 +2997,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-starting-manifest-list#67a78501bc2fc92f57e1ff7fcdf642d676fbf1ad"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-files#df82e4a26c29b8afcae01874a8cbca214d3e42cd"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3017,7 +3017,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-starting-manifest-list#67a78501bc2fc92f57e1ff7fcdf642d676fbf1ad"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-files#df82e4a26c29b8afcae01874a8cbca214d3e42cd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3027,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.11.0"
-source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-starting-manifest-list#67a78501bc2fc92f57e1ff7fcdf642d676fbf1ad"
+source = "git+https://github.com/pivotlake/iceberg-rust?branch=pivot%2F0.11.x-delete-files#df82e4a26c29b8afcae01874a8cbca214d3e42cd"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3056,6 +3056,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "catalog",
+ "chrono",
  "dispatch",
  "futures",
  "hashbrown 0.17.1",

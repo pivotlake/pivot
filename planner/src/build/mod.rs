@@ -31,7 +31,7 @@ use crate::expression::{
     Cast, Compare, CompareType, Error as ExpressionError, Expression, Function, Ref, VariantGet,
 };
 use crate::operator::{
-    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan,
+    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan, Delete,
     Distinct, DropTable, DummyScan, Error as OperatorError, Explain, Filter, Input, Insert, Join,
     JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable, TableFunctionScan,
     TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
@@ -48,7 +48,7 @@ use context::BuildCtx;
 /// Build the whole Pivot plan tree from DuckDB's root operator handle.
 pub(crate) fn build_plan(root: LogicalOp<'_>) -> Result<PlanNode, plan::Error> {
     let mut ctx = BuildCtx::default();
-    let plan = build_node(root, &mut ctx)?;
+    let plan = build_statement(root, &mut ctx)?;
     reject_struct_outputs(&plan)?;
     Ok(render_variant_outputs(plan)?)
 }
@@ -114,6 +114,26 @@ fn render_variant_outputs(plan: PlanNode) -> Result<PlanNode, crate::compile::Er
     })
 }
 
+/// Build a whole statement: the root of the plan, or what an EXPLAIN explains.
+/// A DELETE is built only here, as no query may contain one.
+fn build_statement(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, OperatorError> {
+    match op.operator()? {
+        DuckOperator::Delete => Ok(PlanNode {
+            name: op.name()?,
+            inputs: Vec::new(),
+            operator: Operator::Delete(Delete::from_source(op.child(0)?)?),
+        }),
+        DuckOperator::Explain(explain) => Ok(PlanNode {
+            name: op.name()?,
+            inputs: vec![build_statement(op.child(0)?, ctx)?],
+            operator: Operator::Explain(Explain {
+                analyze: explain.is_analyze()?,
+            }),
+        }),
+        _ => build_node(op, ctx),
+    }
+}
+
 fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, OperatorError> {
     let kind = op.operator()?;
 
@@ -131,6 +151,16 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
     // scans in the body declare as their own.
     if let DuckOperator::MaterializedCte(cte) = kind {
         return build_cte(op, cte.cte_index()?, ctx);
+    }
+
+    // A DELETE that is a whole statement is built by `build_statement`. A
+    // RETURNING clause is planned as a projection over the DELETE.
+    if matches!(kind, DuckOperator::Delete) {
+        return Err(OperatorError::Unsupported(
+            "DELETE is supported only as a statement of its own, without RETURNING and not \
+             inside a WITH query"
+                .to_string(),
+        ));
     }
 
     // A delim join walks its children in order too: the subquery side's delim
@@ -246,9 +276,6 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::CreateUser(c) => Operator::CreateUser(CreateUser::from_handle(c)?),
         // No view to construct from: this carries no kind-specific payload.
         DuckOperator::DummyScan => Operator::DummyScan(DummyScan),
-        DuckOperator::Explain(explain) => Operator::Explain(Explain {
-            analyze: explain.is_analyze()?,
-        }),
         DuckOperator::ComparisonJoin(join) => {
             return build_join(op, join, inputs, ctx);
         }
@@ -264,6 +291,15 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
                 return Ok(inputs.pop().expect("one input was just counted"));
             }
             Operator::UnionAll(UnionAll::from_inputs(&inputs)?)
+        }
+        // DuckDB parses an EXPLAIN only as a whole statement, which
+        // `build_statement` builds.
+        DuckOperator::Explain(_) => {
+            unreachable!("an EXPLAIN is always a whole statement")
+        }
+        // A DELETE is refused above, before its children.
+        DuckOperator::Delete => {
+            unreachable!("a DELETE inside a query is refused before its children")
         }
         // A delim join is walked above, before its children.
         DuckOperator::DelimJoin(_) => {

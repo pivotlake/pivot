@@ -83,6 +83,14 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
         &self,
         input: RecordBatchOperatorSpec,
     ) -> CatalogResult<RecordBatchOperatorSpec>;
+
+    /// The dataflow staging the removal of the rows `conditions` are all
+    /// true of (see [`BoundTable::compile_delete`]).
+    fn compile_delete(
+        &self,
+        conditions: &[Expression],
+        dispatcher: &DataFlowDispatcher,
+    ) -> CatalogResult<RecordBatchOperatorSpec>;
 }
 
 /// One reference to a table in a query: the version of the table the
@@ -260,6 +268,14 @@ impl BoundTable for ParquetTableBinding {
         _dispatcher: &DataFlowDispatcher,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         self.table.compile_insert(input)
+    }
+
+    fn compile_delete(
+        &self,
+        conditions: &[Expression],
+        dispatcher: &DataFlowDispatcher,
+    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        self.table.compile_delete(conditions, dispatcher)
     }
 
     fn columns(&self) -> Vec<Column> {

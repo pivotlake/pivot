@@ -111,7 +111,7 @@ mod selection;
 pub(crate) use live_files::ListedFile;
 pub use manifest_files::ManifestPartitionFiles;
 pub(crate) use manifest_reader::ManifestReader;
-pub(crate) use selection::FileSelector;
+pub(crate) use selection::{FileSelector, WholeFileSelector};
 
 /// How many manifests are read, and held parsed, at a time.
 pub(crate) const MANIFESTS_PER_READ: usize = 16;
@@ -695,6 +695,15 @@ impl Table {
 
     pub fn columns(&self) -> &[Column] {
         self.columns.columns()
+    }
+
+    /// The field id this version's schema gives each of its columns, in
+    /// column order.
+    pub fn field_ids(&self) -> Vec<i32> {
+        // The columns are the schema's top-level fields, in order.
+        let schema = self.metadata().current_schema();
+        let fields = schema.as_struct().fields();
+        fields.iter().map(|field| field.id).collect()
     }
 
     /// The key columns the default partition spec cuts an INSERT's files

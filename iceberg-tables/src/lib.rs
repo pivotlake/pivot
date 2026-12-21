@@ -23,7 +23,9 @@
 //!   skip (`ManifestList`), the deletion vectors of the files it
 //!   reads, and their footers, parsed once and held in that same cache
 //!   ([`table`]);
-//! - building the next version on top of one ([`commit`]);
+//! - building the next version on top of one ([`commit`]), and the one a
+//!   DELETE leaves, without the files whose every row the statement's
+//!   conditions are true of ([`delete`]);
 //! - which snapshots and previous metadata files have expired
 //!   ([`maintenance::retention`]), and what an expiry leaves to delete,
 //!   found from the snapshots it dropped and the oldest one it kept
@@ -38,6 +40,7 @@
 //! commits run on the caller's Tokio runtime.
 
 pub mod commit;
+pub mod delete;
 mod describe;
 mod error;
 pub mod files;

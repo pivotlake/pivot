@@ -314,7 +314,7 @@ fn concurrent_iceberg_creates_can_adopt_files_with_one_blocking_thread() {
 
     let (first, second) = results.expect("table creation stalled");
     let error = match (first, second) {
-        (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
         results => panic!("expected one winner, got {results:?}"),
     };
     assert!(error.to_string().contains("already exists"), "{error}");

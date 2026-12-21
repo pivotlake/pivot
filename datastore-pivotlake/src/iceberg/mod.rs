@@ -36,6 +36,7 @@ use std::time::Duration;
 use catalog::datastore::DatastoreTableMetadata;
 use dispatch::DataFlowDispatcher;
 use iceberg_tables::commit::{COMMIT_RETRIES, ExpiryOutcome, TableCreation};
+use iceberg_tables::delete::DeleteOutcome as IcebergDeleteOutcome;
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::maintenance::expired_objects::ExpiredSnapshots;
 use iceberg_tables::table_metadata_cache::{TableCacheSlot, TableMetadataCache};
@@ -53,8 +54,9 @@ use crate::file_entry::FileEntry;
 use crate::iceberg::directory_metadata_store::{DirectoryMetadataStore, metadata_location_version};
 use crate::table::{TableFile, TableStorage};
 use crate::table_format::{
-    CommitOutcome, CompactionFile, ManifestId, PartitionFiles, PartitionHandle, PartitionLayout,
-    RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition, downcast_partition,
+    CommitOutcome, CompactionFile, DeleteOutcome, ManifestId, PartitionFiles, PartitionHandle,
+    PartitionLayout, RemovedFile, SnapshotExpiry, Table, TableFactory, TablePartition,
+    downcast_partition,
 };
 
 pub(crate) use iceberg_tables::{Error, Result};
@@ -458,18 +460,7 @@ impl Table for IcebergTable {
     /// The field id the table's schema gives each declared column, in column
     /// order: what the files it writes stamp on their columns.
     fn field_ids(&self) -> Option<Vec<i32>> {
-        let schema = self.table.metadata().current_schema();
-        Some(
-            self.table
-                .columns()
-                .iter()
-                .map(|column| {
-                    schema
-                        .field_id_by_name(&column.name)
-                        .expect("every declared column is a field of the table's schema")
-                })
-                .collect(),
-        )
+        Some(self.table.field_ids())
     }
 
     /// The row groups the table metadata cache holds for each file, shared
@@ -538,6 +529,29 @@ impl Table for IcebergTable {
             Err(error) => return Err(error.into()),
         };
         Ok(CommitOutcome::Committed(Arc::new(Self::new(next))))
+    }
+
+    async fn delete_rows(
+        &self,
+        conditions: &Arc<[Expression]>,
+        planned_field_ids: Option<&[i32]>,
+    ) -> crate::Result<DeleteOutcome> {
+        let planned_field_ids =
+            planned_field_ids.expect("every version of an Iceberg table has field ids");
+        let outcome = self.table.delete_rows(conditions, planned_field_ids);
+        Ok(match outcome.await? {
+            IcebergDeleteOutcome::NothingToDelete => DeleteOutcome::NothingToDelete,
+            IcebergDeleteOutcome::Committed {
+                table,
+                deleted_rows,
+            } => DeleteOutcome::Committed {
+                table: table
+                    .map(|table| Arc::new(Self { table }) as Arc<dyn Table>)
+                    .map_err(crate::Error::from),
+                deleted_rows,
+            },
+            IcebergDeleteOutcome::OutOfDate => DeleteOutcome::OutOfDate,
+        })
     }
 
     /// The table's own retention property, or the default.

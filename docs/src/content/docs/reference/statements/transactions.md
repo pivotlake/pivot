@@ -2,7 +2,7 @@
 title: "Transaction behavior"
 description: How Pivot handles BEGIN, COMMIT, and ROLLBACK.
 sidebar:
-  order: 12
+  order: 13
 ---
 
 Each statement runs in its own transaction. `BEGIN`, `COMMIT`, and `ROLLBACK`
@@ -31,8 +31,8 @@ Iceberg snapshot or Delta Lake version. All writers in the group share the
 outcome. For example, if one insert has a partition value the table format
 cannot store, the whole group fails and none of its rows become visible.
 
-Maintenance takes its own turn in the queue. Appends that arrive after a
-maintenance request wait for it to finish. If the table's partition layout
+Maintenance and `DELETE` take their own turn in the queue. Appends that arrive
+after one of them wait for it to finish. If the table's partition layout
 changes before an append commits, retry that statement with the new layout.
 
 Grouping is automatic and local to one server. It does not combine writes
@@ -49,4 +49,5 @@ was opened, committed as a group, or rolled back.
 
 - [INSERT](/docs/reference/statements/insert/)
 - [COPY](/docs/reference/statements/copy/)
+- [DELETE](/docs/reference/statements/delete/)
 - [SQL reference](/docs/reference/)

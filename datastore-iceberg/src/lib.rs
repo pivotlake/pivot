@@ -370,8 +370,8 @@ struct DifferentTable;
 
 impl TableEntry {
     /// The entry of `table`, the version a commit of this process just
-    /// produced: read through its store, with the size of its manifest
-    /// list as the load of that version read it.
+    /// produced or built on: read through its store, with the size of its
+    /// manifest list as the load of that version read it.
     fn of_version(table: &Table) -> Self {
         Self {
             metadata_file: table.metadata_file().as_ref().clone(),
@@ -482,7 +482,8 @@ impl IcebergDatastore {
     }
 
     /// Replace the table `name`'s entry with `entry`, the version a commit
-    /// just produced, so the next query sees it before the next refresh.
+    /// just produced or loaded to build on, so the next query sees it before
+    /// the next refresh. An entry no older than `entry` stays.
     pub(crate) fn publish_entry(&self, name: &SchemaQualifiedTableName, entry: TableEntry) {
         let mut index = self.index.write().unwrap();
         let held = index.table_entry(name).and_then(|held| held.as_ref().ok());
@@ -894,7 +895,7 @@ impl DatastoreTransaction for IcebergTransaction {
     }
 
     /// Apply staged changes in order. A read-only transaction finishes inline.
-    async fn commit(&self) -> CatalogResult<()> {
+    async fn commit(&self) -> CatalogResult<u64> {
         self.staged.commit().await
     }
 
