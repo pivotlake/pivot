@@ -21,6 +21,17 @@
 //!   closer to being the last, and losing the last turns the next read into IO.
 //!
 //! A family with a single member has neither; it is just a cache with a weight.
+//!
+//! ## Between families
+//!
+//! A family moves one hand in a round of eviction. Were every family to take
+//! every round, the one hand of a family of one would take all the steps the
+//! two hands of a family of two share, and a slot of the one would age twice
+//! as fast as a slot of the two. So a family of fewer members than the
+//! largest sits rounds out: of as many rounds as the largest family has
+//! members, it takes as many as it has members itself (see
+//! [`FamilySpec::takes_sweep_round`]), and the hands of every cache go round
+//! a region at one average speed.
 
 use crate::memory::cache::id::CacheId;
 
@@ -55,6 +66,15 @@ impl FamilySpec {
             .sum();
         assert_eq!(total, 100, "a family's target shares must sum to 100");
         Self { members }
+    }
+
+    /// Whether the family moves a hand in round `round` of a region's
+    /// eviction, the largest family having `largest_family_members` members.
+    /// The largest takes every round, and a family of fewer members as many
+    /// of every `largest_family_members` rounds as it has members.
+    pub fn takes_sweep_round(&self, round: usize, largest_family_members: usize) -> bool {
+        self.members.len() == largest_family_members
+            || round % largest_family_members < self.members.len()
     }
 
     pub fn members(&self) -> impl Iterator<Item = CacheId> + '_ {
@@ -222,6 +242,41 @@ mod tests {
         let chosen = family.choose_member_to_evict(slots, everyone_can_give, 0);
 
         assert_eq!(chosen, Some(DECOMPRESSED));
+    }
+
+    #[test]
+    fn the_largest_family_takes_every_sweep_round() {
+        let family = pages();
+
+        let rounds_taken = (0..6).filter(|&round| family.takes_sweep_round(round, 2));
+
+        assert_eq!(rounds_taken.count(), 6);
+    }
+
+    #[test]
+    fn a_family_of_one_takes_one_sweep_round_in_as_many_as_the_largest_has_members() {
+        let family = FamilySpec::new([(DECODED, 100)]);
+
+        let beside_two: Vec<usize> = (0..6)
+            .filter(|&round| family.takes_sweep_round(round, 2))
+            .collect();
+        let beside_three: Vec<usize> = (0..6)
+            .filter(|&round| family.takes_sweep_round(round, 3))
+            .collect();
+
+        assert_eq!(beside_two, vec![0, 2, 4]);
+        assert_eq!(beside_three, vec![0, 3]);
+    }
+
+    #[test]
+    fn a_family_of_two_takes_two_sweep_rounds_in_three_beside_a_family_of_three() {
+        let family = pages();
+
+        let rounds_taken: Vec<usize> = (0..6)
+            .filter(|&round| family.takes_sweep_round(round, 3))
+            .collect();
+
+        assert_eq!(rounds_taken, vec![0, 1, 3, 4]);
     }
 
     #[test]

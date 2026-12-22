@@ -18,7 +18,9 @@ use bytes::Bytes;
 use dispatch::DefaultUnaryFactory;
 use dispatch::Sender;
 use dispatch::Unary;
-use dispatch::memory::{CacheKey, DecompressedPageMeta, memory_ctx};
+use dispatch::memory::{
+    BUFFER_SIZE, CacheKey, DecompressedPageMeta, Slab, SlabAllocator, memory_ctx,
+};
 use snap::raw::Decoder;
 use thiserror::Error;
 use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
@@ -55,6 +57,10 @@ pub type DecompressorFactory = DefaultUnaryFactory<Decompressor>;
 pub struct Decompressor {
     snappy_decoder: Decoder,
     zstd_decoder: DCtx<'static>,
+    /// Carves the working memory the pages of row groups that skip the
+    /// decompressed cache are decompressed into, one after the other.
+    /// `None` until the first such page.
+    uncached_page_allocator: Option<SlabAllocator>,
 }
 
 impl Default for Decompressor {
@@ -62,6 +68,7 @@ impl Default for Decompressor {
         Self {
             snappy_decoder: Decoder::new(),
             zstd_decoder: DCtx::create(),
+            uncached_page_allocator: None,
         }
     }
 }
@@ -92,6 +99,8 @@ impl Decompressor {
                 return Err(Error::DecompressedLength { written, expected });
             }
             std::mem::take(&mut page.data)
+        } else if !page.row_group.uses_decompressed_cache() {
+            self.decompress_into_working_memory(&page)?
         } else {
             // The decompressed bytes depend only on the compressed input, not on the
             // per-query filter mask, so a cache hit reuses them across queries; the
@@ -125,34 +134,12 @@ impl Decompressor {
                         .live_decompressed_pages
                         .clone();
                     let codec = page.codec;
-                    let snappy_decoder = &mut self.snappy_decoder;
-                    let zstd_decoder = &mut self.zstd_decoder;
                     let decompressed_page = cache.insert(key, |fill| {
                         let mut slabs = fill.get_bytes(uncompressed_size);
-                        let mut outputs: Vec<&mut [u8]> =
-                            slabs.iter_mut().map(|slab| slab.as_mut_slice()).collect();
-                        let written = match codec {
-                            CompressionCodec::SNAPPY => {
-                                snappy_decoder.decompress_scattered(&input, outputs)?
-                            }
-                            CompressionCodec::LZ4_RAW => {
-                                lz4_flex::block::decompress_scattered(&input, &mut outputs)?
-                            }
-                            CompressionCodec::ZSTD => {
-                                decompress_zstd_scattered(zstd_decoder, &input, &mut outputs)?
-                            }
-                            // UNCOMPRESSED took the zero-copy passthrough above.
-                            other => return Err(Error::UnsupportedCodec(other)),
-                        };
-                        // Verify the decoded byte count against the footer's
-                        // recorded size before publishing anything.
-                        if written != uncompressed_size {
-                            return Err(Error::DecompressedLength {
-                                written,
-                                expected: uncompressed_size,
-                            });
-                        }
-                        Ok(DecompressedPageMeta::new(header, live_pages))
+                        // The decoded byte count is verified against the
+                        // footer's recorded size before anything is published.
+                        self.decompress_body(codec, &input, &mut slabs, uncompressed_size)?;
+                        Ok::<_, Error>(DecompressedPageMeta::new(header, live_pages))
                     })?;
                     decompressed_page.data
                 }
@@ -180,6 +167,66 @@ impl Decompressor {
             idx: page.page_idx,
             first_row: page.first_row,
         })
+    }
+
+    /// The bytes of `page` decompressed into working memory, which they
+    /// hold until the page is decoded: for a page of a row group that skips
+    /// the decompressed cache, where nothing looks for it and nothing of it
+    /// is kept. The pages a worker decompresses this way lie one after the
+    /// other in the buffers they are carved from.
+    fn decompress_into_working_memory(&mut self, page: &CompressedPage) -> Result<Vec<Bytes>> {
+        let uncompressed_size = page.header.uncompressed_page_size as usize;
+        let allocator = self
+            .uncached_page_allocator
+            .get_or_insert_with(|| SlabAllocator::new(false));
+        // An empty page takes no slab, as the decoders reject zero input and
+        // output buffers.
+        let mut slabs = Vec::with_capacity(1);
+        let mut remaining = uncompressed_size;
+        while remaining > 0 {
+            let slab = allocator.get_slab_of_size(remaining.min(BUFFER_SIZE), false);
+            remaining -= slab.size();
+            slabs.push(slab);
+        }
+        if !slabs.is_empty() {
+            let input: Vec<&[u8]> = page.data.iter().map(|b: &Bytes| b.as_ref()).collect();
+            self.decompress_body(page.codec, &input, &mut slabs, uncompressed_size)?;
+        }
+        let frozen = slabs.into_iter().map(Slab::freeze);
+        Ok(frozen.map(Bytes::from_owner).collect())
+    }
+
+    /// Decompress `input`, the body of a page compressed with `codec`, into
+    /// `slabs`. An error unless it decompresses to `uncompressed_size`
+    /// bytes: what the page's header records, and what `slabs` hold between
+    /// them.
+    fn decompress_body(
+        &mut self,
+        codec: CompressionCodec,
+        input: &[&[u8]],
+        slabs: &mut [Slab],
+        uncompressed_size: usize,
+    ) -> Result<()> {
+        let mut outputs: Vec<&mut [u8]> =
+            slabs.iter_mut().map(|slab| slab.as_mut_slice()).collect();
+        let written = match codec {
+            CompressionCodec::SNAPPY => self.snappy_decoder.decompress_scattered(input, outputs)?,
+            CompressionCodec::LZ4_RAW => {
+                lz4_flex::block::decompress_scattered(input, &mut outputs)?
+            }
+            CompressionCodec::ZSTD => {
+                decompress_zstd_scattered(&mut self.zstd_decoder, input, &mut outputs)?
+            }
+            // An uncompressed page is passed through as it was read.
+            other => return Err(Error::UnsupportedCodec(other)),
+        };
+        if written != uncompressed_size {
+            return Err(Error::DecompressedLength {
+                written,
+                expected: uncompressed_size,
+            });
+        }
+        Ok(())
     }
 }
 
