@@ -19,6 +19,7 @@
 //! per query) next to the hot column-chunk reads, which stay on the ring.
 
 use dispatch::io::{OpenFile, RemoteFile, RequestAuth, open_direct_read};
+use dispatch::memory::ObjectLocation;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -170,26 +171,19 @@ impl DataFileLocation {
         })
     }
 
-    /// What tells the object here from every other. A remote URL's query is
-    /// left out, as it may differ between two reads of one object (a
-    /// signature, a media parameter): a [`RemoteFile`] leaves it out of what
-    /// identifies the object to the caches too.
-    pub fn identify(&self) -> LocationIdentity<'_> {
+    /// What tells the object here from every other, with nothing of it
+    /// opened. A remote URL's query is left out, as it may differ between
+    /// two reads of one object (a signature, a media parameter): a
+    /// [`RemoteFile`] leaves it out of what identifies the object to the
+    /// caches too.
+    pub fn identify(&self) -> ObjectLocation {
         match self {
-            Self::Local(path) => LocationIdentity::Local(path),
-            Self::Remote { url, .. } => LocationIdentity::Remote(&url[..url::Position::AfterPath]),
+            Self::Local(path) => ObjectLocation::Local(path.clone()),
+            Self::Remote { url, .. } => {
+                ObjectLocation::Remote(url[..url::Position::AfterPath].to_string())
+            }
         }
     }
-}
-
-/// What tells the object at a [`DataFileLocation`] from every other, with
-/// nothing of it opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LocationIdentity<'a> {
-    /// The path of a local file.
-    Local(&'a Path),
-    /// A remote URL to the end of its path.
-    Remote(&'a str),
 }
 
 impl Debug for DataFileLocation {

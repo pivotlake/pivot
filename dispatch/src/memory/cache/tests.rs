@@ -106,13 +106,31 @@ fn insert_page_counting(
         .unwrap()
 }
 
+/// Build a `len`-byte page filled with `pattern` straight into `cache`, in
+/// place of the page `key` has.
+fn replace_page(
+    cache: &Cache<DecompressedPage>,
+    key: CacheKey,
+    len: usize,
+    pattern: u8,
+) -> DecompressedPage {
+    cache
+        .replace(key, |fill| {
+            for mut slab in fill.get_bytes(len) {
+                slab.as_mut_slice().fill(pattern);
+            }
+            Ok::<_, Infallible>(DecompressedPageMeta::new(header(pattern), counter()))
+        })
+        .unwrap()
+}
+
 /// Keep `word_count` words of deleted rows under `key`, with nothing they
 /// were gathered from.
 fn insert_deleted_rows(key: CacheKey, word_count: usize) -> DeletedRows {
     let kept = deleted_rows().insert(key, |fill| {
         fill.get_bytes(word_count * size_of::<u64>());
         Ok::<_, Infallible>(DeletedRowsMeta {
-            sources: Arc::new([]),
+            covered_objects: Arc::default(),
         })
     });
     kept.unwrap()
@@ -277,6 +295,84 @@ fn a_lost_dup_race_returns_readable_bytes_and_keeps_the_incumbent() {
 
     assert!(all_bytes_are(&dup, 0xBB));
     assert!(all_bytes_are(&decompressed().get(&key(0)).unwrap(), 0xAA));
+}
+
+#[test]
+fn a_replacing_insert_supersedes_the_entry_its_key_had() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), 50, 0xAA);
+
+    let built = replace_page(decompressed(), key(0), 50, 0xBB);
+
+    assert!(all_bytes_are(&built, 0xBB));
+    assert!(all_bytes_are(&decompressed().get(&key(0)).unwrap(), 0xBB));
+}
+
+#[test]
+fn a_replacing_insert_caches_an_entry_for_a_key_that_had_none() {
+    init_test_free_pool(4);
+
+    replace_page(decompressed(), key(0), 50, 0xBB);
+
+    assert!(all_bytes_are(&decompressed().get(&key(0)).unwrap(), 0xBB));
+}
+
+#[test]
+fn a_reader_of_a_superseded_entry_still_reads_it() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), 50, 0xAA);
+    let held = decompressed().get(&key(0)).unwrap();
+    let slot = cursor_slot(decompressed());
+
+    replace_page(decompressed(), key(0), 50, 0xBB);
+    release_cursor(decompressed());
+    let reclaimed = decompressed().reclaim(slot);
+
+    assert!(reclaimed.is_none(), "the reader pins the slot");
+    assert!(all_bytes_are(&held, 0xAA));
+}
+
+#[test]
+fn evicting_the_slot_of_a_superseded_entry_leaves_the_one_that_replaced_it() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), BUFFER_SIZE, 0xAA);
+    let superseded_slot = cursor_slot(decompressed());
+    replace_page(decompressed(), key(0), 50, 0xBB); // in the next slot
+    release_cursor(decompressed());
+
+    let reclaimed = decompressed().reclaim(superseded_slot).unwrap();
+
+    assert!(reclaimed.dropped.is_empty());
+    assert!(all_bytes_are(&decompressed().get(&key(0)).unwrap(), 0xBB));
+}
+
+#[test]
+fn evicting_a_slot_of_the_entry_that_replaced_another_drops_it() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), BUFFER_SIZE, 0xAA);
+    replace_page(decompressed(), key(0), 50, 0xBB); // in the next slot
+    let slot = cursor_slot(decompressed());
+    release_cursor(decompressed());
+
+    let reclaimed = decompressed().reclaim(slot).unwrap();
+
+    assert_eq!(reclaimed.dropped.len(), 1);
+    assert!(decompressed().get(&key(0)).is_none());
+    assert!(decompressed().is_empty());
+}
+
+#[test]
+fn evicting_the_slot_an_entry_shares_with_the_one_it_superseded_drops_one_entry() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), 50, 0xAA);
+    replace_page(decompressed(), key(0), 50, 0xBB);
+    let slot = cursor_slot(decompressed());
+    release_cursor(decompressed());
+
+    let reclaimed = decompressed().reclaim(slot).unwrap();
+
+    assert_eq!(reclaimed.dropped.len(), 1);
+    assert!(decompressed().is_empty());
 }
 
 #[test]
@@ -565,7 +661,7 @@ fn evict_takes_a_page_while_a_reader_holds_the_deleted_rows() {
     drop(memory_ctx().evict());
 
     assert_eq!(clock().count_owned(decompressed().id()), 0);
-    assert_eq!(held.words.len(), 1);
+    assert_eq!(held.bitmap.len(), 1);
     assert!(deleted_rows().get(&key(7)).is_some());
 }
 

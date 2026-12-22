@@ -22,15 +22,19 @@
 //! [`FilesAwaitingDeletes::release`]).
 //!
 //! That worker first keeps the positions in the cache of deleted rows (see
-//! [`cache`]). A fetcher that claims a file whose positions are kept there
-//! takes them from it and queues the file's row groups at once: it reads no
-//! object, and none of these stages hears of the file.
+//! [`cache`]), one bitmap per data file with the objects it was gathered
+//! from. A fetcher that claims a file whose every object the bitmap kept
+//! there covers takes it and queues the file's row groups at once: it reads
+//! no object, and none of these stages hears of the file. Where the bitmap
+//! covers only some of the file's objects, the fetcher reads the others,
+//! and the positions gathered from them are added to a copy of it.
 //!
 //! So an object is kept as the bytes the fetcher read, in the compressed
 //! cache, and as the positions gathered from it. The pages of a Parquet file
 //! of positions are decompressed into working memory and gone once decoded:
 //! none is looked for in the decompressed cache and none is kept there. A
-//! scan that does not find a file's positions kept decompresses them again.
+//! scan that does not find the positions of an object kept decompresses
+//! them again.
 //!
 //! # Where the stages stand in a scan
 //!
@@ -45,7 +49,7 @@
 mod cache;
 mod parquet_files;
 
-pub(crate) use cache::DeletedRowsKey;
+pub(crate) use cache::{DeletedRowsKey, KeptDeletedRows};
 pub(crate) use parquet_files::{
     DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
 };
@@ -54,10 +58,9 @@ use crate::reading::fetching::{
     FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
 };
 use crate::types::deletes::{
-    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, UnreadDeletes,
-    UnreadableDeletesError,
+    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes, UnreadableDeletesError,
 };
-use crate::types::deletion_bitmap::DeletionBitmapBuilder;
+use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
@@ -85,15 +88,23 @@ impl PositionsObject {
         }
     }
 
-    /// Where the bytes a scan reads of the object are: a blob's slice of
-    /// its file, and a Parquet file whole.
-    pub(crate) fn locate(&self) -> FileSlice {
+    /// The object's file and the bytes of it a scan reads: a blob's slice
+    /// of its file, and a Parquet file whole.
+    pub(crate) fn find_bytes(&self) -> (&DataFile, FileRange) {
         match self {
-            Self::Blob(blob) => blob.slice.clone(),
-            Self::ParquetFile(file) => FileSlice {
-                file: file.file.clone(),
-                range: FileRange::new(0, file.file.file.size as usize),
-            },
+            Self::Blob(blob) => (&blob.slice.file, blob.slice.range),
+            Self::ParquetFile(file) => {
+                (&file.file, FileRange::new(0, file.file.file.size as usize))
+            }
+        }
+    }
+
+    /// Where the bytes a scan reads of the object are.
+    pub(crate) fn locate(&self) -> FileSlice {
+        let (file, range) = self.find_bytes();
+        FileSlice {
+            file: file.clone(),
+            range,
         }
     }
 }
@@ -106,22 +117,16 @@ pub(crate) struct OpenedPositionsObject {
 }
 
 impl OpenedPositionsObject {
-    /// Open every object the positions `deletes` leaves unread are stored
-    /// in. Nothing of a remote object is asked of its store.
-    pub(crate) fn open_all(deletes: &FileDeletes) -> Result<Vec<Self>, DeleteError> {
-        let unread = deletes
-            .unread()
-            .expect("the objects opened are those of positions still to be read");
+    /// Open each of `objects`. Nothing of a remote object is asked of its
+    /// store.
+    pub(crate) fn open_all(objects: Vec<PositionsObject>) -> Result<Vec<Self>, DeleteError> {
         let open = |object: PositionsObject| {
-            let file = object.locate().file;
+            let (file, _) = object.find_bytes();
             let open_file = file.source.clone().open_read(file.file.size);
-            let open_file = open_file.map_err(|error| fail_to_read(&file, error))?;
+            let open_file = open_file.map_err(|error| fail_to_read(file, error))?;
             Ok(Self { object, open_file })
         };
-        PositionsObject::list(unread)
-            .into_iter()
-            .map(open)
-            .collect()
+        objects.into_iter().map(open).collect()
     }
 }
 
@@ -149,10 +154,14 @@ pub(crate) struct GatheredPositions {
     /// holds none yet.
     deleted: OnceLock<DeletionBitmapBuilder>,
     parts_left: AtomicUsize,
-    /// What the positions are kept under in the cache of deleted rows once
+    /// What the positions are kept by in the cache of deleted rows once
     /// they are all gathered; `None` for a file whose positions are not
     /// kept.
     key: Option<DeletedRowsKey>,
+    /// The rows of the file's objects that are not read, as the cache of
+    /// deleted rows kept them: the positions gathered start from these.
+    /// `None` for a file whose every object is read.
+    kept_rows: Option<DeletionBitmap>,
     /// The data file with what it counts against the read-ahead budget of
     /// the worker that claimed it; `None` once it is released.
     claimed: Mutex<Option<ClaimedFile>>,
@@ -165,18 +174,21 @@ struct ClaimedFile {
 
 impl GatheredPositions {
     /// The positions of `file`, to be gathered from `object_count` objects
-    /// and kept under `key`. The file counts `read_ahead_charge` against the
-    /// budget of the worker that claimed it until it is released.
+    /// on top of `kept_rows`, the rows of its other objects, and kept by
+    /// `key`. The file counts `read_ahead_charge` against the budget of the
+    /// worker that claimed it until it is released.
     pub(crate) fn new(
         file: FileAwaitingDeletes,
         read_ahead_charge: ReadAheadCharge,
         object_count: usize,
         key: Option<DeletedRowsKey>,
+        kept_rows: Option<DeletionBitmap>,
     ) -> Self {
         Self {
             deleted: OnceLock::new(),
             parts_left: AtomicUsize::new(object_count),
             key,
+            kept_rows,
             claimed: Mutex::new(Some(ClaimedFile {
                 file,
                 read_ahead_charge,
@@ -186,7 +198,8 @@ impl GatheredPositions {
 
     /// The positions gathered so far, for a part to add its own to. The
     /// first part to ask has them carved out of ring memory by `allocator`,
-    /// starting from the positions planning read.
+    /// starting from the positions planning read and the rows the cache of
+    /// deleted rows kept.
     fn start_or_continue(
         &self,
         allocator: &mut Option<SlabAllocator>,
@@ -206,6 +219,9 @@ impl GatheredPositions {
         if let Some(read) = deletes.read_positions() {
             deleted.add_bitmap(read)?;
         }
+        if let Some(kept_rows) = &self.kept_rows {
+            deleted.add_bitmap(kept_rows)?;
+        }
         // Another worker may have started them meanwhile: its are kept.
         Ok(self.deleted.get_or_init(|| deleted))
     }
@@ -217,10 +233,13 @@ impl GatheredPositions {
     }
 
     /// Count one part as gathered: an object decoded, or a row group of a
-    /// Parquet file decoded to its last row. The last one keeps the
-    /// positions in the cache of deleted rows and releases the data file to
-    /// `files`, unless they are not as many as the table's metadata counts. A part adds its positions before it counts as gathered, so
-    /// the count orders every part's positions before the release.
+    /// Parquet file decoded to its last row. The last one keeps the file's
+    /// deleted rows in the cache of deleted rows, in place of what it kept
+    /// of the file, and releases the data file to `files`, unless the rows
+    /// are not as many as the table's metadata counts: all of them, those
+    /// the cache kept with those gathered. A part adds its positions before
+    /// it counts as gathered, so the count orders every part's positions
+    /// before the release.
     fn finish_part(
         &self,
         files: &FilesAwaitingDeletes,

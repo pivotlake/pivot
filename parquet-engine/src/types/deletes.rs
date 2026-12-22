@@ -3,10 +3,10 @@
 //!
 //! Planning says where a file's deleted positions are stored
 //! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
-//! reaches the file, unless the cache of deleted rows keeps what a scan
-//! before it gathered of them, and holds them only while it reads the file's
-//! row groups. Positions planning did read arrive already read, and a scan
-//! takes them as they are.
+//! reaches the file, but for those whose rows the cache of deleted rows
+//! keeps as a scan before it gathered them, and holds them only while it
+//! reads the file's row groups. Positions planning did read arrive already
+//! read, and a scan takes them as they are.
 
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
@@ -42,7 +42,8 @@ pub struct UnreadableDeletesError {
     pub source: DeleteError,
 }
 
-/// The deleted positions a scan read of a data file are not as many as the
+/// The rows deleted from a data file, as a scan gathered them from what it
+/// read and what the cache of deleted rows kept, are not as many as the
 /// table's metadata counts in the objects they are stored in.
 #[derive(Debug, thiserror::Error)]
 #[error("the deleted rows in {objects} are {gathered}, and the table's metadata counts {counted}")]
@@ -91,16 +92,6 @@ impl UnreadDeletes {
                 for file in files {
                     visit(&file.file, FileRange::new(0, file.file.file.size as usize));
                 }
-            }
-        }
-    }
-
-    /// The bytes a scan reads for these positions.
-    pub(crate) fn count_bytes(&self) -> usize {
-        match self {
-            Self::Blob(blob) => blob.slice.range.len,
-            Self::ParquetFiles(files) => {
-                files.iter().map(|file| file.file.file.size as usize).sum()
             }
         }
     }
@@ -173,10 +164,10 @@ impl FileDeletes {
         self.deleted_row_count
     }
 
-    /// Refuse `deleted`, every position deleted from the file as a scan read
-    /// them, when they are not as many as the table's metadata counts: a
-    /// count of the file's rows is answered from that count with nothing
-    /// read.
+    /// Refuse `deleted`, every position deleted from the file as a scan
+    /// gathered them, when they are not as many as the table's metadata
+    /// counts: a count of the file's rows is answered from that count with
+    /// nothing read.
     pub(crate) fn check_gathered_row_count(
         &self,
         deleted: &DeletionBitmap,

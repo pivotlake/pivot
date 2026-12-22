@@ -290,6 +290,13 @@ fn count_decompressed_pages_kept(dispatcher: &DataFlowDispatcher, path: &Path) -
         .unwrap()
 }
 
+/// The values of the `v` column a scan of `table` on `dispatcher` returns,
+/// ascending.
+fn scan_sorted_values(dispatcher: &DataFlowDispatcher, table: &Arc<ParquetTable>) -> Vec<i64> {
+    let scan = table_input(dispatcher, table, Projection::all(1), false);
+    sorted_values(&scan.collect().unwrap())
+}
+
 /// The file `file` once more, for a second table to mark other deletes on.
 fn share_file(file: &FileRowGroups) -> FileRowGroups {
     FileRowGroups {
@@ -657,7 +664,7 @@ fn a_file_loses_the_rows_of_the_blob_that_replaced_the_one_its_deleted_rows_were
     let pool = spin_up_four_workers();
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13]]);
-    let earlier_blob = write_blob_of_positions(&dir, "earlier.bin", &[0]);
+    let earlier_blob = write_blob_of_positions(&dir, "earlier.bin", &[1]);
     let blob = write_blob_of_positions(&dir, "later.bin", &[0, 2]);
     let earlier_table = table_of(vec![(share_file(&data), deletes_in_a_blob(earlier_blob))]);
     let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
@@ -699,6 +706,228 @@ fn deleted_rows_are_kept_for_a_files_parquet_files_of_positions_in_whichever_ord
         .unwrap();
 
     assert_eq!(sorted_values(&batches), vec![11, 13]);
+    pool.exit();
+}
+
+/// Two versions of a table of one data file of the values 10 to 13, written
+/// under `dir`: the earlier one with the first row deleted in a Parquet file
+/// of positions named `deleted-first.parquet`, and the later one with the
+/// third row deleted too, in `deleted-second.parquet`.
+fn write_table_before_and_after_a_delete(dir: &TempDir) -> (Arc<ParquetTable>, Arc<ParquetTable>) {
+    let data = write_data_file(dir, "data.parquet", &[vec![10, 11, 12, 13]]);
+    let first =
+        write_parquet_file_of_positions(dir, "deleted-first.parquet", "data.parquet", &[&[0]]);
+    let second =
+        write_parquet_file_of_positions(dir, "deleted-second.parquet", "data.parquet", &[&[2]]);
+    let earlier_deletes = deletes_in_parquet_files(vec![first.clone()]);
+    let earlier_table = table_of(vec![(share_file(&data), earlier_deletes)]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![first, second]))]);
+    (earlier_table, table)
+}
+
+#[test]
+fn a_scan_reads_only_the_parquet_file_of_positions_added_since_a_files_deleted_rows_were_kept() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13]]);
+    let first =
+        write_parquet_file_of_positions(&dir, "deleted-first.parquet", "data.parquet", &[&[0]]);
+    let earlier_deletes = deletes_in_parquet_files(vec![first.clone()]);
+    let earlier_table = table_of(vec![(share_file(&data), earlier_deletes)]);
+    scan_sorted_values(pool.dispatcher(), &earlier_table);
+    leave_no_deleted_positions_to_read(&dir, pool.dispatcher());
+    let second = write_parquet_file_of_positions(&dir, "added.parquet", "data.parquet", &[&[2]]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![first, second]))]);
+
+    let values = scan_sorted_values(pool.dispatcher(), &table);
+
+    assert_eq!(values, vec![11, 13]);
+    pool.exit();
+}
+
+#[test]
+fn a_scan_reads_no_deleted_positions_of_a_file_once_a_scan_added_an_objects_rows_to_those_kept() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let (earlier_table, table) = write_table_before_and_after_a_delete(&dir);
+    scan_sorted_values(pool.dispatcher(), &earlier_table);
+    scan_sorted_values(pool.dispatcher(), &table);
+    leave_no_deleted_positions_to_read(&dir, pool.dispatcher());
+
+    let values = scan_sorted_values(pool.dispatcher(), &table);
+
+    assert_eq!(values, vec![11, 13]);
+    pool.exit();
+}
+
+#[test]
+fn a_file_gets_back_the_rows_of_a_parquet_file_of_positions_its_table_names_no_longer() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13]]);
+    let earlier = write_parquet_file_of_positions(&dir, "earlier.parquet", "data.parquet", &[&[1]]);
+    let later = write_parquet_file_of_positions(&dir, "later.parquet", "data.parquet", &[&[0, 2]]);
+    let earlier_deletes = deletes_in_parquet_files(vec![earlier]);
+    let earlier_table = table_of(vec![(share_file(&data), earlier_deletes)]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![later]))]);
+    scan_sorted_values(pool.dispatcher(), &earlier_table);
+
+    let values = scan_sorted_values(pool.dispatcher(), &table);
+
+    assert_eq!(values, vec![11, 13]);
+    pool.exit();
+}
+
+#[test]
+fn a_file_loses_the_rows_of_a_blob_in_other_bytes_of_the_object_its_deleted_rows_were_kept_of() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13]]);
+    let mut earlier_blob = write_blob_of_positions(&dir, "blobs.bin", &[1, 0, 2]);
+    let mut blob = earlier_blob.clone();
+    earlier_blob.slice.range = dispatch::io::FileRange::new(0, 8);
+    blob.slice.range = dispatch::io::FileRange::new(8, 16);
+    let earlier_table = table_of(vec![(share_file(&data), deletes_in_a_blob(earlier_blob))]);
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+    scan_sorted_values(pool.dispatcher(), &earlier_table);
+
+    let values = scan_sorted_values(pool.dispatcher(), &table);
+
+    assert_eq!(values, vec![11, 13]);
+    pool.exit();
+}
+
+#[test]
+fn scans_of_two_versions_of_a_table_in_turn_each_return_the_rows_their_version_leaves_live() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let (earlier_table, table) = write_table_before_and_after_a_delete(&dir);
+
+    let scans: Vec<[Vec<i64>; 2]> = (0..4)
+        .map(|_| {
+            let earlier = scan_sorted_values(pool.dispatcher(), &earlier_table);
+            [earlier, scan_sorted_values(pool.dispatcher(), &table)]
+        })
+        .collect();
+
+    assert_eq!(scans, vec![[vec![11, 12, 13], vec![11, 13]]; 4]);
+    pool.exit();
+}
+
+#[test]
+fn scans_at_once_that_add_an_objects_rows_to_those_kept_each_return_the_rows_left_live() {
+    let pool = spin_up_four_workers();
+    let dispatcher = pool.dispatcher();
+    let dir = TempDir::new().unwrap();
+    let (earlier_files, files) = (0..8)
+        .map(|file| {
+            let name = format!("data-{file}.parquet");
+            let data = write_data_file(
+                &dir,
+                &name,
+                &[vec![file * 10, file * 10 + 1, file * 10 + 2]],
+            );
+            let first = format!("first-{file}.parquet");
+            let first = write_parquet_file_of_positions(&dir, &first, &name, &[&[0]]);
+            let second = format!("second-{file}.parquet");
+            let second = write_parquet_file_of_positions(&dir, &second, &name, &[&[2]]);
+            let earlier_deletes = deletes_in_parquet_files(vec![first.clone()]);
+            let deletes = deletes_in_parquet_files(vec![first, second]);
+            ((share_file(&data), earlier_deletes), (data, deletes))
+        })
+        .unzip();
+    let (earlier_table, table) = (table_of(earlier_files), table_of(files));
+
+    let rounds: Vec<Vec<Vec<i64>>> = (0..40)
+        .map(|_| {
+            drop_kept_deleted_rows(dispatcher);
+            scan_sorted_values(dispatcher, &earlier_table);
+            std::thread::scope(|scope| {
+                let scans = [&table, &table, &earlier_table, &table];
+                let scans =
+                    scans.map(|table| scope.spawn(|| scan_sorted_values(dispatcher, table)));
+                scans.map(|scan| scan.join().unwrap()).to_vec()
+            })
+        })
+        .collect();
+
+    let live: Vec<i64> = (0..8).map(|file| file * 10 + 1).collect();
+    let earlier_live: Vec<i64> = (0..8)
+        .flat_map(|file| [file * 10 + 1, file * 10 + 2])
+        .collect();
+    let round = vec![live.clone(), live.clone(), earlier_live, live];
+    assert!(rounds.iter().all(|scans| *scans == round));
+    pool.exit();
+}
+
+#[test]
+fn a_scan_of_no_column_counts_the_rows_left_by_an_object_added_since_deleted_rows_were_kept() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let (earlier_table, table) = write_table_before_and_after_a_delete(&dir);
+    scan_sorted_values(pool.dispatcher(), &earlier_table);
+
+    let batches = table_input(pool.dispatcher(), &table, Projection::columns([]), false)
+        .collect()
+        .unwrap();
+
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 2);
+    pool.exit();
+}
+
+/// A table of one data file of five rows, written under `dir`, whose first
+/// row a Parquet file of positions deletes and whose third a second one
+/// does, with `deleted_row_count` as the count of the table's metadata. A
+/// scan of the table as it was with the first of the two alone has kept its
+/// deleted rows on `dispatcher`'s pool.
+fn write_counted_table_scanned_before_its_second_delete(
+    dir: &TempDir,
+    dispatcher: &DataFlowDispatcher,
+    deleted_row_count: u64,
+) -> Arc<ParquetTable> {
+    let data = write_data_file(dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let first = write_parquet_file_of_positions(dir, "first.parquet", "data.parquet", &[&[0]]);
+    let second = write_parquet_file_of_positions(dir, "second.parquet", "data.parquet", &[&[2]]);
+    let earlier_deletes = deletes_in_parquet_files(vec![first.clone()]);
+    scan_sorted_values(
+        dispatcher,
+        &table_of(vec![(share_file(&data), earlier_deletes)]),
+    );
+    let unread = UnreadDeletes::ParquetFiles(vec![first, second]);
+    let deletes = FileDeletes::new(None, Some(unread), Some(deleted_row_count));
+    table_of(vec![(data, Some(deletes))])
+}
+
+#[test]
+fn the_deleted_rows_kept_count_with_those_read_since_toward_what_metadata_counts() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let table = write_counted_table_scanned_before_its_second_delete(&dir, pool.dispatcher(), 2);
+
+    let values = scan_sorted_values(pool.dispatcher(), &table);
+
+    assert_eq!(values, vec![2, 4, 5]);
+    pool.exit();
+}
+
+#[test]
+fn a_scan_fails_when_the_rows_kept_and_those_read_since_are_not_as_many_as_metadata_counts() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let table = write_counted_table_scanned_before_its_second_delete(&dir, pool.dispatcher(), 1);
+
+    let scan = table_input(pool.dispatcher(), &table, Projection::all(1), false).collect();
+
+    let error = scan.unwrap_err().to_string();
+    assert!(
+        error.contains("first.parquet") && error.contains("second.parquet"),
+        "{error}"
+    );
+    assert!(
+        error.contains("are 2") && error.contains("counts 1"),
+        "{error}"
+    );
     pool.exit();
 }
 
