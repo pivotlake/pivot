@@ -6,7 +6,7 @@ use crate::types::{MAX_DECIMAL64_PRECISION, MICROS_PER_DAY, NANOS_PER_MICRO, Typ
 use arrow::compute::kernels::numeric::{add_wrapping, mul_wrapping, sub_wrapping};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type, DecimalType, DurationMicrosecondType};
-use arrow_array::{ArrayRef, Datum, IntervalMonthDayNanoArray, RecordBatch};
+use arrow_array::{ArrayRef, Datum, IntervalMonthDayNanoArray, RecordBatch, Scalar};
 use arrow_buffer::IntervalMonthDayNano;
 use arrow_schema::{ArrowError, DataType};
 use std::fmt::{self, Display};
@@ -90,6 +90,12 @@ impl Arithmetic {
                 } else {
                     out
                 };
+                // Two constants give a single value, and every row of the batch
+                // needs its own copy of it.
+                if left.as_datum().get().1 && right.as_datum().get().1 {
+                    let constant = ExprResult::Scalar(Scalar::new(out));
+                    return ExprResult::Array(constant.into_array(batch.num_rows()));
+                }
                 ExprResult::Array(out)
             }) as ExprEvalFn
         }))
@@ -100,7 +106,7 @@ impl Arithmetic {
 /// Arrow, which would otherwise fail the entire batch for integer inputs.
 fn remainder(left: &dyn Datum, right: &dyn Datum) -> Result<ArrayRef, ArrowError> {
     use arrow::compute::kernels::{nullif::nullif, numeric::rem};
-    use arrow_array::{ArrowNativeTypeOp, BooleanArray, Scalar, downcast_primitive_array};
+    use arrow_array::{ArrowNativeTypeOp, BooleanArray, downcast_primitive_array};
     let (divisors, scalar) = right.get();
     if matches!(divisors.data_type(), DataType::Float32 | DataType::Float64) {
         return rem(left, right);
@@ -327,6 +333,18 @@ mod tests {
         assert_eq!(rows[0]["r"], -1);
         assert!(rows[0]["v"].is_null());
         assert_eq!(rows[3]["v"], 2);
+    }
+
+    #[rstest]
+    #[case::projected("SELECT 7 % 0 AS r FROM example_table")]
+    #[case::filtered("SELECT a FROM example_table WHERE (7 % 0) IS NULL")]
+    fn constant_operands_give_every_row_a_value(
+        mut testing_planner: TestingPlanner,
+        #[case] sql: &str,
+    ) {
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows.len(), 5);
     }
 
     #[rstest]
