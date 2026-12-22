@@ -646,6 +646,55 @@ fn nested_rows() -> RecordBatch {
     .unwrap()
 }
 
+fn declared_pair(fields: [&str; 2]) -> TableColumns {
+    use planner::catalog::Column;
+    use planner::types::{StructField, Type};
+    let children = fields.map(|name| StructField {
+        name: name.into(),
+        field_type: Type::Int64,
+    });
+    TableColumns::by_field_id(
+        [
+            Column {
+                name: "key".into(),
+                col_type: Type::Int64,
+            },
+            Column {
+                name: "pair".into(),
+                col_type: Type::Struct(children.into()),
+            },
+        ],
+        [1, 2],
+    )
+}
+
+#[test]
+fn refuses_to_assign_a_dropped_struct_field_to_its_neighbor() {
+    let (_directory, table) = write_table(&[vec![nested_rows()]]);
+    let columns = declared_pair(["second_key", "added"]);
+
+    let result = upload::compact_with_columns(test_dispatcher(), &table, &[], None, &columns);
+
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible fields in column pair")
+    );
+}
+
+#[test]
+fn allows_required_struct_fields_to_become_nullable() {
+    let (_directory, table) = write_table(&[vec![nested_rows()]]);
+    let columns = declared_pair(["key", "second_key"]);
+
+    let bytes =
+        upload::compact_with_columns(test_dispatcher(), &table, &[], None, &columns).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+
+    assert_eq!(reader.parquet_schema().column(2).max_def_level(), 2);
+}
+
 #[test]
 fn partial_fetch_requests_both_leaves_of_a_nested_column() {
     let (directory, table) = write_table(&[vec![nested_rows()]]);

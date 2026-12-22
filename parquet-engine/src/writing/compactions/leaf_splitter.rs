@@ -60,11 +60,18 @@ impl Unary<ColumnJob, LeafJob> for LeafSplitter {
             .map(|_| Vec::with_capacity(fragments.len()))
             .collect();
         for values in fragments {
-            let values = if values.data_type() == field.data_type() {
-                values
-            } else {
-                arrow_cast::cast(&values, field.data_type())?
-            };
+            // The writer uses the output schema for definition levels. It can
+            // widen nullability, but zipping different struct fields by position
+            // would silently write one field's values under another name.
+            if !field.data_type().contains(values.data_type()) {
+                return Err(WriteError::Schema(format!(
+                    "incompatible fields in column {}: expected {}, found {}",
+                    field.name(),
+                    field.data_type(),
+                    values.data_type()
+                ))
+                .into());
+            }
             for (leaf_index, leaf) in to_parquet_leaves(field, &values)?.into_iter().enumerate() {
                 fragments_by_leaf[leaf_index].push(leaf);
             }
