@@ -88,6 +88,20 @@ impl<'a> ColumnStatistics<'a> {
         self.max().filter(|_| self.max_is_exact)
     }
 
+    /// The file's column of lower bounds, which holds this row group's at the
+    /// row group's index in the file and a null for a row group that recorded
+    /// none; `None` where the leaf's type has no decodable bound. Every row
+    /// group of the file shares the column.
+    pub(crate) fn file_min_bounds(&self) -> Option<&'a ArrayRef> {
+        self.min
+    }
+
+    /// The file's column of upper bounds, on the same terms as
+    /// [`Self::file_min_bounds`].
+    pub(crate) fn file_max_bounds(&self) -> Option<&'a ArrayRef> {
+        self.max
+    }
+
     /// How this row group's lower and upper bound each order against
     /// `constant`, a single value. The bounds are read in place from the file's
     /// columns of bounds. `None` where a bound is missing, the constant is null,
