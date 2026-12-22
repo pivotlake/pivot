@@ -23,7 +23,7 @@
 
 use super::{Aggregate, aggregation_slots, needs_wide_accumulator, row_key_schema};
 use crate::compile::{Error, ExprEvalFn, ExprFn};
-use crate::expression::{AggregateFunc, Expression, Ref};
+use crate::expression::{AggregateFunc, Cast, Expression, Ref};
 use crate::types::MAX_DECIMAL64_PRECISION;
 use crate::types::Type;
 use arrow_array::types::{
@@ -134,7 +134,8 @@ impl Aggregate {
                 types.push(ty);
             }
         }
-        for e in &self.expressions {
+        let expressions = self.widen_extreme_arguments();
+        for e in &expressions {
             let Expression::AggregateFunc(func) = e else {
                 continue;
             };
@@ -176,8 +177,7 @@ impl Aggregate {
             .iter()
             .map(|g| resolve_to_column(g, shift, &types, &mut next))
             .collect();
-        let expressions = self
-            .expressions
+        let expressions = expressions
             .iter()
             .map(|e| rewrite_arguments(e, shift, &types, &mut next))
             .collect::<Result<_, _>>()?;
@@ -191,6 +191,34 @@ impl Aggregate {
                 output_limit: self.output_limit,
             }),
         ))
+    }
+
+    /// Returns the aggregate expressions with the argument of a grouped `MIN`
+    /// or `MAX` cast to `BIGINT` where it is a plain column of an integer type
+    /// the grouped value readers do not read. The cast runs once per batch,
+    /// while another type in the readers would be told apart on every row. A
+    /// `SUM` needs nothing here, because DuckDB casts its argument, and a
+    /// global aggregate reads these types itself.
+    fn widen_extreme_arguments(&self) -> Vec<Expression> {
+        let mut expressions = self.expressions.clone();
+        if self.groups.is_empty() {
+            return expressions;
+        }
+        for expression in &mut expressions {
+            if let Expression::AggregateFunc(
+                AggregateFunc::Min(extreme) | AggregateFunc::Max(extreme),
+            ) = expression
+                && let Expression::Ref(column) = extreme.argument.as_ref()
+                && matches!(column.return_type, Type::Int8 | Type::UInt8 | Type::UInt32)
+            {
+                *extreme.argument = Expression::Cast(Cast {
+                    target: Type::Int64,
+                    target_arrow: DataType::Int64,
+                    source: extreme.argument.clone(),
+                });
+            }
+        }
+        expressions
     }
 }
 
@@ -927,6 +955,34 @@ mod tests {
         );
 
         assert_eq!(rows, [serde_json::json!({"total":65537,"lo":2,"hi":65535})]);
+    }
+
+    #[rstest]
+    #[case::int8(Type::Int8, Arc::new(arrow_array::Int8Array::from(vec![-3, 5])), -3, 5)]
+    #[case::uint8(Type::UInt8, Arc::new(arrow_array::UInt8Array::from(vec![200, 3])), 3, 200)]
+    #[case::uint16(Type::UInt16, Arc::new(arrow_array::UInt16Array::from(vec![65535, 3])), 3, 65535)]
+    #[case::uint32(Type::UInt32, Arc::new(arrow_array::UInt32Array::from(vec![u32::MAX, 3])), 3, u32::MAX as i64)]
+    fn grouped_extremes_keep_their_integer_type(
+        mut testing_planner: TestingPlanner,
+        #[case] value_type: Type,
+        #[case] values: ArrayRef,
+        #[case] lowest: i64,
+        #[case] highest: i64,
+    ) {
+        let arrow_type = values.data_type().clone();
+        let keys = Arc::new(Int32Array::from(vec![1, 1]));
+        testing_planner.add_table("m", &[("k", Type::Int32, keys), ("v", value_type, values)]);
+
+        let batches = run_batches(
+            &mut testing_planner,
+            "SELECT min(v) AS lo, max(v) AS hi FROM m GROUP BY k",
+        );
+
+        assert_eq!(batches[0].schema().field(0).data_type(), &arrow_type);
+        assert_eq!(
+            batches_to_json(&batches),
+            [serde_json::json!({"lo": lowest, "hi": highest})]
+        );
     }
 
     #[rstest]
