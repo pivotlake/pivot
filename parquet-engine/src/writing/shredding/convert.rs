@@ -187,8 +187,14 @@ fn partial_document(
     let mut columns = vec![metadata.clone(), fallback.clone()];
     let nulls = if let Some(object) = removed {
         fields.push(Field::new("typed_value", object.data_type().clone(), true));
+        // A nested field is missing only when both representations are absent.
+        // An empty object has a valid typed struct, and explicit null has bytes.
+        let present = object
+            .nulls()
+            .zip(fallback.nulls())
+            .map(|(typed, binary)| NullBuffer::new(typed.inner() | binary.inner()));
         columns.push(Arc::new(object));
-        document.nulls().cloned()
+        NullBuffer::union(document.nulls(), present.as_ref())
     } else {
         // A missing fallback has no fields to promote. Do not turn it
         // into an explicit variant null.

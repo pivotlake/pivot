@@ -274,3 +274,54 @@ fn nested_fields_can_precede_an_older_payload_at_both_levels() {
 
     assert_eq!(result, [object]);
 }
+
+/// Arrow can shred booleans, which Pivot keeps in the binary fallback.
+fn with_typed_boolean(documents: &[&str]) -> RecordBatch {
+    use arrow_schema::{DataType, Field, Schema};
+    let json: ArrayRef = Arc::new(arrow_array::StringArray::from_iter_values(documents));
+    let plain = parquet_variant_compute::json_to_variant(&json).unwrap();
+    let user = DataType::Struct(
+        vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("active", DataType::Boolean, true),
+        ]
+        .into(),
+    );
+    let layout = DataType::Struct(vec![Field::new("user", user, true)].into());
+    let shredded = parquet_variant_compute::shred_variant(&plain, &layout).unwrap();
+    let schema = Arc::new(Schema::new(vec![shredded.field("attrs")]));
+    RecordBatch::try_new(schema, vec![Arc::new(shredded.into_inner())]).unwrap()
+}
+
+#[test]
+fn moving_a_typed_boolean_to_fallback_preserves_missing_objects() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet_variant_compute::{VariantArray, unshred_variant};
+    use parquet_variant_json::VariantToJson;
+    let documents = [
+        r#"{"user":{"id":1,"active":true}}"#,
+        r#"{"id":1}"#,
+        r#"{"user":null}"#,
+        r#"{"user":{}}"#,
+    ];
+    let (_directory, table) = super::write_table(&[vec![with_typed_boolean(&documents)]]);
+
+    let bytes = super::compact(&table, &[], None).unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let values = VariantArray::try_new(batch.column(0).as_ref()).unwrap();
+    let plain = unshred_variant(&values).unwrap();
+
+    for (row, expected) in documents.iter().enumerate() {
+        let actual = plain.value(row).to_json_string().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&actual).unwrap(),
+            serde_json::from_str::<Value>(expected).unwrap()
+        );
+    }
+}
