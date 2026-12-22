@@ -11,8 +11,9 @@
 //! happens-before, so the lists need no lock.
 //!
 //! A list may hold stale keys: an entry that was dropped another way, lost a
-//! duplicate-insert race, or whose build failed after its slabs were carved.
-//! The evictor filters them by checking each key against the map.
+//! duplicate-insert race, was superseded by another of its key, or whose
+//! build failed after its slabs were carved. The evictor filters them by
+//! checking each key against the map.
 
 use std::cell::UnsafeCell;
 

@@ -93,7 +93,15 @@
 //! whole objects over the io_uring ring ([`object_storage::load_objects`]),
 //! and deletion vectors as their blob's range of its Puffin file, so they
 //! pass through the compressed cache and the disk cache exactly as data
-//! does: a restarted server finds them on local disk. A filtered query reads
+//! does: a restarted server finds them on local disk. Position-delete files
+//! are Parquet, read by the engine like a data file. Which delete files apply
+//! to a data file is decided when a scan is selected, from the delete
+//! manifests alone; the positions a deletion vector, or a position-delete
+//! file naming one data file, deletes are read by the scan when it reaches
+//! that data file, and held only while it reads the file's row groups, so a
+//! query that stops early reads the deletes of the files it read. A
+//! position-delete file that may name several data files is read whole when
+//! the scan is selected. A filtered query reads
 //! only the footers of the files whose partition values and column bounds
 //! admit its predicates, and only the delete manifests whose partition
 //! summaries do. Data files are Parquet, read by the same engine that reads
@@ -133,8 +141,9 @@
 //!
 //! A table is refused, with an error naming the reason, rather than served
 //! partially or wrongly: encryption, a snapshot that carries delete files
-//! other than deletion vectors (position-delete and equality-delete files are
-//! not applied), data files that are not Parquet, and a column whose Iceberg
+//! other than deletion vectors and Parquet position-delete files
+//! (equality-delete files are not applied), data files that are not Parquet,
+//! and a column whose Iceberg
 //! type has no Pivot type or whose initial default would require synthesizing
 //! values for older files.
 
