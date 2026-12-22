@@ -75,8 +75,8 @@
 //!                                └───────────────────────────┘
 //! ```
 //!
-//! Variant sampling overlaps the key merge. Without sort keys, sampling
-//! finishes before the column scan starts. ColumnShredder reuses matching
+//! Variant sampling overlaps the first fetch of sort keys. Other columns
+//! wait for the layout before reading. ColumnShredder reuses matching
 //! variant paths and converts the rest to the chosen layout.
 //!
 //! PartAssembler keeps row groups contiguous and starts sending full parts
@@ -156,7 +156,7 @@ pub fn compact_to_object_store(
     if group_count == 0 {
         return Ok(Vec::new());
     }
-    let layout = OutputLayout::start(table, declared_columns)?;
+    let layout = OutputLayout::start(table, declared_columns, size.row_group_rows)?;
     let opened_uploads = Arc::new(SegQueue::new());
     let assembler = PartAssembler::new(
         layout.clone(),
@@ -166,14 +166,7 @@ pub fn compact_to_object_store(
         directory.clone(),
         opened_uploads.clone(),
     );
-    let completed = run_compaction(
-        dispatcher,
-        table,
-        order,
-        size.row_group_rows,
-        layout,
-        assembler,
-    );
+    let completed = run_compaction(dispatcher, table, order, layout, assembler);
 
     let outcome = completed.and_then(|completed| {
         multipart::output_files(
@@ -196,7 +189,6 @@ fn run_compaction(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     order: InputOrder<'_>,
-    output_row_group_rows: usize,
     layout: Arc<OutputLayout>,
     assembler: PartAssembler,
 ) -> Result<Vec<CompletedFile>, MultipartError> {
@@ -207,14 +199,7 @@ fn run_compaction(
     }
 
     let coordinator_worker = dispatcher.next_worker();
-    let jobs = gather_columns(
-        dispatcher,
-        table,
-        order,
-        output_row_group_rows,
-        layout.clone(),
-        coordinator_worker,
-    )?;
+    let jobs = gather_columns(dispatcher, table, order, layout.clone(), coordinator_worker)?;
     let workers = dispatcher.worker_count();
     let aligned_columns = jobs.chain(
         encoding_queue(workers, coordinator_worker),

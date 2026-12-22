@@ -68,10 +68,14 @@ use arrow_schema::ArrowError;
 use dispatch::{
     Built, BuiltUnary, ChannelInputSender, KWayMergePlan, MergeRun, OperatorBuildContext,
     OperatorIO, OrderBy, Projection, RowComparer, Sender, Topology, Unary, UnaryFactory,
+    WorkStatus,
 };
 
+use super::SortKeyOrderError;
 use super::input_file::InputFile;
-use crate::reading::record_batch_metadata::{global_row_group, row_index};
+use super::positioned_column_fetcher::OUTPUT_ROW_GROUPS_IN_FIRST_FETCH;
+use super::shredding_plan::OutputLayout;
+use crate::reading::record_batch_metadata::{global_row_group, row_index, schema_with_positions};
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::{ParquetTable, op_err};
 
@@ -115,6 +119,9 @@ pub(super) struct SortKeyMergePlanner {
     key_groups_per_file: usize,
     /// The workers that run parallel merge tasks.
     topology: Topology,
+    layout: Arc<OutputLayout>,
+    /// The first fetch is planned, but sampling is still choosing the variant layout.
+    waiting_for_layout: bool,
     /// First output row of the next merge, independent of worker completion order.
     next_output_row: u64,
     /// The largest key we can emit: the smallest of the files'
@@ -140,11 +147,19 @@ impl SortKeyMergePlanner {
         files: Vec<InputFile>,
         file_index_by_row_group: Vec<usize>,
         sort_columns: &[usize],
-        key_schema: arrow_schema::SchemaRef,
+        layout: Arc<OutputLayout>,
         sort_key_requests: ChannelInputSender<QueryRowGroupMetadata>,
         topology: Topology,
-    ) -> dispatch::UnaryResult<Self> {
+    ) -> Result<Self, SortKeyOrderError> {
+        let key_schema = schema_with_positions(
+            layout
+                .declared_schema
+                .project(sort_columns)
+                .map_err(SortKeyOrderError::SortColumn)?,
+        );
         let mut merge = Self {
+            layout,
+            waiting_for_layout: false,
             table,
             key_groups_per_file: Self::count_key_groups_per_file(files.len()),
             files,
@@ -181,6 +196,26 @@ impl SortKeyMergePlanner {
         let first_row = row_index(&batch).value(0);
         let file = self.file_index_by_row_group[row_group];
         self.files[file].store_arrived_keys(row_group, first_row, batch)
+    }
+
+    fn plan_ready_merges(
+        &mut self,
+        sender: &mut dyn Sender<SortKeyMergeJob>,
+    ) -> dispatch::UnaryResult<()> {
+        // Finish the merge that fills the first fetch, even if it crosses the
+        // boundary. Leave subsequent keys buffered until encoding can start.
+        let first_fetch_rows = OUTPUT_ROW_GROUPS_IN_FIRST_FETCH * self.layout.row_group_rows;
+        while self.next_output_row < first_fetch_rows as u64 || self.layout.find_planned().is_some()
+        {
+            let Some(jobs) = self.plan_next_merge()? else {
+                return Ok(());
+            };
+            for job in jobs {
+                sender.send(job)?;
+            }
+        }
+        self.waiting_for_layout = true;
+        Ok(())
     }
 
     /// Merge all keys through the current upper bound and request more input.
@@ -357,14 +392,24 @@ impl Unary<RecordBatch, SortKeyMergeJob> for SortKeyMergePlanner {
         // The merge uses one schema for every output batch, including
         // batches that mix required keys and NULLs from an optional key.
         let keys = keys.with_schema(self.key_schema.clone())?;
-        if !self.store_arrived_keys(keys) {
-            return Ok(());
-        }
-        while let Some(jobs) = self.plan_next_merge()? {
-            for job in jobs {
-                sender.send(job)?;
-            }
+        if self.store_arrived_keys(keys) && !self.waiting_for_layout {
+            self.plan_ready_merges(sender)?;
         }
         Ok(())
+    }
+
+    // All outstanding reads may have arrived while we were paused. Resume
+    // when sampling wakes the workers even if consume() won't run again.
+    fn run(
+        &mut self,
+        sender: &mut dyn Sender<SortKeyMergeJob>,
+        _io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<WorkStatus> {
+        if !self.waiting_for_layout || self.layout.find_planned().is_none() {
+            return Ok(WorkStatus::Pending);
+        }
+        self.waiting_for_layout = false;
+        self.plan_ready_merges(sender)?;
+        Ok(WorkStatus::Ran)
     }
 }

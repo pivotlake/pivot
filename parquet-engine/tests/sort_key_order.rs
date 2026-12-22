@@ -1231,6 +1231,23 @@ fn variant_sampling_and_compaction_share_one_worker() {
 }
 
 #[test]
+fn variant_compaction_keeps_the_last_row_after_the_first_fetch() {
+    let rows_per_file = ROWS_IN_FIRST_FETCH / 2 + 1;
+    let even = vec![r#"{"id":10}"#; rows_per_file];
+    let odd = vec![r#"{"id":20}"#; rows_per_file];
+    let (_directory, table) = variant_table(&[&even, &odd]);
+
+    let columns = encoded_columns(&table, Some(OUTPUT_ROW_GROUP_ROWS));
+
+    let last_group = ROWS_IN_FIRST_FETCH / OUTPUT_ROW_GROUP_ROWS;
+    let typed = columns[&(last_group, 1)].last().unwrap();
+    assert_eq!(
+        read_leaf::<parquet::data_type::Int64Type>(typed, 2).1,
+        [10, 20]
+    );
+}
+
+#[test]
 fn failed_variant_sampling_returns_the_scan_error() {
     let (directory, table) = variant_table(&[&[r#"{"id":1}"#]]);
     std::fs::write(directory.path().join("variants-0.parquet"), []).unwrap();

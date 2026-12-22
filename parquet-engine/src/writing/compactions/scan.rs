@@ -18,7 +18,6 @@ pub(super) fn gather_columns(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     order: InputOrder<'_>,
-    output_row_group_rows: usize,
     layout: Arc<OutputLayout>,
     coordinator_worker: usize,
 ) -> Result<OperatorSpec<ColumnJob, impl OperatorFactory<ColumnJob> + 'static>, SortKeyOrderError> {
@@ -41,7 +40,7 @@ pub(super) fn gather_columns(
     let merge_inputs =
         (!sort_columns.is_empty()).then(|| InputFile::list_files_of(table, verify_order));
     let fetch_count =
-        PositionedColumnFetcher::count_fetches(table.total_rows() as usize, output_row_group_rows);
+        PositionedColumnFetcher::count_fetches(table.total_rows() as usize, layout.row_group_rows);
     let fetch_orders = Arc::new(FetchOrderQueue::new(fetch_count));
 
     // Reserve enough requests even if the entire merge finishes before any
@@ -61,7 +60,7 @@ pub(super) fn gather_columns(
 
     let fetcher = PositionedColumnFetcher::new(
         table.clone(),
-        output_row_group_rows,
+        layout.clone(),
         non_key_projections,
         fetch_orders.clone(),
         requests,
@@ -74,7 +73,7 @@ pub(super) fn gather_columns(
             files,
             file_index_by_row_group,
             &sort_columns,
-            &layout.declared_schema,
+            layout.clone(),
         )?;
         Some(
             merged
@@ -94,7 +93,6 @@ pub(super) fn gather_columns(
 
     let coordinator = ColumnCoordinator::new(
         table.total_rows() as usize,
-        output_row_group_rows,
         layout,
         sort_columns,
         non_key_column_count,
@@ -110,7 +108,7 @@ fn merge_sort_keys(
     files: Vec<InputFile>,
     file_index_by_row_group: Vec<usize>,
     sort_columns: &[usize],
-    schema: &arrow_schema::Schema,
+    layout: Arc<OutputLayout>,
 ) -> Result<OperatorSpec<MergedRows, impl OperatorFactory<MergedRows> + use<>>, SortKeyOrderError> {
     let capacity = (SortKeyMergePlanner::count_key_groups_per_file(files.len()) * files.len())
         .min(table.row_groups().len());
@@ -120,11 +118,7 @@ fn merge_sort_keys(
         files,
         file_index_by_row_group,
         sort_columns,
-        crate::reading::record_batch_metadata::schema_with_positions(
-            schema
-                .project(sort_columns)
-                .map_err(SortKeyOrderError::SortColumn)?,
-        ),
+        layout,
         requests,
         dispatcher.topology(),
     )?;

@@ -110,8 +110,6 @@ pub(super) struct ColumnCoordinator {
     sort_columns: Arc<[usize]>,
     /// Rows across all input files, including the last partial group.
     total_rows: usize,
-    /// Rows in a full output group, matching the fetcher.
-    output_row_group_rows: usize,
     fetch_orders: Arc<FetchOrderQueue>,
     /// Sort column fragments by schema index.
     sort_values: HashMap<usize, SortValues>,
@@ -128,7 +126,6 @@ impl UnaryFactory<RecordBatch, ColumnJob> for ColumnCoordinator {
 impl ColumnCoordinator {
     pub(super) fn new(
         total_rows: usize,
-        output_row_group_rows: usize,
         layout: Arc<OutputLayout>,
         sort_columns: Arc<[usize]>,
         non_key_column_count: usize,
@@ -136,7 +133,6 @@ impl ColumnCoordinator {
     ) -> Self {
         Self {
             total_rows,
-            output_row_group_rows,
             layout,
             columns_waiting_for_layout: Vec::new(),
             sort_columns,
@@ -154,10 +150,10 @@ impl ColumnCoordinator {
         output: &mut dyn Sender<ColumnJob>,
     ) -> UnaryResult<()> {
         let column = self.sort_values.entry(column_index).or_default();
-        let row_group_index = column.received / self.output_row_group_rows;
+        let row_group_index = column.received / self.layout.row_group_rows;
         column.received += values.len();
         column.fragments.push(values);
-        if column.received.is_multiple_of(self.output_row_group_rows)
+        if column.received.is_multiple_of(self.layout.row_group_rows)
             || column.received == self.total_rows
         {
             self.columns_waiting_for_layout.push((

@@ -16,6 +16,8 @@ const SHREDDING_SAMPLE_ROW_GROUPS: usize = 8;
 pub(super) struct OutputLayout {
     /// The output's columns, each variant column still as it is declared.
     pub(super) declared_schema: SchemaRef,
+    /// Number of rows in each full output row group.
+    pub(super) row_group_rows: usize,
     /// Top-level column indices to read from the input for layout planning.
     variant_columns: Vec<usize>,
     planned: OnceLock<Arc<FileShredding>>,
@@ -26,6 +28,7 @@ impl OutputLayout {
     pub(super) fn start(
         table: &ParquetTable,
         columns: &crate::TableColumns,
+        row_group_rows: usize,
     ) -> Result<Arc<Self>, SortKeyOrderError> {
         let declared_schema = match columns.resolution() {
             crate::ColumnResolution::ByName => output_schema(table)?,
@@ -44,6 +47,7 @@ impl OutputLayout {
             .collect();
         let layout = Self {
             declared_schema,
+            row_group_rows,
             variant_columns,
             planned: OnceLock::new(),
         };

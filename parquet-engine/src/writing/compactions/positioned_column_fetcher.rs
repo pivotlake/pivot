@@ -21,6 +21,7 @@ use dispatch::{
 };
 use indexmap::IndexMap;
 
+use super::shredding_plan::OutputLayout;
 use super::sort_key_merge_executor::MergedRows;
 use crate::reading::record_batch_metadata::{
     global_row_group, global_row_group_column, row_index, row_position_column,
@@ -34,7 +35,7 @@ use crate::{ParquetTable, op_err};
 const OUTPUT_ROW_GROUPS_PER_FETCH: usize = 64;
 
 /// Start non-key reads early by requesting fewer groups in the first fetch.
-const OUTPUT_ROW_GROUPS_IN_FIRST_FETCH: usize = 16;
+pub(super) const OUTPUT_ROW_GROUPS_IN_FIRST_FETCH: usize = 16;
 
 pub(super) struct FetchOrder {
     /// One contiguous row range per input group, in order of first appearance
@@ -63,8 +64,7 @@ pub(super) type FetchOrderQueue = ArrayQueue<Arc<FetchOrder>>;
 pub(super) struct PositionedColumnFetcher {
     /// Supplies the metadata for each input row group we request.
     table: Arc<ParquetTable>,
-    /// Rows in each full output group. The final group may be shorter.
-    output_row_group_rows: usize,
+    layout: Arc<OutputLayout>,
     /// One single-column projection per non-key column, in schema order.
     non_key_projections: Vec<Arc<dispatch::Projection>>,
     /// Sends one range request per input row group contributing to a column.
@@ -98,7 +98,7 @@ pub(super) struct PositionedColumnFetcher {
 impl PositionedColumnFetcher {
     pub(super) fn new(
         table: Arc<ParquetTable>,
-        output_row_group_rows: usize,
+        layout: Arc<OutputLayout>,
         non_key_projections: Vec<Arc<dispatch::Projection>>,
         fetch_orders: Arc<FetchOrderQueue>,
         non_key_request_sender: ChannelInputSender<QueryRowGroupMetadata>,
@@ -106,7 +106,7 @@ impl PositionedColumnFetcher {
         let input_group_count = table.row_groups().len();
         Self {
             table,
-            output_row_group_rows,
+            layout,
             fetch_orders,
             non_key_projections,
             non_key_request_sender,
@@ -134,8 +134,8 @@ impl PositionedColumnFetcher {
     /// Whether the output rows so far complete a fetch.
     fn ends_fetch(&self) -> bool {
         let output_rows = self.next_output_row as usize;
-        let first_fetch_rows = OUTPUT_ROW_GROUPS_IN_FIRST_FETCH * self.output_row_group_rows;
-        let later_fetch_rows = OUTPUT_ROW_GROUPS_PER_FETCH * self.output_row_group_rows;
+        let first_fetch_rows = OUTPUT_ROW_GROUPS_IN_FIRST_FETCH * self.layout.row_group_rows;
+        let later_fetch_rows = OUTPUT_ROW_GROUPS_PER_FETCH * self.layout.row_group_rows;
         output_rows >= first_fetch_rows
             && (output_rows - first_fetch_rows).is_multiple_of(later_fetch_rows)
     }
@@ -147,8 +147,8 @@ impl PositionedColumnFetcher {
             let rows = self.table.row_groups()[input_group].num_rows as usize;
             let mut first_row = 0;
             while first_row < rows {
-                let room = self.output_row_group_rows
-                    - self.next_output_row as usize % self.output_row_group_rows;
+                let room = self.layout.row_group_rows
+                    - self.next_output_row as usize % self.layout.row_group_rows;
                 let length = room.min(rows - first_row);
                 let end = first_row + length;
                 self.current_source_ranges
@@ -258,8 +258,8 @@ impl PositionedColumnFetcher {
     ) -> dispatch::UnaryResult<()> {
         let mut offset = 0;
         while offset < rows.num_rows() {
-            let remaining = self.output_row_group_rows
-                - self.next_output_row as usize % self.output_row_group_rows;
+            let remaining = self.layout.row_group_rows
+                - self.next_output_row as usize % self.layout.row_group_rows;
             let length = remaining.min(rows.num_rows() - offset);
             let slice = if length == rows.num_rows() {
                 rows
@@ -310,7 +310,7 @@ impl PositionedColumnFetcher {
             }
         }
         // Include the final group even when it is only partially filled.
-        let groups_so_far = (self.next_output_row as usize).div_ceil(self.output_row_group_rows);
+        let groups_so_far = (self.next_output_row as usize).div_ceil(self.layout.row_group_rows);
         let first_output_group = groups_so_far - output_groups.len();
         let order = Arc::new(FetchOrder {
             rows_to_read,
@@ -331,6 +331,11 @@ impl PositionedColumnFetcher {
         let Some(order) = self.fetches_to_request.front() else {
             return Ok(WorkStatus::Pending);
         };
+        // Decoded columns would accumulate in the coordinator until it can
+        // send them to the encoders. Keep only the read ranges until then.
+        if self.layout.find_planned().is_none() {
+            return Ok(WorkStatus::Pending);
+        }
         let projection = &self.non_key_projections[self.next_non_key_column];
         for (&row_group, input_rows) in &order.rows_to_read {
             let mut request = QueryRowGroupMetadata::new(
@@ -388,6 +393,12 @@ impl Unary<MergedRows, RecordBatch> for PositionedColumnFetcher {
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         self.request_non_key_columns()
+    }
+
+    // A short merge can finish before sampling. Wait for the layout wakeup
+    // instead of repeatedly trying to drain the final fetch in finish().
+    fn has_pending_work(&self) -> bool {
+        self.layout.find_planned().is_none()
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RecordBatch>) -> dispatch::UnaryResult<bool> {
