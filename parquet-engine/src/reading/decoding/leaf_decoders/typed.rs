@@ -26,6 +26,7 @@ use crate::thrift::headers::DictionaryPageHeader;
 use crate::types::filter_mask::RunningFilterMask;
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
+use arrow_buffer::BooleanBuffer;
 use bytes::Bytes;
 use dispatch::arrays::ValidityBuilder;
 use dispatch::memory::{MultiBufferReader, ReaderPosition, SlabAllocator};
@@ -427,6 +428,32 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
     }
 
     fn read(&mut self, allocator: &mut SlabAllocator, size: usize) -> Result<ArrayRef> {
+        let (builder, validity) = self.decode_rows(allocator, size)?;
+        Ok(builder.into_array(validity.map(|v| v.into_buffer())))
+    }
+
+    fn read_live(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        live: &BooleanBuffer,
+    ) -> Result<ArrayRef> {
+        let (mut builder, mut validity) = self.decode_rows(allocator, live.len())?;
+        builder.retain_live(live);
+        if let Some(validity) = &mut validity {
+            validity.retain_live(live);
+        }
+        Ok(builder.into_array(validity.map(|v| v.into_buffer())))
+    }
+}
+
+impl<L: LeafType> TypedLeafDecoder<L> {
+    /// Decodes the next `size` rows into a builder, with their validity when
+    /// a page of them has a null.
+    fn decode_rows(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        size: usize,
+    ) -> Result<(L::Builder, Option<ValidityBuilder>)> {
         let mut builder = L::Builder::with_capacity(allocator, size);
         match self.dict.as_deref() {
             Some(DictStorage::Contiguous(d)) => d.register_onto(&mut builder),
@@ -501,8 +528,7 @@ impl<L: LeafType> LeafDecoder for TypedLeafDecoder<L> {
             }
         }
 
-        let null_buffer = validity.map(|v| v.into_buffer());
-        Ok(builder.into_array(null_buffer))
+        Ok((builder, validity))
     }
 }
 
