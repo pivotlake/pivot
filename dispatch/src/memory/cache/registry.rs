@@ -6,7 +6,7 @@
 //!   ├── caches[id]    Arc<dyn RingCache>      what the evictor reclaims from
 //!   ├── policies[id]  CachePolicy             name, lives at insert, lives per touch
 //!   ├── compressed[id] Option<Arc<CompressedCache>>   typed handle, for the IO path
-//!   ├── families[f]   FamilySpec              members, their target shares, its reserve
+//!   ├── families[f]   FamilySpec              members and their target shares
 //!   └── family_of[id] f                       which family a cache belongs to
 //! ```
 //!
@@ -153,25 +153,13 @@ impl CachesBuilder {
         &mut self,
         declare: impl FnOnce(&mut FamilyBuilder) -> Handles,
     ) -> Handles {
-        self.add_family_with_reserve(0, declare)
-    }
-
-    /// [`add_family`](Self::add_family) for a family that keeps
-    /// `reserved_share_pct` percent of a region's slots as its reserve (see
-    /// [`FamilySpec::holds_within_reserve`]).
-    pub fn add_family_with_reserve<Handles>(
-        &mut self,
-        reserved_share_pct: u8,
-        declare: impl FnOnce(&mut FamilyBuilder) -> Handles,
-    ) -> Handles {
         let mut family = FamilyBuilder {
             builder: self,
             members: Vec::new(),
         };
         let handles = declare(&mut family);
         let members = family.members;
-        let family = FamilySpec::new(members).with_reserve(reserved_share_pct);
-        self.families.push(family);
+        self.families.push(FamilySpec::new(members));
         handles
     }
 

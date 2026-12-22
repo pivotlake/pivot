@@ -4,12 +4,18 @@
 
 use super::*;
 use crate::io::{LocalFile, OpenFile};
-use crate::memory::BUFFER_SIZE;
 use crate::memory::context::{init_test_free_pool, memory_ctx};
+use crate::memory::evict::{Evict, HandOverEvictor};
+use crate::memory::{BUFFER_SIZE, DataflowEvict};
 use bytes::Bytes;
+use std::cell::RefCell;
 use std::convert::Infallible;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+
+/// How many slots the one region of a test's ring has.
+const RING_SLOTS: usize = 128;
 
 /// One shared local file, for tests that key by offset alone.
 fn shared_file() -> OpenFile {
@@ -134,6 +140,32 @@ fn insert_deleted_rows(key: CacheKey, word_count: usize) -> DeletedRows {
         })
     });
     kept.unwrap()
+}
+
+/// Keep a few words of deleted rows under `key(offset)` in a slot no other
+/// entry is packed into, and let go of them so the slot can be evicted.
+/// Returns the slot.
+fn insert_deleted_rows_slot(offset: usize) -> usize {
+    drop(insert_deleted_rows(key(offset), 4));
+    let slot = cursor_slot(deleted_rows());
+    release_cursor(deleted_rows());
+    slot
+}
+
+/// Touch `slot` until it holds as many lives as a slot can.
+fn give_every_life(slot: usize) {
+    for _ in 0..clock().max_lives() {
+        clock().touch(slot);
+    }
+}
+
+/// How many steps the hands of the two page caches have taken between them.
+fn count_page_hand_steps() -> usize {
+    clock().hand_position(compressed().id(), 0) + clock().hand_position(decompressed().id(), 0)
+}
+
+fn count_deleted_rows_hand_steps() -> usize {
+    clock().hand_position(deleted_rows().id(), 0)
 }
 
 fn all_bytes_are(page: &DecompressedPage, expected: u8) -> bool {
@@ -666,15 +698,99 @@ fn evict_takes_a_page_while_a_reader_holds_the_deleted_rows() {
 }
 
 #[test]
-fn deleted_rows_within_their_reserve_outlast_pages_read_through_the_pool_many_times_over() {
-    init_test_free_pool(16);
-    drop(insert_deleted_rows(key(7), 4));
-    release_cursor(deleted_rows());
+fn deleted_rows_hand_takes_half_the_steps_the_page_hands_take() {
+    init_test_free_pool(4);
+    let deleted_rows_slot = insert_deleted_rows_slot(7);
+    let page_slot = insert_decompressed_slot(4096, 4096);
+    give_every_life(deleted_rows_slot);
+    give_every_life(page_slot);
+
+    drop(memory_ctx().evict());
+
+    assert_eq!(clock().count_owned(decompressed().id()), 0);
+    assert!(count_page_hand_steps() > usize::from(clock().max_lives()) * RING_SLOTS);
+    assert_eq!(count_deleted_rows_hand_steps(), count_page_hand_steps() / 2);
+}
+
+#[test]
+fn deleted_rows_keep_half_their_lives_when_a_page_holding_as_many_is_taken() {
+    init_test_free_pool(4);
+    let deleted_rows_slot = insert_deleted_rows_slot(7);
+    let page_slot = insert_decompressed_slot(4096, 4096);
+    give_every_life(deleted_rows_slot);
+    give_every_life(page_slot);
+
+    drop(memory_ctx().evict());
+
+    assert_eq!(clock().count_owned(decompressed().id()), 0);
+    assert_eq!(clock().lives(deleted_rows_slot), clock().max_lives() / 2);
+}
+
+/// The first eviction ages every bitmap on its way round to the first one,
+/// so each eviction after it finds the next bitmap with no life left, a step
+/// of the deleted-rows hand away.
+#[test]
+fn deleted_rows_hand_takes_half_the_steps_of_the_page_hands_across_short_evictions() {
+    init_test_free_pool(18);
+    give_every_life(insert_decompressed_slot(4096, 4096));
+    for bitmap in 0..16 {
+        insert_deleted_rows_slot(bitmap);
+    }
+    drop(memory_ctx().evict());
+    let deleted_rows_steps_before = count_deleted_rows_hand_steps();
+    let page_steps_before = count_page_hand_steps();
+
+    for _ in 0..8 {
+        drop(memory_ctx().evict());
+    }
+
+    let deleted_rows_steps = count_deleted_rows_hand_steps() - deleted_rows_steps_before;
+    let page_steps = count_page_hand_steps() - page_steps_before;
+    assert_eq!(clock().count_owned(deleted_rows().id()), 7);
+    assert_eq!((deleted_rows_steps, page_steps), (8, 16));
+}
+
+#[test]
+fn evict_takes_deleted_rows_without_asking_the_operators_when_no_page_is_cached() {
+    init_test_free_pool(2);
+    let deleted_rows_slot = insert_deleted_rows_slot(7);
+    let operators_asked = Rc::new(RefCell::new(Vec::new()));
+    let operator: Box<dyn Evict> = Box::new(HandOverEvictor {
+        label: "group",
+        log: operators_asked.clone(),
+        buffer: RefCell::new(Some(memory_ctx().get_write_buffer(false))),
+    });
+    memory_ctx().register_dataflow_evictors(7, DataflowEvict::new(vec![Some(operator)], &[]));
+
+    let evicted = memory_ctx().evict();
+
+    assert_eq!(evicted.slot_idx, deleted_rows_slot);
+    assert!(operators_asked.borrow().is_empty());
+    memory_ctx().unregister_dataflow_evictors(7);
+}
+
+#[test]
+fn evict_moves_only_the_page_hands_when_no_deleted_rows_are_cached() {
+    init_test_free_pool(2);
+    let page_slot = insert_decompressed_slot(4096, 4096);
+
+    let evicted = memory_ctx().evict();
+
+    assert_eq!(evicted.slot_idx, page_slot);
+    assert_eq!(count_page_hand_steps(), RING_SLOTS + page_slot + 1);
+    assert_eq!(count_deleted_rows_hand_steps(), 0);
+}
+
+#[test]
+fn deleted_rows_every_query_reads_outlast_the_pages_it_reads_through_a_full_ring() {
+    init_test_free_pool(RING_SLOTS);
+    insert_deleted_rows_slot(7);
+    let pages_per_query = RING_SLOTS * 3 / 2;
 
     let found_by_each_query: Vec<bool> = (0..8)
         .map(|query| {
             let found = deleted_rows().get(&key(7)).is_some();
-            read_pages_through_the_pool(query * 32, 32);
+            read_pages_through_the_pool(query * pages_per_query, pages_per_query);
             found
         })
         .collect();
@@ -684,31 +800,31 @@ fn deleted_rows_within_their_reserve_outlast_pages_read_through_the_pool_many_ti
 }
 
 #[test]
-fn deleted_rows_beyond_their_reserve_give_way_to_pages_the_unused_first() {
-    init_test_free_pool(32);
-    for slot_number in 0..14 {
-        drop(insert_deleted_rows(key(slot_number), 4)); // 14 of 128: over the reserve
-        release_cursor(deleted_rows());
+fn deleted_rows_no_query_reads_give_way_to_pages_before_the_ones_read() {
+    init_test_free_pool(16);
+    for bitmap in 0..4 {
+        insert_deleted_rows_slot(bitmap);
     }
-    let used_keys = 0..12;
-    for used in used_keys.clone() {
-        drop(deleted_rows().get(&key(used)));
+    let read_keys = 0..2;
+    for _ in 0..3 {
+        for read in read_keys.clone() {
+            drop(deleted_rows().get(&key(read)));
+        }
     }
 
-    read_pages_through_the_pool(0, 64);
+    read_pages_through_the_pool(0, 48);
 
-    let is_kept = |slot_number| deleted_rows().get(&key(slot_number)).is_some();
-    assert!(used_keys.clone().all(is_kept));
-    assert!(!(12..14).any(is_kept));
+    let is_kept = |bitmap| deleted_rows().get(&key(bitmap)).is_some();
+    assert!(read_keys.clone().all(is_kept));
+    assert!(!(2..4).any(is_kept));
 }
 
 /// The one page slot is this worker's to fill, so it counts as a slot the
 /// pages could give and is never given.
 #[test]
-fn deleted_rows_within_their_reserve_give_way_once_the_pages_give_nothing() {
+fn deleted_rows_give_way_once_the_pages_give_nothing() {
     init_test_free_pool(2);
-    drop(insert_deleted_rows(key(7), 4));
-    release_cursor(deleted_rows());
+    insert_deleted_rows_slot(7);
     insert_page(decompressed(), key_in(&shared_file(), 4096, 4096), 8, 0);
 
     drop(memory_ctx().evict());
