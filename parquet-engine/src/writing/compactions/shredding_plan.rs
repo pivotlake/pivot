@@ -53,7 +53,7 @@ impl OutputLayout {
         Ok(Arc::new(layout))
     }
 
-    /// Sample variant columns and wake the coordinator with the resulting layout.
+    /// Choose the output layout from a sample of the input variant columns.
     pub(super) fn sample_and_plan(
         &self,
         dispatcher: &DataFlowDispatcher,
@@ -63,9 +63,7 @@ impl OutputLayout {
             return Ok(());
         }
         let sample = sample_variants(dispatcher, table, &self.variant_columns)?;
-        self.plan_from_sample(&sample)?;
-        dispatcher.waker_set().notify_all();
-        Ok(())
+        self.plan_from_sample(&sample)
     }
 
     fn plan_from_sample(

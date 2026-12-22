@@ -75,7 +75,8 @@
 //!                                └───────────────────────────┘
 //! ```
 //!
-//! Variant sampling overlaps the key merge. ColumnShredder reuses matching
+//! Variant sampling overlaps the key merge. Without sort keys, sampling
+//! finishes before the column scan starts. ColumnShredder reuses matching
 //! variant paths and converts the rest to the chosen layout.
 //!
 //! PartAssembler keeps row groups contiguous and starts sending full parts
@@ -199,6 +200,12 @@ fn run_compaction(
     layout: Arc<OutputLayout>,
     assembler: PartAssembler,
 ) -> Result<Vec<CompletedFile>, MultipartError> {
+    // Without a key merge, all column reads are queued up front. Choose the
+    // layout first so decoded columns can go straight to encoding.
+    if matches!(order, InputOrder::Sorted([]) | InputOrder::Unverified([])) {
+        layout.sample_and_plan(dispatcher, table)?;
+    }
+
     let coordinator_worker = dispatcher.next_worker();
     let jobs = gather_columns(
         dispatcher,
@@ -235,13 +242,19 @@ fn run_compaction(
         )
         .execute();
 
+    if layout.find_planned().is_some() {
+        return Ok(compaction.collect()?);
+    }
+
     // Dispatch can merge keys while the caller waits for the variant sample.
     // If planning fails, the coordinator will never receive a layout. Cancel
     // and drain all workers before returning the original error or panic.
     let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         layout.sample_and_plan(dispatcher, table)
     }));
-    if !matches!(planning, Ok(Ok(()))) {
+    if matches!(planning, Ok(Ok(()))) {
+        dispatcher.waker_set().notify_all();
+    } else {
         compaction.cancel();
     }
     let completed = compaction.collect();
