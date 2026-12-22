@@ -169,6 +169,27 @@ impl DataFileLocation {
             }
         })
     }
+
+    /// What tells the object here from every other. A remote URL's query is
+    /// left out, as it may differ between two reads of one object (a
+    /// signature, a media parameter): a [`RemoteFile`] leaves it out of what
+    /// identifies the object to the caches too.
+    pub fn identify(&self) -> LocationIdentity<'_> {
+        match self {
+            Self::Local(path) => LocationIdentity::Local(path),
+            Self::Remote { url, .. } => LocationIdentity::Remote(&url[..url::Position::AfterPath]),
+        }
+    }
+}
+
+/// What tells the object at a [`DataFileLocation`] from every other, with
+/// nothing of it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LocationIdentity<'a> {
+    /// The path of a local file.
+    Local(&'a Path),
+    /// A remote URL to the end of its path.
+    Remote(&'a str),
 }
 
 impl Debug for DataFileLocation {

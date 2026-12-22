@@ -122,6 +122,13 @@ impl<V: Cached> Cache<V> {
         }
     }
 
+    /// Whether the cache keeps what is inserted: not under its kill switch,
+    /// when [`insert`](Self::insert) builds into working memory and
+    /// [`get`](Self::get) always misses.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Build the entry for `key` straight into the cache and return it. The
     /// builder carves slabs from the fill and writes them; the slabs it
     /// carved, in order, are what the value is rebuilt over. A builder error
@@ -219,6 +226,33 @@ impl<V: Cached> Cache<V> {
             }
         });
         segments.finish()
+    }
+
+    /// Whether entries cover every byte of `[offset, offset + len)` of `file`:
+    /// whether [`get_range`](Self::get_range) would find no gap in it. Nothing
+    /// is pinned and no slot's clock is touched, so asking leaves the cache as
+    /// it was. It is a forecast, not a hold: an entry counted here may be
+    /// evicted, or its slot be mid-reclaim, by the time the range is looked
+    /// up.
+    pub fn covers_range(&self, file: &OpenFile, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if !self.enabled || self.is_empty() {
+            return false;
+        }
+        let end = offset + len;
+        let is_covered = self.files.with_table(file, |table| {
+            let mut covered_up_to = offset;
+            for (&entry_offset, entry) in table.range(offset..end) {
+                if entry_offset > covered_up_to {
+                    return false;
+                }
+                covered_up_to = entry_offset + entry.span;
+            }
+            covered_up_to >= end
+        });
+        is_covered == Some(true)
     }
 
     pub fn is_empty(&self) -> bool {
