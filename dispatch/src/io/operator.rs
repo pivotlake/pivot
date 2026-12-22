@@ -6,9 +6,9 @@
 //! asks, through the [`OperatorIO`] handle dispatch wraps around each call.
 
 use super::OpenFile;
-use crate::io::requester::resolve_read_through_cache;
+use crate::io::requester::{RequestRoute, resolve_read_through_cache};
 use crate::memory::cache::{CacheId, CompressedCache, RingCache};
-use crate::memory::{FileBytes, Slab, SlabAllocator};
+use crate::memory::{FileBytes, MissingExtent, Segment, Slab, SlabAllocator};
 use bytes::Bytes;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -60,9 +60,8 @@ impl FileRange {
     }
 }
 
-/// One requested file range, resolved: the bytes stored in the file at
-/// `offset`, served by the compressed cache. Several buffers are possible
-/// because one logical range may cross cache extents; they are in file order.
+/// The buffers for one requested range in file order. A single range can
+/// span cached blocks and direct reads into temporary slabs.
 pub struct ReadData {
     pub offset: usize,
     pub bytes: Vec<Bytes>,
@@ -127,6 +126,58 @@ pub struct PendingReadRequest {
 pub struct SlabRead {
     pub offset: usize,
     pub slab: Slab,
+}
+
+/// A pinned slice of the response and the work needed to fill it.
+/// A resident slice has no destination. Keep the bytes private until the
+/// whole logical read completes, even when later fragments finish first.
+pub struct ReadFragment {
+    data: Bytes,
+    destination: Option<ReadDestination>,
+}
+
+impl ReadFragment {
+    pub(crate) fn hit(data: Bytes) -> Self {
+        Self {
+            data,
+            destination: None,
+        }
+    }
+
+    pub(crate) fn cache_fill(data: Bytes, extent: MissingExtent) -> Self {
+        Self {
+            data,
+            destination: Some(ReadDestination::CacheFill(extent)),
+        }
+    }
+
+    pub(crate) fn direct(read: SlabRead, visible: std::ops::Range<usize>) -> Self {
+        let required_bytes = visible.end;
+        // The transport retains the writable slab even if cancellation
+        // drops the response. Nobody reads this view until I/O completes.
+        let data = Bytes::from_owner(read.slab.shared_view()).slice(visible);
+        Self {
+            data,
+            destination: Some(ReadDestination::Direct {
+                read,
+                required_bytes,
+            }),
+        }
+    }
+
+    /// Keep the bytes pinned but unread until the destination, if any, is filled.
+    pub fn into_parts(self) -> (Bytes, Option<ReadDestination>) {
+        (self.data, self.destination)
+    }
+}
+
+pub enum ReadDestination {
+    CacheFill(MissingExtent),
+    Direct {
+        read: SlabRead,
+        /// A short local read may omit trailing alignment padding.
+        required_bytes: usize,
+    },
 }
 
 /// A logical read into caller-supplied slabs, bypassing the read caches.
@@ -234,53 +285,62 @@ impl<'a> OperatorIO<'a> {
         Ok(id)
     }
 
-    /// Read arbitrary byte ranges without caching. Only local I/O needs
-    /// block alignment. The response excludes padding and keeps each range
-    /// together even when its bytes span several ring buffers.
+    /// Reuse resident bytes from the cache and read gaps directly
+    /// into temporary slabs. Each requested range yields one response location.
     pub fn read_direct_ranges(
         &mut self,
         file: OpenFile,
         ranges: impl IntoIterator<Item = FileRange>,
         allocator: &mut SlabAllocator,
+        cache: &CompressedCache,
     ) -> Result<ReadRequestId, crate::io::IORequesterError> {
         let alignment = match file {
             OpenFile::Local(_) => 4096,
             OpenFile::Remote(_) => 1,
         };
-        // Allocating can drive spill I/O, so finish before borrowing the requester.
-        let mut reads = Vec::new();
+        // Slab allocation can trigger spill I/O. Finish before borrowing the requester.
+        let mut locations = Vec::new();
         for range in ranges {
-            let mut offset = range.offset - range.offset % alignment;
-            let prefix = range.offset - offset;
-            let size = if range.len == 0 {
-                0
-            } else {
-                range
-                    .len
-                    .checked_add(prefix)
-                    .and_then(|len| len.checked_next_multiple_of(alignment))
-                    .ok_or_else(|| std::io::Error::other("direct read length overflow"))?
-            };
-            offset
-                .checked_add(size)
+            range
+                .offset
+                .checked_add(range.len)
                 .ok_or_else(|| std::io::Error::other("direct read offset overflow"))?;
-            let slabs = allocator.get_aligned_slabs(size, alignment);
-            let pieces = slabs.into_iter().map(move |slab| {
-                let read = SlabRead { offset, slab };
-                offset += read.slab.size();
-                read
-            });
-            reads.push((range, pieces));
+            let mut fragments = Vec::new();
+            for segment in cache.resident_ranges(&file, range.offset, range.len) {
+                let (start, end) = match segment {
+                    Segment::Cached { value, .. } => {
+                        fragments.push(ReadFragment::hit(value));
+                        continue;
+                    }
+                    Segment::Gap { offset, len } => (offset, offset + len),
+                };
+
+                // Local reads cover whole disk blocks. Only expose the requested
+                // bytes, even when the gap spans several destination slabs.
+                let mut offset = start - start % alignment;
+                let aligned_end = end
+                    .checked_next_multiple_of(alignment)
+                    .ok_or_else(|| std::io::Error::other("direct read length overflow"))?;
+                for slab in allocator.get_aligned_slabs(aligned_end - offset, alignment) {
+                    let visible = start.saturating_sub(offset)..(end - offset).min(slab.size());
+                    let read = SlabRead { offset, slab };
+                    offset += read.slab.size();
+                    fragments.push(ReadFragment::direct(read, visible));
+                }
+            }
+            locations.push((range, fragments));
         }
 
         let id = ReadRequestId(*self.next_request_id);
         *self.next_request_id += 1;
         self.requester.borrow_mut().request_direct_ranges(
-            self.data_flow_id,
-            self.operator_idx,
+            RequestRoute {
+                data_flow_id: self.data_flow_id,
+                operator_idx: self.operator_idx,
+            },
             id,
             file,
-            reads,
+            locations,
             self.stats,
         )?;
         Ok(id)

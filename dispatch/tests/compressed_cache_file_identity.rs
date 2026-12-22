@@ -4,8 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dispatch::io::{LocalFile, OpenFile};
-use dispatch::memory::CacheLookup;
+use dispatch::io::{LocalFile, OpenFile, ReadDestination, ReadFragment};
 use dispatch::{Dispatch, memory_ctx};
 
 /// The size of the blocks the cache holds a file in.
@@ -23,7 +22,7 @@ fn open_local(path: &Path) -> OpenFile {
 }
 
 /// Look the first block of the file at `path` up through a new open of it.
-fn look_up_first_block(path: &Path) -> Vec<CacheLookup> {
+fn look_up_first_block(path: &Path) -> Vec<ReadFragment> {
     memory_ctx()
         .page_caches()
         .compressed
@@ -38,9 +37,9 @@ fn cache_first_block(dispatch: &Dispatch, path: &Path) {
         .dispatcher()
         .run_on_worker(move || {
             for lookup in look_up_first_block(&path) {
-                let block = lookup
-                    .missing_extent()
-                    .expect("nothing of the file is cached yet");
+                let (_, Some(ReadDestination::CacheFill(block))) = lookup.into_parts() else {
+                    panic!("expected an uncached file");
+                };
                 for position in 0..block.len() {
                     let byte = pattern_at(block.file_offset() + position);
                     unsafe { *block.dest().add(position) = byte };
@@ -58,16 +57,13 @@ fn read_cached_first_block(dispatch: &Dispatch, path: &Path) -> Option<Vec<u8>> 
     dispatch
         .dispatcher()
         .run_on_worker(move || {
-            let lookups = look_up_first_block(&path);
-            if lookups
-                .iter()
-                .any(|lookup| lookup.missing_extent().is_some())
-            {
-                return None;
-            }
             let mut cached = Vec::new();
-            for lookup in lookups {
-                cached.extend_from_slice(&lookup.into_data());
+            for lookup in look_up_first_block(&path) {
+                let (bytes, destination) = lookup.into_parts();
+                if destination.is_some() {
+                    return None;
+                }
+                cached.extend_from_slice(&bytes);
             }
             Some(cached)
         })

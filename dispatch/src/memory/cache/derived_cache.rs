@@ -332,14 +332,14 @@ impl<V: Cached> RingCache for Cache<V> {
 
 /// Accumulates a range lookup's segments in file order, filling the stretches
 /// between entries with gaps and merging adjacent gaps.
-struct SegmentList<V> {
+pub(super) struct SegmentList<V> {
     segments: Vec<Segment<V>>,
     cursor: usize,
     end: usize,
 }
 
 impl<V> SegmentList<V> {
-    fn new(offset: usize, len: usize) -> Self {
+    pub(super) fn new(offset: usize, len: usize) -> Self {
         Self {
             segments: Vec::new(),
             cursor: offset,
@@ -347,7 +347,7 @@ impl<V> SegmentList<V> {
         }
     }
 
-    fn push_cached(&mut self, offset: usize, span: usize, value: V) {
+    pub(super) fn push_cached(&mut self, offset: usize, span: usize, value: V) {
         self.push_gap_up_to(offset);
         self.segments.push(Segment::Cached {
             offset,
@@ -377,7 +377,7 @@ impl<V> SegmentList<V> {
         self.cursor = offset;
     }
 
-    fn finish(mut self) -> Vec<Segment<V>> {
+    pub(super) fn finish(mut self) -> Vec<Segment<V>> {
         self.push_gap_up_to(self.end);
         self.segments
     }

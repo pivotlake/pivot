@@ -3,7 +3,7 @@
 //! installs its own single-worker memory context with the standard setup.
 
 use super::*;
-use crate::io::{LocalFile, OpenFile};
+use crate::io::{LocalFile, OpenFile, ReadDestination, ReadFragment};
 use crate::memory::BUFFER_SIZE;
 use crate::memory::context::{init_test_free_pool, memory_ctx};
 use bytes::Bytes;
@@ -122,12 +122,20 @@ fn release_cursor(cache: &dyn RingCache) {
     memory_ctx().fill_cursor(cache.id()).release();
 }
 
+fn first_fill(fragments: Vec<ReadFragment>) -> MissingExtent {
+    let (_, destination) = fragments.into_iter().next().unwrap().into_parts();
+    let Some(ReadDestination::CacheFill(extent)) = destination else {
+        panic!("expected an uncached range");
+    };
+    extent
+}
+
 /// Cache one whole slot of `shared_file()`'s compressed bytes at slot-aligned offset
 /// `slot_number * BUFFER_SIZE`, touched a few times since, so it holds lives
 /// like any extent an earlier query used. Returns its slot.
 fn insert_compressed_slot(slot_number: usize) -> usize {
     let lookups = compressed().get(&shared_file(), slot_number * BUFFER_SIZE, BUFFER_SIZE);
-    let missing = lookups[0].missing_extent().unwrap();
+    let missing = first_fill(lookups);
     missing.commit();
     let slot = memory_ctx().fill_cursor(compressed().id()).slot();
     for _ in 0..3 {
@@ -140,7 +148,7 @@ fn insert_compressed_slot(slot_number: usize) -> usize {
 /// the slot it was packed into.
 fn insert_compressed(offset: usize, len: usize) -> usize {
     let lookups = compressed().get(&shared_file(), offset, len);
-    let missing = lookups[0].missing_extent().unwrap();
+    let missing = first_fill(lookups);
     missing.commit();
     memory_ctx().fill_cursor(compressed().id()).slot()
 }
@@ -162,8 +170,8 @@ fn insert_decompressed_slot(offset: usize, len: usize) -> usize {
 fn compressed_has_misses(offset: usize, len: usize) -> bool {
     compressed()
         .get(&shared_file(), offset, len)
-        .iter()
-        .any(|l| l.missing_extent().is_some())
+        .into_iter()
+        .any(|fragment| fragment.into_parts().1.is_some())
 }
 
 /// Take every slot still in the free pool as working memory, so the next
@@ -428,6 +436,45 @@ fn shapes(segments: &[Segment<DecompressedPage>]) -> Vec<Shape> {
             } => Shape::Cached(*offset, *span, value.header[0][0]),
         })
         .collect()
+}
+
+#[test]
+fn resident_ranges_clip_hits_and_skip_unfinished_blocks() {
+    init_test_free_pool(2);
+    let file = shared_file();
+    let reads = compressed().get(&file, 0, BUFFER_SIZE);
+    let prefix = BUFFER_SIZE / 2;
+    first_fill(reads).commit_prefix(prefix);
+
+    let segments = compressed().resident_ranges(&file, prefix - 10, 30);
+
+    assert!(matches!(segments.as_slice(), [
+        Segment::Cached { span: 10, value, .. },
+        Segment::Gap { offset, len: 20 }
+    ] if *offset == prefix && value.len() == 10));
+}
+
+#[test]
+fn resident_ranges_return_gaps_on_both_sides_of_a_hit() {
+    init_test_free_pool(2);
+    let file = shared_file();
+    let reads = compressed().get(&file, BUFFER_SIZE, BUFFER_SIZE);
+    first_fill(reads).commit();
+
+    let segments = compressed().resident_ranges(&file, BUFFER_SIZE - 10, BUFFER_SIZE + 30);
+
+    assert!(matches!(
+        segments.as_slice(),
+        [
+            Segment::Gap { len: 10, .. },
+            Segment::Cached {
+                offset: BUFFER_SIZE,
+                span: BUFFER_SIZE,
+                ..
+            },
+            Segment::Gap { len: 20, .. },
+        ]
+    ));
 }
 
 #[test]

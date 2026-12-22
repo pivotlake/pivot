@@ -41,6 +41,16 @@ fn test_dispatcher() -> &'static DataFlowDispatcher {
         .dispatcher()
 }
 
+/// Read footers in a separate cache. For small fixtures the footer probe
+/// covers the entire file, which would make even cold scans hit the cache.
+fn footer_dispatcher() -> &'static DataFlowDispatcher {
+    const FOOTER_BUFFERS: usize = 64;
+    static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+    DISPATCH
+        .get_or_init(|| Dispatch::spin_up(1, FOOTER_BUFFERS, None))
+        .dispatcher()
+}
+
 /// A row group with the columns `key` and `second_key`. Each entry of
 /// `keys` is one row.
 fn row_group(keys: &[(Option<i64>, i64)]) -> RecordBatch {
@@ -81,7 +91,7 @@ fn write_table_with(
         writer.close().unwrap();
         paths.push(path);
     }
-    let table = ParquetTable::from_files(test_dispatcher(), &paths, &[]).unwrap();
+    let table = ParquetTable::from_files(footer_dispatcher(), &paths, &[]).unwrap();
     (directory, Arc::new(table))
 }
 
@@ -664,30 +674,71 @@ fn encodes_every_column_without_waiting_for_flushes() {
     assert_eq!(columns.len(), 8);
 }
 
+fn warm_columns(table: &Arc<ParquetTable>, columns: &[usize]) {
+    parquet_engine::table_input(
+        test_dispatcher(),
+        table,
+        Projection::columns(columns.iter().copied()),
+        false,
+    )
+    .collect()
+    .unwrap();
+}
+
 #[test]
-fn compaction_bypasses_warm_query_caches() {
+fn compaction_reuses_warm_sort_keys_and_payload_pages() {
     let properties = WriterProperties::builder()
         .set_compression(parquet::basic::Compression::SNAPPY)
         .build();
     let (directory, table) = write_table_with(&[vec![row_group_of_keys(0..1000)]], properties);
-    let query = || {
-        parquet_engine::table_input(
-            test_dispatcher(),
-            &table,
-            dispatch::Projection::columns([0, 1]),
-            false,
-        )
-    };
-    query().collect().unwrap();
-    // The warmed query can still return its cached rows after the file
-    // becomes unreadable. Compaction must notice the missing bytes.
+    warm_columns(&table, &[0, 1]);
     File::create(directory.path().join("input-0.parquet")).unwrap();
 
-    let result = compact(&table, &["key".into()], None);
-    let (_, cached_query) = query().collect_with_stats().unwrap();
+    let (_, values) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(values, (0..1000).collect::<Vec<_>>());
+}
+
+#[test]
+fn compaction_joins_a_cached_page_prefix_to_a_direct_read() {
+    use std::io::Write;
+    let properties = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let (directory, table) = write_table_with(&[vec![row_group_of_keys(0..2000)]], properties);
+    warm_columns(&table, &[0]);
+    // The last block of the key column includes the start of the payload.
+    // Erase its page header on disk so only the cached prefix is usable.
+    let payload_start = table.row_groups()[0].columns[1].data_page_offset as usize;
+    let mut file = File::options()
+        .write(true)
+        .open(directory.path().join("input-0.parquet"))
+        .unwrap();
+    file.write_all(&vec![0; payload_start + 1]).unwrap();
+
+    let (_, values) = ordered_rows(&table, &["key"]);
+
+    assert_eq!(values, (0..2000).collect::<Vec<_>>());
+}
+
+#[test]
+fn compaction_does_not_warm_either_query_cache() {
+    let properties = WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .build();
+    let (directory, table) = write_table_with(&[vec![row_group_of_keys(0..1000)]], properties);
+    compact(&table, &["key".into()], None).unwrap();
+    File::create(directory.path().join("input-0.parquet")).unwrap();
+
+    let result = parquet_engine::table_input(
+        test_dispatcher(),
+        &table,
+        Projection::columns([0, 1]),
+        false,
+    )
+    .collect();
 
     assert!(result.is_err());
-    assert_eq!(cached_query.disk_requests, 0);
 }
 
 #[test]
@@ -1091,7 +1142,7 @@ fn variant_table(files: &[&[&str]]) -> (TempDir, Arc<ParquetTable>) {
         std::fs::write(&path, &encoded[0]).unwrap();
         paths.push(path);
     }
-    let table = ParquetTable::from_files(test_dispatcher(), &paths, &[]).unwrap();
+    let table = ParquetTable::from_files(footer_dispatcher(), &paths, &[]).unwrap();
     (directory, Arc::new(table))
 }
 

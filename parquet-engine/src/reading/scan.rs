@@ -28,8 +28,9 @@ use crate::{
 };
 
 /// Builds a scan from requests that specify the columns and rows to read
-/// from each input row group. It bypasses both page caches and emits decoded
-/// batches with the input row group and position of each row.
+/// from each input row group. Reuse resident pages and compressed bytes,
+/// reading gaps directly without filling either cache. Each decoded row
+/// carries its input row group and position.
 ///
 /// Non-key reads prefer earlier requests so the coordinator can assemble
 /// output groups sooner. Parallel workers can still finish out of order.
@@ -66,7 +67,7 @@ pub(crate) fn compaction_scan(
     let buffers = OperatorSpec::new(dispatcher.clone(), fetchers);
     read_parquet(
         buffers,
-        false, // use_page_cache
+        false, // populate_page_cache
         prefer_request_order,
         true, // add_row_group_metadata
         Arc::new(Vec::new()),
@@ -78,7 +79,7 @@ pub(crate) fn compaction_scan(
 /// [`RowGroupBuffer`]s, producing decoded `RecordBatch`es.
 fn read_parquet<OF>(
     input: OperatorSpec<RowGroupBuffer, OF>,
-    use_page_cache: bool,
+    populate_page_cache: bool,
     prefer_request_order: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
@@ -104,7 +105,7 @@ where
             shared_work_queue_waking_io_waiters(workers)
                 .into_iter()
                 .collect(),
-            use_page_cache,
+            populate_page_cache,
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
@@ -118,7 +119,7 @@ where
         decode_pages(
             pages,
             stealable(topology).into_iter().collect(),
-            use_page_cache,
+            populate_page_cache,
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
@@ -131,7 +132,7 @@ where
 fn decode_pages(
     pages: OperatorSpec<CompressedPage, impl OperatorFactory<CompressedPage> + 'static>,
     page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
-    use_page_cache: bool,
+    populate_page_cache: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
@@ -141,7 +142,9 @@ fn decode_pages(
     let decompressed = pages.chain(
         page_channels,
         (0..n)
-            .map(|_| DecompressorFactory { use_page_cache })
+            .map(|_| DecompressorFactory {
+                use_page_cache: populate_page_cache,
+            })
             .collect(),
     );
     // Two allocators per worker: one for the dictionaries its range cutter
@@ -278,7 +281,7 @@ pub fn table_input_with_filter_and_eq_predicates(
     let input = OperatorSpec::new(dispatcher.clone(), factories);
     read_parquet(
         input,
-        true,  // use_page_cache
+        true,  // populate_page_cache
         false, // prefer_request_order
         add_row_group_metadata,
         eq_predicates,
@@ -351,7 +354,7 @@ pub fn materialize(
     let input = OperatorSpec::new(dispatcher, factories);
     read_parquet(
         input,
-        true,  // use_page_cache
+        true,  // populate_page_cache
         false, // prefer_request_order
         false, // add_row_group_metadata
         Arc::new(Vec::new()),

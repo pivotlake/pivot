@@ -46,7 +46,7 @@ mod operator;
 pub use operator::TestOperatorIO;
 pub use operator::{
     FileRange, OperatorIO, PendingDirectReadRequest, PendingReadRequest, PendingWriteRequest,
-    ReadData, ReadRequestId, ReadResponse, SlabRead, WriteRequestId,
+    ReadData, ReadDestination, ReadFragment, ReadRequestId, ReadResponse, SlabRead, WriteRequestId,
 };
 
 mod cached_http;

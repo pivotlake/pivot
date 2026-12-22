@@ -64,9 +64,8 @@ pub enum CachedColumnChunk {
 }
 
 impl RowGroupRequest {
-    /// A cached scan reads only gaps between resident pages. A direct
-    /// scan requests the same file ranges without consulting the cache.
-    pub fn from(metadata_handle: QueryRowGroupMetadata, use_page_cache: bool) -> Self {
+    /// Reuse resident decompressed pages and ask dispatch for the remaining bytes.
+    pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf
@@ -82,10 +81,6 @@ impl RowGroupRequest {
                 }
                 let mut parts = Vec::new();
                 let mut request_range = |range: FileRange| {
-                    if !use_page_cache {
-                        parts.push(ColumnChunkReference::ToRead(range));
-                        return;
-                    }
                     let cache = &memory_ctx().page_caches().decompressed;
                     for segment in cache.get_range(&open_file, range.offset, range.len) {
                         parts.push(match segment {
