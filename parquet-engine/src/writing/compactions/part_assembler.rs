@@ -27,7 +27,7 @@ const MAX_PART_NUMBER: usize = 10_000;
 /// Page workers can finish in any order. Page zero of each leaf tells us
 /// how many more pages to expect before we can write the column.
 #[derive(Default)]
-struct IncompleteColumn {
+struct PendingColumn {
     /// Footer fields by primitive leaf index.
     leaves: BTreeMap<usize, EncodedLeaf>,
     /// Total leaves in the column, known once any first page arrives.
@@ -38,8 +38,8 @@ struct IncompleteColumn {
     pages: BTreeMap<(usize, usize), EncodedPage>,
 }
 
-impl IncompleteColumn {
-    fn add(&mut self, column_page: ColumnPage) -> bool {
+impl PendingColumn {
+    fn add(&mut self, column_page: ColumnPage) {
         let position = column_page.position;
         if let Some(metadata) = position.metadata {
             self.expected_leaves = metadata.leaf_count;
@@ -48,6 +48,9 @@ impl IncompleteColumn {
         }
         self.pages
             .insert((position.leaf_index, position.page_index), column_page.page);
+    }
+
+    fn is_complete(&self) -> bool {
         self.expected_leaves != 0
             && self.leaves.len() == self.expected_leaves
             && self.pages.len() == self.expected_pages
@@ -67,37 +70,47 @@ impl IncompleteColumn {
 
 #[derive(Default)]
 struct RowGroup {
-    /// Partially encoded columns by top-level schema index.
-    incomplete: BTreeMap<usize, IncompleteColumn>,
-    /// Encoded bytes waiting for earlier groups to finish.
+    /// Columns awaiting pages or an earlier column, keyed by top-level schema index.
+    pending_columns: BTreeMap<usize, PendingColumn>,
+    /// First top-level column not yet written into the row group.
+    next_column: usize,
+    /// Consecutive column bytes ready for upload.
     buffered: FileBytes,
-    /// Total encoded length, including bytes already sent to upload workers.
-    byte_length: usize,
-    /// Footer chunks by top-level schema index. Bytes can arrive in any order.
-    columns: BTreeMap<usize, Vec<AssembledColumnChunk>>,
+    /// Length of the prefix already transferred to the output file.
+    sent_bytes: usize,
+    /// One footer chunk per primitive leaf, in physical and schema order.
+    chunks: Vec<AssembledColumnChunk>,
 }
 
 impl RowGroup {
-    fn append(&mut self, page: ColumnPage) -> UnaryResult<usize> {
+    /// Returns true when more consecutive bytes are ready to upload.
+    fn append(&mut self, page: ColumnPage) -> UnaryResult<bool> {
         let column_index = page.position.column_index;
-        if !self.incomplete.entry(column_index).or_default().add(page) {
-            return Ok(0);
-        }
-        let column = self.incomplete.remove(&column_index).unwrap();
-        let mut chunks = Vec::with_capacity(column.leaves.len());
-        let mut bytes = FileBytes::new();
-        for leaf in column.into_leaves() {
-            let mut chunk = write_leaf_chunk(&mut bytes, leaf)?;
-            chunk.rebase(self.byte_length);
-            chunks.push(chunk);
-        }
-        let column_bytes = bytes.len();
-        self.byte_length += column_bytes;
-        self.buffered.append(bytes);
-        if self.columns.insert(column_index, chunks).is_some() {
+        if column_index < self.next_column {
             return Err(WriteError::Schema("duplicate output column".into()).into());
         }
-        Ok(column_bytes)
+        let column = self.pending_columns.entry(column_index).or_default();
+        column.add(page);
+        if column_index != self.next_column || !column.is_complete() {
+            return Ok(false);
+        }
+
+        // Range readers such as parquet-java locate the row group from the
+        // first schema column. Drain only the consecutive completed columns.
+        while self
+            .pending_columns
+            .get(&self.next_column)
+            .is_some_and(PendingColumn::is_complete)
+        {
+            let column = self.pending_columns.remove(&self.next_column).unwrap();
+            for leaf in column.into_leaves() {
+                let mut chunk = write_leaf_chunk(&mut self.buffered, leaf)?;
+                chunk.rebase(self.sent_bytes);
+                self.chunks.push(chunk);
+            }
+            self.next_column += 1;
+        }
+        Ok(true)
     }
 }
 
@@ -290,17 +303,15 @@ impl PartAssembler {
                 break;
             };
             self.buffered_bytes -= group.buffered.len();
+            group.sent_bytes += group.buffered.len();
             file.append(std::mem::take(&mut group.buffered), output)?;
-            if group.columns.len() < self.layout.declared_schema.fields().len() {
+            if group.next_column < self.layout.declared_schema.fields().len() {
                 break;
             }
 
-            let columns = std::mem::take(&mut group.columns)
-                .into_values()
-                .flatten()
-                .collect();
-            file.groups.push((group.byte_length, columns));
-            file.body_bytes += group.byte_length;
+            file.groups
+                .push((group.sent_bytes, std::mem::take(&mut group.chunks)));
+            file.body_bytes += group.sent_bytes;
             self.next_group += 1;
         }
         Ok(())
@@ -322,11 +333,10 @@ impl Unary<ColumnPage, Part> for PartAssembler {
         io: &mut OperatorIO,
     ) -> UnaryResult<()> {
         let index = page.position.row_group_index;
-        let added_bytes = self.groups[index].append(page)?;
-        if added_bytes == 0 {
+        self.buffered_bytes += page.page.bytes.len();
+        if !self.groups[index].append(page)? {
             return Ok(());
         }
-        self.buffered_bytes += added_bytes;
         self.send_ready_parts(output, false)?;
         self.start_upload(output, io)?;
         Ok(())

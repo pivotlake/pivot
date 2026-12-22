@@ -66,13 +66,8 @@ fn compact(
 fn assert_contiguous(metadata: &parquet::file::metadata::ParquetMetaData) {
     let mut end = b"PAR1".len() as u64;
     for group in metadata.row_groups() {
-        let mut ranges: Vec<_> = group
-            .columns()
-            .iter()
-            .map(|column| column.byte_range())
-            .collect();
-        ranges.sort_unstable();
-        for (offset, length) in ranges {
+        for column in group.columns() {
+            let (offset, length) = column.byte_range();
             assert_eq!(offset, end);
             end += length;
         }

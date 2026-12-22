@@ -723,6 +723,23 @@ fn encodes_every_column_without_waiting_for_flushes() {
     assert_eq!(columns.len(), 8);
 }
 
+#[test]
+fn row_groups_store_columns_in_schema_order_even_when_the_sort_key_is_third() {
+    let (_directory, table) = write_table(&[vec![rows_with_seven_non_key_columns()]]);
+
+    let bytes = compact(&table, &["key".into()], Some(OUTPUT_ROW_GROUP_ROWS)).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+
+    let mut next_offset = b"PAR1".len() as u64;
+    for group in reader.metadata().row_groups() {
+        for column in group.columns() {
+            let (offset, length) = column.byte_range();
+            assert_eq!(offset, next_offset);
+            next_offset += length;
+        }
+    }
+}
+
 fn warm_columns(table: &Arc<ParquetTable>, columns: &[usize]) {
     parquet_engine::table_input(
         test_dispatcher(),
