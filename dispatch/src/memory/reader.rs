@@ -99,9 +99,13 @@ impl<'a, 'b> MultiBufferReader<'a, 'b> {
     /// boundaries if needed.
     #[inline(always)]
     pub fn read_fixed_slice<const N: usize>(&mut self) -> [u8; N] {
+        if let Some(&value) = self.current_slice().first_chunk::<N>() {
+            self.position.offset += N;
+            return value;
+        }
+
         let mut bytes = [0; N];
-        self.read_exact(&mut bytes)
-            .expect("truncated fixed-width value");
+        assert_eq!(self.copy_into(&mut bytes), N, "truncated fixed-width value");
         bytes
     }
 
@@ -203,11 +207,13 @@ impl<'a, 'b> MultiBufferReader<'a, 'b> {
             shift += 7;
         }
     }
-}
 
-impl<'a, 'b> Read for MultiBufferReader<'a, 'b> {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    /// Fill the destination across buffers, stopping at the end of the stream.
+    /// Keep this inlined so LLVM can keep the cursor in a register between
+    /// fixed-width reads. Calling read_exact here slowed down dictionary scans
+    /// and RLE decoding even when every value fit in the current buffer.
+    #[inline(always)]
+    fn copy_into(&mut self, buf: &mut [u8]) -> usize {
         let mut written = 0;
         while written < buf.len() {
             let chunk = self.take_chunk(buf.len() - written);
@@ -217,7 +223,14 @@ impl<'a, 'b> Read for MultiBufferReader<'a, 'b> {
             buf[written..written + chunk.len()].copy_from_slice(chunk);
             written += chunk.len();
         }
-        Ok(written)
+        written
+    }
+}
+
+impl<'a, 'b> Read for MultiBufferReader<'a, 'b> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(self.copy_into(buf))
     }
 }
 
@@ -241,6 +254,19 @@ mod tests {
 
         assert_eq!(value, b"bcde");
         assert_eq!(reader.read_u8(), b'f');
+    }
+
+    #[test]
+    fn a_fixed_width_read_can_end_exactly_at_a_buffer_boundary() {
+        let buffers = [Bytes::from_static(b"_12345678"), Bytes::from_static(b"9")];
+        let mut position = ReaderPosition::default();
+        let mut reader = MultiBufferReader::new(&buffers, &mut position);
+        reader.skip(1);
+
+        let value = reader.read_fixed_slice::<8>();
+
+        assert_eq!(&value, b"12345678");
+        assert_eq!(reader.read_u8(), b'9');
     }
 
     #[test]
