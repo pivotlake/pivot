@@ -122,7 +122,7 @@ impl Aggregate {
                     // An integer key groups at its declared width, as a plain
                     // column of that width does, so the key column comes out
                     // in the type the plan declares for it.
-                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => result,
+                    Type::UInt16 | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => result,
                     _ => canonical_input_type(&result).ok_or(
                         Error::DataTypeNotSupportedForGroupBy {
                             column: None,
@@ -927,6 +927,19 @@ mod tests {
         );
 
         assert_eq!(rows, [serde_json::json!({"total":65537,"lo":2,"hi":65535})]);
+    }
+
+    #[rstest]
+    fn computed_unsigned_smallint_key_keeps_its_type(mut testing_planner: TestingPlanner) {
+        let values = Arc::new(arrow_array::UInt16Array::from(vec![1, 11, 2]));
+        testing_planner.add_table("measurements", &[("v", Type::UInt16, values)]);
+
+        let batches = run_batches(
+            &mut testing_planner,
+            "SELECT v % 10 AS k, COUNT(*) FROM measurements GROUP BY v % 10",
+        );
+
+        assert_eq!(batches[0].schema().field(0).data_type(), &DataType::UInt16);
     }
 
     #[rstest]
