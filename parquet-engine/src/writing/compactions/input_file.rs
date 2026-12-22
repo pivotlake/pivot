@@ -199,7 +199,7 @@ impl InputFile {
     }
 
     /// Admit only the next complete group, leaving later groups buffered.
-    pub(super) fn load_next_group(&mut self, order_by: &[OrderBy]) -> Result<bool, ArrowError> {
+    pub(super) fn load_next_group(&mut self, order_by: &[OrderBy]) -> dispatch::UnaryResult<bool> {
         let Some(group) = self
             .row_groups
             .pop_front_if(|group| group.remaining_rows == 0)
@@ -226,11 +226,11 @@ impl InputFile {
                 None => true,
             };
             if !ordered || !boundary_ordered {
-                return Err(ArrowError::InvalidArgumentError(format!(
-                    "cannot compact {}: rows in or before row group {} violate the declared sort order",
-                    group.metadata.open_file.location(),
-                    group.metadata.file_row_group_idx
-                )));
+                return Err(crate::op_err(super::error::UnsortedInput {
+                    file: group.metadata.open_file.location(),
+                    row_group: group.metadata.file_row_group_idx,
+                    table_row_group: group.table_row_group_index,
+                }));
             }
             if !self.row_groups.is_empty() {
                 self.previous_group_last_key = Some(self.slice_last_loaded_key());

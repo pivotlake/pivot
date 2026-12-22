@@ -193,6 +193,8 @@ pub enum Error {
         "the partition layout of the table at `{location}` changed during the write. Retry the statement"
     )]
     PartitionLayoutChanged { location: String },
+    #[error("skipping input {0:?} because its rows violate the declared sort order")]
+    UnsortedInput(ObjectPath),
     #[error("writing a compaction: {0}")]
     MultipartCompaction(#[from] parquet_engine::writing::compactions::MultipartError),
     #[error("table at `{location}` commit conflict: input file `{file}` is no longer active")]

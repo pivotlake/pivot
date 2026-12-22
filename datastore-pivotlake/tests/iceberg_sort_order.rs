@@ -225,21 +225,28 @@ fn compaction_verifies_adopted_files_and_records_the_merged_order() {
 }
 
 #[test]
-fn compaction_rejects_unordered_adopted_rows_without_replacing_files() {
+fn compaction_skips_unordered_adopted_rows_without_replacing_files() {
     let mut db = adopt_with_sort_key(&[&[3, 1, 2]]);
     let before = read_live_sort_order_ids(&db.table_path("events"));
 
-    let error = db.try_compact("events", true).unwrap_err();
+    db.compact("events", true);
 
-    assert!(error.contains("declared sort order"), "{error}");
     assert_eq!(read_live_sort_order_ids(&db.table_path("events")), before);
 }
 
 #[test]
-fn compaction_rejects_a_decreasing_key_between_adopted_groups() {
+fn compaction_merges_other_files_when_keys_decrease_between_adopted_groups() {
     let mut db = adopt_with_sort_key(&[&[1, 4], &[3, 5]]);
+    db.execute("INSERT INTO events VALUES (6), (1)");
 
-    let error = db.try_compact("events", true).unwrap_err();
+    db.compact("events", true);
 
-    assert!(error.contains("declared sort order"), "{error}");
+    let live = read_live_sort_order_ids(&db.table_path("events"));
+    assert_eq!(live.len(), 2);
+    let sorted = live.iter().find(|(_, order)| *order == Some(1)).unwrap();
+    assert_eq!(read_values_in_file_order(&sorted.0), [1, 2, 5, 6].map(Some));
+    assert!(
+        live.iter()
+            .any(|(path, order)| path.ends_with("a.parquet") && order.is_none())
+    );
 }

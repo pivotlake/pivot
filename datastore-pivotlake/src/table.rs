@@ -473,12 +473,8 @@ impl CatalogTable {
             .zip(self.table.find_file_entries(partition, &input_paths)?)
             .map(|(path, entry)| entry.ok_or_else(|| self.conflict_at(path)))
             .collect::<crate::Result<Vec<FileEntry>>>()?;
-        let row_groups = self
-            .table
-            .row_groups(inputs)?
-            .into_iter()
-            .flatten()
-            .collect();
+        let groups_by_file = self.table.row_groups(inputs)?;
+        let row_groups = groups_by_file.iter().flatten().cloned().collect();
         let parquet = Arc::new(ParquetTable::new(row_groups));
         // The selector guarantees that all inputs share one partition, whose
         // tuple the table records for each of them.
@@ -511,7 +507,22 @@ impl CatalogTable {
                 row_group_rows: parquet_engine::writing::ROW_GROUP_ROWS,
                 target_file_bytes: usize::try_from(max_output_file_size).unwrap_or(usize::MAX),
             },
-        )?;
+        )
+        .map_err(|error| {
+            if let Some(index) = error.unsorted_input_row_group() {
+                // A file can have no row groups. Use the original grouping to
+                // recover the exact manifest path, including for adopted files.
+                let path = groups_by_file
+                    .iter()
+                    .zip(input_paths)
+                    .flat_map(|(groups, path)| std::iter::repeat_n(path, groups.len()))
+                    .nth(index)
+                    .expect("the merge reported an input row group");
+                Error::UnsortedInput(path)
+            } else {
+                error.into()
+            }
+        })?;
         let sorted_by = Arc::<[String]>::from(sort_by);
         Ok(files
             .into_iter()

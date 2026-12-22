@@ -34,6 +34,8 @@ struct WrittenMerges {
     outputs: Vec<TableFile>,
     /// Why a merge was not written, the first one when several were not.
     failure: Option<Error>,
+    /// Leave these inputs in the table and out of further merges this round.
+    unsorted: Vec<ObjectPath>,
 }
 
 impl MergeBatch {
@@ -113,10 +115,16 @@ impl MergeBatch {
             inputs: Vec::new(),
             outputs: Vec::new(),
             failure: None,
+            unsorted: Vec::new(),
         };
         for (mut inputs, outputs) in merges.into_iter().zip(merged) {
             let outputs = match outputs {
                 Ok(outputs) => outputs,
+                Err(Error::UnsortedInput(path)) => {
+                    warn!(table = %name, file = ?path, "skipping file outside the declared sort order");
+                    written.unsorted.push(path);
+                    continue;
+                }
                 Err(error) => {
                     written.failure.get_or_insert(error);
                     continue;
@@ -165,10 +173,8 @@ pub(super) struct MergeOutcome {
     pub(super) reserved_paths: Vec<ObjectPath>,
     /// The version of the table the inputs were selected from.
     pub(super) selected_at_version: u64,
-    /// Whether every merge was written and their commit swapped them in,
-    /// or why not. The merges written beside one that failed are committed
-    /// all the same.
-    pub(super) committed: Result<()>,
+    /// On success, paths to exclude from the remainder of this round.
+    pub(super) committed: Result<Vec<ObjectPath>>,
 }
 
 /// Write the merges of `batch` and swap them into the table in one commit
@@ -240,7 +246,7 @@ async fn write_and_commit_merges(
     name: SchemaQualifiedTableName,
     batch: MergeBatch,
     selection: MergeSelection,
-) -> Result<()> {
+) -> Result<Vec<ObjectPath>> {
     let table = datastore
         .table_handle_by_id(&id)
         .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
@@ -255,8 +261,9 @@ async fn write_and_commit_merges(
         inputs,
         outputs,
         failure,
+        unsorted,
     } = written;
-    let all_written = failure.map_or(Ok(()), Err);
+    let all_written = failure.map_or(Ok(unsorted), Err);
     if inputs.is_empty() {
         return all_written;
     }

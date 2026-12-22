@@ -113,8 +113,9 @@ pub use operations::unary::filter::{
     RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
 };
 pub use operations::{
-    Built, BuiltNullary, BuiltUnary, JoinBuildFilter, JoinKind, JoinResidualFn, JoinResidualSpec,
-    JoinSpec, KeyBitset, KeyBitsetSlot, RangeCompare, RangeJoinSpec,
+    Built, BuiltNullary, BuiltUnary, Error as OperationError, JoinBuildFilter, JoinKind,
+    JoinResidualFn, JoinResidualSpec, JoinSpec, KeyBitset, KeyBitsetSlot, RangeCompare,
+    RangeJoinSpec,
 };
 #[cfg(feature = "perf")]
 pub use profiler::worker_tids;

@@ -685,9 +685,9 @@ impl CompacterActor {
                 .expect("a merge in flight is counted in its partition");
             progress.merging.swap_remove(finished_merge);
             match merge.committed {
-                // The commit published the version the next pass selects
-                // from, which brings the lists to it.
-                Ok(()) => {}
+                // Release the other inputs so they can be selected again
+                // without the file that prevented their merge.
+                Ok(unsorted) => progress.reserved.extend(unsorted),
                 Err(Error::CommitConflict { file, .. }) => {
                     // The merge's outputs are already deleted; have the table
                     // refreshed to see what the conflicting writer left.
@@ -792,8 +792,7 @@ struct RoundProgress {
     finished: HashSet<PartitionHandle>,
     /// The partition of each merge in flight.
     merging: Vec<PartitionHandle>,
-    /// The inputs of the merges in flight, which no second merge may
-    /// claim.
+    /// Inputs of in-flight merges and unsorted files skipped for this round.
     reserved: HashSet<ObjectPath>,
 }
 
@@ -884,7 +883,7 @@ async fn drain_merges(in_flight: &mut JoinSet<MergeOutcome>) {
             Err(error) => warn!(error = %error, "compaction merge panicked"),
             // The next round brings the lists to the version a merge
             // committed here.
-            Ok(Ok(())) => {}
+            Ok(Ok(_)) => {}
         }
     }
 }
