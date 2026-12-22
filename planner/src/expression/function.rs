@@ -401,6 +401,18 @@ impl Function {
                                 continue;
                             };
                             converted.clear();
+                            // An ASCII string keeps its length, so its copy is
+                            // converted in place, many bytes at a time.
+                            if value.is_ascii() {
+                                converted.push_str(value);
+                                if uppercase {
+                                    converted.make_ascii_uppercase();
+                                } else {
+                                    converted.make_ascii_lowercase();
+                                }
+                                result.append_value(&converted);
+                                continue;
+                            }
                             // DuckDB folds constants one codepoint at a time, including ß and İ.
                             converted.extend(value.chars().map(|character| {
                                 if character.is_ascii() {
@@ -624,6 +636,15 @@ mod scalar_tests {
         assert_eq!(rows[0]["u"], "ÉTÉ");
         assert_eq!(rows[0]["l"], "été");
         assert!(rows[1]["u"].is_null() && rows[1]["l"].is_null());
+    }
+
+    #[rstest]
+    fn ascii_case_conversion(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT upper(name) AS u, lower(upper(name)) AS l FROM example_table WHERE a = 1";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"u":"ALICE", "l":"alice"})]);
     }
 
     #[rstest]
