@@ -2860,7 +2860,6 @@ mod tests {
         use super::*;
         use std::net::TcpStream;
 
-        // Longer than a learned fast response deadline, shorter than the first retry.
         const SLOW_RESPONSE: Duration = Duration::from_millis(500);
 
         fn slow_headers(socket: &mut TcpStream) -> std::io::Result<()> {
@@ -2871,11 +2870,17 @@ mod tests {
             )
         }
 
-        fn slow_body(socket: &mut TcpStream) -> std::io::Result<()> {
+        // Keep the first attempt open until the client abandons it. A fixed
+        // sleep can accidentally fit inside a deadline learned on a busy host.
+        fn stall_until_retry(socket: &mut TcpStream) -> std::io::Result<()> {
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            Ok(())
+        }
+
+        fn stall_body(socket: &mut TcpStream) -> std::io::Result<()> {
             send_headers(socket, 1)?;
-            // Longer than the warm GET deadline for a small range.
-            thread::sleep(Duration::from_millis(510));
-            socket.write_all(b"x")
+            stall_until_retry(socket)
         }
 
         const LARGE_RANGE_BYTES: usize = 1024 * 1024;
@@ -2901,13 +2906,13 @@ mod tests {
             socket.write_all(headers.as_bytes())
         }
 
-        /// Serve each attempt independently so a timed-out response never
-        /// delays the retry. An empty connection tells the server to stop.
+        /// Apply the test's delay only to the first attempt. Answer retries
+        /// immediately. An empty connection tells the server to stop.
         fn get_retries(
             requester: &mut IORequester,
             size: usize,
             connect_pause: Duration,
-            respond: fn(&mut TcpStream) -> std::io::Result<()>,
+            first_response: fn(&mut TcpStream) -> std::io::Result<()>,
         ) -> u64 {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -2917,14 +2922,18 @@ mod tests {
             let request = pending_direct_read(file, &[FileRange::new(0, size)]);
             let server = thread::spawn(move || {
                 thread::scope(|scope| {
-                    for connection in listener.incoming() {
+                    for (attempt, connection) in listener.incoming().enumerate() {
                         let mut socket = connection.unwrap();
                         if read_head(&mut socket).is_empty() {
                             break;
                         }
                         scope.spawn(move || {
-                            // The requester closes the previous socket on retry.
-                            let _ = respond(&mut socket);
+                            if attempt == 0 {
+                                let _ = first_response(&mut socket);
+                            } else {
+                                send_headers(&mut socket, size).unwrap();
+                                socket.write_all(&vec![0; size]).unwrap();
+                            }
                         });
                     }
                 })
@@ -3033,7 +3042,7 @@ mod tests {
             init_test_free_pool(8);
             let mut requester = requester_after_fast_gets();
 
-            let small = get_retries(&mut requester, 1, Duration::ZERO, slow_body);
+            let small = get_retries(&mut requester, 1, Duration::ZERO, stall_body);
             let large = get_retries(
                 &mut requester,
                 LARGE_RANGE_BYTES,
@@ -3066,7 +3075,13 @@ mod tests {
             init_test_free_pool(4);
             let mut requester = requester_after_fast_gets();
 
-            let retries = get_retries(&mut requester, 1, Duration::from_secs(1), slow_headers);
+            // This size has no whole-request deadline, so only the first-byte timer can fire.
+            let retries = get_retries(
+                &mut requester,
+                LARGE_RANGE_BYTES,
+                Duration::from_secs(1),
+                stall_until_retry,
+            );
 
             assert_eq!(retries, 1);
         }
@@ -3092,9 +3107,14 @@ mod tests {
                 Duration::ZERO,
                 steady_transfer,
             );
-            let small = get_retries(&mut requester, 1, Duration::ZERO, slow_headers);
+            let stalled = get_retries(
+                &mut requester,
+                LARGE_RANGE_BYTES,
+                Duration::ZERO,
+                stall_until_retry,
+            );
 
-            assert_eq!((large, small), (0, 1));
+            assert_eq!((large, stalled), (0, 1));
         }
     }
 
