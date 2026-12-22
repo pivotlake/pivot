@@ -3,13 +3,18 @@
 //!
 //! Planning says where a file's deleted positions are stored
 //! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
-//! reaches the file, but for those whose rows the cache of deleted rows
-//! keeps as a scan before it gathered them, and holds them only while it
-//! reads the file's row groups. Positions planning did read arrive already
-//! read, and a scan takes them as they are.
+//! reaches the file, and holds them only while it reads the file's row
+//! groups. A blob stores every deleted position of its file as a roaring
+//! bitmap, which a scan reads where the blob's bytes are, every time.
+//! Positions stored in Parquet files are gathered, but for those whose rows
+//! the cache of deleted rows keeps as a scan before it gathered them.
+//! Positions planning did read arrive already read, and a scan takes them
+//! as they are.
 
 use crate::types::columns::TableColumns;
-use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
+use crate::types::deletion_bitmap::DeletionBitmap;
+use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
+use crate::types::segmented_bytes::SegmentedBytes;
 use arrow_array::RecordBatch;
 use dispatch::io::FileRange;
 use object_storage::{DataFile, FileSlice};
@@ -21,10 +26,11 @@ use std::sync::Arc;
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
-/// Decodes the bytes of a [`DeletedPositionsBlob`], adding the positions
-/// they delete to those collected so far.
-pub type DecodeDeletedPositions =
-    Arc<dyn Fn(&[u8], &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
+/// Reads the bytes of a [`DeletedPositionsBlob`], where they are, as the
+/// positions they delete from a data file of that many rows (see
+/// [`DeletionBitmap::from_roaring`]).
+pub type OpenDeletedPositions =
+    Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
 /// delete to those collected so far, on any number of workers at once.
@@ -54,11 +60,12 @@ pub struct MiscountedDeletesError {
     pub gathered: u64,
 }
 
-/// A slice of an object holding deleted positions in a form `decode` reads.
+/// A slice of an object holding every deleted position of a data file as a
+/// roaring bitmap, in a frame `open` reads.
 #[derive(Clone)]
 pub struct DeletedPositionsBlob {
     pub slice: FileSlice,
-    pub decode: DecodeDeletedPositions,
+    pub open: OpenDeletedPositions,
 }
 
 /// A Parquet file whose rows each name a deleted position. Its bytes are read
@@ -103,7 +110,8 @@ pub struct FileDeletes {
     /// The deleted positions already read, by position in the file.
     read_positions: Option<Arc<DeletionBitmap>>,
     /// Where the rest are stored. A scan reads them when it reaches the
-    /// file, or takes the rows they delete from the cache of deleted rows.
+    /// file, or takes the rows Parquet files delete from the cache of
+    /// deleted rows.
     unread: Option<UnreadDeletes>,
     /// How many of the file's rows are deleted in all, when the table's
     /// metadata counts them exactly.
@@ -115,14 +123,24 @@ pub struct FileDeletes {
 impl FileDeletes {
     /// The deletes of a file whose `read_positions` are read and whose
     /// `unread` hold the rest, `deleted_row_count` rows in all when the
-    /// table's metadata counts them exactly.
+    /// table's metadata counts them exactly. A blob holds every deleted
+    /// position of its file, so it comes with none read.
     pub fn new(
         read_positions: Option<RoaringTreemap>,
         unread: Option<UnreadDeletes>,
         deleted_row_count: Option<u64>,
     ) -> Self {
-        if let Some(UnreadDeletes::ParquetFiles(files)) = &unread {
-            assert!(!files.is_empty(), "unread positions are stored somewhere");
+        match &unread {
+            Some(UnreadDeletes::ParquetFiles(files)) => {
+                assert!(!files.is_empty(), "unread positions are stored somewhere");
+            }
+            Some(UnreadDeletes::Blob(_)) => {
+                assert!(
+                    read_positions.is_none(),
+                    "a blob stores every deleted position of its file"
+                );
+            }
+            None => {}
         }
         Self {
             read_positions: read_positions
@@ -164,18 +182,17 @@ impl FileDeletes {
         self.deleted_row_count
     }
 
-    /// Refuse `deleted`, every position deleted from the file as a scan
-    /// gathered them, when they are not as many as the table's metadata
-    /// counts: a count of the file's rows is answered from that count with
-    /// nothing read.
+    /// Refuse `gathered`, how many positions a scan gathered as deleted
+    /// from the file, every one of them, when they are not as many as the
+    /// table's metadata counts: a count of the file's rows is answered from
+    /// that count with nothing read.
     pub(crate) fn check_gathered_row_count(
         &self,
-        deleted: &DeletionBitmap,
+        gathered: u64,
     ) -> Result<(), MiscountedDeletesError> {
         let Some(counted) = self.deleted_row_count else {
             return Ok(());
         };
-        let gathered = deleted.count_deleted_in(0..self.stored_row_count);
         if gathered == counted {
             return Ok(());
         }

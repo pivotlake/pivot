@@ -6,35 +6,40 @@
 //! [`FetchedPositions`] (see [`crate::reading::fetching`]). The stages here
 //! take it from there:
 //!
-//! - A [`FetchedPositionsDecoder`] decodes a blob into the file's positions.
-//!   A Parquet file of positions it cuts into its row groups, which it sends
-//!   on.
+//! - A [`FetchedPositionsDecoder`] takes a blob, a roaring bitmap of every
+//!   position deleted from its file, as the file's positions: they are read
+//!   where the fetcher's read left the blob's bytes, and nothing is
+//!   gathered. A Parquet file of positions it cuts into its row groups,
+//!   which it sends on.
 //! - Those row groups go through the stages that cut any Parquet row group
 //!   into the ranges it is decoded by, and a
 //!   [`parquet_files::PositionsRangeDecoder`] decodes each range and takes
 //!   the positions out of each batch it decodes.
 //!
-//! The positions of one data file are gathered in one
-//! [`GatheredPositions`], by whichever workers decode its objects. The worker
-//! that gathers the last of them queues the file's row groups, each holding
-//! the positions as one bit per row from then on, for any worker's fetcher
+//! The positions Parquet files delete from one data file are gathered in
+//! one [`GatheredPositions`], a bit per row in ring memory, by whichever
+//! workers decode the files. The worker that gathers the last of them
+//! writes them as a roaring bitmap, the form a scan reads deleted positions
+//! in (see [`crate::types::deletion_bitmap`]), and queues the file's row
+//! groups, each holding the bitmap from then on, for any worker's fetcher
 //! to claim like the row groups of the files with nothing to read (see
 //! [`FilesAwaitingDeletes::release`]).
 //!
-//! That worker first keeps the positions in the cache of deleted rows (see
-//! [`cache`]), one bitmap per data file with the objects it was gathered
-//! from. A fetcher that claims a file whose every object the bitmap kept
-//! there covers takes it and queues the file's row groups at once: it reads
-//! no object, and none of these stages hears of the file. Where the bitmap
-//! covers only some of the file's objects, the fetcher reads the others,
-//! and the positions gathered from them are added to a copy of it.
+//! The bitmap is written into the cache of deleted rows (see [`cache`]), one
+//! per data file with the objects it was gathered from, and the row groups
+//! read it there. A fetcher that claims a file whose every object the bitmap
+//! kept there covers takes it and queues the file's row groups at once: it
+//! reads no object, and none of these stages hears of the file. Where the
+//! bitmap covers only some of the file's objects, the fetcher reads the
+//! others, and the positions gathered from them are added to those it
+//! holds.
 //!
-//! So an object is kept as the bytes the fetcher read, in the compressed
-//! cache, and as the positions gathered from it. The pages of a Parquet file
-//! of positions are decompressed into working memory and gone once decoded:
-//! none is looked for in the decompressed cache and none is kept there. A
-//! scan that does not find the positions of an object kept decompresses
-//! them again.
+//! So a blob is kept once, as the bytes the fetcher read, in the compressed
+//! cache: every scan reads its positions there. A Parquet file is kept as
+//! those bytes and as the positions gathered from it. Its pages are
+//! decompressed into working memory and gone once decoded: none is looked
+//! for in the decompressed cache and none is kept there. A scan that does
+//! not find the positions of a Parquet file kept decompresses them again.
 //!
 //! # Where the stages stand in a scan
 //!
@@ -60,9 +65,11 @@ use crate::reading::fetching::{
 use crate::types::deletes::{
     DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes, UnreadableDeletesError,
 };
-use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
+use crate::types::deletion_bitmap::DeletionBitmap;
+use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
+use crate::types::segmented_bytes::SegmentedBytes;
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
 use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
@@ -135,7 +142,9 @@ impl OpenedPositionsObject {
 pub(crate) struct FetchedPositions {
     pub(crate) object: PositionsObject,
     pub(crate) open_file: OpenFile,
-    pub(crate) bytes: Vec<u8>,
+    /// As the read handed them back: holding them holds the slots of the
+    /// compressed cache they are in.
+    pub(crate) bytes: SegmentedBytes,
     /// The positions of the data file the object's are deleted from.
     pub(crate) gathered: Arc<GatheredPositions>,
 }
@@ -151,7 +160,7 @@ pub(crate) struct FetchedPositions {
 pub(crate) struct GatheredPositions {
     /// One bit per row of the data file, held in ring memory from the first
     /// part gathered: a file whose positions are read and wait to be decoded
-    /// holds none yet.
+    /// holds none yet, and one whose positions a blob stores never does.
     deleted: OnceLock<DeletionBitmapBuilder>,
     parts_left: AtomicUsize,
     /// What the positions are kept by in the cache of deleted rows once
@@ -214,8 +223,7 @@ impl GatheredPositions {
         };
         // The allocator takes its first buffer for the first file gathered.
         let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(true));
-        let deleted =
-            DeletionBitmapBuilder::new_in_ring_memory(deletes.stored_row_count(), allocator);
+        let deleted = DeletionBitmapBuilder::new(deletes.stored_row_count(), allocator);
         if let Some(read) = deletes.read_positions() {
             deleted.add_bitmap(read)?;
         }
@@ -226,6 +234,32 @@ impl GatheredPositions {
         Ok(self.deleted.get_or_init(|| deleted))
     }
 
+    /// Release the data file with `bytes`, the bytes of `blob`, as its
+    /// positions: read where they are, with nothing gathered and nothing
+    /// kept in the cache of deleted rows. Refused when the positions are not
+    /// as many as the table's metadata counts.
+    fn release_in_place(
+        &self,
+        files: &FilesAwaitingDeletes,
+        blob: &DeletedPositionsBlob,
+        bytes: SegmentedBytes,
+    ) -> Result<(), DeleteError> {
+        let parts_left = self.parts_left.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(parts_left, 1, "one blob holds every position of the file");
+        let claimed = self.claimed.lock().unwrap().take();
+        let ClaimedFile {
+            file,
+            read_ahead_charge,
+        } = claimed.expect("a file is released once");
+        let deletes = file.deletes().clone();
+        let deleted = (blob.open)(bytes, deletes.stored_row_count())?;
+        deletes.check_gathered_row_count(deleted.count_deleted_in(0..u64::MAX))?;
+        files.release(file, &Arc::new(deleted));
+        // The file counts against the budget until its row groups are queued.
+        drop(read_ahead_charge);
+        Ok(())
+    }
+
     /// Count `row_groups` more parts to come: the row groups a Parquet file
     /// turned out to hold, before any of them is sent to be decoded.
     fn expect_row_groups(&self, row_groups: usize) {
@@ -233,8 +267,8 @@ impl GatheredPositions {
     }
 
     /// Count one part as gathered: an object decoded, or a row group of a
-    /// Parquet file decoded to its last row. The last one keeps the file's
-    /// deleted rows in the cache of deleted rows, in place of what it kept
+    /// Parquet file decoded to its last row. The last one writes the file's
+    /// deleted rows into the cache of deleted rows, in place of what it kept
     /// of the file, and releases the data file to `files`, unless the rows
     /// are not as many as the table's metadata counts: all of them, those
     /// the cache kept with those gathered. A part adds its positions before
@@ -249,17 +283,19 @@ impl GatheredPositions {
             return Ok(());
         }
         // A file whose every object held no position has none started yet.
-        let deleted = self.start_or_continue(allocator)?.finish();
+        let encoding = self.start_or_continue(allocator)?.encode();
         {
             let claimed = self.claimed.lock().unwrap();
             let claimed = claimed.as_ref().expect("a file is released once");
-            claimed.file.deletes().check_gathered_row_count(&deleted)?;
+            let deletes = claimed.file.deletes();
+            deletes.check_gathered_row_count(encoding.count_positions())?;
         }
-        // The file's row groups read the positions the cache keeps, and the
-        // ring memory they were gathered in is given back with `self`.
+        // The file's row groups read the bitmap the cache keeps, or one on
+        // the heap where it keeps none, and the ring memory the positions
+        // were gathered in is given back with `self`.
         let deleted = match &self.key {
-            Some(key) => key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), deleted),
-            None => deleted,
+            Some(key) => key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding),
+            None => encoding.to_bitmap(),
         };
         let claimed = self.claimed.lock().unwrap().take();
         let ClaimedFile {
@@ -311,13 +347,14 @@ impl UnaryFactory<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoderF
     }
 }
 
-/// Takes each read of deleted positions a fetcher hands on. A blob is
-/// decoded here, into the positions of its data file. A Parquet file is cut
-/// into its row groups, which are sent on to be decoded.
+/// Takes each read of deleted positions a fetcher hands on. A blob is the
+/// positions of its data file, which is released with them. A Parquet file
+/// is cut into its row groups, which are sent on to be decoded.
 pub(crate) struct FetchedPositionsDecoder {
     files: FilesAwaitingDeletes,
     file_decoding: Option<PositionsFileDecoding>,
-    /// Carves the ring memory each file's deleted positions are held in.
+    /// Carves the ring memory each file's deleted positions are gathered
+    /// in.
     allocator: Option<SlabAllocator>,
 }
 
@@ -336,17 +373,16 @@ impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
         } = fetched;
         let row_groups = match object {
             PositionsObject::Blob(blob) => {
-                let deleted = gathered
-                    .start_or_continue(&mut self.allocator)
-                    .map_err(dispatch::UnaryError::Operator)?;
-                (blob.decode)(&bytes, deleted).map_err(dispatch::UnaryError::Operator)?;
-                Vec::new()
+                return gathered
+                    .release_in_place(&self.files, &blob, bytes)
+                    .map_err(dispatch::UnaryError::Operator);
             }
             PositionsObject::ParquetFile(file) => {
                 let decoding = self
                     .file_decoding
                     .as_ref()
                     .expect("a scan with a Parquet file of positions has the stages to decode it");
+                let bytes = bytes.to_vec();
                 parquet_files::cut_into_row_groups(&file, open_file, bytes, decoding, &gathered)
                     .map_err(dispatch::UnaryError::Operator)?
             }

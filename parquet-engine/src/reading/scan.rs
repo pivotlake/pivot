@@ -415,7 +415,7 @@ fn fetch_row_groups(
 /// `table` read of `files`, as each worker's last of them: every worker
 /// decodes what any worker's fetcher hands on through `fetched_positions`
 /// (see [`crate::reading::deleted_positions`]). A scan none of whose files
-/// has its positions in Parquet files has the one stage that decodes blobs.
+/// has its positions in Parquet files has the one stage that takes blobs.
 fn gather_deleted_positions(
     dispatcher: &DataFlowDispatcher,
     table: &ParquetTable,

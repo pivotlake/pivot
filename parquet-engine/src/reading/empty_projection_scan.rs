@@ -236,8 +236,10 @@ fn emit_live_rows<E>(
 ) -> Result<(), E> {
     if add_row_group_metadata && row_group.may_hold_deleted_rows() {
         // The surviving rows by position, since the deleted ones leave gaps.
-        let positions: Vec<u32> = (0..row_group.num_rows() as u32)
-            .filter(|row| !row_group.is_deleted(*row))
+        let rows = 0..row_group.num_rows() as u32;
+        let mut deleted = row_group.deleted_rows_in(rows.clone()).peekable();
+        let positions: Vec<u32> = rows
+            .filter(|row| deleted.next_if_eq(row).is_none())
             .collect();
         for chunk in positions.chunks(RECORD_BATCH_SIZE) {
             send(with_row_group_positions(

@@ -2,9 +2,10 @@
 //! file, as a scan gathered them ([`DeletedRows`]).
 //!
 //! A table format stores the rows it deleted from a data file in objects of
-//! its own, and a scan gathers them into one bit per row of the data file.
-//! The cache keeps one entry per data file: those bits, and beside them the
-//! objects they were gathered from ([`DeletesObject`]).
+//! its own, and a scan gathers them. The cache keeps one entry per data file:
+//! the bytes whoever keeps the rows writes them as, which may be split
+//! across slots at any byte, and beside them the objects they were gathered
+//! from ([`DeletesObject`]).
 //!
 //! The objects a table stores a file's deleted rows in change as it deletes
 //! more of them, so whoever looks an entry up compares the objects it covers
@@ -43,17 +44,15 @@ pub struct DeletesObject {
 
 /// The rows deleted from a data file, pinned for as long as this is held.
 pub struct DeletedRows {
-    /// One bit per row of the data file, in order: whole 64-bit words in
-    /// the machine's byte order, which may be split across slabs, each slab
-    /// holding whole words.
-    pub bitmap: Vec<FrozenSlab>,
+    /// The bytes the rows were written as, in order.
+    pub bytes: Vec<FrozenSlab>,
     pub meta: DeletedRowsMeta,
 }
 
-/// What the cache keeps beside the bits of a file's deleted rows.
+/// What the cache keeps beside the bytes of a file's deleted rows.
 #[derive(Clone)]
 pub struct DeletedRowsMeta {
-    /// The objects the bits were gathered from, every one of them.
+    /// The objects the rows were gathered from, every one of them.
     pub covered_objects: Arc<HashSet<DeletesObject>>,
 }
 
@@ -62,7 +61,7 @@ impl Cached for DeletedRows {
 
     fn from_slabs(meta: &Self::Meta, slabs: Vec<FrozenSlab>) -> Self {
         Self {
-            bitmap: slabs,
+            bytes: slabs,
             meta: meta.clone(),
         }
     }

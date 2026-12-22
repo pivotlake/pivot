@@ -2282,7 +2282,7 @@ mod tests {
                 file: object_storage::DataFile::local("deleted.bin".into(), 8),
                 range: dispatch::io::FileRange::new(0, 8),
             },
-            decode: Arc::new(|_, _| Ok(())),
+            open: Arc::new(|_, _| Ok(DeletionBitmap::default())),
         };
         let unread = crate::types::deletes::UnreadDeletes::Blob(blob);
         Arc::new(FileDeletes::new(None, Some(unread), None))

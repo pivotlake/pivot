@@ -86,10 +86,11 @@ pub use types::arrow_map::{
 };
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
-    CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeletedPositionsBlob,
-    DeletedPositionsFile, FileDeletes, UnreadDeletes,
+    CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
+    OpenDeletedPositions, UnreadDeletes,
 };
-pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder, PositionOutsideFile};
+pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapError, PositionOutsideFile};
+pub use types::deletion_bitmap_builder::DeletionBitmapBuilder;
 pub use types::leaves::{
     ShreddedScalarPath, first_leaf, leaf_count, leaf_fields, variant_shredded_leaves,
     variant_value_leaf_is_semantically_null,
@@ -97,6 +98,7 @@ pub use types::leaves::{
 pub use types::metadata::{ColumnStatistics, RowGroupMetadata};
 pub use types::page::{CompressedPage, DecompressedPage};
 pub use types::requests::RowGroupBuffer;
+pub use types::segmented_bytes::SegmentedBytes;
 pub use types::table::{
     Error as ParquetTableError, ParquetTable, is_variant_field, variant_extension_metadata,
 };

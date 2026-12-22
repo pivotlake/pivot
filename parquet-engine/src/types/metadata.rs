@@ -532,7 +532,7 @@ impl QueryRowGroupMetadata {
         let positions = self.file_positions_of(rows);
         self.deleted_positions()
             .into_iter()
-            .flat_map(move |deleted| deleted.deleted_positions_in(positions.clone()))
+            .flat_map(move |deleted| deleted.list_deleted_in(positions.clone()))
             .map(move |position| (position - file_row_offset) as u32)
     }
 
@@ -543,14 +543,6 @@ impl QueryRowGroupMetadata {
         self.deleted_positions()
             .filter(|deleted| deleted.any_deleted_in(positions.clone()))
             .map(|deleted| deleted.live_rows_in(positions))
-    }
-
-    /// Whether this row group's `row` is deleted.
-    pub fn is_deleted(&self, row: u32) -> bool {
-        debug_assert!((row as i64) < self.num_rows());
-        let position = self.row_group_metadata.file_row_offset + row as u64;
-        self.deleted_positions()
-            .is_some_and(|deleted| deleted.is_deleted(position))
     }
 
     /// This row group's `rows` as positions in the file.
@@ -668,7 +660,6 @@ mod tests {
         assert_eq!(deleted, vec![1, 3]);
         assert_eq!(row_group.live_rows(), 4);
         assert_eq!(row_group.count_deleted_in(2..6), 1);
-        assert!(row_group.is_deleted(3) && !row_group.is_deleted(2));
         assert_eq!(
             (0..6).map(|row| live.value(row)).collect::<Vec<_>>(),
             [true, false, true, false, true, true]
