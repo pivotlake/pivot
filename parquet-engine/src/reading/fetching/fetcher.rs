@@ -90,12 +90,13 @@
 //! 2. Hand on a read of deleted positions that has come back, the oldest
 //!    first, one a turn: its own or one another worker of its node asked
 //!    for, as that worker may be busy with a row group while this one has
-//!    none. Until then the read waits with those of its node (see
-//!    [`FetchedPositionsQueues`]), its file still counted against the
-//!    budget of the worker that asked, so positions are decoded only when a
-//!    worker would otherwise run out of in-memory row groups, and while
-//!    reads of them wait no further file's are asked for than the budget
-//!    has room for.
+//!    none, and with none of its node's waiting, one of another node that
+//!    has no in-memory row group to take either. Until then the read waits
+//!    with those of its node (see [`FetchedPositionsQueues`]), its file
+//!    still counted against the budget of the worker that asked, so
+//!    positions are decoded only when a worker would otherwise run out of
+//!    in-memory row groups, and while reads of them wait no further file's
+//!    are asked for than the budget has room for.
 //! 3. Ask for the next read, while the budget has room.
 //! 4. Send on a row group whose read has come back. In a scan with deleted
 //!    positions to read it waits while a file with a row group that waits
@@ -143,8 +144,14 @@ enum InFlightRead {
 
 /// The reads of deleted positions of a scan that have come back and wait
 /// to be handed on, oldest first, by the node of the worker that asked for
-/// them. A worker hands on those of its node, whichever of its workers
-/// asked.
+/// them. A worker hands on those of its node first, whichever of its
+/// workers asked, then those of another node.
+///
+/// A read waits while its node has an in-memory row group to take, and a
+/// worker of any node may be the one to take the last of those, which wakes
+/// nobody. So no read is left to the workers of its node alone: whichever
+/// worker takes that row group comes to the read itself, on the turn it
+/// finds nothing else to do.
 pub struct FetchedPositionsQueues {
     by_node: Box<[Injector<FetchedPositions>]>,
 }
@@ -175,8 +182,23 @@ impl FetchedPositionsQueues {
         }
     }
 
-    fn is_empty(&self, node: usize) -> bool {
-        self.by_node[node].is_empty()
+    /// Take the oldest read waiting on `node`, or with none there, on the
+    /// next node in turn that has one. A node `can_hand_on` is false of is
+    /// passed over.
+    fn take_from_any_node(
+        &self,
+        node: usize,
+        can_hand_on: impl Fn(usize) -> bool,
+    ) -> Option<FetchedPositions> {
+        let node_count = self.by_node.len();
+        (0..node_count)
+            .map(|offset| (node + offset) % node_count)
+            .filter(|&node| can_hand_on(node))
+            .find_map(|node| self.take(node))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_node.iter().all(Injector::is_empty)
     }
 }
 
@@ -414,8 +436,8 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         Ok(())
     }
 
-    /// Keep a read of deleted positions that has come back until a worker
-    /// of this one's node hands it on.
+    /// Keep a read of deleted positions that has come back, with those of
+    /// this worker's node, until a worker hands it on.
     fn keep_fetched_positions(&self, fetched: FetchedPositions) {
         let reads = self
             .deleted_positions
@@ -425,20 +447,26 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 
     /// Hand on the oldest read of deleted positions that has come back to a
-    /// worker of this one's node, for any worker to decode. None is handed
-    /// on while the node has an in-memory row group to take: the worker that
-    /// found none may only have lost it to another.
+    /// worker of this one's node, for any worker to decode, or with none
+    /// waiting there, one that has come back to a worker of another node.
+    /// None is handed on while this worker's node has an in-memory row group
+    /// to take: the worker that found none may only have lost it to another.
+    /// Nor is a read of a node that has one, which is taken first by its own
+    /// workers or by this one.
     fn hand_on_fetched_positions(&mut self) -> dispatch::UnaryResult<WorkStatus> {
         let Some(reads) = &mut self.deleted_positions else {
             return Ok(WorkStatus::Pending);
         };
-        if reads
-            .files
-            .has_in_memory_row_group_to_take(reads.numa_node_idx)
-        {
+        let files = &reads.files;
+        if files.has_in_memory_row_group_to_take(reads.numa_node_idx) {
             return Ok(WorkStatus::Pending);
         }
-        let Some(fetched) = reads.waiting_positions.take(reads.numa_node_idx) else {
+        let fetched = reads
+            .waiting_positions
+            .take_from_any_node(reads.numa_node_idx, |node| {
+                !files.has_in_memory_row_group_to_take(node)
+            });
+        let Some(fetched) = fetched else {
             return Ok(WorkStatus::Pending);
         };
         reads.fetched_sender.send(fetched)?;
@@ -567,7 +595,7 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
         let has_no_waiting_positions = self
             .deleted_positions
             .as_ref()
-            .is_none_or(|reads| reads.waiting_positions.is_empty(reads.numa_node_idx));
+            .is_none_or(|reads| reads.waiting_positions.is_empty());
         Ok(self.in_flight.is_empty()
             && self.fetched_row_groups.is_empty()
             && has_no_waiting_positions)

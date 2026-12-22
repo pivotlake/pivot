@@ -642,12 +642,12 @@ impl FilesAwaitingDeletes {
         drop(reservation);
     }
 
-    /// Whether a worker of `node` has an in-memory row group of its node to
-    /// take before it decodes the positions of one more file. A Top-N scan
-    /// says no whatever is queued: its throttle may keep a worker from a row
-    /// group that is there, and a file whose positions wait holds a slot of
-    /// the allowance the throttle counts. Queues still to be filled have
-    /// none to take yet.
+    /// Whether `node` has an in-memory row group to take, before the
+    /// positions of one more file a worker of it read are decoded. A Top-N
+    /// scan says no whatever is queued: its throttle may keep a worker from
+    /// a row group that is there, and a file whose positions wait holds a
+    /// slot of the allowance the throttle counts. Queues still to be filled
+    /// have none to take yet.
     pub fn has_in_memory_row_group_to_take(&self, node: usize) -> bool {
         self.queues.get().is_some_and(|queues| {
             queues.speculation.is_none()
