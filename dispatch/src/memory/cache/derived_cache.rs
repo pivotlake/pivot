@@ -30,6 +30,7 @@ use crate::memory::context::memory_ctx;
 use crate::memory::slab::{FrozenSlab, Slab, SlabBacking};
 use crate::memory::write_buffer::ProbedSlot;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as MapEntry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Identity of a cache entry: the file bytes it was derived from. The map key
@@ -92,6 +93,15 @@ impl<V: Cached> Entry<V> {
     }
 }
 
+/// What becomes of the entry a key already has when another is published
+/// for the key.
+enum Incumbent {
+    /// It stays, and the entry published is not cached.
+    Stays,
+    /// The entry published takes its place.
+    IsSuperseded,
+}
+
 /// One file's entries, by source offset.
 type EntryMap<V> = BTreeMap<usize, Entry<V>>;
 
@@ -122,6 +132,13 @@ impl<V: Cached> Cache<V> {
         }
     }
 
+    /// Whether the cache keeps what is inserted: not under its kill switch,
+    /// when [`insert`](Self::insert) builds into working memory and
+    /// [`get`](Self::get) always misses.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Build the entry for `key` straight into the cache and return it. The
     /// builder carves slabs from the fill and writes them; the slabs it
     /// carved, in order, are what the value is rebuilt over. A builder error
@@ -132,6 +149,34 @@ impl<V: Cached> Cache<V> {
         &self,
         key: CacheKey,
         build: impl FnOnce(&mut CacheFill) -> Result<V::Meta, E>,
+    ) -> Result<V, E> {
+        self.build_and_publish(key, build, Incumbent::Stays)
+    }
+
+    /// Build the entry for `key` as [`insert`](Self::insert) does, and
+    /// publish it in place of the entry the key has, if it has one.
+    ///
+    /// - A value read from the superseded entry stays valid for as long as
+    ///   it is held: it pins the slots it reads, and no pinned slot is
+    ///   reclaimed.
+    /// - The superseded entry's bytes are dead until their slots recycle.
+    /// - Reclaiming a slot the superseded entry had bytes in drops the new
+    ///   entry only when the new one has bytes in that slot too: the slot
+    ///   still lists the key as a tenant, and a purge drops a tenant's
+    ///   entry only where the entry is placed in the slot.
+    pub fn replace<E>(
+        &self,
+        key: CacheKey,
+        build: impl FnOnce(&mut CacheFill) -> Result<V::Meta, E>,
+    ) -> Result<V, E> {
+        self.build_and_publish(key, build, Incumbent::IsSuperseded)
+    }
+
+    fn build_and_publish<E>(
+        &self,
+        key: CacheKey,
+        build: impl FnOnce(&mut CacheFill) -> Result<V::Meta, E>,
+        incumbent: Incumbent,
     ) -> Result<V, E> {
         if !self.enabled {
             let mut fill = CacheFill::transient();
@@ -150,7 +195,7 @@ impl<V: Cached> Cache<V> {
             .map(|carved| carved.extent.expect("a packed fill places every slab"))
             .collect();
         let value = V::from_slabs(&meta, Self::collect_slabs(carved));
-        self.claim(key, extents, meta);
+        self.claim(key, extents, meta, incumbent);
         Ok(value)
     }
 
@@ -158,24 +203,29 @@ impl<V: Cached> Cache<V> {
         carved.into_iter().map(|carved| carved.slab).collect()
     }
 
-    /// Publish the entry under the file's write lock. A key whose offset is
-    /// already present loses: the incumbent stays.
-    fn claim(&self, key: CacheKey, extents: Vec<SlotExtent>, meta: V::Meta) {
-        let inserted = self.files.with_table_or_create(&key.file, |table| {
-            if table.contains_key(&key.offset) {
-                return false;
+    /// Publish the entry under the file's write lock. Where the key's offset
+    /// already has an entry, `incumbent` says which of the two the map holds
+    /// from then on.
+    fn claim(&self, key: CacheKey, extents: Vec<SlotExtent>, meta: V::Meta, incumbent: Incumbent) {
+        let entry = Entry {
+            span: key.span,
+            extents,
+            meta,
+        };
+        let added = self.files.with_table_or_create(&key.file, |table| {
+            match (table.entry(key.offset), incumbent) {
+                (MapEntry::Vacant(vacant), _) => {
+                    vacant.insert(entry);
+                    true
+                }
+                (MapEntry::Occupied(_), Incumbent::Stays) => false,
+                (MapEntry::Occupied(mut occupied), Incumbent::IsSuperseded) => {
+                    occupied.insert(entry);
+                    false
+                }
             }
-            table.insert(
-                key.offset,
-                Entry {
-                    span: key.span,
-                    extents,
-                    meta,
-                },
-            );
-            true
         });
-        if inserted {
+        if added {
             self.entries.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -221,14 +271,41 @@ impl<V: Cached> Cache<V> {
         segments.finish()
     }
 
+    /// Whether entries cover every byte of `[offset, offset + len)` of `file`:
+    /// whether [`get_range`](Self::get_range) would find no gap in it. Nothing
+    /// is pinned and no slot's clock is touched, so asking leaves the cache as
+    /// it was. It is a forecast, not a hold: an entry counted here may be
+    /// evicted, or its slot be mid-reclaim, by the time the range is looked
+    /// up.
+    pub fn covers_range(&self, file: &OpenFile, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if !self.enabled || self.is_empty() {
+            return false;
+        }
+        let end = offset + len;
+        let is_covered = self.files.with_table(file, |table| {
+            let mut covered_up_to = offset;
+            for (&entry_offset, entry) in table.range(offset..end) {
+                if entry_offset > covered_up_to {
+                    return false;
+                }
+                covered_up_to = entry_offset + entry.span;
+            }
+            covered_up_to >= end
+        });
+        is_covered == Some(true)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
     /// Drop every entry of `slot` still placed there, returning their source
     /// ranges. Stale tenants (dropped another way, lost races, failed builds,
-    /// re-inserted elsewhere) are filtered by the placement check. Sound only
-    /// while `slot` is held exclusively.
+    /// superseded, re-inserted elsewhere) are filtered by the placement check.
+    /// Sound only while `slot` is held exclusively.
     fn purge_slot(&self, slot: usize) -> Vec<SourceRange> {
         let mut dropped = Vec::new();
         let mut emptied_files = Vec::new();
