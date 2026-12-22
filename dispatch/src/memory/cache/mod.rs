@@ -13,7 +13,7 @@
 //!        ▼                             ▼                             ▼
 //!   CompressedCache              Cache<DecompressedPage>       Cache<DeletedRows>
 //!   raw file bytes,              bytes decompressed from       a data file's deleted
-//!   4 KB blocks, async fills     a compressed twin             rows, a bit per row
+//!   4 KB blocks, async fills     a compressed twin             rows, roaring bytes
 //!        │                             │                             │
 //!        └───────── family "pages" ────┘                  family "deleted rows"
 //!

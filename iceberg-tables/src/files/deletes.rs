@@ -41,14 +41,14 @@ use iceberg::spec::{
 use object_storage::FileSlice;
 use parquet_engine::{
     CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeletedPositionsBlob,
-    DeletedPositionsFile, FileDeletes, ParquetTable, TableColumns, UnreadDeletes,
-    load_file_row_groups, table_input,
+    DeletedPositionsFile, FileDeletes, OpenDeletedPositions, ParquetTable, TableColumns,
+    UnreadDeletes, load_file_row_groups, table_input,
 };
 use planner::catalog::Column;
 use planner::types::Type;
 use roaring::RoaringTreemap;
 
-use crate::files::deletion_vector::read_deletion_vector;
+use crate::files::deletion_vector::{open_deletion_vector, read_deletion_vector};
 use crate::files::manifest_parts::read_sequence_number;
 use crate::metadata::layout::TableLocation;
 use crate::{Error, Result};
@@ -293,14 +293,18 @@ fn locate_deletion_vector(
             ),
         });
     }
-    let data_file = file.scan_uri.to_string();
+    let data_file: Arc<str> = Arc::from(file.scan_uri);
+    let invalid = move |message: String| Error::DeletionVector {
+        file: data_file.to_string(),
+        message,
+    };
+    let invalid_blob = invalid.clone();
     let decode: DecodeDeletedPositions = Arc::new(move |blob, deleted| {
-        let invalid = |message: String| Error::DeletionVector {
-            file: data_file.clone(),
-            message,
-        };
-        read_deletion_vector(blob, deleted).map_err(invalid)?;
+        read_deletion_vector(blob, deleted).map_err(&invalid_blob)?;
         Ok(())
+    });
+    let open_in_place: OpenDeletedPositions = Arc::new(move |blob, row_count| {
+        Ok(open_deletion_vector(blob, row_count).map_err(&invalid)?)
     });
     Ok(DeletedPositionsBlob {
         slice: FileSlice {
@@ -312,6 +316,7 @@ fn locate_deletion_vector(
             ),
         },
         decode,
+        open_in_place: Some(open_in_place),
     })
 }
 

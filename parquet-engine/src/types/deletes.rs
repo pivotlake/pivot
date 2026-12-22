@@ -3,13 +3,16 @@
 //!
 //! Planning says where a file's deleted positions are stored
 //! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
-//! reaches the file, unless the cache of deleted rows keeps what a scan
-//! before it gathered of them, and holds them only while it reads the file's
-//! row groups. Positions planning did read arrive already read, and a scan
-//! takes them as they are.
+//! reaches the file, and holds them only while it reads the file's row
+//! groups. A blob that stores them as a roaring bitmap is read where its
+//! bytes are, every scan. Positions stored in any other form are gathered,
+//! unless the cache of deleted rows keeps what a scan before gathered of
+//! them. Positions planning did read arrive already read, and a scan takes
+//! them as they are.
 
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder};
+use crate::types::roaring_positions::SegmentedBytes;
 use arrow_array::RecordBatch;
 use dispatch::io::FileRange;
 use object_storage::{DataFile, FileSlice};
@@ -25,6 +28,12 @@ pub type DeleteError = Box<dyn Error + Send + Sync>;
 /// they delete to those collected so far.
 pub type DecodeDeletedPositions =
     Arc<dyn Fn(&[u8], &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
+
+/// Reads the bytes of a [`DeletedPositionsBlob`] that stores its positions
+/// as a roaring bitmap, where they are, as the positions they delete from a
+/// data file of that many rows (see [`DeletionBitmap::from_roaring`]).
+pub type OpenDeletedPositions =
+    Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
 /// delete to those collected so far, on any number of workers at once.
@@ -58,6 +67,10 @@ pub struct MiscountedDeletesError {
 pub struct DeletedPositionsBlob {
     pub slice: FileSlice,
     pub decode: DecodeDeletedPositions,
+    /// For a blob that stores the positions as a roaring bitmap: a scan
+    /// whose file has no other deleted position reads them through this,
+    /// where the blob's bytes are, and gathers nothing.
+    pub open_in_place: Option<OpenDeletedPositions>,
 }
 
 /// A Parquet file whose rows each name a deleted position. Its bytes are read
@@ -165,6 +178,15 @@ impl FileDeletes {
     /// Where the positions still to be read are stored.
     pub fn unread(&self) -> Option<&UnreadDeletes> {
         self.unread.as_ref()
+    }
+
+    /// How the file's deleted positions are read where their bytes are:
+    /// when one blob that stores them as a roaring bitmap holds them all.
+    pub(crate) fn open_in_place(&self) -> Option<&OpenDeletedPositions> {
+        match (&self.read_positions, &self.unread) {
+            (None, Some(UnreadDeletes::Blob(blob))) => blob.open_in_place.as_ref(),
+            _ => None,
+        }
     }
 
     /// How many of the file's rows are deleted in all, when the table's

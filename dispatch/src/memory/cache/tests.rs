@@ -565,7 +565,7 @@ fn evict_takes_a_page_while_a_reader_holds_the_deleted_rows() {
     drop(memory_ctx().evict());
 
     assert_eq!(clock().count_owned(decompressed().id()), 0);
-    assert_eq!(held.words.len(), 1);
+    assert_eq!(held.bytes.len(), 1);
     assert!(deleted_rows().get(&key(7)).is_some());
 }
 

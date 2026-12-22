@@ -87,7 +87,7 @@ pub use types::arrow_map::{
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
     CollectDeletedPositions, DecodeDeletedPositions, DeleteError, DeletedPositionsBlob,
-    DeletedPositionsFile, FileDeletes, UnreadDeletes,
+    DeletedPositionsFile, FileDeletes, OpenDeletedPositions, UnreadDeletes,
 };
 pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapBuilder, PositionOutsideFile};
 pub use types::leaves::{
@@ -97,6 +97,7 @@ pub use types::leaves::{
 pub use types::metadata::{ColumnStatistics, RowGroupMetadata};
 pub use types::page::{CompressedPage, DecompressedPage};
 pub use types::requests::RowGroupBuffer;
+pub use types::roaring_positions::{RoaringPositionsError, SegmentedBytes};
 pub use types::table::{
     Error as ParquetTableError, ParquetTable, is_variant_field, variant_extension_metadata,
 };

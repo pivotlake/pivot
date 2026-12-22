@@ -1,55 +1,40 @@
-//! The rows deleted from a data file, one bit per position in the file.
+//! The rows deleted from a data file, by position in the file.
 //!
 //! A scan asks three things of a file's deleted rows, all over a range of
 //! positions: whether any is deleted, how many are, and which rows are left
-//! live, as a bit per row for the decoder. A bit per position answers each
-//! with word operations, whatever the density of the deletes, and a file's
-//! bitmap costs one bit per row it stores while the scan reads the file.
+//! live, as a bit per row for the decoder.
 //!
-//! The words of a bitmap a scan gathers are ring memory, which is already
-//! mapped: a bitmap is megabytes for a large file, and the heap hands memory
-//! of that size back to the operating system once freed, to be mapped again,
-//! a page fault at a time, for the next file. The scan then keeps the words
-//! in the cache of deleted rows, where it and the scans after it read them
-//! (see [`crate::reading::deleted_positions`]).
+//! A scan reads them as a roaring bitmap, where its bytes are (see
+//! [`crate::types::roaring_positions`]): the bytes a deletion vector is
+//! stored as, held as the read through the compressed cache handed them
+//! back, or the bytes the cache of deleted rows keeps of the positions a
+//! scan gathered (see [`crate::reading::deleted_positions`]). A bitmap costs
+//! what its deleted positions take in that form, not a bit per row.
+//!
+//! Positions are gathered a bit per position ([`DeletionBitmapBuilder`]),
+//! which any number of threads fill side by side in whatever order the
+//! positions come. Those words are ring memory, which is already mapped: they
+//! are megabytes for a large file, and the heap hands memory of that size
+//! back to the operating system once freed, to be mapped again, a page fault
+//! at a time, for the next file. They are given back once the positions are
+//! written as the roaring bitmap the scan reads.
 
+use crate::types::roaring_positions::{
+    RoaringEncoding, RoaringPositions, RoaringPositionsError, SegmentedBytes,
+};
 use arrow_buffer::{BooleanBuffer, Buffer};
-use dispatch::memory::{FrozenSlab, MultiSlabBuffer, SlabAllocator};
+use bytes::Bytes;
+use dispatch::memory::{MultiSlabBuffer, SlabAllocator};
 use roaring::RoaringTreemap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WORD_BITS: u64 = u64::BITS as u64;
-const WORD_BYTES: usize = size_of::<u64>();
 
-/// The words of a bitmap a scan kept in a cache, in the machine's byte
-/// order: each slab holds a whole number of them. The slabs are pinned, and
-/// letting go of them reaches the memory context of the thread dropping
-/// them.
-struct CachedWords {
-    slabs: Vec<FrozenSlab>,
-    count: usize,
-}
-
-impl CachedWords {
-    /// Word `index`, which is one of the words.
-    fn load(&self, index: usize) -> u64 {
-        let mut first_byte = index * WORD_BYTES;
-        for slab in &self.slabs {
-            if first_byte < slab.size() {
-                let word = &slab.as_slice()[first_byte..first_byte + WORD_BYTES];
-                return u64::from_ne_bytes(word.try_into().expect("a whole word"));
-            }
-            first_byte -= slab.size();
-        }
-        panic!("word {index} of {}", self.count)
-    }
-}
-
-/// The words of a bitmap, zero when none of their positions is deleted.
-/// Those being gathered are atomic for the threads gathering the positions
-/// to set bits side by side, and are read once those are done.
+/// The words of a bitmap being gathered, zero when none of their positions
+/// is deleted. They are atomic for the threads gathering the positions to
+/// set bits side by side, and are read once those are done.
 enum Words {
     /// On the heap, for a bitmap gathered where there is no ring memory to
     /// take: on a thread that is not a worker's.
@@ -62,9 +47,6 @@ enum Words {
         words: MultiSlabBuffer<AtomicU64>,
         count: usize,
     },
-    /// In a cache's slots, gathered already and only read. The last holder
-    /// of the words has to drop them on a worker.
-    Cached(CachedWords),
 }
 
 impl Words {
@@ -72,11 +54,10 @@ impl Words {
         match self {
             Words::Heap(words) => words.len(),
             Words::Ring { count, .. } => *count,
-            Words::Cached(words) => words.count,
         }
     }
 
-    /// Word `index`, which is one of the words being gathered.
+    /// Word `index`, which is one of the words.
     fn at(&self, index: usize) -> &AtomicU64 {
         match self {
             Words::Heap(words) => &words[index],
@@ -84,7 +65,6 @@ impl Words {
                 assert!(index < *count, "word {index} of {count}");
                 &words[index]
             }
-            Words::Cached(_) => panic!("the words a cache holds are only read"),
         }
     }
 
@@ -93,10 +73,7 @@ impl Words {
         if index >= self.count() as u64 {
             return 0;
         }
-        match self {
-            Words::Cached(words) => words.load(index as usize),
-            Words::Heap(_) | Words::Ring { .. } => self.at(index as usize).load(Ordering::Relaxed),
-        }
+        self.at(index as usize).load(Ordering::Relaxed)
     }
 }
 
@@ -109,153 +86,204 @@ pub struct PositionOutsideFile {
     pub row_count: u64,
 }
 
-/// The positions deleted from a data file, a bit set per deleted position.
-/// A position past the last word is not deleted.
+/// The positions deleted from a data file. A position past the last one
+/// held is not deleted.
 ///
-/// One [gathered in ring memory](DeletionBitmapBuilder::new_in_ring_memory)
-/// holds that memory until it is dropped, and one
-/// [read from a cache](Self::from_cached_words) the cache's slots: the last
-/// holder of either has to drop it on a worker.
+/// One holding [the words it was gathered in](DeletionBitmapBuilder::finish)
+/// in ring memory holds that memory until it is dropped, and one reading
+/// [a roaring bitmap](Self::from_roaring) the bytes of it: the last holder of
+/// either has to drop it on a worker when those are a cache's or the ring's.
 pub struct DeletionBitmap {
-    words: Arc<Words>,
+    positions: Positions,
+}
+
+enum Positions {
+    /// A bit per position, as gathered.
+    Words(Arc<Words>),
+    /// A roaring bitmap, read where its bytes are.
+    Roaring(RoaringPositions),
 }
 
 impl Default for DeletionBitmap {
     fn default() -> Self {
         Self {
-            words: Arc::new(Words::Heap(Box::default())),
+            positions: Positions::Words(Arc::new(Words::Heap(Box::default()))),
         }
     }
 }
 
 impl std::fmt::Debug for DeletionBitmap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let form = match &self.positions {
+            Positions::Words(_) => "words",
+            Positions::Roaring(_) => "roaring",
+        };
         formatter
             .debug_struct("DeletionBitmap")
-            .field("positions", &(self.words.count() as u64 * WORD_BITS))
+            .field("form", &form)
             .finish()
     }
 }
 
 impl DeletionBitmap {
-    /// The bitmap of `positions`.
+    /// The bitmap of `positions`, read as the bytes they serialize to.
     pub fn from_treemap(positions: &RoaringTreemap) -> Self {
-        let Some(last) = positions.max() else {
-            return Self::default();
-        };
-        let builder = DeletionBitmapBuilder::new(last + 1);
-        builder
-            .add_treemap(positions)
-            .expect("every position is below the last one plus one");
-        builder.finish()
+        let mut bytes = Vec::with_capacity(positions.serialized_size());
+        positions
+            .serialize_into(&mut bytes)
+            .expect("writing to memory does not fail");
+        let len = bytes.len();
+        let bytes = SegmentedBytes::new(vec![Bytes::from(bytes)]);
+        Self::from_roaring(bytes, 0..len, None).expect("a bitmap the roaring crate wrote")
     }
 
-    /// The bitmap whose words are the bytes of `slabs` in order, as
-    /// [`copy_words_into`](Self::copy_words_into) wrote them into a cache's
-    /// slots. It holds the slabs, and so their slots, until it is dropped.
-    pub(crate) fn from_cached_words(slabs: Vec<FrozenSlab>) -> Self {
-        let bytes: usize = slabs.iter().map(FrozenSlab::size).sum();
-        let count = bytes / WORD_BYTES;
-        Self {
-            words: Arc::new(Words::Cached(CachedWords { slabs, count })),
-        }
+    /// The bitmap `vector` of `bytes` stores as a 64-bit roaring bitmap in
+    /// the portable format, read where the bytes are: it holds them until it
+    /// is dropped. With `row_count`, a bitmap holding a position no row of a
+    /// file of that many rows has is refused.
+    pub fn from_roaring(
+        bytes: SegmentedBytes,
+        vector: Range<usize>,
+        row_count: Option<u64>,
+    ) -> Result<Self, RoaringPositionsError> {
+        Ok(Self {
+            positions: Positions::Roaring(RoaringPositions::read(bytes, vector, row_count)?),
+        })
     }
 
-    /// How many bytes the bitmap's words take.
-    pub(crate) fn count_word_bytes(&self) -> usize {
-        self.words.count() * WORD_BYTES
+    /// How the positions of this bitmap, which holds the words it was
+    /// gathered in, are written as a roaring bitmap.
+    pub(crate) fn plan_roaring_encoding(&self) -> RoaringEncoding {
+        let words = self.gathered_words();
+        RoaringEncoding::plan(words.count() as u64, |index| words.load(index))
     }
 
-    /// Write the words from word `first_word` on into `bytes`, as many whole
-    /// words as it holds, in the machine's byte order.
-    pub(crate) fn copy_words_into(&self, first_word: usize, bytes: &mut [u8]) {
-        let (words, rest) = bytes.as_chunks_mut::<WORD_BYTES>();
-        assert!(rest.is_empty(), "whole words");
-        for (offset, bytes) in words.iter_mut().enumerate() {
-            *bytes = self.words.load((first_word + offset) as u64).to_ne_bytes();
+    /// Hand `write` the bytes of `encoding`, which was planned from this
+    /// bitmap, in order, a piece at a time.
+    pub(crate) fn write_roaring_encoding(
+        &self,
+        encoding: &RoaringEncoding,
+        write: impl FnMut(&[u8]),
+    ) {
+        let words = self.gathered_words();
+        encoding.write(|index| words.load(index), write);
+    }
+
+    fn gathered_words(&self) -> &Words {
+        match &self.positions {
+            Positions::Words(words) => words,
+            Positions::Roaring(_) => panic!("a bitmap read as roaring is not written as one"),
         }
     }
 
     /// Whether `position` is deleted.
     pub fn is_deleted(&self, position: u64) -> bool {
-        self.words.load(position / WORD_BITS) >> (position % WORD_BITS) & 1 == 1
+        match &self.positions {
+            Positions::Words(words) => {
+                words.load(position / WORD_BITS) >> (position % WORD_BITS) & 1 == 1
+            }
+            Positions::Roaring(roaring) => roaring.is_deleted(position),
+        }
     }
 
     /// How many of `positions` are deleted.
     pub fn count_deleted_in(&self, positions: Range<u64>) -> u64 {
-        self.masked_words(positions)
-            .map(|word| word.count_ones() as u64)
-            .sum()
+        match &self.positions {
+            Positions::Words(words) => masked_words(words, positions)
+                .map(|word| word.count_ones() as u64)
+                .sum(),
+            Positions::Roaring(roaring) => roaring.count_deleted_in(positions),
+        }
     }
 
     /// Whether any of `positions` is deleted.
     pub fn any_deleted_in(&self, positions: Range<u64>) -> bool {
-        self.masked_words(positions).any(|word| word != 0)
+        match &self.positions {
+            Positions::Words(words) => masked_words(words, positions).any(|word| word != 0),
+            Positions::Roaring(roaring) => roaring.any_deleted_in(positions),
+        }
     }
 
     /// The deleted positions among `positions`, ascending.
     pub fn deleted_positions_in(&self, positions: Range<u64>) -> impl Iterator<Item = u64> + '_ {
-        let first_word = positions.start / WORD_BITS;
-        self.masked_words(positions)
-            .enumerate()
-            .flat_map(move |(index, mut word)| {
-                let base = (first_word + index as u64) * WORD_BITS;
-                std::iter::from_fn(move || {
-                    (word != 0).then(|| {
-                        let bit = word.trailing_zeros() as u64;
-                        word &= word - 1;
-                        base + bit
-                    })
-                })
-            })
+        let (in_words, in_roaring) = match &self.positions {
+            Positions::Words(words) => (Some(list_set_positions(words, positions)), None),
+            Positions::Roaring(roaring) => (None, Some(roaring.list_deleted_in(positions))),
+        };
+        in_words
+            .into_iter()
+            .flatten()
+            .chain(in_roaring.into_iter().flatten())
     }
 
     /// One bit per position of `positions`, set for those not deleted.
     pub fn live_rows_in(&self, positions: Range<u64>) -> BooleanBuffer {
+        let words = match &self.positions {
+            Positions::Words(words) => words,
+            Positions::Roaring(roaring) => return roaring.live_rows_in(positions),
+        };
         let len = (positions.end - positions.start) as usize;
         let shift = positions.start % WORD_BITS;
         let first_word = positions.start / WORD_BITS;
         let word_count = len.div_ceil(WORD_BITS as usize) as u64;
-        let words: Vec<u64> = if shift == 0 {
+        let live: Vec<u64> = if shift == 0 {
             (0..word_count)
-                .map(|index| !self.words.load(first_word + index))
+                .map(|index| !words.load(first_word + index))
                 .collect()
         } else {
             // Each word of the range is the end of one of the bitmap's words
             // and the start of the next, which is loaded once for both.
-            let mut low = self.words.load(first_word);
+            let mut low = words.load(first_word);
             (1..=word_count)
                 .map(|index| {
-                    let high = self.words.load(first_word + index);
+                    let high = words.load(first_word + index);
                     let deleted = low >> shift | high << (WORD_BITS - shift);
                     low = high;
                     !deleted
                 })
                 .collect()
         };
-        BooleanBuffer::new(Buffer::from_vec(words), 0, len)
+        BooleanBuffer::new(Buffer::from_vec(live), 0, len)
     }
+}
 
-    /// The words covering `positions`, with the bits outside it cleared.
-    fn masked_words(&self, positions: Range<u64>) -> impl Iterator<Item = u64> + '_ {
-        let end = positions.end.min(self.words.count() as u64 * WORD_BITS);
-        let words = if end > positions.start {
-            positions.start / WORD_BITS..end.div_ceil(WORD_BITS)
-        } else {
-            0..0
-        };
-        let (first_index, last_index) = (words.start, words.end.saturating_sub(1));
-        words.map(move |index| {
-            let mut word = self.words.load(index);
-            if index == first_index {
-                word &= u64::MAX << (positions.start % WORD_BITS);
-            }
-            if index == last_index && !end.is_multiple_of(WORD_BITS) {
-                word &= u64::MAX >> (WORD_BITS - end % WORD_BITS);
-            }
-            word
+/// The positions of `positions` whose bits are set in `words`, ascending.
+fn list_set_positions(words: &Words, positions: Range<u64>) -> impl Iterator<Item = u64> + '_ {
+    let first_word = positions.start / WORD_BITS;
+    masked_words(words, positions)
+        .enumerate()
+        .flat_map(move |(index, mut word)| {
+            let base = (first_word + index as u64) * WORD_BITS;
+            std::iter::from_fn(move || {
+                (word != 0).then(|| {
+                    let bit = word.trailing_zeros() as u64;
+                    word &= word - 1;
+                    base + bit
+                })
+            })
         })
-    }
+}
+
+/// The words of `words` covering `positions`, with the bits outside it
+/// cleared.
+fn masked_words(words: &Words, positions: Range<u64>) -> impl Iterator<Item = u64> + '_ {
+    let end = positions.end.min(words.count() as u64 * WORD_BITS);
+    let covering = if end > positions.start {
+        positions.start / WORD_BITS..end.div_ceil(WORD_BITS)
+    } else {
+        0..0
+    };
+    let (first_index, last_index) = (covering.start, covering.end.saturating_sub(1));
+    covering.map(move |index| {
+        let mut word = words.load(index);
+        if index == first_index {
+            word &= u64::MAX << (positions.start % WORD_BITS);
+        }
+        if index == last_index && !end.is_multiple_of(WORD_BITS) {
+            word &= u64::MAX >> (WORD_BITS - end % WORD_BITS);
+        }
+        word
+    })
 }
 
 /// The deleted positions of a data file of a known row count as they are
@@ -396,27 +424,14 @@ impl DeletionBitmapBuilder {
 
     /// Mark every position `deleted` holds deleted.
     pub fn add_bitmap(&self, deleted: &DeletionBitmap) -> Result<(), PositionOutsideFile> {
-        let held_bits = deleted.words.count() as u64 * WORD_BITS;
-        if let Some(position) = deleted
-            .deleted_positions_in(self.row_count..held_bits)
-            .next()
-        {
-            return Err(PositionOutsideFile {
-                position: position as i128,
-                row_count: self.row_count,
-            });
-        }
-        for index in 0..deleted.words.count().min(self.words.count()) {
-            self.set_bits(index, deleted.words.load(index as u64));
-        }
-        Ok(())
+        self.add_ascending_positions(deleted.deleted_positions_in(0..u64::MAX))
     }
 
     /// The positions gathered, once no thread adds to them any longer. The
     /// bitmap reads the words this builder gathered them in.
     pub fn finish(&self) -> DeletionBitmap {
         DeletionBitmap {
-            words: self.words.clone(),
+            positions: Positions::Words(self.words.clone()),
         }
     }
 

@@ -8,4 +8,5 @@ pub mod metadata;
 pub mod page;
 pub mod projection;
 pub mod requests;
+pub mod roaring_positions;
 pub mod table;

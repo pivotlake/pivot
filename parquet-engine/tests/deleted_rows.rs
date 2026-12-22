@@ -20,9 +20,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, FileRowGroups, ParquetTable,
-    RowGroupFilter, ScanOrder, TableColumns, UnreadDeletes, table_input, table_input_with_filter,
-    table_input_with_filter_and_eq_predicates,
+    DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes, FileRowGroups,
+    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, UnreadDeletes,
+    table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -133,6 +133,7 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
                 .collect();
             Ok(deleted.add_positions(&positions)?)
         }),
+        open_in_place: None,
     }
 }
 
@@ -146,6 +147,46 @@ fn write_blob_of_positions(dir: &TempDir, name: &str, positions: &[u64]) -> Dele
         .collect();
     std::fs::write(&path, &bytes).unwrap();
     blob_of_positions_at(path, bytes.len() as u64)
+}
+
+/// Write `positions` as the object `name` under `dir`, a roaring bitmap,
+/// and hand back the blob that reads them: where its bytes are for a file
+/// with no other deleted position, and decoded for any other.
+fn write_roaring_blob_of_positions(
+    dir: &TempDir,
+    name: &str,
+    positions: &[u64],
+) -> DeletedPositionsBlob {
+    let positions: RoaringTreemap = positions.iter().copied().collect();
+    let mut bytes = Vec::new();
+    positions.serialize_into(&mut bytes).unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, &bytes).unwrap();
+    DeletedPositionsBlob {
+        slice: FileSlice {
+            file: DataFile::local(path, bytes.len() as u64),
+            range: dispatch::io::FileRange::new(0, bytes.len()),
+        },
+        decode: Arc::new(|bytes, deleted| {
+            let positions = RoaringTreemap::deserialize_from(bytes)?;
+            Ok(deleted.add_treemap(&positions)?)
+        }),
+        open_in_place: Some(Arc::new(|bytes: SegmentedBytes, row_count| {
+            let len = bytes.len();
+            Ok(DeletionBitmap::from_roaring(
+                bytes,
+                0..len,
+                Some(row_count),
+            )?)
+        })),
+    }
+}
+
+/// Whether the cache of deleted rows of `dispatcher`'s pool keeps nothing.
+fn is_cache_of_deleted_rows_empty(dispatcher: &DataFlowDispatcher) -> bool {
+    dispatcher
+        .run_on_worker(|| dispatch::memory_ctx().deleted_rows_cache().is_empty())
+        .unwrap()
 }
 
 /// A blob of deleted positions whose object is not in the store: a scan
@@ -1346,4 +1387,165 @@ fn a_scan_a_limit_abandons_stops_with_deleted_positions_still_to_be_read() {
 
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, 1);
+}
+
+/// Eight data files of three rows in two row groups, every other one with
+/// its second row deleted by a roaring blob named `deleted-…`, and the
+/// values a scan of them returns.
+fn write_files_with_roaring_blobs(dir: &TempDir) -> (Arc<ParquetTable>, Vec<i64>) {
+    let files = (0..8)
+        .map(|file| {
+            let name = format!("data-{file}.parquet");
+            let first = file * 100;
+            let data = write_data_file(dir, &name, &[vec![first, first + 1], vec![first + 2]]);
+            let blob = (file % 2 == 0).then(|| {
+                write_roaring_blob_of_positions(dir, &format!("deleted-{file}.bin"), &[1])
+            });
+            (data, blob.and_then(deletes_in_a_blob))
+        })
+        .collect();
+    let live = (0..8)
+        .flat_map(|file| {
+            let first = file * 100;
+            let second = (file % 2 == 1).then_some(first + 1);
+            [Some(first), second, Some(first + 2)].into_iter().flatten()
+        })
+        .collect();
+    (table_of(files), live)
+}
+
+#[test]
+fn every_scan_of_many_reading_roaring_blobs_where_they_are_returns_each_live_row_once() {
+    let dir = TempDir::new().unwrap();
+    let (table, live) = write_files_with_roaring_blobs(&dir);
+
+    let scans: Vec<Vec<i64>> = (0..200)
+        .map(|_| {
+            let scan = table_input(four_worker_dispatcher(), &table, Projection::all(1), false);
+            sorted_values(&scan.collect().unwrap())
+        })
+        .collect();
+
+    assert!(scans.iter().all(|values| *values == live));
+}
+
+#[test]
+fn a_scan_keeps_no_deleted_rows_of_files_whose_roaring_blobs_it_reads_where_they_are() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let (table, live) = write_files_with_roaring_blobs(&dir);
+
+    let batches = table_input(pool.dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_values(&batches), live);
+    assert!(is_cache_of_deleted_rows_empty(pool.dispatcher()));
+    pool.exit();
+}
+
+#[test]
+fn a_scan_reads_a_roaring_blob_again_that_the_scan_before_it_read() {
+    let pool = spin_up_four_workers();
+    let dir = TempDir::new().unwrap();
+    let (table, _) = write_files_with_roaring_blobs(&dir);
+    table_input(pool.dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+    leave_no_deleted_positions_to_read(&dir, pool.dispatcher());
+
+    let scan = table_input(pool.dispatcher(), &table, Projection::all(1), false).collect();
+
+    assert!(scan.is_err());
+    pool.exit();
+}
+
+#[test]
+fn a_file_loses_the_rows_read_at_planning_and_those_its_roaring_blob_names() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let blob = write_roaring_blob_of_positions(&dir, "deleted.bin", &[0, 3]);
+    let read_at_planning: RoaringTreemap = [1u64].into_iter().collect();
+    let deletes = FileDeletes::new(
+        Some(read_at_planning),
+        Some(UnreadDeletes::Blob(blob)),
+        None,
+    );
+    let table = table_of(vec![(data, Some(deletes))]);
+
+    let batches = table_input(test_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_values(&batches), vec![3, 5]);
+}
+
+#[test]
+fn a_scan_fails_on_a_roaring_blob_whose_positions_are_not_as_many_as_metadata_counts() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let blob = write_roaring_blob_of_positions(&dir, "deleted.bin", &[0, 2, 3]);
+    let miscounted_deletes = FileDeletes::new(None, Some(UnreadDeletes::Blob(blob)), Some(2));
+    let table = table_of(vec![(data, Some(miscounted_deletes))]);
+
+    let scan = table_input(test_dispatcher(), &table, Projection::all(1), false).collect();
+
+    let error = scan.unwrap_err().to_string();
+    assert!(
+        error.contains("deleted.bin") && error.contains("are 3") && error.contains("counts 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_scan_fails_on_a_roaring_blob_naming_a_position_past_the_files_last_row() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let blob = write_roaring_blob_of_positions(&dir, "deleted.bin", &[0, 5]);
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+
+    let scan = table_input(test_dispatcher(), &table, Projection::all(1), false).collect();
+
+    let error = scan.unwrap_err().to_string();
+    assert!(error.contains("position 5"), "{error}");
+}
+
+#[test]
+fn a_scan_of_no_column_asked_for_row_positions_reads_a_roaring_blob_where_it_is() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let blob = write_roaring_blob_of_positions(&dir, "deleted.bin", &[0, 2, 3]);
+    let counted_deletes = FileDeletes::new(None, Some(UnreadDeletes::Blob(blob)), Some(3));
+    let table = table_of(vec![(data, Some(counted_deletes))]);
+
+    let batches = table_input(test_dispatcher(), &table, Projection::columns([]), true)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_row_positions(&batches), vec![1, 1]);
+}
+
+#[test]
+fn a_scan_drops_the_rows_of_a_roaring_blob_of_many_positions_in_every_form() {
+    let dir = TempDir::new().unwrap();
+    let rows: Vec<i64> = (0..200_000).collect();
+    let row_groups: Vec<Vec<i64>> = rows.chunks(30_000).map(<[i64]>::to_vec).collect();
+    let data = write_data_file(&dir, "data.parquet", &row_groups);
+    let mut deleted: RoaringTreemap = (0..70_000u64).filter(|row| row % 3 == 0).collect();
+    deleted.extend([100_000, 100_017]);
+    deleted.insert_range(150_000..150_500);
+    deleted.optimize();
+    let positions: Vec<u64> = deleted.iter().collect();
+    let blob = write_roaring_blob_of_positions(&dir, "deleted.bin", &positions);
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+
+    let batches = table_input(four_worker_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap();
+
+    let live: Vec<i64> = rows
+        .into_iter()
+        .filter(|row| !deleted.contains(*row as u64))
+        .collect();
+    assert_eq!(sorted_values(&batches), live);
 }

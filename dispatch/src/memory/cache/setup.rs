@@ -9,9 +9,9 @@
 //! ```
 //!
 //! The deleted-rows cache has no sibling, so nothing reinforces it. Its
-//! entries take one bit per row of a data file, and gathering one again
-//! reads and decodes every object the file's deleted positions are stored
-//! in, so the family has a reserve: pages read through the pool take none of
+//! entries hold the deleted positions of a data file that are stored in
+//! Parquet files or in several objects, and gathering one again reads and
+//! decodes every one of those objects, so the family has a reserve: pages read through the pool take none of
 //! its slots while it holds no more than that share of the region's. Beyond
 //! it, its slots compete with the pages on recency alone.
 //!

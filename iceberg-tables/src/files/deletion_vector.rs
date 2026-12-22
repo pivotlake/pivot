@@ -1,5 +1,4 @@
-//! Reading a deletion vector blob straight into a scan's bitmap of deleted
-//! positions.
+//! Reading a deletion vector blob as a scan's deleted positions.
 //!
 //! The blob is `[length: u32 BE][magic: D1 D3 39 64][vector][crc: u32 BE]`,
 //! where `length` counts the magic and the vector and the CRC-32 covers them
@@ -7,11 +6,17 @@
 //! number of 32-bit bitmaps, then each one after the high 32 bits of its
 //! positions, ascending. A 32-bit bitmap is a list of containers of positions
 //! sharing their high 16 bits: an array of positions, a bitmap of 65536
-//! bits, or a list of runs. A bitmap container is added to the scan's bitmap
-//! as the words it holds, so a dense vector costs a copy rather than a visit
-//! per position.
+//! bits, or a list of runs.
+//!
+//! A scan of a file whose deleted positions are all in its deletion vector
+//! reads the vector where the blob's bytes are
+//! ([`open_deletion_vector`]): the frame is checked and nothing is decoded.
+//! A file with other deleted positions too has the vector's added to a bit
+//! per position with them ([`read_deletion_vector`]): a bitmap container is
+//! added as the words it holds, so a dense vector costs a copy rather than a
+//! visit per position.
 
-use parquet_engine::DeletionBitmapBuilder;
+use parquet_engine::{DeletionBitmap, DeletionBitmapBuilder, SegmentedBytes};
 
 const MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
 /// The cookie of a 32-bit bitmap with run containers; its high 16 bits hold
@@ -25,6 +30,47 @@ const OFFSETS_FROM_CONTAINERS: usize = 4;
 /// A container of more positions than this is a bitmap container.
 const ARRAY_CONTAINER_MAX: usize = 4096;
 const BITMAP_CONTAINER_BYTES: usize = 8192;
+
+/// The positions the deletion vector `blob` deletes from a data file of
+/// `row_count` rows, read where the blob's bytes are.
+pub(crate) fn open_deletion_vector(
+    blob: SegmentedBytes,
+    row_count: u64,
+) -> Result<DeletionBitmap, String> {
+    let ends_short = |short: usize| format!("it ends {short} bytes short");
+    let length = blob
+        .read_array(0)
+        .ok_or_else(|| ends_short(4 - blob.len()))?;
+    let length = u32::from_be_bytes(length) as usize;
+    let framed_len = length + 8;
+    if blob.len() < framed_len {
+        return Err(ends_short(framed_len - blob.len()));
+    }
+    if blob.len() > framed_len {
+        return Err(format!(
+            "{} bytes follow the CRC of a {length}-byte vector",
+            blob.len() - framed_len
+        ));
+    }
+    let stored_crc = blob.read_array(4 + length).expect("the frame is whole");
+    let stored_crc = u32::from_be_bytes(stored_crc);
+    let mut crc = crc32fast::Hasher::new();
+    blob.visit_slices(4..4 + length, |bytes| crc.update(bytes));
+    let computed_crc = crc.finalize();
+    if computed_crc != stored_crc {
+        return Err(format!(
+            "CRC mismatch: computed {computed_crc:#010x}, stored {stored_crc:#010x}"
+        ));
+    }
+    if length < MAGIC.len() {
+        return Err(ends_short(MAGIC.len() - length));
+    }
+    if blob.read_array(4).expect("the frame is whole") != MAGIC {
+        return Err("the magic bytes are wrong".to_string());
+    }
+    DeletionBitmap::from_roaring(blob, 8..4 + length, Some(row_count))
+        .map_err(|error| error.to_string())
+}
 
 /// Add the positions the deletion vector `blob` deletes to `deleted`.
 pub(crate) fn read_deletion_vector(
@@ -162,6 +208,15 @@ mod tests {
         blob
     }
 
+    /// `blob` as a read hands it back when it crosses pieces of
+    /// `segment_len` bytes of the cache.
+    fn open(blob: &[u8], segment_len: usize, row_count: u64) -> Result<Vec<u64>, String> {
+        let segments = blob.chunks(segment_len).map(bytes::Bytes::copy_from_slice);
+        let blob = SegmentedBytes::new(segments.collect());
+        let deleted = open_deletion_vector(blob, row_count)?;
+        Ok(deleted.deleted_positions_in(0..row_count).collect())
+    }
+
     fn read(blob: &[u8], row_count: u64) -> Result<Vec<u64>, String> {
         let deleted = DeletionBitmapBuilder::new(row_count);
         read_deletion_vector(blob, &deleted)?;
@@ -201,5 +256,55 @@ mod tests {
         let error = read(&blob, 10).unwrap_err();
 
         assert!(error.contains("position 12"), "{error}");
+    }
+
+    #[test]
+    fn opens_array_bitmap_and_run_containers_where_the_blob_is() {
+        let mut positions: RoaringTreemap = (0..70_000u64).filter(|p| p % 3 == 0).collect();
+        positions.extend([200_000, 200_017]);
+        positions.insert_range(300_000..300_500);
+        positions.optimize();
+        let blob = blob_of(&positions);
+
+        let whole = open(&blob, blob.len(), 400_000).unwrap();
+        let in_pieces = open(&blob, 4096, 400_000).unwrap();
+
+        assert_eq!(whole, positions.iter().collect::<Vec<_>>());
+        assert_eq!(in_pieces, whole);
+    }
+
+    #[test]
+    fn opening_refuses_a_blob_whose_crc_does_not_match() {
+        let mut blob = blob_of(&[3u64, 7].into_iter().collect());
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+
+        let error = open(&blob, 5, 10).unwrap_err();
+
+        assert!(error.contains("CRC mismatch"), "{error}");
+    }
+
+    #[test]
+    fn opening_refuses_a_position_outside_the_data_file() {
+        let blob = blob_of(&[3u64, 12].into_iter().collect());
+
+        let error = open(&blob, blob.len(), 10).unwrap_err();
+
+        assert!(error.contains("position 12"), "{error}");
+    }
+
+    #[test]
+    fn opening_refuses_a_blob_cut_short_or_run_on() {
+        let blob = blob_of(&[3u64, 12].into_iter().collect());
+        let mut longer = blob.clone();
+        longer.push(0);
+
+        let short = open(&blob[..blob.len() - 3], 64, 100).unwrap_err();
+        let long = open(&longer, 64, 100).unwrap_err();
+        let empty = open(&[], 64, 100).unwrap_err();
+
+        assert!(short.contains("3 bytes short"), "{short}");
+        assert!(long.contains("1 bytes follow"), "{long}");
+        assert!(empty.contains("4 bytes short"), "{empty}");
     }
 }

@@ -6,31 +6,36 @@
 //! [`FetchedPositions`] (see [`crate::reading::fetching`]). The stages here
 //! take it from there:
 //!
-//! - A [`FetchedPositionsDecoder`] decodes a blob into the file's positions.
-//!   A Parquet file of positions it cuts into its row groups, which it sends
-//!   on.
+//! - A [`FetchedPositionsDecoder`] takes a blob that stores the file's
+//!   positions as a roaring bitmap as the positions themselves, read where
+//!   the fetcher's read left its bytes, when the file has no other. Any
+//!   other blob it decodes into the file's positions. A Parquet file of
+//!   positions it cuts into its row groups, which it sends on.
 //! - Those row groups go through the stages that cut any Parquet row group
 //!   into the ranges it is decoded by, and a
 //!   [`parquet_files::PositionsRangeDecoder`] decodes each range and takes
 //!   the positions out of each batch it decodes.
 //!
 //! The positions of one data file are gathered in one
-//! [`GatheredPositions`], by whichever workers decode its objects. The worker
-//! that gathers the last of them queues the file's row groups, each holding
-//! the positions as one bit per row from then on, for any worker's fetcher
+//! [`GatheredPositions`], a bit per row, by whichever workers decode its
+//! objects. The worker that gathers the last of them queues the file's row
+//! groups, each holding the positions from then on, for any worker's fetcher
 //! to claim like the row groups of the files with nothing to read (see
 //! [`FilesAwaitingDeletes::release`]).
 //!
-//! That worker first keeps the positions in the cache of deleted rows (see
-//! [`cache`]). A fetcher that claims a file whose positions are kept there
-//! takes them from it and queues the file's row groups at once: it reads no
-//! object, and none of these stages hears of the file.
+//! That worker first keeps the positions in the cache of deleted rows, as a
+//! roaring bitmap, which is what the row groups read (see [`cache`]). A
+//! fetcher that claims a file whose positions are kept there takes them
+//! from it and queues the file's row groups at once: it reads no object, and
+//! none of these stages hears of the file.
 //!
-//! So an object is kept as the bytes the fetcher read, in the compressed
-//! cache, and as the positions gathered from it. The pages of a Parquet file
-//! of positions are decompressed into working memory and gone once decoded:
-//! none is looked for in the decompressed cache and none is kept there. A
-//! scan that does not find a file's positions kept decompresses them again.
+//! So a blob that is a roaring bitmap is kept once, as the bytes the fetcher
+//! read, in the compressed cache: every scan reads them there. Any other
+//! object is kept as those bytes and as the positions gathered from it. The
+//! pages of a Parquet file of positions are decompressed into working memory
+//! and gone once decoded: none is looked for in the decompressed cache and
+//! none is kept there. A scan that does not find a file's positions kept
+//! decompresses them again.
 //!
 //! # Where the stages stand in a scan
 //!
@@ -60,6 +65,7 @@ use crate::types::deletes::{
 use crate::types::deletion_bitmap::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
+use crate::types::roaring_positions::SegmentedBytes;
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
 use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
@@ -130,7 +136,9 @@ impl OpenedPositionsObject {
 pub(crate) struct FetchedPositions {
     pub(crate) object: PositionsObject,
     pub(crate) open_file: OpenFile,
-    pub(crate) bytes: Vec<u8>,
+    /// As the read handed them back: holding them holds the slots of the
+    /// compressed cache they are in.
+    pub(crate) bytes: SegmentedBytes,
     /// The positions of the data file the object's are deleted from.
     pub(crate) gathered: Arc<GatheredPositions>,
 }
@@ -153,6 +161,9 @@ pub(crate) struct GatheredPositions {
     /// they are all gathered; `None` for a file whose positions are not
     /// kept.
     key: Option<DeletedRowsKey>,
+    /// Whether the positions are read where the bytes of the one blob
+    /// storing them are, and none is gathered.
+    reads_in_place: bool,
     /// The data file with what it counts against the read-ahead budget of
     /// the worker that claimed it; `None` once it is released.
     claimed: Mutex<Option<ClaimedFile>>,
@@ -177,6 +188,7 @@ impl GatheredPositions {
             deleted: OnceLock::new(),
             parts_left: AtomicUsize::new(object_count),
             key,
+            reads_in_place: file.deletes().open_in_place().is_some(),
             claimed: Mutex::new(Some(ClaimedFile {
                 file,
                 read_ahead_charge,
@@ -210,6 +222,35 @@ impl GatheredPositions {
         Ok(self.deleted.get_or_init(|| deleted))
     }
 
+    /// Release the data file with `bytes`, the bytes of the one blob that
+    /// stores its positions as a roaring bitmap, as its positions: read
+    /// where they are, with nothing gathered and nothing kept in the cache
+    /// of deleted rows. Refused when the positions are not as many as the
+    /// table's metadata counts.
+    fn release_in_place(
+        &self,
+        files: &FilesAwaitingDeletes,
+        bytes: SegmentedBytes,
+    ) -> Result<(), DeleteError> {
+        let parts_left = self.parts_left.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(parts_left, 1, "one blob holds every position of the file");
+        let claimed = self.claimed.lock().unwrap().take();
+        let ClaimedFile {
+            file,
+            read_ahead_charge,
+        } = claimed.expect("a file is released once");
+        let deletes = file.deletes().clone();
+        let open = deletes
+            .open_in_place()
+            .expect("a file released in place has a blob read in place");
+        let deleted = open(bytes, deletes.stored_row_count())?;
+        deletes.check_gathered_row_count(&deleted)?;
+        files.release(file, &Arc::new(deleted));
+        // The file counts against the budget until its row groups are queued.
+        drop(read_ahead_charge);
+        Ok(())
+    }
+
     /// Count `row_groups` more parts to come: the row groups a Parquet file
     /// turned out to hold, before any of them is sent to be decoded.
     fn expect_row_groups(&self, row_groups: usize) {
@@ -219,8 +260,9 @@ impl GatheredPositions {
     /// Count one part as gathered: an object decoded, or a row group of a
     /// Parquet file decoded to its last row. The last one keeps the
     /// positions in the cache of deleted rows and releases the data file to
-    /// `files`, unless they are not as many as the table's metadata counts. A part adds its positions before it counts as gathered, so
-    /// the count orders every part's positions before the release.
+    /// `files`, unless they are not as many as the table's metadata counts.
+    /// A part adds its positions before it counts as gathered, so the count
+    /// orders every part's positions before the release.
     fn finish_part(
         &self,
         files: &FilesAwaitingDeletes,
@@ -316,10 +358,18 @@ impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
             gathered,
         } = fetched;
         let row_groups = match object {
+            PositionsObject::Blob(_) if gathered.reads_in_place => {
+                return gathered
+                    .release_in_place(&self.files, bytes)
+                    .map_err(dispatch::UnaryError::Operator);
+            }
             PositionsObject::Blob(blob) => {
                 let deleted = gathered
                     .start_or_continue(&mut self.allocator)
                     .map_err(dispatch::UnaryError::Operator)?;
+                let bytes = bytes
+                    .slice(0..bytes.len())
+                    .expect("every byte read is within the bytes read");
                 (blob.decode)(&bytes, deleted).map_err(dispatch::UnaryError::Operator)?;
                 Vec::new()
             }
@@ -328,6 +378,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
                     .file_decoding
                     .as_ref()
                     .expect("a scan with a Parquet file of positions has the stages to decode it");
+                let bytes = bytes.to_vec();
                 parquet_files::cut_into_row_groups(&file, open_file, bytes, decoding, &gathered)
                     .map_err(dispatch::UnaryError::Operator)?
             }

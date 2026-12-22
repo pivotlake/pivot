@@ -109,6 +109,7 @@ use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::projection::Projection;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
+use crate::types::roaring_positions::SegmentedBytes;
 use crossbeam_deque::{Injector, Steal};
 use dispatch::Receiver;
 use dispatch::Sender;
@@ -373,7 +374,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
                 self.keep_fetched_positions(FetchedPositions {
                     object,
                     open_file,
-                    bytes: Vec::new(),
+                    bytes: SegmentedBytes::default(),
                     gathered: gathered.clone(),
                 });
                 continue;
@@ -509,7 +510,7 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
             } => self.keep_fetched_positions(FetchedPositions {
                 object,
                 open_file,
-                bytes: response.into_bytes(),
+                bytes: SegmentedBytes::new(response.into_segments()),
                 gathered,
             }),
         }

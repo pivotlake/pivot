@@ -1387,6 +1387,7 @@ mod tests {
                 range: dispatch::io::FileRange::new(0, 8),
             },
             decode: Arc::new(|_, _| Ok(())),
+            open_in_place: None,
         };
         let unread = crate::types::deletes::UnreadDeletes::Blob(blob);
         Arc::new(FileDeletes::new(None, Some(unread), None))
