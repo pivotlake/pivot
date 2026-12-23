@@ -137,8 +137,11 @@ impl OperatorFactory<RecordBatch> for UnionAllFactory {
         sender: Box<dyn Sender<RecordBatch>>,
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
+        let mut inputs = self.inputs.into_iter();
+        let first_input = inputs.next().expect("a UNION ALL has at least one input");
         Box::new(ConvergingUnaryOperatorFactory::new(
-            self.inputs,
+            first_input,
+            inputs.collect(),
             UnionAllStageFactory {
                 nullable: self.nullable,
             },

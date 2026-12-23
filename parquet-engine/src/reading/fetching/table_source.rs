@@ -353,6 +353,9 @@ const RELEASED_QUEUE_PARTS: usize = 16;
 /// one another until most of a push is retries. So the queue is in parts: a
 /// worker pushes to the part its index falls on, and a claim looks through
 /// the parts starting at the claiming worker's own.
+///
+/// A scan with no file whose deleted positions are still to be read releases
+/// none: its queues have no part and stay empty.
 struct ReleasedQueue<T> {
     parts: Box<[Injector<T>]>,
     queued: QueuedCount,
@@ -365,9 +368,9 @@ struct ReleasedQueue<T> {
 struct QueuedCount(AtomicUsize);
 
 impl<T> ReleasedQueue<T> {
-    fn new() -> Self {
+    fn new(part_count: usize) -> Self {
         Self {
-            parts: (0..RELEASED_QUEUE_PARTS).map(|_| Injector::new()).collect(),
+            parts: (0..part_count).map(|_| Injector::new()).collect(),
             queued: QueuedCount(AtomicUsize::new(0)),
         }
     }
@@ -378,6 +381,10 @@ impl<T> ReleasedQueue<T> {
     }
 
     fn push(&self, item: T) {
+        assert!(
+            !self.parts.is_empty(),
+            "a scan pushes the row groups of a file it released to a queue in parts"
+        );
         // Counted before it is pushed, so the count is never below what the
         // parts hold: a claim may look for an item that is not there yet,
         // and never misses one that is.
@@ -392,6 +399,9 @@ impl<T> ClaimQueue<T> for ReleasedQueue<T> {
     }
 
     fn steal(&self) -> Steal<T> {
+        if self.parts.is_empty() {
+            return Steal::Empty;
+        }
         let first = self.own_part();
         let mut lost_a_race = false;
         for offset in 0..self.parts.len() {
@@ -1117,14 +1127,23 @@ fn fill_scan_queues(
         file.row_group_indices.push(index);
     }
 
+    let released_queue_parts = if files.is_empty() {
+        0
+    } else {
+        RELEASED_QUEUE_PARTS
+    };
+    let build_released_queues = || {
+        let queues = (0..node_count).map(|_| ReleasedQueue::new(released_queue_parts));
+        queues.collect()
+    };
     let queues = ScanQueues {
         table: table.clone(),
         affinity_nodes,
         counted_live_rows,
         in_memory: (0..node_count).map(|_| Injector::new()).collect(),
-        released_in_memory: (0..node_count).map(|_| ReleasedQueue::new()).collect(),
+        released_in_memory: build_released_queues(),
         reads: (0..node_count).map(|_| Injector::new()).collect(),
-        released_reads: (0..node_count).map(|_| ReleasedQueue::new()).collect(),
+        released_reads: build_released_queues(),
         files_with_cached_row_groups: Injector::new(),
         unreleased_files: AtomicUsize::new(files.len()),
         unreleased_files_with_cached_row_groups: AtomicUsize::new(
@@ -2473,7 +2492,7 @@ mod tests {
 
     #[test]
     fn a_released_queue_hands_out_once_each_item_that_workers_push_at_the_same_time() {
-        let queue = ReleasedQueue::new();
+        let queue = ReleasedQueue::new(RELEASED_QUEUE_PARTS);
 
         std::thread::scope(|scope| {
             for worker in 0..4 {

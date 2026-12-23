@@ -311,6 +311,10 @@ pub struct RowGroupBuffer {
     pub read_ahead_charge: Option<ReadAheadCharge>,
 }
 
+// A scan makes a deque of these for each worker, 64 to a deque, and a deque
+// of larger ones is in a size class the allocator takes longer to serve.
+const _: () = assert!(std::mem::size_of::<RowGroupBuffer>() <= 112);
+
 /// One projected column of a row group as the ring resolved it.
 pub enum ColumnBuffer {
     /// The column's parts, in file order, tagged with the codec its compressed

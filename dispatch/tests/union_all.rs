@@ -132,7 +132,8 @@ fn a_worker_looks_for_work_in_the_last_input_of_a_converging_stage_first() {
     };
     let mut channels = stealable::<i64>(dispatcher.topology()).into_iter();
     let stage = ConvergingUnaryOperatorFactory::new(
-        vec![emit_once(1), emit_once(2)],
+        emit_once(1),
+        vec![emit_once(2)],
         MapFactory(|value: i64| Ok(value)),
         channels.next().unwrap(),
         Arc::new(AtomicUsize::new(1)),
