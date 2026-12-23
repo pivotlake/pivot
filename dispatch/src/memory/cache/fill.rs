@@ -164,8 +164,8 @@ impl<'a> CacheFill<'a> {
         let offset = cursor.take(len);
         let pin = cursor.pin();
         // The tenant is recorded before anything is published, so even if the
-        // build fails or loses a duplicate race the slot's list still names
-        // every entry that could reference it.
+        // build fails the slot's list still names every entry that could
+        // reference it.
         tenants.push(slot, (*key).clone());
         let ptr = unsafe { (pin.ptr as *mut u8).add(offset) };
         let slab = Slab::new(ptr, len, SlabBacking::Cached(pin));
