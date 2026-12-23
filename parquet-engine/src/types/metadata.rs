@@ -399,11 +399,17 @@ pub struct QueryRowGroupMetadata {
     /// `row_groups` list, which is how the materializer addresses it back.
     /// The stages of a scan tell its row groups apart by it.
     pub row_group_index: usize,
-    /// Shared across every page of this row group: flipped once the row group
-    /// is pruned (a dictionary excludes a pushed-down equality constant), so
-    /// the decompressor skips the remaining, not-yet-touched pages instead of
-    /// decompressing them only to be discarded.
-    pruned: Arc<AtomicBool>,
+    /// The state of this read that every page of the row group shares.
+    read_state: Arc<RowGroupReadState>,
+}
+
+/// The state of one read of a row group that its pages share.
+struct RowGroupReadState {
+    /// Flipped once the row group is pruned (a dictionary excludes a
+    /// pushed-down equality constant), so the decompressor skips the
+    /// remaining, not-yet-touched pages instead of decompressing them only
+    /// to be discarded.
+    pruned: AtomicBool,
     /// Whether the row group's pages are taken from the decompressed cache
     /// where it holds them and kept there once decompressed.
     uses_decompressed_cache: bool,
@@ -431,8 +437,10 @@ impl QueryRowGroupMetadata {
             selection,
             deleted_rows,
             row_group_index: index,
-            pruned: Arc::new(AtomicBool::new(false)),
-            uses_decompressed_cache: true,
+            read_state: Arc::new(RowGroupReadState {
+                pruned: AtomicBool::new(false),
+                uses_decompressed_cache: true,
+            }),
         }
     }
 
@@ -441,14 +449,16 @@ impl QueryRowGroupMetadata {
     /// cache and none is kept there. For a row group read for what is kept
     /// of it in another form, whose pages nothing asks for again.
     pub fn skip_decompressed_cache(mut self) -> Self {
-        self.uses_decompressed_cache = false;
+        let read_state = Arc::get_mut(&mut self.read_state)
+            .expect("a row group skips the decompressed cache before a page shares its read");
+        read_state.uses_decompressed_cache = false;
         self
     }
 
     /// Whether this row group's pages are taken from the decompressed cache
     /// where it holds them and kept there once decompressed.
     pub fn uses_decompressed_cache(&self) -> bool {
-        self.uses_decompressed_cache
+        self.read_state.uses_decompressed_cache
     }
 
     /// Whether the positions deleted from this row group's file are still to
@@ -558,13 +568,13 @@ impl QueryRowGroupMetadata {
     /// Whether this row group has been pruned (no row can match a pushed-down
     /// predicate), so its remaining pages need not be decompressed or decoded.
     pub fn is_pruned(&self) -> bool {
-        self.pruned.load(Ordering::Relaxed)
+        self.read_state.pruned.load(Ordering::Relaxed)
     }
 
     /// Mark this row group pruned. Visible (best-effort) to every page sharing
     /// this metadata — in particular to the decompressor handling later pages.
     pub fn mark_pruned(&self) {
-        self.pruned.store(true, Ordering::Relaxed);
+        self.read_state.pruned.store(true, Ordering::Relaxed);
     }
 
     /// Get the corresponding RowGroupMetadata from the table

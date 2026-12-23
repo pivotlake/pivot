@@ -120,13 +120,19 @@ impl<I: 'static, O: 'static, UF: UnaryFactory<I, O>, C: ChannelFactory<I>, OP: O
 /// A worker with no work in the stage or after it looks for some in the
 /// input chains one after the other, the last input's whole chain first: an
 /// earlier input is asked only when no stage of a later one has work.
-pub struct ConvergingUnaryOperatorFactory<I, O, UF, C>
+///
+/// The first input keeps its type, as the head of a [`UnaryOperatorFactory`]
+/// does, and with no other input the stage is the one that factory builds.
+pub struct ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
 where
     UF: UnaryFactory<I, O>,
     C: ChannelFactory<I>,
+    OP: OperatorFactory<I>,
 {
-    /// The head of each input chain, in input order.
-    inputs: Vec<Box<dyn OperatorFactory<I>>>,
+    /// The head of the first input chain.
+    first_input: OP,
+    /// The head of every other input chain, in input order.
+    other_inputs: Vec<Box<dyn OperatorFactory<I>>>,
     siblings_left: Arc<AtomicUsize>,
     unary_factory: UF,
     /// This worker's endpoint of the channel every input sends into.
@@ -137,21 +143,23 @@ where
     _phantom: std::marker::PhantomData<fn(I) -> O>,
 }
 
-impl<I, O, UF, C> ConvergingUnaryOperatorFactory<I, O, UF, C>
+impl<I, O, UF, C, OP> ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
 where
     UF: UnaryFactory<I, O>,
     C: ChannelFactory<I>,
+    OP: OperatorFactory<I>,
 {
     pub fn new(
-        inputs: Vec<Box<dyn OperatorFactory<I>>>,
+        first_input: OP,
+        other_inputs: Vec<Box<dyn OperatorFactory<I>>>,
         unary_factory: UF,
         channel_factory: C,
         siblings_left: Arc<AtomicUsize>,
         plan_node_id: Option<Identifier>,
     ) -> Self {
-        assert!(!inputs.is_empty(), "a stage converges at least one input");
         Self {
-            inputs,
+            first_input,
+            other_inputs,
             siblings_left,
             unary_factory,
             channel_factory,
@@ -161,12 +169,13 @@ where
     }
 }
 
-impl<I: 'static, O: 'static, UF, C> OperatorFactory<O>
-    for ConvergingUnaryOperatorFactory<I, O, UF, C>
+impl<I: 'static, O: 'static, UF, C, OP> OperatorFactory<O>
+    for ConvergingUnaryOperatorFactory<I, O, UF, C, OP>
 where
     UF: UnaryFactory<I, O>,
     C: ChannelFactory<I>,
     C::Sender: Clone,
+    OP: OperatorFactory<I>,
 {
     /// Build the stage over the first input's chain, then every other input
     /// as a side graph feeding that same stage.
@@ -176,9 +185,7 @@ where
         context: &mut BuildContext,
     ) -> OperatorGraphBuilder {
         let (tx, rx) = self.channel_factory.build();
-        let mut inputs = self.inputs.into_iter();
-        let first = inputs.next().expect("a stage converges at least one input");
-        let first_chain = first.build(Box::new(tx.clone()), context);
+        let first_chain = Box::new(self.first_input).build(Box::new(tx.clone()), context);
         let operator_context = context.create_next_operator_context(self.plan_node_id);
         let sender = context.count_rows_sent(operator_context.operator_idx, sender);
         let Built {
@@ -190,7 +197,7 @@ where
             Box::new(UnaryOperator::new(unary, rx, sender, self.siblings_left)),
             evictor,
         );
-        for input in inputs {
+        for input in self.other_inputs {
             let side = input.build(Box::new(tx.clone()), context);
             graph = graph.with_input_side_graph(side);
         }
