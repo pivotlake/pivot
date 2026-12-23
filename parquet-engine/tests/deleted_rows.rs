@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -1526,9 +1527,9 @@ fn list_values_left_of_files_read_once(file_count: i64) -> Vec<i64> {
 /// A filter that keeps every row group and, each time one is offered to it,
 /// has the caches of the worker's pool let go of every file's deleted rows:
 /// the rows gathered from Parquet files of positions, and the bytes of
-/// blobs. A scan offers it a row group as a worker claims it, once the
-/// scan's queues are filled and before the row group takes its file's
-/// deleted rows.
+/// blobs. A scan offers it a row group as a worker claims it or its file,
+/// once the scan's queues are filled and before the file's deleted rows are
+/// taken from the caches.
 fn drop_cached_deletes_at_every_claim() -> RowGroupFilter {
     Arc::new(|_| {
         let memory = dispatch::memory_ctx();
@@ -1564,11 +1565,12 @@ fn a_blob_of_positions_is_taken_as_verified_by_the_claims_after_the_one_that_che
 
     assert_eq!([read, claimed, claimed_again], [[1, 2, 3]; 3]);
     // The read checks the bytes it brings in, and so does the first claim
-    // that finds them in the cache.
+    // that finds them in the cache. A scan opens the blob once for the
+    // file, whose two row groups it claims together.
     use BlobChecksum::{Unverified, Verified};
     assert_eq!(
         *checksums.lock().unwrap(),
-        [Unverified, Unverified, Verified, Verified, Verified]
+        [Unverified, Unverified, Verified]
     );
     pool.exit();
 }
@@ -1599,7 +1601,7 @@ fn a_blob_of_positions_read_again_after_the_cache_let_go_of_its_bytes_is_checked
 }
 
 #[test]
-fn a_row_group_has_the_deleted_positions_read_that_the_caches_let_go_of_before_its_claim() {
+fn a_file_has_the_deleted_positions_read_once_that_the_caches_let_go_of_before_its_claim() {
     for write_deletes in WAYS_TO_STORE_DELETES {
         let dir = TempDir::new().unwrap();
         let events = ScanEvents::default();
@@ -1615,10 +1617,99 @@ fn a_row_group_has_the_deleted_positions_read_that_the_caches_let_go_of_before_i
             sorted_values(&batches),
             list_values_left_of_files_read_once(4)
         );
-        // The positions are read once for each row group, two to a file.
-        assert_eq!(events.lock().unwrap().len(), 8);
+        // The positions are read once for each file, of two row groups.
+        assert_eq!(events.lock().unwrap().len(), 4);
         pool.exit();
     }
+}
+
+/// A filter that prunes every row group. With `lets_go_of_cached_deletes`
+/// it first has the caches let go of every file's deleted rows, as
+/// [`drop_cached_deletes_at_every_claim`] does: a claim that asked the
+/// caches for them after that would find none and have them read.
+fn prune_every_row_group(lets_go_of_cached_deletes: bool) -> RowGroupFilter {
+    let let_go = drop_cached_deletes_at_every_claim();
+    Arc::new(move |row_group| {
+        if lets_go_of_cached_deletes {
+            let_go(row_group);
+        }
+        false
+    })
+}
+
+#[test]
+fn the_deleted_rows_of_a_file_in_memory_whose_row_groups_are_all_pruned_are_left_where_they_are() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        for lets_go_of_cached_deletes in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let events = ScanEvents::default();
+            let pool = Dispatch::spin_up(1, 32, None);
+            let dispatcher = pool.dispatcher();
+            let table = write_table_read_once(&dir, dispatcher, 4, write_deletes, &events);
+
+            let prune = Some(prune_every_row_group(lets_go_of_cached_deletes));
+            let scan =
+                table_input_with_filter(dispatcher, &table, Projection::all(1), false, prune);
+            let batches = scan.collect().unwrap();
+
+            assert!(sorted_values(&batches).is_empty());
+            // Neither read nor, for a blob, opened where the cache holds it.
+            assert!(events.lock().unwrap().is_empty());
+            pool.exit();
+        }
+    }
+}
+
+#[test]
+fn the_deleted_rows_of_a_file_to_read_whose_row_groups_are_all_pruned_are_left_where_they_are() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = Dispatch::spin_up(1, 32, None);
+        let dispatcher = pool.dispatcher();
+        let table = write_table_read_once(&dir, dispatcher, 4, write_deletes, &events);
+        dispatcher
+            .run_on_worker(|| dispatch::memory_ctx().page_caches().decompressed.clear())
+            .unwrap();
+
+        let prune = Some(prune_every_row_group(false));
+        let scan = table_input_with_filter(dispatcher, &table, Projection::all(1), false, prune);
+        let batches = scan.collect().unwrap();
+
+        assert!(sorted_values(&batches).is_empty());
+        assert!(events.lock().unwrap().is_empty());
+        pool.exit();
+    }
+}
+
+#[test]
+fn a_scan_a_limit_abandons_claims_no_more_of_its_row_groups() {
+    let dir = TempDir::new().unwrap();
+    let pool = Dispatch::spin_up(1, 32, None);
+    let dispatcher = pool.dispatcher();
+    let row_groups: Vec<Vec<i64>> = (0..256).map(|value| vec![value]).collect();
+    let data = write_data_file(&dir, "data.parquet", &row_groups);
+    let table = table_of(vec![(data, None)]);
+    scan_sorted_values(dispatcher, &table);
+    let claimed = Arc::new(AtomicUsize::new(0));
+    let counted = claimed.clone();
+    let count_claims: RowGroupFilter = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+
+    let scan = table_input_with_filter(
+        dispatcher,
+        &table,
+        Projection::all(1),
+        false,
+        Some(count_claims),
+    );
+    let batches = scan.limit(1, 0).collect().unwrap();
+
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert!(claimed.load(Ordering::Relaxed) < 256);
+    pool.exit();
 }
 
 #[test]

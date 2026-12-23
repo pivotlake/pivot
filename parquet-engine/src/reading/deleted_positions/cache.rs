@@ -245,8 +245,8 @@ impl CachedDeletes {
     /// bytes after it opens them as [verified](BlobChecksum::Verified).
     /// Bytes the cache let go of and read again are checked again. A blob
     /// that does not open is `None` too. Why it does not is reported by the
-    /// fetcher that then reads the blob for the row group, which opens the
-    /// same bytes unverified and fails the scan.
+    /// fetcher that then reads the blob for the file, which opens the same
+    /// bytes unverified and fails the scan.
     ///
     /// [`CompressedCache::note_checked`]: dispatch::memory::CompressedCache::note_checked
     pub(crate) fn find(&self, deletes: &FileDeletes) -> Option<DeletionBitmap> {

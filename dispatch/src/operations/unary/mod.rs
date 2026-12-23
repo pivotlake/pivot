@@ -486,7 +486,7 @@ impl<I: 'static, R: Receiver<I> + 'static> Operator for DiscardedInput<I, R> {
     /// Discarding is not work the worker has to come back for, so this never
     /// reports [`WorkStatus::Ran`].
     fn run_cpu_work(&mut self, _io: &mut OperatorIO) -> super::Result<WorkStatus> {
-        while self.receiver.try_recv().is_some() {}
+        self.receiver.discard_received();
         Ok(WorkStatus::Pending)
     }
 
@@ -638,6 +638,46 @@ mod tests {
 
         assert_eq!(Arc::strong_count(&sent), 1);
         assert!(matches!(status, WorkStatus::Pending));
+    }
+
+    /// Hands out the work of a whole query, which nothing sends to it.
+    struct QueuedWork {
+        left: Arc<AtomicUsize>,
+    }
+
+    impl Receiver<()> for QueuedWork {
+        fn is_empty(&self) -> bool {
+            self.left.load(Ordering::Relaxed) == 0
+        }
+
+        fn try_recv(&self) -> Option<()> {
+            let left = self.left.load(Ordering::Relaxed).checked_sub(1)?;
+            self.left.store(left, Ordering::Relaxed);
+            Some(())
+        }
+
+        fn steal(&self) -> Option<()> {
+            None
+        }
+
+        fn discard_received(&self) {}
+    }
+
+    #[test]
+    fn an_abandoned_operator_takes_no_work_from_a_receiver_nothing_is_sent_to() {
+        let left = Arc::new(AtomicUsize::new(3));
+        let operator: Box<dyn Operator> = Box::new(UnaryOperator::new(
+            Reader { reads_issued: 0 },
+            QueuedWork { left: left.clone() },
+            Box::new(CollectSender::<()>::new()),
+            Arc::new(AtomicUsize::new(1)),
+        ));
+        let mut test_io = TestOperatorIO::default();
+
+        let mut abandoned = operator.abandon().unwrap();
+        abandoned.run_cpu_work(&mut test_io.io()).unwrap();
+
+        assert_eq!(left.load(Ordering::Relaxed), 3);
     }
 
     /// An abandoned operator stays, receiver and all, while the stage on

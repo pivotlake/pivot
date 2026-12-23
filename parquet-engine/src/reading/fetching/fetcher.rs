@@ -296,18 +296,17 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 
     /// Ask for the next read while the read-ahead budget has room: the
-    /// deleted positions a row group claimed as one expected to be in memory
-    /// turned out to wait for when there is one, otherwise an uncached row
-    /// group, otherwise what is expected to need a read, this worker's own
-    /// queue first, then a peer's.
+    /// deleted positions of a file claimed with them expected in the caches
+    /// that turned out to wait for them when there is one, otherwise an
+    /// uncached row group, otherwise what is expected to need a read, this
+    /// worker's own queue first, then a peer's.
     fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
         let reads = self.deleted_positions.as_ref();
-        let row_group_missing_deletes =
-            reads.and_then(|reads| reads.files.take_row_group_missing_deletes());
-        let next = row_group_missing_deletes
+        let file_missing_deletes = reads.and_then(|reads| reads.files.take_file_missing_deletes());
+        let next = file_missing_deletes
             .map(NextRead::FileDeletes)
             .or_else(|| {
                 let cache_misses = self.cache_misses.as_ref();
