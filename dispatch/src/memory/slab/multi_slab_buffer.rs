@@ -53,6 +53,17 @@ impl<T> MultiSlabBuffer<T> {
         elems_per_slab - index % elems_per_slab
     }
 
+    /// The elements from `index` on that lie in the slab holding it, `len` of them
+    /// at most, as one slice. As with indexing, the buffer does not know which
+    /// elements were written: the caller keeps to those.
+    pub fn slice_in_slab(&self, index: usize, len: usize) -> &[T] {
+        let len = len.min(self.elements_left_in_slab(index));
+        if len == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.ptr_at_index(index), len) }
+    }
+
     /// Zero every backing slab, returning the buffer to its as-created state. Used
     /// to reuse a hash table's storage after its entries have been drained
     /// elsewhere, without reallocating from the slab pool.
@@ -119,6 +130,23 @@ mod tests {
         assert_eq!(buf.elements_left_in_slab(per_slab - 1), 1);
         assert_eq!(buf.elements_left_in_slab(per_slab), per_slab);
         assert_eq!(buf.elements_left_in_slab(per_slab + 3), per_slab - 3);
+    }
+
+    #[test]
+    fn a_slice_in_a_slab_ends_where_the_slab_does() {
+        init_test_free_pool(4);
+        let mut alloc = SlabAllocator::new(true);
+        let per_slab = BUFFER_SIZE / size_of::<u64>();
+        let mut buf: MultiSlabBuffer<u64> = alloc.create_multi_slab_buffer(per_slab + 10, true);
+        buf[per_slab - 2] = 1;
+        buf[per_slab - 1] = 2;
+        buf[per_slab] = 3;
+
+        let up_to_the_slabs_end = buf.slice_in_slab(per_slab - 2, 5);
+        let within_the_next_slab = buf.slice_in_slab(per_slab, 3);
+
+        assert_eq!(up_to_the_slabs_end, [1, 2]);
+        assert_eq!(within_the_next_slab, [3, 0, 0]);
     }
 
     #[test]

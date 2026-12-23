@@ -15,13 +15,18 @@
 //! ring with the builder.
 
 use crate::types::deletion_bitmap::{
-    ARRAY_CONTAINER_MAX, BITMAP_CONTAINER_BYTES, CONTAINER_POSITIONS, CONTAINERS_PER_BITMAP,
-    COOKIE_WITH_RUNS, COOKIE_WITHOUT_RUNS, ContainerKind, DeletionBitmap, OFFSETS_FROM_CONTAINERS,
+    ARRAY_CONTAINER_MAX, BITMAP_CONTAINER_BYTES, CONTAINERS_PER_BITMAP, COOKIE_WITH_RUNS,
+    COOKIE_WITHOUT_RUNS, ContainerKind, DeletionBitmap, OFFSETS_FROM_CONTAINERS,
     PositionOutsideFile, WORD_BITS, WORDS_PER_CONTAINER,
 };
-use dispatch::memory::{MultiSlabBuffer, SlabAllocator};
-use std::ops::Range;
+use dispatch::memory::{BUFFER_SIZE, MultiSlabBuffer, SlabAllocator};
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One of the ring's buffers holds whole containers of words, so the words of
+/// a container lie in one buffer.
+const _: () =
+    assert!(((BUFFER_SIZE / size_of::<AtomicU64>()) as u64).is_multiple_of(WORDS_PER_CONTAINER));
 
 /// The deleted positions of a data file of a known row count as they are
 /// gathered, on any number of threads at once.
@@ -140,7 +145,7 @@ impl DeletionBitmapBuilder {
     pub(crate) fn encode(&self) -> RoaringEncoding<'_> {
         RoaringEncoding {
             gathered: self,
-            plan: plan_encoding(self.word_count as u64, |index| self.load_word(index)),
+            plan: plan_encoding(self.word_count as u64, |index| self.slice_container(index)),
         }
     }
 
@@ -162,12 +167,12 @@ impl DeletionBitmapBuilder {
         }
     }
 
-    /// Word `index`, zero past the last.
-    fn load_word(&self, index: u64) -> u64 {
-        if index >= self.word_count as u64 {
-            return 0;
-        }
-        self.words[index as usize].load(Ordering::Relaxed)
+    /// The words of container `index`, as they lie in their buffer: fewer
+    /// than a whole container's where the file's rows end in it.
+    fn slice_container(&self, index: u64) -> &[AtomicU64] {
+        let first_word = (index * WORDS_PER_CONTAINER) as usize;
+        let word_count = (self.word_count - first_word).min(WORDS_PER_CONTAINER as usize);
+        self.words.slice_in_slab(first_word, word_count)
     }
 }
 
@@ -186,7 +191,8 @@ impl RoaringEncoding<'_> {
 
     /// Hand `write` the bitmap's bytes in order, a piece at a time.
     pub(crate) fn write(&self, write: impl FnMut(&[u8])) {
-        write_encoding(&self.plan, |index| self.gathered.load_word(index), write);
+        let slice_container = |index| self.gathered.slice_container(index);
+        write_encoding(&self.plan, slice_container, write);
     }
 
     /// The bitmap, read from bytes written on the heap: for positions no
@@ -221,7 +227,6 @@ impl PlannedContainer {
 /// takes the fewest bytes.
 struct EncodingPlan {
     containers: Vec<PlannedContainer>,
-    word_count: u64,
     byte_count: usize,
 }
 
@@ -250,23 +255,42 @@ fn split_into_bitmaps(
     containers.chunk_by(|a, b| a.index / CONTAINERS_PER_BITMAP == b.index / CONTAINERS_PER_BITMAP)
 }
 
-/// Plan the bitmap of the positions whose bits are set in the `word_count`
-/// words `load` hands out by index, the first holding positions 0 to 63.
-fn plan_encoding(word_count: u64, load: impl Fn(u64) -> u64) -> EncodingPlan {
+/// How many positions `words`, the words of a container, hold.
+fn count_positions(words: &[AtomicU64]) -> u32 {
+    words
+        .iter()
+        .map(|word| word.load(Ordering::Relaxed).count_ones())
+        .sum()
+}
+
+/// How many runs of positions `words`, the words of a container, hold: a run
+/// starts at each set bit whose bit before is clear.
+fn count_runs(words: &[AtomicU64]) -> u32 {
+    let mut run_count = 0;
+    let mut last_bit_before = 0;
+    for word in words {
+        let word = word.load(Ordering::Relaxed);
+        run_count += (word & !(word << 1 | last_bit_before)).count_ones();
+        last_bit_before = word >> (WORD_BITS - 1);
+    }
+    run_count
+}
+
+/// Plan the bitmap of the positions whose bits are set in `word_count` words,
+/// the first holding positions 0 to 63. `slice_container` hands out the words
+/// of a container by its index, as many of them as the `word_count` reach.
+fn plan_encoding<Words: Deref<Target = [AtomicU64]>>(
+    word_count: u64,
+    slice_container: impl Fn(u64) -> Words,
+) -> EncodingPlan {
     let mut containers = Vec::new();
     for index in 0..word_count.div_ceil(WORDS_PER_CONTAINER) {
-        let first_word = index * WORDS_PER_CONTAINER;
-        let (mut cardinality, mut run_count, mut carried) = (0u32, 0u32, 0u64);
-        for word_index in first_word..(first_word + WORDS_PER_CONTAINER).min(word_count) {
-            let word = load(word_index);
-            cardinality += word.count_ones();
-            // A run starts at each set bit whose bit before is clear.
-            run_count += (word & !(word << 1 | carried)).count_ones();
-            carried = word >> (WORD_BITS - 1);
-        }
+        let words = slice_container(index);
+        let cardinality = count_positions(&words);
         if cardinality == 0 {
             continue;
         }
+        let run_count = count_runs(&words);
         let kind = if cardinality as usize <= ARRAY_CONTAINER_MAX {
             ContainerKind::Array
         } else {
@@ -291,22 +315,18 @@ fn plan_encoding(word_count: u64, load: impl Fn(u64) -> u64) -> EncodingPlan {
         .sum();
     EncodingPlan {
         containers,
-        word_count,
         byte_count: 8 + bitmap_bytes,
     }
 }
 
 /// Hand `write` the bytes of the bitmap `plan` plans, in order, a piece at
-/// a time, reading the words it was planned from through `load` again.
-fn write_encoding(plan: &EncodingPlan, load: impl Fn(u64) -> u64, mut write: impl FnMut(&[u8])) {
-    // A container's last words may be past the last word planned.
-    let load = |index: u64| {
-        if index < plan.word_count {
-            load(index)
-        } else {
-            0
-        }
-    };
+/// a time, reading the words it was planned from through `slice_container`
+/// again.
+fn write_encoding<Words: Deref<Target = [AtomicU64]>>(
+    plan: &EncodingPlan,
+    slice_container: impl Fn(u64) -> Words,
+    mut write: impl FnMut(&[u8]),
+) {
     let bitmap_count = split_into_bitmaps(&plan.containers).count();
     write(&(bitmap_count as u64).to_le_bytes());
     let mut piece = Vec::with_capacity(BITMAP_CONTAINER_BYTES);
@@ -318,7 +338,7 @@ fn write_encoding(plan: &EncodingPlan, load: impl Fn(u64) -> u64, mut write: imp
         write(&piece);
         for container in bitmap {
             piece.clear();
-            write_container(container, load, &mut piece);
+            write_container(container, &slice_container(container.index), &mut piece);
             write(&piece);
         }
     }
@@ -359,16 +379,17 @@ fn write_header(containers: &[PlannedContainer], header: &mut Vec<u8>) {
     }
 }
 
-/// Write the positions of `container` into `values` in its form, reading
-/// its words through `load`.
-fn write_container(container: &PlannedContainer, load: impl Fn(u64) -> u64, values: &mut Vec<u8>) {
-    let first_word = container.index * WORDS_PER_CONTAINER;
-    let words = (0..WORDS_PER_CONTAINER).map(|offset| (offset, load(first_word + offset)));
+/// Write the positions of `container` into `values` in its form, from
+/// `words`, its words up to the last the file's rows reach.
+fn write_container(container: &PlannedContainer, words: &[AtomicU64], values: &mut Vec<u8>) {
+    let word_count = words.len() as u64;
+    let words = (0..word_count).zip(words.iter().map(|word| word.load(Ordering::Relaxed)));
     match container.kind {
         ContainerKind::Bitmap => {
             for (_, word) in words {
                 values.extend_from_slice(&word.to_le_bytes());
             }
+            values.resize(BITMAP_CONTAINER_BYTES, 0);
         }
         ContainerKind::Array => {
             for (offset, mut word) in words {
@@ -407,7 +428,7 @@ fn write_container(container: &PlannedContainer, load: impl Fn(u64) -> u64, valu
                 }
             }
             if let Some(start) = run_start {
-                end_run(values, start, CONTAINER_POSITIONS);
+                end_run(values, start, word_count * WORD_BITS);
             }
         }
     }
@@ -445,9 +466,17 @@ mod tests {
     /// The bitmap of the positions `load` sets among `word_count` words, as
     /// it is planned and as it is written.
     fn encode(word_count: u64, load: impl Fn(u64) -> u64 + Copy) -> (EncodingPlan, Vec<u8>) {
-        let plan = plan_encoding(word_count, load);
+        let slice_container = |index: u64| -> Vec<AtomicU64> {
+            let first_word = index * WORDS_PER_CONTAINER;
+            (first_word..(first_word + WORDS_PER_CONTAINER).min(word_count))
+                .map(|word_index| AtomicU64::new(load(word_index)))
+                .collect()
+        };
+        let plan = plan_encoding(word_count, slice_container);
         let mut bytes = Vec::new();
-        write_encoding(&plan, load, |piece| bytes.extend_from_slice(piece));
+        write_encoding(&plan, slice_container, |piece| {
+            bytes.extend_from_slice(piece)
+        });
         assert_eq!(bytes.len(), plan.byte_count);
         (plan, bytes)
     }
@@ -580,6 +609,30 @@ mod tests {
                 row_count - 1,
             ]
         );
+    }
+
+    #[test]
+    fn a_builder_writes_a_container_the_files_rows_end_in_past_a_buffers_end() {
+        init_test_free_pool(8);
+        let mut allocator = SlabAllocator::new(true);
+        let row_count = POSITIONS_PER_BUFFER + 20_032;
+        let end_of_first_buffer = POSITIONS_PER_BUFFER - 100..POSITIONS_PER_BUFFER;
+        let rows_past_the_buffer = [
+            (POSITIONS_PER_BUFFER..row_count).step_by(2).collect(),
+            (POSITIONS_PER_BUFFER + 7..row_count).collect::<Vec<u64>>(),
+        ];
+
+        let gathered = rows_past_the_buffer.clone().map(|rows| {
+            let builder = DeletionBitmapBuilder::new(row_count, &mut allocator);
+            builder.add_range(end_of_first_buffer.clone()).unwrap();
+            builder.add_ascending_positions(rows).unwrap();
+            list_gathered(&builder)
+        });
+
+        for (gathered, rows) in gathered.iter().zip(rows_past_the_buffer) {
+            let expected: Vec<u64> = end_of_first_buffer.clone().chain(rows).collect();
+            assert_eq!(*gathered, expected);
+        }
     }
 
     #[test]
