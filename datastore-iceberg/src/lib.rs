@@ -63,9 +63,11 @@
 //! the same table, read the same way, finds it, whichever entry it was
 //! built from. A scan selects its files through the parts the data
 //! manifests that hold a file of the partitions its filters keep are cut
-//! into, by partition and by column; the parts are held in that cache, so
-//! a manifest one query parsed for a partition is parsed by none after it
-//! while the cache holds them. A query's binding takes the row groups of
+//! into, by partition and by column, and finds the delete files of those
+//! partitions through the parts the delete manifests are cut into, by
+//! partition; the parts are held in that cache, so a manifest one query
+//! parsed for a partition is parsed by none after it while the cache holds
+//! them. A query's binding takes the row groups of
 //! the files it selects
 //! and keeps them for as long as its plan is kept. A file's footer is read
 //! and parsed for the first binding that selects the file, through the
@@ -95,15 +97,16 @@
 //! pass through the compressed cache and the disk cache exactly as data
 //! does: a restarted server finds them on local disk. Position-delete files
 //! are Parquet, read by the engine like a data file. Which delete files apply
-//! to a data file is decided when a scan is selected, from the delete
-//! manifests alone; the positions a deletion vector, or a position-delete
-//! file naming one data file, deletes are read by the scan when it reaches
-//! that data file, and held only while it reads the file's row groups. A
-//! position-delete file that may name several data files is read whole when
-//! the scan is selected. A filtered query reads
+//! to a data file is decided when a scan is selected, from what the delete
+//! manifests list of the file's partition; the positions a deletion vector,
+//! or a position-delete file naming one data file, deletes are read by the
+//! scan when it reaches that data file, and held only while it reads the
+//! file's row groups. A position-delete file that may name several data
+//! files is read whole when the scan is selected. A filtered query reads
 //! only the footers of the files whose partition values and column bounds
-//! admit its predicates, and only the delete manifests whose partition
-//! summaries do. Data files are Parquet, read by the same engine that reads
+//! admit its predicates, and of the delete manifests whose partition
+//! summaries do, the delete files of the partitions it reads a data file
+//! of. Data files are Parquet, read by the same engine that reads
 //! every other datastore, with row-group pruning, late materialization and
 //! dynamic filters. Columns are matched to each file by Parquet field id, so renamed
 //! columns read correctly and a column added after a file was written reads
