@@ -109,8 +109,20 @@ struct Reach {
 }
 
 impl Reach {
+    /// Whether it starts at the container's first position: no position of
+    /// the container comes before it.
+    fn starts_container(self) -> bool {
+        self.start == 0
+    }
+
+    /// Whether it ends past the container's last position: every position
+    /// of the container is short of its end.
+    fn ends_container(self) -> bool {
+        self.end as u64 == CONTAINER_POSITIONS
+    }
+
     fn is_whole(self) -> bool {
-        self.start == 0 && self.end as u64 == CONTAINER_POSITIONS
+        self.starts_container() && self.ends_container()
     }
 }
 
@@ -133,13 +145,39 @@ impl Container {
     }
 }
 
-/// The values of an array container within `reach`, where a search of
-/// values that ascend finds them.
-fn view_reached_values(bytes: &[u8], reach: Reach) -> &[[u8; 2]] {
+/// A value of an array container, as an offset.
+fn read_value(value: &[u8; 2]) -> u32 {
+    u16::from_le_bytes(*value) as u32
+}
+
+/// The values of an array container from the first at or past the start of
+/// `reach` on, where a search of values that ascend finds it: every value,
+/// with no search, where `reach` starts the container.
+fn skip_values_before_reach(bytes: &[u8], reach: Reach) -> &[[u8; 2]] {
     let values = bytes.as_chunks::<2>().0;
-    let is_below = |bound: u32| move |value: &[u8; 2]| (u16::from_le_bytes(*value) as u32) < bound;
-    let values = &values[values.partition_point(is_below(reach.start))..];
-    &values[..values.partition_point(is_below(reach.end))]
+    if reach.starts_container() {
+        return values;
+    }
+    &values[values.partition_point(|value| read_value(value) < reach.start)..]
+}
+
+/// The values of an array container within `reach`, where a search of
+/// values that ascend finds them: up to the last, with no search, where
+/// `reach` ends the container.
+fn view_reached_values(bytes: &[u8], reach: Reach) -> &[[u8; 2]] {
+    let values = skip_values_before_reach(bytes, reach);
+    if reach.ends_container() {
+        return values;
+    }
+    &values[..values.partition_point(|value| read_value(value) < reach.end)]
+}
+
+/// Whether an array container holds a value within `reach`: the first one
+/// at or past the start of `reach` is short of its end.
+fn holds_value_in(bytes: &[u8], reach: Reach) -> bool {
+    skip_values_before_reach(bytes, reach)
+        .first()
+        .is_some_and(|value| read_value(value) < reach.end)
 }
 
 /// The values of an array container within `reach`, as offsets. Of values
@@ -148,22 +186,60 @@ fn view_reached_values(bytes: &[u8], reach: Reach) -> &[[u8; 2]] {
 fn list_reached_values(bytes: &[u8], reach: Reach) -> impl Iterator<Item = u32> + '_ {
     view_reached_values(bytes, reach)
         .iter()
-        .map(|value| u16::from_le_bytes(*value) as u32)
+        .map(read_value)
         .filter(move |value| (reach.start..reach.end).contains(value))
+}
+
+/// A run of a run container, as the offsets of its positions.
+fn read_run(run: &[u8; 4]) -> Range<u32> {
+    let start = u16::from_le_bytes([run[0], run[1]]) as u32;
+    let length = u16::from_le_bytes([run[2], run[3]]) as u32 + 1;
+    start..start + length
 }
 
 /// The runs of a run container, each as the offsets of its positions.
 fn list_runs(bytes: &[u8]) -> impl DoubleEndedIterator<Item = Range<u32>> + '_ {
-    bytes.as_chunks::<4>().0.iter().map(|run| {
-        let start = u16::from_le_bytes([run[0], run[1]]) as u32;
-        let length = u16::from_le_bytes([run[2], run[3]]) as u32 + 1;
-        start..start + length
-    })
+    bytes.as_chunks::<4>().0.iter().map(read_run)
 }
 
-/// The part of each run of a run container within `reach`.
+/// The runs of a run container from the first that ends past the start of
+/// `reach` on, where a search of runs that ascend finds it: every run, with
+/// no search, where `reach` starts the container.
+fn skip_runs_before_reach(bytes: &[u8], reach: Reach) -> &[[u8; 4]] {
+    let runs = bytes.as_chunks::<4>().0;
+    if reach.starts_container() {
+        return runs;
+    }
+    &runs[runs.partition_point(|run| read_run(run).end <= reach.start)..]
+}
+
+/// The runs of a run container that hold a position within `reach`, where a
+/// search of runs that ascend finds them: up to the first that starts at or
+/// past the end of `reach`, or to the last, with no search, where `reach`
+/// ends the container.
+fn view_reached_runs(bytes: &[u8], reach: Reach) -> &[[u8; 4]] {
+    let runs = skip_runs_before_reach(bytes, reach);
+    if reach.ends_container() {
+        return runs;
+    }
+    &runs[..runs.partition_point(|run| read_run(run).start < reach.end)]
+}
+
+/// Whether a run container holds a position within `reach`: the first run
+/// that ends past the start of `reach` starts short of its end.
+fn holds_run_in(bytes: &[u8], reach: Reach) -> bool {
+    skip_runs_before_reach(bytes, reach)
+        .first()
+        .is_some_and(|run| read_run(run).start < reach.end)
+}
+
+/// The part of each run of a run container within `reach`. Of runs that do
+/// not ascend, against the format, the search may find some outside `reach`,
+/// which are passed over.
 fn list_reached_runs(bytes: &[u8], reach: Reach) -> impl Iterator<Item = Range<u32>> + '_ {
-    list_runs(bytes)
+    view_reached_runs(bytes, reach)
+        .iter()
+        .map(read_run)
         .map(move |run| run.start.max(reach.start)..run.end.min(reach.end))
         .filter(|run| run.start < run.end)
 }
@@ -197,6 +273,65 @@ fn list_reached_words(bytes: &[u8], reach: Reach) -> impl Iterator<Item = (usize
     })
 }
 
+/// The first and the last word of a bitmap container that `reach`, which
+/// holds a position, touches, each under its index with the bits outside
+/// `reach` cleared: one word where `reach` touches no other.
+fn list_edge_words(bytes: &[u8], reach: Reach) -> impl Iterator<Item = (usize, u64)> + '_ {
+    let (first, last) = find_edge_words(reach);
+    [first, last]
+        .into_iter()
+        .take(1 + usize::from(last != first))
+        .flat_map(move |edge| list_reached_words(bytes, clip_reach_to_word(reach, edge)))
+}
+
+/// The bytes of the words of a bitmap container between the first and the
+/// last that `reach`, which holds a position, touches: every bit of them is
+/// within `reach`.
+fn view_inner_words(bytes: &[u8], reach: Reach) -> &[[u8; 8]] {
+    let (first, last) = find_edge_words(reach);
+    if last <= first + 1 {
+        return &[];
+    }
+    bytes[(first + 1) * 8..last * 8].as_chunks::<8>().0
+}
+
+/// The indices of the first and the last word of a bitmap container that
+/// `reach`, which holds a position, touches.
+fn find_edge_words(reach: Reach) -> (usize, usize) {
+    let bits = WORD_BITS as u32;
+    (
+        (reach.start / bits) as usize,
+        ((reach.end - 1) / bits) as usize,
+    )
+}
+
+/// How many bits a bitmap container's `bytes` set within `reach`.
+fn count_bits_of_words(bytes: &[u8], reach: Reach) -> u64 {
+    if reach.start >= reach.end {
+        return 0;
+    }
+    let count_bits = |word: u64| word.count_ones() as u64;
+    let in_edge_words: u64 = list_edge_words(bytes, reach)
+        .map(|(_, word)| count_bits(word))
+        .sum();
+    let in_inner_words: u64 = view_inner_words(bytes, reach)
+        .iter()
+        .map(|word| count_bits(u64::from_le_bytes(*word)))
+        .sum();
+    in_edge_words + in_inner_words
+}
+
+/// Whether a bitmap container's `bytes` set a bit within `reach`.
+fn holds_bit_in(bytes: &[u8], reach: Reach) -> bool {
+    if reach.start >= reach.end {
+        return false;
+    }
+    list_edge_words(bytes, reach).any(|(_, word)| word != 0)
+        || view_inner_words(bytes, reach)
+            .iter()
+            .any(|word| *word != [0; 8])
+}
+
 /// Clear bits `bits` of `words`.
 fn clear_bit_range(words: &mut [u64], bits: Range<usize>) {
     let mut bit = bits.start;
@@ -220,24 +355,18 @@ fn clear_bits_of_words(live: &mut [u64], bytes: &[u8], reach: Reach, first_bit: 
     if reach.start >= reach.end {
         return;
     }
-    let bits = WORD_BITS as u32;
-    let first = (reach.start / bits) as usize;
-    let last = (reach.end.div_ceil(bits) - 1) as usize;
     // The first and last words `reach` touches may reach outside it, and
     // are cleared a masked word at a time.
-    for (index, word) in [first, last]
-        .into_iter()
-        .take(1 + usize::from(last != first))
-        .flat_map(|edge| list_reached_words(bytes, clip_reach_to_word(reach, edge)))
-    {
+    for (index, word) in list_edge_words(bytes, reach) {
         clear_bits_of_word(live, word, index as i64 * WORD_BITS as i64 + first_bit);
     }
-    if last <= first + 1 {
+    let inner = view_inner_words(bytes, reach);
+    if inner.is_empty() {
         return;
     }
     // The words between lie wholly within `reach`, and all go to `live` at
     // the same shift.
-    let inner = bytes[(first + 1) * 8..last * 8].as_chunks::<8>().0;
+    let (first, _) = find_edge_words(reach);
     let bit = ((first + 1) as i64 * WORD_BITS as i64 + first_bit) as usize;
     let (into, shift) = (bit / WORD_BITS as usize, bit % WORD_BITS as usize);
     if shift == 0 {
@@ -420,9 +549,23 @@ impl DeletionBitmap {
 
     /// Whether any of `positions` is deleted.
     pub fn any_deleted_in(&self, positions: Range<u64>) -> bool {
-        self.find_containers_in(&positions).iter().any(|container| {
-            self.count_in_container(container, container.find_reach_of(&positions)) > 0
-        })
+        self.find_containers_in(&positions)
+            .iter()
+            .any(|container| self.holds_deleted_in(container, container.find_reach_of(&positions)))
+    }
+
+    /// Whether any position of `container` within `reach` is deleted, which
+    /// the first one found there says.
+    fn holds_deleted_in(&self, container: &Container, reach: Reach) -> bool {
+        if reach.is_whole() {
+            return container.cardinality > 0;
+        }
+        let values = self.view_values_of(container);
+        match container.kind {
+            ContainerKind::Array => holds_value_in(&values, reach),
+            ContainerKind::Bitmap => holds_bit_in(&values, reach),
+            ContainerKind::Runs => holds_run_in(&values, reach),
+        }
     }
 
     /// How many of `positions` are deleted.
@@ -443,9 +586,7 @@ impl DeletionBitmap {
         let values = self.view_values_of(container);
         match container.kind {
             ContainerKind::Array => view_reached_values(&values, reach).len() as u64,
-            ContainerKind::Bitmap => list_reached_words(&values, reach)
-                .map(|(_, word)| word.count_ones() as u64)
-                .sum(),
+            ContainerKind::Bitmap => count_bits_of_words(&values, reach),
             ContainerKind::Runs => list_reached_runs(&values, reach)
                 .map(|run| run.len() as u64)
                 .sum(),
@@ -482,12 +623,23 @@ impl DeletionBitmap {
         deleted
     }
 
-    /// One bit per position of `positions`, set for those not deleted.
-    pub fn live_rows_in(&self, positions: Range<u64>) -> BooleanBuffer {
+    /// One bit per position of `positions`, set for those not deleted, when
+    /// any of them is deleted.
+    pub fn live_rows_in(&self, positions: Range<u64>) -> Option<BooleanBuffer> {
+        let containers = self.find_containers_in(&positions);
+        let first_holding = containers.iter().position(|container| {
+            self.holds_deleted_in(container, container.find_reach_of(&positions))
+        })?;
+        Some(self.mark_live_rows(&positions, &containers[first_holding..]))
+    }
+
+    /// One bit per position of `positions`, cleared for those `containers`
+    /// hold: the containers that hold every deleted one of them.
+    fn mark_live_rows(&self, positions: &Range<u64>, containers: &[Container]) -> BooleanBuffer {
         let len = (positions.end - positions.start) as usize;
         let mut live = vec![u64::MAX; len.div_ceil(WORD_BITS as usize)];
-        for container in self.find_containers_in(&positions) {
-            let reach = container.find_reach_of(&positions);
+        for container in containers {
+            let reach = container.find_reach_of(positions);
             let values = self.view_values_of(container);
             // The bit of `live` a position of the container goes to is its
             // offset in the container plus this.
@@ -655,11 +807,47 @@ mod tests {
 
     /// The positions of `range` a bitmap marks as not live.
     fn list_rows_not_live(bitmap: &DeletionBitmap, range: Range<u64>) -> Vec<u64> {
-        let live = bitmap.live_rows_in(range.clone());
+        let Some(live) = bitmap.live_rows_in(range.clone()) else {
+            return Vec::new();
+        };
         (0..live.len())
             .filter(|&row| !live.value(row))
             .map(|row| range.start + row as u64)
             .collect()
+    }
+
+    /// Check every question about `range` against the positions `expected`
+    /// holds.
+    fn assert_range_is_answered_as(
+        bitmap: &DeletionBitmap,
+        expected: &RoaringTreemap,
+        range: Range<u64>,
+    ) {
+        let expected: Vec<u64> = expected
+            .iter()
+            .filter(|position| range.contains(position))
+            .collect();
+        assert_eq!(bitmap.list_deleted_in(range.clone()), expected, "{range:?}");
+        assert_eq!(
+            bitmap.count_deleted_in(range.clone()),
+            expected.len() as u64,
+            "{range:?}"
+        );
+        assert_eq!(
+            bitmap.any_deleted_in(range.clone()),
+            !expected.is_empty(),
+            "{range:?}"
+        );
+        assert_eq!(
+            bitmap.live_rows_in(range.clone()).is_some(),
+            !expected.is_empty(),
+            "{range:?}"
+        );
+        assert_eq!(
+            list_rows_not_live(bitmap, range.clone()),
+            expected,
+            "{range:?}"
+        );
     }
 
     /// A step of a generator of the same numbers every run.
@@ -762,13 +950,90 @@ mod tests {
     }
 
     #[test]
+    fn a_range_inside_a_run_container_is_answered_from_the_runs_it_reaches() {
+        let mut positions = RoaringTreemap::new();
+        for start in (0..60_000u64).step_by(100) {
+            positions.insert_range(start..start + 40);
+        }
+        positions.optimize();
+        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let ranges = [
+            30_010..30_020,
+            30_039..30_101,
+            30_040..30_100,
+            29_950..30_250,
+            0..41,
+            59_939..59_941,
+            59_940..65_536,
+        ];
+
+        for range in ranges {
+            assert_range_is_answered_as(&bitmap, &positions, range);
+        }
+        assert_eq!(bitmap.containers[0].kind, ContainerKind::Runs);
+    }
+
+    #[test]
+    fn a_range_inside_a_bitmap_container_is_answered_from_the_words_it_reaches() {
+        let positions: RoaringTreemap = (0..65_536u64).filter(|p| p % 3 == 0).collect();
+        let bitmap = DeletionBitmap::from_treemap(&positions);
+        // Within one word, one word, two words, three, and all but the
+        // first or the last word.
+        let ranges = [
+            70..100,
+            64..128,
+            100..150,
+            60..130,
+            64..65_536,
+            0..65_472,
+            1..65_535,
+        ];
+
+        for range in ranges {
+            assert_range_is_answered_as(&bitmap, &positions, range);
+        }
+        assert_eq!(bitmap.containers[0].kind, ContainerKind::Bitmap);
+    }
+
+    #[test]
+    fn a_range_whose_only_deleted_position_is_its_last_holds_a_deleted_one() {
+        let mut positions: RoaringTreemap = (0..20_000u64).step_by(2).collect();
+        positions.extend([60_000, 200_000, 200_017]);
+        positions.insert_range(300_000..300_500);
+        positions.optimize();
+        let bitmap = DeletionBitmap::from_treemap(&positions);
+        // In a bitmap container, an array container and a run container.
+        let ranges = [20_000..60_001, 200_001..200_018, 299_000..300_001];
+
+        let answers = ranges.map(|range| {
+            let without_the_last = range.start..range.end - 1;
+            (
+                bitmap.any_deleted_in(range),
+                bitmap.any_deleted_in(without_the_last),
+            )
+        });
+
+        assert_eq!(answers, [(true, false); 3]);
+        let kinds: Vec<ContainerKind> = bitmap.containers.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ContainerKind::Bitmap,
+                ContainerKind::Array,
+                ContainerKind::Runs
+            ]
+        );
+    }
+
+    #[test]
     fn positions_past_the_last_deleted_are_live() {
         let bitmap = DeletionBitmap::from_treemap(&[5u64].into_iter().collect());
 
-        let live = bitmap.live_rows_in(0..300);
+        let live = bitmap.live_rows_in(0..300).unwrap();
 
         assert_eq!(live.count_set_bits(), 299);
         assert!(!bitmap.any_deleted_in(6..10_000));
+        assert!(bitmap.live_rows_in(6..10_000).is_none());
         assert_eq!(bitmap.count_deleted_in(0..u64::MAX), 1);
     }
 
@@ -778,7 +1043,7 @@ mod tests {
         let bitmap = DeletionBitmap::from_treemap(&[7u64, highest].into_iter().collect());
 
         let listed = bitmap.list_deleted_in(0..u64::MAX);
-        let live = bitmap.live_rows_in(highest - 2..highest + 2);
+        let live = bitmap.live_rows_in(highest - 2..highest + 2).unwrap();
 
         assert_eq!(listed, [7, highest]);
         assert_eq!(bitmap.count_deleted_in(highest..u64::MAX), 1);
@@ -929,6 +1194,36 @@ mod tests {
             .count();
 
         assert_eq!(ranges_read_outside, 0);
+    }
+
+    #[test]
+    fn runs_that_do_not_ascend_are_never_read_outside_the_range_asked() {
+        let mut positions = RoaringTreemap::new();
+        for start in [10u64, 30, 60_000] {
+            positions.insert_range(start..start + 5);
+        }
+        positions.optimize();
+        let mut bytes = serialize(&positions);
+        // Each run is its first position and its length less one.
+        let runs = bytes.len() - 12;
+        let descending = [60_000u16, 4, 30, 4, 10, 4].map(u16::to_le_bytes);
+        bytes[runs..].copy_from_slice(descending.as_flattened());
+        let len = bytes.len();
+        let bitmap = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, None).unwrap();
+        let ranges = (0..40u64).flat_map(|start| (1..40).map(move |len| start..start + len));
+
+        let ranges_read_outside = ranges
+            .filter(|range| {
+                let listed = bitmap.list_deleted_in(range.clone());
+                let not_live = list_rows_not_live(&bitmap, range.clone());
+                let counted = bitmap.count_deleted_in(range.clone());
+                let mut read = listed.iter().chain(&not_live);
+                read.any(|position| !range.contains(position)) || counted > range.end - range.start
+            })
+            .count();
+
+        assert_eq!(ranges_read_outside, 0);
+        assert_eq!(bitmap.containers[0].kind, ContainerKind::Runs);
     }
 
     #[test]

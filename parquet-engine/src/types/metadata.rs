@@ -589,8 +589,7 @@ impl QueryRowGroupMetadata {
     pub fn live_rows_in(&self, rows: Range<u32>) -> Option<BooleanBuffer> {
         let positions = self.file_positions_of(rows);
         self.deleted_positions()
-            .filter(|deleted| deleted.any_deleted_in(positions.clone()))
-            .map(|deleted| deleted.live_rows_in(positions))
+            .and_then(|deleted| deleted.live_rows_in(positions))
     }
 
     /// This row group's `rows` as positions in the file.
