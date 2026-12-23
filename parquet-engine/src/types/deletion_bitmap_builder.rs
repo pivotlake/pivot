@@ -184,11 +184,6 @@ impl RoaringEncoding<'_> {
         self.plan.byte_count
     }
 
-    /// How many positions the bitmap holds.
-    pub(crate) fn count_positions(&self) -> u64 {
-        self.plan.position_count
-    }
-
     /// Hand `write` the bitmap's bytes in order, a piece at a time.
     pub(crate) fn write(&self, write: impl FnMut(&[u8])) {
         write_encoding(&self.plan, |index| self.gathered.load_word(index), write);
@@ -228,7 +223,6 @@ struct EncodingPlan {
     containers: Vec<PlannedContainer>,
     word_count: u64,
     byte_count: usize,
-    position_count: u64,
 }
 
 /// How many bytes the header of a 32-bit bitmap of `containers` takes, its
@@ -260,7 +254,6 @@ fn split_into_bitmaps(
 /// words `load` hands out by index, the first holding positions 0 to 63.
 fn plan_encoding(word_count: u64, load: impl Fn(u64) -> u64) -> EncodingPlan {
     let mut containers = Vec::new();
-    let mut position_count = 0;
     for index in 0..word_count.div_ceil(WORDS_PER_CONTAINER) {
         let first_word = index * WORDS_PER_CONTAINER;
         let (mut cardinality, mut run_count, mut carried) = (0u32, 0u32, 0u64);
@@ -274,7 +267,6 @@ fn plan_encoding(word_count: u64, load: impl Fn(u64) -> u64) -> EncodingPlan {
         if cardinality == 0 {
             continue;
         }
-        position_count += cardinality as u64;
         let kind = if cardinality as usize <= ARRAY_CONTAINER_MAX {
             ContainerKind::Array
         } else {
@@ -301,7 +293,6 @@ fn plan_encoding(word_count: u64, load: impl Fn(u64) -> u64) -> EncodingPlan {
         containers,
         word_count,
         byte_count: 8 + bitmap_bytes,
-        position_count,
     }
 }
 
@@ -485,7 +476,6 @@ mod tests {
         });
 
         assert_eq!(list_gathered(&builder), [1, 2, 65, 900, 999]);
-        assert_eq!(builder.encode().count_positions(), 5);
     }
 
     #[test]
@@ -603,7 +593,7 @@ mod tests {
 
         let builder = DeletionBitmapBuilder::new(20_000, &mut allocator);
 
-        assert_eq!(builder.encode().count_positions(), 0);
+        assert!(list_gathered(&builder).is_empty());
     }
 
     #[test]
@@ -640,7 +630,6 @@ mod tests {
             read.list_deleted_in(0..400_000),
             positions.iter().collect::<Vec<_>>()
         );
-        assert_eq!(plan.position_count, positions.len());
         assert_eq!(
             RoaringTreemap::deserialize_from(&bytes[..]).unwrap(),
             positions
@@ -701,7 +690,7 @@ mod tests {
         let read = DeletionBitmap::from_heap_bytes(bytes.clone());
 
         assert_eq!(bytes.len(), 8);
-        assert_eq!(plan.position_count, 0);
+        assert!(plan.containers.is_empty());
         assert!(!read.any_deleted_in(0..u64::MAX));
     }
 
@@ -741,7 +730,7 @@ mod tests {
                 }));
             }
 
-            let (plan, bytes) = encode_words(&words);
+            let (_, bytes) = encode_words(&words);
 
             let expected: Vec<u64> = (0..words.len() as u64 * WORD_BITS)
                 .filter(|position| {
@@ -752,7 +741,6 @@ mod tests {
             let read = DeletionBitmap::from_heap_bytes(bytes);
             assert_eq!(by_the_crate.iter().collect::<Vec<_>>(), expected);
             assert_eq!(read.list_deleted_in(0..u64::MAX), expected);
-            assert_eq!(plan.position_count, expected.len() as u64);
         }
     }
 }

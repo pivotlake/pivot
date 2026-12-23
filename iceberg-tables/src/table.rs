@@ -97,8 +97,8 @@ use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
 use crate::files::deletes::{
-    CachedPartitionDeletes, ScannedFile, ScannedPartition, count_rows_deleted_from,
-    count_rows_deletion_vectors_delete, locate_file_deletes, refuse_repeated_deletion_vectors,
+    CachedPartitionDeletes, ScannedFile, ScannedPartition, count_deleted_rows, locate_file_deletes,
+    refuse_repeated_deletion_vectors,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -698,17 +698,14 @@ impl Table {
     }
 
     /// The live rows, deleted ones excluded: the rows of the data files less
-    /// the rows their delete files delete, read from the manifests alone,
-    /// through the parts the cache holds of them. Deletion vectors are
-    /// counted from the delete manifests; with a position-delete file among
-    /// the delete files, the data files are listed too, since which of them
-    /// each applies to decides the count.
+    /// the rows their deletion vectors delete, read from the manifests
+    /// alone, through the parts the cache holds of the delete manifests.
     ///
-    /// Older writers may omit counts, the position-delete files of a data
-    /// file may not say how many of its rows they delete without being read,
-    /// and a manifest may fail to read or hold a delete file that is not
-    /// applied; planning then has no statistic and COUNT uses the ordinary
-    /// scan, which applies the deletes or reports what is wrong.
+    /// Older writers may omit counts, no manifest counts the rows a
+    /// position-delete file deletes, and a manifest may fail to read or hold
+    /// a delete file that is not applied; planning then has no statistic and
+    /// COUNT uses the ordinary scan, which applies the deletes or reports
+    /// what is wrong.
     pub fn count_live_rows(&self) -> Option<i64> {
         let rows = self.manifest_list.count_rows()?;
         let delete_manifests = Vec::from_iter(self.manifest_list.list_delete_manifests());
@@ -718,29 +715,13 @@ impl Table {
             .ok()?;
         let list_deletes = || deletes.values().flatten().map(|deletes| &**deletes);
         refuse_repeated_deletion_vectors(list_deletes()).ok()?;
-        let deleted = if list_deletes().any(CachedPartitionDeletes::has_position_deletes) {
-            let selector = FileSelector::new(&self.metadata_file.metadata, &[]).ok()?;
-            let SelectedFiles {
-                files,
-                uris_spelled_otherwise,
-                sequence_numbers,
-                partitions,
-                read_parts: mut data_parts,
-                ..
-            } = self.select_scan_files(&selector).ok()?;
-            read_parts.append(&mut data_parts);
-            let scanned = list_scanned_files(&files, &uris_spelled_otherwise, &sequence_numbers);
-            let mut scanned = list_scanned_partitions(&partitions, &scanned, &deletes);
-            scanned.retain(|partition| !partition.deletes.is_empty());
-            count_rows_deleted_from(&scanned).ok()??
-        } else {
-            count_rows_deletion_vectors_delete(list_deletes()).ok()?
-        };
+        let deleted = count_deleted_rows(list_deletes()).ok()?;
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
             self.format_version(),
             &read_parts,
         );
+        let deleted = deleted?;
         rows.checked_sub(i64::try_from(deleted).ok()?)
     }
 

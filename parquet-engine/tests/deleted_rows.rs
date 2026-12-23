@@ -941,59 +941,27 @@ fn a_scan_of_no_column_counts_the_rows_left_by_an_object_added_since_deleted_row
     pool.exit();
 }
 
-/// A table of one data file of five rows, written under `dir`, whose first
-/// row a Parquet file of positions deletes and whose third a second one
-/// does, with `deleted_row_count` as the count of the table's metadata. A
-/// scan of the table as it was with the first of the two alone has kept its
-/// deleted rows on `dispatcher`'s pool.
-fn write_counted_table_scanned_before_its_second_delete(
-    dir: &TempDir,
-    dispatcher: &DataFlowDispatcher,
-    deleted_row_count: u64,
-) -> Arc<ParquetTable> {
-    let data = write_data_file(dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
-    let first = write_parquet_file_of_positions(dir, "first.parquet", "data.parquet", &[&[0]]);
-    let second = write_parquet_file_of_positions(dir, "second.parquet", "data.parquet", &[&[2]]);
-    let earlier_deletes = deletes_in_parquet_files(vec![first.clone()]);
-    scan_sorted_values(
-        dispatcher,
-        &table_of(vec![(share_file(&data), earlier_deletes)]),
-    );
-    let unread = UnreadDeletes::ParquetFiles(vec![first, second]);
-    let deletes = FileDeletes::new(None, Some(unread), Some(deleted_row_count));
-    table_of(vec![(data, Some(deletes))])
-}
-
 #[test]
-fn the_deleted_rows_kept_count_with_those_read_since_toward_what_metadata_counts() {
-    let pool = spin_up_four_workers();
+fn a_position_parquet_files_name_more_than_once_is_deleted_once() {
     let dir = TempDir::new().unwrap();
-    let table = write_counted_table_scanned_before_its_second_delete(&dir, pool.dispatcher(), 2);
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let first = write_parquet_file_of_positions(&dir, "first.parquet", "data.parquet", &[&[2, 2]]);
+    let second = write_parquet_file_of_positions(&dir, "second.parquet", "data.parquet", &[&[2]]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![first, second]))]);
 
-    let values = scan_sorted_values(pool.dispatcher(), &table);
+    let values = scan_sorted_values(four_worker_dispatcher(), &table);
+    let counted = table_input(
+        four_worker_dispatcher(),
+        &table,
+        Projection::columns([]),
+        false,
+    )
+    .collect()
+    .unwrap();
 
-    assert_eq!(values, vec![2, 4, 5]);
-    pool.exit();
-}
-
-#[test]
-fn a_scan_fails_when_the_rows_kept_and_those_read_since_are_not_as_many_as_metadata_counts() {
-    let pool = spin_up_four_workers();
-    let dir = TempDir::new().unwrap();
-    let table = write_counted_table_scanned_before_its_second_delete(&dir, pool.dispatcher(), 1);
-
-    let scan = table_input(pool.dispatcher(), &table, Projection::all(1), false).collect();
-
-    let error = scan.unwrap_err().to_string();
-    assert!(
-        error.contains("first.parquet") && error.contains("second.parquet"),
-        "{error}"
-    );
-    assert!(
-        error.contains("are 2") && error.contains("counts 1"),
-        "{error}"
-    );
-    pool.exit();
+    let counted_rows: usize = counted.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(values, vec![1, 2, 4, 5]);
+    assert_eq!(counted_rows, 4);
 }
 
 #[test]

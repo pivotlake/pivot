@@ -280,11 +280,9 @@ impl GatheredPositions {
     /// Count one part as gathered: an object decoded, or a row group of a
     /// Parquet file decoded to its last row. The last one writes the file's
     /// deleted rows into the cache of deleted rows, in place of what it kept
-    /// of the file, and releases the data file to `files`, unless the rows
-    /// are not as many as the table's metadata counts: all of them, those
-    /// the cache kept with those gathered. A part adds its positions before
-    /// it counts as gathered, so the count orders every part's positions
-    /// before the release.
+    /// of the file, and releases the data file to `files`. A part adds its
+    /// positions before it counts as gathered, so the count orders every
+    /// part's positions before the release.
     fn finish_part(
         &self,
         files: &FilesAwaitingDeletes,
@@ -295,12 +293,6 @@ impl GatheredPositions {
         }
         // A file whose every object held no position has none started yet.
         let encoding = self.start_or_continue(allocator)?.encode();
-        {
-            let claimed = self.claimed.lock().unwrap();
-            let claimed = claimed.as_ref().expect("a file is released once");
-            let deletes = claimed.file.deletes();
-            deletes.check_gathered_row_count(encoding.count_positions())?;
-        }
         // The file's row groups read the bitmap the cache keeps, or one on
         // the heap where it keeps none, and the ring memory the positions
         // were gathered in is given back with `self`.
