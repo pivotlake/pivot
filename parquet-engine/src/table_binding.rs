@@ -70,7 +70,7 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> CatalogResult<ScanSelection>;
 
     /// The rows a scan of the whole table returns, when this version's
-    /// metadata counts them exactly; `None` when only a scan can.
+    /// metadata counts them exactly; `None` when it does not.
     fn count_rows(&self) -> Option<i64>;
 
     /// The size of the whole table as the cost model takes it; `None` when

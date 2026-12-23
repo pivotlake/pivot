@@ -122,12 +122,25 @@ impl<V: Cached> Cache<V> {
         }
     }
 
+    /// Whether the cache keeps what is inserted: not under its kill switch,
+    /// when [`insert`](Self::insert) builds into working memory and
+    /// [`get`](Self::get) always misses.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Build the entry for `key` straight into the cache and return it. The
     /// builder carves slabs from the fill and writes them; the slabs it
     /// carved, in order, are what the value is rebuilt over. A builder error
     /// caches nothing: the carved bytes stay dead until their slots recycle.
-    /// A key already cached by then (a duplicate-insert race) keeps the
-    /// incumbent; the freshly built value is still returned, readable.
+    ///
+    /// The entry takes the key, from the entry the key has if it has one:
+    ///
+    /// - A value read from that entry stays valid for as long as it is
+    ///   held: it pins the slots it reads, and no pinned slot is reclaimed.
+    /// - That entry's bytes are dead until their slots recycle.
+    /// - Reclaiming a slot that entry had bytes in drops the key's entry
+    ///   only where the entry the key has by then is placed in the slot.
     pub fn insert<E>(
         &self,
         key: CacheKey,
@@ -158,24 +171,18 @@ impl<V: Cached> Cache<V> {
         carved.into_iter().map(|carved| carved.slab).collect()
     }
 
-    /// Publish the entry under the file's write lock. A key whose offset is
-    /// already present loses: the incumbent stays.
+    /// Publish the entry under the file's write lock, in place of the entry
+    /// the key's offset has, if it has one.
     fn claim(&self, key: CacheKey, extents: Vec<SlotExtent>, meta: V::Meta) {
-        let inserted = self.files.with_table_or_create(&key.file, |table| {
-            if table.contains_key(&key.offset) {
-                return false;
-            }
-            table.insert(
-                key.offset,
-                Entry {
-                    span: key.span,
-                    extents,
-                    meta,
-                },
-            );
-            true
-        });
-        if inserted {
+        let entry = Entry {
+            span: key.span,
+            extents,
+            meta,
+        };
+        let took_the_key_from = self
+            .files
+            .with_table_or_create(&key.file, |table| table.insert(key.offset, entry));
+        if took_the_key_from.is_none() {
             self.entries.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -221,14 +228,41 @@ impl<V: Cached> Cache<V> {
         segments.finish()
     }
 
+    /// Whether entries cover every byte of `[offset, offset + len)` of `file`:
+    /// whether [`get_range`](Self::get_range) would find no gap in it. Nothing
+    /// is pinned and no slot's clock is touched, so asking leaves the cache as
+    /// it was. It is a forecast, not a hold: an entry counted here may be
+    /// evicted, or its slot be mid-reclaim, by the time the range is looked
+    /// up.
+    pub fn covers_range(&self, file: &OpenFile, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if !self.enabled || self.is_empty() {
+            return false;
+        }
+        let end = offset + len;
+        let is_covered = self.files.with_table(file, |table| {
+            let mut covered_up_to = offset;
+            for (&entry_offset, entry) in table.range(offset..end) {
+                if entry_offset > covered_up_to {
+                    return false;
+                }
+                covered_up_to = entry_offset + entry.span;
+            }
+            covered_up_to >= end
+        });
+        is_covered == Some(true)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
     /// Drop every entry of `slot` still placed there, returning their source
-    /// ranges. Stale tenants (dropped another way, lost races, failed builds,
-    /// re-inserted elsewhere) are filtered by the placement check. Sound only
-    /// while `slot` is held exclusively.
+    /// ranges. Stale tenants (dropped another way, failed builds, entries
+    /// another took the key from) are filtered by the placement check.
+    /// Sound only while `slot` is held exclusively.
     fn purge_slot(&self, slot: usize) -> Vec<SourceRange> {
         let mut dropped = Vec::new();
         let mut emptied_files = Vec::new();
