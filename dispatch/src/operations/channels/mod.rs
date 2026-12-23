@@ -103,6 +103,14 @@ pub trait Receiver<I> {
     /// Try to steal a message from a peer worker's queue.
     /// Returns `None` if stealing is not supported or no work is available.
     fn steal(&self) -> Option<I>;
+    /// Throw away what waits here, for an operator that gave up its work
+    /// while the same stage on another worker may still send to it. A
+    /// receiver nothing is sent to, which hands out work that was queued for
+    /// the whole query, leaves that work where it waits: taking it is the
+    /// work the operator gave up.
+    fn discard_received(&self) {
+        while self.try_recv().is_some() {}
+    }
 }
 
 /// A root driven entirely by its own I/O has no upstream channel.

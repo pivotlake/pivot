@@ -9,14 +9,14 @@
 //!
 //! - [`create_scan_source`] / `RowGroupInjector` / `ReadInjector` — the root
 //!   data source that enqueues every row group in a
-//!   [`ParquetTable`](crate::ParquetTable) into work-stealing
-//!   [`Injector`](crossbeam_deque::Injector)s so workers can pull row groups
-//!   on demand: one set for the row groups expected to be in memory, one for
-//!   those expected to need a read. The row groups of a file whose deleted
-//!   positions are still to be read are enqueued with the rest when the
-//!   caches seem to hold the rows they delete, each to take them as it is
-//!   claimed, and otherwise once a fetcher has read the positions and they
-//!   are all gathered (see [`crate::reading::deleted_positions`]).
+//!   [`ParquetTable`](crate::ParquetTable) into queues the workers claim
+//!   from, so they can pull row groups on demand: one set for the row groups
+//!   expected to be in memory, one for those expected to need a read. The
+//!   row groups of a file whose deleted positions are still to be read wait
+//!   together in one of the two, and are enqueued one by one once the rows
+//!   the positions delete are at hand: taken from the caches by the worker
+//!   that claims the file, or read by a fetcher and all gathered (see
+//!   [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or
