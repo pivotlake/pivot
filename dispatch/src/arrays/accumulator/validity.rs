@@ -3,6 +3,7 @@
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 
 use super::column::split_encoded_id;
+use crate::arrays::pack::gather_bits;
 
 /// Validity bits for the accumulated rows of one column, one bit per row.
 /// All-ones until a null actually arrives, so null-free streams never touch it
@@ -80,10 +81,26 @@ impl ValidityMask {
         if nulls.null_count() == 0 {
             return;
         }
+        // A word of the mask at a time: the nulls among the rows it keeps
+        // are gathered at the word's low end and cleared from where those
+        // rows land.
         let mut at = at;
-        for (start, end) in mask.set_slices() {
-            self.append_range(Some(nulls), start, end - start, at);
-            at += end - start;
+        let valid_words = nulls.inner().bit_chunks();
+        let mask_words = mask.bit_chunks();
+        for (valid, kept) in valid_words.iter_padded().zip(mask_words.iter_padded()) {
+            let nulls_of_kept = gather_bits(!valid, kept);
+            if nulls_of_kept != 0 {
+                let shift = at % 64;
+                self.words[at / 64] &= !(nulls_of_kept << shift);
+                // The nulls past the word's end: none when nothing was
+                // shifted, which a shift by 64 cannot say.
+                let past_word = nulls_of_kept >> 1 >> (63 - shift);
+                if past_word != 0 {
+                    self.words[at / 64 + 1] &= !past_word;
+                }
+                self.any_null = true;
+            }
+            at += kept.count_ones() as usize;
         }
     }
 

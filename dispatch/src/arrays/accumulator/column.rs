@@ -105,10 +105,7 @@ pub(super) trait ColumnAccumulator {
     );
 
     /// Append the rows `mask` selects from one batch's column, `selected_count` in
-    /// number, walking the mask as runs of consecutive selected rows. A run
-    /// is contiguous in the source and lands contiguously in the
-    /// accumulation, so it copies as one piece however long it is. The mask
-    /// must be as long as the column.
+    /// number, in their order. The mask must be as long as the column.
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,

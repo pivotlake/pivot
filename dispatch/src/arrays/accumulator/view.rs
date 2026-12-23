@@ -27,6 +27,7 @@ use super::BUFFER_SIZE;
 use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
 use super::fixed_width::gather_fixed_width;
 use super::validity::ValidityMask;
+use crate::arrays::pack::{pack_changed_values, pack_kept_values};
 use crate::memory::{SlabAllocator, SlabBuffer};
 use arrow::array::ArrayData;
 use arrow_array::builder::make_view;
@@ -315,6 +316,32 @@ impl ViewColumn {
         }
     }
 
+    /// Append the views `mask` keeps of `views`, which keep pointing at the
+    /// source's data buffers, at `base` of the buffer list.
+    fn append_rebasing_mask(
+        &mut self,
+        base: u128,
+        views: &[u128],
+        mask: &BooleanBuffer,
+        destination_start: usize,
+    ) {
+        let room = self.capacity - destination_start;
+        // SAFETY: the mask is as long as the column, and the views slab has
+        // capacity for the appended rows (checked by the caller), `room`
+        // slots of it from where they land.
+        unsafe {
+            let dst = self.views.ptr_at_index(destination_start);
+            if base == 0 {
+                pack_kept_values::<16>(views.as_ptr().cast(), mask, dst.cast(), room);
+            } else {
+                pack_changed_values(views.as_ptr(), mask, dst, room, |view| {
+                    let names_buffer = (view as u32 > INLINE_VIEW_LEN) as u128;
+                    view + ((names_buffer * base) << 64)
+                });
+            }
+        }
+    }
+
     /// Append views over bytes copied into this column's own blocks, so the emitted
     /// array holds nothing of the source. An inlined value is its own view and comes
     /// over as it lies; a longer one's bytes are copied and re-viewed against the
@@ -426,11 +453,7 @@ impl ColumnAccumulator for ViewColumn {
         // of the source is what decides it, not the length of any one run.
         match self.place_source_buffer(source_buffers, selected_count, column.len()) {
             Placement::Rebase(base) => {
-                let mut destination = destination_start;
-                for (start, end) in mask.set_slices() {
-                    self.append_rebasing_range(base, views, start, end - start, destination);
-                    destination += end - start;
-                }
+                self.append_rebasing_mask(base, views, mask, destination_start)
             }
             Placement::Copy => self.append_copying_values(
                 views,

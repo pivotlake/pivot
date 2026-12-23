@@ -52,17 +52,19 @@ use view::ViewColumn;
 /// room for an input batch that lands on top of an almost-full accumulator.
 const COALESCING_CAPACITY: usize = 2 * RECORD_BATCH_SIZE;
 
-/// The share of its rows a mask must keep for the mask to be appended run by
-/// run rather than row by row (see
+/// The share of its rows a mask must keep for them to be copied by the mask
+/// itself rather than gathered by their positions (see
 /// [`append_batch_by_mask`](BatchAccumulator::append_batch_by_mask)).
 ///
-/// A run copies as one piece, so its cost is a call plus its bytes, while a
-/// row copied on its own costs about an element's load and store. The calls
-/// pay for themselves once runs average about 8 rows. The runs are never
-/// counted: a selection is taken to keep each row independently, so a run
-/// ends at every dropped row and the mean run is `1 / (1 - kept share)`,
-/// 8 at this share.
-const RUN_COPY_MIN_KEPT_SHARE: f64 = 0.875;
+/// Gathering lists the kept positions once for the batch, and each column
+/// then pays for the rows it gathers. Copying by the mask lists nothing, and
+/// each column pays for every word of the mask, much the same whatever the
+/// word keeps. With half the rows kept, a batch of several columns of
+/// 16-byte values or of views costs the same either way, and one of
+/// narrower values costs less by the mask, the less the more rows it keeps.
+/// With fewer kept, the columns of wide values cost more by the mask, and
+/// with a tenth kept every column does.
+const MASK_COPY_MIN_KEPT_SHARE: f64 = 0.5;
 
 /// Accumulates rows of many batches and hands them out as one batch (see the
 /// module docs). Rows arrive via
@@ -76,7 +78,7 @@ pub struct BatchAccumulator {
     columns: Vec<Box<dyn ColumnAccumulator>>,
     len: usize,
     /// The positions a mask append gathers by when it keeps too few rows to
-    /// copy in runs. Kept between appends so that a selective filter, whose
+    /// copy by the mask. Kept between appends so that a selective filter, whose
     /// every batch takes this path, does not allocate a position list per batch.
     gather_positions: Vec<u32>,
 }
@@ -157,13 +159,16 @@ impl BatchAccumulator {
     /// accumulator's schema.
     ///
     /// The share of rows the mask keeps decides how they are copied. A mask
-    /// keeping most of them, as under a filter most rows pass or a sparse
-    /// set of deletions, has its rows in long runs, and they are copied a run
-    /// at a time, each run one contiguous piece per column. A mask keeping
-    /// fewer has them scattered, and they are gathered one by one, the same
-    /// as [`append_batch_by_indices`](Self::append_batch_by_indices) does,
-    /// since detecting runs of one or two rows only adds branches. The
-    /// boundary is [`RUN_COPY_MIN_KEPT_SHARE`].
+    /// keeping at least half of them, as under a filter most rows pass or
+    /// over a table with some rows deleted, is copied by its words: a
+    /// column of fixed-width values or of views copies the 64 rows of a
+    /// word that keeps them all in one step, passes over a word that keeps
+    /// none, and packs the rows of any other word together, and a column of
+    /// any other type copies each run of kept rows as one contiguous piece.
+    /// A mask keeping fewer has its positions listed once, and every column
+    /// gathers the rows at them, the same as
+    /// [`append_batch_by_indices`](Self::append_batch_by_indices) does. The
+    /// boundary is [`MASK_COPY_MIN_KEPT_SHARE`].
     pub fn append_batch_by_mask(
         &mut self,
         batch: &RecordBatch,
@@ -174,7 +179,7 @@ impl BatchAccumulator {
         if selected_count == 0 {
             return;
         }
-        if selected_count as f64 >= mask.len() as f64 * RUN_COPY_MIN_KEPT_SHARE {
+        if selected_count as f64 >= mask.len() as f64 * MASK_COPY_MIN_KEPT_SHARE {
             for (accumulator, column) in self.columns.iter_mut().zip(batch.columns()) {
                 accumulator.append_from_mask(column, mask, selected_count, self.len, allocator);
             }
@@ -339,7 +344,8 @@ mod tests {
     use arrow::compute::{concat_batches, filter_record_batch};
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        BinaryViewArray, BooleanArray, Date32Array, Int64Array, StringViewArray, StructArray,
+        BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Int8Array, Int16Array,
+        Int32Array, Int64Array, StringViewArray, StructArray,
     };
     use arrow_buffer::{Buffer, NullBuffer};
     use arrow_schema::Fields;
@@ -434,11 +440,99 @@ mod tests {
         assert_eq!(emitted, expected);
     }
 
+    /// A batch of `rows` rows of a nullable column of each width a
+    /// fixed-width value takes, and a nullable string per row.
+    fn batch_of_every_width(rows: usize) -> RecordBatch {
+        let is_null = |row: usize| row % 7 == 3;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int8Array::from_iter(
+                (0..rows).map(|row| (!is_null(row)).then_some(row as i8)),
+            )),
+            Arc::new(Int16Array::from_iter(
+                (0..rows).map(|row| (!is_null(row)).then_some(row as i16)),
+            )),
+            Arc::new(Int32Array::from_iter(
+                (0..rows).map(|row| (!is_null(row)).then_some(row as i32)),
+            )),
+            Arc::new(Int64Array::from_iter(
+                (0..rows).map(|row| (!is_null(row)).then_some(row as i64)),
+            )),
+            Arc::new(Decimal128Array::from_iter(
+                (0..rows).map(|row| (!is_null(row)).then_some(row as i128)),
+            )),
+            Arc::new(StringViewArray::from_iter((0..rows).map(|row| {
+                (!is_null(row)).then(|| format!("row {row} with a value too long to inline"))
+            }))),
+        ];
+        let fields: Vec<Field> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                Field::new(format!("c{index}"), column.data_type().clone(), true)
+            })
+            .collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn appends_the_short_runs_of_a_mask_to_the_rows_held() {
+        init_test_free_pool(4);
+        let batch = batch_of_every_width(1000);
+        let mask = mask_where(1000, |row| row % 9 != 4);
+        let mut allocator = SlabAllocator::new(false);
+        let mut accumulator = BatchAccumulator::new(batch.schema(), &mut allocator);
+
+        accumulator.append_batch_by_mask(&batch, &mask, &mut allocator);
+        accumulator.append_batch_by_mask(&batch, &mask, &mut allocator);
+        let emitted = accumulator.take_batch(&mut allocator).unwrap();
+
+        let kept = filter_record_batch(&batch, &BooleanArray::new(mask, None)).unwrap();
+        let expected = concat_batches(&batch.schema(), &[kept.clone(), kept]).unwrap();
+        assert_eq!(emitted, expected);
+    }
+
+    #[test]
+    fn appends_every_other_row_of_a_mask_to_the_rows_held() {
+        init_test_free_pool(4);
+        let batch = batch_of_every_width(1000);
+        let mask = mask_where(1000, |row| row % 2 == 1);
+        let mut allocator = SlabAllocator::new(false);
+        let mut accumulator = BatchAccumulator::new(batch.schema(), &mut allocator);
+
+        accumulator.append_batch_by_mask(&batch, &mask, &mut allocator);
+        accumulator.append_batch_by_mask(&batch, &mask, &mut allocator);
+        let emitted = accumulator.take_batch(&mut allocator).unwrap();
+
+        let kept = filter_record_batch(&batch, &BooleanArray::new(mask, None)).unwrap();
+        let expected = concat_batches(&batch.schema(), &[kept.clone(), kept]).unwrap();
+        assert_eq!(emitted, expected);
+    }
+
+    #[test]
+    fn appends_the_rows_of_a_mask_up_to_the_last_row_of_room() {
+        init_test_free_pool(4);
+        let batch = batch_of_every_width(2 * COALESCING_CAPACITY);
+        let mask = mask_where(batch.num_rows(), |row| row % 9 != 4);
+        let kept = filter_record_batch(&batch, &BooleanArray::new(mask.clone(), None)).unwrap();
+        let rows_filling_the_room = (0..batch.num_rows())
+            .find(|rows| mask.slice(0, *rows).count_set_bits() == COALESCING_CAPACITY)
+            .unwrap();
+        let batch = batch.slice(0, rows_filling_the_room);
+        let mask = mask.slice(0, rows_filling_the_room);
+        let mut allocator = SlabAllocator::new(false);
+        let mut accumulator = BatchAccumulator::new(batch.schema(), &mut allocator);
+
+        accumulator.append_batch_by_mask(&batch, &mask, &mut allocator);
+        let emitted = accumulator.take_batch(&mut allocator).unwrap();
+
+        assert_eq!(emitted, kept.slice(0, COALESCING_CAPACITY));
+    }
+
     #[test]
     fn appends_the_scattered_rows_of_a_mask() {
         init_test_free_pool(4);
         let batch = tall_batch(500);
-        let mask = mask_where(500, |row| row % 2 == 1);
+        let mask = mask_where(500, |row| row % 3 == 1);
         let mut allocator = SlabAllocator::new(false);
         let mut accumulator = BatchAccumulator::new(batch.schema(), &mut allocator);
 

@@ -13,6 +13,7 @@ use arrow_schema::{ArrowError, DataType};
 
 use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
 use super::validity::ValidityMask;
+use crate::arrays::pack::pack_kept_values;
 use crate::memory::{SlabAllocator, SlabBuffer};
 
 pub(super) struct FixedWidthColumn {
@@ -104,16 +105,21 @@ impl ColumnAccumulator for FixedWidthColumn {
         self.validity
             .append_mask(data.nulls(), mask, destination_start);
         let width = self.width;
+        let room = self.capacity - destination_start;
         // SAFETY: the mask is as long as the column and the slab has capacity
-        // for the appended rows (checked by the caller).
+        // for the appended rows (checked by the caller), `room` slots of it
+        // from where they land.
         unsafe {
             let src = data.buffers()[0].as_ptr().add(data.offset() * width);
-            let mut dst = (self.slab.ptr_at_index(0) as *mut u8).add(destination_start * width);
-            for (start, end) in mask.set_slices() {
-                let bytes = (end - start) * width;
-                std::ptr::copy_nonoverlapping(src.add(start * width), dst, bytes);
-                dst = dst.add(bytes);
-            }
+            let dst = (self.slab.ptr_at_index(0) as *mut u8).add(destination_start * width);
+            match width {
+                1 => pack_kept_values::<1>(src.cast(), mask, dst.cast(), room),
+                2 => pack_kept_values::<2>(src.cast(), mask, dst.cast(), room),
+                4 => pack_kept_values::<4>(src.cast(), mask, dst.cast(), room),
+                8 => pack_kept_values::<8>(src.cast(), mask, dst.cast(), room),
+                16 => pack_kept_values::<16>(src.cast(), mask, dst.cast(), room),
+                _ => unreachable!("built only for the widths above"),
+            };
         }
     }
 

@@ -20,6 +20,7 @@
 pub mod accumulator;
 pub mod builders;
 mod int_bits;
+mod pack;
 mod row_taker;
 mod slab_column;
 pub mod variant;
