@@ -1,7 +1,7 @@
 //! Work-stealing source that feeds row groups into the fetching pipeline.
 //!
 //! [`create_scan_source`] pre-loads the index of every row group of a
-//! [`ParquetTable`] into shared [`Injector`] queues, one per NUMA node for the
+//! [`ParquetTable`] into shared queues, one per NUMA node for the
 //! row groups expected to be in memory and one per node for those expected to
 //! need a read. Each worker gets a [`RowGroupInjector`] over the first kind
 //! and a [`ReadInjector`] over the second (via [`RootChannelFactory`]), which
@@ -326,15 +326,17 @@ pub enum NextRead {
 }
 
 /// What waits in a queue of reads.
+#[derive(Clone, Copy)]
 enum QueuedRead {
     /// The row group at this index of the table.
     RowGroup(usize),
-    /// A file whose deleted positions its row groups wait for.
-    FileDeletes(QueuedFile),
+    /// The file at this index of the scan's [queued files](ScanQueues::queued_files),
+    /// whose deleted positions its row groups wait for.
+    FileDeletes(usize),
 }
 
 /// A queue per NUMA node.
-type NodeQueues<T> = Vec<Injector<T>>;
+type NodeQueues<T> = Vec<FilledQueue<T>>;
 
 /// A queue a scan's workers claim from.
 trait ClaimQueue<T> {
@@ -345,13 +347,45 @@ trait ClaimQueue<T> {
     fn steal(&self) -> Steal<T>;
 }
 
-impl<T> ClaimQueue<T> for Injector<T> {
+/// A queue filled before any worker claims from it, which hands its items
+/// out in the order it was filled in.
+///
+/// A claim is one add to the count of items claimed: no other claim defeats
+/// it, and it writes that count alone of what the queue's workers share. A
+/// scan whose filter prunes most of its row groups takes each of them off a
+/// queue, on every worker it prunes on, so what a claim costs here is most
+/// of what such a row group costs.
+struct FilledQueue<T> {
+    items: Box<[T]>,
+    claimed: ClaimedCount,
+}
+
+/// How many items of a [`FilledQueue`] have been claimed, or more once every
+/// one has: each claim that found none left counted too. Every worker at the
+/// queue writes it, so it has cache lines to itself.
+#[repr(align(128))]
+struct ClaimedCount(AtomicUsize);
+
+impl<T> FilledQueue<T> {
+    fn new(items: Vec<T>) -> Self {
+        Self {
+            items: items.into(),
+            claimed: ClaimedCount(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl<T: Copy> ClaimQueue<T> for FilledQueue<T> {
     fn is_empty(&self) -> bool {
-        Injector::is_empty(self)
+        self.claimed.0.load(Ordering::Relaxed) >= self.items.len()
     }
 
     fn steal(&self) -> Steal<T> {
-        Injector::steal(self)
+        let claimed = self.claimed.0.fetch_add(1, Ordering::Relaxed);
+        match self.items.get(claimed) {
+            Some(item) => Steal::Success(*item),
+            None => Steal::Empty,
+        }
     }
 }
 
@@ -465,6 +499,8 @@ struct ScanQueues {
     /// The row groups expected to need a read and the files whose deleted
     /// positions are still to be read, in the order the scan claims them.
     reads: NodeQueues<QueuedRead>,
+    /// The files that wait whole in `reads`.
+    queued_files: Vec<QueuedFile>,
     /// The row groups expected to need a read whose file's deleted positions
     /// have been read since the scan started, by node. They are claimed
     /// before `reads`: their positions are held from the moment they are
@@ -772,33 +808,33 @@ impl ScanQueues {
         Some(SpeculationTicket::Reserved(speculation))
     }
 
-    /// The claimed `file` with the metadata of each row group of it the
-    /// row-group filter does not [prune](Self::prune) (see
-    /// [`Self::build_claimed_row_group`]). `None` when it prunes them all:
-    /// the file's deleted positions are then never read.
+    /// The file at `file_index` of the scan's queued files, claimed, with the
+    /// metadata of each row group of it the row-group filter does not
+    /// [prune](Self::prune) (see [`Self::build_claimed_row_group`]). `None`
+    /// when it prunes them all: the file's deleted positions are then never
+    /// read.
     fn build_claimed_file(
         &self,
-        file: QueuedFile,
+        file_index: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
         counts: &mut ClaimCounts<'_>,
     ) -> Option<FileAwaitingDeletes> {
-        let QueuedFile {
-            deletes,
-            mut row_group_indices,
-        } = file;
-        let queued_row_groups = row_group_indices.len();
-        row_group_indices.retain(|&row_group_index| {
-            !self.prune(&self.table.row_groups[row_group_index], custom_stat_sender)
-        });
-        let pruned_row_groups = queued_row_groups - row_group_indices.len();
+        let file = &self.queued_files[file_index];
+        let queued_row_groups = file.row_group_indices.iter().copied();
+        let kept_row_groups: Vec<usize> = queued_row_groups
+            .filter(|&row_group_index| {
+                !self.prune(&self.table.row_groups[row_group_index], custom_stat_sender)
+            })
+            .collect();
+        let pruned_row_groups = file.row_group_indices.len() - kept_row_groups.len();
         counts.note_claimed(pruned_row_groups);
         counts.note_deletes_settled(pruned_row_groups);
-        if row_group_indices.is_empty() {
+        if kept_row_groups.is_empty() {
             return None;
         }
-        let row_groups = row_group_indices.into_iter();
+        let row_groups = kept_row_groups.into_iter();
         Some(FileAwaitingDeletes {
-            deletes,
+            deletes: file.deletes.clone(),
             row_groups: row_groups
                 .map(|row_group_index| self.build_claimed_row_group(row_group_index))
                 .collect(),
@@ -1178,33 +1214,26 @@ fn fill_scan_queues(
         .map(|(index, row_group)| find_awaited_deletes(row_group, index, &counted_live_rows))
         .collect();
 
-    /// One step of the scan's order.
-    enum Claim {
-        /// The row group at this index of the table.
-        RowGroup(usize),
-        /// The file at this index of `files`, standing where the first of
-        /// its row groups does.
-        File(usize),
-    }
+    // What the scan claims, in its order: a row group, or a file standing
+    // where the first of its row groups does.
     let mut claims = Vec::with_capacity(order.len());
-    let mut files: Vec<Option<QueuedFile>> = Vec::new();
+    let mut queued_files: Vec<QueuedFile> = Vec::new();
     let mut file_indices: HashMap<usize, usize> = HashMap::new();
     let mut files_with_cached_deletes: HashMap<usize, FileWithCachedDeletes> = HashMap::new();
     let mut row_groups_awaiting_deletes = 0;
     for &index in &order {
         let Some(deletes) = awaited_deletes[index] else {
-            claims.push(Claim::RowGroup(index));
+            claims.push(QueuedRead::RowGroup(index));
             continue;
         };
         row_groups_awaiting_deletes += 1;
         let file_identity = identify_file(deletes);
         if files_with_cached_deletes.contains_key(&file_identity) {
-            claims.push(Claim::RowGroup(index));
+            claims.push(QueuedRead::RowGroup(index));
             continue;
         }
         if let Some(&file_index) = file_indices.get(&file_identity) {
-            let file = files[file_index].as_mut().expect("no file is queued yet");
-            file.row_group_indices.push(index);
+            queued_files[file_index].row_group_indices.push(index);
             continue;
         }
         // The first row group of a file in the scan's order settles how the
@@ -1217,15 +1246,30 @@ fn fill_scan_queues(
                     cached,
                 };
                 files_with_cached_deletes.insert(file_identity, file);
-                claims.push(Claim::RowGroup(index));
+                claims.push(QueuedRead::RowGroup(index));
             }
             None => {
-                file_indices.insert(file_identity, files.len());
-                claims.push(Claim::File(files.len()));
-                files.push(Some(QueuedFile {
+                file_indices.insert(file_identity, queued_files.len());
+                claims.push(QueuedRead::FileDeletes(queued_files.len()));
+                queued_files.push(QueuedFile {
                     deletes: deletes.clone(),
                     row_group_indices: vec![index],
-                }));
+                });
+            }
+        }
+    }
+
+    let mut in_memory: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    let mut reads: Vec<Vec<QueuedRead>> = vec![Vec::new(); node_count];
+    for claim in claims {
+        match claim {
+            QueuedRead::RowGroup(index) if is_expected_in_memory[index] => {
+                in_memory[affinity_nodes[index]].push(index);
+            }
+            QueuedRead::RowGroup(index) => reads[affinity_nodes[index]].push(claim),
+            QueuedRead::FileDeletes(file_index) => {
+                let first_row_group = queued_files[file_index].row_group_indices[0];
+                reads[affinity_nodes[first_row_group]].push(claim);
             }
         }
     }
@@ -1241,15 +1285,16 @@ fn fill_scan_queues(
         let queues = (0..node_count).map(|_| ReleasedQueue::new(released_queue_parts));
         queues.collect()
     };
-    let queues = ScanQueues {
+    ScanQueues {
         table: table.clone(),
         projection,
         affinity_nodes,
         counted_live_rows,
-        in_memory: (0..node_count).map(|_| Injector::new()).collect(),
+        in_memory: in_memory.into_iter().map(FilledQueue::new).collect(),
         released_in_memory: build_released_queues(),
-        reads: (0..node_count).map(|_| Injector::new()).collect(),
+        reads: reads.into_iter().map(FilledQueue::new).collect(),
         released_reads: build_released_queues(),
+        queued_files,
         files_with_cached_deletes,
         row_groups_missing_deletes: Injector::new(),
         row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
@@ -1261,25 +1306,7 @@ fn fill_scan_queues(
                 admitted_claims: AtomicUsize::new(0),
             })
         }),
-    };
-    for claim in claims {
-        match claim {
-            Claim::RowGroup(index) => {
-                let node = queues.affinity_nodes[index];
-                if is_expected_in_memory[index] {
-                    queues.in_memory[node].push(index);
-                } else {
-                    queues.reads[node].push(QueuedRead::RowGroup(index));
-                }
-            }
-            Claim::File(file_index) => {
-                let file = files[file_index].take().expect("a file is queued once");
-                let node = queues.affinity_nodes[file.row_group_indices[0]];
-                queues.reads[node].push(QueuedRead::FileDeletes(file));
-            }
-        }
     }
-    queues
 }
 
 impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupInjectorFactory {
@@ -1334,8 +1361,8 @@ fn claim_one<'a, T, C>(
     mut admit: impl FnMut(T, SpeculationTicket<'a>, &mut ClaimCounts<'a>) -> Admission<'a, C>,
 ) -> Option<C> {
     // This pre-check is a plain load; once the queue drains (every pass
-    // for the rest of the query) it avoids an epoch-pinning steal per
-    // call.
+    // for the rest of the query) it avoids a write to what the queue's
+    // workers share per call.
     if queue.is_empty() {
         return None;
     }
@@ -1398,7 +1425,7 @@ fn claim_from_any_node<'a, T, C>(
 }
 
 /// A [`Receiver`] that claims the row groups expected to be in memory from
-/// the per-node [`Injector`] queues: its own node's queue on the hot path,
+/// the per-node queues: its own node's queue on the hot path,
 /// other nodes' queues only when its own runs dry.
 pub struct RowGroupInjector {
     queues: Arc<LazyScanQueues>,
@@ -1513,7 +1540,7 @@ impl Receiver<QueryRowGroupMetadata> for RowGroupInjector {
 }
 
 /// A [`Receiver`] that claims what a scan asks reads for from the per-node
-/// [`Injector`] queues: the row groups whose file's deleted positions were
+/// queues: the row groups whose file's deleted positions were
 /// read since the scan started, then the rest in the scan's order.
 pub struct ReadInjector {
     queues: Arc<LazyScanQueues>,
@@ -1552,8 +1579,8 @@ impl ReadInjector {
                 &self.custom_stat_sender,
                 counts,
             ),
-            QueuedRead::FileDeletes(file) => {
-                match queues.build_claimed_file(file, &self.custom_stat_sender, counts) {
+            QueuedRead::FileDeletes(file_index) => {
+                match queues.build_claimed_file(file_index, &self.custom_stat_sender, counts) {
                     Some(mut file) => {
                         file.reservation = ticket.hold_for_file();
                         Admission::Claimed(NextRead::FileDeletes(file))
@@ -2975,5 +3002,33 @@ mod tests {
             panic!("the row group below both boundaries is claimed");
         };
         assert_eq!(row_group.index(), 2);
+    }
+
+    #[test]
+    fn a_filled_queue_hands_out_its_items_in_the_order_it_was_filled_in() {
+        let queue = FilledQueue::new(vec![7, 3, 5]);
+
+        let claimed: Vec<usize> = std::iter::from_fn(|| queue.steal().success()).collect();
+
+        assert_eq!(claimed, vec![7, 3, 5]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn a_filled_queue_hands_out_once_each_item_that_workers_claim_at_the_same_time() {
+        let queue = FilledQueue::new((0..2000).collect());
+
+        let mut claimed: Vec<usize> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| std::iter::from_fn(|| queue.steal().success()).collect()))
+                .collect();
+            let claimed_by_each = workers.into_iter().map(|worker| worker.join().unwrap());
+            claimed_by_each
+                .flat_map(|claimed: Vec<usize>| claimed)
+                .collect()
+        });
+
+        claimed.sort_unstable();
+        assert_eq!(claimed, (0..2000).collect::<Vec<usize>>());
     }
 }
