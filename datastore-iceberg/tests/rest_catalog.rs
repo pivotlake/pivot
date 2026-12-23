@@ -9,7 +9,7 @@
 mod support;
 use support::ReadLog;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -578,6 +578,14 @@ impl Harness {
     /// a Docker volume that outlives the container, so only the first run on
     /// a machine downloads it.
     fn spark_sql(&self, sql: &str) {
+        self.query_spark(sql);
+    }
+
+    /// Run `sql` with Spark as [`spark_sql`](Self::spark_sql) does, and
+    /// hand back the rows its queries print, one line each, a row's
+    /// columns separated by tabs. Ivy prints where its settings come from
+    /// beside them, in a line that begins with `::`.
+    fn query_spark(&self, sql: &str) -> Vec<String> {
         let host_port = |uri: &str| {
             url::Url::parse(uri)
                 .unwrap()
@@ -656,6 +664,10 @@ impl Harness {
             "spark-sql failed:\n{}",
             String::from_utf8_lossy(&run.stderr_to_vec().unwrap())
         );
+        let printed = String::from_utf8(run.stdout_to_vec().unwrap()).unwrap();
+        let rows = printed.lines();
+        let rows = rows.filter(|line| !line.is_empty() && !line.starts_with("::"));
+        rows.map(str::to_string).collect()
     }
 
     /// Replace `table`'s current schema through the REST protocol, as an
@@ -1594,6 +1606,143 @@ fn a_filtered_scan_applies_the_position_delete_file_bounded_to_each_file_it_read
     assert_eq!(named_data_files.len(), 2);
     assert_eq!(int64_column(&low, 0), [1, 3].map(Some));
     assert_eq!(int64_column(&high, 0), [4, 6].map(Some));
+}
+
+/// A customer and an id of each row of an `orders` table, in the order of
+/// the ids.
+type CustomerIds = Vec<(Option<String>, Option<i64>)>;
+
+/// The table `orders` of the format version `format_version`, partitioned by
+/// customer in a namespace `name` of its own, as Spark leaves it: it deletes
+/// a row, partitions the table by the tens of `id` as well, inserts again,
+/// and deletes a row of a file written under each of the two specs, one of
+/// them from the file it deleted from before. With the namespace, the rows
+/// Spark reads of the table afterwards.
+fn delete_with_spark_under_two_partition_specs(
+    harness: &Harness,
+    name: &str,
+    format_version: &str,
+) -> (NamespaceIdent, CustomerIds) {
+    let by_customer = UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(2, "customer", Transform::Identity)
+        .unwrap()
+        .build();
+    let format_version = ("format-version".to_string(), format_version.to_string());
+    let creation = TableCreation::builder()
+        .name("orders".to_string())
+        .schema(orders_schema())
+        .partition_spec(by_customer)
+        .properties(HashMap::from([format_version]))
+        .build();
+    let namespace = harness.namespace_for(name, creation);
+    let printed = harness.query_spark(&format!(
+        "ALTER TABLE {name}.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         INSERT INTO {name}.orders VALUES
+             (1, 'ann', 1.0D), (2, 'ann', 2.0D), (3, 'bob', 3.0D), (4, 'bob', 4.0D), (5, 'cy', 5.0D);
+         DELETE FROM {name}.orders WHERE id = 2;
+         ALTER TABLE {name}.orders ADD PARTITION FIELD truncate(10, id);
+         INSERT INTO {name}.orders VALUES
+             (11, 'ann', 1.0D), (12, 'bob', 2.0D), (13, 'bob', 3.0D), (14, 'cy', 4.0D);
+         DELETE FROM {name}.orders WHERE id IN (1, 4, 12);
+         SELECT customer, id FROM {name}.orders ORDER BY id;"
+    ));
+    let rows = printed.iter().map(|row| {
+        let (customer, id) = row.split_once('\t').expect("a customer and an id");
+        (Some(customer.to_string()), Some(id.parse().unwrap()))
+    });
+    (namespace, rows.collect())
+}
+
+/// The partition specs the delete manifests that hold a live file of
+/// `orders` in `namespace` were written under, and the formats of those
+/// files.
+fn list_delete_specs_and_formats(
+    harness: &Harness,
+    namespace: &NamespaceIdent,
+) -> (BTreeSet<i32>, BTreeSet<String>) {
+    let manifest_list = harness.manifest_list(namespace, "orders");
+    let delete_manifests = manifest_list.entries().iter().filter(|manifest| {
+        manifest.content == ManifestContentType::Deletes
+            && (manifest.has_added_files() || manifest.has_existing_files())
+    });
+    let spec_ids = delete_manifests.map(|manifest| manifest.partition_spec_id);
+    let delete_files = harness.list_delete_files(namespace, "orders");
+    let formats = delete_files
+        .iter()
+        .map(|file| file.file_format().to_string());
+    (spec_ids.collect(), formats.collect())
+}
+
+/// What Pivot reads of the `orders` table of the namespace `name`: its rows,
+/// the ids of the customer `bob`, whose files are in a partition of each of
+/// the table's specs, and the count of its rows.
+fn read_orders_by_partition(harness: &Harness, name: &str) -> (CustomerIds, Vec<Option<i64>>, i64) {
+    let (catalog, mut planner) = harness.pivot();
+    let mut query = |sql: String| harness.query(&catalog, &mut planner, &sql);
+    let scanned = query(format!(
+        "SELECT customer, id FROM {name}.orders ORDER BY id"
+    ));
+    let of_bob = query(format!(
+        "SELECT id FROM {name}.orders WHERE customer = 'bob' ORDER BY id"
+    ));
+    let counted = query(format!("SELECT COUNT(*) FROM {name}.orders"));
+    let customers = string_column(&scanned, 0).into_iter();
+    (
+        customers.zip(int64_column(&scanned, 1)).collect(),
+        int64_column(&of_bob, 0),
+        int64_column(&counted, 0)[0].unwrap(),
+    )
+}
+
+/// The ids among `rows` of the customer `bob`.
+fn list_ids_of_bob(rows: &CustomerIds) -> Vec<Option<i64>> {
+    let of_bob = rows
+        .iter()
+        .filter(|(customer, _)| customer.as_deref() == Some("bob"));
+    of_bob.map(|(_, id)| *id).collect()
+}
+
+/// Spark files a position-delete file under the partition of the data file
+/// it deletes from, in a delete manifest of that file's spec, also once the
+/// table is written under another spec. A scan applies to each data file
+/// the delete files of its own partition: it reads the rows Spark reads.
+#[test]
+fn position_deletes_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "pd_specs", "2");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "pd_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["parquet".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
+}
+
+/// Spark files a deletion vector under the partition of its data file, in a
+/// delete manifest of that file's spec, also when it writes the vector once
+/// the table is written under another spec. A scan applies to each data
+/// file the vector of its own partition: it reads the rows Spark reads.
+#[test]
+fn deletion_vectors_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "dv_specs", "3");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "dv_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["puffin".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
 }
 
 #[test]

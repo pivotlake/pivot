@@ -5,6 +5,10 @@
 //! the scan of that file, not when the scan is selected. A data file with a
 //! deletion vector loses the rows the vector names and no other. The tests
 //! show what is read with a delete file the store does not hold.
+//!
+//! In a partitioned table a scan takes the delete files of the partitions
+//! it reads a data file of, through the parts the cache holds of the delete
+//! manifests: which manifests a scan reads, and which it refuses.
 
 mod support;
 
@@ -17,18 +21,19 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use dispatch::Projection;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestWriterBuilder,
-    Struct,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestFile,
+    ManifestWriterBuilder, Struct, Transform,
 };
 use iceberg_tables::Table;
+use iceberg_tables::test_support::Faults;
 use object_storage::ObjectPath;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet_engine::{ScanSelection, table_input};
 use planner::expression::Expression;
 use roaring::RoaringTreemap;
 use support::{
-    Fixture, append, choose_next_snapshot_id, commit_manifests, create_table, entry, selected,
-    test_pool, v_equals,
+    Fixture, append, choose_next_snapshot_id, commit_manifests, create_partitioned_table,
+    create_table, entry, load_over_faulty_store, repartition, selected, test_pool, v_equals,
 };
 
 /// The field ids the spec reserves for a position-delete file's columns.
@@ -180,6 +185,17 @@ fn write_deletion_vector_of(
     data_file_uri: &str,
     positions: &[u64],
 ) -> DataFile {
+    let entry = write_deletion_vector_entry(fixture, name, data_file_uri, positions);
+    entry.build().unwrap()
+}
+
+/// [`write_deletion_vector_of`], handing back the entry still to be built.
+fn write_deletion_vector_entry(
+    fixture: &Fixture,
+    name: &str,
+    data_file_uri: &str,
+    positions: &[u64],
+) -> DataFileBuilder {
     let positions: RoaringTreemap = positions.iter().copied().collect();
     let mut vector = vec![0xD1, 0xD3, 0x39, 0x64];
     positions.serialize_into(&mut vector).unwrap();
@@ -189,7 +205,8 @@ fn write_deletion_vector_of(
     let location = &fixture.location;
     let key = location.resolve_table_path(&ObjectPath::new(name));
     location.store().put(&key, &blob).unwrap();
-    DataFileBuilder::default()
+    let mut builder = DataFileBuilder::default();
+    builder
         .content(DataContentType::PositionDeletes)
         .file_path(build_uri(fixture, name))
         .file_format(DataFileFormat::Puffin)
@@ -197,9 +214,8 @@ fn write_deletion_vector_of(
         .record_count(positions.len())
         .referenced_data_file(Some(data_file_uri.to_string()))
         .content_offset(Some(0))
-        .content_size_in_bytes(Some(blob.len() as i64))
-        .build()
-        .unwrap()
+        .content_size_in_bytes(Some(blob.len() as i64));
+    builder
 }
 
 /// Record on the entry `builder` that every row of its file names a data
@@ -238,23 +254,44 @@ async fn commit_delete_file(fixture: &Fixture, table: &Table, delete_file: DataF
     commit_delete_files(fixture, table, vec![delete_file]).await
 }
 
-/// Commit, on top of `table`, a snapshot that adds `delete_files`.
+/// Commit, on top of `table`, a snapshot that adds `delete_files` in one
+/// delete manifest written under the table's partition spec.
 async fn commit_delete_files(
     fixture: &Fixture,
     table: &Table,
     delete_files: Vec<DataFile>,
 ) -> Arc<Table> {
+    let spec_id = table.metadata().default_partition_spec_id();
+    let name = "position-deletes-m0.avro";
+    let delete_manifest = write_delete_manifest(fixture, table, name, spec_id, delete_files).await;
+    commit_delete_manifests(fixture, table, vec![delete_manifest]).await
+}
+
+/// Write the delete manifest `name` of `delete_files`, under the partition
+/// spec `spec_id` of `table`, as the snapshot committed next on top of
+/// `table` adds them.
+async fn write_delete_manifest(
+    fixture: &Fixture,
+    table: &Table,
+    name: &str,
+    spec_id: i32,
+    delete_files: Vec<DataFile>,
+) -> ManifestFile {
     let metadata = table.metadata();
     let location = &fixture.location;
     let file_io = location.build_file_io();
     let output = file_io
-        .new_output(location.build_metadata_uri("position-deletes-m0.avro"))
+        .new_output(location.build_metadata_uri(name))
         .unwrap();
     let mut writer = ManifestWriterBuilder::new(
         output,
         Some(choose_next_snapshot_id(table)),
         metadata.current_schema().clone(),
-        metadata.default_partition_spec().as_ref().clone(),
+        metadata
+            .partition_spec_by_id(spec_id)
+            .unwrap()
+            .as_ref()
+            .clone(),
     )
     .build_v3_deletes();
     for delete_file in delete_files {
@@ -262,9 +299,71 @@ async fn commit_delete_files(
             .add_file(delete_file, metadata.last_sequence_number() + 1)
             .unwrap();
     }
-    let delete_manifest = writer.write_manifest_file().await.unwrap();
+    writer.write_manifest_file().await.unwrap()
+}
+
+/// Commit, on top of `table`, a snapshot that lists the table's data
+/// manifests and `delete_manifests`.
+async fn commit_delete_manifests(
+    fixture: &Fixture,
+    table: &Table,
+    delete_manifests: Vec<ManifestFile>,
+) -> Arc<Table> {
     let carried = table.manifest_list().data_manifests().cloned();
-    commit_manifests(fixture, table, carried.chain([delete_manifest]).collect()).await
+    commit_manifests(fixture, table, carried.chain(delete_manifests).collect()).await
+}
+
+/// A table partitioned by `v` of the data files `one.parquet`, ten rows of
+/// the partition `v = 1`, and `two.parquet`, ten rows of `v = 2`.
+async fn create_table_of_two_partitions() -> (Fixture, Arc<Table>) {
+    let (fixture, created) = create_partitioned_table().await;
+    let entries = vec![fixture.write_file("one", 1), fixture.write_file("two", 2)];
+    let table = append(&created, entries).await;
+    (fixture, table)
+}
+
+/// The delete file of the entry `builder`, filed under the partition
+/// `v = value`.
+fn file_under_partition(builder: &mut DataFileBuilder, value: i64) -> DataFile {
+    let tuple = Struct::from_iter([Some(Literal::long(value))]);
+    builder.partition(tuple).build().unwrap()
+}
+
+/// Write the Puffin file `name`, the deletion vector of the rows at
+/// `positions` of the data file `data_file`, and hand back its manifest
+/// entry, filed under the partition `v = value`.
+fn write_partition_deletion_vector(
+    fixture: &Fixture,
+    name: &str,
+    (data_file, value): (&str, i64),
+    positions: &[u64],
+) -> DataFile {
+    let data_file_uri = build_uri(fixture, data_file);
+    let mut entry = write_deletion_vector_entry(fixture, name, &data_file_uri, positions);
+    file_under_partition(&mut entry, value)
+}
+
+/// The manifest entry of the equality-delete file `name`, which the store
+/// does not hold.
+fn build_equality_deletes(fixture: &Fixture, name: &str) -> DataFileBuilder {
+    let mut builder = build_absent_position_deletes(fixture, name);
+    builder
+        .content(DataContentType::EqualityDeletes)
+        .equality_ids(Some(vec![1]));
+    builder
+}
+
+/// A table of two partitions with one delete manifest that holds a
+/// deletion vector for each data file: of the row 1 of `one.parquet` and
+/// of the rows 2 and 4 of `two.parquet`.
+async fn create_table_of_two_partitions_with_deletion_vectors() -> (Fixture, Arc<Table>) {
+    let (fixture, table) = create_table_of_two_partitions().await;
+    let delete_files = vec![
+        write_partition_deletion_vector(&fixture, "one.puffin", ("one.parquet", 1), &[1]),
+        write_partition_deletion_vector(&fixture, "two.puffin", ("two.parquet", 2), &[2, 4]),
+    ];
+    let table = commit_delete_files(&fixture, &table, delete_files).await;
+    (fixture, table)
 }
 
 /// The rows a scan of `selection`, the files `names` in order, leaves out
@@ -588,4 +687,166 @@ async fn a_data_file_with_a_deletion_vector_loses_the_rows_the_vector_names_and_
             ("b.parquet".to_string(), vec![])
         ]
     );
+}
+
+#[tokio::test]
+async fn a_scan_repeated_over_a_table_with_deletes_reads_no_manifest() {
+    let (fixture, _written) = create_table_of_two_partitions_with_deletion_vectors().await;
+    let faults = Arc::new(Faults::default());
+    let opened = load_over_faulty_store(&fixture, &faults);
+    let first = list_deleted_rows(&opened, &[]);
+    faults.take_requests();
+
+    let repeated = list_deleted_rows(&opened, &[]);
+    let requests = faults.take_requests();
+
+    assert_eq!(requests.manifests_sourced, 0);
+    assert_eq!(repeated, first);
+    assert_eq!(
+        first,
+        [
+            ("one.parquet".to_string(), vec![1]),
+            ("two.parquet".to_string(), vec![2, 4])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_scan_of_one_partition_leaves_the_deletes_of_the_others_for_the_scans_of_theirs() {
+    let (fixture, _written) = create_table_of_two_partitions_with_deletion_vectors().await;
+    let faults = Arc::new(Faults::default());
+    let opened = load_over_faulty_store(&fixture, &faults);
+    fixture.cache_slot.cache.remove_all_tables();
+
+    let of_one_partition = list_deleted_rows(&opened, &v_equals(1));
+    faults.take_requests();
+    let of_the_other = list_deleted_rows(&opened, &v_equals(2));
+    let requests = faults.take_requests();
+
+    assert_eq!(of_one_partition, [("one.parquet".to_string(), vec![1])]);
+    assert_eq!(of_the_other, [("two.parquet".to_string(), vec![2, 4])]);
+    assert_eq!(requests.manifests_sourced, 0);
+}
+
+#[tokio::test]
+async fn a_scan_reads_the_delete_manifests_again_once_the_cache_lets_go_of_their_parts() {
+    let (fixture, _written) = create_table_of_two_partitions_with_deletion_vectors().await;
+    let faults = Arc::new(Faults::default());
+    let opened = load_over_faulty_store(&fixture, &faults);
+    let cached = opened.select_scan(&[]).unwrap();
+    let deleted_through_the_cache = scan_deleted_rows(selected(&opened, &[]), &cached).unwrap();
+    fixture.cache_slot.cache.remove_all_tables();
+    faults.take_requests();
+
+    let read_again = opened.select_scan(&[]).unwrap();
+    let requests = faults.take_requests();
+
+    let deleted = scan_deleted_rows(selected(&opened, &[]), &read_again).unwrap();
+    assert_eq!(deleted, deleted_through_the_cache);
+    assert_eq!(deleted[1], ("two.parquet".to_string(), vec![2, 4]));
+    // The data manifest and the delete manifest.
+    assert_eq!(requests.manifests_sourced, 2);
+}
+
+#[tokio::test]
+async fn a_count_of_live_rows_repeated_reads_no_manifest() {
+    let (fixture, table) = create_table_of_two_partitions().await;
+    let mut of_two = build_absent_position_deletes(&fixture, "two-deletes.parquet");
+    of_two.referenced_data_file(Some(build_uri(&fixture, "two.parquet")));
+    let delete_files = vec![
+        write_partition_deletion_vector(&fixture, "one.puffin", ("one.parquet", 1), &[1, 5]),
+        file_under_partition(&mut of_two, 2),
+    ];
+    commit_delete_files(&fixture, &table, delete_files).await;
+    let faults = Arc::new(Faults::default());
+    let opened = load_over_faulty_store(&fixture, &faults);
+    let first = opened.count_live_rows();
+    faults.take_requests();
+
+    let repeated = opened.count_live_rows();
+    let requests = faults.take_requests();
+
+    assert_eq!((first, repeated), (Some(17), Some(17)));
+    assert_eq!(requests.manifests_sourced, 0);
+}
+
+#[tokio::test]
+async fn a_position_delete_file_that_may_name_several_data_files_is_read_for_its_partition_alone() {
+    let (fixture, table) = create_table_of_two_partitions().await;
+    let mut of_several_files = build_absent_position_deletes(&fixture, "of-several-files.parquet");
+    of_several_files.partition(Struct::from_iter([Some(Literal::long(2))]));
+    let of_several_files = bound_file_paths(
+        &fixture,
+        &mut of_several_files,
+        "one.parquet",
+        "two.parquet",
+    );
+    let table = commit_delete_file(&fixture, &table, of_several_files).await;
+
+    let of_another_partition = table.select_scan(&v_equals(1));
+    let of_its_partition = table.select_scan(&v_equals(2));
+
+    assert!(of_another_partition.is_ok());
+    assert!(of_its_partition.is_err());
+}
+
+#[tokio::test]
+async fn two_deletion_vectors_of_one_data_file_are_refused_by_the_scans_that_read_the_file() {
+    let (fixture, table) = create_table_of_two_partitions().await;
+    let spec_id = table.metadata().default_partition_spec_id();
+    let mut delete_manifests = Vec::new();
+    for name in ["first", "second"] {
+        let puffin = format!("{name}.puffin");
+        let vector = write_partition_deletion_vector(&fixture, &puffin, ("one.parquet", 1), &[1]);
+        let manifest = format!("{name}-deletes.avro");
+        let written = write_delete_manifest(&fixture, &table, &manifest, spec_id, vec![vector]);
+        delete_manifests.push(written.await);
+    }
+    let table = commit_delete_manifests(&fixture, &table, delete_manifests).await;
+
+    let of_the_file = table.select_scan(&v_equals(1));
+    let of_another_partition = table.select_scan(&v_equals(2));
+    let counted = table.count_live_rows();
+
+    let error = of_the_file.err().unwrap().to_string();
+    assert!(error.contains("two live deletion vectors"), "{error}");
+    assert!(of_another_partition.is_ok());
+    assert_eq!(counted, None);
+}
+
+#[tokio::test]
+async fn an_equality_delete_is_refused_by_the_scans_of_its_partition() {
+    let (fixture, table) = create_table_of_two_partitions().await;
+    let mut equality_deletes = build_equality_deletes(&fixture, "equality.parquet");
+    let equality_deletes = file_under_partition(&mut equality_deletes, 2);
+    let table = commit_delete_file(&fixture, &table, equality_deletes).await;
+
+    let of_its_partition = table.select_scan(&v_equals(2));
+    let of_another_partition = table.select_scan(&v_equals(1));
+
+    let error = of_its_partition.err().unwrap().to_string();
+    assert!(error.contains("equality.parquet"), "{error}");
+    assert!(of_another_partition.is_ok());
+}
+
+#[tokio::test]
+async fn an_equality_delete_written_before_the_table_was_partitioned_is_refused_by_every_scan() {
+    let (fixture, created) = create_table(&[]).await;
+    let unpartitioned = append(
+        &created,
+        vec![fixture.write_data_file(entry("a", 10, 1, 1), 1)],
+    );
+    let unpartitioned = unpartitioned.await;
+    let equality_deletes = build_equality_deletes(&fixture, "equality.parquet");
+    let equality_deletes = equality_deletes.clone().build().unwrap();
+    commit_delete_file(&fixture, &unpartitioned, equality_deletes).await;
+    let partitioned = repartition(&fixture, &[("v", "v", Transform::Identity)]);
+    let table = append(&partitioned, vec![fixture.write_file("two", 2)]).await;
+
+    let of_a_later_partition = table.select_scan(&v_equals(2));
+    let of_no_file = table.select_scan(&v_equals(99));
+
+    let error = of_a_later_partition.err().unwrap().to_string();
+    assert!(error.contains("equality.parquet"), "{error}");
+    assert!(of_no_file.is_ok());
 }
