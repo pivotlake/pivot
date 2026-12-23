@@ -740,7 +740,7 @@ impl BoundTable for BoundRelation {
     }
 
     /// Exact, and answered without scanning: the rows are already here.
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self, _dispatcher: &DataFlowDispatcher) -> Option<i64> {
         i64::try_from(self.held_row_count()).ok()
     }
 
@@ -804,7 +804,7 @@ impl BoundTable for ScannedRelation {
         Box::new(self.clone())
     }
 
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self, _dispatcher: &DataFlowDispatcher) -> Option<i64> {
         None
     }
 

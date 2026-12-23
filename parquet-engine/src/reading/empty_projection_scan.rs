@@ -47,6 +47,7 @@ use dispatch::{
 };
 
 use crate::RowGroupFilter;
+use crate::reading::deleted_positions::CachedDeletes;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
 use crate::types::deletes::FileDeletes;
@@ -127,6 +128,75 @@ fn find_unread_deletes(row_group: &RowGroupMetadata) -> Option<&Arc<FileDeletes>
         .deletes
         .as_ref()
         .filter(|deletes| !deletes.is_read())
+}
+
+impl ParquetTable {
+    /// How many rows a scan of the whole table returns, counted with nothing
+    /// read: each row group's rows less its deleted ones. Where some of a
+    /// file's deleted positions are still to be read, its deleted rows are
+    /// as many as the table's metadata counts, or, when it does not count
+    /// them, as many as the caches of the pool hold of the file (see
+    /// [`CachedDeletes::find`]), a position named more than once counted
+    /// once. The caches are asked once for the file, whose row groups a
+    /// table holds one after another, and pin nothing past the count. They
+    /// are the caches of the pool whose worker this is asked on.
+    ///
+    /// `None` when the caches do not hold the deleted rows of such a file
+    /// whole: only a scan, which reads them, counts the rows they leave.
+    pub fn count_live_rows_from_caches(&self) -> Option<i64> {
+        let are_of_one_file_awaiting_deletes =
+            |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
+                let deletes = find_unread_deletes(row_group);
+                let deletes_of_next = find_unread_deletes(next);
+                deletes
+                    .zip(deletes_of_next)
+                    .is_some_and(|(deletes, of_next)| Arc::ptr_eq(deletes, of_next))
+            };
+        self.row_groups
+            .chunk_by(are_of_one_file_awaiting_deletes)
+            .map(count_live_rows_with_caches)
+            .sum()
+    }
+}
+
+/// The live rows of `row_groups`: one row group with no deleted position
+/// left to read, or the row groups a table holds of one file with some (see
+/// [`ParquetTable::count_live_rows_from_caches`]).
+fn count_live_rows_with_caches(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i64> {
+    let first = &row_groups[0];
+    let Some(deletes) = find_unread_deletes(first) else {
+        return Some(first.num_rows - first.count_deleted_rows() as i64);
+    };
+    let stored_rows: u64 = row_groups
+        .iter()
+        .map(|row_group| row_group.num_rows as u64)
+        .sum();
+    // The metadata's count is of the whole file: it says nothing of how
+    // many of the rows of some of its row groups are deleted.
+    let is_whole = stored_rows == deletes.stored_row_count;
+    let counted_rows = deletes
+        .deleted_row_count()
+        .filter(|deleted_rows| is_whole && *deleted_rows <= stored_rows);
+    let deleted_rows = match counted_rows {
+        Some(deleted_rows) => deleted_rows,
+        None => {
+            let deleted = CachedDeletes::locate(&first.open_file, deletes)?.find(deletes)?;
+            // Row groups that follow one another in the file are counted as
+            // one stretch of its positions.
+            let do_touch = |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
+                row_group.file_positions().end == next.file_positions().start
+            };
+            row_groups
+                .chunk_by(do_touch)
+                .map(|touching| {
+                    let start = touching[0].file_positions().start;
+                    let end = touching[touching.len() - 1].file_positions().end;
+                    deleted.count_deleted_in(start..end)
+                })
+                .sum()
+        }
+    };
+    Some((stored_rows - deleted_rows) as i64)
 }
 
 /// How many rows a scan of `table` with no data column emits of each row

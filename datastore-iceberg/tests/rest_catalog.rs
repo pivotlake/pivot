@@ -1628,6 +1628,38 @@ fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
     assert_eq!(int64_column(&counted, 0), [Some(2)]);
 }
 
+/// A table with a position-delete file is counted by a scan, which reads
+/// the file, and with no scan once one kept the rows the file deletes. The
+/// position Spark's rewrite names twice is counted once either way.
+#[test]
+fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_kept_the_deleted_rows() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("counted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE counted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.counted_twice.orders;
+         DELETE FROM counted_twice.orders WHERE id = 2;
+         DELETE FROM second.counted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'counted_twice.orders', options => map('rewrite-all', 'true'));",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+    let count = "SELECT COUNT(*) FROM counted_twice.orders";
+
+    let uncounted = bind_orders(&catalog, "counted_twice").row_count(harness.dispatcher());
+    let scanned = harness.query(&catalog, &mut planner, count);
+    let counted = bind_orders(&catalog, "counted_twice").row_count(harness.dispatcher());
+    let repeated = harness.query(&catalog, &mut planner, count);
+
+    assert_eq!(uncounted, None);
+    assert_eq!(int64_column(&scanned, 0), [Some(2)]);
+    assert_eq!(counted, Some(2));
+    assert_eq!(int64_column(&repeated, 0), [Some(2)]);
+}
+
 /// Spark writes one position-delete file per data file it deletes from, and
 /// bounds the file's path column by that data file alone. A scan whose
 /// filter rules a data file out applies the delete file of each file it
