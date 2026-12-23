@@ -905,6 +905,43 @@ fn count_star_join_keeps_all_columns(mut testing_planner: TestingPlanner) {
     ");
 }
 
+/// Each side of the join reads one path of `d`, so neither scan decodes the
+/// whole document or carries it through the join.
+#[rstest]
+fn a_join_of_subqueries_extracts_variant_paths_in_the_scans(mut testing_planner: TestingPlanner) {
+    use arrow_array::{ArrayRef, Int64Array, StringArray};
+    use parquet_variant_compute::json_to_variant;
+    use planner::types::Type;
+    use std::sync::Arc;
+
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"age":30}"#]));
+    let docs = json_to_variant(&json).unwrap().into_inner();
+    testing_planner.add_table(
+        "docs",
+        &[
+            ("id", Type::Int64, Arc::new(Int64Array::from(vec![1]))),
+            ("d", Type::Variant, Arc::new(docs)),
+        ],
+    );
+
+    let plan = testing_planner
+        .plan(
+            "SELECT l.age, r.age FROM (SELECT id, d.age FROM docs) l \
+             JOIN (SELECT id, d.age FROM docs) r ON l.id = r.id",
+        )
+        .unwrap();
+
+    assert_snapshot!(plan.to_string(), @"
+    Projection(cast(#0:Variant as Utf8), cast(#1:Variant as Utf8))
+      Projection(age:Variant, age:Variant)
+        Projection(d:Variant, #0:Variant)
+          Projection(d:Variant, #0:Variant)
+            Join(probe_keys: [0], build_keys: [0], probe_output: [1], build_output: [1], publishes key bounds: [0])
+              Input([id:Int64, (#1:Variant->'age')], dynamic: [DynamicFilter(#0 >= ?), DynamicFilter(#0 <= ?)], key bitsets: [#0 in build keys])
+              Input([id:Int64, (#1:Variant->'age')])
+    ");
+}
+
 #[rstest]
 fn join_output_folds_projection_maps(mut testing_planner: TestingPlanner) {
     add_join_tables(&testing_planner);
