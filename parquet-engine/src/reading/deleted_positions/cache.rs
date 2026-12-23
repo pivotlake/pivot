@@ -316,13 +316,11 @@ mod tests {
             panic!("the rows are kept for the objects they were gathered from");
         };
 
+        let gathered_count = encoding.to_bitmap().count_deleted_in(0..row_count);
         assert!(encoding.count_bytes() > BUFFER_SIZE);
         for deleted in [kept, found] {
             let middle = row_count / 2;
-            assert_eq!(
-                deleted.count_deleted_in(0..row_count),
-                encoding.count_positions()
-            );
+            assert_eq!(deleted.count_deleted_in(0..row_count), gathered_count);
             assert_eq!(
                 deleted.list_deleted_in(middle - 4..middle + 4),
                 [middle - 4, middle - 1, middle, middle + 3]

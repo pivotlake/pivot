@@ -1563,6 +1563,71 @@ fn rows_appended_after_a_position_delete_are_read() {
     assert_eq!(int64_column(&counted, 0), [Some(4)]);
 }
 
+/// Spark SQL that registers the harness's catalog once more, as `name`: a
+/// client of its own, which plans from a table as it last loaded it.
+fn register_catalog_again(name: &str) -> String {
+    let settings = [
+        "type",
+        "uri",
+        "io-impl",
+        "s3.endpoint",
+        "s3.path-style-access",
+        "s3.access-key-id",
+        "s3.secret-access-key",
+        "client.region",
+    ];
+    let copied: String = settings
+        .iter()
+        .map(|setting| {
+            let copied = format!("${{system:spark.sql.catalog.c.{setting}}}");
+            format!("SET `spark.sql.catalog.{name}.{setting}`=`{copied}`;")
+        })
+        .collect();
+    format!("SET spark.sql.catalog.{name}=org.apache.iceberg.spark.SparkCatalog;{copied}")
+}
+
+/// Two Spark clients delete the same row of a format version 2 table, the
+/// second planning from the table as it was before the first committed, so
+/// each writes a position-delete file holding the row's position. Spark then
+/// rewrites the two as one file, whose entry counts a row more than the file
+/// deletes, and reads the table without the one row. So does the datastore,
+/// which counts the rows it reads.
+#[test]
+fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("deleted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE deleted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.deleted_twice.orders;
+         DELETE FROM deleted_twice.orders WHERE id = 2;
+         DELETE FROM second.deleted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'deleted_twice.orders', options => map('rewrite-all', 'true'));
+         SELECT assert_true(count(*) = 2) FROM second.deleted_twice.orders;",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM deleted_twice.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM deleted_twice.orders",
+    );
+
+    let counted_positions: Vec<u64> = delete_files.iter().map(DataFile::record_count).collect();
+    assert_eq!(counted_positions, [2]);
+    assert_eq!(int64_column(&scanned, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
 /// Spark writes one position-delete file per data file it deletes from, and
 /// bounds the file's path column by that data file alone. A scan whose
 /// filter rules a data file out applies the delete file of each file it
