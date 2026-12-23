@@ -240,6 +240,74 @@ fn filters_on_a_cast_path_from_parquet(mut testing_planner: TestingPlanner) {
     assert_eq!(got, vec![30]);
 }
 
+/// Ten documents, one of them of the kind `wanted`, whose `age` is `age`.
+fn docs_with_one_wanted(age: i64) -> Vec<String> {
+    (0..10)
+        .map(|row| {
+            let kind = if row == 4 { "wanted" } else { "other" };
+            format!(r#"{{"kind":"{kind}","age":{age}}}"#)
+        })
+        .collect()
+}
+
+/// The first condition passes few rows, so each file's batch is compacted
+/// before the second one reads `age`, whose layout differs between the files.
+#[rstest]
+fn filters_on_several_paths_across_mixed_shredding(mut testing_planner: TestingPlanner) {
+    let (first, second) = (docs_with_one_wanted(30), docs_with_one_wanted(40));
+    let shredded = docs_batch(first.iter().map(String::as_str).collect(), true);
+    let unshredded = docs_batch(second.iter().map(String::as_str).collect(), false);
+    docs_table_files(&mut testing_planner, &[shredded, unshredded]);
+
+    let rows = run(
+        &mut testing_planner,
+        "SELECT CAST(d.age AS BIGINT) AS a FROM docs \
+         WHERE CAST(d.kind AS VARCHAR) = 'wanted' AND CAST(d.age AS BIGINT) > 0 \
+         AND CAST(d.age AS VARCHAR) <> 'none' AND CAST(d.age AS DOUBLE) < 100",
+    );
+
+    let mut got: Vec<Option<i64>> = rows.iter().map(|r| r["a"].as_i64()).collect();
+    got.sort();
+    assert_eq!(got, vec![Some(30), Some(40)]);
+}
+
+/// Every operator that takes a variant column answers the same whether or not
+/// the files shred it alike.
+#[rstest]
+#[case::order_by("SELECT d.age AS a FROM docs ORDER BY CAST(d.age AS BIGINT)")]
+#[case::top_n("SELECT d.age AS a FROM docs ORDER BY CAST(d.age AS BIGINT) DESC LIMIT 3")]
+#[case::limit("SELECT count(a) AS a FROM (SELECT d.age AS a FROM docs LIMIT 4)")]
+#[case::group_by(
+    "SELECT CAST(d.age AS VARCHAR) AS a, count(d.age) AS n FROM docs GROUP BY 1 ORDER BY 1"
+)]
+#[case::join(
+    "SELECT l.a AS a, r.a AS b FROM (SELECT d.age AS a FROM docs) l \
+     JOIN (SELECT d.age AS a FROM docs) r ON CAST(l.a AS BIGINT) = CAST(r.a AS BIGINT) \
+     ORDER BY CAST(l.a AS BIGINT)"
+)]
+#[case::union_all(
+    "SELECT a FROM (SELECT d.age AS a FROM docs UNION ALL SELECT d.age AS a FROM docs) \
+     ORDER BY CAST(a AS BIGINT)"
+)]
+fn operators_answer_alike_across_mixed_shredding(
+    mut testing_planner: TestingPlanner,
+    #[case] sql: &str,
+) {
+    let batches = |shred_first: bool| {
+        [
+            docs_batch(vec![r#"{"age":30}"#, r#"{"age":25}"#], shred_first),
+            docs_batch(vec![r#"{"age":40}"#, r#"{"age":10}"#], false),
+        ]
+    };
+    docs_table_files(&mut testing_planner, &batches(false));
+    let expected = run(&mut testing_planner, sql);
+
+    docs_table_files(&mut testing_planner, &batches(true));
+    let got = run(&mut testing_planner, sql);
+
+    assert_eq!(got, expected);
+}
+
 /// A typed cast across shredded and unshredded files: one file reads its
 /// typed leaf, the other decodes binary blobs, and the outputs unify.
 #[rstest]
