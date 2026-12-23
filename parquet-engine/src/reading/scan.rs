@@ -28,17 +28,17 @@ use crate::reading::fetching::{
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
-    ConvergingUnaryOperatorFactory, DataFlowDispatcher, OperatorFactory, OperatorSpec, Projection,
-    RECORD_BATCH_SIZE, RecordBatchOperatorSpec, RootUnaryOperatorFactory,
-    SharedWorkQueueChannelFactory, SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory,
-    return_to_worker_mpsc, shared_work_queue, shared_work_queue_waking_io_waiters, stealable,
-    stealable_fifo, to_single_worker_mpsc,
+    ConvergingUnaryOperatorFactory, DataFlowDispatcher, MarkedRowsSpec, OperatorFactory,
+    OperatorSpec, Projection, RECORD_BATCH_SIZE, RecordBatchOperatorSpec, RootUnaryOperatorFactory,
+    RowDelivery, SharedWorkQueueChannelFactory, SingleWorkerUnaryFactory, UnaryFactory,
+    UnaryOperatorFactory, return_to_worker_mpsc, shared_work_queue,
+    shared_work_queue_waking_io_waiters, stealable, stealable_fifo, to_single_worker_mpsc,
 };
 
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
-    DeletedRowDelivery, IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory,
-    RowGroupBuffer, RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
+    IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory, RowGroupBuffer,
+    RowGroupFetcherFactory, ScanEqualityPredicate, ScanOrder, WorkerAllocator,
 };
 
 /// Builds a scan from requests that specify the columns and rows to read
@@ -83,8 +83,8 @@ pub(crate) fn compaction_scan(
         buffers,
         false, // populate_page_cache
         prefer_request_order,
-        true, // add_row_group_metadata
-        DeletedRowDelivery::Dropped,
+        true,  // add_row_group_metadata
+        false, // marks_live_rows
         Arc::new(Vec::new()),
         None,
     )
@@ -97,7 +97,7 @@ fn read_parquet<OF>(
     populate_page_cache: bool,
     prefer_request_order: bool,
     add_row_group_metadata: bool,
-    deleted_rows: DeletedRowDelivery,
+    marks_live_rows: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec
@@ -123,7 +123,7 @@ where
                 .collect(),
             populate_page_cache,
             add_row_group_metadata,
-            deleted_rows,
+            marks_live_rows,
             eq_predicates,
             outstanding_row_groups,
         )
@@ -138,7 +138,7 @@ where
             stealable(topology).into_iter().collect(),
             populate_page_cache,
             add_row_group_metadata,
-            deleted_rows,
+            marks_live_rows,
             eq_predicates,
             outstanding_row_groups,
         )
@@ -152,7 +152,7 @@ fn decode_pages(
     page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
     populate_page_cache: bool,
     add_row_group_metadata: bool,
-    deleted_rows: DeletedRowDelivery,
+    marks_live_rows: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
 ) -> RecordBatchOperatorSpec {
@@ -176,7 +176,7 @@ fn decode_pages(
             .map(|_| DecoderFactory {
                 batch_size: RECORD_BATCH_SIZE,
                 add_row_group_metadata,
-                deleted_rows,
+                marks_live_rows,
                 allocator: Arc::new(WorkerAllocator::new()),
             })
             .collect(),
@@ -241,7 +241,6 @@ pub fn table_input(
         None,
         None,
         Arc::new(Vec::new()),
-        DeletedRowDelivery::Dropped,
     )
 }
 
@@ -262,17 +261,16 @@ pub fn table_input_with_filter(
         filter,
         None,
         Arc::new(Vec::new()),
-        DeletedRowDelivery::Dropped,
     )
 }
 
 /// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
 /// pushed-down equality predicates (the decoder pruning row groups by
 /// dictionary contents). Either can be inert (`None` / empty `Vec`).
-/// `deleted_rows` says what the scan does with the rows a table format
-/// deleted; a scan that emits no column has none to mark them in, and is
-/// asked to drop them.
-#[allow(clippy::too_many_arguments)]
+///
+/// No row the table format deleted is among the rows scanned: a scan that
+/// decodes a table with deletes ends in the filter that drops them (see
+/// [`table_input_marking_live_rows`]).
 pub fn table_input_with_filter_and_eq_predicates(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -281,7 +279,6 @@ pub fn table_input_with_filter_and_eq_predicates(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-    deleted_rows: DeletedRowDelivery,
 ) -> RecordBatchOperatorSpec {
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
@@ -295,11 +292,6 @@ pub fn table_input_with_filter_and_eq_predicates(
     // and hands each of the table's row groups on with nothing else read,
     // for its live rows to be emitted.
     if projection.indices().is_empty() {
-        assert_eq!(
-            deleted_rows,
-            DeletedRowDelivery::Dropped,
-            "a scan that emits no column marks no row"
-        );
         let rows_to_emit = count_rows_to_emit(table, &filter, add_row_group_metadata);
         if rows_to_emit.iter().all(Option::is_some) {
             return empty_projection_scan(
@@ -319,6 +311,81 @@ pub fn table_input_with_filter_and_eq_predicates(
             .collect();
         return RecordBatchOperatorSpec::from_spec(take_row_groups(dispatcher, fetched, emitters));
     }
+    if table.has_deletes() {
+        // A batch with row-group metadata is of one row group, so its live
+        // rows leave as one batch rather than gathered with another's.
+        let delivery = if add_row_group_metadata {
+            RowDelivery::Immediate
+        } else {
+            RowDelivery::Coalesced
+        };
+        return table_input_marking_live_rows(
+            dispatcher,
+            table,
+            projection,
+            add_row_group_metadata,
+            filter,
+            scan_order,
+            eq_predicates,
+        )
+        .keep_live_rows(delivery);
+    }
+    decode_table_columns(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        filter,
+        scan_order,
+        eq_predicates,
+        false, // marks_live_rows
+    )
+}
+
+/// [`table_input_with_filter_and_eq_predicates`] with the rows the table
+/// format deleted left in the batches, every one of which ends in the column
+/// marking its live rows, after its row-group metadata where that is asked
+/// for. Its caller adds the filter that drops them, to drop them with the
+/// rows that filter's own conditions drop. `projection` names a column: a
+/// scan that emits none has no batch to mark rows in.
+pub fn table_input_marking_live_rows(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+    filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+) -> MarkedRowsSpec {
+    assert!(
+        !projection.indices().is_empty(),
+        "a scan that emits no column marks no row"
+    );
+    MarkedRowsSpec::new(decode_table_columns(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        filter,
+        scan_order,
+        eq_predicates,
+        true, // marks_live_rows
+    ))
+}
+
+/// The scan of the columns `projection` names: the fetch of the table's row
+/// groups and the stages decoding them (see [`decode_pages`]).
+#[allow(clippy::too_many_arguments)]
+fn decode_table_columns(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+    filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    marks_live_rows: bool,
+) -> RecordBatchOperatorSpec {
     let (fetched, outstanding_row_groups) =
         fetch_row_groups(dispatcher, table, projection, filter, scan_order, &[]);
     let indexers = IndexerFactory::create_for_workers(dispatcher.worker_count());
@@ -327,7 +394,7 @@ pub fn table_input_with_filter_and_eq_predicates(
         stealable(dispatcher.topology()).into_iter().collect(),
         true, // populate_page_cache
         add_row_group_metadata,
-        deleted_rows,
+        marks_live_rows,
         eq_predicates,
         outstanding_row_groups,
     )
@@ -607,7 +674,7 @@ pub fn materialize(
         true,  // populate_page_cache
         false, // prefer_request_order
         false, // add_row_group_metadata
-        DeletedRowDelivery::Dropped,
+        false, // marks_live_rows
         Arc::new(Vec::new()),
         None,
     )

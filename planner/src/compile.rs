@@ -26,6 +26,7 @@ use crate::types::Type;
 use crate::{Plan, PlanNode};
 use arrow_array::{ArrayRef, Datum, RecordBatch, Scalar, UInt32Array};
 use dispatch::{BoundarySlot, DataFlowDispatcher, KeyBitsetSlot, RecordBatchOperatorSpec};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -309,52 +310,10 @@ impl PlanNode {
         slots: &mut RuntimeFilterSlots,
         plan_node_id: usize,
     ) -> Result<RecordBatchOperatorSpec, Error> {
-        self.compile_feeding(dispatcher, transaction, slots, plan_node_id, false)
-    }
-
-    /// Whether this node is a filter fed the rows a table format deleted,
-    /// marked, by the scan right below it: none of the filter's conditions
-    /// can fail, and the scan leaves those rows for it (see
-    /// `Input::marks_deleted_rows_for_filter`).
-    ///
-    /// The scan and the filter are compiled by this one answer: the scan to
-    /// end every batch in the column marking its live rows, the filter to
-    /// take that column off every batch. Under a condition that can fail the
-    /// deleted rows are dropped first: a condition failing on a value only a
-    /// deleted row holds would fail a query that reads no such row.
-    fn takes_marked_deleted_rows(&self) -> Result<bool, Error> {
-        let crate::Operator::Filter(filter) = &self.operator else {
-            return Ok(false);
-        };
-        let crate::Operator::Input(input) = &self.inputs[0].operator else {
-            return Ok(false);
-        };
-        Ok(filter.conditions.iter().all(Expression::never_fails)
-            && input.marks_deleted_rows_for_filter()?)
-    }
-
-    /// [`PlanNode::compile`], for a node whose parent is a filter that takes
-    /// the deleted rows this node's scan leaves marked when
-    /// `marks_deleted_rows` is set.
-    fn compile_feeding(
-        &self,
-        dispatcher: &DataFlowDispatcher,
-        transaction: &dyn CatalogTransaction,
-        slots: &mut RuntimeFilterSlots,
-        plan_node_id: usize,
-        marks_deleted_rows: bool,
-    ) -> Result<RecordBatchOperatorSpec, Error> {
         // What this node creates from a dispatcher (a source, a statement
-        // that runs as one operator) is created for this node. Only live
-        // stats read an operator's plan node, so a query without them
-        // compiles through the dispatcher it was given and makes no copy.
-        let plan_node_dispatcher;
-        let dispatcher = if dispatcher.live_stats_enabled() {
-            plan_node_dispatcher = dispatcher.clone().for_plan_node(Some(plan_node_id));
-            &plan_node_dispatcher
-        } else {
-            dispatcher
-        };
+        // that runs as one operator) is created for this node.
+        let dispatcher = scope_dispatcher_to_plan_node(dispatcher, plan_node_id);
+        let dispatcher = dispatcher.as_ref();
 
         // Peephole: an unfiltered global MIN/MAX or COUNT(*) over a bare scan is
         // fully determined by table metadata (e.g. parquet row-group
@@ -384,30 +343,30 @@ impl PlanNode {
             return explain.compile(dispatcher, plan_text);
         }
 
+        if let Some(filtered) =
+            self.compile_filter_over_marked_rows(dispatcher, slots, plan_node_id)?
+        {
+            return Ok(filtered);
+        }
+
         // An input's id follows the ids of this node and of every node under
         // the inputs before it. Once an input is compiled, what this node
         // adds on top of it is created for this node.
-        let takes_marked_deleted_rows = self.takes_marked_deleted_rows()?;
         let mut inputs = Vec::with_capacity(self.inputs.len());
         let mut input_plan_node_id = plan_node_id + 1;
         for input in &self.inputs {
-            let compiled_input = input.compile_feeding(
-                dispatcher,
-                transaction,
-                slots,
-                input_plan_node_id,
-                takes_marked_deleted_rows,
-            )?;
+            let compiled_input =
+                input.compile(dispatcher, transaction, slots, input_plan_node_id)?;
             inputs.push(compiled_input.for_plan_node(Some(plan_node_id)));
             input_plan_node_id += input.count_nodes();
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots, marks_deleted_rows),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots),
             crate::Operator::Values(o) => o.compile(dispatcher),
             crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),
-            crate::Operator::Filter(o) => o.compile(inputs.remove(0), takes_marked_deleted_rows),
+            crate::Operator::Filter(o) => o.compile(inputs.remove(0)),
             crate::Operator::Aggregate(o) => {
                 o.compile(inputs.remove(0), self.inputs[0].output_nullability())
             }
@@ -485,6 +444,53 @@ impl PlanNode {
                 o.compile(dispatcher, transaction)
             }
         }
+    }
+
+    /// This node compiled with the scan right below it, where this node is
+    /// a filter none of whose conditions can fail and the scan leaves the
+    /// rows a table format deleted, marked, for the filter above it (see
+    /// `Input::marks_deleted_rows_for_filter`): the filter drops them with
+    /// the rows its conditions drop. `None` for any other node.
+    ///
+    /// Under a condition that can fail the scan drops the deleted rows
+    /// itself (see `Input::compile`): a condition failing on a value only a
+    /// deleted row holds would fail a query that reads no such row.
+    fn compile_filter_over_marked_rows(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        slots: &mut RuntimeFilterSlots,
+        plan_node_id: usize,
+    ) -> Result<Option<RecordBatchOperatorSpec>, Error> {
+        let crate::Operator::Filter(filter) = &self.operator else {
+            return Ok(None);
+        };
+        let crate::Operator::Input(input) = &self.inputs[0].operator else {
+            return Ok(None);
+        };
+        if !filter.conditions.iter().all(Expression::never_fails)
+            || !input.marks_deleted_rows_for_filter()?
+        {
+            return Ok(None);
+        }
+        let input_dispatcher = scope_dispatcher_to_plan_node(dispatcher, plan_node_id + 1);
+        let marked_rows = input
+            .compile_into_filter(&input_dispatcher, slots)?
+            .for_plan_node(Some(plan_node_id));
+        filter.compile_over_marked_rows(marked_rows).map(Some)
+    }
+}
+
+/// `dispatcher`, creating what it creates for plan node `plan_node_id`. Only
+/// live stats read an operator's plan node, so a query without them compiles
+/// through the dispatcher it was given and makes no copy.
+fn scope_dispatcher_to_plan_node(
+    dispatcher: &DataFlowDispatcher,
+    plan_node_id: usize,
+) -> Cow<'_, DataFlowDispatcher> {
+    if dispatcher.live_stats_enabled() {
+        Cow::Owned(dispatcher.clone().for_plan_node(Some(plan_node_id)))
+    } else {
+        Cow::Borrowed(dispatcher)
     }
 }
 

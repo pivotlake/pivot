@@ -250,7 +250,7 @@ impl Filter {
                 .into_iter()
                 .map(Expression::from_handle)
                 .collect::<Result<Vec<_>, _>>()?,
-            // `annotate_filter_delivery` revisits this once the tree is built
+            // `annotate_row_delivery` revisits this once the tree is built
             // and the operator below this filter is known.
             delivery: RowDelivery::Coalesced,
         })
@@ -718,6 +718,8 @@ impl Input {
             duckdb_table_binding_index: Some(scan.table_index()?),
             join_filter_info,
             emit_row_group_metadata: false,
+            // `annotate_row_delivery` revisits this once the tree is built.
+            delivery: RowDelivery::Coalesced,
         })
     }
 }

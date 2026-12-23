@@ -29,9 +29,7 @@ mod decompressor;
 pub use decompressor::{DecompressorFactory, Error as DecompressorError};
 
 pub(crate) mod decoding;
-pub use decoding::{
-    ColumnDecoderError, DecoderFactory, DeletedRowDelivery, ScanEqualityPredicate, WorkerAllocator,
-};
+pub use decoding::{ColumnDecoderError, DecoderFactory, ScanEqualityPredicate, WorkerAllocator};
 
 mod range_cutter;
 pub use range_cutter::{DecodeRange, RangeCutterFactory};
@@ -48,5 +46,6 @@ mod empty_projection_scan;
 mod scan;
 pub(crate) use scan::compaction_scan;
 pub use scan::{
-    materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    materialize, table_input, table_input_marking_live_rows, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };

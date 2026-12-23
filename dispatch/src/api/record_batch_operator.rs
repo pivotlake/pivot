@@ -559,31 +559,6 @@ impl RecordBatchOperatorSpec {
         self.unary((0..worker_count).map(|_| FilterFactory(builder(), delivery)))
     }
 
-    /// [`filter_with_delivery`](Self::filter_with_delivery) over batches that
-    /// each end in the column [`with_live_rows`](crate::with_live_rows) adds,
-    /// as a scan leaves the rows its table's format deleted for the filter
-    /// to drop. The filter takes the column off before `builder`'s closure
-    /// sees a batch, and keeps of the rows the closure selects those the
-    /// column marks live.
-    pub fn filter_marked_rows_with_delivery<F, FB>(
-        self,
-        builder: FB,
-        delivery: crate::RowDelivery,
-    ) -> Self
-    where
-        F: FnMut(
-                &RecordBatch,
-                &mut crate::memory::SlabAllocator,
-                &mut crate::SelectionScratch,
-            ) -> crate::UnaryResult<crate::RowSelection>
-            + Send
-            + 'static,
-        FB: Fn() -> F,
-    {
-        let worker_count = self.worker_count();
-        self.unary((0..worker_count).map(|_| MarkedRowsFilterFactory(builder(), delivery)))
-    }
-
     /// Apply a per-batch 1→1 transform that can change the output type.
     ///
     /// One method, generic over the output type. The closure takes an owned
@@ -1592,5 +1567,64 @@ impl RecordBatchOperatorSpec {
         self,
     ) -> crate::data_flow::Result<(Vec<RecordBatch>, CpuAndIoCounters)> {
         self.execute_with_stats(copy_out).collect_with_stats()
+    }
+}
+
+/// A stream of batches that each end in the column
+/// [`with_live_rows`](crate::with_live_rows) adds, as a scan leaves the rows
+/// its table's format deleted in its batches. It is not a
+/// [`RecordBatchOperatorSpec`], whose rows an operator takes as they are:
+/// the one stage added to it is a filter that takes the column off and
+/// drops the rows the column does not mark live.
+pub struct MarkedRowsSpec(RecordBatchOperatorSpec);
+
+impl MarkedRowsSpec {
+    /// `batches`, every one of which ends in the column marking its live
+    /// rows.
+    pub fn new(batches: RecordBatchOperatorSpec) -> Self {
+        Self(batches)
+    }
+
+    /// [`RecordBatchOperatorSpec::for_plan_node`] for the filter added to
+    /// this.
+    pub fn for_plan_node(self, plan_node_id: Option<crate::Identifier>) -> Self {
+        Self(self.0.for_plan_node(plan_node_id))
+    }
+
+    /// [`RecordBatchOperatorSpec::filter_with_delivery`] over the marked
+    /// batches. The filter takes the column off before `builder`'s closure
+    /// sees a batch, and keeps of the rows the closure selects those the
+    /// column marks live.
+    pub fn filter_with_delivery<F, FB>(
+        self,
+        builder: FB,
+        delivery: crate::RowDelivery,
+    ) -> RecordBatchOperatorSpec
+    where
+        F: FnMut(
+                &RecordBatch,
+                &mut crate::memory::SlabAllocator,
+                &mut crate::SelectionScratch,
+            ) -> crate::UnaryResult<crate::RowSelection>
+            + Send
+            + 'static,
+        FB: Fn() -> F,
+    {
+        let worker_count = self.0.worker_count();
+        self.0
+            .unary((0..worker_count).map(|_| MarkedRowsFilterFactory(builder(), delivery)))
+    }
+
+    /// A filter with no condition of its own: the rows the column marks
+    /// live, which reach the operator below as `delivery` says.
+    pub fn keep_live_rows(self, delivery: crate::RowDelivery) -> RecordBatchOperatorSpec {
+        self.filter_with_delivery(
+            || {
+                |_: &RecordBatch,
+                 _: &mut crate::memory::SlabAllocator,
+                 _: &mut crate::SelectionScratch| Ok(crate::RowSelection::All)
+            },
+            delivery,
+        )
     }
 }

@@ -100,6 +100,19 @@ pub fn with_row_positions(batch: RecordBatch, positions: UInt32Array) -> RecordB
 /// `batch`, carrying its row index column, with the global row group column
 /// added before it: every row is of `group`.
 pub fn with_row_group(batch: RecordBatch, group: usize) -> RecordBatch {
+    with_row_group_before(batch, group, ROW_OFFSET_FROM_END)
+}
+
+/// [`with_row_group`] for a batch that ends in the column marking its live
+/// rows (see [`dispatch::with_live_rows`]), after its row index column: the
+/// global row group column goes before the two.
+pub fn with_row_group_before_live_rows(batch: RecordBatch, group: usize) -> RecordBatch {
+    with_row_group_before(batch, group, ROW_OFFSET_FROM_END + 1)
+}
+
+/// `batch` with the global row group column added before its last
+/// `columns_after` columns: every row is of `group`.
+fn with_row_group_before(batch: RecordBatch, group: usize, columns_after: usize) -> RecordBatch {
     let (schema, mut columns, row_count) = batch.into_parts();
 
     // We create the row group as a single repeated value for the entire group;
@@ -118,7 +131,7 @@ pub fn with_row_group(batch: RecordBatch, group: usize) -> RecordBatch {
     let run_array =
         RunArray::<Int32Type>::try_new(&run_ends, &values).expect("Failed to create RunArray");
 
-    let group_column = columns.len() - ROW_OFFSET_FROM_END;
+    let group_column = columns.len() - columns_after;
     columns.insert(group_column, Arc::new(run_array));
     let mut fields = schema.fields().to_vec();
     fields.insert(group_column, Arc::clone(&GLOBAL_ROW_GROUP_FIELD));

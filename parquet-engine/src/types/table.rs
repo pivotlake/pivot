@@ -138,6 +138,13 @@ impl ParquetTable {
         &self.row_groups
     }
 
+    /// Whether the table format deleted rows from a file of this table.
+    pub fn has_deletes(&self) -> bool {
+        self.row_groups
+            .iter()
+            .any(|row_group| row_group.deletes.is_some())
+    }
+
     /// The medium this table's files are read from, which decides the
     /// read-ahead budget a scan of it counts against: the network when its
     /// first row group is in a remote file, disks otherwise. A table with no

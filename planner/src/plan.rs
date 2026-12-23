@@ -362,13 +362,15 @@ impl PlanNode {
         }
     }
 
-    pub(crate) fn annotate_filter_delivery(&mut self) {
-        self.annotate_filter_delivery_below(RowDelivery::Coalesced);
+    pub(crate) fn annotate_row_delivery(&mut self) {
+        self.annotate_row_delivery_below(RowDelivery::Coalesced);
     }
 
-    fn annotate_filter_delivery_below(&mut self, consumer: RowDelivery) {
-        if let Operator::Filter(filter) = &mut self.operator {
-            filter.delivery = consumer;
+    fn annotate_row_delivery_below(&mut self, consumer: RowDelivery) {
+        match &mut self.operator {
+            Operator::Filter(filter) => filter.delivery = consumer,
+            Operator::Input(input) => input.delivery = consumer,
+            _ => {}
         }
         // What this node's own inputs feed, which is this node unless it is
         // transparent (a projection, a materialize) and passes the choice on.
@@ -381,7 +383,7 @@ impl PlanNode {
             _ => consumer,
         };
         for child in &mut self.inputs {
-            child.annotate_filter_delivery_below(below);
+            child.annotate_row_delivery_below(below);
         }
     }
 

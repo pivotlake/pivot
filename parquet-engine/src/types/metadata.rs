@@ -259,8 +259,9 @@ pub struct RowGroupMetadata {
     /// shared by every row group of the file that may hold any; `None` for a
     /// row group holding none. The file still holds them: a scan reads the
     /// positions not read yet when it reaches the file, decodes the rows and
-    /// drops them before a batch leaves the decoder, and a bound read from
-    /// the footer is no bound of a row group that may hold any.
+    /// leaves them in its batches, marked, for the filter after it to drop,
+    /// and a bound read from the footer is no bound of a row group that may
+    /// hold any.
     pub deletes: Option<Arc<FileDeletes>>,
     /// Index of this row group within its Parquet file. Note that this should
     /// not be conflated with the row group's *global* index, which is simply

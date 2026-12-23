@@ -7,17 +7,17 @@
 //! repositions it, which costs a skip into the range's first page of every
 //! column.
 
+use crate::reading::decoding::ScanEqualityPredicate;
 use crate::reading::decoding::column_decoder::{ColumnDecoder, Error, Result, create_leaf_decoder};
 use crate::reading::decoding::leaf_decoders::LeafDecoder;
-use crate::reading::decoding::{DeletedRowDelivery, ScanEqualityPredicate};
 use crate::reading::range_cutter::row_group_pages::{DecodeRange, PageContent, StoredPage};
-use crate::reading::record_batch_metadata::{with_row_index, with_row_positions};
+use crate::reading::record_batch_metadata::with_row_index;
 use crate::types::filter_mask::FilterMask;
 use crate::types::leaves::{leaf_fields, plan_leaves, resolve_output_reads};
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata, RowSelection};
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
 use crate::types::projection::Projection;
-use arrow_array::{ArrayRef, RecordBatch, Scalar, UInt32Array};
+use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{FieldRef, Fields, Schema, SchemaRef};
 use dispatch::memory::SlabAllocator;
@@ -54,7 +54,7 @@ pub(crate) struct DecodePlan {
     /// type the extract emits, not the variant it was read from.
     schema: SchemaRef,
     /// The output schema with the column marking live rows after it, for a
-    /// batch whose deleted rows are left for the filter above.
+    /// batch of a scan that marks them.
     schema_with_live_rows: SchemaRef,
     pub prunable: Vec<PrunableColumn>,
     /// The pushed-down equality constant each prunable leaf's decoder gets.
@@ -169,8 +169,9 @@ pub struct RowGroupDecoder {
     next_page: Vec<usize>,
     /// Whether to append row-group-id / row-index metadata columns.
     add_row_group_metadata: bool,
-    /// What the decoder does with the rows the table format deleted.
-    deleted_rows: DeletedRowDelivery,
+    /// Whether every batch ends in a column marking its live rows (see
+    /// [`DecoderFactory::marks_live_rows`](super::DecoderFactory::marks_live_rows)).
+    marks_live_rows: bool,
     /// Whether emitted batches may drop rows that fail a pushed-down
     /// equality constant. The materializer path must not: it addresses rows
     /// by their position inside the row group, so every row has to stay in
@@ -186,7 +187,7 @@ impl RowGroupDecoder {
         range: &DecodeRange,
         batch_size: usize,
         add_row_group_metadata: bool,
-        deleted_rows: DeletedRowDelivery,
+        marks_live_rows: bool,
     ) -> Result<Self> {
         let metadata = range.metadata().clone();
         let plan = range.plan().clone();
@@ -209,7 +210,7 @@ impl RowGroupDecoder {
             live_in_range: None,
             ranges_left: range.ranges_left().clone(),
             add_row_group_metadata,
-            deleted_rows,
+            marks_live_rows,
             filter_batches,
             metadata,
         })
@@ -251,6 +252,10 @@ impl RowGroupDecoder {
         let rows = range.rows();
         let continues = rows.start as usize == self.end_row;
         self.live_in_range = self.live_rows_of(&rows);
+        assert!(
+            self.live_in_range.is_none() || self.marks_live_rows,
+            "a scan that reads a deleted row marks its live rows"
+        );
         self.next_row = rows.start as usize;
         self.end_row = rows.end as usize;
         for leaf in 0..self.leaf_decoders.len() {
@@ -332,8 +337,8 @@ impl RowGroupDecoder {
 
     /// The rows of `rows`, a range of the row group's rows, the table format
     /// left live, as a bit per row, when it deleted any of them. The
-    /// materializer's index list was drawn from rows that already passed
-    /// here, so an index selection has none deleted.
+    /// materializer's index list names rows the filter after a scan left
+    /// live, so an index selection has none deleted.
     fn live_rows_of(&self, rows: &Range<u32>) -> Option<BooleanBuffer> {
         if matches!(self.metadata.selection(), RowSelection::Indices(_)) {
             return None;
@@ -352,11 +357,9 @@ impl RowGroupDecoder {
     /// rows, `Ok(None)` if more pages are needed, or an error if decoding
     /// fails.
     ///
-    /// Rows the table format deleted are dropped by the leaf decoders as
-    /// they decode them, and a stretch of rows with some deleted reads past
-    /// the batch size by as many, so the batch still leaves full: a batch
-    /// with none left carries no row. Rows left for the filter above stay,
-    /// and a last column of every batch marks the live ones.
+    /// Rows the table format deleted stay in the batch. A scan that marks
+    /// its live rows ends every batch in the column marking them, after the
+    /// row index of a batch that carries one.
     pub fn try_read(&mut self, allocator: &mut SlabAllocator) -> Result<Option<RecordBatch>> {
         let rows_left = self.end_row - self.next_row;
         let available = self
@@ -365,33 +368,17 @@ impl RowGroupDecoder {
             .map(|leaf| leaf.available())
             .min()
             .unwrap();
-        let wanted = match (&self.live_in_range, self.deleted_rows) {
-            (Some(live), DeletedRowDelivery::Dropped) => {
-                count_rows_keeping(live, live.len() - rows_left, self.batch_size)
-            }
-            _ => self.batch_size,
-        };
-        let size = min(min(wanted, rows_left), available);
+        let size = min(min(self.batch_size, rows_left), available);
         if size == 0 {
             return Ok(None);
         }
-        let first_row = self.next_row;
-        let live = self
-            .live_in_range
-            .as_ref()
-            .map(|live| live.slice(live.len() - rows_left, size))
-            .filter(|live| live.count_set_bits() < size);
         // Every distinct leaf is decoded once; the output columns then fold
         // their own views of the result, so two extracts over one variant
         // column share the decode instead of repeating it.
         let decoded = self
             .leaf_decoders
             .iter_mut()
-            .map(|leaf| match (&live, self.deleted_rows) {
-                (Some(live), DeletedRowDelivery::Dropped) => leaf.read_live(allocator, live),
-                _ => leaf.read(allocator, size),
-            })
-            .map(|read| read.map_err(Into::into))
+            .map(|leaf| leaf.read(allocator, size).map_err(Into::into))
             .collect::<Result<Vec<_>>>()?;
         let columns = self
             .plan
@@ -400,12 +387,24 @@ impl RowGroupDecoder {
             .map(|decoder| decoder.read(&decoded, &self.leaf_decoders))
             .collect::<Result<Vec<_>>>()?;
         let record_batch = RecordBatch::try_new(self.plan.schema.clone(), columns)?;
-        let record_batch = match self.deleted_rows {
-            DeletedRowDelivery::MarkedForFilter => {
-                let live = live.clone().unwrap_or_else(|| BooleanBuffer::new_set(size));
-                with_live_rows(record_batch, live, self.plan.schema_with_live_rows.clone())
-            }
-            DeletedRowDelivery::Dropped => record_batch,
+        let record_batch = if self.add_row_group_metadata {
+            with_row_index(record_batch, self.next_row)
+        } else {
+            record_batch
+        };
+        let record_batch = if self.marks_live_rows {
+            let live = match &self.live_in_range {
+                Some(live) => live.slice(live.len() - rows_left, size),
+                None => BooleanBuffer::new_set(size),
+            };
+            let schema = if self.add_row_group_metadata {
+                schema_with_live_rows(&record_batch.schema())
+            } else {
+                self.plan.schema_with_live_rows.clone()
+            };
+            with_live_rows(record_batch, live, schema)
+        } else {
+            record_batch
         };
         self.next_row += size;
         // Give each column carrying a pushed-down equality constant a
@@ -421,39 +420,8 @@ impl RowGroupDecoder {
         } else {
             record_batch
         };
-        let batch = match (self.add_row_group_metadata, &live) {
-            (false, _) => record_batch,
-            (true, None) => with_row_index(record_batch, first_row),
-            (true, Some(live)) => with_row_positions(
-                record_batch,
-                UInt32Array::from_iter_values(
-                    live.set_indices().map(|row| (first_row + row) as u32),
-                ),
-            ),
-        };
-        Ok(Some(batch))
+        Ok(Some(record_batch))
     }
-}
-
-/// How many of the rows of `live` from `first` on are read to keep `wanted`
-/// of them, or all of them when fewer are kept.
-fn count_rows_keeping(live: &BooleanBuffer, first: usize, wanted: usize) -> usize {
-    let rest = live.slice(first, live.len() - first);
-    let chunks = rest.bit_chunks();
-    let mut kept = 0;
-    let words = chunks.iter().chain([chunks.remainder_bits()]);
-    for (index, word) in words.enumerate() {
-        let in_word = word.count_ones() as usize;
-        if kept + in_word >= wanted {
-            let mut word = word;
-            for _ in 0..wanted - kept - 1 {
-                word &= word - 1;
-            }
-            return index * 64 + word.trailing_zeros() as usize + 1;
-        }
-        kept += in_word;
-    }
-    rest.len()
 }
 
 /// Decides which output columns the row group can be pruned by, and the

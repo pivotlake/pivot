@@ -1290,6 +1290,108 @@ fn rows_spark_deleted_by_deletion_vector_are_not_read() {
     }
 }
 
+/// A format version 3 table `<namespace>.orders` of the ids 1 to 10, each
+/// with `customer-<id>` and its id as the amount, in row groups of four
+/// rows, of which Spark deleted the ids 2, 5, 6 and 10 by deletion vector.
+fn create_orders_with_deleted_rows(harness: &Harness, namespace: &str) {
+    let created = harness.v3_namespace(namespace, "orders", orders_schema());
+    let ids: Vec<i64> = (1..=10).collect();
+    let customers: Vec<String> = ids.iter().map(|id| format!("customer-{id}")).collect();
+    let customer_names: Vec<&str> = customers.iter().map(String::as_str).collect();
+    let amounts: Vec<f64> = ids.iter().map(|id| *id as f64).collect();
+    harness.append_in_row_groups(
+        &created,
+        "orders",
+        orders(&ids, &customer_names, &amounts),
+        4,
+    );
+    harness.spark_sql(&format!(
+        "ALTER TABLE {namespace}.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM {namespace}.orders WHERE id IN (2, 5, 6, 10);"
+    ));
+}
+
+/// A join and an aggregate read a table with deleted rows with no filter
+/// between them and its scan: neither sees a deleted row, on either side of
+/// the join.
+#[test]
+fn a_join_and_an_aggregate_over_a_table_with_deleted_rows_read_the_rows_left() {
+    let Some(harness) = harness() else { return };
+    create_orders_with_deleted_rows(&harness, "dv_unfiltered");
+    let (catalog, mut planner) = harness.pivot();
+
+    let joined = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT probed.id, built.customer FROM dv_unfiltered.orders probed
+         JOIN dv_unfiltered.orders built ON probed.id = built.id ORDER BY probed.id",
+    );
+    let summed = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT SUM(amount) FROM dv_unfiltered.orders",
+    );
+    let grouped = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT amount > 3, COUNT(customer) FROM dv_unfiltered.orders GROUP BY 1 ORDER BY 1",
+    );
+
+    let customers = |ids: &[i64]| -> Vec<Option<String>> {
+        ids.iter()
+            .map(|id| Some(format!("customer-{id}")))
+            .collect()
+    };
+    assert_eq!(
+        int64_column(&joined, 0),
+        [Some(1), Some(3), Some(4), Some(7), Some(8), Some(9)]
+    );
+    assert_eq!(string_column(&joined, 1), customers(&[1, 3, 4, 7, 8, 9]));
+    assert_eq!(float64_column(&summed, 0), [Some(32.0)]);
+    assert_eq!(int64_column(&grouped, 1), [Some(2), Some(4)]);
+}
+
+/// A Top-N that fetches its other columns for the rows it kept, a LIMIT, and
+/// a filter whose cast can fail under a LIMIT take the rows of a table with
+/// deleted rows as soon as each batch has them: none is a deleted row.
+#[test]
+fn a_top_n_and_a_limit_over_a_table_with_deleted_rows_read_the_rows_left() {
+    let Some(harness) = harness() else { return };
+    create_orders_with_deleted_rows(&harness, "dv_limited");
+    let (catalog, mut planner) = harness.pivot();
+
+    let highest = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id, customer FROM dv_limited.orders ORDER BY amount DESC LIMIT 3",
+    );
+    let limited = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_limited.orders LIMIT 10",
+    );
+    let limited_past_a_cast = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_limited.orders WHERE CAST(id AS INTEGER) > 4 LIMIT 10",
+    );
+
+    assert_eq!(int64_column(&highest, 0), [Some(9), Some(8), Some(7)]);
+    assert_eq!(
+        string_column(&highest, 1),
+        ["customer-9", "customer-8", "customer-7"].map(|customer| Some(customer.to_string()))
+    );
+    let mut limited = int64_column(&limited, 0);
+    limited.sort();
+    assert_eq!(
+        limited,
+        [Some(1), Some(3), Some(4), Some(7), Some(8), Some(9)]
+    );
+    let mut limited_past_a_cast = int64_column(&limited_past_a_cast, 0);
+    limited_past_a_cast.sort();
+    assert_eq!(limited_past_a_cast, [Some(7), Some(8), Some(9)]);
+}
+
 /// Spark writes both the data file and its deletion vector under `s3a://`
 /// while the catalog keeps the table's metadata under `s3://`.
 #[test]

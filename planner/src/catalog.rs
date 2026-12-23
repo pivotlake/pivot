@@ -20,7 +20,9 @@ use crate::expression::{CompareType, Expression};
 use crate::operator::built_in_table_function;
 use crate::types::{Type, logical_from_type};
 use arrow_array::{ArrayRef, Scalar};
-use dispatch::{BoundarySlot, DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
+use dispatch::{
+    BoundarySlot, DataFlowDispatcher, MarkedRowsSpec, Projection, RecordBatchOperatorSpec,
+};
 use duckdb_planner::DuckDBColumn;
 use duckdb_planner::Expr;
 use duckdb_planner::ScalarValue;
@@ -459,6 +461,8 @@ pub trait BoundTable: Debug + Send + Sync {
     ///
     /// The binding is self-contained: it captured its datastore snapshot at bind
     /// time, so it resolves its own file set here without a transaction handle.
+    ///
+    /// No row the table's format deleted is among the rows scanned.
     fn compile_scan(
         &self,
         dispatcher: &DataFlowDispatcher,
@@ -467,8 +471,9 @@ pub trait BoundTable: Debug + Send + Sync {
         emit_row_group_metadata: bool,
     ) -> Result<RecordBatchOperatorSpec>;
 
-    /// Whether a scan of this table that feeds a filter leaves the rows the
-    /// table's format deleted for that filter to drop (see
+    /// Whether a scan of this table that emits a column leaves the rows the
+    /// table's format deleted in its batches, marked, for the filter right
+    /// after it to drop (see
     /// [`compile_scan_into_filter`](BoundTable::compile_scan_into_filter)).
     /// `false` unless the table says otherwise: a table with no deleted row
     /// has none to leave.
@@ -476,22 +481,23 @@ pub trait BoundTable: Debug + Send + Sync {
         Ok(false)
     }
 
-    /// [`compile_scan`](BoundTable::compile_scan) for a scan whose batches a
-    /// filter sees first, one whose conditions cannot fail on any row, with
-    /// no row-group metadata asked for. Asked only of a table that
+    /// [`compile_scan`](BoundTable::compile_scan) for a scan that emits a
+    /// column, with no row-group metadata asked for, and whose caller adds
+    /// the filter dropping the rows the table's format deleted: the plan's
+    /// own filter where its conditions cannot fail on any row, a filter
+    /// with no condition otherwise. Asked only of a table that
     /// [`marks_deleted_rows_for_filter`](BoundTable::marks_deleted_rows_for_filter).
     ///
-    /// The rows the table's format deleted stay in the batches, and every
-    /// batch ends in a column marking the rows left live, as
-    /// [`dispatch::with_live_rows`] adds it. The filter, built to expect the
-    /// column, drops them with the rows its conditions drop, so they cost no
-    /// copy of their own.
+    /// Those rows stay in the batches, and every batch ends in a column
+    /// marking the rows left live, as [`dispatch::with_live_rows`] adds it.
+    /// The filter, built to expect the column, drops them with the rows its
+    /// conditions drop.
     fn compile_scan_into_filter(
         &self,
         _dispatcher: &DataFlowDispatcher,
         _projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
-    ) -> Result<RecordBatchOperatorSpec> {
+    ) -> Result<MarkedRowsSpec> {
         unreachable!("asked only of a table that marks its deleted rows for a filter")
     }
 

@@ -9,8 +9,8 @@ use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
 use dispatch::{
-    DataFlowDispatcher, Projection as DispatchProjection, RECORD_BATCH_SIZE,
-    RecordBatchOperatorSpec, VariantExtract,
+    DataFlowDispatcher, MarkedRowsSpec, Projection as DispatchProjection, RECORD_BATCH_SIZE,
+    RecordBatchOperatorSpec, RowDelivery, VariantExtract,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -45,6 +45,12 @@ pub struct Input {
     /// remaining columns for only the surviving rows. Always `false` for
     /// ordinary scans.
     pub emit_row_group_metadata: bool,
+    /// When the rows left by the filter this input adds to drop the rows
+    /// its table's format deleted reach the operator below, decided by what
+    /// that operator is, as a plan filter's is: the plan's
+    /// `annotate_row_delivery` pass sets this once the tree is built.
+    /// Coalesced until that pass says otherwise.
+    pub delivery: RowDelivery,
 }
 
 impl fmt::Display for Input {
@@ -106,30 +112,63 @@ impl Input {
                 .map_err(Error::TableScan)?)
     }
 
-    /// `marks_deleted_rows` is set for the scan of an input that
+    /// The scan of an input that
     /// [`marks_deleted_rows_for_filter`](Self::marks_deleted_rows_for_filter),
-    /// compiled under the filter that takes them.
+    /// for the filter right above it to take.
+    pub(crate) fn compile_into_filter(
+        &self,
+        dispatcher: &DataFlowDispatcher,
+        slots: &mut RuntimeFilterSlots,
+    ) -> Result<MarkedRowsSpec, Error> {
+        let (projection, _) = plan_scan_projection(&self.columns, self.table.as_ref())?;
+        let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
+        self.table
+            .compile_scan_into_filter(dispatcher, projection, dynamic_filters)
+            .map_err(Error::TableScan)
+    }
+
+    /// Whether this input adds, right after its scan, the filter with no
+    /// condition that drops the rows its table's format deleted, so the rows
+    /// left reach what consumes them as [`delivery`](Self::delivery) says:
+    /// the table marks them (see
+    /// [`BoundTable::marks_deleted_rows_for_filter`]), and the scan emits a
+    /// column of `projection` and no row-group metadata. Any other scan
+    /// drops the deleted rows itself (see [`BoundTable::compile_scan`]).
+    fn drops_deleted_rows_after_scan(
+        &self,
+        projection: &DispatchProjection,
+    ) -> Result<bool, Error> {
+        Ok(!self.emit_row_group_metadata
+            && !projection.indices().is_empty()
+            && self
+                .table
+                .marks_deleted_rows_for_filter()
+                .map_err(Error::TableScan)?)
+    }
+
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
-        marks_deleted_rows: bool,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
-        let scan = if marks_deleted_rows {
+        let scan = if self.drops_deleted_rows_after_scan(&projection)? {
             self.table
                 .compile_scan_into_filter(dispatcher, projection, dynamic_filters)
+                .map_err(Error::TableScan)?
+                .keep_live_rows(self.delivery)
         } else {
-            self.table.compile_scan(
-                dispatcher,
-                projection,
-                dynamic_filters,
-                self.emit_row_group_metadata,
-            )
-        }
-        .map_err(Error::TableScan)?;
+            self.table
+                .compile_scan(
+                    dispatcher,
+                    projection,
+                    dynamic_filters,
+                    self.emit_row_group_metadata,
+                )
+                .map_err(Error::TableScan)?
+        };
         let scan = self.attach_key_bitset_filters(scan, slots);
         let scan = match extract_projection {
             Some(extract_projection) => extract_projection.compile(scan)?,

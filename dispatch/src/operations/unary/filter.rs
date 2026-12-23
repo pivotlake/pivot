@@ -15,15 +15,16 @@
 //! on early rows needs them as soon as they are selected, and for it each
 //! input batch's survivors are gathered out of that batch and sent at once.
 //!
-//! A scan may leave the rows a table format deleted in its batches, each
-//! batch ending in a column marking the rows left live (see
-//! [`with_live_rows`]), for a filter right above it, whose conditions cannot
-//! fail on any row, to drop. That filter is built to expect the column (see
-//! [`MarkedRowsFilterFactory`]): it takes the column off every batch, selects
-//! by its own conditions, and keeps of their survivors those the column
-//! marks, so the deleted rows go with the filter's own copy of its survivors
-//! rather than with a copy of every live row before it. A filter not built
-//! so takes every column of its input as the input's own, whatever its name.
+//! A scan leaves the rows a table format deleted in its batches, each batch
+//! ending in a column marking the rows left live (see [`with_live_rows`]),
+//! for the filter right after it to drop: the query's own filter where its
+//! conditions cannot fail on any row, a filter with no condition otherwise
+//! (see [`MarkedRowsSpec`](crate::MarkedRowsSpec)). That filter is built to
+//! expect the column (see [`MarkedRowsFilterFactory`]): it takes the column
+//! off every batch, selects by its own conditions, and keeps of their
+//! survivors those the column marks, so the deleted rows go with the
+//! filter's one copy of its survivors. A filter not built so takes every
+//! column of its input as the input's own, whatever its name.
 
 use crate::RECORD_BATCH_SIZE;
 use crate::api::OperatorBuildContext;

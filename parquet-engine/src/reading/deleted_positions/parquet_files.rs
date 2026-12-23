@@ -9,7 +9,7 @@
 
 use super::{GatheredPositions, PositionsFileDecoding, fail_to_read};
 use crate::metadata::footer_len_from_tail;
-use crate::reading::decoding::{Decoder, DeletedRowDelivery, WorkerAllocator};
+use crate::reading::decoding::{Decoder, WorkerAllocator};
 use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
 use crate::reading::range_cutter::DecodeRange;
 use crate::types::deletes::{
@@ -223,12 +223,7 @@ impl UnaryFactory<DecodeRange, RowGroupBuffer> for PositionsRangeDecoderFactory 
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(PositionsRangeDecoder {
-            decoder: Decoder::new(
-                RECORD_BATCH_SIZE,
-                false,
-                DeletedRowDelivery::Dropped,
-                self.batch_allocator,
-            ),
+            decoder: Decoder::new(RECORD_BATCH_SIZE, false, false, self.batch_allocator),
             decoded_row_group: None,
             files: self.files.build(),
             decoding: self.decoding,

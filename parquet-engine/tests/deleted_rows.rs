@@ -10,19 +10,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int32Type, UInt32Type};
+use arrow_array::types::{Int32Type, Int64Type, UInt32Type};
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, RunArray, StringArray, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
-use dispatch::memory::{RingCache, Segment};
-use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
+use dispatch::memory::{RingCache, Segment, SlabAllocator};
+use dispatch::{
+    DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec, RowDelivery, RowSelection,
+    SelectionScratch,
+};
 use object_storage::{DataFile, FileRef, FileSlice, ObjectPath};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeletedPositionsBlob, DeletedPositionsFile, DeletedRowDelivery, DeletionBitmap, FileDeletes,
-    FileRowGroups, ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns,
-    UnreadDeletes, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes, FileRowGroups,
+    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, UnreadDeletes,
+    table_input, table_input_marking_live_rows, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -1051,7 +1055,6 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
             descending: false,
         }),
         Arc::default(),
-        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1094,7 +1097,6 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
             descending: false,
         }),
         Arc::default(),
-        DeletedRowDelivery::Dropped,
     )
     .collect()
     .unwrap();
@@ -1137,6 +1139,56 @@ fn a_scan_of_no_column_counts_the_rows_a_parquet_file_of_positions_leaves() {
 
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, 2);
+}
+
+#[test]
+fn a_scan_of_a_column_asked_for_row_positions_returns_those_of_the_rows_left_live() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
+    let position_file =
+        write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[0, 2], &[3]]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![position_file]))]);
+
+    let batches = table_input(test_dispatcher(), &table, Projection::all(1), true)
+        .collect()
+        .unwrap();
+
+    assert_eq!(sorted_values(&batches), vec![2, 5]);
+    assert_eq!(sorted_row_positions(&batches), vec![1, 1]);
+}
+
+#[test]
+fn a_filter_over_a_scan_marking_live_rows_drops_the_deleted_rows_with_its_own() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5, 6]]);
+    let position_file =
+        write_parquet_file_of_positions(&dir, "deleted.parquet", "data.parquet", &[&[1], &[3]]);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![position_file]))]);
+    let select_values_above_2 = || {
+        |batch: &RecordBatch, _: &mut SlabAllocator, scratch: &mut SelectionScratch| {
+            let values = batch.column(0).as_primitive::<Int64Type>();
+            scratch.positions.clear();
+            let above_2 = (0..values.len() as u32).filter(|row| values.value(*row as usize) > 2);
+            scratch.positions.extend(above_2);
+            Ok(RowSelection::Indices)
+        }
+    };
+
+    let batches = table_input_marking_live_rows(
+        test_dispatcher(),
+        &table,
+        Projection::all(1),
+        false,
+        None,
+        None,
+        Arc::default(),
+    )
+    .filter_with_delivery(select_values_above_2, RowDelivery::Coalesced)
+    .collect()
+    .unwrap();
+
+    assert_eq!(sorted_values(&batches), vec![3, 5, 6]);
+    assert!(batches.iter().all(|batch| batch.num_columns() == 1));
 }
 
 #[test]

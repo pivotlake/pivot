@@ -9,7 +9,7 @@
 //! took a range from a peer skips into the range's first pages.
 
 use crate::reading::range_cutter::DecodeRange;
-use crate::reading::record_batch_metadata::with_row_group;
+use crate::reading::record_batch_metadata::{with_row_group, with_row_group_before_live_rows};
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use dispatch::OperatorBuildContext;
 use dispatch::Sender;
@@ -72,19 +72,6 @@ impl Default for WorkerAllocator {
     }
 }
 
-/// What a scan does with the rows a table format deleted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeletedRowDelivery {
-    /// They are dropped as they are decoded, and never reach a batch.
-    Dropped,
-    /// They stay in the batch, for the filter the scan feeds to drop along
-    /// with the rows its conditions drop: no row is copied for the deletes
-    /// alone. Every batch ends in a column marking the rows left live (see
-    /// [`dispatch::with_live_rows`]), a batch with no deleted row included,
-    /// so the filter takes the column off every batch alike.
-    MarkedForFilter,
-}
-
 /// Factory for creating [`Decoder`] instances, one per worker thread.
 pub struct DecoderFactory {
     /// Maximum number of rows per output [`RecordBatch`].
@@ -92,8 +79,13 @@ pub struct DecoderFactory {
     /// Whether to append row-group-id and row-index metadata columns to each
     /// output batch (used by the materializer path).
     pub add_row_group_metadata: bool,
-    /// What the decoder does with the rows the table format deleted.
-    pub deleted_rows: DeletedRowDelivery,
+    /// Whether every output batch ends in a column marking the rows the
+    /// table format left live (see [`dispatch::with_live_rows`]), after its
+    /// row-group metadata where it carries that: a batch with no deleted row
+    /// included, so the filter that drops the others takes the column off
+    /// every batch alike. A decoder that marks none refuses a row group with
+    /// a deleted row.
+    pub marks_live_rows: bool,
     /// The worker's allocator for decoded batches.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -105,7 +97,7 @@ impl UnaryFactory<DecodeRange, RecordBatch> for DecoderFactory {
         Built::new(Decoder::new(
             self.batch_size,
             self.add_row_group_metadata,
-            self.deleted_rows,
+            self.marks_live_rows,
             self.allocator,
         ))
     }
@@ -119,10 +111,9 @@ impl UnaryFactory<DecodeRange, RecordBatch> for DecoderFactory {
 /// next range of the same row group usually continues it, and it is dropped
 /// once every range of the row group is decoded, on any worker.
 ///
-/// The rows a table format deleted are dropped by the leaf decoders as they
-/// decode them, or left in the batch, marked by its last column, for the
-/// filter above (see [`DeletedRowDelivery`] and
-/// [`RowGroupDecoder::try_read`]).
+/// The rows a table format deleted stay in the batches, whose last column
+/// marks the live ones, for a filter after the scan to drop (see
+/// [`DecoderFactory::marks_live_rows`]).
 ///
 /// There is no table-wide output schema here: each [`RowGroupDecoder`] derives
 /// its own from its file, because a variant column's physical layout (its
@@ -136,22 +127,18 @@ pub struct Decoder {
     /// Decoders kept for the next range of the same read request.
     idle: Vec<RowGroupDecoder>,
     add_row_group_metadata: bool,
-    deleted_rows: DeletedRowDelivery,
+    marks_live_rows: bool,
 }
 
 impl Decoder {
     pub fn new(
         batch_size: usize,
         add_row_group_metadata: bool,
-        deleted_rows: DeletedRowDelivery,
+        marks_live_rows: bool,
         allocator: Arc<WorkerAllocator>,
     ) -> Self {
-        assert!(
-            !(add_row_group_metadata && deleted_rows == DeletedRowDelivery::MarkedForFilter),
-            "a row's index names a row the scan emits"
-        );
         Self {
-            deleted_rows,
+            marks_live_rows,
             batch_size,
             allocator,
             active: None,
@@ -167,10 +154,10 @@ impl Decoder {
         group: usize,
         sender: &mut dyn Sender<RecordBatch>,
     ) -> dispatch::UnaryResult<()> {
-        let batch = if self.add_row_group_metadata {
-            with_row_group(batch, group)
-        } else {
-            batch
+        let batch = match (self.add_row_group_metadata, self.marks_live_rows) {
+            (false, _) => batch,
+            (true, false) => with_row_group(batch, group),
+            (true, true) => with_row_group_before_live_rows(batch, group),
         };
         sender.send(batch)?;
         Ok(())
@@ -191,7 +178,7 @@ impl Decoder {
                 &range,
                 self.batch_size,
                 self.add_row_group_metadata,
-                self.deleted_rows,
+                self.marks_live_rows,
             )
             .map_err(crate::op_err)?,
         };
@@ -248,10 +235,7 @@ impl Decoder {
         let Some((batch, group)) = self.decode_batch()? else {
             return Ok(false);
         };
-        // A batch whose rows were all deleted has none to send.
-        if batch.num_rows() > 0 {
-            self.send(batch, group, sender)?;
-        }
+        self.send(batch, group, sender)?;
         Ok(true)
     }
 }
@@ -294,7 +278,7 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
 pub(crate) mod tests {
     use super::*;
     use crate::reading::range_cutter::RangeCutter;
-    use crate::reading::record_batch_metadata::row_index;
+    use crate::reading::record_batch_metadata::{global_row_group, row_index};
     use crate::test_utils::deleted_rows;
     use crate::thrift::general::Encoding;
     use crate::thrift::headers::PageHeader;
@@ -530,12 +514,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn new_decoder(batch_size: usize) -> Decoder {
-        Decoder::new(
-            batch_size,
-            false,
-            DeletedRowDelivery::Dropped,
-            Arc::new(WorkerAllocator::new()),
-        )
+        Decoder::new(batch_size, false, false, Arc::new(WorkerAllocator::new()))
     }
 
     /// Cuts `pages` into ranges.
@@ -677,12 +656,7 @@ pub(crate) mod tests {
             10,
         );
         let last = make_data_page(metadata, 0, encode_i32s(&[15, 16, 17, 18, 19]), 5, 1, 15);
-        let decoder = Decoder::new(
-            1024,
-            true,
-            DeletedRowDelivery::Dropped,
-            Arc::new(WorkerAllocator::new()),
-        );
+        let decoder = Decoder::new(1024, true, false, Arc::new(WorkerAllocator::new()));
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![last, first]);
         let batches = run_unary_to_completion(decoder, ranges);
@@ -822,19 +796,6 @@ pub(crate) mod tests {
         table
     }
 
-    #[test]
-    fn deleted_rows_are_dropped_from_every_batch() {
-        init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
-        let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
-
-        let out = decode(vec![page], 2, Vec::new());
-
-        let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
-        assert_eq!(rows, vec![10, 30, 50]);
-    }
-
     /// The last column of `batch`, the one marking its live rows.
     fn extract_live_rows(batch: &RecordBatch) -> Vec<bool> {
         let live = batch.column(batch.num_columns() - 1);
@@ -842,24 +803,24 @@ pub(crate) mod tests {
         live.iter().flatten().collect()
     }
 
-    fn new_decoder_marking_deleted_rows() -> Decoder {
+    fn new_decoder_marking_live_rows(add_row_group_metadata: bool) -> Decoder {
         Decoder::new(
             1024,
-            false,
-            DeletedRowDelivery::MarkedForFilter,
+            add_row_group_metadata,
+            true,
             Arc::new(WorkerAllocator::new()),
         )
     }
 
     #[test]
-    fn deleted_rows_left_for_a_filter_stay_with_a_column_marking_the_live_ones() {
+    fn deleted_rows_stay_with_a_column_marking_the_live_ones() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
         let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
-        let out = run_unary_to_completion(new_decoder_marking_deleted_rows(), ranges);
+        let out = run_unary_to_completion(new_decoder_marking_live_rows(false), ranges);
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].num_columns(), 2);
@@ -868,14 +829,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rows_left_for_a_filter_are_all_marked_live_where_none_is_deleted() {
+    fn rows_are_all_marked_live_where_none_is_deleted() {
         init_test_free_pool(4);
         let table = make_test_table(i32_schema(&["a"]), 3);
         let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30]), 3, 0, 0);
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
-        let out = run_unary_to_completion(new_decoder_marking_deleted_rows(), ranges);
+        let out = run_unary_to_completion(new_decoder_marking_live_rows(false), ranges);
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].num_columns(), 2);
@@ -884,70 +845,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_batch_fills_up_with_the_rows_kept_past_the_deleted_ones() {
+    fn deleted_rows_keep_their_row_index_ahead_of_the_column_marking_the_live_ones() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
         let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let out = decode(vec![page], 3, Vec::new());
+        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
+        let out = run_unary_to_completion(new_decoder_marking_live_rows(true), ranges);
 
         assert_eq!(out.len(), 1);
-        assert_eq!(extract_i32s(&out[0], 0), vec![10, 30, 50]);
+        assert_eq!(extract_live_rows(&out[0]), [true, false, true, false, true]);
+        let without_live_rows = out[0].project(&[0, 1, 2]).unwrap();
+        assert_eq!(row_index(&without_live_rows).values(), &[0, 1, 2, 3, 4]);
+        assert_eq!(global_row_group(&without_live_rows).len(), 5);
+        assert_eq!(
+            extract_i32s(&without_live_rows, 0),
+            vec![10, 20, 30, 40, 50]
+        );
     }
 
     #[test]
-    fn the_rows_kept_keep_their_row_index() {
+    #[should_panic(expected = "a scan that reads a deleted row marks its live rows")]
+    fn a_decoder_marking_no_live_row_refuses_a_row_group_with_a_deleted_row() {
         init_test_free_pool(4);
         let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
         let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
-        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
-        let out = run_unary_to_completion(
-            Decoder::new(
-                2,
-                true,
-                DeletedRowDelivery::Dropped,
-                Arc::new(WorkerAllocator::new()),
-            ),
-            ranges,
-        );
-
-        let positions: Vec<u32> = out
-            .iter()
-            .flat_map(|b| row_index(b).values().to_vec())
-            .collect();
-        assert_eq!(positions, vec![0, 2, 4]);
-        let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
-        assert_eq!(rows, vec![10, 30, 50]);
-    }
-
-    #[test]
-    fn a_batch_deleted_whole_still_carries_its_row_index() {
-        init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[0, 1]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
-        let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
-
-        let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
-        let out = run_unary_to_completion(
-            Decoder::new(
-                2,
-                true,
-                DeletedRowDelivery::Dropped,
-                Arc::new(WorkerAllocator::new()),
-            ),
-            ranges,
-        );
-
-        let positions: Vec<u32> = out
-            .iter()
-            .flat_map(|b| row_index(b).values().to_vec())
-            .collect();
-        assert_eq!(positions, vec![2, 3, 4]);
-        let rows: Vec<i32> = out.iter().flat_map(|b| extract_i32s(b, 0)).collect();
-        assert_eq!(rows, vec![30, 40, 50]);
+        decode(vec![page], 1024, Vec::new());
     }
 
     #[test]

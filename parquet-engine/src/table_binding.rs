@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{ArrayRef, Scalar};
-use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
+use dispatch::{DataFlowDispatcher, MarkedRowsSpec, Projection, RecordBatchOperatorSpec};
 use planner::catalog::{
     BoundTable, Column, DynamicScanPredicate, Result as CatalogResult, TableReference,
     TableRevision,
@@ -21,8 +21,9 @@ use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
 use crate::{
-    DeletedRowDelivery, ParquetTable, PushedPredicate, equality_predicates, materialize,
-    scan_order_from, table_input_with_filter_and_eq_predicates,
+    ParquetTable, PushedPredicate, RowGroupFilter, ScanEqualityPredicate, ScanOrder,
+    equality_predicates, materialize, scan_order_from, table_input_marking_live_rows,
+    table_input_with_filter_and_eq_predicates,
 };
 
 /// What a scan over some filters reads of a table version.
@@ -191,16 +192,26 @@ impl ParquetTableBinding {
 }
 
 impl ParquetTableBinding {
-    /// The scan `compile_scan` builds, doing `deleted_rows` with the rows
-    /// the table format deleted.
-    fn compile_scan_delivering(
+    /// The scan `build_scan` makes of the file set this query was bound
+    /// against, less what the pushed predicates rule out: `build_scan` is
+    /// [`table_input_with_filter_and_eq_predicates`] or
+    /// [`table_input_marking_live_rows`], which differ in what they return.
+    fn compile_scan_with<Scan>(
         &self,
         dispatcher: &DataFlowDispatcher,
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
-        deleted_rows: DeletedRowDelivery,
-    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        build_scan: impl FnOnce(
+            &DataFlowDispatcher,
+            &Arc<ParquetTable>,
+            Projection,
+            bool,
+            Option<RowGroupFilter>,
+            Option<ScanOrder>,
+            Arc<Vec<ScanEqualityPredicate>>,
+        ) -> Scan,
+    ) -> CatalogResult<Scan> {
         // The file set this query was bound against, less what the pushed
         // predicates rule out by partition, by file bounds and by row-group
         // statistics.
@@ -231,7 +242,7 @@ impl ParquetTableBinding {
         // Order the scan by the Top-N's key so its boundary tightens after the
         // first row group and the rest get pruned, instead of racing file order.
         let scan_order = scan_order_from(&dynamic_filters);
-        Ok(table_input_with_filter_and_eq_predicates(
+        Ok(build_scan(
             dispatcher,
             &parquet,
             projection,
@@ -239,7 +250,6 @@ impl ParquetTableBinding {
             parquet.build_row_group_filter(dynamic_filters),
             scan_order,
             Arc::new(eq_predicates),
-            deleted_rows,
         ))
     }
 }
@@ -275,40 +285,33 @@ impl BoundTable for ParquetTableBinding {
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
-        self.compile_scan_delivering(
+        self.compile_scan_with(
             dispatcher,
             projection,
             dynamic_filters,
             emit_row_group_metadata,
-            DeletedRowDelivery::Dropped,
+            table_input_with_filter_and_eq_predicates,
         )
     }
 
     /// Whether a file the scan reads has deleted rows: with none, the scan
-    /// has no row to leave and feeds the filter as it feeds anything else.
+    /// has no row to leave marked.
     fn marks_deleted_rows_for_filter(&self) -> CatalogResult<bool> {
-        let parquet = self.load_pruned_parquet()?;
-        Ok(parquet
-            .row_groups
-            .iter()
-            .any(|row_group| row_group.deletes.is_some()))
+        Ok(self.load_pruned_parquet()?.has_deletes())
     }
 
-    /// The deleted rows stay in the batches, every one of which ends in the
-    /// column marking its live rows, for the filter to drop with its own:
-    /// the scan copies no row for them.
     fn compile_scan_into_filter(
         &self,
         dispatcher: &DataFlowDispatcher,
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
-    ) -> CatalogResult<RecordBatchOperatorSpec> {
-        self.compile_scan_delivering(
+    ) -> CatalogResult<MarkedRowsSpec> {
+        self.compile_scan_with(
             dispatcher,
             projection,
             dynamic_filters,
-            false,
-            DeletedRowDelivery::MarkedForFilter,
+            false, // emit_row_group_metadata
+            table_input_marking_live_rows,
         )
     }
 

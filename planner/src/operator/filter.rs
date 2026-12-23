@@ -8,7 +8,8 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use dispatch::arrays::take;
 use dispatch::memory::SlabAllocator;
 use dispatch::{
-    RecordBatchOperatorSpec, RowDelivery, RowSelection, SelectionScratch, UnaryError, UnaryResult,
+    MarkedRowsSpec, RecordBatchOperatorSpec, RowDelivery, RowSelection, SelectionScratch,
+    UnaryError, UnaryResult,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 pub struct Filter {
     pub conditions: Vec<Expression>,
     /// When survivors reach the operator below, decided by what that operator
-    /// is: the plan's `annotate_filter_delivery` pass sets this once the tree
+    /// is: the plan's `annotate_row_delivery` pass sets this once the tree
     /// is built. Coalesced until that pass says otherwise.
     pub delivery: RowDelivery,
 }
@@ -36,29 +37,24 @@ impl fmt::Display for Filter {
 }
 
 impl Filter {
-    /// `input_marks_deleted_rows` says whether every batch of `input` ends
-    /// in the column marking its live rows, as the scan right below leaves
-    /// it for this filter (see
-    /// [`crate::catalog::BoundTable::compile_scan_into_filter`]).
     pub(crate) fn compile(
         &self,
         input: RecordBatchOperatorSpec,
-        input_marks_deleted_rows: bool,
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let plan = Arc::new(ConditionPlan::new(&self.conditions)?);
-        let build_selector = move || {
-            let mut selector = plan.selector();
-            move |batch: &RecordBatch,
-                  allocator: &mut SlabAllocator,
-                  scratch: &mut SelectionScratch| {
-                selector.select(batch, allocator, scratch)
-            }
-        };
-        Ok(if input_marks_deleted_rows {
-            input.filter_marked_rows_with_delivery(build_selector, self.delivery)
-        } else {
-            input.filter_with_delivery(build_selector, self.delivery)
-        })
+        Ok(input.filter_with_delivery(move || plan.build_batch_selector(), self.delivery))
+    }
+
+    /// [`compile`](Self::compile) over the batches of the scan right below,
+    /// which leaves the rows its table's format deleted for this filter to
+    /// drop with the rows its conditions drop (see
+    /// [`crate::catalog::BoundTable::compile_scan_into_filter`]).
+    pub(crate) fn compile_over_marked_rows(
+        &self,
+        input: MarkedRowsSpec,
+    ) -> Result<RecordBatchOperatorSpec, Error> {
+        let plan = Arc::new(ConditionPlan::new(&self.conditions)?);
+        Ok(input.filter_with_delivery(move || plan.build_batch_selector(), self.delivery))
     }
 }
 
@@ -109,6 +105,23 @@ impl ConditionPlan {
             later_kernel_counts,
             later_columns_by_condition,
         })
+    }
+
+    /// A worker's [`selector`](Self::selector), as what a filter operator
+    /// calls with each batch.
+    fn build_batch_selector(
+        self: &Arc<Self>,
+    ) -> impl FnMut(
+        &RecordBatch,
+        &mut SlabAllocator,
+        &mut SelectionScratch,
+    ) -> UnaryResult<RowSelection>
+    + Send
+    + use<> {
+        let mut selector = self.selector();
+        move |batch: &RecordBatch, allocator: &mut SlabAllocator, scratch: &mut SelectionScratch| {
+            selector.select(batch, allocator, scratch)
+        }
     }
 
     /// A worker's selector over the plan: its own evaluators and scratch.
