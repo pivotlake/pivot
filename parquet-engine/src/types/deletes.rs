@@ -60,16 +60,15 @@ pub struct UnreadableDeletesError {
     pub source: DeleteError,
 }
 
-/// The rows deleted from a data file, as a scan gathered them from what it
-/// read and what the cache of deleted rows kept, are not as many as the
-/// table's metadata counts in the objects they are stored in.
+/// The rows a blob deletes from a data file are not as many as the table's
+/// metadata counts in it.
 #[derive(Debug, thiserror::Error)]
-#[error("the deleted rows in {objects} are {gathered}, and the table's metadata counts {counted}")]
+#[error("the deleted rows in `{blob}` are {opened}, and the table's metadata counts {counted}")]
 pub struct MiscountedDeletesError {
-    /// The objects the positions are stored in, each quoted.
-    pub objects: String,
+    /// The object the blob is stored in.
+    pub blob: String,
     pub counted: u64,
-    pub gathered: u64,
+    pub opened: u64,
 }
 
 /// A slice of an object holding every deleted position of a data file as a
@@ -123,7 +122,7 @@ pub struct FileDeletes {
     /// file, or takes the rows Parquet files delete from the cache of
     /// deleted rows.
     unread: Option<UnreadDeletes>,
-    /// How many of the file's rows are deleted in all, when the table's
+    /// How many of the file's rows its blob deletes, when the table's
     /// metadata counts them exactly.
     deleted_row_count: Option<u64>,
     /// How many rows the file stores, deleted ones included.
@@ -132,9 +131,11 @@ pub struct FileDeletes {
 
 impl FileDeletes {
     /// The deletes of a file whose `read_positions` are read and whose
-    /// `unread` hold the rest, `deleted_row_count` rows in all when the
-    /// table's metadata counts them exactly. A blob holds every deleted
-    /// position of its file, so it comes with none read.
+    /// `unread` hold the rest. A blob holds every deleted position of its
+    /// file, so it comes with none read, and with `deleted_row_count`, how
+    /// many rows it deletes, when the table's metadata counts them exactly.
+    /// Nothing counts the rows Parquet files delete, which may hold a
+    /// position more than once.
     pub fn new(
         read_positions: Option<RoaringTreemap>,
         unread: Option<UnreadDeletes>,
@@ -152,6 +153,10 @@ impl FileDeletes {
             }
             None => {}
         }
+        assert!(
+            deleted_row_count.is_none() || matches!(unread, Some(UnreadDeletes::Blob(_))),
+            "only a blob's deleted rows are counted"
+        );
         Self {
             read_positions: read_positions
                 .map(|positions| Arc::new(DeletionBitmap::from_treemap(&positions))),
@@ -186,7 +191,7 @@ impl FileDeletes {
         self.unread.as_ref()
     }
 
-    /// How many of the file's rows are deleted in all, when the table's
+    /// How many of the file's rows its blob deletes, when the table's
     /// metadata counts them exactly.
     pub fn deleted_row_count(&self) -> Option<u64> {
         self.deleted_row_count
@@ -202,32 +207,14 @@ impl FileDeletes {
         checksum: BlobChecksum,
     ) -> Result<DeletionBitmap, DeleteError> {
         let deleted = (blob.open)(bytes, self.stored_row_count, checksum)?;
-        self.check_gathered_row_count(deleted.count_deleted_in(0..u64::MAX))?;
-        Ok(deleted)
-    }
-
-    /// Refuse `gathered`, how many positions a scan gathered as deleted
-    /// from the file, every one of them, when they are not as many as the
-    /// table's metadata counts: a count of the file's rows is answered from
-    /// that count with nothing read.
-    pub(crate) fn check_gathered_row_count(
-        &self,
-        gathered: u64,
-    ) -> Result<(), MiscountedDeletesError> {
-        let Some(counted) = self.deleted_row_count else {
-            return Ok(());
-        };
-        if gathered == counted {
-            return Ok(());
+        let opened = deleted.count_deleted_in(0..u64::MAX);
+        match self.deleted_row_count {
+            Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {
+                blob: blob.slice.file.file.path.to_string(),
+                counted,
+                opened,
+            })),
+            _ => Ok(deleted),
         }
-        let mut objects = Vec::new();
-        if let Some(unread) = &self.unread {
-            unread.visit_files(|file| objects.push(format!("`{}`", file.file.path)));
-        }
-        Err(MiscountedDeletesError {
-            objects: objects.join(", "),
-            counted,
-            gathered,
-        })
     }
 }

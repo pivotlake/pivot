@@ -642,16 +642,13 @@ impl Table {
     }
 
     /// The live rows, deleted ones excluded: the rows of the data files less
-    /// the rows their delete files delete, read from the manifests alone.
-    /// Deletion vectors are counted from the delete manifests; with a
-    /// position-delete file among the delete files, the data files are
-    /// listed too, since which of them each applies to decides the count.
+    /// the rows their deletion vectors delete, read from the manifests alone.
     ///
-    /// Older writers may omit counts, the position-delete files of a data
-    /// file may not say how many of its rows they delete without being read,
-    /// and a manifest may fail to read or hold a delete file that is not
-    /// applied; planning then has no statistic and COUNT uses the ordinary
-    /// scan, which applies the deletes or reports what is wrong.
+    /// Older writers may omit counts, no manifest counts the rows a
+    /// position-delete file deletes, and a manifest may fail to read or hold
+    /// a delete file that is not applied; planning then has no statistic and
+    /// COUNT uses the ordinary scan, which applies the deletes or reports
+    /// what is wrong.
     pub fn count_live_rows(&self) -> Option<i64> {
         let rows = self.manifest_list.count_rows()?;
         let delete_manifests = self
@@ -659,25 +656,7 @@ impl Table {
             .ok()?;
         let delete_files =
             locate_delete_files(&delete_manifests, self.format_version(), &self.location).ok()?;
-        let deleted = if delete_files.has_position_deletes() {
-            let selector = FileSelector::new(&self.metadata_file.metadata, &[]).ok()?;
-            let SelectedFiles {
-                files,
-                uris_spelled_otherwise,
-                sequence_numbers,
-                read_parts,
-                ..
-            } = self.select_scan_files(&selector).ok()?;
-            self.cache_slot.cache.mark_manifest_parts_used(
-                self.cache_slot.table_id,
-                self.format_version(),
-                &read_parts,
-            );
-            let scanned = list_scanned_files(&files, &uris_spelled_otherwise, &sequence_numbers);
-            delete_files.count_rows_deleted_from(&scanned).ok()??
-        } else {
-            delete_files.count_rows_deletion_vectors_delete().ok()?
-        };
+        let deleted = delete_files.count_deleted_rows().ok()??;
         rows.checked_sub(i64::try_from(deleted).ok()?)
     }
 

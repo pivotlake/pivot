@@ -3,8 +3,10 @@
 //! file whose manifest entry rules out every file the scan reads is not read
 //! at all, and one whose entry says it names a single data file is read by
 //! the scan of that file, not when the scan is selected. A data file with a
-//! deletion vector loses the rows the vector names and no other. The tests
-//! show what is read with a delete file the store does not hold.
+//! deletion vector loses the rows the vector names and no other. Rows are
+//! counted from the manifests only where every delete file is a deletion
+//! vector. The tests show what is read with a delete file the store does not
+//! hold.
 
 mod support;
 
@@ -198,6 +200,28 @@ fn write_deletion_vector_of(
         .referenced_data_file(Some(data_file_uri.to_string()))
         .content_offset(Some(0))
         .content_size_in_bytes(Some(blob.len() as i64))
+        .build()
+        .unwrap()
+}
+
+/// The manifest entry of a deletion vector of `deleted_rows` rows of the
+/// data file `data_file`, in the Puffin file `name`, which the store does not
+/// hold: whatever reads the vector fails.
+fn build_absent_deletion_vector(
+    fixture: &Fixture,
+    name: &str,
+    data_file: &str,
+    deleted_rows: u64,
+) -> DataFile {
+    DataFileBuilder::default()
+        .content(DataContentType::PositionDeletes)
+        .file_path(build_uri(fixture, name))
+        .file_format(DataFileFormat::Puffin)
+        .file_size_in_bytes(100)
+        .record_count(deleted_rows)
+        .referenced_data_file(Some(build_uri(fixture, data_file)))
+        .content_offset(Some(0))
+        .content_size_in_bytes(Some(100))
         .build()
         .unwrap()
 }
@@ -437,16 +461,48 @@ async fn a_position_delete_file_naming_one_data_file_is_read_by_the_scan_of_that
 }
 
 #[tokio::test]
-async fn rows_are_counted_from_the_entry_of_the_one_position_delete_file_of_a_data_file() {
+async fn rows_are_counted_by_reading_the_one_position_delete_file_of_a_data_file() {
     let (fixture, table) = create_table_of_two_files().await;
-    let mut entry = build_absent_position_deletes(&fixture, "deletes.parquet");
+    let mut entry = write_position_deletes(&fixture, "deletes.parquet", "a.parquet", &[3]);
     let delete_file = reference_data_file(&fixture, &mut entry, "a.parquet");
     let table = commit_delete_file(&fixture, &table, delete_file).await;
 
     let counted_from_metadata = table.count_live_rows();
     let counted_by_a_scan = count_live_rows(&table);
 
-    assert_eq!((counted_from_metadata, counted_by_a_scan), (Some(19), 19));
+    assert_eq!((counted_from_metadata, counted_by_a_scan), (None, 19));
+}
+
+#[tokio::test]
+async fn a_position_a_delete_file_names_twice_is_deleted_once() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let mut entry = write_position_deletes(&fixture, "deletes.parquet", "a.parquet", &[3, 3]);
+    let delete_file = reference_data_file(&fixture, &mut entry, "a.parquet");
+    let table = commit_delete_file(&fixture, &table, delete_file).await;
+
+    let deleted = list_deleted_rows(&table, &[]);
+    let counted_by_a_scan = count_live_rows(&table);
+
+    assert_eq!(
+        deleted,
+        [
+            ("a.parquet".to_string(), vec![3]),
+            ("b.parquet".to_string(), vec![])
+        ]
+    );
+    assert_eq!(counted_by_a_scan, 19);
+}
+
+#[tokio::test]
+async fn rows_are_counted_from_the_entries_of_deletion_vectors_with_none_read() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletion_vector = build_absent_deletion_vector(&fixture, "vectors.puffin", "a.parquet", 2);
+    let table = commit_delete_file(&fixture, &table, deletion_vector).await;
+
+    let counted_from_metadata = table.count_live_rows();
+    let counted_by_a_scan = count_live_rows(&table);
+
+    assert_eq!((counted_from_metadata, counted_by_a_scan), (Some(18), 18));
 }
 
 #[tokio::test]
@@ -480,36 +536,37 @@ async fn rows_are_counted_by_reading_a_position_delete_file_that_may_name_two_da
 }
 
 #[tokio::test]
-async fn a_scan_counting_rows_reads_the_position_deletes_of_only_the_files_no_entry_counts() {
+async fn a_scan_counting_rows_reads_position_delete_files_and_no_deletion_vector() {
     let (fixture, table) = create_table_of_two_files().await;
-    let mut counted = build_absent_position_deletes(&fixture, "counted.parquet");
+    let deletion_vector = build_absent_deletion_vector(&fixture, "vectors.puffin", "a.parquet", 1);
     let mut first = write_position_deletes(&fixture, "first.parquet", "b.parquet", &[0, 3]);
     let mut second = write_position_deletes(&fixture, "second.parquet", "b.parquet", &[3, 5]);
     let delete_files = vec![
-        reference_data_file(&fixture, &mut counted, "a.parquet"),
+        deletion_vector,
         reference_data_file(&fixture, &mut first, "b.parquet"),
         reference_data_file(&fixture, &mut second, "b.parquet"),
     ];
     let table = commit_delete_files(&fixture, &table, delete_files).await;
 
+    let counted_from_metadata = table.count_live_rows();
     let counted_by_a_scan = count_live_rows(&table);
 
-    assert_eq!(counted_by_a_scan, 16);
+    assert_eq!((counted_from_metadata, counted_by_a_scan), (None, 16));
 }
 
 #[tokio::test]
-async fn a_position_delete_file_of_a_data_file_the_table_does_not_hold_deletes_no_counted_row() {
+async fn a_position_delete_file_of_a_data_file_the_table_does_not_hold_deletes_no_row() {
     let (fixture, table) = create_table_of_two_files().await;
     let mut entry = build_absent_position_deletes(&fixture, "deletes.parquet");
     let delete_file = reference_data_file(&fixture, &mut entry, "rewritten.parquet");
 
     let table = commit_delete_file(&fixture, &table, delete_file).await;
 
-    assert_eq!(table.count_live_rows(), Some(20));
+    assert_eq!(count_live_rows(&table), 20);
 }
 
 #[tokio::test]
-async fn a_position_delete_file_older_than_its_data_file_deletes_no_counted_row() {
+async fn a_position_delete_file_older_than_its_data_file_deletes_no_row() {
     let (fixture, table) = create_table_of_two_files().await;
     let mut deletes = build_absent_position_deletes(&fixture, "deletes.parquet");
     let delete_file = reference_data_file(&fixture, &mut deletes, "c.parquet");
@@ -521,25 +578,7 @@ async fn a_position_delete_file_older_than_its_data_file_deletes_no_counted_row(
     )
     .await;
 
-    assert_eq!(table.count_live_rows(), Some(30));
-}
-
-#[tokio::test]
-async fn a_scan_refuses_a_position_delete_file_of_other_rows_than_its_entry_counts() {
-    let (fixture, table) = create_table_of_two_files().await;
-    let mut entry = write_position_deletes(&fixture, "deletes.parquet", "a.parquet", &[0, 3]);
-    entry.record_count(5);
-    let delete_file = reference_data_file(&fixture, &mut entry, "a.parquet");
-    let table = commit_delete_file(&fixture, &table, delete_file).await;
-
-    let selection = table.select_scan(&[]).unwrap();
-    let scan = scan_deleted_rows(selected(&table, &[]), &selection);
-
-    let error = scan.unwrap_err();
-    assert!(
-        error.contains("deletes.parquet") && error.contains("are 2") && error.contains("counts 5"),
-        "{error}"
-    );
+    assert_eq!(count_live_rows(&table), 30);
 }
 
 #[tokio::test]

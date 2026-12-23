@@ -22,10 +22,12 @@
 //! writer adding the vector merges into it every position the file's
 //! position-delete files delete, so those are passed over for that file.
 //!
-//! How many rows a data file has lost is taken from the entries where they
-//! say (see [`count_rows_entries_delete`]), so a count of the table's rows
-//! reads no deleted position of such a file. A scan that does read them
-//! refuses positions that are not as many as the entry counted.
+//! How many rows a deletion vector deletes is taken from its entry, so a
+//! count of the rows of a table whose every delete file is one reads no
+//! deleted position, and a scan that opens a vector refuses positions that
+//! are not as many as its entry counted. No entry counts the rows
+//! position-delete files delete: an entry counts its file's rows, and a
+//! position may be in more than one of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -100,9 +102,6 @@ struct PositionDeleteFile {
     size: u64,
     /// The file applies to data files of this sequence number or older.
     sequence_number: u64,
-    /// How many rows the file holds, each naming one position, which the
-    /// entry records as `record_count`.
-    position_count: u64,
     /// The one data file every row names, when the entry records it.
     referenced_data_file: Option<String>,
     /// The bounds of the file-path column, when the entry records them.
@@ -134,28 +133,6 @@ impl PositionDeleteFile {
             (None, Some((lower, upper))) if lower == upper => Some(lower),
             (None, _) => None,
         }
-    }
-}
-
-/// How many rows position-delete files delete from one data file, when their
-/// manifest entries alone say. `files_naming_only_it` are those that apply
-/// to the data file and whose every row names it, and
-/// `is_named_by_other_files` tells whether a file that may name several data
-/// files deletes from it too, or may.
-///
-/// No file deletes nothing, and one file naming only the data file deletes
-/// as many rows as it holds positions. The entries do not say otherwise: two
-/// files may each hold the same position, written by commits that did not
-/// see one another's, and a file naming several data files does not count
-/// its positions per data file.
-fn count_rows_entries_delete(
-    files_naming_only_it: &[&PositionDeleteFile],
-    is_named_by_other_files: bool,
-) -> Option<u64> {
-    match (files_naming_only_it, is_named_by_other_files) {
-        ([], false) => Some(0),
-        ([only_file], false) => Some(only_file.position_count),
-        _ => None,
     }
 }
 
@@ -218,11 +195,11 @@ impl<'d> PositionDeletesByReach<'d> {
 ///
 /// A file with no deletion vector loses the rows its position-delete files
 /// name. Each of those whose every row names the file is left for the scan
-/// to read too, and comes back as where it is stored. A position-delete file
-/// that may name several data files is read here, when its sequence number
-/// and the URIs it may name admit one of `files` with no deletion vector,
-/// and only its rows naming such a file count: their positions come back
-/// read.
+/// to read too, and comes back as where it is stored, with no count of the
+/// rows they delete. A position-delete file that may name several data files
+/// is read here, when its sequence number and the URIs it may name admit one
+/// of `files` with no deletion vector, and only its rows naming such a file
+/// count: their positions come back read.
 pub(crate) fn locate_file_deletes(
     manifests: &[DeleteManifest],
     format_version: FormatVersion,
@@ -256,10 +233,6 @@ pub(crate) fn locate_file_deletes(
             if read.is_none() && files_naming_only_it.is_empty() {
                 return Ok(None);
             }
-            // The files naming several data files are read: a row of one
-            // names this file exactly when it has positions read.
-            let deleted_row_count =
-                count_rows_entries_delete(&files_naming_only_it, read.is_some());
             let position_files = files_naming_only_it
                 .into_iter()
                 .map(|delete_file| {
@@ -272,7 +245,7 @@ pub(crate) fn locate_file_deletes(
                 .collect::<Result<Vec<_>>>()?;
             let unread =
                 (!position_files.is_empty()).then(|| UnreadDeletes::ParquetFiles(position_files));
-            Ok(Some(FileDeletes::new(read, unread, deleted_row_count)))
+            Ok(Some(FileDeletes::new(read, unread, None)))
         })
         .collect()
 }
@@ -489,51 +462,15 @@ fn build_position_delete_columns() -> TableColumns {
 }
 
 impl DeleteFiles {
-    /// Whether a position-delete file is among them: how many rows they
-    /// delete then depends on the data files of the snapshot (see
-    /// [`count_rows_deleted_from`](Self::count_rows_deleted_from)).
-    pub(crate) fn has_position_deletes(&self) -> bool {
-        !self.position_deletes.is_empty()
-    }
-
-    /// How many rows the deletion vectors delete in all, from their entries
-    /// alone: the sum of their counts, each exact.
-    pub(crate) fn count_rows_deletion_vectors_delete(&self) -> Result<u64> {
-        sum_deleted_rows(&self.deletion_vectors)
-    }
-
-    /// How many rows the delete files delete from `files`, every data file
-    /// of the snapshot, from their entries alone. A file's deletion vector
-    /// counts its rows, and so do the position-delete files that apply to a
-    /// file with none, where their entries say (see
-    /// [`count_rows_entries_delete`]). `None` when those of one file do not,
-    /// or the total overflows.
-    pub(crate) fn count_rows_deleted_from(&self, files: &[ScannedFile]) -> Result<Option<u64>> {
-        let position_deletes = PositionDeletesByReach::split(&self.position_deletes);
-        let mut total = 0u64;
-        for file in files {
-            let deleted_rows = match self.deletion_vectors.get(file.scan_uri) {
-                Some(deletion_vector) => deletion_vector.deleted_row_count,
-                None => {
-                    let files_naming_only_it = position_deletes.list_files_naming_only(file);
-                    let is_named_by_other_files = position_deletes
-                        .of_several_data_files
-                        .iter()
-                        .any(|other| other.may_delete_from(file.file_uri, file.sequence_number));
-                    let counted =
-                        count_rows_entries_delete(&files_naming_only_it, is_named_by_other_files);
-                    let Some(deleted_rows) = counted else {
-                        return Ok(None);
-                    };
-                    deleted_rows
-                }
-            };
-            let Some(counted) = total.checked_add(deleted_rows) else {
-                return Ok(None);
-            };
-            total = counted;
+    /// How many rows the delete files delete in all, from their entries
+    /// alone: the sum of the deletion vectors' counts, each exact. `None`
+    /// with a position-delete file among them, which no entry counts the
+    /// rows of.
+    pub(crate) fn count_deleted_rows(&self) -> Result<Option<u64>> {
+        if !self.position_deletes.is_empty() {
+            return Ok(None);
         }
-        Ok(Some(total))
+        sum_deleted_rows(&self.deletion_vectors).map(Some)
     }
 }
 
@@ -665,7 +602,6 @@ fn describe_position_delete_file(
         size: file.file_size_in_bytes(),
         sequence_number: u64::try_from(sequence_number)
             .map_err(|_| invalid("its sequence number is negative"))?,
-        position_count: file.record_count(),
         referenced_data_file: file.referenced_data_file(),
         path_bounds,
     })
@@ -754,21 +690,6 @@ mod tests {
             manifest: build_manifest(files),
         };
         locate_delete_files(&[manifest], FormatVersion::V3, &table_location())
-    }
-
-    /// How many rows one delete manifest adding `files` deletes from
-    /// `data_files`, each a data file older than the manifest.
-    fn count(files: Vec<DataFile>, data_files: &[&str]) -> Option<u64> {
-        let scanned: Vec<ScannedFile> = data_files
-            .iter()
-            .map(|uri| ScannedFile {
-                scan_uri: uri,
-                file_uri: uri,
-                sequence_number: 1,
-            })
-            .collect();
-        let located = locate(files, 2).unwrap();
-        located.count_rows_deleted_from(&scanned).unwrap()
     }
 
     /// A deletion vector of `deleted_rows` rows of `data_file`, in `puffin`.
@@ -948,33 +869,24 @@ mod tests {
     }
 
     #[test]
-    fn deleted_rows_are_counted_where_one_delete_file_names_only_the_data_file() {
+    fn deleted_rows_are_counted_only_when_every_delete_file_is_a_deletion_vector() {
         let vector_of_a = || {
             deletion_vector("dv.puffin", "file:///t/a.parquet", 3)
                 .build()
                 .unwrap()
         };
-        let positions_of_b = |path: &str| {
-            position_delete_file(path, 2)
-                .referenced_data_file(Some("file:///t/b.parquet".into()))
-                .build()
-                .unwrap()
-        };
-        let positions_of_any_file = position_delete_file("any.parquet", 4).build().unwrap();
-        let data_files = ["file:///t/a.parquet", "file:///t/b.parquet"];
+        let positions_of_b = position_delete_file("b.parquet", 2)
+            .referenced_data_file(Some("file:///t/b.parquet".into()))
+            .build()
+            .unwrap();
 
-        let one_delete_file_each = count(
-            vec![vector_of_a(), positions_of_b("b-1.parquet")],
-            &data_files,
-        );
-        let two_delete_files_of_b = count(
-            vec![positions_of_b("b-1.parquet"), positions_of_b("b-2.parquet")],
-            &data_files,
-        );
-        let a_delete_file_of_any_file = count(vec![positions_of_any_file], &data_files);
+        let vectors_alone = locate(vec![vector_of_a()], 2).unwrap();
+        let with_a_position_delete_file = locate(vec![vector_of_a(), positions_of_b], 2).unwrap();
 
-        assert_eq!(one_delete_file_each, Some(5));
-        assert_eq!(two_delete_files_of_b, None);
-        assert_eq!(a_delete_file_of_any_file, None);
+        assert_eq!(vectors_alone.count_deleted_rows().unwrap(), Some(3));
+        assert_eq!(
+            with_a_position_delete_file.count_deleted_rows().unwrap(),
+            None
+        );
     }
 }
