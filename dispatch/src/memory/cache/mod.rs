@@ -51,7 +51,7 @@ mod setup;
 mod slot_tenants;
 
 pub use cached::Cached;
-pub use compressed::{CompressedCache, MissingExtent};
+pub use compressed::{CompressedCache, MissingExtent, ResidentRange};
 pub use decompressed_page::{DecompressedPage, DecompressedPageMeta, PageCaches};
 pub use deleted_rows::{DeletedRows, DeletedRowsMeta, ObjectLocation};
 pub use derived_cache::{Cache, CacheKey, Segment};

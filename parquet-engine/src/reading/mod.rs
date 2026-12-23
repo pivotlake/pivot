@@ -20,7 +20,7 @@
 mod fetching;
 pub use fetching::{RowGroupFetcherFactory, RowGroupInjectorFactory};
 
-mod deleted_positions;
+pub(crate) mod deleted_positions;
 
 mod indexer;
 pub use indexer::IndexerFactory;

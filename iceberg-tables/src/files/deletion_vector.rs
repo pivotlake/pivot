@@ -7,10 +7,12 @@
 //! [`parquet_engine::DeletionBitmap`]).
 //!
 //! So a scan reads the vector where the blob's bytes are
-//! ([`open_deletion_vector`]): the frame and the CRC are checked, every time
-//! the blob is opened, and nothing is decoded.
+//! ([`open_deletion_vector`]) and nothing is decoded. The frame is checked
+//! every time the blob is opened. The CRC is computed for bytes that have
+//! not passed it, and not again for the very bytes that have (see
+//! [`BlobChecksum`]).
 
-use parquet_engine::{DeletionBitmap, SegmentedBytes};
+use parquet_engine::{BlobChecksum, DeletionBitmap, SegmentedBytes};
 
 const MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
 /// How many bytes frame the vector: the length, the magic and the CRC.
@@ -18,10 +20,12 @@ const LENGTH_BYTES: usize = 4;
 const CRC_BYTES: usize = 4;
 
 /// The positions the deletion vector `blob` deletes from a data file of
-/// `row_count` rows, read where the blob's bytes are.
+/// `row_count` rows, read where the blob's bytes are. The CRC is computed
+/// unless `checksum` says these bytes passed it.
 pub(crate) fn open_deletion_vector(
     blob: SegmentedBytes,
     row_count: u64,
+    checksum: BlobChecksum,
 ) -> Result<DeletionBitmap, String> {
     let ends_short = |short: usize| format!("it ends {short} bytes short");
     if blob.len() < LENGTH_BYTES {
@@ -39,14 +43,16 @@ pub(crate) fn open_deletion_vector(
         ));
     }
     let body = LENGTH_BYTES..LENGTH_BYTES + length;
-    let stored_crc = read_u32(&blob, body.end);
-    let mut crc = crc32fast::Hasher::new();
-    blob.visit_slices(body.clone(), |bytes| crc.update(bytes));
-    let computed_crc = crc.finalize();
-    if computed_crc != stored_crc {
-        return Err(format!(
-            "CRC mismatch: computed {computed_crc:#010x}, stored {stored_crc:#010x}"
-        ));
+    if checksum == BlobChecksum::Unverified {
+        let stored_crc = read_u32(&blob, body.end);
+        let mut crc = crc32fast::Hasher::new();
+        blob.visit_slices(body.clone(), |bytes| crc.update(bytes));
+        let computed_crc = crc.finalize();
+        if computed_crc != stored_crc {
+            return Err(format!(
+                "CRC mismatch: computed {computed_crc:#010x}, stored {stored_crc:#010x}"
+            ));
+        }
     }
     if length < MAGIC.len() {
         return Err(ends_short(MAGIC.len() - length));
@@ -90,7 +96,7 @@ mod tests {
     fn open(blob: &[u8], segment_len: usize, row_count: u64) -> Result<Vec<u64>, String> {
         let segments = blob.chunks(segment_len).map(bytes::Bytes::copy_from_slice);
         let blob = SegmentedBytes::new(segments.collect());
-        let deleted = open_deletion_vector(blob, row_count)?;
+        let deleted = open_deletion_vector(blob, row_count, BlobChecksum::Unverified)?;
         Ok(deleted.list_deleted_in(0..row_count))
     }
 
@@ -118,6 +124,18 @@ mod tests {
         let error = open(&blob, 5, 10).unwrap_err();
 
         assert!(error.contains("CRC mismatch"), "{error}");
+    }
+
+    #[test]
+    fn opens_bytes_that_passed_the_crc_without_computing_it() {
+        let mut blob = blob_of(&[3u64, 7].into_iter().collect());
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+        let blob = SegmentedBytes::new(vec![bytes::Bytes::from(blob)]);
+
+        let deleted = open_deletion_vector(blob, 10, BlobChecksum::Verified).unwrap();
+
+        assert_eq!(deleted.list_deleted_in(0..10), [3, 7]);
     }
 
     #[test]

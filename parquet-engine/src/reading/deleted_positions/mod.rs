@@ -1,10 +1,10 @@
 //! The stages that gather the deleted positions planning left unread (see
 //! [`UnreadDeletes`]) from what a scan's fetcher read of them.
 //!
-//! The fetcher claims a file whose positions are still to be read, reads
-//! each object they are stored in, and hands each read on as one
-//! [`FetchedPositions`] (see [`crate::reading::fetching`]). The stages here
-//! take it from there:
+//! The fetcher claims a file with row groups that wait for a read of its
+//! positions, reads each object they are stored in, and hands each read on
+//! as one [`FetchedPositions`] (see [`crate::reading::fetching`]). The
+//! stages here take it from there:
 //!
 //! - A [`FetchedPositionsDecoder`] takes a blob, a roaring bitmap of every
 //!   position deleted from its file, as the file's positions: they are read
@@ -20,22 +20,31 @@
 //! one [`GatheredPositions`], a bit per row in ring memory, by whichever
 //! workers decode the files. The worker that gathers the last of them
 //! writes them as a roaring bitmap, the form a scan reads deleted positions
-//! in (see [`crate::types::deletion_bitmap`]), and queues the file's row
-//! groups, each holding the bitmap from then on, for any worker's fetcher
-//! to claim like the row groups of the files with nothing to read (see
-//! [`FilesAwaitingDeletes::release`]).
+//! in (see [`crate::types::deletion_bitmap`]), and queues the row groups
+//! that waited for them, each holding the bitmap from then on, for any
+//! worker's fetcher to claim like the row groups of the files with nothing
+//! to read (see [`FilesAwaitingDeletes::release`]).
 //!
 //! The bitmap is written into the cache of deleted rows (see [`cache`]), one
 //! per data file with the objects it was gathered from, and the row groups
-//! read it there. A fetcher that claims a file whose every object the bitmap
-//! kept there covers takes it and queues the file's row groups at once: it
-//! reads no object, and none of these stages hears of the file. Where the
-//! bitmap covers only some of the file's objects, the fetcher reads the
+//! read it there. A scan that finds, when it fills its queues, that the
+//! bitmap kept there covers a file's every object queues the file's row
+//! groups like any other, and each takes the bitmap when it is claimed (see
+//! [`CachedDeletes`]): the scan reads no object of the file, and none of
+//! these stages hears of it. So does a fetcher that claims a file whose
+//! bitmap was kept since: it queues the file's row groups at once. Where
+//! the bitmap covers only some of the file's objects, the fetcher reads the
 //! others, and the positions gathered from them are added to those it
 //! holds.
 //!
 //! So a blob is kept once, as the bytes the fetcher read, in the compressed
-//! cache: every scan reads its positions there. A Parquet file is kept as
+//! cache: every scan reads its positions there, a row group as it is
+//! claimed while the cache holds every byte of the blob, and through a read
+//! by the fetcher otherwise. The bytes a read hands back are checked
+//! against the blob's checksum, and so are those the first claim finds in
+//! the cache: the cache notes them as checked, and no claim after it
+//! computes the checksum of those bytes again (see
+//! [`CachedDeletes::find`]). A Parquet file is kept as
 //! those bytes and as the positions gathered from it. Its pages are
 //! decompressed into working memory and gone once decoded: none is looked
 //! for in the decompressed cache and none is kept there. A scan that does
@@ -54,7 +63,7 @@
 mod cache;
 mod parquet_files;
 
-pub(crate) use cache::{DeletedRowsKey, KeptDeletedRows};
+pub(crate) use cache::{CachedDeletes, DeletedRowsKey, KeptDeletedRows};
 pub(crate) use parquet_files::{
     DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
 };
@@ -63,7 +72,8 @@ use crate::reading::fetching::{
     FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
 };
 use crate::types::deletes::{
-    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes, UnreadableDeletesError,
+    BlobChecksum, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes,
+    UnreadableDeletesError,
 };
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
@@ -234,10 +244,11 @@ impl GatheredPositions {
         Ok(self.deleted.get_or_init(|| deleted))
     }
 
-    /// Release the data file with `bytes`, the bytes of `blob`, as its
-    /// positions: read where they are, with nothing gathered and nothing
-    /// kept in the cache of deleted rows. Refused when the positions are not
-    /// as many as the table's metadata counts.
+    /// Release the data file with `bytes`, the bytes of `blob` as a read
+    /// handed them back, as its positions: read where they are, with nothing
+    /// gathered and nothing kept in the cache of deleted rows. Refused when
+    /// the bytes fail the blob's checksum, and when the positions are not as
+    /// many as the table's metadata counts.
     fn release_in_place(
         &self,
         files: &FilesAwaitingDeletes,
@@ -251,9 +262,9 @@ impl GatheredPositions {
             file,
             read_ahead_charge,
         } = claimed.expect("a file is released once");
-        let deletes = file.deletes().clone();
-        let deleted = (blob.open)(bytes, deletes.stored_row_count())?;
-        deletes.check_gathered_row_count(deleted.count_deleted_in(0..u64::MAX))?;
+        let deleted = file
+            .deletes()
+            .open_blob(blob, bytes, BlobChecksum::Unverified)?;
         files.release(file, &Arc::new(deleted));
         // The file counts against the budget until its row groups are queued.
         drop(read_ahead_charge);
@@ -399,9 +410,10 @@ impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
         Ok(())
     }
 
-    /// A file not yet released keeps every worker's decoder from finishing:
-    /// a read of its positions may still be handed on, to any of them.
+    /// A row group that still waits for its file's deleted rows keeps every
+    /// worker's decoder from finishing: a read of the file's positions may
+    /// still be handed on, to any of them.
     fn has_pending_work(&self) -> bool {
-        self.files.has_unreleased_files()
+        self.files.has_row_groups_awaiting_deletes()
     }
 }

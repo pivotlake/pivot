@@ -295,12 +295,12 @@ fn locate_deletion_vector(
         });
     }
     let data_file = file.scan_uri.to_string();
-    let open: OpenDeletedPositions = Arc::new(move |blob, row_count| {
+    let open: OpenDeletedPositions = Arc::new(move |blob, row_count, checksum| {
         let invalid = |message: String| Error::DeletionVector {
             file: data_file.clone(),
             message,
         };
-        Ok(open_deletion_vector(blob, row_count).map_err(invalid)?)
+        Ok(open_deletion_vector(blob, row_count, checksum).map_err(invalid)?)
     });
     Ok(DeletedPositionsBlob {
         slice: FileSlice {

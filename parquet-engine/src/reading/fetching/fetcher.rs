@@ -43,23 +43,24 @@
 //! # Deleted positions
 //!
 //! A table scan's fetcher also reads the positions a table format deleted
-//! from a file, for the files that came with some still to be read (see
-//! [`FilesAwaitingDeletes`]). It claims such a file as it claims a read, and
-//! is then the only one to read the objects the file's positions are stored
-//! in. It decodes none of them: each read that has come back is handed on to
-//! the stages that gather the positions (see
-//! [`crate::reading::deleted_positions`]), which queue the file's row groups
-//! once they hold every position. Those row groups then reach a fetcher like
-//! any other: on its input channel when expected to be in memory, and among
+//! from a file, for the row groups that wait for a read of them (see
+//! [`FilesAwaitingDeletes`]): every row group of a file whose deleted rows
+//! no cache seemed to hold when the scan's queues were filled, which the
+//! fetcher claims as it claims a read, and a row group whose claim found
+//! the caches holding its file's deleted rows no longer. It is then the
+//! only one to read, for those row groups, the objects the file's positions
+//! are stored in. It decodes none of them: each read that has come back is
+//! handed on to the stages that gather the positions (see
+//! [`crate::reading::deleted_positions`]), which queue the row groups once
+//! they hold every position. Those row groups then reach a fetcher like any
+//! other: on its input channel when expected to be in memory, and among
 //! what is expected to need a read otherwise.
 //!
-//! A file whose deleted rows the cache of deleted rows keeps has none of
-//! this done (see [`crate::reading::deleted_positions`]): the fetcher that
-//! claims it takes the rows from the cache and queues the file's row groups
-//! at once, with nothing read and nothing counted against the budget. So
-//! the files with a row group that waits for nothing else, which are claimed
-//! first, are all queued before such a scan asks for a read, each row group
-//! holding its file's rows in the cache until it is worked on.
+//! When the cache of deleted rows keeps the file's rows by the time the
+//! fetcher comes to read them (see [`crate::reading::deleted_positions`]),
+//! none of this is done: the fetcher takes the rows from the cache and
+//! queues the row groups at once, with nothing read and nothing counted
+//! against the budget.
 //!
 //! Where the cache keeps the rows of only some of the objects a file's
 //! positions are stored in, the fetcher reads the others alone, and the
@@ -67,18 +68,17 @@
 //!
 //! The order of the next read asked for is then:
 //!
-//! 1. the positions of a file with a row group whose every page of the
-//!    columns the scan reads was in the decompressed cache when the scan
-//!    started, which that row group needs nothing else to be worked on;
+//! 1. the positions of the file of a row group that was claimed as one
+//!    expected to be in memory and found its file's deleted rows cached no
+//!    longer, which that row group may need nothing else to be worked on;
 //! 2. an uncached row group;
 //! 3. whatever the scan's order has next among the row groups expected to
-//!    need a read and the other files, each of whose row groups has pages of
-//!    the scan's columns to read.
+//!    need a read and the files queued whole.
 //!
 //! A file's read counts against the read-ahead budget too, from the claim
 //! until its row groups are queued, on whichever worker queues them: the
-//! bytes of the positions read, and for a file of that last kind the
-//! projected bytes of its row groups, which are asked for next.
+//! bytes of the positions read, and the projected bytes of the row groups
+//! the decompressed cache holds no page of, which are asked for next.
 //!
 //! # What the fetcher does on a CPU turn
 //!
@@ -100,11 +100,9 @@
 //!    are asked for than the budget has room for.
 //! 3. Ask for the next read, while the budget has room.
 //! 4. Send on a row group whose read has come back. In a scan with deleted
-//!    positions to read it waits while a file with a row group that waits
-//!    for nothing but its positions is still to have its row groups queued,
-//!    and while the worker's node has an in-memory row group to take that
-//!    the worker only lost to another: what is in memory is worked on
-//!    first, and those row groups are about to be.
+//!    positions to read it waits while the worker's node has an in-memory
+//!    row group to take that the worker only lost to another: what is in
+//!    memory is worked on first, and those row groups are about to be.
 //! 5. Take an in-memory row group of another node.
 
 use super::ReleaseOrder;
@@ -129,6 +127,7 @@ use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{SharedWorkQueueReceiver, SharedWorkQueueSender};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 type CacheMissQueue = (
     SharedWorkQueueSender<QueryRowGroupMetadata>,
@@ -211,7 +210,8 @@ impl FetchedPositionsQueues {
 
 /// What a table scan's fetcher reads deleted positions with.
 pub struct DeletedPositionsReads {
-    /// The files whose deleted positions are still to be read.
+    /// The files with row groups that wait for a read of their deleted
+    /// positions.
     pub(super) files: FilesAwaitingDeletes,
     /// The reads of positions that have come back, waiting to be handed on
     /// until no in-memory row group is left.
@@ -296,20 +296,18 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 
     /// Ask for the next read while the read-ahead budget has room: the
-    /// deleted positions of a file with a row group that waits for nothing
-    /// else when there is one, otherwise an uncached row group, otherwise
-    /// what is expected to need a read, this worker's own queue first, then a
-    /// peer's.
+    /// deleted positions a row group claimed as one expected to be in memory
+    /// turned out to wait for when there is one, otherwise an uncached row
+    /// group, otherwise what is expected to need a read, this worker's own
+    /// queue first, then a peer's.
     fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
-        let file_with_cached_row_groups = self.deleted_positions.as_ref().and_then(|reads| {
-            reads
-                .files
-                .take_file_with_cached_row_groups(&self.custom_stat_sender)
-        });
-        let next = file_with_cached_row_groups
+        let reads = self.deleted_positions.as_ref();
+        let row_group_missing_deletes =
+            reads.and_then(|reads| reads.files.take_row_group_missing_deletes());
+        let next = row_group_missing_deletes
             .map(NextRead::FileDeletes)
             .or_else(|| {
                 let cache_misses = self.cache_misses.as_ref();
@@ -377,10 +375,10 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     /// deleted rows keeps for it, when it keeps those of every object the
     /// file's positions are stored in. Otherwise ask for the objects whose
     /// rows it does not keep, every one of them when it keeps nothing the
-    /// scan can start from: the file's row groups are queued once the
-    /// positions of the last one are gathered, and the file counts against
-    /// the read-ahead budget, and holds its place in a Top-N scan's
-    /// allowance, until then.
+    /// scan can start from: the row groups are queued once the positions of
+    /// the last one are gathered, and the file counts against the
+    /// read-ahead budget, and holds its place in a Top-N scan's allowance,
+    /// until then.
     fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
@@ -414,17 +412,16 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         let position_bytes: usize = objects.iter().map(|object| object.find_bytes().1.len).sum();
         let objects =
             OpenedPositionsObject::open_all(objects).map_err(dispatch::UnaryError::Operator)?;
-        // The row groups of a file with none whose columns are all in memory
-        // are asked for as soon as its positions are gathered, so their
-        // bytes count from here.
-        let row_group_bytes: usize = if file.has_cached_row_groups() {
-            0
-        } else {
-            file.row_groups()
-                .iter()
-                .map(QueryRowGroupMetadata::compute_projected_bytes)
-                .sum()
-        };
+        // The row groups the decompressed cache holds no page of are asked
+        // for as soon as the positions are gathered, so their bytes count
+        // from here.
+        let row_groups_to_read = file.row_groups().iter().filter(|row_group| {
+            let cached_pages = &row_group.get_metadata().live_decompressed_pages;
+            cached_pages.load(Ordering::Relaxed) == 0
+        });
+        let row_group_bytes: usize = row_groups_to_read
+            .map(QueryRowGroupMetadata::compute_projected_bytes)
+            .sum();
         let read_ahead_charge =
             io.charge_read_ahead(self.read_medium, position_bytes + row_group_bytes);
         let gathered = Arc::new(GatheredPositions::new(
@@ -500,16 +497,12 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         Ok(WorkStatus::Ran)
     }
 
-    /// Whether in-memory row groups are still to be worked on in a scan
-    /// with deleted positions to read: one of the worker's node to take, or
-    /// one still to come, of a file whose deleted positions are all it waits
-    /// for, not gathered yet.
+    /// Whether an in-memory row group of the worker's node is still to be
+    /// taken in a scan with deleted positions to read.
     fn awaits_in_memory_row_groups(&self) -> bool {
         self.deleted_positions.as_ref().is_some_and(|reads| {
-            reads.files.has_unreleased_files_with_cached_row_groups()
-                || reads
-                    .files
-                    .has_in_memory_row_group_to_take(reads.numa_node_idx)
+            let files = &reads.files;
+            files.has_in_memory_row_group_to_take(reads.numa_node_idx)
         })
     }
 }
@@ -634,9 +627,9 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
 
     /// The row groups still to be asked for or sent on keep the fetcher from
     /// finishing. The row groups in the shared queues do so on every worker:
-    /// any of them may be the one to take the next. So does a file whose row
-    /// groups are not queued yet, whichever workers are reading, handing on
-    /// and decoding its deleted positions.
+    /// any of them may be the one to take the next. So does a row group that
+    /// still waits for its file's deleted rows, whichever workers are
+    /// reading, handing on and decoding the positions.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
             || !self.reads_receiver.is_empty()
@@ -647,6 +640,6 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
             || self
                 .deleted_positions
                 .as_ref()
-                .is_some_and(|reads| reads.files.has_unreleased_files())
+                .is_some_and(|reads| reads.files.has_row_groups_awaiting_deletes())
     }
 }

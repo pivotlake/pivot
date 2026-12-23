@@ -228,31 +228,26 @@ impl<V: Cached> Cache<V> {
         segments.finish()
     }
 
-    /// Whether entries cover every byte of `[offset, offset + len)` of `file`:
-    /// whether [`get_range`](Self::get_range) would find no gap in it. Nothing
-    /// is pinned and no slot's clock is touched, so asking leaves the cache as
-    /// it was. It is a forecast, not a hold: an entry counted here may be
-    /// evicted, or its slot be mid-reclaim, by the time the range is looked
-    /// up.
-    pub fn covers_range(&self, file: &OpenFile, offset: usize, len: usize) -> bool {
-        if len == 0 {
-            return true;
-        }
+    /// What `inspect` makes of what the entry for `key` keeps beside its
+    /// bytes; `None` where the cache has no entry for the key. Nothing is
+    /// pinned and no slot's clock is touched, so asking leaves the cache as
+    /// it was. It is a forecast, not a hold: the entry may be evicted, or a
+    /// slot of it be mid-reclaim, by the time [`get`](Self::get) looks it up.
+    pub fn inspect_meta<R>(
+        &self,
+        key: &CacheKey,
+        inspect: impl FnOnce(&V::Meta) -> R,
+    ) -> Option<R> {
         if !self.enabled || self.is_empty() {
-            return false;
+            return None;
         }
-        let end = offset + len;
-        let is_covered = self.files.with_table(file, |table| {
-            let mut covered_up_to = offset;
-            for (&entry_offset, entry) in table.range(offset..end) {
-                if entry_offset > covered_up_to {
-                    return false;
-                }
-                covered_up_to = entry_offset + entry.span;
-            }
-            covered_up_to >= end
-        });
-        is_covered == Some(true)
+        self.files
+            .with_table(&key.file, |table| {
+                let entry = table.get(&key.offset);
+                let entry = entry.filter(|entry| entry.span == key.span);
+                entry.map(|entry| inspect(&entry.meta))
+            })
+            .flatten()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -32,25 +32,36 @@
 //! and decoded entirely on the claiming node; only its cached bytes end up
 //! remote for a later query).
 //!
-//! A row group of a file whose deleted positions are still to be read is
-//! queued only once they are: the file is claimed first, as one
-//! [`FileAwaitingDeletes`], by the one worker whose fetcher reads them, and
-//! its row groups are queued once every position is gathered, by whichever
-//! worker gathers the last (see [`FilesAwaitingDeletes`] and
-//! [`crate::reading::deleted_positions`]). The positions are held by those
-//! row groups alone, so a scan holds the positions of the files it is
-//! reading and of no other. The row groups queued this way go to queues of
-//! their own (see [`ReleasedQueue`]), which the workers push to side by side
-//! and claim from before the queues filled when the scan started. Each
-//! goes to the queue of its own node, whichever worker read its file's
-//! positions, and is claimed like any row group: by a worker of that node,
-//! or of another once its own has none left.
+//! A file whose deleted positions are still to be read is queued one of two
+//! ways, by whether the caches seem to hold its deleted rows when the queues
+//! are filled (see [`CachedDeletes`]):
+//!
+//! - They seem to: the file's row groups are queued like any other, and the
+//!   worker that claims one takes the rows where the caches hold them, which
+//!   the row group holds from then on (see [`FileWithCachedDeletes`]). When
+//!   the caches hold them no longer, the row group waits for a fetcher to
+//!   read the positions, as a file of that one row group.
+//! - They do not: the file is queued whole among the reads, as one
+//!   [`FileAwaitingDeletes`], where the first of its row groups stands in
+//!   the scan's order. The one worker that claims it has its fetcher read
+//!   the positions.
+//!
+//! The row groups that waited for a read of positions are queued once every
+//! position is gathered, by whichever worker gathers the last (see
+//! [`FilesAwaitingDeletes`] and [`crate::reading::deleted_positions`]). The
+//! positions are held by row groups alone, so a scan holds the positions of
+//! the files it is reading and of no other. The row groups queued this way
+//! go to queues of their own (see [`ReleasedQueue`]), which the workers push
+//! to side by side and claim from before the queues filled when the scan
+//! started. Each goes to the queue of its own node, whichever worker read
+//! its file's positions, and is claimed like any row group: by a worker of
+//! that node, or of another once its own has none left.
 
+use crate::reading::deleted_positions::CachedDeletes;
 use crate::types::deletes::FileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
-use crate::types::requests::RowGroupRequest;
 use crate::types::table::ParquetTable;
 use arrow_array::{Array, ArrayRef};
 use arrow_ord::ord::make_comparator;
@@ -59,7 +70,6 @@ use arrow_schema::SortOptions;
 use arrow_select::interleave::interleave;
 use crossbeam_deque::{Injector, Steal};
 use dispatch::io::OpenFile;
-use dispatch::memory::{PageCaches, memory_ctx};
 use dispatch::{Receiver, RootChannelFactory};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -260,25 +270,34 @@ struct QueuedFile {
     deletes: Arc<FileDeletes>,
     /// The file's row groups, in the order the scan claims them.
     row_group_indices: Vec<usize>,
-    /// Whether the decompressed cache held, when the scan started, every
-    /// page of the columns the scan reads of any of the row groups.
-    has_cached_row_groups: bool,
 }
 
 /// A data file some of whose deleted positions are still to be read, with
-/// the row groups of it a scan reads, which wait for them. Whoever takes it
-/// off a queue is the only one to read the positions.
+/// the row groups of it that wait for a read of them: every one the scan
+/// reads of a file queued whole, and the one row group claimed of a file
+/// whose deleted rows the caches held no longer. Whoever takes it off a
+/// queue reads the positions for those row groups.
 pub struct FileAwaitingDeletes {
     deletes: Arc<FileDeletes>,
-    /// The file's row groups the scan reads, in the order it claims them.
+    /// The row groups, in the order the scan claims them.
     row_groups: Vec<QueryRowGroupMetadata>,
-    /// Whether the decompressed cache held, when the scan started, every
-    /// page of the columns the scan reads of any of the row groups: reading
-    /// the file's deleted positions is then all that row group waits for.
-    has_cached_row_groups: bool,
     /// The file's place in a Top-N scan's allowance of outstanding claims,
     /// held while its positions are read.
     reservation: Option<SpeculationReservation>,
+}
+
+/// A data file whose deleted rows the caches seemed to hold when the scan's
+/// queues were filled. Its row groups are queued one by one, and each takes
+/// the rows where the caches hold them when it is claimed, pinned there for
+/// as long as the row group holds them.
+struct FileWithCachedDeletes {
+    deletes: Arc<FileDeletes>,
+    cached: CachedDeletes,
+}
+
+/// What tells the file of `deletes` from every other file of a scan's table.
+fn identify_file(deletes: &Arc<FileDeletes>) -> usize {
+    Arc::as_ptr(deletes).addr()
 }
 
 impl FileAwaitingDeletes {
@@ -296,19 +315,13 @@ impl FileAwaitingDeletes {
         let row_group = row_group.expect("a file is claimed with a row group left to read");
         &row_group.get_metadata().open_file
     }
-
-    /// Whether the decompressed cache held, when the scan started, every
-    /// page of the columns the scan reads of any of the row groups.
-    pub fn has_cached_row_groups(&self) -> bool {
-        self.has_cached_row_groups
-    }
 }
 
 /// What a fetcher asks for next.
 pub enum NextRead {
     /// The projected column chunks of a row group.
     RowGroup(QueryRowGroupMetadata),
-    /// The deleted positions of a file, which its row groups wait for.
+    /// The deleted positions of a file, which row groups of it wait for.
     FileDeletes(FileAwaitingDeletes),
 }
 
@@ -346,7 +359,8 @@ impl<T> ClaimQueue<T> for Injector<T> {
 const RELEASED_QUEUE_PARTS: usize = 16;
 
 /// A queue that a scan's workers push to as well as claim from: the row
-/// groups of the files whose deleted positions the scan has read.
+/// groups that waited for a read of their file's deleted positions, which
+/// the scan has read.
 ///
 /// Many workers release files at the same moment, each pushing a file's row
 /// groups one after the other, and pushes to one [`Injector`] retry against
@@ -427,9 +441,8 @@ impl<T> ClaimQueue<T> for ReleasedQueue<T> {
 }
 
 /// Everything a scan of one table still has to claim, shared by its workers.
-/// A row group that waited for nothing when the scan started is queued as its
-/// index in the table, and so is each row group of a file that waits in a
-/// queue.
+/// A row group is queued as its index in the table, on its own or with the
+/// other row groups of a file that waits in a queue.
 struct ScanQueues {
     /// The table the queued indices are row groups of.
     table: Arc<ParquetTable>,
@@ -442,8 +455,8 @@ struct ScanQueues {
     /// are counted in place of reading its file's deleted positions (see
     /// [`create_scan_source`]).
     counted_live_rows: Vec<Option<usize>>,
-    /// The row groups expected to be in memory, ready to be read, that
-    /// waited for nothing when the scan started.
+    /// The row groups expected to be in memory, but for those of the files
+    /// that wait in `reads`.
     in_memory: NodeQueues<usize>,
     /// The row groups expected to be in memory whose file's deleted positions
     /// have been read since the scan started, by node. They are claimed
@@ -457,17 +470,19 @@ struct ScanQueues {
     /// before `reads`: their positions are held from the moment they are
     /// read.
     released_reads: Vec<ReleasedQueue<QueryRowGroupMetadata>>,
-    /// The files whose deleted positions are still to be read that have a
-    /// row group whose every page of the columns the scan reads was in the
-    /// decompressed cache when the scan started. One small read makes
-    /// those row groups ready, so these are read before anything in `reads`.
-    files_with_cached_row_groups: Injector<QueuedFile>,
-    /// The files whose row groups are not in a queue yet: waiting in one
-    /// themselves, or with their deleted positions on their way.
-    unreleased_files: AtomicUsize,
-    /// Those of `unreleased_files` that came from
-    /// `files_with_cached_row_groups`.
-    unreleased_files_with_cached_row_groups: AtomicUsize,
+    /// The files whose row groups are queued one by one in `in_memory` and
+    /// `reads`, each to take its file's deleted rows from the caches when
+    /// it is claimed, by what [identifies](identify_file) the file.
+    files_with_cached_deletes: HashMap<usize, FileWithCachedDeletes>,
+    /// The row groups claimed from `in_memory` whose file's deleted rows the
+    /// caches held no longer, each as a file of one row group. A fetcher
+    /// reads the positions of these before anything in `reads`: the row
+    /// group waits for nothing else.
+    row_groups_missing_deletes: Injector<FileAwaitingDeletes>,
+    /// The row groups that still wait for their file's deleted rows: the
+    /// count when the queues were filled, less each one that has taken them
+    /// since or was pruned (see [`ScanQueues::note_deletes_settled`]).
+    row_groups_awaiting_deletes: AtomicUsize,
     /// The row groups neither claimed nor pruned yet: those in a queue and
     /// those waiting for their file's deleted positions (see
     /// [`ScanQueues::note_claimed`]).
@@ -612,23 +627,57 @@ impl ScanQueues {
         }
     }
 
-    /// Admit the claimed row group at `row_group_index` of the table (see
-    /// [`Self::build_claimed_row_group`]), or `None` when it is
-    /// [pruned](Self::admit_unless_pruned).
+    /// Claim the row group at `row_group_index` of the table, in this order:
+    ///
+    /// 1. A row group the row-group filter [prunes](Self::prune) is `None`,
+    ///    and the ticket is released.
+    /// 2. A row group that awaits its file's deleted rows takes them where
+    ///    the caches hold them (see [`FileWithCachedDeletes`]). When they
+    ///    hold them no longer, the claim is the file, of this one row group,
+    ///    for a fetcher to read the positions: the row group is queued again
+    ///    once they are read, and counts as claimed only when it is claimed
+    ///    then. The file keeps the ticket's slot of the allowance until
+    ///    then.
+    /// 3. Any other row group is [admitted](Self::admit_claim).
     fn admit_queued_unless_pruned(
         &self,
         row_group_index: usize,
         ticket: SpeculationTicket<'_>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<QueryRowGroupMetadata> {
-        let row_group = &self.table.row_groups[row_group_index];
-        self.admit_unless_pruned(row_group, ticket, node, custom_stat_sender)
-            .then(|| self.build_claimed_row_group(row_group_index))
+    ) -> Option<NextRead> {
+        let metadata = &self.table.row_groups[row_group_index];
+        let awaited_deletes =
+            find_awaited_deletes(metadata, row_group_index, &self.counted_live_rows);
+        if self.prune(metadata, custom_stat_sender) {
+            self.note_claimed();
+            if awaited_deletes.is_some() {
+                self.note_deletes_settled(1);
+            }
+            return None;
+        }
+        let mut row_group = self.build_claimed_row_group(row_group_index);
+        if let Some(deletes) = awaited_deletes {
+            let file = self.files_with_cached_deletes.get(&identify_file(deletes));
+            let file = file.expect("a row group is queued alone for a file with cached deletes");
+            let Some(deleted) = file.cached.find(&file.deletes) else {
+                return Some(NextRead::FileDeletes(FileAwaitingDeletes {
+                    deletes: file.deletes.clone(),
+                    row_groups: vec![row_group],
+                    reservation: ticket.hold_for_file(),
+                }));
+            };
+            row_group.hold_deleted_rows(&Arc::new(deleted));
+            self.note_deletes_settled(1);
+        }
+        self.note_claimed();
+        self.admit_claim(ticket, node);
+        Some(NextRead::RowGroup(row_group))
     }
 
-    /// Admit a claimed row group of a file whose deleted positions the scan
-    /// has read, or `None` when it is [pruned](Self::admit_unless_pruned).
+    /// Claim a row group of a file whose deleted positions the scan has
+    /// read: `None` (and the ticket released) when the row-group filter
+    /// [prunes](Self::prune) it.
     fn admit_released_unless_pruned(
         &self,
         row_group: QueryRowGroupMetadata,
@@ -636,30 +685,36 @@ impl ScanQueues {
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<QueryRowGroupMetadata> {
-        self.admit_unless_pruned(row_group.get_metadata(), ticket, node, custom_stat_sender)
-            .then_some(row_group)
+        self.note_claimed();
+        if self.prune(row_group.get_metadata(), custom_stat_sender) {
+            return None;
+        }
+        self.admit_claim(ticket, node);
+        Some(row_group)
     }
 
-    /// Admit a claimed `row_group`: `false` (and the ticket released) when
-    /// the row-group filter proves it holds no matching row, which is
-    /// reported through `custom_stat_sender`. `node` is the claiming
-    /// worker's.
-    fn admit_unless_pruned(
+    /// Whether the row-group filter proves `row_group` holds no matching
+    /// row, which is reported through `custom_stat_sender`.
+    fn prune(
         &self,
         row_group: &RowGroupMetadata,
-        ticket: SpeculationTicket<'_>,
-        node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> bool {
-        self.note_claimed();
-        if let Some(filter) = &self.filter
-            && !filter(row_group)
-        {
+        let is_pruned = self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| !filter(row_group));
+        if is_pruned {
             custom_stat_sender.report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
                 row_group.describe_for_live_stats()
             });
-            return false;
         }
+        is_pruned
+    }
+
+    /// Admit a claimed row group: its ticket becomes the claim's outstanding
+    /// count. `node` is the claiming worker's.
+    fn admit_claim(&self, ticket: SpeculationTicket<'_>, node: usize) {
         if let SpeculationTicket::Reserved(gate) = &ticket {
             // The ticket becomes the claim's outstanding count (released when
             // the row group is decoded). While throttled the
@@ -679,7 +734,6 @@ impl ScanQueues {
             dispatch::waker::waker_set().notify_one_near(node);
         }
         ticket.transfer_to_row_group();
-        true
     }
 
     /// Reserve a slot in the speculation allowance, or `None` when the scan is
@@ -715,10 +769,9 @@ impl ScanQueues {
     }
 
     /// The claimed `file` with the metadata of each row group of it the
-    /// row-group filter does not prove to hold no matching row (see
-    /// [`Self::build_claimed_row_group`]); a row group it does is reported
-    /// through `custom_stat_sender`. `None` when that is all of them: the
-    /// file's deleted positions are then never read.
+    /// row-group filter does not [prune](Self::prune) (see
+    /// [`Self::build_claimed_row_group`]). `None` when it prunes them all:
+    /// the file's deleted positions are then never read.
     fn build_claimed_file(
         &self,
         file: QueuedFile,
@@ -727,23 +780,16 @@ impl ScanQueues {
         let QueuedFile {
             deletes,
             mut row_group_indices,
-            has_cached_row_groups,
         } = file;
-        if let Some(filter) = &self.filter {
-            row_group_indices.retain(|&row_group_index| {
-                let row_group = &self.table.row_groups[row_group_index];
-                let is_kept = filter(row_group);
-                if !is_kept {
-                    self.note_claimed();
-                    custom_stat_sender.report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
-                        row_group.describe_for_live_stats()
-                    });
-                }
-                is_kept
-            });
-        }
+        row_group_indices.retain(|&row_group_index| {
+            let is_pruned = self.prune(&self.table.row_groups[row_group_index], custom_stat_sender);
+            if is_pruned {
+                self.note_claimed();
+                self.note_deletes_settled(1);
+            }
+            !is_pruned
+        });
         if row_group_indices.is_empty() {
-            self.note_file_released(has_cached_row_groups);
             return None;
         }
         let row_groups = row_group_indices.into_iter();
@@ -752,24 +798,18 @@ impl ScanQueues {
             row_groups: row_groups
                 .map(|row_group_index| self.build_claimed_row_group(row_group_index))
                 .collect(),
-            has_cached_row_groups,
             reservation: None,
         })
     }
 
-    /// Count one file as done with: its row groups queued, or all pruned.
-    /// The pool is woken when a count runs out, for the workers that found
-    /// nothing to claim while it had not: once no file with a cached row
-    /// group is left a Top-N scan claims its reads, and once no file is left
-    /// every worker owes its finish.
-    fn note_file_released(&self, had_cached_row_groups: bool) {
-        let was_last_with_cached_row_groups = had_cached_row_groups
-            && self
-                .unreleased_files_with_cached_row_groups
-                .fetch_sub(1, Ordering::AcqRel)
-                == 1;
-        let was_last = self.unreleased_files.fetch_sub(1, Ordering::AcqRel) == 1;
-        if was_last || was_last_with_cached_row_groups {
+    /// Count `row_groups` fewer row groups as waiting for their file's
+    /// deleted rows: each holds them from here on, or was pruned. No row
+    /// group starts to wait once the queues are filled, so the count only
+    /// falls. The pool is woken when it runs out, for the workers that found
+    /// nothing to claim while it had not: every worker then owes its finish.
+    fn note_deletes_settled(&self, row_groups: usize) {
+        let awaited = &self.row_groups_awaiting_deletes;
+        if awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
             dispatch::waker::waker_set().notify_all();
         }
     }
@@ -784,7 +824,7 @@ pub struct FilesAwaitingDeletes {
 
 impl ScanQueues {
     /// Whether no row group expected to be in memory is left to claim for
-    /// now: one of a file whose deleted positions are still to be read is in
+    /// now: one that waits for a read of its file's deleted positions is in
     /// no queue yet.
     fn has_no_in_memory_row_group(&self) -> bool {
         self.in_memory.iter().all(|queue| queue.is_empty())
@@ -793,22 +833,14 @@ impl ScanQueues {
 }
 
 impl FilesAwaitingDeletes {
-    /// Claim a file with a row group the decompressed cache held the scan's
-    /// columns of when the scan started, less the row groups the
-    /// row-group filter rules out, each reported through
-    /// `custom_stat_sender`.
-    pub fn take_file_with_cached_row_groups(
-        &self,
-        custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<FileAwaitingDeletes> {
+    /// Take a row group claimed as one expected to be in memory whose
+    /// file's deleted rows the caches held no longer, as a file of that one
+    /// row group, to read the file's deleted positions for it.
+    pub fn take_row_group_missing_deletes(&self) -> Option<FileAwaitingDeletes> {
         let queues = self.queues.get()?;
         loop {
-            match queues.files_with_cached_row_groups.steal() {
-                Steal::Success(file) => {
-                    if let Some(file) = queues.build_claimed_file(file, custom_stat_sender) {
-                        return Some(file);
-                    }
-                }
+            match queues.row_groups_missing_deletes.steal() {
+                Steal::Success(file) => return Some(file),
                 Steal::Empty => return None,
                 Steal::Retry => {}
             }
@@ -822,12 +854,12 @@ impl FilesAwaitingDeletes {
     pub fn release(&self, file: FileAwaitingDeletes, deleted: &Arc<DeletionBitmap>) {
         let FileAwaitingDeletes {
             row_groups,
-            has_cached_row_groups,
             reservation,
             ..
         } = file;
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
+        let row_group_count = row_groups.len();
         for mut row_group in row_groups {
             row_group.hold_deleted_rows(deleted);
             let metadata = row_group.get_metadata();
@@ -840,9 +872,9 @@ impl FilesAwaitingDeletes {
             // A push into a queue, unlike a channel send, wakes nobody.
             dispatch::waker::waker_set().notify_one_near(node);
         }
-        // The row groups are queued before the file stops counting, so the
-        // scan never looks drained in between.
-        queues.note_file_released(has_cached_row_groups);
+        // The row groups are queued before they stop counting as waiting,
+        // so the scan never looks drained in between.
+        queues.note_deletes_settled(row_group_count);
         drop(reservation);
     }
 
@@ -860,25 +892,14 @@ impl FilesAwaitingDeletes {
         })
     }
 
-    /// Whether a file with a row group that waits for nothing but its
-    /// deleted positions is still to have its row groups queued: in-memory
-    /// work is still to come, which a read that has come back waits behind.
-    /// Queues still to be filled may hold such a file.
-    pub fn has_unreleased_files_with_cached_row_groups(&self) -> bool {
-        self.queues.get().is_none_or(|queues| {
-            queues
-                .unreleased_files_with_cached_row_groups
-                .load(Ordering::Acquire)
-                > 0
-        })
-    }
-
-    /// Whether a file's row groups are still to be queued: no worker is done
-    /// while one is, as any of them may be the one to read those. Queues
-    /// still to be filled may hold such a file.
-    pub fn has_unreleased_files(&self) -> bool {
-        let queues = self.queues.get();
-        queues.is_none_or(|queues| queues.unreleased_files.load(Ordering::Acquire) > 0)
+    /// Whether a row group still waits for its file's deleted rows: no
+    /// worker is done while one does, as any of them may be the one to read
+    /// the positions it turns out to need. Queues still to be filled may
+    /// hold such a row group.
+    pub fn has_row_groups_awaiting_deletes(&self) -> bool {
+        self.queues
+            .get()
+            .is_none_or(|queues| queues.row_groups_awaiting_deletes.load(Ordering::Acquire) > 0)
     }
 }
 
@@ -1004,19 +1025,19 @@ fn find_awaited_deletes<'a>(
 /// otherwise decompressed-cache-covered row groups go first, largest-first
 /// within a tie (see [`plain_scan_order`]).
 ///
-/// A row group whose file has deleted positions still to be read is in no
-/// queue: it waits with the file's other row groups, as one
-/// [`FileAwaitingDeletes`], until whoever claims the file has read them. A
-/// file is claimed ahead of every read when its deleted positions are all
-/// that a row group of it waits for: the decompressed cache of the pool the
-/// scan runs on holds every page of the columns the scan reads of that row
-/// group. Pages of the row group's other columns
-/// do not count, as its read would still follow. The cache is asked only
-/// about a row group it holds some page of, and asking pins nothing and
-/// leaves the order it evicts in as it was. Any other file is claimed among
-/// the reads: in a Top-N scan where its most promising row group stands in
-/// the key's order, and after every row group that waits for nothing
-/// otherwise, so a plain scan reads no deleted position before it has to.
+/// A file with deleted positions still to be read is queued by whether the
+/// caches of the pool the scan runs on seem to hold its deleted rows whole
+/// (see [`CachedDeletes::seem_cached`]), which is asked once for the file,
+/// pins nothing and leaves the order the caches evict in as it was:
+///
+/// - They seem to: each of its row groups is queued like one of a file with
+///   nothing deleted, and takes the rows from the caches when it is claimed.
+///   A claim that finds them there no longer leaves the row group to a
+///   fetcher, which reads the file's positions for it.
+/// - They do not: its row groups wait together, as one
+///   [`FileAwaitingDeletes`], among the reads, where the first of them
+///   stands in the scan's order. Whoever claims the file reads the
+///   positions.
 ///
 /// A scan that emits no column and is not asked which rows it emits waits
 /// for the deleted positions of no file whose live rows are counted:
@@ -1052,7 +1073,6 @@ pub fn create_scan_source(
             scan_order,
             outstanding_of_gate,
             node_count,
-            memory_ctx().page_caches(),
             counted_live_rows,
         )
     });
@@ -1073,8 +1093,7 @@ pub fn create_scan_source(
 }
 
 /// The queues of a scan of `table` (see [`create_scan_source`]), filled as
-/// the decompressed cache of `page_caches` stands now.
-#[allow(clippy::too_many_arguments)]
+/// the caches of the pool stand now.
 fn fill_scan_queues(
     table: &Arc<ParquetTable>,
     projection: Projection,
@@ -1082,14 +1101,12 @@ fn fill_scan_queues(
     scan_order: Option<ScanOrder>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
     node_count: usize,
-    page_caches: &PageCaches,
     counted_live_rows: Vec<Option<usize>>,
 ) -> ScanQueues {
     let order = match &scan_order {
         Some(order) => steal_order(table, order),
         None => plain_scan_order(table, &projection),
     };
-    let is_top_n = scan_order.is_some();
     let projection = Arc::new(projection);
     let affinity_nodes = assign_affinity_nodes(table, node_count);
     // Read in the table's order, the order the row groups' metadata lies in
@@ -1116,34 +1133,51 @@ fn fill_scan_queues(
     }
     let mut claims = Vec::with_capacity(order.len());
     let mut files: Vec<Option<QueuedFile>> = Vec::new();
-    let mut file_indices: HashMap<*const FileDeletes, usize> = HashMap::new();
+    let mut file_indices: HashMap<usize, usize> = HashMap::new();
+    let mut files_with_cached_deletes: HashMap<usize, FileWithCachedDeletes> = HashMap::new();
+    let mut row_groups_awaiting_deletes = 0;
     for &index in &order {
         let Some(deletes) = awaited_deletes[index] else {
             claims.push(Claim::RowGroup(index));
             continue;
         };
-        let file_index = *file_indices.entry(Arc::as_ptr(deletes)).or_insert_with(|| {
-            claims.push(Claim::File(files.len()));
-            files.push(Some(QueuedFile {
-                deletes: deletes.clone(),
-                row_group_indices: Vec::new(),
-                has_cached_row_groups: false,
-            }));
-            files.len() - 1
-        });
-        let file = files[file_index].as_mut().expect("no file is queued yet");
-        // One row group settles it for the file, so the cache is asked about
-        // the file's row groups only until it holds one of them.
-        if !file.has_cached_row_groups && is_expected_in_memory[index] {
-            let row_group =
-                QueryRowGroupMetadata::new(table, index, RowSelection::All, projection.clone());
-            file.has_cached_row_groups =
-                RowGroupRequest::would_read_nothing(&row_group, page_caches);
+        row_groups_awaiting_deletes += 1;
+        let file_identity = identify_file(deletes);
+        if files_with_cached_deletes.contains_key(&file_identity) {
+            claims.push(Claim::RowGroup(index));
+            continue;
         }
-        file.row_group_indices.push(index);
+        if let Some(&file_index) = file_indices.get(&file_identity) {
+            let file = files[file_index].as_mut().expect("no file is queued yet");
+            file.row_group_indices.push(index);
+            continue;
+        }
+        // The first row group of a file in the scan's order settles how the
+        // file is queued, so the caches are asked once for the file.
+        let cached = CachedDeletes::locate(&table.row_groups[index].open_file, deletes);
+        match cached.filter(CachedDeletes::seem_cached) {
+            Some(cached) => {
+                let file = FileWithCachedDeletes {
+                    deletes: deletes.clone(),
+                    cached,
+                };
+                files_with_cached_deletes.insert(file_identity, file);
+                claims.push(Claim::RowGroup(index));
+            }
+            None => {
+                file_indices.insert(file_identity, files.len());
+                claims.push(Claim::File(files.len()));
+                files.push(Some(QueuedFile {
+                    deletes: deletes.clone(),
+                    row_group_indices: vec![index],
+                }));
+            }
+        }
     }
 
-    let released_queue_parts = if files.is_empty() {
+    // A row group that awaits deleted rows may be queued again once they
+    // are read, whichever way its file is queued.
+    let released_queue_parts = if row_groups_awaiting_deletes == 0 {
         0
     } else {
         RELEASED_QUEUE_PARTS
@@ -1161,15 +1195,9 @@ fn fill_scan_queues(
         released_in_memory: build_released_queues(),
         reads: (0..node_count).map(|_| Injector::new()).collect(),
         released_reads: build_released_queues(),
-        files_with_cached_row_groups: Injector::new(),
-        unreleased_files: AtomicUsize::new(files.len()),
-        unreleased_files_with_cached_row_groups: AtomicUsize::new(
-            files
-                .iter()
-                .flatten()
-                .filter(|file| file.has_cached_row_groups)
-                .count(),
-        ),
+        files_with_cached_deletes,
+        row_groups_missing_deletes: Injector::new(),
+        row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
         unclaimed_row_groups: AtomicUsize::new(order.len()),
         filter,
         speculation: outstanding_row_groups.map(|outstanding| {
@@ -1179,7 +1207,6 @@ fn fill_scan_queues(
             })
         }),
     };
-    let mut files_read_last = Vec::new();
     for claim in claims {
         match claim {
             Claim::RowGroup(index) => {
@@ -1192,20 +1219,10 @@ fn fill_scan_queues(
             }
             Claim::File(file_index) => {
                 let file = files[file_index].take().expect("a file is queued once");
-                if file.has_cached_row_groups {
-                    queues.files_with_cached_row_groups.push(file);
-                } else if is_top_n {
-                    let node = queues.affinity_nodes[file.row_group_indices[0]];
-                    queues.reads[node].push(QueuedRead::FileDeletes(file));
-                } else {
-                    files_read_last.push(file);
-                }
+                let node = queues.affinity_nodes[file.row_group_indices[0]];
+                queues.reads[node].push(QueuedRead::FileDeletes(file));
             }
         }
-    }
-    for file in files_read_last {
-        let node = queues.affinity_nodes[file.row_group_indices[0]];
-        queues.reads[node].push(QueuedRead::FileDeletes(file));
     }
     queues
 }
@@ -1324,18 +1341,30 @@ pub struct RowGroupInjector {
 }
 
 impl RowGroupInjector {
+    /// Claim a queued row group (see [`ScanQueues::admit_queued_unless_pruned`]). One
+    /// whose file's deleted rows the caches hold no longer is left to the
+    /// fetchers, which read the positions for it, and is `None` here.
     fn admit(
         &self,
         queues: &ScanQueues,
         row_group_index: usize,
         ticket: SpeculationTicket<'_>,
     ) -> Option<QueryRowGroupMetadata> {
-        queues.admit_queued_unless_pruned(
+        let node = self.numa_node_idx;
+        match queues.admit_queued_unless_pruned(
             row_group_index,
             ticket,
-            self.numa_node_idx,
+            node,
             &self.custom_stat_sender,
-        )
+        )? {
+            NextRead::RowGroup(row_group) => Some(row_group),
+            NextRead::FileDeletes(file) => {
+                queues.row_groups_missing_deletes.push(file);
+                // A push into a queue, unlike a channel send, wakes nobody.
+                dispatch::waker::waker_set().notify_one_near(node);
+                None
+            }
+        }
     }
 
     fn admit_released(
@@ -1420,21 +1449,16 @@ pub struct ReadInjector {
 
 impl ReadInjector {
     /// Whether a Top-N scan still has a row group expected to be in memory
-    /// to claim, or one about to be: no read is claimed until then. Those
-    /// row groups are the cheap way to tighten the boundary, and a row group
-    /// claimed before it has tightened is read for nothing.
+    /// to claim: no read is claimed until then. Those row groups are the
+    /// cheap way to tighten the boundary, and a row group claimed before it
+    /// has tightened is read for nothing.
     fn must_wait_for_in_memory_row_groups(queues: &ScanQueues) -> bool {
-        queues.speculation.is_some()
-            && (queues
-                .unreleased_files_with_cached_row_groups
-                .load(Ordering::Acquire)
-                > 0
-                || !queues.has_no_in_memory_row_group())
+        queues.speculation.is_some() && !queues.has_no_in_memory_row_group()
     }
 
-    /// Admit a claimed read: a row group unless it is pruned, a file unless
-    /// all its row groups are. An admitted file keeps the ticket's slot of
-    /// the allowance until its row groups are queued.
+    /// Claim a queued read: a row group (see [`ScanQueues::admit_queued_unless_pruned`]),
+    /// or a file unless all its row groups are pruned. A claimed file keeps
+    /// the ticket's slot of the allowance until its row groups are queued.
     fn admit(
         &self,
         queues: &ScanQueues,
@@ -1442,14 +1466,12 @@ impl ReadInjector {
         ticket: SpeculationTicket<'_>,
     ) -> Option<NextRead> {
         match next {
-            QueuedRead::RowGroup(row_group_index) => queues
-                .admit_queued_unless_pruned(
-                    row_group_index,
-                    ticket,
-                    self.numa_node_idx,
-                    &self.custom_stat_sender,
-                )
-                .map(NextRead::RowGroup),
+            QueuedRead::RowGroup(row_group_index) => queues.admit_queued_unless_pruned(
+                row_group_index,
+                ticket,
+                self.numa_node_idx,
+                &self.custom_stat_sender,
+            ),
             QueuedRead::FileDeletes(file) => {
                 let mut file = queues.build_claimed_file(file, &self.custom_stat_sender)?;
                 file.reservation = ticket.hold_for_file();
@@ -1559,7 +1581,11 @@ impl<R: Receiver<QueryRowGroupMetadata>> Receiver<NextRead> for RowGroupReads<R>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reading::deleted_positions::DeletedRowsKey;
     use crate::test_utils::dummy_row_group;
+    use crate::types::columns::TableColumns;
+    use crate::types::deletes::{DeletedPositionsFile, UnreadDeletes};
+    use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
     use crate::types::metadata::FileLeafStatistics;
     use crate::types::table::scalar_lt;
     use arrow_array::{
@@ -1568,6 +1594,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use dispatch::io::{LocalFile, RemoteFile};
+    use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
     use std::cmp::Ordering as CmpOrdering;
 
     fn table_of(count: usize) -> Arc<ParquetTable> {
@@ -2295,7 +2322,7 @@ mod tests {
                 file: object_storage::DataFile::local("deleted.bin".into(), 8),
                 range: dispatch::io::FileRange::new(0, 8),
             },
-            open: Arc::new(|_, _| Ok(DeletionBitmap::default())),
+            open: Arc::new(|_, _, _| Ok(DeletionBitmap::default())),
         };
         let unread = crate::types::deletes::UnreadDeletes::Blob(blob);
         Arc::new(FileDeletes::new(None, Some(unread), None))
@@ -2320,7 +2347,30 @@ mod tests {
     }
 
     /// The source of a scan of `table` as one worker of a one-node pool
-    /// claims from it.
+    /// claims from it, its queues filled as the caches of the calling
+    /// thread's pool stand.
+    fn fill_scan_source(
+        table: &Arc<ParquetTable>,
+        scan_order: Option<ScanOrder>,
+    ) -> (RowGroupInjector, ReadInjector, FilesAwaitingDeletes) {
+        let (_, reads, files, _) =
+            create_scan_source(table, Projection::columns([]), None, scan_order, 1, &[]);
+        let files = files.build();
+        let in_memory = RowGroupInjector {
+            queues: reads.queues.clone(),
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+        let reads = ReadInjector {
+            queues: reads.queues,
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+        (in_memory, reads, files)
+    }
+
+    /// The source of a scan of `table` as one worker of a one-node pool
+    /// whose caches hold nothing claims from it.
     fn build_scan_source(
         table: &Arc<ParquetTable>,
         filter: Option<RowGroupFilter>,
@@ -2354,14 +2404,14 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_scan_claims_a_file_awaiting_deletes_after_every_row_group_that_awaits_none() {
+    fn a_plain_scan_claims_a_file_awaiting_deletes_where_its_first_row_group_stands() {
         let deletes = build_unread_deletes();
-        let table = table_with_deletes(&[Some(&deletes), None, Some(&deletes), None]);
+        let table = table_with_deletes(&[None, Some(&deletes), None, Some(&deletes)]);
         let (reads, _files) = build_scan_source(&table, None, None);
 
         let claimed = drain_reads(&reads);
 
-        assert_eq!(claimed, vec![vec![1], vec![3], vec![0, 2]]);
+        assert_eq!(claimed, vec![vec![0], vec![1, 3], vec![2]]);
     }
 
     #[test]
@@ -2377,29 +2427,6 @@ mod tests {
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![0], vec![1, 3], vec![2]]);
-    }
-
-    #[test]
-    fn a_file_with_a_cached_row_group_is_claimed_ahead_of_the_reads() {
-        let deletes = build_unread_deletes();
-        let table = table_with_deletes(&[None, Some(&deletes), Some(&deletes)]);
-        table.row_groups[2]
-            .live_decompressed_pages
-            .store(1, Ordering::Relaxed);
-        let (reads, files) = build_scan_source(&table, None, None);
-
-        let file = files
-            .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
-            .unwrap();
-        let claimed = drain_reads(&reads);
-
-        let row_groups: Vec<usize> = file
-            .row_groups()
-            .iter()
-            .map(QueryRowGroupMetadata::index)
-            .collect();
-        assert_eq!(row_groups, vec![2, 1]);
-        assert_eq!(claimed, vec![vec![0]]);
     }
 
     #[test]
@@ -2419,7 +2446,7 @@ mod tests {
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![0], vec![1], vec![2]]);
-        assert!(!files.has_unreleased_files());
+        assert!(!files.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2437,9 +2464,9 @@ mod tests {
             numa_node_idx: 0,
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
-        let file = files
-            .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
-            .unwrap();
+        let Some(NextRead::FileDeletes(file)) = reads.steal() else {
+            panic!("the file stands first among the reads");
+        };
 
         files.release(file, &Arc::default());
         let claimed_in_memory: Vec<usize> = std::iter::from_fn(|| in_memory.steal())
@@ -2486,7 +2513,7 @@ mod tests {
 
         assert!(claimed_before.is_empty() && !was_empty_before);
         assert_eq!(claimed_after, vec![vec![0], vec![1]]);
-        assert!(Receiver::is_empty(&reads) && !files.has_unreleased_files());
+        assert!(Receiver::is_empty(&reads) && !files.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2530,7 +2557,7 @@ mod tests {
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![2]]);
-        assert!(!files.has_unreleased_files());
+        assert!(!files.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2584,24 +2611,16 @@ mod tests {
         let claimed = [reads.steal(), reads.steal()];
 
         let [
-            Some(NextRead::RowGroup(counted)),
             Some(NextRead::FileDeletes(file)),
+            Some(NextRead::RowGroup(counted)),
         ] = claimed
         else {
-            panic!("the counted row group is claimed before the file that awaits deletes");
+            panic!("the file that awaits deletes and the counted row group are claimed apart");
         };
         assert_eq!((counted.index(), counted.live_rows()), (1, 3));
         assert!(!counted.awaits_deleted_rows());
         assert_eq!(file.row_groups().len(), 1);
         assert_eq!(file.row_groups()[0].index(), 0);
-    }
-
-    /// A one-worker pool, whose decompressed cache the scans run on it fill.
-    fn test_dispatcher() -> &'static dispatch::DataFlowDispatcher {
-        static DISPATCH: std::sync::OnceLock<dispatch::Dispatch> = std::sync::OnceLock::new();
-        DISPATCH
-            .get_or_init(|| dispatch::Dispatch::spin_up(1, 32, None))
-            .dispatcher()
     }
 
     /// A four-worker pool, for the scans whose workers build their handles
@@ -2635,82 +2654,140 @@ mod tests {
         assert!(scanned.is_err());
     }
 
-    /// A table of one file of one row group with two columns, whose deleted
-    /// positions are still to be read, after a scan of the first column alone
-    /// left that column's pages in the decompressed cache. The pages are
-    /// compressed, as the cache holds none that were stored as they are.
-    fn scan_first_column_of_file_awaiting_deletes() -> (tempfile::TempDir, Arc<ParquetTable>) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("data.parquet");
-        let values: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3]));
-        let batch = arrow_array::RecordBatch::try_from_iter([
-            ("first", values.clone()),
-            ("second", values),
-        ])
-        .unwrap();
-        let compressed = parquet::file::properties::WriterProperties::builder()
-            .set_compression(parquet::basic::Compression::SNAPPY)
-            .build();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&path).unwrap(),
-            batch.schema(),
-            Some(compressed),
-        )
-        .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let scanned = Arc::new(ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap());
-        crate::table_input(test_dispatcher(), &scanned, Projection::columns([0]), false)
-            .collect()
-            .unwrap();
-        let row_groups = scanned
-            .row_groups
+    /// The deletes of a file whose deleted positions are still to be read
+    /// from the Parquet files named `names`.
+    fn build_deletes_in_parquet_files(names: &[&str]) -> Arc<FileDeletes> {
+        let files = names.iter().map(|name| DeletedPositionsFile {
+            file: object_storage::DataFile::local((*name).into(), 8),
+            columns: TableColumns::by_name(Vec::new()),
+            collect: Arc::new(|_, _| Ok(())),
+        });
+        let unread = UnreadDeletes::ParquetFiles(files.collect());
+        Arc::new(FileDeletes::new(None, Some(unread), None))
+    }
+
+    /// Keep no deleted row, in the cache of deleted rows of the calling
+    /// thread's pool, as the rows the positions `deletes` leaves unread
+    /// delete from the file of the tables of [`table_with_deletes`].
+    fn keep_deleted_rows(deletes: &FileDeletes) {
+        let data_file = &dummy_row_group().open_file;
+        let key = DeletedRowsKey::new(data_file, deletes).unwrap();
+        let mut allocator = SlabAllocator::new(true);
+        let gathered = DeletionBitmapBuilder::new(64, &mut allocator);
+        key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), &gathered.encode());
+    }
+
+    #[test]
+    fn the_row_groups_of_a_file_whose_deleted_rows_are_kept_are_claimed_one_by_one_with_them() {
+        dispatch::memory::init_test_free_pool(8);
+        let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
+        let table = table_with_deletes(&[Some(&deletes), None, Some(&deletes)]);
+        keep_deleted_rows(&deletes);
+        let (_, reads, files) = fill_scan_source(&table, None);
+
+        let claimed: Vec<NextRead> = std::iter::from_fn(|| reads.steal()).collect();
+
+        let row_groups: Vec<(usize, bool)> = claimed
             .iter()
-            .map(|row_group| {
-                Arc::new(RowGroupMetadata {
-                    deletes: Some(build_unread_deletes()),
-                    ..(**row_group).clone()
-                })
+            .map(|next| match next {
+                NextRead::RowGroup(row_group) => {
+                    (row_group.index(), row_group.awaits_deleted_rows())
+                }
+                NextRead::FileDeletes(_) => panic!("the file's deleted rows are kept"),
             })
             .collect();
-        (dir, Arc::new(ParquetTable::new(row_groups)))
-    }
-
-    /// The files awaiting deletes of a scan of `projection` of `table` on
-    /// the test pool.
-    fn list_files_awaiting_deletes(
-        table: &Arc<ParquetTable>,
-        projection: Projection,
-    ) -> FilesAwaitingDeletes {
-        let (_, _, files, _) = create_scan_source(table, projection, None, None, 1, &[]);
-        test_dispatcher()
-            .run_on_worker(move || files.build())
-            .unwrap()
+        assert_eq!(row_groups, vec![(0, false), (1, false), (2, false)]);
+        assert!(!files.has_row_groups_awaiting_deletes());
     }
 
     #[test]
-    fn a_file_with_only_another_columns_pages_in_memory_has_no_cached_row_group() {
-        let (_dir, table) = scan_first_column_of_file_awaiting_deletes();
+    fn a_file_whose_deleted_rows_are_kept_for_only_some_of_its_objects_is_claimed_whole() {
+        dispatch::memory::init_test_free_pool(8);
+        let deletes_before = build_deletes_in_parquet_files(&["first.parquet"]);
+        let deletes = build_deletes_in_parquet_files(&["first.parquet", "second.parquet"]);
+        let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
+        keep_deleted_rows(&deletes_before);
+        let (_, reads, _files) = fill_scan_source(&table, None);
 
-        let files = list_files_awaiting_deletes(&table, Projection::columns([1]));
+        let claimed = reads.steal();
 
-        assert!(
-            files
-                .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
-                .is_none()
-        );
+        let Some(NextRead::FileDeletes(file)) = claimed else {
+            panic!("the file's second object is still to be read");
+        };
+        assert_eq!(file.row_groups().len(), 2);
     }
 
     #[test]
-    fn a_file_with_the_scanned_columns_pages_in_memory_has_a_cached_row_group() {
-        let (_dir, table) = scan_first_column_of_file_awaiting_deletes();
+    fn row_groups_whose_files_deleted_rows_the_cache_let_go_of_are_each_claimed_as_a_file() {
+        dispatch::memory::init_test_free_pool(8);
+        let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
+        let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
+        keep_deleted_rows(&deletes);
+        let (_, reads, files) = fill_scan_source(&table, None);
+        memory_ctx().deleted_rows_cache().clear();
 
-        let files = list_files_awaiting_deletes(&table, Projection::columns([0]));
+        let claimed = [reads.steal(), reads.steal()];
+        let awaited_deletes_once_claimed = files.has_row_groups_awaiting_deletes();
+        for next in claimed {
+            let Some(NextRead::FileDeletes(file)) = next else {
+                panic!("each row group waits for a read of its file's positions");
+            };
+            assert_eq!(file.row_groups().len(), 1);
+            files.release(file, &Arc::default());
+        }
 
-        assert!(
-            files
-                .take_file_with_cached_row_groups(&dispatch::CustomStatSender::default())
-                .is_some()
+        assert!(awaited_deletes_once_claimed);
+        assert_eq!(drain_reads(&reads), vec![vec![0], vec![1]]);
+        assert!(!files.has_row_groups_awaiting_deletes());
+    }
+
+    #[test]
+    fn a_row_group_in_memory_whose_files_deleted_rows_the_cache_let_go_of_waits_for_a_fetcher() {
+        dispatch::memory::init_test_free_pool(8);
+        let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
+        let table = table_with_deletes(&[Some(&deletes)]);
+        table.row_groups[0]
+            .live_decompressed_pages
+            .store(1, Ordering::Relaxed);
+        keep_deleted_rows(&deletes);
+        let (in_memory, _reads, files) = fill_scan_source(&table, None);
+        memory_ctx().deleted_rows_cache().clear();
+
+        let claimed = in_memory.steal();
+        let is_scan_drained = !files.has_row_groups_awaiting_deletes();
+        let file = files.take_row_group_missing_deletes().unwrap();
+        files.release(file, &Arc::default());
+        let claimed_once_released = in_memory.steal();
+
+        assert!(claimed.is_none() && !is_scan_drained);
+        assert_eq!(claimed_once_released.unwrap().index(), 0);
+        assert!(!files.has_row_groups_awaiting_deletes());
+    }
+
+    #[test]
+    fn a_scan_in_a_keys_order_claims_no_more_files_awaiting_deletes_than_its_allowance() {
+        let files_deletes: Vec<Arc<FileDeletes>> = (0..SPECULATION_ALLOWANCE_FLOOR + 2)
+            .map(|_| build_unread_deletes())
+            .collect();
+        let deletes: Vec<Option<&Arc<FileDeletes>>> = files_deletes.iter().map(Some).collect();
+        let table = table_with_deletes(&deletes);
+        let order = ScanOrder {
+            column_idx: 0,
+            descending: false,
+        };
+        let (reads, files) = build_scan_source(&table, None, Some(order));
+
+        let mut claimed: Vec<NextRead> = std::iter::from_fn(|| reads.steal()).collect();
+        let Some(NextRead::FileDeletes(file)) = claimed.pop() else {
+            panic!("every file's deleted positions are still to be read");
+        };
+        files.release(file, &Arc::default());
+        let claimed_once_released = drain_reads(&reads);
+
+        assert_eq!(claimed.len(), SPECULATION_ALLOWANCE_FLOOR - 1);
+        assert_eq!(
+            claimed_once_released,
+            vec![vec![SPECULATION_ALLOWANCE_FLOOR - 1]]
         );
     }
 }

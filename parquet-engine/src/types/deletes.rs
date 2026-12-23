@@ -25,11 +25,24 @@ use std::sync::Arc;
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
+/// Whether the bytes of a [`DeletedPositionsBlob`] handed to its `open`
+/// have passed the checksum the blob carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobChecksum {
+    /// Nothing says they have: `open` checks them.
+    Unverified,
+    /// An `open` of these very bytes, where they are still held, found them
+    /// to pass: `open` need not compute the checksum again.
+    Verified,
+}
+
 /// Reads the bytes of a [`DeletedPositionsBlob`], where they are, as the
 /// positions they delete from a data file of that many rows (see
-/// [`DeletionBitmap::from_roaring`]).
-pub type OpenDeletedPositions =
-    Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
+/// [`DeletionBitmap::from_roaring`]), refusing bytes that are
+/// [unverified](BlobChecksum) and fail the blob's checksum.
+pub type OpenDeletedPositions = Arc<
+    dyn Fn(SegmentedBytes, u64, BlobChecksum) -> Result<DeletionBitmap, DeleteError> + Send + Sync,
+>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
 /// delete to those collected so far, on any number of workers at once.
@@ -177,6 +190,20 @@ impl FileDeletes {
     /// metadata counts them exactly.
     pub fn deleted_row_count(&self) -> Option<u64> {
         self.deleted_row_count
+    }
+
+    /// The positions `bytes`, the bytes of `blob`, delete from the file,
+    /// read where the bytes are. Refused when they are not as many as the
+    /// table's metadata counts.
+    pub(crate) fn open_blob(
+        &self,
+        blob: &DeletedPositionsBlob,
+        bytes: SegmentedBytes,
+        checksum: BlobChecksum,
+    ) -> Result<DeletionBitmap, DeleteError> {
+        let deleted = (blob.open)(bytes, self.stored_row_count, checksum)?;
+        self.check_gathered_row_count(deleted.count_deleted_in(0..u64::MAX))?;
+        Ok(deleted)
     }
 
     /// Refuse `gathered`, how many positions a scan gathered as deleted

@@ -635,48 +635,102 @@ fn get_range_has_no_gap_between_adjacent_hits() {
     );
 }
 
-// -- covers_range --
+// -- forecasts --
 
 #[test]
-fn a_range_is_covered_when_adjacent_entries_span_all_of_it() {
+fn inspecting_an_entrys_meta_leaves_its_slot_unpinned_and_unaged() {
     init_test_free_pool(2);
-    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
-    insert_page(decompressed(), key_in(&shared_file(), 5, 5), 8, 2);
-    release_cursor(decompressed());
-
-    let is_covered = decompressed().covers_range(&shared_file(), 0, 10);
-
-    assert!(is_covered);
-}
-
-#[test]
-fn a_range_with_a_stretch_no_entry_holds_is_not_covered() {
-    init_test_free_pool(2);
-    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
-    insert_page(decompressed(), key_in(&shared_file(), 7, 3), 8, 2);
-    release_cursor(decompressed());
-
-    let covered: Vec<bool> = [(0, 10), (7, 5), (20, 4)]
-        .into_iter()
-        .map(|(offset, len)| decompressed().covers_range(&shared_file(), offset, len))
-        .collect();
-
-    assert_eq!(covered, vec![false, false, false]);
-}
-
-#[test]
-fn asking_whether_a_range_is_covered_leaves_its_slot_unpinned_and_unaged() {
-    init_test_free_pool(2);
-    insert_page(decompressed(), key_in(&shared_file(), 0, 5), 8, 1);
-    let slot = cursor_slot(decompressed());
-    release_cursor(decompressed());
+    drop(insert_deleted_rows(key(7), 4));
+    let slot = cursor_slot(deleted_rows());
+    release_cursor(deleted_rows());
     let lives_before = clock().lives(slot);
 
-    let is_covered = decompressed().covers_range(&shared_file(), 0, 5);
+    let covered = deleted_rows().inspect_meta(&key(7), |meta| meta.covered_objects.len());
 
-    assert!(is_covered);
+    assert_eq!(covered, Some(0));
     assert_eq!(clock().lives(slot), lives_before);
-    assert!(decompressed().reclaim(slot).is_some());
+    assert!(deleted_rows().reclaim(slot).is_some());
+}
+
+#[test]
+fn a_key_with_no_entry_has_no_meta_to_inspect() {
+    init_test_free_pool(2);
+    drop(insert_deleted_rows(key(7), 4));
+
+    let inspected = deleted_rows().inspect_meta(&key(8), |_| ());
+
+    assert!(inspected.is_none());
+}
+
+#[test]
+fn a_range_is_held_once_every_block_of_it_has_been_read_in() {
+    init_test_free_pool(2);
+    let file = shared_file();
+    let reads = compressed().get(&file, 0, BUFFER_SIZE);
+    let prefix = BUFFER_SIZE / 2;
+    first_fill(reads).commit_prefix(prefix);
+
+    let held: Vec<bool> = [(0, prefix), (10, 30), (prefix - 10, 30), (BUFFER_SIZE, 10)]
+        .into_iter()
+        .map(|(offset, len)| compressed().holds_range(&file, offset, len))
+        .collect();
+
+    assert_eq!(held, vec![true, true, false, false]);
+}
+
+#[test]
+fn the_resident_bytes_of_a_range_are_found_only_when_every_block_of_it_is_present() {
+    init_test_free_pool(2);
+    let file = shared_file();
+    let reads = compressed().get(&file, 0, BUFFER_SIZE);
+    let prefix = BUFFER_SIZE / 2;
+    first_fill(reads).commit_prefix(prefix);
+
+    let within = compressed().find_resident_range(&file, 10, 30);
+    let past_the_prefix = compressed().find_resident_range(&file, prefix - 10, 30);
+
+    let lengths: Vec<usize> = within.unwrap().bytes().iter().map(Bytes::len).collect();
+    assert_eq!(lengths, vec![30]);
+    assert!(past_the_prefix.is_none());
+}
+
+#[test]
+fn a_range_noted_as_checked_is_found_checked_and_no_other_range_of_its_bytes_is() {
+    init_test_free_pool(2);
+    insert_compressed(0, BUFFER_SIZE / 2);
+    let found = compressed()
+        .find_resident_range(&shared_file(), 10, 30)
+        .unwrap();
+
+    compressed().note_checked(&found);
+
+    let is_checked = |offset, len| {
+        let found = compressed().find_resident_range(&shared_file(), offset, len);
+        found.unwrap().is_checked()
+    };
+    assert!(!found.is_checked());
+    assert_eq!(
+        [is_checked(10, 30), is_checked(10, 20), is_checked(20, 20)],
+        [true, false, false]
+    );
+}
+
+#[test]
+fn a_range_checked_in_two_slots_is_unchecked_once_one_is_recycled_and_read_again() {
+    init_test_free_pool(2);
+    let (offset, len) = (BUFFER_SIZE - 10, 30);
+    insert_compressed_slot(0);
+    let second_slot = insert_compressed_slot(1);
+    release_cursor(compressed());
+    let found = compressed().find_resident_range(&shared_file(), offset, len);
+    compressed().note_checked(&found.unwrap());
+
+    drop(compressed().reclaim(second_slot).unwrap());
+    let read_again_into = insert_compressed_slot(1);
+
+    let found = compressed().find_resident_range(&shared_file(), offset, len);
+    assert_eq!(read_again_into, second_slot);
+    assert!(!found.unwrap().is_checked());
 }
 
 // -- the caches together --

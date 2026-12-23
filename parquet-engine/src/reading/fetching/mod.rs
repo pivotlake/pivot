@@ -13,9 +13,10 @@
 //!   [`Injector`](crossbeam_deque::Injector)s so workers can pull row groups
 //!   on demand: one set for the row groups expected to be in memory, one for
 //!   those expected to need a read. The row groups of a file whose deleted
-//!   positions are still to be read are enqueued once a fetcher has read
-//!   them and they are all gathered, or has found the rows they delete in
-//!   the cache of deleted rows (see [`crate::reading::deleted_positions`]).
+//!   positions are still to be read are enqueued with the rest when the
+//!   caches seem to hold the rows they delete, each to take them as it is
+//!   claimed, and otherwise once a fetcher has read the positions and they
+//!   are all gathered (see [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or

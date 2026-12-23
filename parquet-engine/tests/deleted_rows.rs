@@ -3,7 +3,6 @@
 //! them unread, kept for the scans after it, and left out of what a scan
 //! returns.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,9 +19,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, UnreadDeletes,
-    table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    BlobChecksum, DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes,
+    FileRowGroups, ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns,
+    UnreadDeletes, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -125,7 +124,7 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
             file: DataFile::local(path, size),
             range: dispatch::io::FileRange::new(0, size as usize),
         },
-        open: Arc::new(|bytes: SegmentedBytes, row_count| {
+        open: Arc::new(|bytes: SegmentedBytes, row_count, _| {
             let len = bytes.len();
             Ok(DeletionBitmap::from_roaring(
                 bytes,
@@ -134,6 +133,56 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
             )?)
         }),
     }
+}
+
+/// Write `positions` as the object `name` under `dir`, a roaring bitmap and
+/// then the sum of its bytes. The blob handed back reads them, and refuses
+/// bytes whose sum is another unless they are handed to it as verified.
+fn write_summed_blob_of_positions(
+    dir: &TempDir,
+    name: &str,
+    positions: &[u64],
+) -> DeletedPositionsBlob {
+    let mut blob = write_blob_of_positions(dir, name, positions);
+    let path = dir.path().join(name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(sum_bytes(&bytes));
+    std::fs::write(&path, &bytes).unwrap();
+    blob.slice.file = DataFile::local(path, bytes.len() as u64);
+    blob.slice.range = dispatch::io::FileRange::new(0, bytes.len());
+    blob.open = Arc::new(|bytes: SegmentedBytes, row_count, checksum| {
+        let bitmap = 0..bytes.len() - 1;
+        let stored_sum = bytes.slice(bitmap.end..bytes.len())[0];
+        if checksum == BlobChecksum::Unverified
+            && sum_bytes(&bytes.slice(bitmap.clone())) != stored_sum
+        {
+            return Err("the sum of the bytes is not the one stored".into());
+        }
+        Ok(DeletionBitmap::from_roaring(
+            bytes,
+            bitmap,
+            Some(row_count),
+        )?)
+    });
+    blob
+}
+
+/// Store `positions` in the object `name` under `dir`, which
+/// [`write_summed_blob_of_positions`] wrote, in place of those it holds and
+/// in as many bytes, under the sum it stores for those.
+fn store_other_positions_under_the_same_sum(dir: &TempDir, name: &str, positions: &[u64]) {
+    let path = dir.path().join(name);
+    let stored = std::fs::read(&path).unwrap();
+    write_blob_of_positions(dir, "other-positions.bin", positions);
+    let mut bytes = std::fs::read(dir.path().join("other-positions.bin")).unwrap();
+    bytes.push(*stored.last().unwrap());
+    assert_eq!(bytes.len(), stored.len());
+    std::fs::write(&path, bytes).unwrap();
+}
+
+/// The sum of `bytes`, as [`write_summed_blob_of_positions`] stores it.
+fn sum_bytes(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0, |sum, byte| sum.wrapping_add(*byte))
 }
 
 /// Write `positions` as the object `name` under `dir`, a roaring bitmap,
@@ -1284,10 +1333,10 @@ fn write_deletes_in_a_blob(
 ) -> Option<FileDeletes> {
     let mut blob = write_blob_of_positions(dir, &format!("{name}.bin"), &[0]);
     let (open, events) = (blob.open.clone(), events.clone());
-    blob.open = Arc::new(move |bytes, row_count| {
+    blob.open = Arc::new(move |bytes, row_count, checksum| {
         let decoded = ScanEvent::PositionsDecoded(file);
         events.lock().unwrap().push(decoded);
-        open(bytes, row_count)
+        open(bytes, row_count, checksum)
     });
     deletes_in_a_blob(blob)
 }
@@ -1406,26 +1455,11 @@ fn count_files_decoded_before_any_row_group_read(events: &ScanEvents) -> usize {
 }
 
 #[test]
-fn row_groups_in_memory_awaiting_a_blob_of_positions_are_decoded_before_any_row_group_read() {
+fn row_groups_in_memory_whose_files_blob_is_in_memory_arrive_before_any_row_group_read() {
     let dir = TempDir::new().unwrap();
     let events = ScanEvents::default();
     let dispatcher = test_dispatcher();
     let write_deletes = write_deletes_in_a_blob;
-    let table = write_table_partly_in_memory(&dir, dispatcher, write_deletes, &events);
-
-    let scan = table_input(dispatcher, &table, Projection::all(1), true);
-    collect_through_a_slow_stage(scan, &events);
-
-    assert_eq!(count_in_memory_batches_overtaken(&events), 0);
-}
-
-#[test]
-fn row_groups_in_memory_awaiting_a_parquet_file_of_positions_are_decoded_before_any_row_group_read()
-{
-    let dir = TempDir::new().unwrap();
-    let events = ScanEvents::default();
-    let dispatcher = test_dispatcher();
-    let write_deletes = write_deletes_in_a_parquet_file;
     let table = write_table_partly_in_memory(&dir, dispatcher, write_deletes, &events);
 
     let scan = table_input(dispatcher, &table, Projection::all(1), true);
@@ -1453,34 +1487,12 @@ fn row_groups_in_memory_whose_files_deleted_rows_are_kept_arrive_before_any_row_
     pool.exit();
 }
 
-#[test]
-fn several_workers_decode_the_positions_of_every_file_in_memory_before_any_row_group_read() {
-    let pool = spin_up_four_workers();
-    let dispatcher = pool.dispatcher();
-    let ways_to_store: [WriteDeletes; 2] =
-        [write_deletes_in_a_blob, write_deletes_in_a_parquet_file];
-    for write_deletes in ways_to_store {
-        let dir = TempDir::new().unwrap();
-        let events = ScanEvents::default();
-        let table = write_table_partly_in_memory(&dir, dispatcher, write_deletes, &events);
-
-        let scan = table_input(dispatcher, &table, Projection::all(1), true);
-        collect_through_a_slow_stage(scan, &events);
-
-        assert_eq!(
-            count_files_decoded_before_any_row_group_read(&events),
-            FILES_AWAITING_POSITIONS
-        );
-    }
-    pool.exit();
-}
-
 /// A table of `file_count` files of two row groups each, every one with
-/// deleted positions, stored by `write_deletes`, that a scan is left to
-/// read, all read once on `dispatcher`, so a scan finds every row group in
-/// memory, and the deleted rows that read kept dropped since. `events`
-/// holds nothing of that read.
-fn write_table_in_memory_awaiting_positions(
+/// its first row deleted by positions stored by `write_deletes`, all read
+/// once on `dispatcher`: a scan finds every row group in memory and the
+/// caches holding every file's deleted rows. `events` holds nothing of that
+/// read.
+fn write_table_read_once(
     dir: &TempDir,
     dispatcher: &DataFlowDispatcher,
     file_count: usize,
@@ -1499,67 +1511,212 @@ fn write_table_in_memory_awaiting_positions(
     let table = table_of(files);
     let read_once = table_input(dispatcher, &table, Projection::all(1), false);
     read_once.collect().unwrap();
-    drop_kept_deleted_rows(dispatcher);
     events.lock().unwrap().clear();
     table
 }
 
-/// The most files at once whose positions were decoded while a row group of
-/// theirs, two to a file in table order, had no batch arrived yet.
-fn count_most_files_decoded_ahead(events: &ScanEvents) -> usize {
-    let events = events.lock().unwrap();
-    let mut row_groups_to_arrive: HashMap<usize, usize> = HashMap::new();
-    let mut most = 0;
-    for event in events.iter() {
-        match event {
-            ScanEvent::PositionsDecoded(file) => {
-                row_groups_to_arrive.insert(*file, 2);
-            }
-            ScanEvent::BatchArrived(row_group) => {
-                let file = row_group / 2;
-                let to_arrive = row_groups_to_arrive.get_mut(&file).unwrap();
-                *to_arrive -= 1;
-                if *to_arrive == 0 {
-                    row_groups_to_arrive.remove(&file);
-                }
-            }
-        }
-        most = most.max(row_groups_to_arrive.len());
-    }
-    most
+/// The values a scan of a table of [`write_table_read_once`] returns,
+/// ascending.
+fn list_values_left_of_files_read_once(file_count: i64) -> Vec<i64> {
+    (0..file_count)
+        .flat_map(|file| [file * 10 + 1, file * 10 + 2, file * 10 + 3])
+        .collect()
 }
 
-#[test]
-fn a_scan_decodes_the_positions_of_a_file_in_memory_once_it_has_no_row_group_left_to_work_on() {
-    let dir = TempDir::new().unwrap();
-    let events = ScanEvents::default();
-    let dispatcher = test_dispatcher();
-    let in_a_blob = write_deletes_in_a_blob;
-    let table = write_table_in_memory_awaiting_positions(&dir, dispatcher, 24, in_a_blob, &events);
-
-    let scan = table_input(dispatcher, &table, Projection::all(1), true);
-    collect_through_a_slow_stage(scan, &events);
-
-    assert_eq!(count_most_files_decoded_ahead(&events), 1);
+/// A filter that keeps every row group and, each time one is offered to it,
+/// has the caches of the worker's pool let go of every file's deleted rows:
+/// the rows gathered from Parquet files of positions, and the bytes of
+/// blobs. A scan offers it a row group as a worker claims it, once the
+/// scan's queues are filled and before the row group takes its file's
+/// deleted rows.
+fn drop_cached_deletes_at_every_claim() -> RowGroupFilter {
+    Arc::new(|_| {
+        let memory = dispatch::memory_ctx();
+        memory.deleted_rows_cache().clear();
+        memory.page_caches().compressed.clear();
+        true
+    })
 }
 
+/// The ways a table stores the positions deleted from a file that a scan is
+/// left to read.
+const WAYS_TO_STORE_DELETES: [WriteDeletes; 2] =
+    [write_deletes_in_a_blob, write_deletes_in_a_parquet_file];
+
 #[test]
-fn several_workers_decode_the_positions_of_few_files_in_memory_ahead_of_their_row_groups() {
+fn a_blob_of_positions_is_taken_as_verified_by_the_claims_after_the_one_that_checked_it() {
     let dir = TempDir::new().unwrap();
-    let events = ScanEvents::default();
-    let pool = spin_up_four_workers();
+    let pool = Dispatch::spin_up(1, 32, None);
     let dispatcher = pool.dispatcher();
-    let in_a_blob = write_deletes_in_a_blob;
-    let table = write_table_in_memory_awaiting_positions(&dir, dispatcher, 96, in_a_blob, &events);
+    let data = write_data_file(&dir, "data.parquet", &[vec![0, 1], vec![2, 3]]);
+    let mut blob = write_blob_of_positions(&dir, "deleted.bin", &[0]);
+    let (open, checksums) = (blob.open.clone(), Arc::new(Mutex::new(Vec::new())));
+    let handed = checksums.clone();
+    blob.open = Arc::new(move |bytes, row_count, checksum| {
+        handed.lock().unwrap().push(checksum);
+        open(bytes, row_count, checksum)
+    });
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+    let read = scan_sorted_values(dispatcher, &table);
 
-    let scan = table_input(dispatcher, &table, Projection::all(1), true);
-    collect_through_a_slow_stage(scan, &events);
+    let claimed = scan_sorted_values(dispatcher, &table);
+    let claimed_again = scan_sorted_values(dispatcher, &table);
 
-    // A worker decodes a file's positions when its node has no row group in
-    // memory to take, while row groups of the files decoded before are still
-    // in the workers' hands or wait for the workers of another node.
-    assert!(count_most_files_decoded_ahead(&events) <= 48);
+    assert_eq!([read, claimed, claimed_again], [[1, 2, 3]; 3]);
+    // The read checks the bytes it brings in, and so does the first claim
+    // that finds them in the cache.
+    use BlobChecksum::{Unverified, Verified};
+    assert_eq!(
+        *checksums.lock().unwrap(),
+        [Unverified, Unverified, Verified, Verified, Verified]
+    );
     pool.exit();
+}
+
+#[test]
+fn a_blob_of_positions_read_again_after_the_cache_let_go_of_its_bytes_is_checked_again() {
+    let dir = TempDir::new().unwrap();
+    let pool = Dispatch::spin_up(1, 32, None);
+    let dispatcher = pool.dispatcher();
+    let data = write_data_file(&dir, "data.parquet", &[vec![0, 1], vec![2, 3]]);
+    let blob = write_summed_blob_of_positions(&dir, "deleted.bin", &[0]);
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+    // The claims of the second scan check the bytes the first read.
+    scan_sorted_values(dispatcher, &table);
+    scan_sorted_values(dispatcher, &table);
+    store_other_positions_under_the_same_sum(&dir, "deleted.bin", &[1]);
+    let let_go = || dispatch::memory_ctx().page_caches().compressed.clear();
+    dispatcher.run_on_worker(let_go).unwrap();
+
+    let read_again = table_input(dispatcher, &table, Projection::all(1), false).collect();
+    let claimed = table_input(dispatcher, &table, Projection::all(1), false).collect();
+
+    for scan in [read_again, claimed] {
+        let error = scan.unwrap_err().to_string();
+        assert!(error.contains("the sum of the bytes"), "{error}");
+    }
+    pool.exit();
+}
+
+#[test]
+fn a_row_group_has_the_deleted_positions_read_that_the_caches_let_go_of_before_its_claim() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = Dispatch::spin_up(1, 32, None);
+        let dispatcher = pool.dispatcher();
+        let table = write_table_read_once(&dir, dispatcher, 4, write_deletes, &events);
+
+        let let_go = Some(drop_cached_deletes_at_every_claim());
+        let scan = table_input_with_filter(dispatcher, &table, Projection::all(1), false, let_go);
+        let batches = scan.collect().unwrap();
+
+        assert_eq!(
+            sorted_values(&batches),
+            list_values_left_of_files_read_once(4)
+        );
+        // The positions are read once for each row group, two to a file.
+        assert_eq!(events.lock().unwrap().len(), 8);
+        pool.exit();
+    }
+}
+
+#[test]
+fn several_workers_have_the_deleted_positions_read_that_the_caches_let_go_of_before_their_claims() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = spin_up_four_workers();
+        let dispatcher = pool.dispatcher();
+        let row_groups: Vec<Vec<i64>> = (0..16).map(|value| vec![value, value + 100]).collect();
+        let data = write_data_file(&dir, "data.parquet", &row_groups);
+        let deletes = write_deletes(&dir, "data.parquet", 0, &events);
+        let table = table_of(vec![(data, deletes)]);
+        scan_sorted_values(dispatcher, &table);
+
+        let let_go = Some(drop_cached_deletes_at_every_claim());
+        let scan = table_input_with_filter(dispatcher, &table, Projection::all(1), false, let_go);
+        let batches = scan.collect().unwrap();
+
+        let live: Vec<i64> = (1..16).chain(100..116).collect();
+        assert_eq!(sorted_values(&batches), live);
+        pool.exit();
+    }
+}
+
+#[test]
+fn a_scan_finishes_whose_last_row_group_in_memory_waits_for_a_read_of_deleted_positions() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let pool = spin_up_four_workers();
+        let dispatcher = pool.dispatcher();
+        let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3]]);
+        let deletes = write_deletes(&dir, "data.parquet", 0, &ScanEvents::default());
+        let table = table_of(vec![(data, deletes)]);
+        scan_sorted_values(dispatcher, &table);
+
+        let let_go = Some(drop_cached_deletes_at_every_claim());
+        let scan = table_input_with_filter(dispatcher, &table, Projection::all(1), false, let_go);
+        let batches = scan.collect().unwrap();
+
+        assert_eq!(sorted_values(&batches), vec![2, 3]);
+        pool.exit();
+    }
+}
+
+#[test]
+fn a_scan_finishes_whose_last_row_group_to_read_waits_for_a_read_of_deleted_positions() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let pool = spin_up_four_workers();
+        let dispatcher = pool.dispatcher();
+        let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3]]);
+        let deletes = write_deletes(&dir, "data.parquet", 0, &ScanEvents::default());
+        let table = table_of(vec![(data, deletes)]);
+        scan_sorted_values(dispatcher, &table);
+        dispatcher
+            .run_on_worker(|| dispatch::memory_ctx().page_caches().decompressed.clear())
+            .unwrap();
+
+        let let_go = Some(drop_cached_deletes_at_every_claim());
+        let scan = table_input_with_filter(dispatcher, &table, Projection::all(1), false, let_go);
+        let batches = scan.collect().unwrap();
+
+        assert_eq!(sorted_values(&batches), vec![2, 3]);
+        pool.exit();
+    }
+}
+
+#[test]
+fn a_scan_in_a_keys_order_has_the_deleted_positions_read_that_the_caches_let_go_of() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = spin_up_four_workers();
+        let dispatcher = pool.dispatcher();
+        let table = write_table_read_once(&dir, dispatcher, 24, write_deletes, &events);
+
+        let batches = table_input_with_filter_and_eq_predicates(
+            dispatcher,
+            &table,
+            Projection::all(1),
+            false,
+            Some(drop_cached_deletes_at_every_claim()),
+            Some(ScanOrder {
+                column_idx: 0,
+                descending: false,
+            }),
+            Arc::default(),
+        )
+        .collect()
+        .unwrap();
+
+        assert_eq!(
+            sorted_values(&batches),
+            list_values_left_of_files_read_once(24)
+        );
+        pool.exit();
+    }
 }
 
 #[test]
@@ -1569,17 +1726,17 @@ fn a_scan_gathers_again_the_deleted_rows_the_cache_let_go_of() {
     let pool = spin_up_four_workers();
     let dispatcher = pool.dispatcher();
     let in_a_parquet_file = write_deletes_in_a_parquet_file;
-    let table =
-        write_table_in_memory_awaiting_positions(&dir, dispatcher, 4, in_a_parquet_file, &events);
+    let table = write_table_read_once(&dir, dispatcher, 4, in_a_parquet_file, &events);
+    drop_kept_deleted_rows(dispatcher);
 
     let batches = table_input(dispatcher, &table, Projection::all(1), false)
         .collect()
         .unwrap();
 
-    let live: Vec<i64> = (0..4)
-        .flat_map(|file| [file * 10 + 1, file * 10 + 2, file * 10 + 3])
-        .collect();
-    assert_eq!(sorted_values(&batches), live);
+    assert_eq!(
+        sorted_values(&batches),
+        list_values_left_of_files_read_once(4)
+    );
     assert_eq!(events.lock().unwrap().len(), 4);
     pool.exit();
 }

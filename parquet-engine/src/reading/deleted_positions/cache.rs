@@ -32,15 +32,22 @@
 //! stores: every scan reads the blob's bytes as the compressed cache holds
 //! them. And one some of whose positions planning read: nothing identifies
 //! what those were read from.
+//!
+//! A scan asks twice whether the caches hold a file's deleted rows whole
+//! (see [`CachedDeletes`]): when it fills its queues, a forecast that pins
+//! nothing, and for each row group of a file they seemed to as it is
+//! claimed, when the rows are taken where the caches hold them.
 
 use crate::reading::deleted_positions::PositionsObject;
-use crate::types::deletes::{FileDeletes, UnreadDeletes};
+use crate::types::deletes::{BlobChecksum, DeletedPositionsBlob, FileDeletes, UnreadDeletes};
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::RoaringEncoding;
 use crate::types::segmented_bytes::SegmentedBytes;
 use bytes::Bytes;
 use dispatch::io::OpenFile;
-use dispatch::memory::{Cache, CacheKey, DeletedRows, DeletedRowsMeta, FrozenSlab, ObjectLocation};
+use dispatch::memory::{
+    Cache, CacheKey, DeletedRows, DeletedRowsMeta, FrozenSlab, ObjectLocation, memory_ctx,
+};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -126,6 +133,18 @@ impl DeletedRowsKey {
         })
     }
 
+    /// Whether the cache seems to keep the rows of exactly this key's
+    /// objects: whether [`find_deleted_rows`](Self::find_deleted_rows) would
+    /// find them [whole](KeptDeletedRows::Whole). Nothing is pinned and the
+    /// cache is left as it was, so the rows may be gone by the time they are
+    /// looked up.
+    pub(crate) fn seems_kept_whole(&self, cache: &Cache<DeletedRows>) -> bool {
+        let covers_these_objects = cache.inspect_meta(&self.cache_key, |kept| {
+            *kept.covered_objects == *self.objects
+        });
+        covers_these_objects == Some(true)
+    }
+
     /// Write `encoding`, the rows of every object of this key as a scan
     /// gathered them, into the cache in place of what it keeps of the file,
     /// and hand back the bitmap that reads them there, pinned for as long as
@@ -162,6 +181,96 @@ impl DeletedRowsKey {
         });
         let Ok(kept) = kept;
         read_kept_rows(kept.bytes)
+    }
+}
+
+/// Where the caches may hold the deleted rows of one data file whole, for a
+/// scan to take with nothing read.
+pub(crate) enum CachedDeletes {
+    /// In the cache of deleted rows: the rows gathered from the Parquet
+    /// files of the key.
+    Rows(DeletedRowsKey),
+    /// In the compressed cache: the bytes of `blob`, a slice of `open_file`.
+    Blob {
+        blob: DeletedPositionsBlob,
+        open_file: OpenFile,
+    },
+}
+
+impl CachedDeletes {
+    /// Where the caches may hold the rows the positions `deletes` leaves
+    /// unread delete from `data_file`. `None` for a file no cache holds the
+    /// rows of whole: one some of whose positions planning read, and one
+    /// whose blob's object does not open. Why it does not is reported by the
+    /// fetcher that then reads the blob for the file, which opens the object
+    /// too and fails the scan.
+    pub(crate) fn locate(data_file: &OpenFile, deletes: &FileDeletes) -> Option<Self> {
+        match deletes.unread()? {
+            UnreadDeletes::Blob(blob) => {
+                let file = &blob.slice.file;
+                let open_file = file.source.clone().open_read(file.file.size).ok()?;
+                Some(Self::Blob {
+                    blob: blob.clone(),
+                    open_file,
+                })
+            }
+            UnreadDeletes::ParquetFiles(_) => {
+                DeletedRowsKey::new(data_file, deletes).map(Self::Rows)
+            }
+        }
+    }
+
+    /// Whether the caches of the pool seem to hold the rows whole. Nothing
+    /// is pinned and the caches are left as they were: a forecast, which
+    /// [`find`](Self::find) may not bear out.
+    pub(crate) fn seem_cached(&self) -> bool {
+        match self {
+            Self::Rows(key) => key.seems_kept_whole(memory_ctx().deleted_rows_cache()),
+            Self::Blob { blob, open_file } => {
+                let range = blob.slice.range;
+                let compressed = &memory_ctx().page_caches().compressed;
+                compressed.holds_range(open_file, range.offset, range.len)
+            }
+        }
+    }
+
+    /// The rows deleted from the file of `deletes`, read where the caches of
+    /// the pool hold them and pinned there for as long as the bitmap is
+    /// held; `None` when the caches do not hold them whole.
+    ///
+    /// A blob's bytes are opened as a read of them is (see
+    /// [`FileDeletes::open_blob`]), but for its checksum: the first to find
+    /// the bytes in the cache checks them and has the cache note it (see
+    /// [`CompressedCache::note_checked`]), and whoever finds those very
+    /// bytes after it opens them as [verified](BlobChecksum::Verified).
+    /// Bytes the cache let go of and read again are checked again. A blob
+    /// that does not open is `None` too. Why it does not is reported by the
+    /// fetcher that then reads the blob for the row group, which opens the
+    /// same bytes unverified and fails the scan.
+    ///
+    /// [`CompressedCache::note_checked`]: dispatch::memory::CompressedCache::note_checked
+    pub(crate) fn find(&self, deletes: &FileDeletes) -> Option<DeletionBitmap> {
+        match self {
+            Self::Rows(key) => match key.find_deleted_rows(memory_ctx().deleted_rows_cache()) {
+                KeptDeletedRows::Whole(deleted) => Some(deleted),
+                KeptDeletedRows::Partial(_) | KeptDeletedRows::Nothing => None,
+            },
+            Self::Blob { blob, open_file } => {
+                let range = blob.slice.range;
+                let compressed = &memory_ctx().page_caches().compressed;
+                let resident =
+                    compressed.find_resident_range(open_file, range.offset, range.len)?;
+                let bytes = SegmentedBytes::new(resident.bytes().to_vec());
+                if resident.is_checked() {
+                    return deletes.open_blob(blob, bytes, BlobChecksum::Verified).ok();
+                }
+                let deleted = deletes
+                    .open_blob(blob, bytes, BlobChecksum::Unverified)
+                    .ok()?;
+                compressed.note_checked(&resident);
+                Some(deleted)
+            }
+        }
     }
 }
 
