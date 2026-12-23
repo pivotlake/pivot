@@ -4,9 +4,11 @@
 # the raw profiles. Mirrors what the perf-box A/B harness trains with, plus
 # the write path:
 #
-#   ClickBench   43 queries x 2 iterations over a small hits subset
-#   TPC-H        22 queries x 2 iterations over SF1
-#   bulk-insert  one INSERT ... SELECT of 1M hits rows into a native table
+#   ClickBench       43 queries x 2 iterations over a small hits subset
+#   TPC-H            22 queries x 2 iterations over SF1
+#   grouped-min-max  MIN and MAX per group for every kind of group key, over a
+#                    sample of the hits subset; no suite above runs those loops
+#   bulk-insert      one INSERT ... SELECT of 1M hits rows into a native table
 #
 # pivot-bench boots the server itself over a scratch datastore, so this needs
 # nothing installed beyond the two binaries. Training data is a directory
@@ -78,6 +80,7 @@ train_suite() {
 
 train_suite clickbench "$hits_subset" 2
 train_suite tpch "$tpch_sf1" 2
+train_suite grouped-min-max "$hits_subset" 1
 train_suite bulk-insert "$hits_subset" 1
 
 raw_count="$(find "$out_dir" -name '*.profraw' | wc -l)"

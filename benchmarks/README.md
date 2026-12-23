@@ -59,6 +59,9 @@ benchmarks/
 │   └── duckdb-official/ clickhouse-official/      # vendored native schemas
 ├── clickbench-insert/
 │   └── setup.sql                 # the hits schema per table: source + a target per batch size
+├── grouped-min-max/
+│   ├── setup.sql                 # the hits table; the suite only trains PGO builds
+│   └── <key>-key.sql             # MIN and MAX grouped by one kind of key
 ├── ssb/
 │   ├── setup.sql                 # the 5 Star Schema Benchmark tables
 │   ├── qNN.sql  qNN.tsv          # the 13 official SSB queries (q11 = Q1.1)
