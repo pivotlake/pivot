@@ -123,9 +123,10 @@ impl Table {
     /// for reading, those that the files' partition values and column
     /// bounds cannot rule out, by partition in their order, a partition's
     /// manifests in manifest-list order and a manifest's files as it lists
-    /// them; the parts of the table's manifests they were selected
-    /// through; whether each declared column may hold a NULL in one of
-    /// them; and whether their manifests count no NaN of it in any of them.
+    /// them; how many of them each partition holds; the parts of the
+    /// table's manifests they were selected through; whether each declared
+    /// column may hold a NULL in one of them; and whether their manifests
+    /// count no NaN of it in any of them.
     ///
     /// Only the manifests whose manifest-list entries the filters cannot
     /// rule out are looked at, and of those only the partitions the
@@ -139,20 +140,28 @@ impl Table {
         let mut files = Vec::new();
         let mut uris_spelled_otherwise = Vec::new();
         let mut sequence_numbers = Vec::new();
+        let mut partitions = Vec::new();
         let mut column_stats = SelectedColumnStats::new(self);
-        for slice in partition_slices.iter().flatten() {
-            let is_selected = selector.select_files(slice);
-            column_stats.observe(&slice.files, &is_selected);
-            for position in is_selected.set_indices() {
-                let file = self.location.locate_file_at_path(
-                    &ObjectPath::new(slice.files.path(position)),
-                    slice.files.size(position),
-                )?;
-                let file_uri = slice.files.file_uri(position);
-                uris_spelled_otherwise
-                    .push((file_uri != file.file.path.as_str()).then(|| file_uri.to_string()));
-                files.push(file);
-                sequence_numbers.push(slice.files.commit_sequence(position));
+        for slices in &partition_slices {
+            let files_before = files.len();
+            for slice in slices {
+                let is_selected = selector.select_files(slice);
+                column_stats.observe(&slice.files, &is_selected);
+                for position in is_selected.set_indices() {
+                    let file = self.location.locate_file_at_path(
+                        &ObjectPath::new(slice.files.path(position)),
+                        slice.files.size(position),
+                    )?;
+                    let file_uri = slice.files.file_uri(position);
+                    uris_spelled_otherwise
+                        .push((file_uri != file.file.path.as_str()).then(|| file_uri.to_string()));
+                    files.push(file);
+                    sequence_numbers.push(slice.files.commit_sequence(position));
+                }
+            }
+            let selected_count = files.len() - files_before;
+            if selected_count > 0 {
+                partitions.push((Arc::clone(&slices[0].partition), selected_count));
             }
         }
         tracing::debug!(
@@ -165,6 +174,7 @@ impl Table {
             files,
             uris_spelled_otherwise,
             sequence_numbers,
+            partitions,
             read_parts: reader.read_parts,
             nan_free: column_stats.list_nan_free(),
             nullability: column_stats.into_nullability(),
