@@ -98,16 +98,23 @@ impl ReadResponse {
 
     /// Consume a one-location response and concatenate its cache fragments.
     pub fn into_bytes(self) -> Vec<u8> {
-        assert_eq!(
-            self.locations.len(),
-            1,
-            "into_bytes requires exactly one requested location"
-        );
         let mut bytes = Vec::new();
-        for run in self.locations.into_iter().next().unwrap().bytes {
+        for run in self.into_segments() {
             bytes.extend_from_slice(&run);
         }
         bytes
+    }
+
+    /// The bytes of the one range requested, as the cache holds them: in
+    /// file order, a piece per cache extent the range crosses. Holding a
+    /// piece holds its slot of the cache.
+    pub fn into_segments(self) -> Vec<Bytes> {
+        assert_eq!(
+            self.locations.len(),
+            1,
+            "into_segments requires exactly one requested location"
+        );
+        self.locations.into_iter().next().unwrap().bytes
     }
 }
 

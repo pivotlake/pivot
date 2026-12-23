@@ -89,6 +89,12 @@ impl Extent {
         self.first_file_block * BLOCK_SIZE
     }
 
+    /// Where in the slot the byte at `file_offset` of the file is, which the
+    /// extent must cover.
+    pub fn slot_offset_of(&self, file_offset: usize) -> usize {
+        self.first_slot_block as usize * BLOCK_SIZE + (file_offset - self.file_offset())
+    }
+
     /// The extent's length in bytes.
     pub fn byte_len(&self) -> usize {
         self.block_count as usize * BLOCK_SIZE
@@ -128,7 +134,7 @@ impl Extent {
         let extent_start = self.file_offset();
         let clip_start = extent_start.max(start_offset);
         let clip_end = (extent_start + self.byte_len()).min(end_offset);
-        let slot_start = self.first_slot_block as usize * BLOCK_SIZE + (clip_start - extent_start);
+        let slot_start = self.slot_offset_of(clip_start);
         Bytes::from_owner(SlotPin(pin.clone()))
             .slice(slot_start..slot_start + (clip_end - clip_start))
     }
