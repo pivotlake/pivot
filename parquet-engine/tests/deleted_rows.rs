@@ -1544,6 +1544,40 @@ fn a_blob_of_positions_is_taken_as_verified_by_the_claims_after_the_one_that_che
 }
 
 #[test]
+fn a_scan_that_has_to_read_a_files_row_groups_opens_its_blob_where_the_cache_holds_it() {
+    let dir = TempDir::new().unwrap();
+    let pool = Dispatch::spin_up(1, 32, None);
+    let dispatcher = pool.dispatcher();
+    let data = write_data_file(&dir, "data.parquet", &[vec![0, 1], vec![2, 3]]);
+    let mut blob = write_blob_of_positions(&dir, "deleted.bin", &[0]);
+    let (open, checksums) = (blob.open.clone(), Arc::new(Mutex::new(Vec::new())));
+    let handed = checksums.clone();
+    blob.open = Arc::new(move |bytes, row_count, checksum| {
+        handed.lock().unwrap().push(checksum);
+        open(bytes, row_count, checksum)
+    });
+    let table = table_of(vec![(data, deletes_in_a_blob(blob))]);
+    let scan_with_no_page_in_memory = || {
+        let let_go = || dispatch::memory_ctx().page_caches().decompressed.clear();
+        dispatcher.run_on_worker(let_go).unwrap();
+        scan_sorted_values(dispatcher, &table)
+    };
+
+    let scans = [(); 3].map(|()| scan_with_no_page_in_memory());
+
+    assert_eq!(scans, [[1, 2, 3]; 3]);
+    // A read of the blob checks its bytes every time. The second scan finds
+    // them in the cache and checks them, and the third opens them as they
+    // are, with nothing read.
+    use BlobChecksum::{Unverified, Verified};
+    assert_eq!(
+        *checksums.lock().unwrap(),
+        [Unverified, Unverified, Verified]
+    );
+    pool.exit();
+}
+
+#[test]
 fn a_blob_of_positions_read_again_after_the_cache_let_go_of_its_bytes_is_checked_again() {
     let dir = TempDir::new().unwrap();
     let pool = Dispatch::spin_up(1, 32, None);
