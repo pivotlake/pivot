@@ -1,18 +1,33 @@
 //! Copying the values a bit mask keeps, packed in their order: the rows of a
 //! batch a filter selected, into the batch that gathers them.
 //!
-//! The values are copied a word of the mask (64 values) at a time. A word
-//! that keeps every value is one copy, and a word that keeps none is passed
-//! over. Any other word is packed by the width of its values: where the
-//! target has a shuffle for values that narrow, a few at a time by a shuffle
-//! looked up from their bits of the mask; otherwise eight in one copy where
-//! a byte of the mask keeps all eight, and in pairs or one by one where it
-//! does not.
+//! Values as narrow as the target has a shuffle for (see
+//! [`packs_by_shuffle`]) are packed a word of the mask (64 values) at a time
+//! ([`pack_kept_values`]). A word that keeps every value is one copy, and a
+//! word that keeps none is passed over. Any other word is packed a few
+//! values at a time, by a shuffle looked up from their bits of the mask.
+//!
+//! Wider values have no shuffle, and are gathered by the positions of the
+//! kept ones, which are listed a byte of the mask (eight positions) at a
+//! time ([`list_kept_positions`]).
 //!
 //! Bits are packed a word at a time as well: the bits a word of the mask
 //! keeps are gathered at its low end (see [`gather_bits`]).
 
 use arrow_buffer::BooleanBuffer;
+
+/// Whether this target has a shuffle that packs values of `width` bytes.
+/// Values it has none for are copied by [`pack_kept_values`] one at a time,
+/// which gathering them by their [positions](list_kept_positions) beats.
+pub(super) const fn packs_by_shuffle(width: usize) -> bool {
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        matches!(width, 1 | 2 | 4 | 8)
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+        matches!(width, 1 | 2 | 4)
+    } else {
+        false
+    }
+}
 
 /// Copies the values of `source` whose bit of `mask` is set, one bit per
 /// value, to the front of `destination` in their order, and returns how many
@@ -54,66 +69,15 @@ pub(super) unsafe fn pack_kept_values<const WIDTH: usize>(
             destination,
             kept,
             chunks.remainder_bits(),
-            |value| value,
-        )
-    }
-}
-
-/// [`pack_kept_values`] with each kept value changed by `change` on its way
-/// to `destination`.
-///
-/// # Safety
-///
-/// As [`pack_kept_values`].
-pub(super) unsafe fn pack_changed_values<T: Copy>(
-    source: *const T,
-    mask: &BooleanBuffer,
-    destination: *mut T,
-    room: usize,
-    change: impl Fn(T) -> T + Copy,
-) -> usize {
-    let chunks = mask.bit_chunks();
-    let mut kept = 0;
-    let mut first = 0;
-    for word in chunks.iter() {
-        if word == u64::MAX {
-            for value in 0..64 {
-                // SAFETY: the word's 64 values are of the source, and the
-                // mask keeps them, so the destination has their 64 slots
-                // from `kept`.
-                unsafe { *destination.add(kept + value) = change(*source.add(first + value)) };
-            }
-            kept += 64;
-        } else if word != 0 && room - kept < 64 {
-            // SAFETY: the word's 64 values are of the source, from `first`,
-            // and the destination has a slot for every value it keeps.
-            kept =
-                unsafe { pack_word_one_by_one(source.add(first), destination, kept, word, change) };
-        } else if word != 0 {
-            // SAFETY: as above, with 64 slots of room.
-            kept = unsafe {
-                pack_word_of_any_width(source.add(first), destination, kept, word, change)
-            };
-        }
-        first += 64;
-    }
-    // SAFETY: the remainder's values are the source's last, and the
-    // destination has room for the values the mask keeps.
-    unsafe {
-        pack_word_one_by_one(
-            source.add(first),
-            destination,
-            kept,
-            chunks.remainder_bits(),
-            change,
         )
     }
 }
 
 /// Copies the values `word` keeps of the 64 at `source` to `destination`
 /// from slot `kept` on, and returns the slot after the last of them. A word
-/// with 64 slots of room is packed by its width, which may write the slots
-/// past the kept values, up to the 64th; any other one value at a time.
+/// with 64 slots of room, of values the target has a shuffle for, is packed
+/// by that shuffle, which may write the slots past the kept values, up to
+/// the 64th; any other one value at a time.
 ///
 /// # Safety
 ///
@@ -130,7 +94,7 @@ unsafe fn pack_word<const WIDTH: usize>(
 ) -> usize {
     if room < 64 {
         // SAFETY: the caller's.
-        return unsafe { pack_word_one_by_one(source, destination, kept, word, |value| value) };
+        return unsafe { pack_word_one_by_one(source, destination, kept, word) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     match WIDTH {
@@ -179,12 +143,12 @@ unsafe fn pack_word<const WIDTH: usize>(
         }
         _ => {}
     }
-    // SAFETY: the caller's, with 64 slots of room.
-    unsafe { pack_word_of_any_width(source, destination, kept, word, |value| value) }
+    // SAFETY: the caller's.
+    unsafe { pack_word_one_by_one(source, destination, kept, word) }
 }
 
-/// [`pack_word`] one value at a time, each found by its bit and changed by
-/// `change`: no slot past the kept values is written.
+/// [`pack_word`] one value at a time, each found by its bit: no slot past the
+/// kept values is written.
 ///
 /// # Safety
 ///
@@ -197,81 +161,78 @@ unsafe fn pack_word_one_by_one<T: Copy>(
     destination: *mut T,
     mut kept: usize,
     word: u64,
-    change: impl Fn(T) -> T,
 ) -> usize {
     let mut left = word;
     while left != 0 {
         let bit = left.trailing_zeros() as usize;
         // SAFETY: the value at `bit` is one `word` has a bit for, and the
         // slot at `kept` is one of those its kept values have.
-        unsafe { *destination.add(kept) = change(*source.add(bit)) };
+        unsafe { *destination.add(kept) = *source.add(bit) };
         kept += 1;
         left &= left - 1;
     }
     kept
 }
 
-/// The most values a word keeps for them to be copied one by one, each found
-/// by its bit: past a quarter of the word, going through the word's bytes is
-/// faster.
-const MOST_KEPT_ONE_BY_ONE: u32 = 16;
-
-/// [`pack_word`] with no shuffle, for values of any width, each changed by
-/// `change`.
+/// Lists the positions of the set bits of `mask`, ascending, in `positions`,
+/// in place of what it held.
 ///
-/// # Safety
-///
-/// As [`pack_word`], with 64 slots of room.
-#[inline(always)]
-unsafe fn pack_word_of_any_width<T: Copy>(
-    source: *const T,
-    destination: *mut T,
-    mut kept: usize,
-    word: u64,
-    change: impl Fn(T) -> T,
-) -> usize {
-    if word.count_ones() <= MOST_KEPT_ONE_BY_ONE {
-        // SAFETY: the caller's.
-        return unsafe { pack_word_one_by_one(source, destination, kept, word, change) };
-    }
-    for byte in 0..8 {
-        let mask = (word >> (byte * 8)) as usize & 0xff;
-        let from = byte * 8;
-        if mask == 0xff {
-            for value in 0..8 {
-                // SAFETY: the byte's eight values are of the word's 64, and
-                // the eight slots from `kept` are of the 64 the word has
-                // room for.
-                unsafe { *destination.add(kept + value) = change(*source.add(from + value)) };
-            }
-            kept += 8;
+/// They are listed a byte of the mask at a time: its eight positions are
+/// written where the listed ones end, those of its set bits first, and that
+/// end moves past as many as it has bits set.
+pub(super) fn list_kept_positions(mask: &BooleanBuffer, positions: &mut Vec<u32>) {
+    positions.clear();
+    // A byte of the mask writes eight slots from the end of the listed
+    // positions, which the last byte may find at the end of them all.
+    positions.reserve(mask.count_set_bits() + 8);
+    let listed = positions.as_mut_ptr();
+    let mut len = 0;
+    for (word_index, word) in mask.bit_chunks().iter_padded().enumerate() {
+        if word == 0 {
             continue;
         }
-        for pair in 0..4 {
-            let keeps_first = mask >> (pair * 2) & 1;
-            let keeps_second = mask >> (pair * 2 + 1) & 1;
-            // Each value is written where the kept ones end, and stays
-            // there only when its bit moves that end past it.
-            //
-            // SAFETY: the pair's two values are of the word's 64. The word
-            // has kept at most as many values as come before the pair, so
-            // the two slots written are of the 64 it has room for.
-            unsafe {
-                *destination.add(kept) = change(*source.add(from + pair * 2));
-                *destination.add(kept + keeps_first) = change(*source.add(from + pair * 2 + 1));
-            }
-            kept += keeps_first + keeps_second;
+        let kept_per_byte = count_bits_per_byte(word);
+        for byte in 0..8 {
+            let mask_of_eight = (word >> (byte * 8)) as usize & 0xff;
+            let first = (word_index * 64 + byte * 8) as u32;
+            let kept = LISTED_POSITIONS_OF_EIGHT[mask_of_eight].map(|position| first + position);
+            // SAFETY: the bytes before this one moved `len` past the bits
+            // they have set, so at least eight slots of those reserved are
+            // left from it.
+            unsafe { listed.add(len).cast::<[u32; 8]>().write_unaligned(kept) };
+            len += (kept_per_byte >> (byte * 8)) as usize & 0xff;
         }
     }
-    kept
+    // SAFETY: `len` positions were written, one for every set bit.
+    unsafe { positions.set_len(len) };
 }
+
+/// How many bits each byte of `word` has set, in that byte.
+const fn count_bits_per_byte(word: u64) -> u64 {
+    let per_pair = word - (word >> 1 & 0x5555_5555_5555_5555);
+    let per_four = (per_pair & 0x3333_3333_3333_3333) + (per_pair >> 2 & 0x3333_3333_3333_3333);
+    (per_four + (per_four >> 4)) & 0x0f0f_0f0f_0f0f_0f0f
+}
+
+/// For every mask of eight values, the positions of the values it keeps, in
+/// order, from the front, each as wide as a listed position.
+static LISTED_POSITIONS_OF_EIGHT: [[u32; 8]; 256] = {
+    let narrow: [[u8; 8]; 256] = list_kept_slots(1);
+    let mut listed = [[0; 8]; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let mut slot = 0;
+        while slot < 8 {
+            listed[mask][slot] = narrow[mask][slot] as u32;
+            slot += 1;
+        }
+        mask += 1;
+    }
+    listed
+};
 
 /// For every mask of `SLOTS / width` values, each taking `width` slots, the
 /// slots of the values it keeps, in order, from the front.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
 const fn list_kept_slots<const MASKS: usize, const SLOTS: usize>(
     width: usize,
 ) -> [[u8; SLOTS]; MASKS] {
@@ -761,32 +722,14 @@ mod tests {
     }
 
     #[test]
-    fn packs_the_kept_values_changed_on_their_way() {
-        const PAST_ROOM: u64 = 0xa5a5;
-        for (mask, spare) in list_masks().flat_map(|mask| [(mask.clone(), 64), (mask, 0)]) {
-            let source: Vec<u64> = (0..mask.len() as u64).map(|index| index * 31 + 7).collect();
-            let expected: Vec<u64> = mask.set_indices().map(|index| !source[index]).collect();
-            let room = expected.len() + spare;
-            let mut destination = vec![PAST_ROOM; room + 8];
+    fn lists_the_positions_a_mask_keeps_in_place_of_those_listed_before() {
+        let mut positions = vec![7; 3];
+        for mask in list_masks() {
+            let expected: Vec<u32> = mask.set_indices_u32().collect();
 
-            // SAFETY: one value per bit of the mask, and a slot of room for
-            // every value it keeps.
-            let kept = unsafe {
-                pack_changed_values(
-                    source.as_ptr(),
-                    &mask,
-                    destination.as_mut_ptr(),
-                    room,
-                    |value| !value,
-                )
-            };
+            list_kept_positions(&mask, &mut positions);
 
-            assert_eq!(&destination[..kept], &expected[..], "{} values", mask.len());
-            assert!(
-                destination[room..].iter().all(|slot| *slot == PAST_ROOM),
-                "{} values",
-                mask.len()
-            );
+            assert_eq!(positions, expected, "{} values", mask.len());
         }
     }
 

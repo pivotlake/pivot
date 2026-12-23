@@ -8,12 +8,11 @@
 
 use arrow::array::ArrayData;
 use arrow_array::{ArrayRef, make_array};
-use arrow_buffer::BooleanBuffer;
 use arrow_schema::{ArrowError, DataType};
 
-use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
+use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, KeptRows, split_encoded_id};
 use super::validity::ValidityMask;
-use crate::arrays::pack::pack_kept_values;
+use crate::arrays::pack::{pack_kept_values, packs_by_shuffle};
 use crate::memory::{SlabAllocator, SlabBuffer};
 
 pub(super) struct FixedWidthColumn {
@@ -54,21 +53,7 @@ impl ColumnAccumulator for FixedWidthColumn {
         let data = column.to_data();
         self.validity
             .append_indices(data.nulls(), indices, destination_start);
-        let width = self.width;
-        // SAFETY: every index is an in-bounds source position and the slab has
-        // capacity for the appended rows (checked by the caller).
-        unsafe {
-            let src = data.buffers()[0].as_ptr().add(data.offset() * width);
-            let dst = (self.slab.ptr_at_index(0) as *mut u8).add(destination_start * width);
-            match width {
-                1 => gather_fixed_width::<u8>(src, dst, indices),
-                2 => gather_fixed_width::<u16>(src, dst, indices),
-                4 => gather_fixed_width::<u32>(src, dst, indices),
-                8 => gather_fixed_width::<u64>(src, dst, indices),
-                16 => gather_fixed_width::<u128>(src, dst, indices),
-                _ => unreachable!("built only for the widths above"),
-            }
-        }
+        self.gather_values(&data, indices, destination_start);
     }
 
     fn append_from_range(
@@ -96,15 +81,19 @@ impl ColumnAccumulator for FixedWidthColumn {
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,
-        mask: &BooleanBuffer,
-        _selected_count: usize,
+        kept: &mut KeptRows<'_>,
         destination_start: usize,
         _allocator: &mut SlabAllocator,
     ) {
         let data = column.to_data();
         self.validity
-            .append_mask(data.nulls(), mask, destination_start);
+            .append_mask(data.nulls(), kept.mask(), destination_start);
         let width = self.width;
+        if !packs_by_shuffle(width) {
+            self.gather_values(&data, kept.list_positions(), destination_start);
+            return;
+        }
+        let mask = kept.mask();
         let room = self.capacity - destination_start;
         // SAFETY: the mask is as long as the column and the slab has capacity
         // for the appended rows (checked by the caller), `room` slots of it
@@ -117,8 +106,7 @@ impl ColumnAccumulator for FixedWidthColumn {
                 2 => pack_kept_values::<2>(src.cast(), mask, dst.cast(), room),
                 4 => pack_kept_values::<4>(src.cast(), mask, dst.cast(), room),
                 8 => pack_kept_values::<8>(src.cast(), mask, dst.cast(), room),
-                16 => pack_kept_values::<16>(src.cast(), mask, dst.cast(), room),
-                _ => unreachable!("built only for the widths above"),
+                _ => unreachable!("no target has a shuffle for another width"),
             };
         }
     }
@@ -225,6 +213,25 @@ unsafe fn gather_batches<T: Copy, I: Copy + Into<u64>>(
 }
 
 impl FixedWidthColumn {
+    /// Copy the values of `data` at `indices` to `destination_start` onward.
+    fn gather_values(&mut self, data: &ArrayData, indices: &[u32], destination_start: usize) {
+        let width = self.width;
+        // SAFETY: every index is an in-bounds source position and the slab has
+        // capacity for the appended rows (checked by the caller).
+        unsafe {
+            let src = data.buffers()[0].as_ptr().add(data.offset() * width);
+            let dst = (self.slab.ptr_at_index(0) as *mut u8).add(destination_start * width);
+            match width {
+                1 => gather_fixed_width::<u8>(src, dst, indices),
+                2 => gather_fixed_width::<u16>(src, dst, indices),
+                4 => gather_fixed_width::<u32>(src, dst, indices),
+                8 => gather_fixed_width::<u64>(src, dst, indices),
+                16 => gather_fixed_width::<u128>(src, dst, indices),
+                _ => unreachable!("built only for the widths above"),
+            }
+        }
+    }
+
     fn append_ids<I: Copy + Into<u64>>(
         &mut self,
         column: &ChunkedColumn,

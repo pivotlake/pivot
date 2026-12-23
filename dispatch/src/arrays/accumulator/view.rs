@@ -24,16 +24,15 @@
 //! inside its own view, and every path copies that view across as it lies.
 
 use super::BUFFER_SIZE;
-use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
+use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, KeptRows, split_encoded_id};
 use super::fixed_width::gather_fixed_width;
 use super::validity::ValidityMask;
-use crate::arrays::pack::{pack_changed_values, pack_kept_values};
 use crate::memory::{SlabAllocator, SlabBuffer};
 use arrow::array::ArrayData;
 use arrow_array::builder::make_view;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, make_array};
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_buffer::{Buffer, NullBuffer};
 use arrow_schema::{ArrowError, DataType};
 use std::collections::HashMap;
 
@@ -316,32 +315,6 @@ impl ViewColumn {
         }
     }
 
-    /// Append the views `mask` keeps of `views`, which keep pointing at the
-    /// source's data buffers, at `base` of the buffer list.
-    fn append_rebasing_mask(
-        &mut self,
-        base: u128,
-        views: &[u128],
-        mask: &BooleanBuffer,
-        destination_start: usize,
-    ) {
-        let room = self.capacity - destination_start;
-        // SAFETY: the mask is as long as the column, and the views slab has
-        // capacity for the appended rows (checked by the caller), `room`
-        // slots of it from where they land.
-        unsafe {
-            let dst = self.views.ptr_at_index(destination_start);
-            if base == 0 {
-                pack_kept_values::<16>(views.as_ptr().cast(), mask, dst.cast(), room);
-            } else {
-                pack_changed_values(views.as_ptr(), mask, dst, room, |view| {
-                    let names_buffer = (view as u32 > INLINE_VIEW_LEN) as u128;
-                    view + ((names_buffer * base) << 64)
-                });
-            }
-        }
-    }
-
     /// Append views over bytes copied into this column's own blocks, so the emitted
     /// array holds nothing of the source. An inlined value is its own view and comes
     /// over as it lies; a longer one's bytes are copied and re-viewed against the
@@ -439,26 +412,26 @@ impl ColumnAccumulator for ViewColumn {
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,
-        mask: &BooleanBuffer,
-        selected_count: usize,
+        kept: &mut KeptRows<'_>,
         destination_start: usize,
         allocator: &mut SlabAllocator,
     ) {
-        if selected_count == 0 {
+        if kept.count() == 0 {
             return;
         }
         let (views, source_buffers, nulls) = source_parts(column);
-        self.validity.append_mask(nulls, mask, destination_start);
+        self.validity
+            .append_mask(nulls, kept.mask(), destination_start);
         // One placement for the whole selection: the share the append takes
         // of the source is what decides it, not the length of any one run.
-        match self.place_source_buffer(source_buffers, selected_count, column.len()) {
+        match self.place_source_buffer(source_buffers, kept.count(), column.len()) {
             Placement::Rebase(base) => {
-                self.append_rebasing_mask(base, views, mask, destination_start)
+                self.append_rebasing_indices(base, views, kept.list_positions(), destination_start)
             }
             Placement::Copy => self.append_copying_values(
                 views,
                 source_buffers,
-                mask.set_slices().flat_map(|(start, end)| start..end),
+                kept.mask().set_slices().flat_map(|(start, end)| start..end),
                 destination_start,
                 allocator,
             ),

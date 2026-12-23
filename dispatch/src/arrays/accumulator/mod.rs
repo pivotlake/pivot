@@ -42,8 +42,8 @@ use arrow_schema::{ArrowError, DataType, SchemaRef};
 use crate::RECORD_BATCH_SIZE;
 use crate::arrays::collect_set_positions;
 use crate::memory::{BUFFER_SIZE, SlabAllocator};
-use column::ColumnAccumulator;
 pub use column::{ChunkedColumn, EncodedRowIds};
+use column::{ColumnAccumulator, KeptRows};
 use concatenated::ConcatenatedColumn;
 use fixed_width::FixedWidthColumn;
 use structs::StructColumn;
@@ -52,18 +52,20 @@ use view::ViewColumn;
 /// room for an input batch that lands on top of an almost-full accumulator.
 const COALESCING_CAPACITY: usize = 2 * RECORD_BATCH_SIZE;
 
-/// The share of its rows a mask must keep for them to be copied by the mask
-/// itself rather than gathered by their positions (see
+/// The share of its rows a mask must keep for each column to copy them the
+/// way its values allow, rather than every column gathering them by positions
+/// listed one at a time (see
 /// [`append_batch_by_mask`](BatchAccumulator::append_batch_by_mask)).
 ///
-/// Gathering lists the kept positions once for the batch, and each column
-/// then pays for the rows it gathers. Copying by the mask lists nothing, and
-/// each column pays for every word of the mask, much the same whatever the
-/// word keeps. With half the rows kept, a batch of several columns of
-/// 16-byte values or of views costs the same either way, and one of
-/// narrower values costs less by the mask, the less the more rows it keeps.
-/// With fewer kept, the columns of wide values cost more by the mask, and
-/// with a tenth kept every column does.
+/// Copied the first way, validity bits and narrow values cost much the same
+/// for every word of the mask, whatever the word keeps, and wide values are
+/// gathered by positions that cost the same to list for every byte of the
+/// mask. Gathered the second way, every column pays for the rows it
+/// gathers, a bit of validity at a time, and the list for the rows kept.
+/// With half the rows kept no column of fixed-width values or of views costs
+/// more the first way, and narrow values and any column with nulls cost a
+/// fraction. With a quarter kept the narrow values of some targets cost
+/// more, and with a tenth kept those of every target do.
 const MASK_COPY_MIN_KEPT_SHARE: f64 = 0.5;
 
 /// Accumulates rows of many batches and hands them out as one batch (see the
@@ -77,9 +79,9 @@ pub struct BatchAccumulator {
     schema: SchemaRef,
     columns: Vec<Box<dyn ColumnAccumulator>>,
     len: usize,
-    /// The positions a mask append gathers by when it keeps too few rows to
-    /// copy by the mask. Kept between appends so that a selective filter, whose
-    /// every batch takes this path, does not allocate a position list per batch.
+    /// The positions of the rows a mask append keeps, for the columns that
+    /// gather by them. Kept between appends so that no append allocates a
+    /// position list.
     gather_positions: Vec<u32>,
 }
 
@@ -158,15 +160,19 @@ impl BatchAccumulator {
     /// [`capacity`](Self::capacity), and the batch must match the
     /// accumulator's schema.
     ///
-    /// The share of rows the mask keeps decides how they are copied. A mask
-    /// keeping at least half of them, as under a filter most rows pass or
-    /// over a table with some rows deleted, is copied by its words: a
-    /// column of fixed-width values or of views copies the 64 rows of a
-    /// word that keeps them all in one step, passes over a word that keeps
-    /// none, and packs the rows of any other word together, and a column of
-    /// any other type copies each run of kept rows as one contiguous piece.
-    /// A mask keeping fewer has its positions listed once, and every column
-    /// gathers the rows at them, the same as
+    /// The share of rows the mask keeps decides how they are copied. Where
+    /// it keeps at least half of them, as under a filter most rows pass or
+    /// over a table with some rows deleted, each column copies them the way
+    /// its values allow. Validity bits are gathered a word of the mask at a
+    /// time. Fixed-width values as narrow as the target has a shuffle for
+    /// are copied by the words of the mask: the 64 rows of a word that
+    /// keeps them all in one step, none of a word that keeps none, and the
+    /// rows of any other word packed together. Wider values and views are
+    /// gathered by the positions of the kept rows, which are listed once
+    /// for the batch, a byte of the mask at a time. A column of any other
+    /// type copies each run of kept rows as one contiguous piece. Where the
+    /// mask keeps fewer, the positions are listed one at a time and every
+    /// column gathers the rows at them, the same as
     /// [`append_batch_by_indices`](Self::append_batch_by_indices) does. The
     /// boundary is [`MASK_COPY_MIN_KEPT_SHARE`].
     pub fn append_batch_by_mask(
@@ -180,8 +186,9 @@ impl BatchAccumulator {
             return;
         }
         if selected_count as f64 >= mask.len() as f64 * MASK_COPY_MIN_KEPT_SHARE {
+            let mut kept = KeptRows::new(mask, selected_count, &mut self.gather_positions);
             for (accumulator, column) in self.columns.iter_mut().zip(batch.columns()) {
-                accumulator.append_from_mask(column, mask, selected_count, self.len, allocator);
+                accumulator.append_from_mask(column, &mut kept, self.len, allocator);
             }
         } else {
             collect_set_positions(mask, &mut self.gather_positions);
@@ -540,6 +547,31 @@ mod tests {
         let emitted = accumulator.take_batch(&mut allocator).unwrap();
 
         let expected = filter_record_batch(&batch, &BooleanArray::new(mask, None)).unwrap();
+        assert_eq!(emitted, expected);
+    }
+
+    #[test]
+    fn appends_the_rows_each_of_two_masks_keeps_of_its_own_batch() {
+        init_test_free_pool(4);
+        let batch = batch_of_every_width(1000);
+        let most_rows = mask_where(1000, |row| row % 5 != 2);
+        let later_rows = mask_where(1000, |row| row % 11 != 0).slice(3, 700);
+        let later_batch = batch.slice(3, 700);
+        let mut allocator = SlabAllocator::new(false);
+        let mut accumulator = BatchAccumulator::new(batch.schema(), &mut allocator);
+
+        accumulator.append_batch_by_mask(&batch, &most_rows, &mut allocator);
+        accumulator.append_batch_by_mask(&later_batch, &later_rows, &mut allocator);
+        let emitted = accumulator.take_batch(&mut allocator).unwrap();
+
+        let expected = concat_batches(
+            &batch.schema(),
+            &[
+                filter_record_batch(&batch, &BooleanArray::new(most_rows, None)).unwrap(),
+                filter_record_batch(&later_batch, &BooleanArray::new(later_rows, None)).unwrap(),
+            ],
+        )
+        .unwrap();
         assert_eq!(emitted, expected);
     }
 

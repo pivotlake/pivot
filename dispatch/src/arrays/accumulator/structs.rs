@@ -13,10 +13,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, StructArray};
-use arrow_buffer::BooleanBuffer;
 use arrow_schema::{ArrowError, Fields};
 
-use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds};
+use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, KeptRows};
 use super::create_column_accumulator;
 use super::validity::ValidityMask;
 use crate::memory::SlabAllocator;
@@ -76,16 +75,15 @@ impl ColumnAccumulator for StructColumn {
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,
-        mask: &BooleanBuffer,
-        selected_count: usize,
+        kept: &mut KeptRows<'_>,
         destination_start: usize,
         allocator: &mut SlabAllocator,
     ) {
         let column = column.as_struct();
         self.validity
-            .append_mask(column.nulls(), mask, destination_start);
+            .append_mask(column.nulls(), kept.mask(), destination_start);
         for (child, values) in self.children.iter_mut().zip(column.columns()) {
-            child.append_from_mask(values, mask, selected_count, destination_start, allocator);
+            child.append_from_mask(values, kept, destination_start, allocator);
         }
     }
 

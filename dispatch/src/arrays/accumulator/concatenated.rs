@@ -15,12 +15,11 @@
 
 use arrow::compute::kernels::concat::concat;
 use arrow_array::{Array, ArrayRef};
-use arrow_buffer::BooleanBuffer;
 use arrow_schema::ArrowError;
 
 use arrow_array::make_array;
 
-use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, split_encoded_id};
+use super::column::{ChunkedColumn, ColumnAccumulator, EncodedRowIds, KeptRows, split_encoded_id};
 use crate::memory::SlabAllocator;
 
 /// A column held as the arrays it was appended from, concatenated on emit.
@@ -103,12 +102,11 @@ impl ColumnAccumulator for ConcatenatedColumn {
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,
-        mask: &BooleanBuffer,
-        _selected_count: usize,
+        kept: &mut KeptRows<'_>,
         _destination_start: usize,
         _allocator: &mut SlabAllocator,
     ) {
-        for (start, end) in mask.set_slices() {
+        for (start, end) in kept.mask().set_slices() {
             self.arrays.push(column.slice(start, end - start));
         }
     }

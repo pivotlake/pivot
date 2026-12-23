@@ -7,6 +7,7 @@ use arrow_array::ArrayRef;
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{ArrowError, DataType};
 
+use crate::arrays::pack::list_kept_positions;
 use crate::memory::SlabAllocator;
 
 /// A column stored across many batches, prepared for gathering rows by
@@ -77,6 +78,48 @@ pub(super) fn split_encoded_id<I: Copy + Into<u64>>(id: I, shift: u32) -> (usize
     )
 }
 
+/// The rows of a batch a mask keeps, as its columns copy them: by the mask
+/// itself, or by the positions of the kept rows, which are listed for the
+/// first column that asks for them and shared by the others.
+pub(super) struct KeptRows<'a> {
+    mask: &'a BooleanBuffer,
+    count: usize,
+    positions: &'a mut Vec<u32>,
+    are_positions_listed: bool,
+}
+
+impl<'a> KeptRows<'a> {
+    /// The `count` rows `mask` keeps, whose positions are listed in
+    /// `positions`, in place of what it holds, once a column asks for them.
+    pub(super) fn new(mask: &'a BooleanBuffer, count: usize, positions: &'a mut Vec<u32>) -> Self {
+        Self {
+            mask,
+            count,
+            positions,
+            are_positions_listed: false,
+        }
+    }
+
+    /// One bit per row of the batch, set for the rows kept.
+    pub(super) fn mask(&self) -> &'a BooleanBuffer {
+        self.mask
+    }
+
+    /// How many rows are kept.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The positions of the kept rows in the batch, ascending.
+    pub(super) fn list_positions(&mut self) -> &[u32] {
+        if !self.are_positions_listed {
+            list_kept_positions(self.mask, self.positions);
+            self.are_positions_listed = true;
+        }
+        self.positions
+    }
+}
+
 /// One column of an accumulation. Rows are copied in with the append methods
 /// and handed to Arrow with [`take_array`](ColumnAccumulator::take_array).
 ///
@@ -104,13 +147,12 @@ pub(super) trait ColumnAccumulator {
         allocator: &mut SlabAllocator,
     );
 
-    /// Append the rows `mask` selects from one batch's column, `selected_count` in
-    /// number, in their order. The mask must be as long as the column.
+    /// Append the rows `kept` of one batch's column, in their order. Its
+    /// mask must be as long as the column.
     fn append_from_mask(
         &mut self,
         column: &ArrayRef,
-        mask: &BooleanBuffer,
-        selected_count: usize,
+        kept: &mut KeptRows<'_>,
         destination_start: usize,
         allocator: &mut SlabAllocator,
     );
