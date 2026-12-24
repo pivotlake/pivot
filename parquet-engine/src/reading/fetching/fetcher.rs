@@ -24,10 +24,12 @@
 //! - The uncached row groups, shared by every worker's fetcher, are kept in
 //!   the order they were found.
 //!
-//! The next read asked for is always an uncached row group when there is one,
-//! and only then one expected to need a read: the cache holds part of an
+//! The next read asked for is an uncached row group when there is one, and
+//! only then one expected to need a read: the cache holds part of an
 //! uncached row group, so its read is the smaller one and those pages are
-//! there to be used before they are evicted. A plain scan asks for the next
+//! there to be used before they are evicted. A file whose deleted rows were
+//! not fully cached goes before both (see
+//! [Deleted positions](#deleted-positions)). A plain scan asks for the next
 //! read whenever the worker saturates the available IO, ahead of its CPU work,
 //! so the read is on its way before the worker needs it. A Top-N scan asks
 //! only on the CPU turn, once no in-memory row group is left: a row group it
@@ -46,70 +48,29 @@
 //!
 //! # Deleted positions
 //!
-//! A table scan's fetcher also reads the positions a table format deleted
-//! from a file, for the row groups that wait for a read of them (see
-//! [`FilesAwaitingDeletes`]): every row group of a file whose deleted rows
-//! no cache seemed to hold when the scan's queues were filled, which the
-//! fetcher claims as it claims a read, and every row group of a file the
-//! cache of deleted rows seemed to keep the rows of and keeps no longer
-//! when a fetcher is handed the file. It is then the only
-//! one to read, for those row groups, the objects the file's positions are
-//! stored in. It decodes none of them: each read that has come back is
-//! handed on to the stages that gather the positions (see
-//! [`crate::reading::deleted_positions`]), which queue the row groups once
-//! they hold every position. Those row groups then reach a fetcher like any
-//! other: on its input channel when expected to be in memory, and among
-//! what is expected to need a read otherwise.
+//! The fetcher reads the objects that store a file's deleted positions.
+//! It decodes none of them. It hands each finished read to the stages in
+//! [`crate::reading::deleted_positions`]. The file's read counts against
+//! the read-ahead budget until those stages queue the waiting row groups.
 //!
-//! When the cache of deleted rows keeps the file's rows by the time the
-//! fetcher comes to read them (see [`crate::reading::deleted_positions`]),
-//! none of this is done: the fetcher takes the rows from the cache and
-//! queues the row groups at once, with nothing read and nothing counted
-//! against the budget.
+//! If all deleted rows are cached, the fetcher releases the row groups
+//! without a read or a budget charge. If cached rows cover only some objects,
+//! it reads the rest. The stages add their positions to the cached rows.
 //!
-//! Where the cache keeps the rows of only some of the objects a file's
-//! positions are stored in, the fetcher reads the others alone, and the
-//! positions gathered from them are added to the rows kept.
+//! The fetcher chooses the next read in this order.
 //!
-//! The order of the next read asked for is then:
-//!
-//! 1. the positions of a file that was claimed with a row group expected
-//!    to be in memory and whose deleted rows a fetcher found cached no
-//!    longer, which that row group may need nothing else to be worked on;
-//! 2. an uncached row group;
-//! 3. whatever the scan's order has next among the row groups expected to
-//!    need a read and the files queued whole.
-//!
-//! A file's read counts against the read-ahead budget too, from the claim
-//! until its row groups are queued, on whichever worker queues them: the
-//! bytes of the positions read, and the projected bytes of the row groups
-//! the decompressed cache holds no page of, which are asked for next.
+//! 1. A file from the in-memory queue whose deleted rows were not fully cached.
+//! 2. An uncached row group.
+//! 3. The next row group or whole file from its `reads_receiver`.
 //!
 //! # What the fetcher does on a CPU turn
 //!
-//! The worker's CPU turn reaches the fetcher when no stage after it has
-//! work, and the fetcher then does the first of these it can, the third and
-//! the fourth in one turn:
+//! The fetcher takes the first available action.
 //!
-//! 1. Take an in-memory row group of its node and send it on: one of a file
-//!    with nothing to read, one queued since with its file's positions, or
-//!    one of a file whose deleted rows it takes from the cache.
-//! 2. Hand on a read of deleted positions that has come back, the oldest
-//!    first, one a turn: its own or one another worker of its node asked
-//!    for, as that worker may be busy with a row group while this one has
-//!    none, and with none of its node's waiting, one of another node that
-//!    has no in-memory row group to take either. Until then the read waits
-//!    with those of its node (see [`FetchedPositionsQueues`]), its file
-//!    still counted against the budget of the worker that asked, so
-//!    positions are decoded only when a worker would otherwise run out of
-//!    in-memory row groups, and while reads of them wait no further file's
-//!    are asked for than the budget has room for.
-//! 3. Ask for the next read, while the budget has room.
-//! 4. Send on a row group whose read has come back. In a scan with deleted
-//!    positions to read it waits while the worker's node has an in-memory
-//!    row group to take that the worker only lost to another: what is in
-//!    memory is worked on first, and those row groups are about to be.
-//! 5. Take an in-memory row group of another node.
+//! 1. Process a row group or file from this node's in-memory queues.
+//! 2. Pass on one finished read of deleted positions, local node first.
+//! 3. Request the next read if the budget allows. Also send a ready row group.
+//! 4. If idle, try the in-memory queues on any node.
 
 use super::ReleaseOrder;
 use crate::reading::deleted_positions::{
@@ -149,7 +110,7 @@ enum InFlightRead {
     RowGroup(RowGroupRequest, ReadAheadCharge),
     /// One object of a file's deleted positions, read from `open_file`,
     /// whose positions are gathered in `gathered`.
-    Positions {
+    DeletedPositions {
         object: PositionsObject,
         open_file: OpenFile,
         gathered: Arc<GatheredPositions>,
@@ -459,7 +420,7 @@ impl<R> RowGroupFetcher<R> {
             )?;
             self.in_flight.insert(
                 id,
-                InFlightRead::Positions {
+                InFlightRead::DeletedPositions {
                     object,
                     open_file,
                     gathered: gathered.clone(),
@@ -607,7 +568,7 @@ where
                     request.into_row_group_buffer(Some(response), Some(read_ahead_charge)),
                 );
             }
-            InFlightRead::Positions {
+            InFlightRead::DeletedPositions {
                 object,
                 open_file,
                 gathered,
