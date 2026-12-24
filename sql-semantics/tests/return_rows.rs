@@ -4,7 +4,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_ord::sort::sort_to_indices;
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
-use dispatch::{Dispatch, MapFactory, Projection, WorkerIdOutput, return_to_worker_mpsc};
+use dispatch::{Dispatch, MapFactory, Projection, WorkerIdOutput, copy_out, return_to_worker_mpsc};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet_engine::{ParquetTable, table_input};
@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 const WORKERS: usize = 4;
-const ROW_GROUPS: usize = 12;
-const ROWS_PER_ROW_GROUP: usize = 40_000;
+/// Fewer than workers, so that some workers can only decode what others read.
+const ROW_GROUPS: usize = 2;
+const ROWS_PER_ROW_GROUP: usize = 200_000;
 
 /// Writes a file whose first column counts its rows, with several pages and decode
 /// ranges in each row group.
@@ -97,7 +98,7 @@ fn every_row_of_a_table_reaches_the_worker_that_read_it() {
     .chain(
         return_to_worker_mpsc(WORKERS).into_iter().collect(),
         (0..WORKERS)
-            .map(|worker| MapFactory(move |ToReader(batch)| Ok((batch.item, worker))))
+            .map(|worker| MapFactory(move |ToReader(batch)| Ok((copy_out(&batch.item)?, worker))))
             .collect(),
     )
     .collect()

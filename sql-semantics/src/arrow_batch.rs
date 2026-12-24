@@ -3,7 +3,6 @@
 //! Verus does not read this file. It has to do what `batch` says.
 
 use crate::batch::Batch;
-use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, UInt32Array, downcast_integer_array};
 use arrow_schema::Schema;
 use arrow_select::concat::concat_batches;
