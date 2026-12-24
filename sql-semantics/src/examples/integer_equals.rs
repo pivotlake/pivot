@@ -1,4 +1,4 @@
-//! The definition both examples are proved against.
+//! The definition the example operator is proved against.
 
 use crate::batch::is_integer_or_null;
 use crate::expression::{CompareType, Expression};

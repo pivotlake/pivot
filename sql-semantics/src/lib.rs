@@ -13,7 +13,7 @@
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
 //! definitions are right, `row_bags` has facts that operator proofs share, and
-//! `examples` has operators and wrappers written against the interfaces.
+//! `examples` has an operator and wrappers written against the interfaces.
 //!
 //! Check everything with:
 //!

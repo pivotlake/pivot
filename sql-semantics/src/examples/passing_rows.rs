@@ -1,17 +1,12 @@
-//! Filters the rows it is given. It never asks pivot to read anything.
+//! Finds the rows of a batch that pass the example definition's condition.
 
 use super::integer_equals::IntegerEquals;
 use crate::batch::Batch;
 use crate::expression::{Expression, evaluate};
 use crate::operator::passes_all;
-use crate::row_bags::{
-    add_passing_position, are_passing_positions, passing_positions_select_filter, rows_at,
-};
+use crate::row_bags::{add_passing_position, are_passing_positions};
 use crate::value::{Row, Value};
-use crate::verified_operator::{
-    OperatorDefinition, Output, Progress, RequestedRows, VerifiedOperator,
-};
-use vstd::multiset::Multiset;
+use crate::verified_operator::OperatorDefinition;
 use vstd::prelude::*;
 
 verus! {
@@ -92,77 +87,6 @@ pub fn find_passing_positions<B: Batch>(
         row += 1;
     }
     positions
-}
-
-pub struct Filter {
-    definition: IntegerEquals,
-}
-
-impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for Filter {
-    closed spec fn definition(&self) -> IntegerEquals {
-        self.definition
-    }
-
-    closed spec fn invariant(&self, progress: Progress) -> bool {
-        &&& progress.sent == self.definition.expected_output(progress.input)
-        &&& progress.requests == Map::<u64, _>::empty()
-    }
-
-    open spec fn columns_read_first(definition: IntegerEquals) -> Option<Seq<usize>> {
-        None
-    }
-
-    fn list_columns_read_first(definition: &IntegerEquals) -> Option<Vec<usize>> {
-        None
-    }
-
-    fn create(definition: IntegerEquals) -> Self {
-        assert(definition.expected_output(Multiset::empty()) =~= Multiset::empty());
-        Filter { definition }
-    }
-
-    fn consume(&mut self, batch: B, output: &mut O, before: Ghost<Progress>) {
-        let ghost rows = batch.rows();
-        let positions = find_passing_positions(
-            &self.definition,
-            &batch,
-            self.definition.column,
-            Ghost(rows),
-        );
-        let selected = batch.select_rows(&positions);
-        proof {
-            passing_positions_select_filter(
-                positions@,
-                rows,
-                |row: Row| passes_all(self.definition.conditions(), row),
-            );
-            assert(selected.rows() == rows_at(rows, positions@));
-            self.definition.output_of_parts_adds_up(before@.input, rows.to_multiset());
-        }
-        output.send(selected);
-    }
-
-    proof fn first_read_starts(
-        &self,
-        before: Progress,
-        request: u64,
-        row_group: int,
-        columns: Seq<usize>,
-    ) {
-    }
-
-    fn consume_requested(
-        &mut self,
-        arrived: RequestedRows<B>,
-        output: &mut O,
-        before: Ghost<Progress>,
-    ) {
-        // Nothing is ever read for it, so no such rows can arrive.
-        assert(false);
-    }
-
-    fn finish(&mut self, output: &mut O) {
-    }
 }
 
 } // verus!

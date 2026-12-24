@@ -7,8 +7,8 @@
 //!    those rows, in one request.
 //! 3. When those arrive, it puts the two side by side and sends them on.
 
-use super::filter::{find_passing_positions, passes_when_equal};
 use super::integer_equals::IntegerEquals;
+use super::passing_rows::{find_passing_positions, passes_when_equal};
 use crate::batch::{Batch, has_columns, pick_columns};
 use crate::operator::passes_all;
 use crate::row_bags::{
@@ -16,10 +16,11 @@ use crate::row_bags::{
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
 };
+use crate::step::WithInfo;
 use crate::value::{Row, Rows, Value};
 use crate::verified_operator::{
-    OperatorDefinition, Output, PendingRequest, Progress, RequestedRows, RowSelection,
-    VerifiedOperator, accepts_table, is_arrival,
+    OperatorDefinition, Output, PendingRequest, Progress, ReadInfo, RowSelection, VerifiedOperator,
+    accepts_table, is_arrival,
 };
 use std::collections::HashMap;
 use vstd::multiset::Multiset;
@@ -782,20 +783,20 @@ impl<B: Batch> FilterColumnsFirst<B> {
     /// other columns of their rows.
     fn consume_filtered_column<O: Output<B>>(
         &mut self,
-        arrived: RequestedRows<B>,
+        arrived: WithInfo<ReadInfo, B>,
         output: &mut O,
         before: Ghost<Progress>,
     )
         requires
             old(self).is_consistent_with(before@),
             accepts_table(old(self).definition, before@),
-            !old(self).kept@.contains_key(arrived.request),
+            !old(self).kept@.contains_key(arrived.info.request),
             is_arrival(before@, arrived, old(output).progress()),
         ensures
             final(self).definition == old(self).definition,
             final(self).is_consistent_with(final(output).progress()),
     {
-        let RequestedRows { request, row_group, first_row, batch, is_last } = arrived;
+        let WithInfo { info: ReadInfo { request, row_group, first_row, is_last }, item: batch } = arrived;
         let ghost pending = before@.requests[request];
         let ghost table_rows = before@.table[pending.row_group];
         let ghost after = output.progress();
@@ -987,20 +988,20 @@ impl<B: Batch> FilterColumnsFirst<B> {
     /// Puts the kept values next to the columns that arrived and sends the rows.
     fn consume_other_columns<O: Output<B>>(
         &mut self,
-        arrived: RequestedRows<B>,
+        arrived: WithInfo<ReadInfo, B>,
         output: &mut O,
         before: Ghost<Progress>,
     )
         requires
             old(self).is_consistent_with(before@),
             accepts_table(old(self).definition, before@),
-            old(self).kept@.contains_key(arrived.request),
+            old(self).kept@.contains_key(arrived.info.request),
             is_arrival(before@, arrived, old(output).progress()),
         ensures
             final(self).definition == old(self).definition,
             final(self).is_consistent_with(final(output).progress()),
     {
-        let RequestedRows { request, first_row, batch, is_last, .. } = arrived;
+        let WithInfo { info: ReadInfo { request, first_row, is_last, .. }, item: batch } = arrived;
         let ghost definition = self.definition;
         let ghost pending = before@.requests[request];
         let ghost requested = requested_rows(before@.table, pending);
@@ -1096,15 +1097,15 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for FilterCol
         self.is_consistent_with(progress)
     }
 
-    open spec fn columns_read_first(definition: IntegerEquals) -> Option<Seq<usize>> {
-        Some(seq![definition.column])
+    open spec fn columns_read_first(definition: IntegerEquals) -> Seq<usize> {
+        seq![definition.column]
     }
 
-    fn list_columns_read_first(definition: &IntegerEquals) -> Option<Vec<usize>> {
+    fn list_columns_read_first(definition: &IntegerEquals) -> Vec<usize> {
         let mut columns: Vec<usize> = Vec::new();
         columns.push(definition.column);
         assert(columns@ =~= seq![definition.column]);
-        Some(columns)
+        columns
     }
 
     fn create(definition: IntegerEquals) -> Self {
@@ -1122,11 +1123,6 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for FilterCol
             }
         }
         operator
-    }
-
-    fn consume(&mut self, batch: B, output: &mut O, before: Ghost<Progress>) {
-        // Pivot reads its rows, so no operator below sends any.
-        assert(false);
     }
 
     /// The row group is part of the input from here on, and all of its output is
@@ -1160,13 +1156,13 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for FilterCol
         }
     }
 
-    fn consume_requested(
+    fn consume(
         &mut self,
-        arrived: RequestedRows<B>,
+        arrived: WithInfo<ReadInfo, B>,
         output: &mut O,
         before: Ghost<Progress>,
     ) {
-        if self.kept.contains_key(&arrived.request) {
+        if self.kept.contains_key(&arrived.info.request) {
             self.consume_other_columns(arrived, output, before);
         } else {
             self.consume_filtered_column(arrived, output, before);
