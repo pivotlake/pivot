@@ -117,6 +117,11 @@ pub struct CompactionSize {
     /// Target compressed bytes per file. A tail smaller than half the target
     /// stays in the preceding file.
     pub target_file_bytes: usize,
+    /// How many encoded bytes may wait in memory for the row groups before
+    /// them to reach their file. Past it those of the groups whose turn is
+    /// furthest wait in the pool's spill directory instead. A pool without
+    /// a spill directory keeps them all in memory.
+    pub max_waiting_bytes_in_memory: usize,
 }
 
 /// How much the table knows about the order of its input files.
@@ -162,6 +167,8 @@ pub fn compact_to_object_store(
         layout.clone(),
         group_count,
         size.target_file_bytes,
+        size.max_waiting_bytes_in_memory,
+        dispatcher.spill_directory().cloned(),
         store.clone(),
         directory.clone(),
         opened_uploads.clone(),

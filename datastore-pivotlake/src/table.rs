@@ -23,6 +23,10 @@ use planner::catalog::{Column, SchemaQualifiedTableName};
 use planner::expression::Expression;
 use uuid::Uuid;
 
+/// How many encoded bytes of a compaction's output may wait in memory for the
+/// row groups before them. Past it they wait in the spill directory.
+const MAX_MERGED_BYTES_WAITING_IN_MEMORY: usize = 1024 * 1024 * 1024;
+
 /// One data file of a table, materialized: its metadata entry ([`FileEntry`]:
 /// identity, partition tuple, stats) paired with the row groups read from its
 /// footer (file-local order). What a writer hands a commit: the entry is the
@@ -506,6 +510,7 @@ impl CatalogTable {
             CompactionSize {
                 row_group_rows: parquet_engine::writing::ROW_GROUP_ROWS,
                 target_file_bytes: usize::try_from(max_output_file_size).unwrap_or(usize::MAX),
+                max_waiting_bytes_in_memory: MAX_MERGED_BYTES_WAITING_IN_MEMORY,
             },
         )
         .map_err(|error| {

@@ -117,6 +117,22 @@ pub fn dispatch_with_buffers(workers: usize, buffers: usize) -> DispatchGuard {
     DispatchGuard(Some(Dispatch::spin_up(workers, buffers, None)))
 }
 
+/// Like [`dispatch_with_buffers`], with a pool that spills into `spill_directory`.
+pub fn dispatch_spilling_into(
+    workers: usize,
+    buffers: usize,
+    spill_directory: &std::path::Path,
+) -> DispatchGuard {
+    init_tracing();
+    let spill_directory = dispatch::SpillDirectory::open(spill_directory).unwrap();
+    DispatchGuard(Some(Dispatch::spin_up_with_spill_directory(
+        workers,
+        buffers,
+        None,
+        Some(spill_directory),
+    )))
+}
+
 /// One dispatch pool shared by every test in a binary, spun up on the first
 /// call and left running for the binary's life. This is what a test file wants
 /// when several of its tests each drive dataflows: a [`DispatchGuard`] tears its

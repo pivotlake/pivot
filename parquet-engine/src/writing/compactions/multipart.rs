@@ -31,6 +31,10 @@ pub(super) struct Upload {
     file_index: usize,
     /// Outstanding writes plus one reservation until the last part is sent.
     remaining_parts: AtomicUsize,
+    /// The bytes of the parts made for the files of this compaction that
+    /// have not been written or answered for yet. They stay in memory until
+    /// then. Shared by all of the compaction's files.
+    bytes_in_upload: Arc<AtomicUsize>,
 }
 
 enum Destination {
@@ -66,6 +70,7 @@ impl Upload {
         store: &dyn ObjectStore,
         directory: &ObjectPath,
         file_index: usize,
+        bytes_in_upload: Arc<AtomicUsize>,
         io: &mut OperatorIO,
     ) -> UnaryResult<Arc<Self>> {
         let path = ObjectPath::new(format!("pivot-{}.parquet", uuid::Uuid::new_v4()));
@@ -104,6 +109,7 @@ impl Upload {
             key,
             file_index,
             remaining_parts: AtomicUsize::new(1),
+            bytes_in_upload,
         }))
     }
 
@@ -121,6 +127,8 @@ impl Upload {
     pub(super) fn part(self: &Arc<Self>, number: usize, bytes: FileBytes) -> Part {
         // Count this write before another worker can receive the part.
         self.remaining_parts.fetch_add(1, Ordering::Relaxed);
+        self.bytes_in_upload
+            .fetch_add(bytes.len(), Ordering::Relaxed);
         Part {
             upload: self.clone(),
             number,
@@ -136,12 +144,22 @@ impl Upload {
         trailer: FileTrailer,
     ) -> Part {
         // This write uses the reservation made when the file was opened.
+        self.bytes_in_upload
+            .fetch_add(bytes.len(), Ordering::Relaxed);
         Part {
             upload: self.clone(),
             number,
             bytes: Arc::new(bytes),
             trailer: Some(Box::new(trailer)),
         }
+    }
+
+    /// A part of `bytes` bytes was written or answered for. The part
+    /// assembler may be waiting for this to read more bytes back, on a
+    /// worker that is asleep.
+    fn note_part_left_memory(&self, bytes: usize) {
+        self.bytes_in_upload.fetch_sub(bytes, Ordering::Relaxed);
+        dispatch::waker::waker_set().notify_all();
     }
 
     pub(super) fn accept_creation(&self) -> UnaryResult<()> {
@@ -297,6 +315,7 @@ impl Unary<Part, CompletedFile> for PartUploader {
             .in_flight
             .remove(&(Arc::as_ptr(&request.data) as usize))
             .ok_or_else(|| op_err(std::io::Error::other("unknown local part completion")))?;
+        part.upload.note_part_left_memory(part.bytes.len());
         let upload = part.upload;
         let Destination::Local { finished, .. } = &upload.destination else {
             unreachable!("file completion for a remote upload")
@@ -348,6 +367,7 @@ impl Unary<Part, CompletedFile> for PartUploader {
             .etag()
             .map(str::to_owned)
             .ok_or_else(|| op_err(std::io::Error::other("UploadPart returned no ETag")))?;
+        part.upload.note_part_left_memory(part.bytes.len());
         let upload = part.upload;
         upload.remote().receipts.push(Receipt {
             number: part.number,

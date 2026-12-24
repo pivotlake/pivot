@@ -48,6 +48,7 @@ fn compact_rows(rows: arrow_array::RecordBatch) -> Result<(), String> {
         parquet_engine::writing::compactions::CompactionSize {
             row_group_rows: parquet_engine::writing::ROW_GROUP_ROWS,
             target_file_bytes: usize::MAX,
+            max_waiting_bytes_in_memory: usize::MAX,
         },
     )
     .map(|_| ())
