@@ -646,8 +646,8 @@ pub(crate) fn read_sequence_number(
     }
 }
 
-/// The live entries of one partition in a parsed data manifest, in the
-/// manifest's order.
+/// The live entries of one partition in a parsed manifest, in the manifest's
+/// order.
 pub(crate) struct PartitionEntries {
     /// The schema the manifest was written under.
     schema_id: i32,
@@ -655,19 +655,18 @@ pub(crate) struct PartitionEntries {
     entries: Vec<ManifestEntry>,
 }
 
-/// A parsed data manifest with its live entries apart by partition: what
-/// every part of the manifest is built from.
+/// A parsed manifest, of data files or of delete files, with its live
+/// entries apart by partition: what every part of the manifest is built from.
 pub(crate) struct GroupedManifest {
     /// The partitions the manifest holds a live file of, in their order.
     partitions: BTreeMap<Arc<Partition>, PartitionEntries>,
 }
 
 impl GroupedManifest {
-    /// Put the live entries of `manifest`, a data manifest of `table`,
-    /// apart by partition. A partition is looked up once for each run of
-    /// entries of the partition. A delete file among the entries, a
-    /// file that is not Parquet, or one whose partition tuple holds a value
-    /// that is not a primitive, is refused.
+    /// Put the live entries of `manifest`, a manifest of `table`, apart by
+    /// partition. A partition is looked up once for each run of entries of
+    /// the partition. An entry whose partition tuple holds a value that is
+    /// not a primitive is refused.
     pub(crate) fn group(table: &str, manifest: Manifest) -> Result<Self> {
         // The manifest's own `schema-id` key is optional, and the spec crate
         // reads 0 for a manifest without it: the schema it holds names the id.
@@ -683,18 +682,6 @@ impl GroupedManifest {
                 continue;
             }
             let data = entry.data_file();
-            if data.content_type() != DataContentType::Data {
-                return Err(Error::DeleteFile {
-                    file: data.file_path().to_string(),
-                });
-            }
-            if data.file_format() != DataFileFormat::Parquet {
-                return Err(Error::NonParquetFile {
-                    table: table.to_string(),
-                    file: data.file_path().to_string(),
-                    format: data.file_format().to_string(),
-                });
-            }
             let partition = match latest {
                 Some(partition) if partition.partition.tuple() == data.partition() => partition,
                 _ => {
@@ -738,6 +725,27 @@ impl GroupedManifest {
     pub(crate) fn partitions(&self) -> impl Iterator<Item = &PartitionEntries> {
         self.partitions.values()
     }
+}
+
+/// Refuse `manifest`, a data manifest of `table`, when a live entry of it is
+/// a delete file or is not Parquet.
+pub(crate) fn refuse_entries_not_parquet_data(table: &str, manifest: &Manifest) -> Result<()> {
+    for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
+        let data = entry.data_file();
+        if data.content_type() != DataContentType::Data {
+            return Err(Error::DeleteFile {
+                file: data.file_path().to_string(),
+            });
+        }
+        if data.file_format() != DataFileFormat::Parquet {
+            return Err(Error::NonParquetFile {
+                table: table.to_string(),
+                file: data.file_path().to_string(),
+                format: data.file_format().to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The values `read_value` reads of `bounds`, those a manifest's entries
@@ -911,6 +919,11 @@ impl PartitionEntries {
     /// The partition the entries sit in.
     pub(crate) fn partition(&self) -> &Arc<Partition> {
         &self.partition
+    }
+
+    /// The entries, in the manifest's order.
+    pub(crate) fn entries(&self) -> &[ManifestEntry] {
+        &self.entries
     }
 
     /// The live files of the partition, entries of a manifest which

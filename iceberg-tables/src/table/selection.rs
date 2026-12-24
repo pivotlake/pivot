@@ -24,6 +24,7 @@ use planner::expression::Expression;
 
 use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use super::{SelectedFiles, Table};
+use crate::files::deletes::SelectedFile;
 use crate::files::manifest_list::ListedManifest;
 use crate::files::manifest_parts::CachedPartitionFiles;
 use crate::files::partition::Partition;
@@ -138,8 +139,6 @@ impl Table {
         let partition_slices = self.load_matching_slices(selector, &mut reader)?;
 
         let mut files = Vec::new();
-        let mut uris_spelled_otherwise = Vec::new();
-        let mut sequence_numbers = Vec::new();
         let mut partitions = Vec::new();
         let mut column_stats = SelectedColumnStats::new(self);
         for slices in &partition_slices {
@@ -153,10 +152,13 @@ impl Table {
                         slice.files.size(position),
                     )?;
                     let file_uri = slice.files.file_uri(position);
-                    uris_spelled_otherwise
-                        .push((file_uri != file.file.path.as_str()).then(|| file_uri.to_string()));
-                    files.push(file);
-                    sequence_numbers.push(slice.files.commit_sequence(position));
+                    let manifest_uri =
+                        (file_uri != file.file.path.as_str()).then(|| file_uri.to_string());
+                    files.push(SelectedFile {
+                        file,
+                        manifest_uri,
+                        sequence_number: slice.files.commit_sequence(position),
+                    });
                 }
             }
             let selected_count = files.len() - files_before;
@@ -172,8 +174,6 @@ impl Table {
         );
         Ok(SelectedFiles {
             files,
-            uris_spelled_otherwise,
-            sequence_numbers,
             partitions,
             read_parts: reader.read_parts,
             nan_free: column_stats.list_nan_free(),

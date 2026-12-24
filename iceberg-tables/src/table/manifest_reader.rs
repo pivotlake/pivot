@@ -43,10 +43,11 @@ use object_storage::{FileRef, ObjectPath, load_objects};
 
 use super::{MANIFESTS_PER_READ, Table};
 use crate::Result;
-use crate::files::deletes::{CachedPartitionDeletes, group_partition_deletes};
+use crate::files::deletes::{CachedPartitionDeletes, build_partition_deletes};
 use crate::files::manifest_list::ListedManifest;
 use crate::files::manifest_parts::{
-    CachedColumnBounds, CachedPartitionFiles, GroupedManifest, ManifestPartitions, PartitionEntries,
+    CachedColumnBounds, CachedPartitionFiles, GroupedManifest, ManifestPartitions,
+    PartitionEntries, refuse_entries_not_parquet_data,
 };
 use crate::files::partition::Partition;
 use crate::files::pruning::{self, ComparedColumn};
@@ -438,18 +439,13 @@ impl<'t> ManifestReader<'t> {
                 let table_name = table.name.to_string();
                 match manifest.file().content {
                     ManifestContentType::Data => {
+                        refuse_entries_not_parquet_data(&table_name, &parsed)?;
                         let grouped = GroupedManifest::group(&table_name, parsed)?;
                         self.keep_parts(manifest, &grouped, wants)?;
                     }
                     ManifestContentType::Deletes => {
-                        let grouped = group_partition_deletes(
-                            &table_name,
-                            manifest.file(),
-                            &parsed,
-                            table.format_version(),
-                            &table.location,
-                        )?;
-                        self.keep_delete_parts(manifest, grouped, wants)?;
+                        let grouped = GroupedManifest::group(&table_name, parsed)?;
+                        self.keep_delete_parts(manifest, &grouped, wants)?;
                     }
                 }
             }
@@ -597,23 +593,26 @@ impl<'t> ManifestReader<'t> {
         Ok(())
     }
 
-    /// Keep what the plan reads of `grouped`, the delete files of each
-    /// partition the parsed delete manifest `listed` names holds one of,
-    /// and store every part of it in the cache: the partitions it holds
-    /// and the delete files of those `wants` accepts as used now, and the
-    /// delete files of the others as the first the cache lets go of, while
-    /// it has room for them.
+    /// Keep what the plan reads of `grouped`, the parsed delete manifest
+    /// `listed` names, and store every part of it in the cache: the
+    /// partitions it holds and the delete files of those `wants` accepts as
+    /// used now, and the delete files of the others as the first the cache
+    /// lets go of, while it has room for them. The delete files of every
+    /// partition are built before any part is stored.
     fn keep_delete_parts(
         &mut self,
         listed: &ListedManifest,
-        grouped: Vec<(Arc<Partition>, CachedPartitionDeletes)>,
+        grouped: &GroupedManifest,
         wants: &mut PartitionCheck<'_>,
     ) -> Result<()> {
         let table = self.table;
         let (table_id, format_version) = (table.cache_slot.table_id, table.format_version());
         let manifest_path = listed.path();
-        let partitions = grouped.iter().map(|(partition, _)| Arc::clone(partition));
-        let partitions = Arc::new(ManifestPartitions::new(partitions.collect()));
+        let deletes = grouped.partitions().map(|entries| {
+            build_partition_deletes(entries, listed.file(), format_version, &table.location)
+        });
+        let deletes = deletes.collect::<Result<Vec<CachedPartitionDeletes>>>()?;
+        let partitions = Arc::new(grouped.list_partitions());
         self.cache.store_manifest_partitions(
             table_id,
             format_version,
@@ -626,9 +625,10 @@ impl<'t> ManifestReader<'t> {
             .insert(Arc::clone(manifest_path), partitions);
 
         let mut unwanted = Vec::new();
-        for (partition, deletes) in grouped {
+        for (entries, deletes) in grouped.partitions().zip(deletes) {
+            let partition = entries.partition();
             let deletes = Arc::new(deletes);
-            if !wants(&partition)? {
+            if !wants(partition)? {
                 unwanted.push((partition, deletes));
                 continue;
             }
@@ -636,12 +636,12 @@ impl<'t> ManifestReader<'t> {
                 table_id,
                 format_version,
                 manifest_path,
-                &partition,
+                partition,
                 Arc::clone(&deletes),
             );
             self.read_parts
-                .push(CachedPartKey::of_files(manifest_path, &partition));
-            self.keep_deletes(listed, &partition, Some(deletes));
+                .push(CachedPartKey::of_files(manifest_path, partition));
+            self.keep_deletes(listed, partition, Some(deletes));
         }
         for (partition, deletes) in unwanted {
             let is_held = self.cache.free_bytes() > 0
@@ -649,7 +649,7 @@ impl<'t> ManifestReader<'t> {
                     table_id,
                     format_version,
                     manifest_path,
-                    &partition,
+                    partition,
                     deletes,
                 );
             if !is_held {

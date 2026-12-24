@@ -97,8 +97,8 @@ use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
 use crate::files::deletes::{
-    CachedPartitionDeletes, ScannedFile, ScannedPartition, count_deleted_rows, locate_file_deletes,
-    refuse_repeated_deletion_vectors,
+    CachedPartitionDeletes, ScannedPartition, SelectedFile, count_deleted_rows,
+    locate_file_deletes, refuse_repeated_deletion_vectors,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -156,15 +156,8 @@ pub struct Table {
 
 /// What a scan over some filters selected of a table version.
 pub(crate) struct SelectedFiles {
-    /// The files, each located for reading, in the order they are scanned.
-    pub(crate) files: Vec<DataFile>,
-    /// The URI the manifest entry of each of `files` records, where that
-    /// is not the URI the file is located under: an entry may spell the
-    /// table's root another way than the table does.
-    pub(crate) uris_spelled_otherwise: Vec<Option<String>>,
-    /// The data sequence number of each of `files`, which decides the
-    /// position-delete files applying to it.
-    pub(crate) sequence_numbers: Vec<u64>,
+    /// The files, in the order they are scanned.
+    pub(crate) files: Vec<SelectedFile>,
     /// Each partition one of `files` is in, in the files' order, with how
     /// many of them are its: a partition's files stand together.
     pub(crate) partitions: Vec<(Arc<Partition>, usize)>,
@@ -179,29 +172,6 @@ pub(crate) struct SelectedFiles {
     pub(crate) nan_free: Vec<bool>,
 }
 
-/// Each of `files` as its deletes are found: located for reading, under the
-/// URI its manifest entry records where that is spelled another way, and of
-/// its data sequence number.
-fn list_scanned_files<'f>(
-    files: &'f [DataFile],
-    uris_spelled_otherwise: &'f [Option<String>],
-    sequence_numbers: &[u64],
-) -> Vec<ScannedFile<'f>> {
-    files
-        .iter()
-        .zip(uris_spelled_otherwise)
-        .zip(sequence_numbers)
-        .map(|((file, uri_spelled_otherwise), &sequence_number)| {
-            let scan_uri = file.file.path.as_str();
-            ScannedFile {
-                scan_uri,
-                file_uri: uri_spelled_otherwise.as_deref().unwrap_or(scan_uri),
-                sequence_number,
-            }
-        })
-        .collect()
-}
-
 /// The live delete files of a table's partitions: what each delete manifest
 /// that holds one of a partition lists of them, by partition.
 type DeletesByPartition = HashMap<Arc<Partition>, Vec<Arc<CachedPartitionDeletes>>>;
@@ -210,7 +180,7 @@ type DeletesByPartition = HashMap<Arc<Partition>, Vec<Arc<CachedPartitionDeletes
 /// one's, with the delete files `deletes` holds of the partition.
 fn list_scanned_partitions<'a>(
     partitions: &[(Arc<Partition>, usize)],
-    mut files: &'a [ScannedFile<'a>],
+    mut files: &'a [SelectedFile],
     deletes: &'a DeletesByPartition,
 ) -> Vec<ScannedPartition<'a>> {
     partitions
@@ -373,37 +343,19 @@ impl Table {
     }
 
     /// What a scan over `filters` reads: the row groups of the files
-    /// `select_scan_files` selects, in its order, with what their deletion
-    /// vectors and position-delete files delete marked on them; whether
-    /// each column may hold a NULL in those files; and whether the
-    /// manifests of all those files count no NaN of it, which is what a row
-    /// group whose footer has no NaN count is taken to hold. The order is
-    /// fixed by the version, and with file-local row-group order makes the
-    /// same filters yield the same row-group positions for scanning and
-    /// materialization. The filters are bound once, and projected once onto
-    /// each partition spec, for the data manifests, the partitions and the
-    /// delete manifests alike.
+    /// `select_scan_files` selects, each file's with where its deletes are
+    /// stored; whether each column may hold a NULL in those files; and
+    /// whether their manifests count no NaN of it. The order is fixed by the
+    /// version, so the same filters yield the same row-group positions for
+    /// scanning and materialization.
     ///
-    /// Of the delete manifests, those the partition summaries of their
-    /// manifest-list entries cannot rule out are looked at, for the delete
-    /// files of the partitions the scan reads a file of
-    /// (`Table::load_partition_deletes`): a file loses rows to the delete
-    /// files of its own partition and to no other. A scan that selects no
-    /// file looks at no delete manifest.
+    /// No delete file is read, and of the delete manifests only the parts
+    /// of the partitions the scan reads a file of are looked at.
     ///
-    /// The delete files are matched to the files here, from the manifests
-    /// alone, and the positions they delete are read by the scan when it
-    /// reaches each file: a file's row groups come with where the positions
-    /// are stored. No delete file is read here.
-    ///
-    /// The footers are taken from the cache, where those read are kept: a
-    /// file whose footer is held and which nothing deletes from is read
-    /// through the row groups the cache holds, as they are, and a file with
-    /// deletes from copies of those that may hold a deleted row. While the
-    /// footers read are stored, the cache lets go of none of the parts of
-    /// the manifests the files and their deletes were selected through, and
-    /// once the footers are taken those parts count as used again, so the
-    /// cache lets go of the footers before them.
+    /// The cache lets go of none of the manifest parts the files and their
+    /// deletes were selected through while the footers read are stored, and
+    /// counts those parts as used once the footers are taken, so it lets go
+    /// of the footers before them.
     pub fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection> {
         let invalid_partition_metadata = |source| Error::InvalidPartitionMetadata {
             table: self.name.to_string(),
@@ -413,8 +365,6 @@ impl Table {
             .map_err(invalid_partition_metadata)?;
         let SelectedFiles {
             files,
-            uris_spelled_otherwise,
-            sequence_numbers,
             partitions,
             mut read_parts,
             nullability,
@@ -432,11 +382,11 @@ impl Table {
                     || !self.scopes_deletes_to_partition(partition.spec_id()))
             };
             let deletes = self.load_partition_deletes(&delete_manifests, wants, &mut read_parts)?;
-            let scanned = list_scanned_files(&files, &uris_spelled_otherwise, &sequence_numbers);
-            let scanned = list_scanned_partitions(&partitions, &scanned, &deletes);
+            let scanned = list_scanned_partitions(&partitions, &files, &deletes);
             locate_file_deletes(&scanned, &self.location)?
         };
-        let mut footers = self.open_footers(&files, true, &read_parts)?;
+        let located = files.iter().map(|selected| &selected.file);
+        let mut footers = self.open_footers(located, true, &read_parts)?;
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
             self.format_version(),
@@ -469,7 +419,7 @@ impl Table {
     /// deletes marked on them. The footers are taken from the cache, where
     /// those read are kept.
     pub fn load_footers(&self, files: &[FileRef]) -> Result<Vec<FileRowGroups>> {
-        self.open_footers(&self.locate_files(files)?, true, &[])
+        self.open_footers(self.locate_files(files)?.iter(), true, &[])
     }
 
     /// [`load_footers`](Self::load_footers) for a pass over more files than
@@ -480,7 +430,7 @@ impl Table {
         &self,
         files: &[FileRef],
     ) -> Result<Vec<FileRowGroups>> {
-        self.open_footers(&self.locate_files(files)?, false, &[])
+        self.open_footers(self.locate_files(files)?.iter(), false, &[])
     }
 
     /// Each of `files`, under the path the table names it by, located for
@@ -504,22 +454,22 @@ impl Table {
     /// selected. Without it the cache is left as it was: a footer it holds
     /// stays where it stood in the order of last use, and none read is
     /// stored.
-    fn open_footers(
+    fn open_footers<'f>(
         &self,
-        files: &[DataFile],
+        files: impl Iterator<Item = &'f DataFile> + Clone,
         updates_cache: bool,
         selected_through: &[CachedPartKey],
     ) -> Result<Vec<FileRowGroups>> {
         let TableCacheSlot { cache, table_id } = &self.cache_slot;
         let footer_schema = self.build_footer_schema();
-        let paths = files.iter().map(|file| file.file.path.as_str());
+        let paths = files.clone().map(|file| file.file.path.as_str());
         let held = if updates_cache {
             cache.find_footers(*table_id, &footer_schema, paths)
         } else {
             cache.peek_footers(*table_id, &footer_schema, paths)
         };
         let unheld: Vec<DataFile> = files
-            .iter()
+            .clone()
             .zip(&held)
             .filter(|(_, held)| held.is_none())
             .map(|(file, _)| file.clone())
@@ -543,7 +493,6 @@ impl Table {
         }
         let mut read = read.into_iter();
         Ok(files
-            .iter()
             .zip(held)
             .map(|(file, held)| match held {
                 Some(row_groups) => FileRowGroups {
@@ -714,7 +663,7 @@ impl Table {
             .ok()?;
         let list_deletes = || deletes.values().flatten().map(|deletes| &**deletes);
         refuse_repeated_deletion_vectors(list_deletes()).ok()?;
-        let deleted = count_deleted_rows(list_deletes()).ok()?;
+        let deleted = count_deleted_rows(list_deletes());
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
             self.format_version(),
