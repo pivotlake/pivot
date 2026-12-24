@@ -138,7 +138,8 @@ impl BoundTable for TestTable {
             &self.parquet_table,
             projection,
             emit_row_group_metadata,
-            self.parquet_table.build_row_group_filter(dynamic_filters),
+            self.parquet_table
+                .build_row_group_filter(dynamic_filters, dispatcher.worker_count()),
         ))
     }
 
