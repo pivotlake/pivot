@@ -571,11 +571,13 @@ pub trait BoundTable: Debug + Send + Sync {
     /// any rows: from metadata (e.g. summing Parquet row-group row counts,
     /// with no predicates pushed into this binding), or from what the table
     /// already holds in memory where the metadata leaves rows uncounted.
-    /// `None` means "unknown, scan instead" and is always a safe answer.
+    /// `Ok(None)` means "unknown, scan instead" and is always a safe answer.
+    /// An error means the count was looked for and the lookup failed: it
+    /// fails the query, which is not answered by a scan in its place.
     /// Answered from the binding's captured snapshot, as in
     /// [`compile_scan`](BoundTable::compile_scan).
-    fn row_count(&self) -> Option<i64> {
-        None
+    fn row_count(&self) -> Result<Option<i64>> {
+        Ok(None)
     }
 
     /// The table's estimated total row count for cost-based planning (join

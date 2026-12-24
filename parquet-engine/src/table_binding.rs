@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{ArrayRef, Scalar};
 use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
 use planner::catalog::{
-    BoundTable, Column, DynamicScanPredicate, Result as CatalogResult, TableReference,
-    TableRevision,
+    BoundTable, Column, DynamicScanPredicate, Error as CatalogError, Result as CatalogResult,
+    TableReference, TableRevision,
 };
 use planner::expression::Expression;
 
@@ -348,21 +348,28 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
-    fn row_count(&self) -> Option<i64> {
+    fn row_count(&self) -> CatalogResult<Option<i64>> {
         // Only sound for the whole, unfiltered table: a pushed-down filter
         // means the scan this binding stands for excludes rows.
         if !self.is_unfiltered() {
-            return None;
+            return Ok(None);
+        }
+        if let Some(rows) = self.table.count_rows() {
+            return Ok(Some(rows));
         }
         // A table whose metadata does not count its rows is counted from
         // the row groups a scan would read where the pool's caches, which a
         // worker reaches, hold every deleted row still to be read. A view
         // that cannot be selected means "scan", which reports what is wrong.
-        self.table.count_rows().or_else(|| {
-            let row_groups = self.load_pruned_parquet().ok()?;
-            let count_live_rows = move || row_groups.count_live_rows_without_reading();
-            self.dispatcher.run_on_worker(count_live_rows).ok()?
-        })
+        let Ok(row_groups) = self.load_pruned_parquet() else {
+            return Ok(None);
+        };
+        // The worker's answer is the count, or that a file's deleted rows
+        // are not all cached. A dataflow that fails has neither, and fails
+        // the query.
+        self.dispatcher
+            .run_on_worker(move || row_groups.count_live_rows_without_reading())
+            .map_err(|error| CatalogError::Other(Box::new(error)))
     }
 
     fn estimate_row_count(&self) -> Option<u64> {
