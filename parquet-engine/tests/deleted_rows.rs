@@ -1029,7 +1029,7 @@ fn a_table_is_not_counted_from_caches_that_let_go_of_its_deleted_rows() {
 }
 
 #[test]
-fn some_row_groups_of_a_file_are_counted_from_the_deleted_rows_the_caches_hold_of_it() {
+fn some_row_groups_of_a_file_with_deletes_are_not_counted_without_reading() {
     let pool = spin_up_four_workers();
     let dir = TempDir::new().unwrap();
     let table = write_table_with_a_position_named_more_than_once(&dir);
@@ -1038,7 +1038,7 @@ fn some_row_groups_of_a_file_are_counted_from_the_deleted_rows_the_caches_hold_o
 
     let counted = count_live_rows_without_reading(pool.dispatcher(), &last_row_group);
 
-    assert_eq!(counted, Some(1));
+    assert_eq!(counted, None);
     pool.exit();
 }
 

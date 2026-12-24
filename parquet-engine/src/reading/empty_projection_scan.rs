@@ -130,8 +130,11 @@ impl ParquetTable {
     /// a table holds one after another, and pins nothing past the count. It
     /// is the cache of the pool whose worker this is asked on.
     ///
-    /// `None` when the cache does not keep the deleted rows of such a file
-    /// whole: only a scan, which reads them, counts the rows they leave.
+    /// `None` when only a scan, which reads the deleted rows, counts the
+    /// rows they leave: the table holds some of the row groups of a file
+    /// with deleted positions and not the others, the cache does not keep
+    /// the deleted rows of such a file whole, or the metadata counts more
+    /// deleted rows than the file holds.
     pub fn count_live_rows_without_reading(&self) -> Option<i64> {
         // The row groups a table holds of one file with deletes are counted
         // together; every other row group on its own.
@@ -148,7 +151,8 @@ impl ParquetTable {
 }
 
 /// The live rows of `row_groups`: one row group of a file with no deleted
-/// position, or the row groups a table holds of one file with some (see
+/// position, or the row groups a table holds of one file with some, counted
+/// when they are the whole file (see
 /// [`ParquetTable::count_live_rows_without_reading`]).
 fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i64> {
     let first = &row_groups[0];
@@ -159,32 +163,20 @@ fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>])
         .iter()
         .map(|row_group| row_group.num_rows as u64)
         .sum();
-    // The metadata's count is of the whole file: it says nothing of how
-    // many of the rows of some of its row groups are deleted.
-    let is_whole = stored_rows == first.file_row_count;
-    let counted_rows = deletes
-        .count_deleted_rows()
-        .filter(|deleted_rows| is_whole && *deleted_rows <= stored_rows);
-    let deleted_rows = match counted_rows {
+    // A file's deleted rows are counted for the whole file: a table short
+    // of some of its row groups is counted by a scan.
+    if stored_rows != first.file_row_count {
+        return None;
+    }
+    let deleted_rows = match deletes.count_deleted_rows() {
         Some(deleted_rows) => deleted_rows,
         None => {
             let key = DeletedRowsKey::new(&first.open_file, deletes);
             let deleted = key.find_whole(memory_ctx().deleted_rows_cache())?;
-            // Row groups that follow one another in the file are counted as
-            // one stretch of its positions.
-            row_groups
-                .chunk_by(|row_group, next| {
-                    row_group.file_positions().end == next.file_positions().start
-                })
-                .map(|touching| {
-                    let start = touching[0].file_positions().start;
-                    let end = touching[touching.len() - 1].file_positions().end;
-                    deleted.count_deleted_in(start..end)
-                })
-                .sum()
+            deleted.count_deleted_in(0..stored_rows)
         }
     };
-    Some((stored_rows - deleted_rows) as i64)
+    Some(stored_rows.checked_sub(deleted_rows)? as i64)
 }
 
 /// How many rows a scan of `table` with no data column emits of each row
@@ -200,16 +192,16 @@ pub(crate) fn count_rows_to_emit(
     add_row_group_metadata: bool,
 ) -> Vec<Option<usize>> {
     if add_row_group_metadata || filter.is_some() {
-        let count_unless_file_has_deletes = |row_group: &Arc<RowGroupMetadata>| {
-            row_group
-                .deletes
-                .is_none()
-                .then_some(row_group.num_rows as usize)
-        };
+        // A row group of a file with deletes is counted once they are read.
         return table
             .row_groups
             .iter()
-            .map(count_unless_file_has_deletes)
+            .map(|row_group| {
+                row_group
+                    .deletes
+                    .is_none()
+                    .then_some(row_group.num_rows as usize)
+            })
             .collect();
     }
     count_live_rows_per_row_group(table)
