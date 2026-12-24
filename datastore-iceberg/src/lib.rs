@@ -837,7 +837,6 @@ impl DatastoreTransaction for IcebergTransaction {
         Ok(Some(Box::new(ParquetTableBinding::new(
             reference,
             BoundIcebergTable::new(table, self.staged.queue()),
-            self.datastore.dispatcher.clone(),
         ))))
     }
 

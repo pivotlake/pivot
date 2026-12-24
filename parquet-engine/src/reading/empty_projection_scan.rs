@@ -41,18 +41,16 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::Schema;
 use crossbeam_deque::{Injector, Steal};
-use dispatch::memory::memory_ctx;
 use dispatch::{
     DataFlowDispatcher, Nullary, NullaryFactory, NullaryResult, RECORD_BATCH_SIZE,
     RecordBatchOperatorSpec, Sender, WorkStatus,
 };
 
 use crate::RowGroupFilter;
-use crate::reading::deleted_positions::DeletedRowsKey;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
 use crate::types::deletes::FileDeletes;
-use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
+use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use crate::types::table::ParquetTable;
@@ -117,66 +115,6 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Vec<Option<usize>> {
             Some((stored_rows - deleted_rows) as usize)
         })
         .collect()
-}
-
-impl ParquetTable {
-    /// How many rows a scan of the whole table returns, counted with nothing
-    /// read: each row group's rows less its deleted ones. A file with
-    /// deleted positions has as many deleted rows as the table's metadata
-    /// counts, or, when it does not count them, as many as the cache of
-    /// deleted rows of the pool keeps of the file (see
-    /// [`DeletedRowsKey::find_whole`]), a position named more than once
-    /// counted once. The cache is asked once for the file, whose row groups
-    /// a table holds one after another, and pins nothing past the count. It
-    /// is the cache of the pool whose worker this is asked on.
-    ///
-    /// `None` when only a scan, which reads the deleted rows, counts the
-    /// rows they leave: the table holds some of the row groups of a file
-    /// with deleted positions and not the others, the cache does not keep
-    /// the deleted rows of such a file whole, or the metadata counts more
-    /// deleted rows than the file holds.
-    pub fn count_live_rows_without_reading(&self) -> Option<i64> {
-        // The row groups a table holds of one file with deletes are counted
-        // together; every other row group on its own.
-        self.row_groups
-            .chunk_by(|row_group, next| {
-                matches!(
-                    (&row_group.deletes, &next.deletes),
-                    (Some(deletes), Some(deletes_of_next)) if Arc::ptr_eq(deletes, deletes_of_next)
-                )
-            })
-            .map(count_live_rows_of_file_without_reading)
-            .sum()
-    }
-}
-
-/// The live rows of `row_groups`: one row group of a file with no deleted
-/// position, or the row groups a table holds of one file with some, counted
-/// when they are the whole file (see
-/// [`ParquetTable::count_live_rows_without_reading`]).
-fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i64> {
-    let first = &row_groups[0];
-    let Some(deletes) = &first.deletes else {
-        return Some(first.num_rows);
-    };
-    let stored_rows: u64 = row_groups
-        .iter()
-        .map(|row_group| row_group.num_rows as u64)
-        .sum();
-    // A file's deleted rows are counted for the whole file: a table short
-    // of some of its row groups is counted by a scan.
-    if stored_rows != first.file_row_count {
-        return None;
-    }
-    let deleted_rows = match deletes.count_deleted_rows() {
-        Some(deleted_rows) => deleted_rows,
-        None => {
-            let key = DeletedRowsKey::new(&first.open_file, deletes);
-            let deleted = key.find_whole(memory_ctx().deleted_rows_cache())?;
-            deleted.count_deleted_in(0..stored_rows)
-        }
-    };
-    Some(stored_rows.checked_sub(deleted_rows)? as i64)
 }
 
 /// How many rows a scan of `table` with no data column emits of each row
@@ -399,6 +337,7 @@ mod tests {
     use super::*;
     use crate::reading::record_batch_metadata::{global_row_group, row_index};
     use crate::test_utils::{dummy_row_group, first_row_group_metadata, hold_deleted_rows};
+    use crate::types::metadata::RowGroupMetadata;
     use crate::types::requests::RowGroupRequest;
     use dispatch::Dispatch;
     use dispatch::test_utils::run_unary_to_completion;

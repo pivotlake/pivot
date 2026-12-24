@@ -70,7 +70,7 @@ pub trait ParquetBackedTable: std::fmt::Debug + Send + Sync {
     fn select_scan(&self, filters: &[Expression]) -> CatalogResult<ScanSelection>;
 
     /// The rows a scan of the whole table returns, when this version's
-    /// metadata counts them exactly; `None` when it does not.
+    /// metadata counts them exactly; `None` when only a scan can.
     fn count_rows(&self) -> Option<i64>;
 
     /// The size of the whole table as the cost model takes it; `None` when
@@ -114,10 +114,6 @@ pub struct ParquetTableBinding {
     /// compiled from a clone of this binding, reuse the one load. A plan
     /// kept for a later execution keeps the footers it reads here.
     cached_scan_selection: Arc<Mutex<Option<Arc<ScanSelection>>>>,
-    /// The worker pool whose caches may count the table's rows where its
-    /// metadata does not: planning runs off the pool, and only a worker
-    /// reaches those caches.
-    dispatcher: DataFlowDispatcher,
 }
 
 impl std::fmt::Debug for ParquetTableBinding {
@@ -131,14 +127,9 @@ impl std::fmt::Debug for ParquetTableBinding {
 }
 
 impl ParquetTableBinding {
-    /// A binding over `table` with no filters pushed yet, which asks the
-    /// pool of `dispatcher` what the table's metadata leaves it to count.
-    /// Nothing of the table is read.
-    pub fn new(
-        reference: TableReference,
-        table: impl ParquetBackedTable + 'static,
-        dispatcher: DataFlowDispatcher,
-    ) -> Self {
+    /// A binding over `table` with no filters pushed yet. Nothing of the
+    /// table is read.
+    pub fn new(reference: TableReference, table: impl ParquetBackedTable + 'static) -> Self {
         let columns = table.columns();
         Self {
             reference,
@@ -146,7 +137,6 @@ impl ParquetTableBinding {
             columns,
             filters: Vec::new(),
             cached_scan_selection: Arc::default(),
-            dispatcher,
         }
     }
 
@@ -354,15 +344,7 @@ impl BoundTable for ParquetTableBinding {
         if !self.is_unfiltered() {
             return None;
         }
-        // A table whose metadata does not count its rows is counted from
-        // the row groups a scan would read where the pool's caches, which a
-        // worker reaches, hold every deleted row still to be read. A view
-        // that cannot be selected means "scan", which reports what is wrong.
-        self.table.count_rows().or_else(|| {
-            let row_groups = self.load_pruned_parquet().ok()?;
-            let count_live_rows = move || row_groups.count_live_rows_without_reading();
-            self.dispatcher.run_on_worker(count_live_rows).ok()?
-        })
+        self.table.count_rows()
     }
 
     fn estimate_row_count(&self) -> Option<u64> {

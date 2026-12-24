@@ -1602,7 +1602,6 @@ impl PivotlakeTransaction {
                 table: name.table.clone(),
             },
             BoundCatalogTable::new(table, self.staged.queue()),
-            self.datastore.dispatcher.clone(),
         )))
     }
 }
