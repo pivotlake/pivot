@@ -2,7 +2,8 @@
 
 use crate::expression::{CompareType, Expression, compare, evaluate};
 use crate::operator::{
-    count_rows_in_group, evaluate_group_key, filter, group_by_count, passes_all,
+    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
+    filter, passes_all, select_group,
 };
 use crate::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
@@ -57,45 +58,76 @@ proof fn a_filter_keeps_duplicates(input: Rows, conditions: Seq<Expression>, row
 {
 }
 
-/// Every input row is counted: its group is in the output, once, with the
-/// number of input rows that share its key.
-proof fn every_row_is_counted_in_its_group(input: Rows, groups: Seq<Expression>, row: Row)
+/// Every input row is in the group of its key, and that group is in the output
+/// once.
+proof fn every_row_is_in_a_returned_group(
+    input: Rows,
+    groups: Seq<Expression>,
+    functions: Seq<AggregateFunction>,
+    row: Row,
+)
     requires
         groups.len() > 0,
         input.contains(row),
     ensures
         ({
             let key = evaluate_group_key(groups, row);
-            let count = count_rows_in_group(input, groups, key);
-            count >= 1 && group_by_count(input, groups).count(key.push(Value::Integer(count))) == 1
+            let group = select_group(input, groups, key);
+            group.count(row) == input.count(row) && aggregate(input, groups, functions).count(
+                key + evaluate_aggregates(functions, group),
+            ) == 1
         }),
 {
     let key = evaluate_group_key(groups, row);
-    let rows_in_group = input.filter(|row: Row| evaluate_group_key(groups, row) == key);
-    assert(rows_in_group.count(row) >= 1);
     let keys = input.dom().map(|row: Row| evaluate_group_key(groups, row));
     assert(input.dom().contains(row));
     assert(keys.contains(key));
 }
 
-/// No group is in the output twice, not even with two different counts.
-proof fn a_group_is_returned_once(input: Rows, groups: Seq<Expression>, first: Row, second: Row)
+/// No group is in the output twice, not even with different aggregates.
+proof fn a_group_is_returned_once(
+    input: Rows,
+    groups: Seq<Expression>,
+    functions: Seq<AggregateFunction>,
+    first: Row,
+    second: Row,
+)
     requires
         groups.len() > 0,
-        group_by_count(input, groups).contains(first),
-        group_by_count(input, groups).contains(second),
-        first.drop_last() == second.drop_last(),
+        aggregate(input, groups, functions).contains(first),
+        aggregate(input, groups, functions).contains(second),
+        first.take(groups.len() as int) == second.take(groups.len() as int),
     ensures
         first == second,
 {
     let keys = input.dom().map(|row: Row| evaluate_group_key(groups, row));
-    let output_row = |key: Row| key.push(Value::Integer(count_rows_in_group(input, groups, key)));
+    let output_row = |key: Row|
+        key + evaluate_aggregates(functions, select_group(input, groups, key));
     assert(keys.map(output_row).contains(first));
     assert(keys.map(output_row).contains(second));
     let first_key = choose|key: Row| keys.contains(key) && first == output_row(key);
     let second_key = choose|key: Row| keys.contains(key) && second == output_row(key);
-    assert(first.drop_last() == first_key);
-    assert(second.drop_last() == second_key);
+    assert(first.take(groups.len() as int) == first_key);
+    assert(second.take(groups.len() as int) == second_key);
+}
+
+/// A row whose value is NULL adds one to `count(*)` and nothing to
+/// `count(column)`.
+proof fn only_count_star_counts_nulls(group: Rows, row: Row, column: int)
+    requires
+        0 <= column < row.len(),
+        row[column] == Value::Null,
+    ensures
+        evaluate_aggregate(AggregateFunction::CountStar, group.insert(row)) == Value::Integer(
+            group.len() as int + 1,
+        ),
+        evaluate_aggregate(
+            AggregateFunction::Count(Expression::Column(column)),
+            group.insert(row),
+        ) == evaluate_aggregate(AggregateFunction::Count(Expression::Column(column)), group),
+{
+    let is_counted = |row: Row| evaluate(Expression::Column(column), row) != Value::Null;
+    assert(group.insert(row).filter(is_counted) =~= group.filter(is_counted));
 }
 
 /// Rows whose group key is NULL are counted together.
@@ -117,13 +149,18 @@ proof fn null_keys_are_one_group(input: Rows, column: int, first: Row, second: R
 /// `GROUP BY` returns no row.
 proof fn count_of_no_rows(groups: Seq<Expression>)
     ensures
-        group_by_count(Multiset::empty(), Seq::empty()) == Multiset::singleton(
-            seq![Value::Integer(0)],
-        ),
-        groups.len() > 0 ==> group_by_count(Multiset::empty(), groups) == Multiset::<Row>::empty(),
+        aggregate(Multiset::empty(), Seq::empty(), seq![AggregateFunction::CountStar])
+            == Multiset::singleton(seq![Value::Integer(0)]),
+        groups.len() > 0 ==> aggregate(
+            Multiset::empty(),
+            groups,
+            seq![AggregateFunction::CountStar],
+        ) == Multiset::<Row>::empty(),
 {
+    let functions = seq![AggregateFunction::CountStar];
+    assert(evaluate_aggregates(functions, Multiset::empty()) =~= seq![Value::Integer(0)]);
     if groups.len() > 0 {
-        assert(group_by_count(Multiset::empty(), groups) =~= Multiset::<Row>::empty());
+        assert(aggregate(Multiset::empty(), groups, functions) =~= Multiset::<Row>::empty());
     }
 }
 

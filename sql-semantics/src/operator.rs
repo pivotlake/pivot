@@ -20,20 +20,48 @@ pub open spec fn passes_all(conditions: Seq<Expression>, row: Row) -> bool {
         )
 }
 
-/// `SELECT groups, count(*) GROUP BY groups`: one row per distinct group key,
-/// holding the key and then the number of input rows with that key.
+/// An aggregate function: one value computed from all the rows of a group.
+pub enum AggregateFunction {
+    /// `count(*)`
+    CountStar,
+    /// `count(expression)`
+    Count(Expression),
+}
+
+/// The value of `function` over the rows of one group.
+pub open spec fn evaluate_aggregate(function: AggregateFunction, group: Rows) -> Value {
+    match function {
+        AggregateFunction::CountStar => Value::Integer(group.len() as int),
+        AggregateFunction::Count(argument) => Value::Integer(
+            group.filter(|row: Row| evaluate(argument, row) != Value::Null).len() as int,
+        ),
+    }
+}
+
+/// `SELECT groups, functions GROUP BY groups`: one row per distinct group key,
+/// holding the key and then the value of each function over that group's rows.
 ///
 /// Without group expressions the whole input is one group, and it returns its
 /// row even when the input has none.
-pub open spec fn group_by_count(input: Rows, groups: Seq<Expression>) -> Rows {
+pub open spec fn aggregate(
+    input: Rows,
+    groups: Seq<Expression>,
+    functions: Seq<AggregateFunction>,
+) -> Rows {
     if groups.len() == 0 {
-        Multiset::singleton(seq![Value::Integer(input.len() as int)])
+        Multiset::singleton(evaluate_aggregates(functions, input))
     } else {
         let keys = input.dom().map(|row: Row| evaluate_group_key(groups, row));
         Multiset::from_set(
-            keys.map(|key: Row| key.push(Value::Integer(count_rows_in_group(input, groups, key)))),
+            keys.map(
+                |key: Row| key + evaluate_aggregates(functions, select_group(input, groups, key)),
+            ),
         )
     }
+}
+
+pub open spec fn evaluate_aggregates(functions: Seq<AggregateFunction>, group: Rows) -> Row {
+    functions.map_values(|function: AggregateFunction| evaluate_aggregate(function, group))
 }
 
 /// The values of the group expressions on `row`. Two rows are in the same group
@@ -42,8 +70,9 @@ pub open spec fn evaluate_group_key(groups: Seq<Expression>, row: Row) -> Row {
     groups.map_values(|group: Expression| evaluate(group, row))
 }
 
-pub open spec fn count_rows_in_group(input: Rows, groups: Seq<Expression>, key: Row) -> int {
-    input.filter(|row: Row| evaluate_group_key(groups, row) == key).len() as int
+/// The input rows whose group key is `key`.
+pub open spec fn select_group(input: Rows, groups: Seq<Expression>, key: Row) -> Rows {
+    input.filter(|row: Row| evaluate_group_key(groups, row) == key)
 }
 
 } // verus!
