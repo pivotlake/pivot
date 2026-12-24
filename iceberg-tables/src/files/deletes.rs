@@ -36,6 +36,7 @@ use planner::types::Type;
 
 use crate::files::deletion_vector::open_deletion_vector;
 use crate::files::manifest_parts::{PartitionEntries, read_sequence_number};
+use crate::files::partition::Partition;
 use crate::metadata::layout::TableLocation;
 use crate::{Error, Result};
 
@@ -284,66 +285,70 @@ pub(crate) fn build_partition_deletes(
     ))
 }
 
-/// The data files a scan reads of one partition, with the partition's live
-/// delete files: what each delete manifest that holds one lists of them.
-pub(crate) struct ScannedPartition<'a> {
-    pub(crate) deletes: &'a [Arc<CachedPartitionDeletes>],
-    pub(crate) files: &'a [SelectedFile],
-}
+/// The live delete files of a table's partitions: what each delete manifest
+/// that holds one of a partition lists of them, by partition.
+pub(crate) type DeletesByPartition = HashMap<Arc<Partition>, Vec<Arc<CachedPartitionDeletes>>>;
 
-impl<'a> ScannedPartition<'a> {
-    /// The deletion vector of `file`, a data file of the partition: the
-    /// format allows one deletion vector per data file in a snapshot.
-    fn find_deletion_vector(&self, file: &SelectedFile) -> Option<&'a DeletionVector> {
-        let mut deletes = self.deletes.iter();
-        deletes.find_map(|deletes| deletes.find_deletion_vector(file.scan_uri()))
-    }
-
-    /// The position-delete files that may delete from `file`, a data file
-    /// of the partition, in the order of the partition's delete manifests.
-    fn list_position_delete_files(&self, file: &'a SelectedFile) -> Vec<&'a PositionDeleteFile> {
-        let deletes = self.deletes.iter();
-        deletes
-            .flat_map(|deletes| deletes.list_position_delete_files(file))
-            .collect()
-    }
-}
-
-/// What deletes from each data file of `partitions`, in the order of the
-/// partitions and of each one's files: `None` for a file nothing deletes
-/// from. Nothing is read: a file's deletes come back as where the scan reads
-/// them. A deletion vector is all that deletes from its file, and comes with
-/// the count of rows its entry records; position-delete files come with none.
+/// What deletes from each of `files`, in order: `None` for a file nothing
+/// deletes from. `files` lists a scan's data files partition by partition,
+/// as `partitions` counts each one's, and `deletes` holds the delete files
+/// of those partitions. Nothing is read: a file's deletes come back as where
+/// the scan reads them.
 pub(crate) fn locate_file_deletes(
-    partitions: &[ScannedPartition],
+    partitions: &[(Arc<Partition>, usize)],
+    files: &[SelectedFile],
+    deletes: &DeletesByPartition,
     location: &TableLocation,
 ) -> Result<Vec<Option<FileDeletes>>> {
-    let partitions = partitions.iter();
-    let files =
-        partitions.flat_map(|partition| partition.files.iter().map(move |file| (partition, file)));
-    files
-        .map(|(partition, file)| {
-            if let Some(deletion_vector) = partition.find_deletion_vector(file) {
-                let blob = locate_deletion_vector(deletion_vector, location)?;
-                return Ok(Some(FileDeletes::Blob(blob)));
-            }
-            let delete_files = partition.list_position_delete_files(file);
-            if delete_files.is_empty() {
-                return Ok(None);
-            }
-            let position_files = delete_files
-                .into_iter()
-                .map(|delete_file| {
-                    Ok(DeletedPositionsFile {
-                        file: location.locate_file_at_uri(&delete_file.path, delete_file.size)?,
-                        columns: build_position_delete_columns(),
-                        collect: collect_positions_deleted_from(file.file_uri(), &delete_file.path),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Some(FileDeletes::ParquetFiles(position_files)))
+    let mut files_left = files;
+    let mut file_deletes = Vec::with_capacity(files.len());
+    for (partition, file_count) in partitions {
+        let (files_of_partition, files_after) = files_left.split_at(*file_count);
+        files_left = files_after;
+        let deletes_of_partition = deletes.get(partition).map_or(&[][..], Vec::as_slice);
+        for file in files_of_partition {
+            file_deletes.push(locate_deletes_of_file(
+                file,
+                deletes_of_partition,
+                location,
+            )?);
+        }
+    }
+    Ok(file_deletes)
+}
+
+/// What deletes from `file`, a data file of a partition whose live delete
+/// files are `deletes`, one part to each delete manifest that holds one. A
+/// deletion vector is all that deletes from its file, and comes with the
+/// count of rows its entry records; position-delete files come with none,
+/// in the order of the partition's delete manifests.
+fn locate_deletes_of_file(
+    file: &SelectedFile,
+    deletes: &[Arc<CachedPartitionDeletes>],
+    location: &TableLocation,
+) -> Result<Option<FileDeletes>> {
+    // The format allows one deletion vector per data file in a snapshot.
+    let mut parts = deletes.iter();
+    let deletion_vector = parts.find_map(|part| part.find_deletion_vector(file.scan_uri()));
+    if let Some(deletion_vector) = deletion_vector {
+        let blob = locate_deletion_vector(deletion_vector, location)?;
+        return Ok(Some(FileDeletes::Blob(blob)));
+    }
+    let delete_files = deletes.iter();
+    let delete_files = delete_files.flat_map(|part| part.list_position_delete_files(file));
+    let position_files = delete_files
+        .map(|delete_file| {
+            Ok(DeletedPositionsFile {
+                file: location.locate_file_at_uri(&delete_file.path, delete_file.size)?,
+                columns: build_position_delete_columns(),
+                collect: collect_positions_deleted_from(file.file_uri(), &delete_file.path),
+            })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if position_files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FileDeletes::ParquetFiles(position_files)))
 }
 
 /// Where the blob of `deletion_vector` is stored, with how it is read as
