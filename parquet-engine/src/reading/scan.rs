@@ -23,7 +23,7 @@ use crate::reading::empty_projection_scan::{
 };
 use crate::reading::fetching::{
     DeletedPositionsReadsFactory, FetchedPositionsQueues, FilesAwaitingDeletesFactory,
-    RowGroupReadsFactory, create_scan_source, has_files_awaiting_deletes,
+    create_scan_source, has_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -67,7 +67,7 @@ pub(crate) fn compaction_scan(
         } else {
             SingleWorkerUnaryFactory::Operator(RowGroupFetcherFactory::direct(
                 table.get_read_medium(),
-                RowGroupReadsFactory(requests.clone()),
+                requests.clone(),
                 release_order.clone(),
             ))
         };
@@ -582,7 +582,7 @@ pub fn materialize(
                     RowGroupFetcherFactory::new(
                         read_medium,
                         true,
-                        RowGroupReadsFactory(io_row_groups_channel),
+                        io_row_groups_channel,
                         uncached_row_groups_channel,
                         None,
                     ),

@@ -1,6 +1,8 @@
 //! The [`RowGroupFetcher`]: drives the column-chunk IO for in-flight row groups.
 //!
-//! It accepts claimed row groups ([`QueryRowGroupMetadata`]), takes the pages
+//! It accepts claimed row groups, as their metadata
+//! ([`QueryRowGroupMetadata`]) or as the claims of a table scan, which it
+//! builds the metadata for (see [`FetcherInput`]), takes the pages
 //! the decompressed cache already holds for each one, and reads the rest of
 //! its projected column chunks — local files via io_uring disk reads, remote
 //! objects via HTTP range reads on the same ring. Non-key compaction reads keep
@@ -14,8 +16,8 @@
 //!   on the worker's CPU turn, which reaches the fetcher only when nothing
 //!   further down the pipeline has work. One that is in memory is sent on
 //!   straight away. One that needs a read after all is not read there: it is
-//!   pushed to the queue of uncached row groups, below. One that still
-//!   awaits its file's deleted rows first has them taken from the cache of
+//!   pushed to the queue of uncached row groups, below. A file that
+//!   arrives there first has its deleted rows taken from the cache of
 //!   deleted rows (see [Deleted positions](#deleted-positions)).
 //! - Those expected to need a read wait in a receiver the fetcher holds
 //!   itself.
@@ -50,7 +52,7 @@
 //! no cache seemed to hold when the scan's queues were filled, which the
 //! fetcher claims as it claims a read, and every row group of a file the
 //! cache of deleted rows seemed to keep the rows of and keeps no longer
-//! when a fetcher is handed the file's first row group. It is then the only
+//! when a fetcher is handed the file. It is then the only
 //! one to read, for those row groups, the objects the file's positions are
 //! stored in. It decodes none of them: each read that has come back is
 //! handed on to the stages that gather the positions (see
@@ -114,7 +116,9 @@ use crate::reading::deleted_positions::{
     DeletedRowsKey, FetchedPositions, GatheredPositions, KeptDeletedRows, OpenedPositionsObject,
     PositionsObject,
 };
-use crate::reading::fetching::table_source::{FileAwaitingDeletes, FilesAwaitingDeletes, NextRead};
+use crate::reading::fetching::table_source::{
+    FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes,
+};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
@@ -229,8 +233,11 @@ pub struct DeletedPositionsReads {
 
 /// `ReadsReceiver` is the source of what is expected to need a read: a table
 /// scan's injector, or the queue a late materialization or a compaction
-/// sends row groups to as the dataflow runs.
-pub struct RowGroupFetcher<ReadsReceiver: Receiver<NextRead>> {
+/// sends row groups to as the dataflow runs. It hands out what the fetcher's
+/// input channel does: a table scan's claims, which the fetcher builds the
+/// metadata of as it takes them, or the metadata whoever sent a row group
+/// built (see [`FetcherInput`]).
+pub struct RowGroupFetcher<ReadsReceiver> {
     /// The medium the table is read from, whose read-ahead budget the
     /// fetcher's reads count against.
     read_medium: ReadMedium,
@@ -260,7 +267,7 @@ pub struct RowGroupFetcher<ReadsReceiver: Receiver<NextRead>> {
     custom_stat_sender: dispatch::CustomStatSender,
 }
 
-impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
+impl<R> RowGroupFetcher<R> {
     #[allow(clippy::too_many_arguments)] // one call per worker's fetcher; each piece is needed
     pub(super) fn new(
         read_medium: ReadMedium,
@@ -303,26 +310,34 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     /// deleted positions of a file claimed with them expected in the caches
     /// that turned out to wait for them when there is one, otherwise an
     /// uncached row group, otherwise what is expected to need a read, this
-    /// worker's own queue first, then a peer's.
-    fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
+    /// worker's own queue first, then a peer's. What the receiver hands out
+    /// has its metadata built here.
+    fn issue_next_read<I>(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus>
+    where
+        I: Into<FetcherInput>,
+        R: Receiver<I>,
+    {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
         let reads = self.deleted_positions.as_ref();
         let file_missing_deletes = reads.and_then(|reads| reads.files.take_file_missing_deletes());
         let next = file_missing_deletes
-            .map(NextRead::FileDeletes)
+            .map(FetcherInput::File)
             .or_else(|| {
                 let cache_misses = self.cache_misses.as_ref();
                 let row_group = cache_misses.and_then(|(_, receiver)| receiver.try_recv());
-                row_group.map(NextRead::RowGroup)
+                row_group.map(FetcherInput::RowGroup)
             })
-            .or_else(|| self.reads_receiver.try_recv())
-            .or_else(|| self.reads_receiver.steal());
+            .or_else(|| {
+                let reads_receiver = &self.reads_receiver;
+                let claimed = reads_receiver.try_recv().or_else(|| reads_receiver.steal());
+                claimed.map(Into::into)
+            });
         match next {
             None => return Ok(WorkStatus::Pending),
-            Some(NextRead::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
-            Some(NextRead::FileDeletes(file)) => self.read_file_deletes(file, io)?,
+            Some(FetcherInput::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
+            Some(FetcherInput::File(file)) => self.read_file_deletes(file, io)?,
         }
         Ok(WorkStatus::Ran)
     }
@@ -501,36 +516,47 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
     }
 }
 
-impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for RowGroupFetcher<R> {
-    /// Take a row group expected to be in memory. One that is builds its
+impl<I, R> Unary<I, RowGroupBuffer> for RowGroupFetcher<R>
+where
+    I: Into<FetcherInput>,
+    R: Receiver<I>,
+{
+    /// Take a row group expected to be in memory, whose metadata is built
+    /// here when `claimed` comes without. One that is in memory builds its
     /// buffer straight away and counts against no budget. One that needs a
     /// read is pushed to the uncached row groups, to be asked for once no
     /// in-memory row group is left.
     ///
-    /// A row group that still awaits its file's deleted rows was claimed
-    /// with its file, whose rows the cache of deleted rows seemed to keep:
-    /// they are taken from the cache here, for the file's every row group
-    /// (see [`FilesAwaitingDeletes::take_kept_deleted_rows`]). When the
-    /// cache keeps them no longer the file is left for a fetcher to read its
+    /// A file arrives in place of a row group when the cache of deleted
+    /// rows seemed to keep its rows: they are taken from the cache here,
+    /// for the file's every row group (see
+    /// [`FilesAwaitingDeletes::take_kept_deleted_rows`]). When the cache
+    /// keeps them no longer the file is left for a fetcher to read its
     /// positions, and nothing is sent on.
     fn consume(
         &mut self,
-        mut row_group: QueryRowGroupMetadata,
+        claimed: I,
         sender: &mut dyn Sender<RowGroupBuffer>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let (misses, _) = self.cache_misses.as_mut().ok_or_else(|| {
             crate::op_err(std::io::Error::other("direct read received a cache probe"))
         })?;
-        if row_group.awaits_deleted_rows() {
-            let reads = self.deleted_positions.as_ref();
-            let reads = reads.expect("a file is claimed by a scan with deleted positions to read");
-            let node = reads.numa_node_idx;
-            match reads.files.take_kept_deleted_rows(row_group, node) {
-                Some(holding_deleted_rows) => row_group = holding_deleted_rows,
-                None => return Ok(()),
+        let row_group = match claimed.into() {
+            FetcherInput::RowGroup(row_group) => row_group,
+            FetcherInput::File(file) => {
+                let reads = self.deleted_positions.as_ref();
+                let reads =
+                    reads.expect("a file is claimed by a scan with deleted positions to read");
+                match reads
+                    .files
+                    .take_kept_deleted_rows(file, reads.numa_node_idx)
+                {
+                    Some(holding_deleted_rows) => holding_deleted_rows,
+                    None => return Ok(()),
+                }
             }
-        }
+        };
         let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {

@@ -18,7 +18,6 @@
 //! pipeline produced at `CREATE`/`ATTACH` time.
 
 mod fetching;
-pub(crate) use fetching::RestOfClaimedFile;
 pub use fetching::{RowGroupFetcherFactory, RowGroupInjectorFactory};
 
 pub(crate) mod deleted_positions;

@@ -19,7 +19,8 @@
 //!   gathered (see
 //!   [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
-//!   operator that receives a claimed row group, plans its read against the
+//!   operator that receives a claimed row group, builds its metadata where
+//!   the claim comes without (a table scan's), plans its read against the
 //!   decompressed cache, submits IO requests for what is missing (disk or
 //!   HTTP), collects completions, and emits the finished `RowGroupBuffer`
 //!   downstream. It takes the row groups expected to be in memory when its
@@ -41,9 +42,9 @@ pub struct DeletedPositionsReadsFactory {
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
 /// the receiver of what is expected to need a read (a table scan's
-/// [`table_source::ReadInjectorFactory`], or a [`RowGroupReadsFactory`] over
-/// the queue a late materialization's materializer or a compaction sends row
-/// groups to), the queue every worker's fetcher pushes the uncached row
+/// [`table_source::ReadInjectorFactory`], or the queue a late
+/// materialization's materializer or a compaction sends row groups to), the
+/// queue every worker's fetcher pushes the uncached row
 /// groups to and takes them from, and, for a table scan with files whose
 /// deleted positions are still to be read, what the fetcher reads them with.
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
@@ -96,10 +97,11 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
     }
 }
 
-impl<ReadsReceiverFactory> dispatch::UnaryFactory<QueryRowGroupMetadata, crate::RowGroupBuffer>
+impl<Input, ReadsReceiverFactory> dispatch::UnaryFactory<Input, crate::RowGroupBuffer>
     for RowGroupFetcherFactory<ReadsReceiverFactory>
 where
-    ReadsReceiverFactory: dispatch::RootChannelFactory<NextRead> + 'static,
+    Input: Into<FetcherInput>,
+    ReadsReceiverFactory: dispatch::RootChannelFactory<Input> + 'static,
 {
     type Unary = RowGroupFetcher<ReadsReceiverFactory::Receiver>;
 
@@ -138,7 +140,7 @@ use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 use std::sync::Arc;
 pub use table_source::{
-    FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory, NextRead,
-    RowGroupInjectorFactory, RowGroupReadsFactory, create_scan_source,
+    FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
+    RowGroupInjectorFactory, create_scan_source,
 };
-pub(crate) use table_source::{RestOfClaimedFile, has_files_awaiting_deletes, plain_scan_order};
+pub(crate) use table_source::{has_files_awaiting_deletes, plain_scan_order};
