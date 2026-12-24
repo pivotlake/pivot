@@ -90,6 +90,7 @@ pub use time_bucket::{BucketGrid, TimeBucket};
 pub use variant_get::{JsonPath, VariantGet};
 
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
+use crate::output_definition::{self, DefinitionParameters};
 use crate::types::{self, Type};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_array::{ArrayRef, Datum, RecordBatch, Scalar};
@@ -195,6 +196,26 @@ impl Expression {
             Expression::Not(n) => 1 + n.input.count_kernels(),
             Expression::IsNull(n) => 1 + n.input.count_kernels(),
             Expression::Cast(c) => 1 + c.source.count_kernels(),
+        }
+    }
+
+    /// Writes down the value of this expression on a row (see
+    /// [`output_definition`]).
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        match self {
+            Expression::Ref(column) => Ok(format!("Expression::Column({})", column.column_idx)),
+            Expression::Constant(value) if value.get().0.is_null(0) => {
+                Ok("Expression::Constant(Value::Null)".to_string())
+            }
+            Expression::Constant(value) => {
+                let name = parameters.add_constant(value, &self.result_type()?)?;
+                Ok(format!("Expression::Constant({name})"))
+            }
+            Expression::Compare(compare) => compare.define_value(parameters),
+            other => Err(output_definition::Error::UndefinedExpression(other.clone())),
         }
     }
 

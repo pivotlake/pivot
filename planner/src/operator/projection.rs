@@ -2,6 +2,7 @@
 
 use crate::compile::{Error, ExprEvalFn, ExprFn};
 use crate::expression::{Expression, Ref};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, indent};
 use crate::types::Type;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, Field, Schema};
@@ -44,6 +45,19 @@ impl Projection {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let projections = define_expressions(&self.projections, parameters)?;
+        Ok(format!(
+            "project(\n{},\n{},\n)",
+            indent(&input),
+            indent(&projections)
+        ))
     }
 
     pub fn compile(

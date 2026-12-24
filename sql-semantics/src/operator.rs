@@ -20,6 +20,22 @@ pub open spec fn passes_all(conditions: Seq<Expression>, row: Row) -> bool {
         )
 }
 
+/// `SELECT expressions`: for each row, the values of `expressions` on it.
+pub open spec fn project(input: Rows, expressions: Seq<Expression>) -> Rows
+    decreases input.len(),
+{
+    if input.len() == 0 {
+        Multiset::empty()
+    } else {
+        let row = input.choose();
+        project(input.remove(row), expressions).insert(evaluate_each(expressions, row))
+    }
+}
+
+pub open spec fn evaluate_each(expressions: Seq<Expression>, row: Row) -> Row {
+    expressions.map_values(|expression: Expression| evaluate(expression, row))
+}
+
 /// An aggregate function: one value computed from all the rows of a group.
 pub enum AggregateFunction {
     /// `count(*)`

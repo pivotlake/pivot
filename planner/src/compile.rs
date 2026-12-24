@@ -247,7 +247,7 @@ impl Plan {
 /// operator that appends trailing bookkeeping columns) keeps its extra fields;
 /// a narrower one than DuckDB reported is left untouched rather than risk
 /// mislabeling.
-pub(crate) fn stamp_output_names(
+pub fn stamp_output_names(
     spec: RecordBatchOperatorSpec,
     names: &[String],
 ) -> RecordBatchOperatorSpec {

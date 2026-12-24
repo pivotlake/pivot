@@ -135,6 +135,8 @@
 //! - [`plan`] — The [`Plan`] tree that wraps [`operator::Operator`]s.
 //! - [`compile`] — Lowering from a [`Plan`] into a
 //!   [`RecordBatchOperatorSpec`](dispatch::RecordBatchOperatorSpec).
+//! - [`output_definition`]: which rows a [`Plan`] returns, written down for the
+//!   Verus verifier.
 
 mod build;
 pub mod catalog;
@@ -143,6 +145,7 @@ pub mod dynamic_filter;
 mod explain_analyze;
 pub mod expression;
 pub mod operator;
+pub mod output_definition;
 pub mod plan;
 #[cfg(test)]
 mod test_support;

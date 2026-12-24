@@ -1,0 +1,168 @@
+//! Writes down which rows a [`Plan`] returns, as a definition for the Verus verifier.
+//!
+//! Code that runs in place of a plan is proved to return the rows of this definition.
+//! Like [`compile`], this is a walk over the plan: each operator and
+//! expression writes its own definition, next to its `compile`. What the names in the
+//! definition mean is said in the `sql-semantics` crate.
+//!
+//! An operator, expression or type without a definition is an error. A plan has one
+//! table then, because only operators with one input have a definition.
+
+use crate::compile;
+use crate::expression::Expression;
+use crate::types::Type;
+use crate::{Operator, Plan, PlanNode};
+use arrow_array::{ArrayRef, Scalar};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("no definition for the operator {0}")]
+    UndefinedOperator(String),
+    #[error("no definition for the expression {0}")]
+    UndefinedExpression(Expression),
+    #[error("no definition for values of type {0}")]
+    UndefinedType(Type),
+    #[error("the rows of the scan {0} depend on another part of the plan")]
+    DependentScan(String),
+    #[error(transparent)]
+    ExpressionType(#[from] compile::Error),
+}
+
+/// The rows a plan returns.
+#[derive(Debug)]
+pub struct OutputDefinition {
+    /// The definition, as a Verus module. Two plans with the same module return the same
+    /// rows for the same table and constants.
+    pub module: String,
+    /// The constants of the plan. The definition takes them as an argument, so it does
+    /// not depend on them.
+    pub constants: Vec<Scalar<ArrayRef>>,
+}
+
+/// What the walk over a plan finds out about its table and constants.
+#[derive(Default)]
+pub(crate) struct DefinitionParameters {
+    /// What is known about each row of the table.
+    pub(crate) row_facts: Vec<String>,
+    constant_facts: Vec<String>,
+    constants: Vec<Scalar<ArrayRef>>,
+}
+
+impl DefinitionParameters {
+    /// Makes `value`, which is not NULL, an argument of the definition. Returns how the
+    /// definition names it.
+    pub(crate) fn add_constant(
+        &mut self,
+        value: &Scalar<ArrayRef>,
+        value_type: &Type,
+    ) -> Result<String, Error> {
+        let index = self.constants.len();
+        let name = format!("constants[{index}]");
+        self.constant_facts
+            .push(define_type("constants", index, value_type)?);
+        self.constant_facts.push(format!("{name} != Value::Null"));
+        self.constants.push(value.clone());
+        Ok(name)
+    }
+}
+
+impl Plan {
+    pub fn define_output(&self) -> Result<OutputDefinition, Error> {
+        let mut parameters = DefinitionParameters::default();
+        let output = self.root.define_output(&mut parameters)?;
+        let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
+        constant_facts.append(&mut parameters.constant_facts);
+        let module = format!(
+            "\
+//! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
+
+use sql_semantics::batch::is_null_or;
+use sql_semantics::expression::{{CompareType, Expression}};
+use sql_semantics::operator::{{filter, project}};
+use sql_semantics::value::{{Row, Rows, Value}};
+use vstd::prelude::*;
+
+verus! {{
+
+/// What pivot knows about each row of the table.
+pub open spec fn accepts_row(row: Row) -> bool {{
+{}
+}}
+
+/// What pivot knows about the constants of the query.
+pub open spec fn accepts_constants(constants: Row) -> bool {{
+{}
+}}
+
+pub open spec fn plan_output(table: Rows, constants: Row) -> Rows {{
+{}
+}}
+
+}} // verus!
+",
+            indent(&join_facts(&parameters.row_facts)),
+            indent(&join_facts(&constant_facts)),
+            indent(&output),
+        );
+        Ok(OutputDefinition {
+            module,
+            constants: parameters.constants,
+        })
+    }
+}
+
+impl PlanNode {
+    fn define_output(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
+        match &self.operator {
+            Operator::Input(input) => input.define_output(parameters),
+            Operator::Filter(filter) => {
+                let input = self.inputs[0].define_output(parameters)?;
+                filter.define_output(input, parameters)
+            }
+            Operator::Projection(projection) => {
+                let input = self.inputs[0].define_output(parameters)?;
+                projection.define_output(input, parameters)
+            }
+            other => Err(Error::UndefinedOperator(other.to_string())),
+        }
+    }
+}
+
+/// That column `column` of the row called `row` is NULL or a value of `value_type`.
+pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Result<String, Error> {
+    let read_as = match value_type {
+        Type::Boolean => "bool",
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32 => "i64",
+        Type::Utf8 => "&[u8]",
+        other => return Err(Error::UndefinedType(other.clone())),
+    };
+    Ok(format!("is_null_or::<{read_as}>({row}, {column})"))
+}
+
+pub(crate) fn define_expressions(
+    expressions: &[Expression],
+    parameters: &mut DefinitionParameters,
+) -> Result<String, Error> {
+    let expressions = expressions
+        .iter()
+        .map(|expression| Ok(expression.define_value(parameters)? + ","))
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(format!("seq![\n{}\n]", indent(&expressions.join("\n"))))
+}
+
+fn join_facts(facts: &[String]) -> String {
+    let facts: Vec<String> = facts.iter().map(|fact| format!("&&& {fact}")).collect();
+    facts.join("\n")
+}
+
+pub(crate) fn indent(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(|line| format!("    {line}")).collect();
+    lines.join("\n")
+}

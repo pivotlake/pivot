@@ -4,3 +4,4 @@ mod common;
 mod catalog;
 mod expressions;
 mod operators;
+mod output_definition;

@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 dispatch = { workspace = true }
 parquet-engine = { workspace = true }
+planner = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }

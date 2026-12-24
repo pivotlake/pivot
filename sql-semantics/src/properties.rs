@@ -2,8 +2,8 @@
 
 use crate::expression::{CompareType, Expression, compare, evaluate};
 use crate::operator::{
-    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
-    filter, passes_all, select_group,
+    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_each,
+    evaluate_group_key, filter, passes_all, project, select_group,
 };
 use crate::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
@@ -161,6 +161,39 @@ proof fn count_of_no_rows(groups: Seq<Expression>)
     assert(evaluate_aggregates(functions, Multiset::empty()) =~= seq![Value::Integer(0)]);
     if groups.len() > 0 {
         assert(aggregate(Multiset::empty(), groups, functions) =~= Multiset::<Row>::empty());
+    }
+}
+
+/// Projecting one more row adds the values on that row, whichever row the definition of
+/// `project` starts with.
+pub proof fn project_adds_a_row(input: Rows, expressions: Seq<Expression>, row: Row)
+    ensures
+        project(input.insert(row), expressions) == project(input, expressions).insert(
+            evaluate_each(expressions, row),
+        ),
+    decreases input.len(),
+{
+    let all = input.insert(row);
+    let first = all.choose();
+    assert(all.count(row) > 0);
+    assert(all.len() > 0);
+    if first == row {
+        assert(all.remove(row) =~= input);
+    } else {
+        let others = input.remove(first);
+        assert(all.count(first) > 0);
+        assert(all.remove(first) =~= others.insert(row));
+        assert(others.insert(first) =~= input);
+        project_adds_a_row(others, expressions, row);
+        project_adds_a_row(others, expressions, first);
+        let projected = project(others, expressions);
+        let (value, first_value) = (
+            evaluate_each(expressions, row),
+            evaluate_each(expressions, first),
+        );
+        assert(projected.insert(value).insert(first_value) =~= projected.insert(
+            first_value,
+        ).insert(value));
     }
 }
 

@@ -18,13 +18,18 @@
 //! - `scan_steps` says what pivot promises about a scan, from the requests to the
 //!   batches. `parquet_scan` is the code behind it, for a Parquet table.
 //!
-//! Verus does not read `arrow_batch`, `run_on_dispatch` and `parquet_scan`, nor the
-//! parts of the other modules that are marked `#[cfg(not(verus_only))]`.
+//! - `examples::pivot_plan` says which rows a plan returns. Pivot writes such a module
+//!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
+//!   writes the module that the chain is proved for.
+//!
+//! Verus does not read `arrow_batch`, `run_on_dispatch`, `parquet_scan` and
+//! `proved_plan`, nor the parts of the other modules that are marked
+//! `#[cfg(not(verus_only))]`.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
 //! definitions are right, `row_bags` has facts that other proofs share, and `examples`
-//! has a whole query written against the interfaces. Its last function builds the
-//! chain for the query, and ensures that the chain returns the right rows.
+//! has a whole query written against the interfaces: `answer_plan` builds the chain for
+//! it, and ensures that the chain returns the rows of the plan.
 //!
 //! Check everything with:
 //!
@@ -48,6 +53,9 @@
         clippy::too_many_arguments
     )
 )]
+
+// What pivot writes names this crate the way a crate that uses it does.
+extern crate self as sql_semantics;
 
 /// The body of a function Verus trusts and does not read.
 #[cfg(not(verus_only))]
@@ -77,6 +85,8 @@ pub mod expression;
 pub mod operator;
 #[cfg(not(verus_only))]
 pub mod parquet_scan;
+#[cfg(not(verus_only))]
+pub mod proved_plan;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
 #[cfg_attr(verus_only, verus::trusted)]

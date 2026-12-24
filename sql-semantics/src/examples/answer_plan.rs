@@ -1,0 +1,197 @@
+//! The chain that runs in place of the plan in `pivot_plan`.
+
+use super::filter_query::answer_query;
+use super::integer_equals::IntegerEquals;
+#[cfg(verus_only)]
+use super::pivot_plan::{accepts_constants, accepts_row, plan_output};
+use crate::batch::Batch;
+#[cfg(verus_only)]
+use crate::batch::is_null_or;
+use crate::chain::Chain;
+#[cfg(verus_only)]
+use crate::expression::{CompareType, Expression, evaluate};
+#[cfg(verus_only)]
+use crate::operator::{evaluate_each, filter, passes_all, project};
+#[cfg(not(verus_only))]
+use crate::parquet_scan::ParquetScan;
+#[cfg(verus_only)]
+use crate::properties::project_adds_a_row;
+#[cfg(not(verus_only))]
+use crate::proved_plan::ProvedPlan;
+#[cfg(verus_only)]
+use crate::query::{QueryDefinition, accepts_table, rows_of_workers, table_rows};
+use crate::scan_steps::Table;
+#[cfg(verus_only)]
+use crate::value::{Row, Rows, Value};
+#[cfg(verus_only)]
+use vstd::multiset::Multiset;
+use vstd::prelude::*;
+
+#[cfg(not(verus_only))]
+pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
+    output_definition: include_str!("pivot_plan.rs"),
+    create_chain: answer_plan::<ParquetScan>,
+};
+
+verus! {
+
+broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// The columns in the order in which the plan reads them, and in which it returns them:
+/// both swap the first two.
+spec fn swapped_columns() -> Seq<Expression> {
+    seq![Expression::Column(1), Expression::Column(0), Expression::Column(2)]
+}
+
+/// Filtering the rows with swapped columns, and then swapping them back, is filtering the
+/// rows as they are.
+proof fn filter_does_not_need_swapped_columns(
+    input: Rows,
+    conditions: Seq<Expression>,
+    conditions_on_swapped: Seq<Expression>,
+)
+    requires
+        forall|row: Row| #[trigger]
+            input.count(row) > 0 ==> {
+                &&& row.len() == 3
+                &&& passes_all(conditions, row) == passes_all(
+                    conditions_on_swapped,
+                    evaluate_each(swapped_columns(), row),
+                )
+            },
+    ensures
+        project(
+            filter(project(input, swapped_columns()), conditions_on_swapped),
+            swapped_columns(),
+        ) == filter(input, conditions),
+    decreases input.len(),
+{
+    let columns = swapped_columns();
+    if input.len() == 0 {
+        assert(input =~= Multiset::empty());
+        assert(filter(input, conditions) =~= Multiset::empty());
+        assert(filter(input, conditions_on_swapped) =~= Multiset::empty());
+    } else {
+        let row = input.choose();
+        let others = input.remove(row);
+        let swapped = evaluate_each(columns, row);
+        assert(input.count(row) > 0);
+        assert forall|other: Row| #[trigger] others.count(other) > 0 implies input.count(other)
+            > 0 by {}
+        filter_does_not_need_swapped_columns(others, conditions, conditions_on_swapped);
+        assert(evaluate_each(columns, swapped) =~= row);
+        let passing = filter(project(others, columns), conditions_on_swapped);
+        let all_passing = filter(project(input, columns), conditions_on_swapped);
+        assert(others.insert(row) =~= input);
+        if passes_all(conditions, row) {
+            assert(all_passing =~= passing.insert(swapped));
+            project_adds_a_row(passing, columns, swapped);
+            assert(filter(input, conditions) =~= filter(others, conditions).insert(row));
+        } else {
+            assert(all_passing =~= passing);
+            assert(filter(input, conditions) =~= filter(others, conditions));
+        }
+    }
+}
+
+/// Every row of the table is in one of its row groups.
+proof fn rows_of_table_are_accepted(table: Seq<Seq<Row>>, row: Row)
+    requires
+        forall|row_group: int, i: int|
+            0 <= row_group < table.len() && 0 <= i < table[row_group].len() ==> accepts_row(
+                #[trigger] table[row_group][i],
+            ),
+        table_rows(table).count(row) > 0,
+    ensures
+        accepts_row(row),
+    decreases table.len(),
+{
+    if table.len() > 0 {
+        let last = table.last();
+        if last.to_multiset().count(row) > 0 {
+            assert(last.contains(row));
+            let i = last.index_of(row);
+            assert(accepts_row(table[table.len() - 1][i]));
+        } else {
+            let others = table.drop_last();
+            assert forall|row_group: int, i: int|
+                0 <= row_group < others.len() && 0 <= i
+                    < others[row_group].len() implies accepts_row(
+                #[trigger] others[row_group][i],
+            ) by {
+                assert(accepts_row(table[row_group][i]));
+            }
+            rows_of_table_are_accepted(others, row);
+        }
+    }
+}
+
+/// `query` returns the rows of the plan.
+proof fn query_returns_the_rows_of_the_plan(
+    query: IntegerEquals,
+    table: Seq<Seq<Row>>,
+    constants: Row,
+)
+    requires
+        accepts_constants(constants),
+        query.column == 1,
+        query.column_count == 3,
+        constants[0] == Value::Integer(query.constant as int),
+        forall|row_group: int, i: int|
+            0 <= row_group < table.len() && 0 <= i < table[row_group].len() ==> accepts_row(
+                #[trigger] table[row_group][i],
+            ),
+    ensures
+        query.expected_output(table_rows(table)) == plan_output(table_rows(table), constants),
+{
+    let rows = table_rows(table);
+    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies row.len() == 3 by {
+        rows_of_table_are_accepted(table, row);
+    }
+    let constant = Expression::Constant(constants[0]);
+    let on_swapped = Expression::Compare {
+        left: Box::new(Expression::Column(0)),
+        compare_type: CompareType::Equal,
+        right: Box::new(constant),
+    };
+    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies passes_all(
+        query.conditions(),
+        row,
+    ) == passes_all(seq![on_swapped], evaluate_each(swapped_columns(), row)) by {
+        let on_row = query.conditions()[0];
+        let swapped = evaluate_each(swapped_columns(), row);
+        assert(swapped[0] == row[1]);
+        reveal_with_fuel(evaluate, 3);
+        assert(evaluate(on_swapped, swapped) == evaluate(on_row, row));
+        assert(seq![on_swapped][0] == on_swapped);
+    }
+    filter_does_not_need_swapped_columns(rows, query.conditions(), seq![on_swapped]);
+}
+
+/// Returns the rows that the plan returns.
+pub fn answer_plan<T: Table>(constants: &T::Batch, table: &T) -> (answer: Chain<T::Batch>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constants(constants.rows()[0]),
+        forall|row_group: int, row: int|
+            0 <= row_group < table.row_groups().len() && 0 <= row
+                < table.row_groups()[row_group].len() ==> accepts_row(
+                #[trigger] table.row_groups()[row_group][row],
+            ),
+    ensures
+        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+            answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
+                table_rows(table.row_groups()),
+                constants.rows()[0],
+            ),
+{
+    let constant = constants.read::<i64>(0, 0).unwrap();
+    let query = IntegerEquals { column: 1, constant, column_count: 3 };
+    proof {
+        assert(accepts_table(query, table.row_groups()));
+        query_returns_the_rows_of_the_plan(query, table.row_groups(), constants.rows()[0]);
+    }
+    answer_query(query, table)
+}
+
+} // verus!

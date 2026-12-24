@@ -3,6 +3,7 @@
 use super::Error;
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, indent};
 use crate::types::Type;
 use arrow_array::{ArrayRef, BooleanArray, Datum, RecordBatch};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
@@ -96,6 +97,26 @@ impl Compare {
                 ExprResult::Array(Arc::new(mask) as ArrayRef)
             }) as ExprEvalFn
         }))
+    }
+
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let compare_type = match self.compare_type {
+            CompareType::Equal => "Equal",
+            CompareType::NotEqual => "NotEqual",
+            CompareType::Less => "Less",
+            CompareType::Greater => "Greater",
+            CompareType::LessEqual => "LessEqual",
+            CompareType::GreaterEqual => "GreaterEqual",
+        };
+        let fields = format!(
+            "left: Box::new({}),\ncompare_type: CompareType::{compare_type},\nright: Box::new({}),",
+            self.left.define_value(parameters)?,
+            self.right.define_value(parameters)?,
+        );
+        Ok(format!("Expression::Compare {{\n{}\n}}", indent(&fields)))
     }
 }
 

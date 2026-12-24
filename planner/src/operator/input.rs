@@ -5,6 +5,9 @@ use crate::compile::{Error, RuntimeFilterSlots};
 use crate::dynamic_filter::{DynamicFilter, JoinFilterScanInfo, KeyBitsetFilter};
 use crate::expression::{Expression, Function, Ref, VariantGet};
 use crate::operator::Projection;
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, define_type, indent,
+};
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
@@ -107,6 +110,38 @@ impl Input {
             None => scan,
         };
         Ok(self.add_placeholder_columns(scan))
+    }
+
+    /// Defines the scan as reading every row of the table. It may skip rows that the
+    /// filters pushed into it rule out, but the plan still has those filters above the
+    /// scan, so it returns the same rows either way.
+    pub(crate) fn define_output(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        if !self.dynamic_filters.is_empty()
+            || !self.key_bitset_filters.is_empty()
+            || self.emit_row_group_metadata
+        {
+            return Err(output_definition::Error::DependentScan(self.to_string()));
+        }
+        let table_columns = self.table.columns();
+        parameters
+            .row_facts
+            .push(format!("row.len() == {}", table_columns.len()));
+        for column in &self.columns {
+            match column {
+                Expression::Ref(column) if column.column_idx < table_columns.len() => {
+                    let fact = define_type("row", column.column_idx, &column.return_type)?;
+                    parameters.row_facts.push(fact);
+                }
+                other => {
+                    return Err(output_definition::Error::UndefinedExpression(other.clone()));
+                }
+            }
+        }
+        let columns = define_expressions(&self.columns, parameters)?;
+        Ok(format!("project(\n    table,\n{},\n)", indent(&columns)))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.
