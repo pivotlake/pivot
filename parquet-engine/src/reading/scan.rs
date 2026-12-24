@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::deleted_positions::{
-    DecodingRowGroups, FetchedPositions, FetchedPositionsDecoderFactory, PositionsFileDecoding,
-    PositionsRangeDecoderFactory, count_positions_file_columns,
+    DecodingRowGroups, FetchedPositions, FetchedPositionsDecoderFactory, PositionsCollectorFactory,
+    PositionsFileDecoding, count_positions_file_columns,
 };
 use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit, empty_projection_scan,
@@ -501,15 +501,26 @@ fn gather_deleted_positions(
         // No scan throttles its claims against the row groups of these files.
         None,
     );
-    let gathered = ranges.chain(
+    let batches = ranges.chain(
         stealable_fifo::<DecodeRange>(topology)
             .into_iter()
             .collect(),
         (0..n)
-            .map(|_| PositionsRangeDecoderFactory {
+            .map(|_| DecoderFactory {
+                batch_size: RECORD_BATCH_SIZE,
+                // A batch names its row group to the stage that collects its
+                // positions.
+                add_row_group_metadata: true,
+                allocator: Arc::new(WorkerAllocator::new()),
+            })
+            .collect(),
+    );
+    let gathered = batches.chain(
+        stealable::<RecordBatch>(topology).into_iter().collect(),
+        (0..n)
+            .map(|_| PositionsCollectorFactory {
                 files: files.clone(),
                 decoding: decoding_row_groups.clone(),
-                batch_allocator: Arc::new(WorkerAllocator::new()),
             })
             .collect(),
     );

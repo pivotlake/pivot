@@ -11,9 +11,9 @@
 //!   blob as the table format frames it, and nothing is gathered. A Parquet
 //!   file of positions it cuts into its row groups, which it sends on.
 //! - Those row groups go through the stages that cut any Parquet row group
-//!   into the ranges it is decoded by, and a
-//!   [`parquet_files::PositionsRangeDecoder`] decodes each range and takes
-//!   the positions out of each batch it decodes.
+//!   into its ranges and decode them, and a
+//!   [`parquet_files::PositionsCollector`] takes the positions out of each
+//!   batch decoded.
 //!
 //! The positions Parquet files delete from one data file are gathered in
 //! one [`GatheredPositions`], a bit per row in ring memory, by whichever
@@ -62,7 +62,7 @@ mod parquet_files;
 
 pub(crate) use cache::{DeletedRowsKey, KeptDeletedRows};
 pub(crate) use parquet_files::{
-    DecodingRowGroups, PositionsRangeDecoderFactory, count_positions_file_columns,
+    DecodingRowGroups, PositionsCollectorFactory, count_positions_file_columns,
 };
 
 use crate::reading::fetching::{
