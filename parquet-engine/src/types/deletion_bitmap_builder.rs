@@ -437,6 +437,7 @@ fn write_container(container: &PlannedContainer, words: &[AtomicU64], values: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::read_bitmap_of;
     use dispatch::memory::{BUFFER_SIZE, init_test_free_pool, memory_ctx};
     use roaring::RoaringTreemap;
 
@@ -512,7 +513,7 @@ mod tests {
         init_test_free_pool(2);
         let mut allocator = SlabAllocator::new(true);
         let builder = DeletionBitmapBuilder::new(10, &mut allocator);
-        let bitmap = DeletionBitmap::from_treemap(&[2u64, 11].into_iter().collect());
+        let bitmap = read_bitmap_of(&[2u64, 11].into_iter().collect());
 
         let past_end = builder.add_positions(&[3, 10]).unwrap_err();
         let negative = builder.add_positions(&[-1]).unwrap_err();
@@ -570,9 +571,7 @@ mod tests {
         positions.optimize();
 
         builder.add_positions(&[1, 399_999]).unwrap();
-        builder
-            .add_bitmap(&DeletionBitmap::from_treemap(&positions))
-            .unwrap();
+        builder.add_bitmap(&read_bitmap_of(&positions)).unwrap();
 
         positions.extend([1, 399_999]);
         assert_eq!(

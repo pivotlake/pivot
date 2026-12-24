@@ -1,4 +1,4 @@
-//! The stages that gather the deleted positions planning left unread (see
+//! The stages that gather the deleted positions of a table's files (see
 //! [`UnreadDeletes`]) from what a scan's fetcher read of them.
 //!
 //! The fetcher claims a file with row groups that wait for a read of its
@@ -181,8 +181,8 @@ pub(crate) struct GatheredPositions {
     deleted: OnceLock<DeletionBitmapBuilder>,
     parts_left: AtomicUsize,
     /// What the positions are kept by in the cache of deleted rows once
-    /// they are all there; `None` for a file whose positions are not kept.
-    key: Option<DeletedRowsKey>,
+    /// they are all there.
+    key: DeletedRowsKey,
     /// The rows of the file's objects that are not read, as the cache of
     /// deleted rows kept them: the positions gathered start from these.
     /// `None` for a file whose every object is read.
@@ -206,7 +206,7 @@ impl GatheredPositions {
         file: FileAwaitingDeletes,
         read_ahead_charge: ReadAheadCharge,
         object_count: usize,
-        key: Option<DeletedRowsKey>,
+        key: DeletedRowsKey,
         kept_rows: Option<DeletionBitmap>,
     ) -> Self {
         Self {
@@ -223,8 +223,7 @@ impl GatheredPositions {
 
     /// The positions gathered so far, for a part to add its own to. The
     /// first part to ask has them carved out of ring memory by `allocator`,
-    /// starting from the positions planning read and the rows the cache of
-    /// deleted rows kept.
+    /// starting from the rows the cache of deleted rows kept.
     fn start_or_continue(
         &self,
         allocator: &mut Option<SlabAllocator>,
@@ -232,18 +231,14 @@ impl GatheredPositions {
         if let Some(deleted) = self.deleted.get() {
             return Ok(deleted);
         }
-        let (deletes, file_row_count) = {
+        let file_row_count = {
             let claimed = self.claimed.lock().unwrap();
             let claimed = claimed.as_ref().expect("a part of a file not yet released");
-            let file = &claimed.file;
-            (file.deletes().clone(), file.get_file_row_count())
+            claimed.file.get_file_row_count()
         };
         // The allocator takes its first buffer for the first file gathered.
         let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(true));
         let deleted = DeletionBitmapBuilder::new(file_row_count, allocator);
-        if let Some(read) = deletes.read_positions() {
-            deleted.add_bitmap(read)?;
-        }
         if let Some(kept_rows) = &self.kept_rows {
             deleted.add_bitmap(kept_rows)?;
         }
@@ -273,9 +268,9 @@ impl GatheredPositions {
         let deleted = file
             .deletes()
             .open_blob(blob, bytes, file.get_file_row_count())?;
-        let key = self.key.as_ref();
-        let key = key.expect("planning reads no position of a file whose positions a blob stores");
-        let deleted = key.keep_opened_rows(memory_ctx().deleted_rows_cache(), deleted);
+        let deleted = self
+            .key
+            .keep_opened_rows(memory_ctx().deleted_rows_cache(), deleted);
         files.release(file, &Arc::new(deleted));
         // The file counts against the budget until its row groups are queued.
         drop(read_ahead_charge);
@@ -307,10 +302,9 @@ impl GatheredPositions {
         // The file's row groups read the bitmap the cache keeps, or one on
         // the heap where it keeps none, and the ring memory the positions
         // were gathered in is given back with `self`.
-        let deleted = match &self.key {
-            Some(key) => key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding),
-            None => encoding.to_bitmap(),
-        };
+        let deleted = self
+            .key
+            .keep_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
         let claimed = self.claimed.lock().unwrap().take();
         let ClaimedFile {
             file,

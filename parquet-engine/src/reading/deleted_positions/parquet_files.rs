@@ -95,13 +95,12 @@ impl DecodingRowGroups {
 
 /// How many columns the Parquet files of deleted positions of `table` are
 /// read by, as many for each of them; `None` when no file of `table` has
-/// its positions in Parquet files still to be read.
+/// its positions in Parquet files.
 pub(crate) fn count_positions_file_columns(table: &ParquetTable) -> Option<usize> {
     let mut column_counts = table
         .row_groups()
         .iter()
-        .filter_map(|row_group| row_group.deletes.as_ref()?.unread())
-        .filter_map(|unread| match unread {
+        .filter_map(|row_group| match row_group.deletes.as_ref()?.unread() {
             UnreadDeletes::ParquetFiles(files) => Some(files),
             UnreadDeletes::Blob(_) => None,
         })

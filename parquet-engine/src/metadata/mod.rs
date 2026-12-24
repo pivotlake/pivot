@@ -56,21 +56,15 @@ pub struct FileRowGroups {
 }
 
 impl FileRowGroups {
-    /// Record `deletes`, the rows the file's row-level deletes removed, on
-    /// the row groups that may hold any, so a scan drops them. When every
-    /// deleted position is read, those are the row groups one may fall in,
-    /// each sharing the bitmap as decoded, so no position is visited; when
-    /// some are still to be read, those are all of them. A row group
-    /// something else holds too, a cache of footers or another plan, is left
-    /// as it is: the deletes go on a copy of it, which takes its place here.
+    /// Record `deletes`, where the rows the file's row-level deletes removed
+    /// are stored, on every row group of the file, so a scan reads them and
+    /// drops the rows. A row group something else holds too, a cache of
+    /// footers or another plan, is left as it is: the deletes go on a copy
+    /// of it, which takes its place here.
     pub fn mark_deletes(&mut self, deletes: FileDeletes) {
         let deletes = Arc::new(deletes);
         for row_group in &mut self.row_groups {
-            // A row group none of whose rows can be deleted is left without
-            // deletes, and is scanned as a row group of a file with none.
-            if deletes.may_delete_from(row_group.file_positions()) {
-                Arc::make_mut(row_group).deletes = Some(deletes.clone());
-            }
+            Arc::make_mut(row_group).deletes = Some(deletes.clone());
         }
     }
 }
@@ -210,82 +204,4 @@ where
     RecordBatchOperatorSpec::from_spec(
         fetch.chain(fan_in::<FileRowGroups>(worker_count, target), sinks),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::dummy_row_group;
-    use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
-    use crate::types::table::ParquetTable;
-
-    /// A file of row groups holding `rows` rows each.
-    fn file_of_row_groups(rows: &[i64]) -> FileRowGroups {
-        let dummy = dummy_row_group();
-        let file_row_count = rows.iter().sum::<i64>() as u64;
-        let mut file_row_offset = 0;
-        FileRowGroups {
-            file: FileRef {
-                path: ObjectPath::new("data.parquet"),
-                size: 0,
-            },
-            row_groups: rows
-                .iter()
-                .enumerate()
-                .map(|(index, rows)| {
-                    let row_group = Arc::new(RowGroupMetadata {
-                        num_rows: *rows,
-                        file_row_offset,
-                        file_row_count,
-                        file_row_group_idx: index,
-                        ..(*dummy).clone()
-                    });
-                    file_row_offset += *rows as u64;
-                    row_group
-                })
-                .collect(),
-        }
-    }
-
-    /// The deleted rows of each of `file`'s row groups, by position in the
-    /// row group; `None` for a row group handed none.
-    fn deleted_per_row_group(file: &FileRowGroups) -> Vec<Option<Vec<u32>>> {
-        let table = ParquetTable::new(file.row_groups.clone());
-        (0..file.row_groups.len())
-            .map(|index| {
-                let no_columns = Arc::new(dispatch::Projection::columns([]));
-                let row_group =
-                    QueryRowGroupMetadata::new(&table, index, RowSelection::All, no_columns);
-                row_group.may_hold_deleted_rows().then(|| {
-                    row_group
-                        .deleted_rows_in(0..row_group.num_rows() as u32)
-                        .collect()
-                })
-            })
-            .collect()
-    }
-
-    #[test]
-    fn each_row_group_sees_the_deleted_rows_among_its_own() {
-        let container = 1 << 16;
-        let mut file = file_of_row_groups(&[container, container, container]);
-
-        file.mark_deletes(FileDeletes::from_positions(
-            [1, 2 * container as u64 + 3].into_iter().collect(),
-        ));
-
-        assert_eq!(
-            deleted_per_row_group(&file),
-            vec![Some(vec![1]), None, Some(vec![3])]
-        );
-    }
-
-    #[test]
-    fn a_row_group_sharing_a_word_with_a_deleted_row_is_handed_no_deletes() {
-        let mut file = file_of_row_groups(&[70, 64]);
-
-        file.mark_deletes(FileDeletes::from_positions([65].into_iter().collect()));
-
-        assert_eq!(deleted_per_row_group(&file), vec![Some(vec![65]), None]);
-    }
 }

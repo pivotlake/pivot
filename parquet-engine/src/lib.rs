@@ -117,11 +117,13 @@ pub use values::{
 
 #[cfg(test)]
 pub(crate) mod test_utils {
-    use crate::types::deletes::FileDeletes;
+    use crate::types::deletes::{DeletedPositionsBlob, FileDeletes, UnreadDeletes};
+    use crate::types::deletion_bitmap::DeletionBitmap;
     use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
     use crate::types::table::ParquetTable;
     use arrow_schema::Schema;
-    use dispatch::io::{LocalFile, OpenFile};
+    use dispatch::io::{FileRange, LocalFile, OpenFile};
+    use object_storage::{DataFile, FileSlice};
     use roaring::RoaringTreemap;
     use std::sync::Arc;
 
@@ -147,17 +149,37 @@ pub(crate) mod test_utils {
         })
     }
 
-    /// The `deleted` rows, by position in the row group starting at the
-    /// file's `file_row_offset`, as the row group's deleted rows; `None` when
-    /// there are none.
-    pub fn deleted_rows(file_row_offset: u64, deleted: &[u32]) -> Option<Arc<FileDeletes>> {
-        (!deleted.is_empty()).then(|| {
-            let positions: RoaringTreemap = deleted
-                .iter()
-                .map(|row| file_row_offset + *row as u64)
-                .collect();
-            Arc::new(FileDeletes::from_positions(positions))
-        })
+    /// The bitmap of `positions`, read from the bytes they serialize to.
+    pub fn read_bitmap_of(positions: &RoaringTreemap) -> DeletionBitmap {
+        let mut bytes = Vec::new();
+        positions.serialize_into(&mut bytes).unwrap();
+        DeletionBitmap::from_heap_bytes(bytes)
+    }
+
+    /// `row_group` holding `deleted`, rows by their position in it, as the
+    /// rows deleted from its file: a row group as a scan hands it on once
+    /// it has the file's deleted rows.
+    pub fn hold_deleted_rows(
+        mut row_group: QueryRowGroupMetadata,
+        deleted: &[u32],
+    ) -> QueryRowGroupMetadata {
+        let file_row_offset = row_group.get_metadata().file_row_offset;
+        let positions = deleted.iter().map(|row| file_row_offset + *row as u64);
+        row_group.hold_deleted_rows(&Arc::new(read_bitmap_of(&positions.collect())));
+        row_group
+    }
+
+    /// The deletes of a file whose deleted positions are stored in a blob
+    /// that opens as no position.
+    pub fn build_unread_deletes() -> Arc<FileDeletes> {
+        let blob = DeletedPositionsBlob {
+            slice: FileSlice {
+                file: DataFile::local("deleted.bin".into(), 8),
+                range: FileRange::new(0, 8),
+            },
+            open: Arc::new(|_, _| Ok(read_bitmap_of(&RoaringTreemap::new()))),
+        };
+        Arc::new(FileDeletes::new(UnreadDeletes::Blob(blob), None))
     }
 
     pub fn dummy_metadata(selection: RowSelection) -> QueryRowGroupMetadata {

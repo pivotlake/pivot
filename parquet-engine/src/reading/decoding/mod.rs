@@ -238,7 +238,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::reading::range_cutter::RangeCutter;
     use crate::reading::record_batch_metadata::row_index;
-    use crate::test_utils::deleted_rows;
+    use crate::test_utils::hold_deleted_rows;
     use crate::thrift::general::Encoding;
     use crate::thrift::headers::PageHeader;
     use crate::types::filter_mask::FilterMask;
@@ -749,19 +749,18 @@ pub(crate) mod tests {
         assert_eq!(rows, vec![10, 20, 30, 40, 50]);
     }
 
-    /// `table` with the `deleted` rows of its one row group marked deleted.
-    fn with_deleted_rows(mut table: Arc<ParquetTable>, deleted: &[u32]) -> Arc<ParquetTable> {
-        let row_groups = Arc::get_mut(&mut table).unwrap().row_groups_mut();
-        let row_group = Arc::get_mut(&mut row_groups[0]).unwrap();
-        row_group.deletes = deleted_rows(row_group.file_row_offset, deleted);
-        table
+    /// The metadata for reading every column and row of the one row group
+    /// of `table`, holding its `deleted` rows as those deleted from its file.
+    fn read_all_but_deleted(table: &ParquetTable, deleted: &[u32]) -> QueryRowGroupMetadata {
+        let row_group = crate::test_utils::first_row_group_metadata(table, RowSelection::All);
+        hold_deleted_rows(row_group, deleted)
     }
 
     #[test]
     fn deleted_rows_are_dropped_from_every_batch() {
         init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let table = make_test_table(i32_schema(&["a"]), 5);
+        let metadata = read_all_but_deleted(&table, &[1, 3]);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
         let out = decode(vec![page], 2, Vec::new());
@@ -773,8 +772,8 @@ pub(crate) mod tests {
     #[test]
     fn a_batch_fills_up_with_the_rows_kept_past_the_deleted_ones() {
         init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let table = make_test_table(i32_schema(&["a"]), 5);
+        let metadata = read_all_but_deleted(&table, &[1, 3]);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
         let out = decode(vec![page], 3, Vec::new());
@@ -786,8 +785,8 @@ pub(crate) mod tests {
     #[test]
     fn the_rows_kept_keep_their_row_index() {
         init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[1, 3]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let table = make_test_table(i32_schema(&["a"]), 5);
+        let metadata = read_all_but_deleted(&table, &[1, 3]);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
@@ -808,8 +807,8 @@ pub(crate) mod tests {
     #[test]
     fn a_batch_deleted_whole_still_carries_its_row_index() {
         init_test_free_pool(4);
-        let table = with_deleted_rows(make_test_table(i32_schema(&["a"]), 5), &[0, 1]);
-        let metadata = crate::test_utils::first_row_group_metadata(&table, RowSelection::All);
+        let table = make_test_table(i32_schema(&["a"]), 5);
+        let metadata = read_all_but_deleted(&table, &[0, 1]);
         let page = make_data_page(metadata, 0, encode_i32s(&[10, 20, 30, 40, 50]), 5, 0, 0);
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);

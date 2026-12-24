@@ -35,7 +35,6 @@ use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::segmented_bytes::SegmentedBytes;
 use arrow_buffer::{BooleanBuffer, Buffer};
 use bytes::Bytes;
-use roaring::RoaringTreemap;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -437,16 +436,6 @@ impl std::fmt::Debug for DeletionBitmap {
 }
 
 impl DeletionBitmap {
-    /// The bitmap of `positions`, read as the bytes they serialize to, on
-    /// the heap.
-    pub fn from_treemap(positions: &RoaringTreemap) -> Self {
-        let mut bytes = Vec::with_capacity(positions.serialized_size());
-        positions
-            .serialize_into(&mut bytes)
-            .expect("writing to memory does not fail");
-        Self::from_heap_bytes(bytes)
-    }
-
     /// The bitmap `bytes` hold whole, as this engine wrote it.
     pub(crate) fn from_heap_bytes(bytes: Vec<u8>) -> Self {
         let len = bytes.len();
@@ -797,6 +786,8 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::read_bitmap_of;
+    use roaring::RoaringTreemap;
 
     fn serialize(positions: &RoaringTreemap) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -877,7 +868,7 @@ mod tests {
     fn a_bitmap_holds_a_container_of_each_kind() {
         let positions = build_positions_of_every_container_kind();
 
-        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let bitmap = read_bitmap_of(&positions);
 
         let kinds: Vec<ContainerKind> = bitmap.containers.iter().map(|c| c.kind).collect();
         assert!(kinds.contains(&ContainerKind::Array));
@@ -892,7 +883,7 @@ mod tests {
     #[test]
     fn ranges_that_start_and_end_inside_containers_are_answered_as_the_positions_say() {
         let positions = build_positions_of_every_container_kind();
-        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let bitmap = read_bitmap_of(&positions);
         let ranges = [
             0..1,
             1..3,
@@ -943,7 +934,7 @@ mod tests {
                 }
             }
             positions.optimize();
-            let bitmap = DeletionBitmap::from_treemap(&positions);
+            let bitmap = read_bitmap_of(&positions);
             let base = (round % 2) * (1 << 32);
 
             for _ in 0..40 {
@@ -971,7 +962,7 @@ mod tests {
             positions.insert_range(start..start + 40);
         }
         positions.optimize();
-        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let bitmap = read_bitmap_of(&positions);
         let ranges = [
             30_010..30_020,
             30_039..30_101,
@@ -991,7 +982,7 @@ mod tests {
     #[test]
     fn a_range_inside_a_bitmap_container_is_answered_from_the_words_it_reaches() {
         let positions: RoaringTreemap = (0..65_536u64).filter(|p| p % 3 == 0).collect();
-        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let bitmap = read_bitmap_of(&positions);
         // Within one word, one word, two words, three, and all but the
         // first or the last word.
         let ranges = [
@@ -1016,7 +1007,7 @@ mod tests {
         positions.extend([60_000, 200_000, 200_017]);
         positions.insert_range(300_000..300_500);
         positions.optimize();
-        let bitmap = DeletionBitmap::from_treemap(&positions);
+        let bitmap = read_bitmap_of(&positions);
         // In a bitmap container, an array container and a run container.
         let ranges = [20_000..60_001, 200_001..200_018, 299_000..300_001];
 
@@ -1042,7 +1033,7 @@ mod tests {
 
     #[test]
     fn positions_past_the_last_deleted_are_live() {
-        let bitmap = DeletionBitmap::from_treemap(&[5u64].into_iter().collect());
+        let bitmap = read_bitmap_of(&[5u64].into_iter().collect());
 
         let live = bitmap.live_rows_in(0..300).unwrap();
 
@@ -1055,7 +1046,7 @@ mod tests {
     #[test]
     fn the_highest_positions_there_are_are_read_as_any_other() {
         let highest = u64::MAX - 3;
-        let bitmap = DeletionBitmap::from_treemap(&[7u64, highest].into_iter().collect());
+        let bitmap = read_bitmap_of(&[7u64, highest].into_iter().collect());
 
         let listed = bitmap.list_deleted_in(0..u64::MAX);
         let live = bitmap.live_rows_in(highest - 2..highest + 2).unwrap();

@@ -31,9 +31,7 @@
 //!
 //! A blob holds every deleted position of its file as the bitmap a scan
 //! reads, so nothing is gathered from it: the first scan to read the blob
-//! copies its bitmap into the cache, where it is the file's one object. One
-//! file has its rows kept nowhere: one some of whose positions planning
-//! read, as nothing identifies what those were read from.
+//! copies its bitmap into the cache, where it is the file's one object.
 //!
 //! A scan asks twice whether the cache holds a file's deleted rows whole:
 //! when it fills its queues, a forecast that pins nothing (see
@@ -91,19 +89,15 @@ pub(crate) struct DeletedRowsKey {
 }
 
 impl DeletedRowsKey {
-    /// The key of the rows the positions `deletes` leaves unread delete from
-    /// `data_file`. `None` when planning read some of the file's positions,
-    /// which nothing here identifies.
-    pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Option<Self> {
-        if deletes.read_positions().is_some() {
-            return None;
-        }
-        let objects = deletes.unread().map(PositionsObject::list);
-        let objects = objects.iter().flatten().map(PositionsObject::identify);
-        Some(Self {
+    /// The key of the rows the positions `deletes` stores delete from
+    /// `data_file`.
+    pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Self {
+        let objects = PositionsObject::list(deletes.unread());
+        let objects = objects.iter().map(PositionsObject::identify);
+        Self {
             cache_key: CacheKey::new(data_file.clone(), 0, 0),
             objects: Arc::new(objects.collect()),
-        })
+        }
     }
 
     /// What the cache keeps of the file's rows that a scan of this key's
@@ -254,7 +248,7 @@ mod tests {
         let encoding = gathered.encode();
         let data_file = LocalFile::new(tempfile::tempfile().unwrap(), Path::new("data file"));
         let data_file = OpenFile::Local(data_file.unwrap());
-        let key = DeletedRowsKey::new(&data_file, &FileDeletes::new(None, None, None)).unwrap();
+        let key = DeletedRowsKey::new(&data_file, &crate::test_utils::build_unread_deletes());
 
         let kept = key.keep_deleted_rows(cache, &encoding);
         let KeptDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
