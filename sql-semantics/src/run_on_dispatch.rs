@@ -5,9 +5,9 @@
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
 use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError};
 use dispatch::{
-    Built, BuiltUnary, ChannelError, ChannelFactory, DataFlowDispatcher, OperatorBuildContext,
-    OperatorFactory, OperatorSpec, Receiver, Unary, UnaryFactory, UnaryResult, WorkStatus,
-    WorkerIdOutput, return_to_worker_mpsc, stealable_fifo,
+    Built, BuiltUnary, ChannelError, ChannelFactory, MpscReceiver, OperatorBuildContext,
+    OperatorFactory, OperatorSpec, Receiver, ReturnToWorkerMpscFactory, Unary, UnaryFactory,
+    UnaryResult, WorkStatus, WorkerAwareSender, WorkerIdOutput, return_to_worker_mpsc,
 };
 use std::marker::PhantomData;
 
@@ -189,63 +189,8 @@ where
     }
 }
 
-type Ends<T> = (SendingEnd<T>, ReceivingEnd<T>);
-
-/// One worker's channel between two steps, of any kind.
-pub(crate) struct ChannelBetweenSteps<T>(Box<dyn FnOnce() -> Ends<T> + Send>);
-
-pub(crate) struct SendingEnd<T>(Box<dyn dispatch::Sender<T>>);
-
-pub(crate) struct ReceivingEnd<T>(Box<dyn Receiver<T>>);
-
-impl<T: 'static> ChannelFactory<T> for ChannelBetweenSteps<T> {
-    type Sender = SendingEnd<T>;
-    type Receiver = ReceivingEnd<T>;
-
-    fn build(self) -> Ends<T> {
-        (self.0)()
-    }
-}
-
-impl<T> dispatch::Sender<T> for SendingEnd<T> {
-    fn send(&mut self, item: T) -> Result<(), ChannelError> {
-        self.0.send(item)
-    }
-}
-
-impl<T> Receiver<T> for ReceivingEnd<T> {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn try_recv(&self) -> Option<T> {
-        self.0.try_recv()
-    }
-
-    fn steal(&self) -> Option<T> {
-        self.0.steal()
-    }
-}
-
-pub(crate) fn create_stealable_fifo<T: Send + 'static>(
-    dispatcher: &DataFlowDispatcher,
-) -> Vec<ChannelBetweenSteps<T>> {
-    stealable_fifo::<T>(dispatcher.topology())
-        .into_iter()
-        .map(|channel| {
-            ChannelBetweenSteps(Box::new(move || {
-                let (sender, receiver) = channel.build();
-                (
-                    SendingEnd(Box::new(sender)),
-                    ReceivingEnd(Box::new(receiver)),
-                )
-            }))
-        })
-        .collect()
-}
-
 /// An item on its way to the worker it names, in the form dispatch asks for.
-struct Returning<T>(T);
+pub struct Returning<T>(T);
 
 impl<T: ReturnsToWorker + 'static> WorkerIdOutput for Returning<T> {
     fn worker_id(&self) -> usize {
@@ -253,17 +198,40 @@ impl<T: ReturnsToWorker + 'static> WorkerIdOutput for Returning<T> {
     }
 }
 
-struct SendReturning<S>(S);
+/// One worker's return-to-worker channel of dispatch, for items that say in our way
+/// which worker they go to.
+pub struct ReturningChannel<T>(ReturnToWorkerMpscFactory<Returning<T>>);
 
-impl<T, S: dispatch::Sender<Returning<T>>> dispatch::Sender<T> for SendReturning<S> {
+impl<T: ReturnsToWorker + Send + 'static> ReturningChannel<T> {
+    pub(crate) fn create_for_workers(worker_count: usize) -> Vec<Self> {
+        return_to_worker_mpsc(worker_count)
+            .into_iter()
+            .map(ReturningChannel)
+            .collect()
+    }
+}
+
+impl<T: ReturnsToWorker + Send + 'static> ChannelFactory<T> for ReturningChannel<T> {
+    type Sender = ReturningSender<T>;
+    type Receiver = ReturningReceiver<T>;
+
+    fn build(self) -> (Self::Sender, Self::Receiver) {
+        let (sender, receiver) = self.0.build();
+        (ReturningSender(sender), ReturningReceiver(receiver))
+    }
+}
+
+pub struct ReturningSender<T>(WorkerAwareSender<Returning<T>>);
+
+impl<T: ReturnsToWorker + 'static> dispatch::Sender<T> for ReturningSender<T> {
     fn send(&mut self, item: T) -> Result<(), ChannelError> {
         self.0.send(Returning(item))
     }
 }
 
-struct ReceiveReturning<R>(R);
+pub struct ReturningReceiver<T>(MpscReceiver<Returning<T>>);
 
-impl<T, R: Receiver<Returning<T>>> Receiver<T> for ReceiveReturning<R> {
+impl<T> Receiver<T> for ReturningReceiver<T> {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -275,21 +243,4 @@ impl<T, R: Receiver<Returning<T>>> Receiver<T> for ReceiveReturning<R> {
     fn steal(&self) -> Option<T> {
         self.0.steal().map(|Returning(item)| item)
     }
-}
-
-pub(crate) fn create_return_to_worker<T: ReturnsToWorker + Send + 'static>(
-    dispatcher: &DataFlowDispatcher,
-) -> Vec<ChannelBetweenSteps<T>> {
-    return_to_worker_mpsc::<Returning<T>>(dispatcher.worker_count())
-        .into_iter()
-        .map(|channel| {
-            ChannelBetweenSteps(Box::new(move || {
-                let (sender, receiver) = channel.build();
-                (
-                    SendingEnd(Box::new(SendReturning(sender))),
-                    ReceivingEnd(Box::new(ReceiveReturning(receiver))),
-                )
-            }))
-        })
-        .collect()
 }

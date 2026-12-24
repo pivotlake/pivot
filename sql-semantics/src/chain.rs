@@ -10,14 +10,14 @@
 //! does. If a step fails, so does the query, and nothing it sent counts.
 
 #[cfg(not(verus_only))]
-use crate::run_on_dispatch::{
-    ChannelBetweenSteps, CreateStep, RunStepFactory, create_return_to_worker, create_stealable_fifo,
-};
+use crate::run_on_dispatch::{CreateStep, ReturningChannel, RunStepFactory};
 use crate::step::{Step, StepDefinition};
 #[cfg(verus_only)]
 use crate::step::{Taken, items_sent, items_taken};
 #[cfg(not(verus_only))]
-use dispatch::{Built, OperatorFactory, OperatorSpec};
+use dispatch::{
+    Built, ChannelFactory, OperatorFactory, OperatorSpec, StealableChannelFactory, stealable_fifo,
+};
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -79,17 +79,41 @@ pub open spec fn arrives_at_its_worker<T: ReturnsToWorker>(
         }
 }
 
+/// Which channels of dispatch are between two steps. It is part of the type of the
+/// channels, so that receiving from them is a direct call.
+pub trait ChannelKind<T> {
+    #[cfg(not(verus_only))]
+    type Factory: ChannelFactory<T> + 'static;
+}
+
+/// A worker with nothing to do takes items that wait on another one.
+pub struct StealableFifo {}
+
+impl<T: Send + 'static> ChannelKind<T> for StealableFifo {
+    #[cfg(not(verus_only))]
+    type Factory = StealableChannelFactory<T>;
+}
+
+/// Each item goes to the worker it names.
+pub struct ReturnToWorker {}
+
+impl<T: ReturnsToWorker + Send + 'static> ChannelKind<T> for ReturnToWorker {
+    #[cfg(not(verus_only))]
+    type Factory = ReturningChannel<T>;
+}
+
 /// The channels between two steps, one per worker.
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
-pub struct Channels<T> {
+#[verifier::reject_recursive_types(Kind)]
+pub struct Channels<T, Kind: ChannelKind<T>> {
     #[cfg(verus_only)]
-    phantom: PhantomData<T>,
+    phantom: PhantomData<(T, Kind)>,
     #[cfg(not(verus_only))]
-    by_worker: Vec<ChannelBetweenSteps<T>>,
+    by_worker: Vec<Kind::Factory>,
 }
 
-impl<T> Channels<T> {
+impl<T, Kind: ChannelKind<T>> Channels<T, Kind> {
     pub uninterp spec fn worker_count(&self) -> nat;
 
     /// Whether the channels can be given `item`.
@@ -210,10 +234,9 @@ impl<O: Send + 'static> Chain<O> {
         trusted_body!(self.spec.dispatcher().worker_count())
     }
 
-    /// Channels to the next step. A worker with nothing to do takes items that wait on
-    /// another one.
+    /// Channels to the next step, as [`StealableFifo`] says.
     #[verifier::external_body]
-    pub fn stealable_fifo(&self) -> (channels: Channels<O>)
+    pub fn stealable_fifo(&self) -> (channels: Channels<O, StealableFifo>)
         ensures
             channels.worker_count() == self.worker_count(),
             forall|item: O| channels.can_carry(item),
@@ -224,12 +247,14 @@ impl<O: Send + 'static> Chain<O> {
                     is_finished,
                 ),
     {
-        trusted_body!(Channels { by_worker: create_stealable_fifo(self.spec.dispatcher()) })
+        trusted_body!(Channels {
+            by_worker: stealable_fifo(self.spec.dispatcher().topology()).into_iter().collect(),
+        })
     }
 
-    /// Channels to the next step. Each item goes to the worker it names.
+    /// Channels to the next step, as [`ReturnToWorker`] says.
     #[verifier::external_body]
-    pub fn return_to_worker(&self) -> (channels: Channels<O>) where O: ReturnsToWorker
+    pub fn return_to_worker(&self) -> (channels: Channels<O, ReturnToWorker>) where O: ReturnsToWorker
         ensures
             channels.worker_count() == self.worker_count(),
             forall|item: O|
@@ -241,7 +266,9 @@ impl<O: Send + 'static> Chain<O> {
                     is_finished,
                 ),
     {
-        trusted_body!(Channels { by_worker: create_return_to_worker(self.spec.dispatcher()) })
+        trusted_body!(Channels {
+            by_worker: ReturningChannel::create_for_workers(self.spec.dispatcher().worker_count()),
+        })
     }
 
     /// Adds a step. The one `factories[w]` creates runs on worker `w`, and takes
@@ -249,11 +276,12 @@ impl<O: Send + 'static> Chain<O> {
     #[verifier::external_body]
     pub fn chain<
         Next: Send + 'static,
+        Kind: ChannelKind<O>,
         D: StepDefinition<O, Next> + 'static,
         U: Step<O, Next, D> + 'static,
     >(
         self,
-        channels: Channels<O>,
+        channels: Channels<O, Kind>,
         factories: Vec<StepFactory<U>>,
         definitions: Ghost<Seq<D>>,
     ) -> (chain: Chain<Next>)
