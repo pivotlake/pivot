@@ -60,7 +60,7 @@
 mod cache;
 mod parquet_files;
 
-pub(crate) use cache::{DeletedRowsKey, KeptDeletedRows};
+pub(crate) use cache::{CachedDeletedRows, DeletedRowsKey};
 pub(crate) use parquet_files::{
     DecodingRowGroups, PositionsCollectorFactory, count_positions_file_columns,
 };

@@ -113,7 +113,7 @@
 
 use super::ReleaseOrder;
 use crate::reading::deleted_positions::{
-    DeletedRowsKey, FetchedPositions, GatheredPositions, KeptDeletedRows, OpenedPositionsObject,
+    CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, OpenedPositionsObject,
     PositionsObject,
 };
 use crate::reading::fetching::table_source::{
@@ -403,15 +403,15 @@ impl<R> RowGroupFetcher<R> {
     ) -> dispatch::UnaryResult<()> {
         let key = DeletedRowsKey::new(file.open_file(), file.deletes());
         let partial = match key.find_deleted_rows(memory_ctx().deleted_rows_cache()) {
-            KeptDeletedRows::Whole(deleted) => {
+            CachedDeletedRows::Whole(deleted) => {
                 let reads = self.deleted_positions.as_ref();
                 let reads =
                     reads.expect("a file is claimed by a scan with deleted positions to read");
                 reads.files.release(file, &Arc::new(deleted));
                 return Ok(());
             }
-            KeptDeletedRows::Partial(partial) => Some(partial),
-            KeptDeletedRows::Nothing => None,
+            CachedDeletedRows::Partial(partial) => Some(partial),
+            CachedDeletedRows::Unusable => None,
         };
         let mut objects = PositionsObject::list(file.deletes());
         if let Some(partial) = &partial {

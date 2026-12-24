@@ -14,7 +14,7 @@
 //! opened to ask for the rows.
 //!
 //! A scan compares the objects the bitmap kept for a file covers with those
-//! the table names for the file now (see [`KeptDeletedRows`]):
+//! the table names for the file now (see [`CachedDeletedRows`]):
 //!
 //! - The same objects: the bitmap is the file's deleted rows, and the scan
 //!   reads nothing.
@@ -55,13 +55,13 @@ use std::sync::Arc;
 /// table stores the file's positions in the objects of a [`DeletedRowsKey`].
 /// The rows are pinned in the cache for as long as a bitmap of them is
 /// held, which its last holder has to drop on a worker.
-pub(crate) enum KeptDeletedRows {
+pub(crate) enum CachedDeletedRows {
     /// The rows of exactly those objects: the file's deleted rows.
     Whole(DeletionBitmap),
     /// The rows of some of those objects and of no other.
     Partial(PartialDeletedRows),
     /// Nothing the scan can start from.
-    Nothing,
+    Unusable,
 }
 
 /// The rows some of the objects of a data file's positions delete.
@@ -102,19 +102,19 @@ impl DeletedRowsKey {
 
     /// What the cache keeps of the file's rows that a scan of this key's
     /// objects can use.
-    pub(crate) fn find_deleted_rows(&self, cache: &Cache<DeletedRows>) -> KeptDeletedRows {
+    pub(crate) fn find_deleted_rows(&self, cache: &Cache<DeletedRows>) -> CachedDeletedRows {
         let Some(kept) = cache.get(&self.cache_key) else {
-            return KeptDeletedRows::Nothing;
+            return CachedDeletedRows::Unusable;
         };
         let covered_objects = kept.meta.covered_objects;
         if !covered_objects.is_subset(&self.objects) {
-            return KeptDeletedRows::Nothing;
+            return CachedDeletedRows::Unusable;
         }
         let deleted = read_kept_rows(kept.bytes);
         if covered_objects.len() == self.objects.len() {
-            return KeptDeletedRows::Whole(deleted);
+            return CachedDeletedRows::Whole(deleted);
         }
-        KeptDeletedRows::Partial(PartialDeletedRows {
+        CachedDeletedRows::Partial(PartialDeletedRows {
             deleted,
             covered_objects,
         })
@@ -122,7 +122,7 @@ impl DeletedRowsKey {
 
     /// Whether the cache seems to keep the rows of exactly this key's
     /// objects: whether [`find_deleted_rows`](Self::find_deleted_rows) would
-    /// find them [whole](KeptDeletedRows::Whole). Nothing is pinned and the
+    /// find them [whole](CachedDeletedRows::Whole). Nothing is pinned and the
     /// cache is left as it was, so the rows may be gone by the time they are
     /// looked up.
     pub(crate) fn seems_kept_whole(&self, cache: &Cache<DeletedRows>) -> bool {
@@ -137,8 +137,8 @@ impl DeletedRowsKey {
     /// the rows of exactly this key's objects.
     pub(crate) fn find_whole(&self, cache: &Cache<DeletedRows>) -> Option<DeletionBitmap> {
         match self.find_deleted_rows(cache) {
-            KeptDeletedRows::Whole(deleted) => Some(deleted),
-            KeptDeletedRows::Partial(_) | KeptDeletedRows::Nothing => None,
+            CachedDeletedRows::Whole(deleted) => Some(deleted),
+            CachedDeletedRows::Partial(_) | CachedDeletedRows::Unusable => None,
         }
     }
 
@@ -251,7 +251,7 @@ mod tests {
         let key = DeletedRowsKey::new(&data_file, &crate::test_utils::build_unread_deletes());
 
         let kept = key.keep_deleted_rows(cache, &encoding);
-        let KeptDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
+        let CachedDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
             panic!("the rows are kept for the objects they were gathered from");
         };
 
