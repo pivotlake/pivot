@@ -14,8 +14,9 @@
 //!   expected to be in memory, one for those expected to need a read. The
 //!   row groups of a file whose deleted positions are still to be read wait
 //!   together in one of the two, and are enqueued one by one once the rows
-//!   the positions delete are at hand: taken from the caches by the worker
-//!   that claims the file, or read by a fetcher and all gathered (see
+//!   the positions delete are at hand: taken from the caches by the fetcher
+//!   of the worker that claims the file, or read by a fetcher and all
+//!   gathered (see
 //!   [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, plans its read against the
@@ -140,4 +141,4 @@ pub use table_source::{
     FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory, NextRead,
     RowGroupInjectorFactory, RowGroupReadsFactory, create_scan_source,
 };
-pub(crate) use table_source::{has_files_awaiting_deletes, plain_scan_order};
+pub(crate) use table_source::{RestOfClaimedFile, has_files_awaiting_deletes, plain_scan_order};

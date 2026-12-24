@@ -8,6 +8,7 @@
 //! the byte-level layout of an individual column chunk needed by the
 //! decompressor to locate pages on disk.
 
+use crate::reading::RestOfClaimedFile;
 use crate::thrift::general::CompressionCodec;
 use crate::types::deletes::FileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
@@ -426,6 +427,10 @@ pub struct QueryRowGroupMetadata {
     /// The rows deleted from the file, held for as long as the row group is
     /// read.
     deleted_rows: DeletedRows,
+    /// The rest of the file a table scan claimed this row group with, until
+    /// the fetcher the row group is handed to takes it. A row group is not
+    /// cloned while it carries one.
+    rest_of_file: Option<Arc<RestOfClaimedFile>>,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
     /// The stages of a scan tell its row groups apart by it.
@@ -467,6 +472,7 @@ impl QueryRowGroupMetadata {
             selection,
             projection,
             deleted_rows,
+            rest_of_file: None,
             row_group_index: index,
             request_number: 0,
             request: Arc::new(ReadRequest {
@@ -513,6 +519,20 @@ impl QueryRowGroupMetadata {
     /// be read before its rows are.
     pub fn awaits_deleted_rows(&self) -> bool {
         matches!(self.deleted_rows, DeletedRows::Unread)
+    }
+
+    /// This row group, the first of a file a table scan claimed whole,
+    /// carrying the rest of the file to the fetcher it is handed to.
+    pub(crate) fn with_rest_of_file(mut self, rest: RestOfClaimedFile) -> Self {
+        self.rest_of_file = Some(Arc::new(rest));
+        self
+    }
+
+    /// Take the rest of the file this row group was claimed with, when it
+    /// carries one.
+    pub(crate) fn take_rest_of_file(&mut self) -> Option<RestOfClaimedFile> {
+        let rest = Arc::into_inner(self.rest_of_file.take()?);
+        Some(rest.expect("a row group is not cloned while it carries the rest of its file"))
     }
 
     /// This row group, which awaits its file's deleted positions, as one

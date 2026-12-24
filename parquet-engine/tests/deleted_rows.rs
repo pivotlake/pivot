@@ -1650,7 +1650,7 @@ fn a_file_has_the_deleted_positions_read_once_that_the_caches_let_go_of_before_i
 
 /// A filter that prunes every row group. With `lets_go_of_cached_deletes`
 /// it first has the caches let go of every file's deleted rows, as
-/// [`drop_cached_deletes_at_every_claim`] does: a claim that asked the
+/// [`drop_cached_deletes_at_every_claim`] does: a scan that asked the
 /// caches for them after that would find none and have them read.
 fn prune_every_row_group(lets_go_of_cached_deletes: bool) -> RowGroupFilter {
     let let_go = drop_cached_deletes_at_every_claim();
@@ -1707,33 +1707,34 @@ fn the_deleted_rows_of_a_file_to_read_whose_row_groups_are_all_pruned_are_left_w
 }
 
 #[test]
-fn a_scan_a_limit_abandons_claims_no_more_of_its_row_groups() {
-    let dir = TempDir::new().unwrap();
-    let pool = Dispatch::spin_up(1, 32, None);
-    let dispatcher = pool.dispatcher();
-    let row_groups: Vec<Vec<i64>> = (0..256).map(|value| vec![value]).collect();
-    let data = write_data_file(&dir, "data.parquet", &row_groups);
-    let table = table_of(vec![(data, None)]);
-    scan_sorted_values(dispatcher, &table);
-    let claimed = Arc::new(AtomicUsize::new(0));
-    let counted = claimed.clone();
-    let count_claims: RowGroupFilter = Arc::new(move |_| {
-        counted.fetch_add(1, Ordering::Relaxed);
-        true
-    });
+fn a_scan_a_limit_abandons_reads_the_deleted_positions_of_no_file_it_has_left() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = Dispatch::spin_up(1, 32, None);
+        let dispatcher = pool.dispatcher();
+        let table = write_table_read_once(&dir, dispatcher, 8, write_deletes, &events);
+        let offered = AtomicUsize::new(0);
+        let let_go = drop_cached_deletes_at_every_claim();
+        // The first file's two row groups are offered as it is claimed, and
+        // its one live row in memory is all the limit takes.
+        let let_go_after_the_first_file: RowGroupFilter = Arc::new(move |row_group| {
+            offered.fetch_add(1, Ordering::Relaxed) < 2 || let_go(row_group)
+        });
 
-    let scan = table_input_with_filter(
-        dispatcher,
-        &table,
-        Projection::all(1),
-        false,
-        Some(count_claims),
-    );
-    let batches = scan.limit(1, 0).collect().unwrap();
+        let scan = table_input_with_filter(
+            dispatcher,
+            &table,
+            Projection::all(1),
+            false,
+            Some(let_go_after_the_first_file),
+        );
+        let batches = scan.limit(1, 0).collect().unwrap();
 
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert!(claimed.load(Ordering::Relaxed) < 256);
-    pool.exit();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert!(events.lock().unwrap().is_empty());
+        pool.exit();
+    }
 }
 
 #[test]

@@ -37,9 +37,9 @@
 //!
 //! A scan asks twice whether the cache holds a file's deleted rows whole:
 //! when it fills its queues, a forecast that pins nothing (see
-//! [`DeletedRowsKey::seems_kept_whole`]), and when a file they seemed to be
-//! held for is claimed, when the rows are taken where the cache holds them
-//! (see [`DeletedRowsKey::find_whole`]).
+//! [`DeletedRowsKey::seems_kept_whole`]), and when a fetcher is handed a
+//! file they seemed to be held for, when the rows are taken where the cache
+//! holds them (see [`DeletedRowsKey::find_whole`]).
 
 use crate::reading::deleted_positions::PositionsObject;
 use crate::types::deletes::FileDeletes;

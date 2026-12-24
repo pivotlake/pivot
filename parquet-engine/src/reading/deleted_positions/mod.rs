@@ -29,8 +29,8 @@
 //! read it there. A blob's bitmap is copied there as the blob holds it. A
 //! scan that finds, when it fills its queues, that the bitmap kept there
 //! covers a file's every object queues the file among the row groups it
-//! expects in memory, and whoever claims it takes the bitmap (see
-//! [`DeletedRowsKey::find_whole`]): the scan reads no object of the file,
+//! expects in memory, and the fetcher of whoever claims it takes the bitmap
+//! (see [`DeletedRowsKey::find_whole`]): the scan reads no object of the file,
 //! and none of these stages hears of it. So does a fetcher that claims a
 //! file whose bitmap was kept since: it queues the file's row groups at
 //! once. Where the bitmap covers only some of the file's objects, the

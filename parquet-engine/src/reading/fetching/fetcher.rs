@@ -14,7 +14,9 @@
 //!   on the worker's CPU turn, which reaches the fetcher only when nothing
 //!   further down the pipeline has work. One that is in memory is sent on
 //!   straight away. One that needs a read after all is not read there: it is
-//!   pushed to the queue of uncached row groups, below.
+//!   pushed to the queue of uncached row groups, below. One that still
+//!   awaits its file's deleted rows first has them taken from the cache of
+//!   deleted rows (see [Deleted positions](#deleted-positions)).
 //! - Those expected to need a read wait in a receiver the fetcher holds
 //!   itself.
 //! - The uncached row groups, shared by every worker's fetcher, are kept in
@@ -46,10 +48,11 @@
 //! from a file, for the row groups that wait for a read of them (see
 //! [`FilesAwaitingDeletes`]): every row group of a file whose deleted rows
 //! no cache seemed to hold when the scan's queues were filled, which the
-//! fetcher claims as it claims a read, and a row group whose claim found
-//! the caches holding its file's deleted rows no longer. It is then the
-//! only one to read, for those row groups, the objects the file's positions
-//! are stored in. It decodes none of them: each read that has come back is
+//! fetcher claims as it claims a read, and every row group of a file the
+//! cache of deleted rows seemed to keep the rows of and keeps no longer
+//! when a fetcher is handed the file's first row group. It is then the only
+//! one to read, for those row groups, the objects the file's positions are
+//! stored in. It decodes none of them: each read that has come back is
 //! handed on to the stages that gather the positions (see
 //! [`crate::reading::deleted_positions`]), which queue the row groups once
 //! they hold every position. Those row groups then reach a fetcher like any
@@ -68,8 +71,8 @@
 //!
 //! The order of the next read asked for is then:
 //!
-//! 1. the positions of the file of a row group that was claimed as one
-//!    expected to be in memory and found its file's deleted rows cached no
+//! 1. the positions of a file that was claimed with a row group expected
+//!    to be in memory and whose deleted rows a fetcher found cached no
 //!    longer, which that row group may need nothing else to be worked on;
 //! 2. an uncached row group;
 //! 3. whatever the scan's order has next among the row groups expected to
@@ -87,7 +90,8 @@
 //! the fourth in one turn:
 //!
 //! 1. Take an in-memory row group of its node and send it on: one of a file
-//!    with nothing to read, or one queued since with its file's positions.
+//!    with nothing to read, one queued since with its file's positions, or
+//!    one of a file whose deleted rows it takes from the cache.
 //! 2. Hand on a read of deleted positions that has come back, the oldest
 //!    first, one a turn: its own or one another worker of its node asked
 //!    for, as that worker may be busy with a row group while this one has
@@ -510,15 +514,31 @@ impl<R: Receiver<NextRead>> Unary<QueryRowGroupMetadata, RowGroupBuffer> for Row
     /// buffer straight away and counts against no budget. One that needs a
     /// read is pushed to the uncached row groups, to be asked for once no
     /// in-memory row group is left.
+    ///
+    /// A row group that still awaits its file's deleted rows was claimed
+    /// with its file, whose rows the cache of deleted rows seemed to keep:
+    /// they are taken from the cache here, for the file's every row group
+    /// (see [`FilesAwaitingDeletes::take_kept_deleted_rows`]). When the
+    /// cache keeps them no longer the file is left for a fetcher to read its
+    /// positions, and nothing is sent on.
     fn consume(
         &mut self,
-        row_group: QueryRowGroupMetadata,
+        mut row_group: QueryRowGroupMetadata,
         sender: &mut dyn Sender<RowGroupBuffer>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let (misses, _) = self.cache_misses.as_mut().ok_or_else(|| {
             crate::op_err(std::io::Error::other("direct read received a cache probe"))
         })?;
+        if row_group.awaits_deleted_rows() {
+            let reads = self.deleted_positions.as_ref();
+            let reads = reads.expect("a file is claimed by a scan with deleted positions to read");
+            let node = reads.numa_node_idx;
+            match reads.files.take_kept_deleted_rows(row_group, node) {
+                Some(holding_deleted_rows) => row_group = holding_deleted_rows,
+                None => return Ok(()),
+            }
+        }
         let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
