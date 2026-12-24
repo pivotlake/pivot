@@ -360,7 +360,7 @@ impl BoundTable for ParquetTableBinding {
         // that cannot be selected means "scan", which reports what is wrong.
         self.table.count_rows().or_else(|| {
             let row_groups = self.load_pruned_parquet().ok()?;
-            let count_live_rows = move || row_groups.count_live_rows_from_caches();
+            let count_live_rows = move || row_groups.count_live_rows_without_reading();
             self.dispatcher.run_on_worker(count_live_rows).ok()?
         })
     }

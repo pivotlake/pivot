@@ -132,7 +132,7 @@ impl ParquetTable {
     ///
     /// `None` when the cache does not keep the deleted rows of such a file
     /// whole: only a scan, which reads them, counts the rows they leave.
-    pub fn count_live_rows_from_caches(&self) -> Option<i64> {
+    pub fn count_live_rows_without_reading(&self) -> Option<i64> {
         let are_of_one_file_with_deletes =
             |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
                 let deletes = row_group.deletes.as_ref();
@@ -143,15 +143,15 @@ impl ParquetTable {
             };
         self.row_groups
             .chunk_by(are_of_one_file_with_deletes)
-            .map(count_live_rows_with_caches)
+            .map(count_live_rows_of_file_without_reading)
             .sum()
     }
 }
 
 /// The live rows of `row_groups`: one row group of a file with no deleted
 /// position, or the row groups a table holds of one file with some (see
-/// [`ParquetTable::count_live_rows_from_caches`]).
-fn count_live_rows_with_caches(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i64> {
+/// [`ParquetTable::count_live_rows_without_reading`]).
+fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i64> {
     let first = &row_groups[0];
     let Some(deletes) = &first.deletes else {
         return Some(first.num_rows);

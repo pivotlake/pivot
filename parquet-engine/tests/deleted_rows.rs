@@ -954,13 +954,13 @@ fn a_position_parquet_files_name_more_than_once_is_deleted_once() {
 
 /// How many rows the caches of `dispatcher`'s pool count `table` to hold
 /// live, with nothing read.
-fn count_live_rows_from_caches(
+fn count_live_rows_without_reading(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
 ) -> Option<i64> {
     let table = table.clone();
     dispatcher
-        .run_on_worker(move || table.count_live_rows_from_caches())
+        .run_on_worker(move || table.count_live_rows_without_reading())
         .unwrap()
 }
 
@@ -981,7 +981,7 @@ fn a_table_is_counted_from_the_deleted_rows_a_scan_kept_with_a_repeated_position
     let table = write_table_with_a_position_named_more_than_once(&dir);
     let scanned = scan_sorted_values(pool.dispatcher(), &table);
 
-    let counted = count_live_rows_from_caches(pool.dispatcher(), &table);
+    let counted = count_live_rows_without_reading(pool.dispatcher(), &table);
 
     assert_eq!(scanned, vec![1, 2, 5]);
     assert_eq!(counted, Some(3));
@@ -995,7 +995,7 @@ fn a_table_with_positions_stored_both_ways_is_counted_from_the_deleted_rows_a_sc
     let table = write_files_with_positions_stored_both_ways(&dir);
     let scanned = scan_sorted_values(pool.dispatcher(), &table);
 
-    let counted = count_live_rows_from_caches(pool.dispatcher(), &table);
+    let counted = count_live_rows_without_reading(pool.dispatcher(), &table);
 
     assert_eq!(counted, Some(scanned.len() as i64));
     assert_eq!(scanned.len(), 16);
@@ -1008,7 +1008,7 @@ fn a_table_whose_deleted_positions_no_scan_read_is_not_counted_from_the_caches()
     let dir = TempDir::new().unwrap();
     let table = write_table_with_a_position_named_more_than_once(&dir);
 
-    let counted = count_live_rows_from_caches(pool.dispatcher(), &table);
+    let counted = count_live_rows_without_reading(pool.dispatcher(), &table);
 
     assert_eq!(counted, None);
     pool.exit();
@@ -1022,7 +1022,7 @@ fn a_table_is_not_counted_from_caches_that_let_go_of_its_deleted_rows() {
     scan_sorted_values(pool.dispatcher(), &table);
     drop_kept_deleted_rows(pool.dispatcher());
 
-    let counted = count_live_rows_from_caches(pool.dispatcher(), &table);
+    let counted = count_live_rows_without_reading(pool.dispatcher(), &table);
 
     assert_eq!(counted, None);
     pool.exit();
@@ -1036,7 +1036,7 @@ fn some_row_groups_of_a_file_are_counted_from_the_deleted_rows_the_caches_hold_o
     scan_sorted_values(pool.dispatcher(), &table);
     let last_row_group = Arc::new(ParquetTable::new(table.row_groups()[1..].to_vec()));
 
-    let counted = count_live_rows_from_caches(pool.dispatcher(), &last_row_group);
+    let counted = count_live_rows_without_reading(pool.dispatcher(), &last_row_group);
 
     assert_eq!(counted, Some(1));
     pool.exit();
@@ -1050,7 +1050,7 @@ fn a_file_whose_deleted_rows_metadata_counts_is_counted_with_no_cache_holding_th
     let counted_deletes = counted_deletes_in_a_blob(missing, 4);
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
-    let counted = count_live_rows_from_caches(test_dispatcher(), &table);
+    let counted = count_live_rows_without_reading(test_dispatcher(), &table);
 
     assert_eq!(counted, Some(1));
 }
