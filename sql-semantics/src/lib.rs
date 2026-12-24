@@ -8,10 +8,12 @@
 //!   check them by reading. Verus cannot tell whether they match SQL.
 //! - `batch` and `verified_operator` are the interface between pivot and an
 //!   operator, with what pivot promises about its own code.
+//! - `step` is the interface of a step that can be wrapped, and what a wrapper
+//!   has to prove.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
 //! definitions are right, `row_bags` has facts that operator proofs share, and
-//! `examples` has operators written against the interface.
+//! `examples` has operators and wrappers written against the interfaces.
 //!
 //! Check everything with:
 //!
@@ -25,6 +27,8 @@ pub mod batch;
 pub mod expression;
 #[verus::trusted]
 pub mod operator;
+#[verus::trusted]
+pub mod step;
 #[verus::trusted]
 pub mod value;
 #[verus::trusted]
