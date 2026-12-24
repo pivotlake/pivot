@@ -2139,12 +2139,21 @@ mod tests {
 
     /// Read one whole upload request off `stream` and return its body.
     fn read_upload_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        read_upload_body_unless_abandoned(stream)
+            .expect("the connection closed before the whole upload arrived")
+    }
+
+    /// The body of the upload arriving on `stream`, or `None` when the client
+    /// closed the connection before the whole upload arrived.
+    fn read_upload_body_unless_abandoned(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
         let mut wire = Vec::new();
         let mut chunk = [0u8; 4096];
         let (head_len, content_len) = loop {
-            let n = stream.read(&mut chunk).unwrap();
-            assert!(n > 0);
-            wire.extend_from_slice(&chunk[..n]);
+            let received = stream
+                .read(&mut chunk)
+                .ok()
+                .filter(|received| *received > 0)?;
+            wire.extend_from_slice(&chunk[..received]);
             if let Some(end) = wire.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head_len = end + 4;
                 let head = String::from_utf8_lossy(&wire[..head_len]);
@@ -2159,11 +2168,13 @@ mod tests {
             }
         };
         while wire.len() < head_len + content_len {
-            let n = stream.read(&mut chunk).unwrap();
-            assert!(n > 0);
-            wire.extend_from_slice(&chunk[..n]);
+            let received = stream
+                .read(&mut chunk)
+                .ok()
+                .filter(|received| *received > 0)?;
+            wire.extend_from_slice(&chunk[..received]);
         }
-        wire[head_len..head_len + content_len].to_vec()
+        Some(wire[head_len..head_len + content_len].to_vec())
     }
 
     /// An upload payload held as ring memory, in two runs, so the upload path
@@ -2423,17 +2434,47 @@ mod tests {
     fn a_put_restarts_from_the_first_byte_after_two_stalled_sends() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let upload_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_upload_finished = upload_finished.clone();
         let server = thread::spawn(move || {
             // Keep both connections open without draining either socket.
             let _stalled = [listener.accept().unwrap(), listener.accept().unwrap()];
-            answer_put(&listener)
+            // On a busy host an answer can take longer than the client waits
+            // for it, and the client then sends the upload again. Each attempt
+            // is answered on its own thread, so a slow one never holds up the
+            // next, until the upload has finished.
+            thread::scope(|scope| {
+                let mut attempts = Vec::new();
+                for connection in listener.incoming() {
+                    let mut connection = connection.unwrap();
+                    if server_upload_finished.load(Ordering::Acquire) {
+                        break;
+                    }
+                    attempts.push(scope.spawn(move || {
+                        let body = read_upload_body_unless_abandoned(&mut connection)?;
+                        // The client may have given up on this connection.
+                        let _ = connection.write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: final\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        Some(body)
+                    }));
+                }
+                attempts
+                    .into_iter()
+                    .filter_map(|attempt| attempt.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
         });
         let data = upload_larger_than_the_socket_buffers();
 
         put_and_wait(&mut short_deadline_requester(), addr, data.clone());
 
+        upload_finished.store(true, Ordering::Release);
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        let whole_bodies = server.join().unwrap();
         let sent: Vec<u8> = data.runs().flatten().copied().collect();
-        assert_eq!(server.join().unwrap(), sent);
+        assert!(!whole_bodies.is_empty());
+        assert!(whole_bodies.iter().all(|body| *body == sent));
     }
 
     #[cfg(target_os = "linux")]
@@ -2483,7 +2524,17 @@ mod tests {
 
     /// Read one range request and write back its `206` response body.
     fn serve_one_range<S: Read + Write>(tls: &mut S) {
-        let head = read_head(tls);
+        try_serve_one_range(tls).unwrap();
+    }
+
+    /// Read one range request and write back its `206` response body. Fails
+    /// when the client closes the connection before it has sent the whole
+    /// request or taken the whole response.
+    fn try_serve_one_range<S: Read + Write>(tls: &mut S) -> std::io::Result<()> {
+        let head = try_read_head(tls)?;
+        if !head.ends_with(b"\r\n\r\n") {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         let (start, end) = parse_range(&head);
         let len = end - start + 1;
         let body: Vec<u8> = (0..len).map(|i| pattern(start + i)).collect();
@@ -2493,9 +2544,9 @@ mod tests {
              Content-Range: bytes {start}-{end}/1000000\r\n\
              Connection: keep-alive\r\n\r\n"
         );
-        tls.write_all(resp.as_bytes()).unwrap();
-        tls.write_all(&body).unwrap();
-        tls.flush().unwrap();
+        tls.write_all(resp.as_bytes())?;
+        tls.write_all(&body)?;
+        tls.flush()
     }
 
     /// Spawn a loopback HTTPS server that serves `num_requests` range GETs on a
@@ -2541,8 +2592,8 @@ mod tests {
     }
 
     /// Spawn a server whose first connection is accepted and then never
-    /// answered, as when the peer's reply is lost on the way, and whose second
-    /// connection serves one range GET.
+    /// answered, as when the peer's reply is lost on the way, and whose later
+    /// connections each serve one range GET.
     #[cfg(target_os = "linux")]
     fn spawn_silent_then_serving_server() -> u16 {
         let server_config = server_tls_config();
@@ -2551,10 +2602,18 @@ mod tests {
 
         thread::spawn(move || {
             let (_silent, _) = listener.accept().unwrap();
-            let (tcp, _) = listener.accept().unwrap();
-            let conn = rustls::ServerConnection::new(server_config).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            serve_one_range(&mut tls);
+            // On a busy host a connection can be slower than the client's
+            // deadline, and the client then reads over a new one. Each is
+            // served on its own thread, so a slow one never holds up the next.
+            for tcp in listener.incoming() {
+                let server_config = server_config.clone();
+                thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(server_config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp.unwrap());
+                    // The client may have given up on this connection.
+                    let _ = try_serve_one_range(&mut tls);
+                });
+            }
         });
 
         port
@@ -2622,10 +2681,17 @@ mod tests {
 
     /// Read a request head (up to and including the blank-line terminator).
     fn read_head<R: Read>(r: &mut R) -> Vec<u8> {
+        try_read_head(r).unwrap()
+    }
+
+    /// Read a request head (up to and including the blank-line terminator),
+    /// or as much of it as arrived before the peer closed the connection.
+    /// Fails when the connection breaks instead.
+    fn try_read_head<R: Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            let n = r.read(&mut byte).unwrap();
+            let n = r.read(&mut byte)?;
             if n == 0 {
                 break;
             }
@@ -2634,7 +2700,7 @@ mod tests {
                 break;
             }
         }
-        buf
+        Ok(buf)
     }
 
     /// Parse the inclusive `[start, end]` from a `Range: bytes=START-END` header.
@@ -2871,9 +2937,12 @@ mod tests {
         }
 
         // Keep the first attempt open until the client abandons it. A fixed
-        // sleep can accidentally fit inside a deadline learned on a busy host.
+        // sleep can accidentally fit inside a deadline learned on a busy host,
+        // so the wait only ends once it is longer than any deadline the
+        // client can learn.
         fn stall_until_retry(socket: &mut TcpStream) -> std::io::Result<()> {
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            const LONGER_THAN_ANY_GET_DEADLINE: Duration = Duration::from_secs(60);
+            socket.set_read_timeout(Some(LONGER_THAN_ANY_GET_DEADLINE))?;
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
             Ok(())
         }
