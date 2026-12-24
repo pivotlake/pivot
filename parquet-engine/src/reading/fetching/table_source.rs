@@ -3124,7 +3124,7 @@ mod tests {
             compare_type: CompareType::Less,
             slot: slot.clone(),
         };
-        let below_the_boundary = table.build_row_group_filter(vec![below_the_boundary], 1);
+        let below_the_boundary = table.build_row_group_filter(vec![below_the_boundary]);
         let below_the_boundary = below_the_boundary.unwrap();
         let tighten_at_the_second: RowGroupFilter = Arc::new(move |row_group| {
             if row_group.file_row_group_idx == 1 {
