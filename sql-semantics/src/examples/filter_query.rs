@@ -1,19 +1,32 @@
 //! The whole query around [`FilterColumnsFirst`]: `SELECT * FROM table WHERE
 //! column = constant`.
 
-use super::filter_columns_first::{
-    FilterColumnsFirst, FilterRequested, ReadFor, is_first_request, owed, requested_rows,
-};
+use super::filter_columns_first::{FilterColumnsFirst, FilterRequested, ReadFor};
+#[cfg(verus_only)]
+use super::filter_columns_first::{is_first_request, owed, requested_rows};
 use super::integer_equals::IntegerEquals;
-use crate::batch::{Batch, has_columns};
+use crate::batch::Batch;
+#[cfg(verus_only)]
+use crate::batch::has_columns;
+#[cfg(verus_only)]
 use crate::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
-use crate::step::{Sender, WithInfo, all_rows};
-use crate::table_reads::{ReadRequest, ReadRows, RowSelection, Table, TableReads};
+#[cfg(verus_only)]
+use crate::step::all_rows;
+use crate::step::{Sender, WithInfo};
+use crate::table_reads::{ReadRequest, RowSelection, Table};
+#[cfg(verus_only)]
+use crate::table_reads::{ReadRows, TableReads};
+#[cfg(verus_only)]
 use crate::value::{Row, Rows};
-use crate::verified_operator::{OperatorDefinition, VerifiedOperator};
+#[cfg(verus_only)]
+use crate::verified_operator::OperatorDefinition;
+use crate::verified_operator::VerifiedOperator;
+use crate::verified_query::VerifiedQuery;
+#[cfg(verus_only)]
 use crate::verified_query::{
-    QueryDefinition, VerifiedQuery, accepts_table, requests_of_worker, rows_of_workers, table_rows,
+    QueryDefinition, accepts_table, requests_of_worker, rows_of_workers, table_rows,
 };
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -220,8 +233,7 @@ impl<B: Batch> VerifiedQuery<IntegerEquals, ReadFor, B> for FilterQuery {
             let ghost sent = injector.sent();
             let ghost reads = none.after_all_requested(sent);
             if table.count_rows(row_group) > 0 {
-                let mut columns: Vec<usize> = Vec::new();
-                columns.push(self.query.column);
+                let columns = vec![self.query.column];
                 let request = WithInfo {
                     info: ReadFor::FilteredColumn { row_group },
                     item: ReadRequest { row_group, columns, selection: RowSelection::All },

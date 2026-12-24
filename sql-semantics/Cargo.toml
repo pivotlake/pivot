@@ -1,0 +1,15 @@
+[package]
+name = "sql-semantics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Verus' standard library. It has to be the version that belongs to the Verus
+# release the proofs are checked with.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+# Set by Verus while it checks the proofs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

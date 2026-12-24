@@ -8,7 +8,9 @@
 //! Pivot runs one instance of an operator per worker. It calls one method of an
 //! instance at a time, so an operator is ordinary single-threaded code.
 
-use crate::step::{Sender, sent_between};
+use crate::step::Sender;
+#[cfg(verus_only)]
+use crate::step::sent_between;
 use vstd::prelude::*;
 
 verus! {

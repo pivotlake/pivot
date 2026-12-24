@@ -4,7 +4,7 @@
 pub mod carry_info;
 pub mod filter_columns_first;
 pub mod filter_query;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod integer_equals;
 pub mod passing_rows;
 pub mod split_rows;

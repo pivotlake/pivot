@@ -8,22 +8,39 @@
 //! 3. When those arrive, it puts the two side by side and sends them on.
 
 use super::integer_equals::IntegerEquals;
-use super::passing_rows::{find_passing_positions, passes_when_equal};
-use crate::batch::{Batch, has_columns, pick_columns};
+use super::passing_rows::find_passing_positions;
+#[cfg(verus_only)]
+use super::passing_rows::passes_when_equal;
+use crate::batch::Batch;
+#[cfg(verus_only)]
+use crate::batch::{has_columns, pick_columns};
+#[cfg(verus_only)]
 use crate::operator::passes_all;
+#[cfg(verus_only)]
 use crate::row_bags::{
     add_all, are_passing_positions, filter_keeps_all, is_ascending, missing_all_rows,
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
 };
-use crate::step::{Sender, WithInfo, all_rows, sent_between};
-use crate::table_reads::{PendingRead, ReadRequest, ReadRows, RowSelection, TableReads};
-use crate::value::{Row, Rows, Value};
-use crate::verified_operator::{Arrivals, OperatorDefinition, VerifiedOperator};
+use crate::step::{Sender, WithInfo};
+#[cfg(verus_only)]
+use crate::step::{all_rows, sent_between};
+#[cfg(verus_only)]
+use crate::table_reads::PendingRead;
+use crate::table_reads::{ReadRequest, ReadRows, RowSelection, TableReads};
+use crate::value::Row;
+#[cfg(verus_only)]
+use crate::value::{Rows, Value};
+#[cfg(verus_only)]
+use crate::verified_operator::Arrivals;
+use crate::verified_operator::{OperatorDefinition, VerifiedOperator};
+#[cfg(verus_only)]
 use crate::verified_query::{QueryDefinition, accepts_table};
 use std::collections::HashMap;
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
+#[cfg(verus_only)]
 use vstd::std_specs::hash::hash_map_wf;
 
 verus! {
@@ -205,7 +222,7 @@ impl<B: Batch> GatheredValues<B> {
                 assert(rows[(position - first_row) as u32 as int] == table_rows[position as int]);
             }
         }
-        if found.len() == 0 {
+        if found.is_empty() {
             return ;
         }
         let values = batch.select_rows(&found);
@@ -758,7 +775,7 @@ fn list_positions(first: u32, count: u32) -> (positions: Vec<u32>)
     positions
 }
 
-fn add_to_positions(positions: &Vec<u32>, offset: u32) -> (moved: Vec<u32>)
+fn add_to_positions(positions: &[u32], offset: u32) -> (moved: Vec<u32>)
     requires
         forall|i: int| 0 <= i < positions.len() ==> #[trigger] positions[i] + offset <= u32::MAX,
     ensures
@@ -1025,7 +1042,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             sent_nothing_or_one(sender.sent(), arbitrary());
             one_request(now, arbitrary());
         }
-        if gathered.pieces.len() == 0 {
+        if gathered.pieces.is_empty() {
             proof {
                 let nothing = Seq::<u32>::empty();
                 assert forall|position: u32|

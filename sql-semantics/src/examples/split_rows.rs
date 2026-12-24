@@ -1,8 +1,12 @@
 //! A step that works on one batch over several turns, as the page decoder does.
 
 use crate::batch::Batch;
+#[cfg(verus_only)]
 use crate::row_bags::rows_at;
-use crate::step::{Sender, SendsRows, Step, StepDefinition, Taken, all_rows, sent_between};
+use crate::step::{Sender, SendsRows, Step, Taken};
+#[cfg(verus_only)]
+use crate::step::{StepDefinition, all_rows, sent_between};
+#[cfg(verus_only)]
 use crate::value::Row;
 use vstd::prelude::*;
 

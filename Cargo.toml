@@ -13,6 +13,7 @@ members = [
     "parquet-engine",
     "planner",
     "object-storage",
+    "sql-semantics",
 ]
 # arrow-rs (vendored submodule), perfy and the web page's backend are
 # workspaces of their own; they resolve and lock independently.

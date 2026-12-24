@@ -2,10 +2,16 @@
 
 use super::integer_equals::IntegerEquals;
 use crate::batch::Batch;
+#[cfg(verus_only)]
 use crate::expression::{Expression, evaluate};
+#[cfg(verus_only)]
 use crate::operator::passes_all;
+#[cfg(verus_only)]
 use crate::row_bags::{add_passing_position, are_passing_positions};
-use crate::value::{Row, Value};
+use crate::value::Row;
+#[cfg(verus_only)]
+use crate::value::Value;
+#[cfg(verus_only)]
 use crate::verified_query::QueryDefinition;
 use vstd::prelude::*;
 

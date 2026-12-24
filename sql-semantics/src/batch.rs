@@ -1,5 +1,6 @@
 //! A batch of rows, as an operator sees it.
 
+#[cfg(verus_only)]
 use crate::value::{Row, Value};
 use vstd::prelude::*;
 
@@ -31,7 +32,7 @@ pub trait Batch: Sized {
     ;
 
     /// The rows at `positions`, in that order.
-    fn select_rows(&self, positions: &Vec<u32>) -> (selected: Self)
+    fn select_rows(&self, positions: &[u32]) -> (selected: Self)
         requires
             forall|i: int| 0 <= i < positions.len() ==> positions[i] < self.rows().len(),
         ensures
@@ -42,7 +43,7 @@ pub trait Batch: Sized {
     ;
 
     /// The columns at `columns`, in that order.
-    fn select_columns(&self, columns: &Vec<usize>) -> (selected: Self)
+    fn select_columns(&self, columns: &[usize]) -> (selected: Self)
         requires
             forall|row: int|
                 0 <= row < self.rows().len() ==> has_columns(#[trigger] self.rows()[row], columns@),

@@ -23,26 +23,47 @@
 //! Check everything with:
 //!
 //! ```sh
-//! verus --crate-type=lib --no-cheating sql-semantics/src/lib.rs
+//! verus --crate-type=lib --edition=2024 --no-cheating sql-semantics/src/lib.rs
 //! ```
+//!
+//! A plain Rust build leaves out all definitions and proofs, and the modules and
+//! imports only they use are marked `#[cfg(verus_only)]`.
 
-#[verus::trusted]
+// Without the proofs, the parameters, variables and fields only they use are left
+// over, and Verus writes `Pair { left }` out as `Pair { left: left }`.
+// It cannot read `if let .. && ..` yet, so those are nested.
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        dead_code,
+        non_shorthand_field_patterns,
+        clippy::collapsible_if,
+        clippy::too_many_arguments
+    )
+)]
+
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod batch;
+#[cfg(verus_only)]
 #[verus::trusted]
 pub mod expression;
+#[cfg(verus_only)]
 #[verus::trusted]
 pub mod operator;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod step;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod table_reads;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod value;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod verified_operator;
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod verified_query;
 
 pub mod examples;
+#[cfg(verus_only)]
 mod properties;
+#[cfg(verus_only)]
 pub mod row_bags;

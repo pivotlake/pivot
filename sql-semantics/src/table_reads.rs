@@ -4,7 +4,9 @@
 //! read. It comes back exactly once, in one or more batches and in any order, with
 //! what the table holds. Each batch carries the info the request was sent with.
 
-use crate::batch::{Batch, has_columns, pick_columns};
+use crate::batch::Batch;
+#[cfg(verus_only)]
+use crate::batch::{has_columns, pick_columns};
 use crate::step::WithInfo;
 use crate::value::Row;
 use crate::verified_operator::Arrivals;

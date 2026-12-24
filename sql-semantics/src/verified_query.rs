@@ -6,10 +6,14 @@
 //! instances send.
 
 use crate::batch::Batch;
-use crate::step::{Sender, WithInfo, all_rows};
+#[cfg(verus_only)]
+use crate::step::all_rows;
+use crate::step::{Sender, WithInfo};
 use crate::table_reads::{ReadRequest, ReadRows, Table, TableReads};
+#[cfg(verus_only)]
 use crate::value::{Row, Rows};
 use crate::verified_operator::{OperatorDefinition, VerifiedOperator};
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

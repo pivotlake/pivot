@@ -4,10 +4,9 @@
 //! [`AddInfo`] puts the same info on everything a step sends. [`KeepInfo`] takes
 //! the info off each item and puts it on what the step sends for that item.
 
-use crate::step::{
-    AddsInfo, KeepsInfo, Sender, Step, StepDefinition, Taken, WithInfo, is_continued, sent_between,
-    with_info,
-};
+use crate::step::{AddsInfo, KeepsInfo, Sender, Step, StepDefinition, WithInfo};
+#[cfg(verus_only)]
+use crate::step::{Taken, is_continued, sent_between, with_info};
 use vstd::prelude::*;
 
 verus! {
