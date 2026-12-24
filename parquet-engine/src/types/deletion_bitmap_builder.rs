@@ -172,7 +172,7 @@ impl DeletionBitmapBuilder {
     fn slice_container(&self, index: u64) -> &[AtomicU64] {
         let first_word = (index * WORDS_PER_CONTAINER) as usize;
         let word_count = (self.word_count - first_word).min(WORDS_PER_CONTAINER as usize);
-        self.words.slice_in_slab(first_word, word_count)
+        self.words.get_contiguous_slice(first_word, word_count)
     }
 }
 
