@@ -1514,7 +1514,15 @@ mod uring_engine {
         /// a new connection otherwise. The exchange owns the connection
         /// until the response completes or the connection fails.
         fn send_or_connect(&mut self, ring: &mut IoUring, waiting: WaitingRequest) -> Result<()> {
-            match self.take_pooled_connection(&waiting.request) {
+            // The store can close an idle connection just as a request is
+            // sent on it. A request that can be sent again is, on another
+            // connection. One that cannot starts on a connection of its
+            // own, which the store has had no time to close.
+            let pooled = match waiting.request.can_retry() {
+                true => self.take_pooled_connection(&waiting.request),
+                false => None,
+            };
+            match pooled {
                 Some(conn) => {
                     let id = waiting.id;
                     match HttpExchange::new(conn, waiting, State::Sending) {
