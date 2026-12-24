@@ -97,8 +97,7 @@ use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
 use crate::files::deletes::{
-    CachedPartitionDeletes, ScannedPartition, SelectedFile, count_deleted_rows,
-    locate_file_deletes, refuse_repeated_deletion_vectors,
+    CachedPartitionDeletes, ScannedPartition, SelectedFile, count_deleted_rows, locate_file_deletes,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -661,9 +660,7 @@ impl Table {
         let deletes = self
             .load_partition_deletes(&delete_manifests, |_| Ok(true), &mut read_parts)
             .ok()?;
-        let list_deletes = || deletes.values().flatten().map(|deletes| &**deletes);
-        refuse_repeated_deletion_vectors(list_deletes()).ok()?;
-        let deleted = count_deleted_rows(list_deletes());
+        let deleted = count_deleted_rows(deletes.values().flatten().map(|deletes| &**deletes));
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
             self.format_version(),

@@ -130,7 +130,7 @@ fn build_empty_delete_files(
         panic!("delete files are held of a partition")
     };
     assert_eq!(*part, PartitionPart::Files);
-    let deletes = CachedPartitionDeletes::new(Vec::new(), Vec::new()).unwrap();
+    let deletes = CachedPartitionDeletes::new(Vec::new(), Vec::new());
     (&key.manifest, partition, Arc::new(deletes))
 }
 

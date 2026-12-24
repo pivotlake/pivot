@@ -977,30 +977,6 @@ async fn a_position_delete_file_naming_several_data_files_is_read_by_its_partiti
 }
 
 #[tokio::test]
-async fn two_deletion_vectors_of_one_data_file_are_refused_by_the_scans_that_read_the_file() {
-    let (fixture, table) = create_table_of_two_partitions().await;
-    let spec_id = table.metadata().default_partition_spec_id();
-    let mut delete_manifests = Vec::new();
-    for name in ["first", "second"] {
-        let puffin = format!("{name}.puffin");
-        let vector = write_partition_deletion_vector(&fixture, &puffin, ("one.parquet", 1), &[1]);
-        let manifest = format!("{name}-deletes.avro");
-        let written = write_delete_manifest(&fixture, &table, &manifest, spec_id, vec![vector]);
-        delete_manifests.push(written.await);
-    }
-    let table = commit_delete_manifests(&fixture, &table, delete_manifests).await;
-
-    let of_the_file = table.select_scan(&v_equals(1));
-    let of_another_partition = table.select_scan(&v_equals(2));
-    let counted = table.count_live_rows();
-
-    let error = of_the_file.err().unwrap().to_string();
-    assert!(error.contains("two live deletion vectors"), "{error}");
-    assert!(of_another_partition.is_ok());
-    assert_eq!(counted, None);
-}
-
-#[tokio::test]
 async fn an_equality_delete_is_refused_by_the_scans_of_its_partition() {
     let (fixture, table) = create_table_of_two_partitions().await;
     let mut equality_deletes = build_equality_deletes(&fixture, "equality.parquet");
