@@ -13,7 +13,6 @@ use arrow_schema::{DataType, TimeUnit};
 
 use dispatch::memory::{BUFFER_SIZE, FileBytes, SlabAllocator};
 
-use super::super::assembler::run_of;
 use super::super::compression::{self, PageCompressor};
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::{DefLevels, Leaf};
@@ -288,23 +287,16 @@ impl PageAssembler {
         header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut head))?;
         let header_len = head.len();
 
-        // We cut a page after a whole value, so the last value can push it
-        // past one ring buffer. Keep the header and as much of the body as
-        // fits together. The remaining slabs still belong to this one page.
-        let (first_body, remaining) =
-            compressed.split_at(compressed.len().min(BUFFER_SIZE - header_len));
-        let mut first_slab = self
-            .page_allocator
-            .get_slab_of_size(header_len + first_body.len(), false);
-        let (header_bytes, body_bytes) = first_slab.as_mut_slice().split_at_mut(header_len);
-        header_bytes.copy_from_slice(&head);
-        body_bytes.copy_from_slice(first_body);
-
-        let mut bytes = FileBytes::new();
-        bytes.push_slab(first_slab);
-        for chunk in remaining.chunks(BUFFER_SIZE) {
-            bytes.push_slab(run_of(chunk, &mut self.page_allocator));
-        }
+        // A page begins where the page before it ended and goes on into
+        // the next ring buffer when this one is full, so no ring buffer is
+        // left part empty by a page that did not fit what was left of it.
+        // Pages wait in these ring buffers until they are written.
+        let bytes = FileBytes::copy_from_runs(
+            [head.as_slice(), compressed],
+            header_len + compressed.len(),
+            1,
+            &mut self.page_allocator,
+        );
 
         Ok(EncodedPage {
             num_rows,

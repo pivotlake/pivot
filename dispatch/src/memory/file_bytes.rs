@@ -15,7 +15,7 @@
 //! because a write can complete short in the middle of a run, so resuming means
 //! finding the run holding that byte and continuing from partway into it.
 
-use crate::memory::slab::{FrozenSlab, Slab};
+use crate::memory::slab::{FrozenSlab, Slab, SlabAllocator};
 
 /// The bytes of one output file, as the runs they were produced in. The runs
 /// are frozen: a file's bytes are never changed once they are in it, only
@@ -76,6 +76,42 @@ impl FileBytes {
         };
         self.len = at;
         suffix
+    }
+
+    /// A file of `runs`, `len` bytes in all, copied one right after the other
+    /// into slabs of `allocator`, with zeros after them up to a multiple of
+    /// `alignment`. Every slab's address and length are multiples of
+    /// `alignment`.
+    pub fn copy_from_runs<'a>(
+        runs: impl IntoIterator<Item = &'a [u8]>,
+        len: usize,
+        alignment: usize,
+        allocator: &mut SlabAllocator,
+    ) -> Self {
+        let mut slabs = allocator.get_aligned_slabs(len.next_multiple_of(alignment), alignment);
+        let mut slab_index = 0;
+        let mut filled = 0;
+        for mut run in runs {
+            while !run.is_empty() {
+                let room = &mut slabs[slab_index].as_mut_slice()[filled..];
+                let length = run.len().min(room.len());
+                room[..length].copy_from_slice(&run[..length]);
+                run = &run[length..];
+                filled += length;
+                if length == room.len() {
+                    slab_index += 1;
+                    filled = 0;
+                }
+            }
+        }
+        if let Some(last_slab) = slabs.get_mut(slab_index) {
+            last_slab.as_mut_slice()[filled..].fill(0);
+        }
+        let mut file = Self::new();
+        for slab in slabs {
+            file.push_slab(slab);
+        }
+        file
     }
 
     /// Total bytes across every run.
@@ -147,6 +183,15 @@ impl FileBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_copied_from_runs_holds_them_and_zeros_up_to_the_alignment() {
+        let (_, mut allocator) = file(&[]);
+
+        let copy = FileBytes::copy_from_runs([&b"abc"[..], b"de"], 5, 4, &mut allocator);
+
+        assert_eq!(written(&copy), b"abcde\0\0\0");
+    }
 
     #[test]
     fn runs_from_an_offset_start_inside_its_run_and_go_on_to_the_end() {
