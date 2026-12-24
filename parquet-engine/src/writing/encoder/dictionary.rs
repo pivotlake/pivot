@@ -27,11 +27,27 @@ const MAX_DISTINCT_SHARE: usize = 5;
 pub(super) struct DistinctValues {
     /// Unique values in order of first occurrence.
     pub(super) values: ArrayRef,
+    /// The positions in `values` of the lowest and the highest of them, for
+    /// strings, which order as their bytes do.
+    bounds: Option<(u32, u32)>,
     /// Runs of dictionary IDs for non-null rows in output order.
     index_runs: Vec<rle::IndexRun>,
 }
 
 impl DistinctValues {
+    /// Values that include the leaf's lowest and its highest: those two
+    /// where collecting the distinct values found them, otherwise all of
+    /// them.
+    pub(super) fn list_values_to_bound(&self) -> Vec<ArrayRef> {
+        match self.bounds {
+            Some((lowest, highest)) => vec![
+                self.values.slice(lowest as usize, 1),
+                self.values.slice(highest as usize, 1),
+            ],
+            None => vec![self.values.clone()],
+        }
+    }
+
     pub(super) fn encode_values(
         &self,
         codec: CompressionCodec,

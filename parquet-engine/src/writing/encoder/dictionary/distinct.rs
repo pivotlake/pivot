@@ -7,22 +7,29 @@
 //! is abandoned the moment a limit is reached, instead of building the whole
 //! dictionary and measuring it afterwards.
 
-use ahash::HashMap;
+use ahash::RandomState;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{BinaryViewType, ByteViewType, StringViewType};
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, GenericByteViewArray, StringArray, StringViewArray,
 };
-use arrow_data::ArrayData;
+use arrow_data::{ArrayData, ByteView};
 use arrow_schema::DataType;
+use hashbrown::HashTable;
 
 use super::super::super::error::WriteResult;
 use super::super::rle::IndexRun;
 use super::super::{ColumnValues, plain};
 use super::{DICTIONARY_PAGE_SIZE_LIMIT, DistinctValues, MAX_DISTINCT_SHARE};
+use crate::reading::decoding::leaf_decoders::bytes_view::prefetch_line;
 
 /// The longest value a view holds in itself instead of pointing at a buffer.
 const MAX_INLINE_VIEW_LEN: u32 = 12;
+
+/// How many rows past the one being read a fragment's values are asked for
+/// (see [`ValueBytes::prefetch_value_at`]): far enough that the bytes have
+/// arrived when the leaf gets to them.
+const ROWS_PREFETCHED_AHEAD: usize = 8;
 
 /// Start estimating cardinality after this many distinct values. A sample
 /// can rule out dictionary encoding before we build a large hash table.
@@ -84,6 +91,29 @@ impl<'leaf> ValueBytes<'leaf> {
         let first_bytes = read_word(&value[..word_len]);
         let last_bytes = read_word(&value[value.len() - word_len..]);
         first_bytes ^ last_bytes.rotate_left(29) ^ value.len() as u64
+    }
+
+    /// Ask for the bytes of the value at `row` to be brought near, ahead of
+    /// reading them. The values of a fragment that came out of a dictionary
+    /// point all over it, so each one's bytes are otherwise waited for.
+    /// Values that sit one after another in memory need no asking.
+    fn prefetch_value_at(&self, row: usize) {
+        let (views, buffers) = match self {
+            Self::StringView(values) => (values.views(), values.data_buffers()),
+            Self::BinaryView(values) => (values.views(), values.data_buffers()),
+            Self::Fixed { .. } | Self::String(_) => return,
+        };
+        let Some(&view) = views.get(row) else {
+            return;
+        };
+        if view as u32 <= MAX_INLINE_VIEW_LEN {
+            return;
+        }
+        let view = ByteView::from(view);
+        let bytes = &buffers[view.buffer_index as usize].as_slice()[view.offset as usize..];
+        prefetch_line(bytes.as_ptr());
+        // A value mostly ends in the cache line it begins in or the next.
+        prefetch_line(bytes[..view.length as usize].last().unwrap());
     }
 
     /// The bits that stand for the value at `row` of fragment `fragment`,
@@ -198,10 +228,15 @@ impl ValueKey {
 /// Cache recent dictionary IDs by value. Each hash slot holds one entry,
 /// so collisions replace older entries without growing the dictionary.
 struct RecentPositions {
-    /// Each occupied slot pairs a value key with its dictionary ID.
+    /// Each occupied slot pairs a value key with its dictionary ID. Empty
+    /// once the slots were given up on.
     slots: Vec<Option<(ValueKey, u32)>>,
     /// Keys that lost their slot to another key.
     replaced_keys: usize,
+    /// Keys looked for since the slots were last made, and how many of
+    /// them were found.
+    lookups: usize,
+    found_keys: usize,
 }
 
 impl RecentPositions {
@@ -209,12 +244,25 @@ impl RecentPositions {
     const FIRST_SLOT_COUNT: usize = 1 << 10;
     /// Expand up to this many slots if collisions are frequent.
     const MOST_SLOTS: usize = 1 << 14;
+    /// Lookups in the most slots after which the slots are given up on if
+    /// fewer than one in [`Self::FEWEST_LOOKUPS_PER_FOUND_KEY`] found its
+    /// key. A leaf whose values come out of many dictionaries seldom holds
+    /// the same key twice, and each lookup of its keys is then only a cost.
+    const LOOKUPS_BEFORE_GIVING_UP: usize = 1 << 15;
+    const FEWEST_LOOKUPS_PER_FOUND_KEY: usize = 8;
 
     fn new() -> Self {
         Self {
             slots: vec![None; Self::FIRST_SLOT_COUNT],
             replaced_keys: 0,
+            lookups: 0,
+            found_keys: 0,
         }
+    }
+
+    /// Whether keys are still looked up and remembered.
+    fn is_in_use(&self) -> bool {
+        !self.slots.is_empty()
     }
 
     fn slot_of(&self, key: &ValueKey) -> usize {
@@ -225,14 +273,19 @@ impl RecentPositions {
         (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> unused_hash_bits) as usize
     }
 
-    fn find(&self, key: &ValueKey) -> Option<u32> {
+    /// Only while [`Self::is_in_use`].
+    fn find(&mut self, key: &ValueKey) -> Option<u32> {
+        self.lookups += 1;
         match &self.slots[self.slot_of(key)] {
-            Some((recent_key, position)) if recent_key == key => Some(*position),
+            Some((recent_key, position)) if recent_key == key => {
+                self.found_keys += 1;
+                Some(*position)
+            }
             _ => None,
         }
     }
 
-    /// Remember `key`, which no slot holds.
+    /// Remember `key`, which no slot holds. Only while [`Self::is_in_use`].
     fn insert(&mut self, key: ValueKey, position: u32) {
         let slot = self.slot_of(&key);
         self.replaced_keys += usize::from(self.slots[slot].is_some());
@@ -241,7 +294,96 @@ impl RecentPositions {
             // The keys in use are more than the slots. They are looked up
             // by their bytes once more and then found in the new slots.
             self.slots = vec![None; Self::MOST_SLOTS];
+            self.lookups = 0;
+            self.found_keys = 0;
         }
+        if self.slots.len() == Self::MOST_SLOTS && self.lookups == Self::LOOKUPS_BEFORE_GIVING_UP {
+            if self.found_keys * Self::FEWEST_LOOKUPS_PER_FOUND_KEY < self.lookups {
+                self.slots = Vec::new();
+            }
+            self.lookups = 0;
+            self.found_keys = 0;
+        }
+    }
+}
+
+/// The distinct values found so far, looked up by their bytes.
+///
+/// The bytes are kept one value after another, apart from the leaf's own.
+/// A leaf's values can be spread over many megabytes, and a lookup that
+/// compared against them there would wait for memory at every value. Kept
+/// together, the distinct values stay in the cache: they are fewer bytes
+/// than [`DICTIONARY_PAGE_SIZE_LIMIT`].
+struct DistinctBytes {
+    bytes: Vec<u8>,
+    /// Where each distinct value ends in `bytes`.
+    ends: Vec<u32>,
+    /// The hash of each distinct value.
+    hashes: Vec<u64>,
+    /// The position of each distinct value, found by the value's hash.
+    positions: HashTable<u32>,
+    hasher: RandomState,
+    /// The positions of the distinct values whose bytes order lowest and
+    /// highest. `None` before the first value.
+    bounds: Option<(u32, u32)>,
+}
+
+impl DistinctBytes {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            ends: Vec::new(),
+            hashes: Vec::new(),
+            positions: HashTable::new(),
+            hasher: RandomState::new(),
+            bounds: None,
+        }
+    }
+
+    fn value_at(&self, position: u32) -> &[u8] {
+        let position = position as usize;
+        let start = match position {
+            0 => 0,
+            _ => self.ends[position - 1] as usize,
+        };
+        &self.bytes[start..self.ends[position] as usize]
+    }
+
+    fn hash(&self, value: &[u8]) -> u64 {
+        self.hasher.hash_one(value)
+    }
+
+    /// Whether the distinct value at `position` is `value`, whose hash is
+    /// `hash`. Two values with different hashes differ, which is told
+    /// without reading the bytes of the one at `position`.
+    fn holds_at(&self, position: u32, hash: u64, value: &[u8]) -> bool {
+        self.hashes[position as usize] == hash && self.value_at(position) == value
+    }
+
+    /// The position of `value`, whose hash is `hash`, if it was added.
+    fn find(&self, hash: u64, value: &[u8]) -> Option<u32> {
+        self.positions
+            .find(hash, |&position| self.holds_at(position, hash, value))
+            .copied()
+    }
+
+    /// Add `value`, which [`Self::find`] did not find, and return its
+    /// position.
+    fn add(&mut self, hash: u64, value: &[u8]) -> u32 {
+        let position = self.ends.len() as u32;
+        self.bounds = Some(match self.bounds {
+            Some((lowest, highest)) if value < self.value_at(lowest) => (position, highest),
+            Some((lowest, highest)) if value > self.value_at(highest) => (lowest, position),
+            Some(bounds) => bounds,
+            None => (position, position),
+        });
+        self.bytes.extend_from_slice(value);
+        self.ends.push(self.bytes.len() as u32);
+        self.hashes.push(hash);
+        let hashes = &self.hashes;
+        self.positions
+            .insert_unique(hash, position, |&position| hashes[position as usize]);
+        position
     }
 }
 
@@ -287,6 +429,7 @@ fn exceeds_distinct_limit(
     let mut looked_at = 0;
     for (fragment, offsets) in values.stretches_from(first_value) {
         for offset in offsets {
+            readers[fragment].prefetch_value_at(offset + ROWS_PREFETCHED_AHEAD);
             let fingerprint = readers[fragment].fingerprint_at(offset);
             let bit =
                 (fingerprint.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> unused_hash_bits) as usize;
@@ -333,16 +476,16 @@ pub(in crate::writing::encoder) fn collect_distinct_values(
     };
     let fixed_plain_width = fixed_plain_width(&fragments[first_fragment])?;
 
-    let mut position_of_value: HashMap<&[u8], u32> = HashMap::default();
+    let mut distinct_bytes = DistinctBytes::new();
     // The row each distinct value was first seen at.
     let mut first_rows = Vec::new();
     let mut plain_bytes = 0;
     let mut index_runs: Vec<IndexRun> = Vec::new();
-    // The value of the row before, and its position among the distinct
-    // values. A value often repeats from one row to the next, above all in
+    // The position among the distinct values of the value of the row
+    // before. A value often repeats from one row to the next, above all in
     // a leaf the rows are sorted by, and a repeated value is at the same
     // position without a lookup.
-    let mut previous: Option<(&[u8], u32)> = None;
+    let mut previous: Option<u32> = None;
     // A fragment's values are taken in order, and equal values mostly sit
     // next to each other in it, so a value is looked up once for its whole
     // run in the fragment. The leaf takes many values in a row from one
@@ -368,19 +511,24 @@ pub(in crate::writing::encoder) fn collect_distinct_values(
                 offset = end;
                 continue;
             }
-            let key = readers[fragment].key_at(fragment, offset);
+            let key = match recent_positions.is_in_use() {
+                true => readers[fragment].key_at(fragment, offset),
+                false => None,
+            };
             let position = match key.and_then(|key| recent_positions.find(&key)) {
                 Some(position) => position,
                 None => {
                     let value = readers[fragment].value_at(offset);
+                    let hash = distinct_bytes.hash(value);
                     let position = match previous {
-                        Some((previous_value, previous_position)) if previous_value == value => {
+                        Some(previous_position)
+                            if distinct_bytes.holds_at(previous_position, hash, value) =>
+                        {
                             previous_position
                         }
                         _ => {
-                            let next_position = first_rows.len() as u32;
-                            let position = *position_of_value.entry(value).or_insert(next_position);
-                            if position == next_position {
+                            let found = distinct_bytes.find(hash, value);
+                            if found.is_none() {
                                 first_rows.push((fragment, offset));
                                 plain_bytes +=
                                     fixed_plain_width.unwrap_or(size_of::<u32>() + value.len());
@@ -408,7 +556,8 @@ pub(in crate::writing::encoder) fn collect_distinct_values(
                                     return Ok(None);
                                 }
                             }
-                            previous = Some((value, position));
+                            let position = found.unwrap_or_else(|| distinct_bytes.add(hash, value));
+                            previous = Some(position);
                             position
                         }
                     };
@@ -422,6 +571,7 @@ pub(in crate::writing::encoder) fn collect_distinct_values(
                 end: readers[fragment].find_run_end(offset) as u32,
                 position,
             };
+            readers[fragment].prefetch_value_at(offset + ROWS_PREFETCHED_AHEAD);
         }
         values_before_stretch += offsets.len();
     }
@@ -429,8 +579,10 @@ pub(in crate::writing::encoder) fn collect_distinct_values(
     // are already represented by their dictionary indices.
     let arrays: Vec<_> = fragments.iter().map(|array| array.as_ref()).collect();
     let distinct = arrow_select::interleave::interleave(&arrays, &first_rows)?;
+    let orders_as_its_bytes = matches!(distinct.data_type(), DataType::Utf8View | DataType::Utf8);
     Ok(Some(DistinctValues {
         values: distinct,
+        bounds: distinct_bytes.bounds.filter(|_| orders_as_its_bytes),
         index_runs,
     }))
 }

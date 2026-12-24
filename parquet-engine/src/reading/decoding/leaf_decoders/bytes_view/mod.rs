@@ -36,6 +36,8 @@ pub(crate) mod delta_length_page_decoder;
 pub(crate) mod dict;
 mod plain_page_decoder;
 
+pub(crate) use plain_page_decoder::prefetch_line;
+
 /// The [`LeafType`] of a variable-length string or binary column; `V` picks
 /// whether it finalises as a `StringViewArray` or a `BinaryViewArray`.
 pub struct BytesViewLeaf<V>(PhantomData<V>);
