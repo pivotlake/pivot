@@ -159,13 +159,13 @@ impl DeleteReadHandoff {
     /// workers or by this one.
     pub(super) fn hand_on_fetched_positions(&mut self) -> dispatch::UnaryResult<WorkStatus> {
         let files = &self.files;
-        if files.has_in_memory_row_group_to_take(self.numa_node_idx) {
+        if files.should_prioritize_in_memory_work(self.numa_node_idx) {
             return Ok(WorkStatus::Pending);
         }
         let fetched = self
             .waiting_positions
             .take_from_any_node(self.numa_node_idx, |node| {
-                !files.has_in_memory_row_group_to_take(node)
+                !files.should_prioritize_in_memory_work(node)
             });
         let Some(fetched) = fetched else {
             return Ok(WorkStatus::Pending);
@@ -178,7 +178,7 @@ impl DeleteReadHandoff {
     /// taken.
     pub(super) fn awaits_in_memory_row_groups(&self) -> bool {
         self.files
-            .has_in_memory_row_group_to_take(self.numa_node_idx)
+            .should_prioritize_in_memory_work(self.numa_node_idx)
     }
 
     /// Whether a read of deleted positions that has come back, to a worker

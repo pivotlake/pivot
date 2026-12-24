@@ -517,7 +517,7 @@ fn gather_deleted_positions(
         (0..n)
             .map(|_| DeletedPositionsCollectorFactory {
                 files: files.clone(),
-                decoding: decoding_row_groups.clone(),
+                decoding_row_groups: decoding_row_groups.clone(),
             })
             .collect(),
     );

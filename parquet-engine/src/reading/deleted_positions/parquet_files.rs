@@ -7,7 +7,7 @@
 //! part of the data file's [`GatheredPositions`], gathered once its last row
 //! is collected.
 
-use super::{GatheredPositions, PositionsFileDecoding, fail_to_read};
+use super::{GatheredPositions, PositionsFileDecoding, wrap_read_error};
 use crate::metadata::footer_len_from_tail;
 use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
 use crate::reading::record_batch_metadata::global_row_group;
@@ -131,9 +131,9 @@ pub(super) fn cut_into_row_groups(
     decoding: &PositionsFileDecoding,
     gathered: &Arc<GatheredPositions>,
 ) -> Result<Vec<RowGroupBuffer>, DeleteError> {
-    let fail = |error: TableError| fail_to_read(&file.file, error);
+    let wrap_table_error = |error: TableError| wrap_read_error(&file.file, error);
     let bytes = Bytes::from(bytes);
-    let row_groups = parse_row_groups(&bytes, open_file, file).map_err(fail)?;
+    let row_groups = parse_row_groups(&bytes, open_file, file).map_err(wrap_table_error)?;
     let file_table = ParquetTable::new(row_groups);
     (0..file_table.row_groups().len())
         .filter(|&index| file_table.row_groups()[index].num_rows > 0)
@@ -153,7 +153,7 @@ pub(super) fn cut_into_row_groups(
             build_row_group_buffer(row_group, &bytes)
         })
         .collect::<Result<Vec<_>, TableError>>()
-        .map_err(fail)
+        .map_err(wrap_table_error)
 }
 
 /// The row groups of `file`, the Parquet file whose whole content is
@@ -211,7 +211,7 @@ fn build_row_group_buffer(
 /// Builds one worker's [`DeletedPositionsCollector`].
 pub(crate) struct DeletedPositionsCollectorFactory {
     pub(crate) files: FilesAwaitingDeletesFactory,
-    pub(crate) decoding: Arc<DecodingRowGroups>,
+    pub(crate) decoding_row_groups: Arc<DecodingRowGroups>,
 }
 
 impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFactory {
@@ -221,7 +221,7 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
         Built::new(DeletedPositionsCollector {
             latest_row_group: None,
             files: self.files.build(),
-            decoding: self.decoding,
+            decoding_row_groups: self.decoding_row_groups,
             allocator: None,
         })
     }
@@ -240,7 +240,7 @@ pub(crate) struct DeletedPositionsCollector {
     /// first batch and once the row group's last row is collected.
     latest_row_group: Option<(usize, Arc<DecodingRowGroup>)>,
     files: FilesAwaitingDeletes,
-    decoding: Arc<DecodingRowGroups>,
+    decoding_row_groups: Arc<DecodingRowGroups>,
     /// Carves the ring memory each file's deleted positions are held in.
     allocator: Option<SlabAllocator>,
 }
@@ -251,7 +251,7 @@ impl DeletedPositionsCollector {
         match &self.latest_row_group {
             Some((index, row_group)) if *index == row_group_index => row_group.clone(),
             _ => {
-                let row_group = self.decoding.get(row_group_index);
+                let row_group = self.decoding_row_groups.get(row_group_index);
                 self.latest_row_group = Some((row_group_index, row_group.clone()));
                 row_group
             }
@@ -271,17 +271,17 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             .as_primitive::<UInt32Type>()
             .value(0) as usize;
         let row_group = self.find_row_group(row_group_index);
-        let deleted = row_group
+        let bitmap_builder = row_group
             .gathered
-            .start_or_continue(&mut self.allocator)
+            .get_or_create_bitmap_builder(&mut self.allocator)
             .map_err(dispatch::UnaryError::Operator)?;
-        (row_group.collect)(&batch, deleted).map_err(dispatch::UnaryError::Operator)?;
+        (row_group.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
         // The positions are collected before their rows count as such: the
         // last row of the data file's last row group releases the file.
         let rows = batch.num_rows();
         if row_group.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
             self.latest_row_group = None;
-            self.decoding.remove(row_group_index);
+            self.decoding_row_groups.remove(row_group_index);
             row_group
                 .gathered
                 .finish_part(&self.files, &mut self.allocator)

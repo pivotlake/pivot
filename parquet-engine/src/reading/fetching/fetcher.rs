@@ -321,7 +321,10 @@ impl<R> RowGroupFetcher<R> {
             objects.retain(|object| !partial.covers(object));
         }
         // Only what is read counts against the budget.
-        let position_bytes: usize = objects.iter().map(|object| object.find_bytes().1.len).sum();
+        let position_bytes: usize = objects
+            .iter()
+            .map(|object| object.get_file_and_range().1.len)
+            .sum();
         // The row groups the decompressed cache holds no page of are asked
         // for as soon as the positions are gathered, so their bytes count
         // from here.
@@ -367,7 +370,7 @@ impl<R> RowGroupFetcher<R> {
             && let Some((object, gathered)) = self.positions_objects_to_read.pop_front()
         {
             // An object with no bytes is kept without a read.
-            if object.find_bytes().1.len > 0 {
+            if object.get_file_and_range().1.len > 0 {
                 io.count_read_this_turn();
             }
             self.read_positions_object(object, gathered, io)?;
@@ -386,7 +389,7 @@ impl<R> RowGroupFetcher<R> {
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let open_file = object.open().map_err(dispatch::UnaryError::Operator)?;
-        let slice = object.locate();
+        let slice = object.to_file_slice();
         if slice.range.len == 0 {
             // The ring is never asked for an empty range.
             let fetched = FetchedPositions {

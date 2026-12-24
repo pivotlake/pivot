@@ -103,7 +103,7 @@ impl PositionsObject {
 
     /// The object's file and the bytes of it a scan reads: a blob's slice
     /// of its file, and a Parquet file whole.
-    pub(crate) fn find_bytes(&self) -> (&DataFile, FileRange) {
+    pub(crate) fn get_file_and_range(&self) -> (&DataFile, FileRange) {
         match self {
             Self::Blob(blob) => (&blob.slice.file, blob.slice.range),
             Self::ParquetFile(file) => {
@@ -116,7 +116,7 @@ impl PositionsObject {
     /// in, with nothing of it opened: where it is stored, and the bytes of
     /// it a scan reads.
     pub(crate) fn identify(&self) -> ObjectSlice {
-        let (file, range) = self.find_bytes();
+        let (file, range) = self.get_file_and_range();
         ObjectSlice {
             location: file.source.identify(),
             range,
@@ -124,8 +124,8 @@ impl PositionsObject {
     }
 
     /// Where the bytes a scan reads of the object are.
-    pub(crate) fn locate(&self) -> FileSlice {
-        let (file, range) = self.find_bytes();
+    pub(crate) fn to_file_slice(&self) -> FileSlice {
+        let (file, range) = self.get_file_and_range();
         FileSlice {
             file: file.clone(),
             range,
@@ -135,9 +135,9 @@ impl PositionsObject {
     /// Open the object's file for a scan to read it. Nothing of a remote
     /// object is asked of its store.
     pub(crate) fn open(&self) -> Result<OpenFile, DeleteError> {
-        let (file, _) = self.find_bytes();
+        let (file, _) = self.get_file_and_range();
         let open_file = file.source.clone().open_read(file.file.size);
-        open_file.map_err(|error| fail_to_read(file, error))
+        open_file.map_err(|error| wrap_read_error(file, error))
     }
 }
 
@@ -165,7 +165,7 @@ pub(crate) struct GatheredPositions {
     /// One bit per row of the data file, held in ring memory from the first
     /// part gathered: a file whose positions are read and wait to be decoded
     /// holds none yet, and one whose positions a blob stores never does.
-    deleted: OnceLock<DeletionBitmapBuilder>,
+    bitmap_builder: OnceLock<DeletionBitmapBuilder>,
     parts_left: AtomicUsize,
     /// What the positions are kept by in the cache of deleted rows once
     /// they are all there.
@@ -176,10 +176,10 @@ pub(crate) struct GatheredPositions {
     cached_rows: Option<DeletionBitmap>,
     /// The data file with what it counts against the read-ahead budget of
     /// the worker that claimed it; `None` once it is released.
-    claimed: Mutex<Option<ClaimedFile>>,
+    pending_release: Mutex<Option<PendingFileRelease>>,
 }
 
-struct ClaimedFile {
+struct PendingFileRelease {
     file: FileAwaitingDeletes,
     read_ahead_charge: ReadAheadCharge,
 }
@@ -197,11 +197,11 @@ impl GatheredPositions {
         cached_rows: Option<DeletionBitmap>,
     ) -> Self {
         Self {
-            deleted: OnceLock::new(),
+            bitmap_builder: OnceLock::new(),
             parts_left: AtomicUsize::new(object_count),
             key,
             cached_rows,
-            claimed: Mutex::new(Some(ClaimedFile {
+            pending_release: Mutex::new(Some(PendingFileRelease {
                 file,
                 read_ahead_charge,
             })),
@@ -211,26 +211,28 @@ impl GatheredPositions {
     /// The positions gathered so far, for a part to add its own to. The
     /// first part to ask has them carved out of ring memory by `allocator`,
     /// starting from the rows the cache of deleted rows kept.
-    fn start_or_continue(
+    fn get_or_create_bitmap_builder(
         &self,
         allocator: &mut Option<SlabAllocator>,
     ) -> Result<&DeletionBitmapBuilder, DeleteError> {
-        if let Some(deleted) = self.deleted.get() {
-            return Ok(deleted);
+        if let Some(bitmap_builder) = self.bitmap_builder.get() {
+            return Ok(bitmap_builder);
         }
         let file_row_count = {
-            let claimed = self.claimed.lock().unwrap();
-            let claimed = claimed.as_ref().expect("a part of a file not yet released");
-            claimed.file.get_file_row_count()
+            let pending_release = self.pending_release.lock().unwrap();
+            let pending_release = pending_release
+                .as_ref()
+                .expect("a part of a file not yet released");
+            pending_release.file.get_file_row_count()
         };
         // The allocator takes its first buffer for the first file gathered.
         let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(true));
-        let deleted = DeletionBitmapBuilder::new(file_row_count, allocator);
+        let bitmap_builder = DeletionBitmapBuilder::new(file_row_count, allocator);
         if let Some(cached_rows) = &self.cached_rows {
-            deleted.add_bitmap(cached_rows)?;
+            bitmap_builder.add_bitmap(cached_rows)?;
         }
         // Another worker may have started them meanwhile: its are kept.
-        Ok(self.deleted.get_or_init(|| deleted))
+        Ok(self.bitmap_builder.get_or_init(|| bitmap_builder))
     }
 
     /// Release the data file with the positions `bytes` hold, the bytes of
@@ -247,11 +249,11 @@ impl GatheredPositions {
     ) -> Result<(), DeleteError> {
         let parts_left = self.parts_left.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(parts_left, 1, "one blob holds every position of the file");
-        let claimed = self.claimed.lock().unwrap().take();
-        let ClaimedFile {
+        let pending_release = self.pending_release.lock().unwrap().take();
+        let PendingFileRelease {
             file,
             read_ahead_charge,
-        } = claimed.expect("a file is released once");
+        } = pending_release.expect("a file is released once");
         let deleted = blob.open_positions(bytes, file.get_file_row_count())?;
         let deleted = self
             .key
@@ -262,10 +264,10 @@ impl GatheredPositions {
         Ok(())
     }
 
-    /// Count `row_groups` more parts to come: the row groups a Parquet file
-    /// turned out to hold, before any of them is sent to be decoded.
-    fn expect_row_groups(&self, row_groups: usize) {
-        self.parts_left.fetch_add(row_groups, Ordering::AcqRel);
+    /// Count `row_group_count` more parts to come: the row groups a Parquet
+    /// file turned out to hold, before any of them is sent to be decoded.
+    fn add_pending_row_groups(&self, row_group_count: usize) {
+        self.parts_left.fetch_add(row_group_count, Ordering::AcqRel);
     }
 
     /// Count one part as gathered: an object decoded, or a row group of a
@@ -283,18 +285,18 @@ impl GatheredPositions {
             return Ok(());
         }
         // A file whose every object held no position has none started yet.
-        let encoding = self.start_or_continue(allocator)?.encode();
+        let encoding = self.get_or_create_bitmap_builder(allocator)?.encode();
         // The file's row groups read the bitmap the cache keeps, or one on
         // the heap where it keeps none, and the ring memory the positions
         // were gathered in is given back with `self`.
         let deleted = self
             .key
             .cache_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
-        let claimed = self.claimed.lock().unwrap().take();
-        let ClaimedFile {
+        let pending_release = self.pending_release.lock().unwrap().take();
+        let PendingFileRelease {
             file,
             read_ahead_charge,
-        } = claimed.expect("a file is released once");
+        } = pending_release.expect("a file is released once");
         files.release(file, &Arc::new(deleted));
         // The file counts against the budget until its row groups are queued.
         drop(read_ahead_charge);
@@ -304,7 +306,7 @@ impl GatheredPositions {
 
 /// The error of the engine failing to read `file`, an object of deleted
 /// positions, with `error`.
-pub(crate) fn fail_to_read(file: &DataFile, error: impl Into<DeleteError>) -> DeleteError {
+pub(crate) fn wrap_read_error(file: &DataFile, error: impl Into<DeleteError>) -> DeleteError {
     Box::new(UnreadableDeletesError {
         file: file.file.path.to_string(),
         source: error.into(),
@@ -382,7 +384,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
         };
         // The row groups count as still to come before the object counts as
         // decoded.
-        gathered.expect_row_groups(row_groups.len());
+        gathered.add_pending_row_groups(row_groups.len());
         gathered
             .finish_part(&self.files, &mut self.allocator)
             .map_err(dispatch::UnaryError::Operator)?;

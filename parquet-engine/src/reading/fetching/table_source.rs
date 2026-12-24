@@ -511,39 +511,41 @@ trait ClaimQueue<T> {
 /// A queue filled before any worker claims from it, which hands its items
 /// out in the order it was filled in.
 ///
-/// A claim is one add to the count of items claimed: no other claim defeats
-/// it, and it writes that count alone of what the queue's workers share. A
+/// A claim is one add to the index the next claim takes: no other claim
+/// defeats it, and it writes that index alone of what the queue's workers
+/// share. A
 /// scan whose filter prunes most of its row groups takes each of them off a
 /// queue, on every worker it prunes on, so what a claim costs here is most
 /// of what such a row group costs.
 struct FilledQueue<T> {
     items: Box<[T]>,
-    claimed: ClaimedCount,
+    next_index: NextItemIndex,
 }
 
-/// How many items of a [`FilledQueue`] have been claimed, or more once every
-/// one has: each claim that found none left counted too. Every worker at the
-/// queue writes it, so it has cache lines to itself.
+/// The index of the item the next claim of a [`FilledQueue`] takes, past the
+/// last item once every one is claimed: each claim that found none left
+/// advanced it too. Every worker at the queue writes it, so it has cache
+/// lines to itself.
 #[repr(align(128))]
-struct ClaimedCount(AtomicUsize);
+struct NextItemIndex(AtomicUsize);
 
 impl<T> FilledQueue<T> {
     fn new(items: Vec<T>) -> Self {
         Self {
             items: items.into(),
-            claimed: ClaimedCount(AtomicUsize::new(0)),
+            next_index: NextItemIndex(AtomicUsize::new(0)),
         }
     }
 }
 
 impl<T: Copy> ClaimQueue<T> for FilledQueue<T> {
     fn is_empty(&self) -> bool {
-        self.claimed.0.load(Ordering::Relaxed) >= self.items.len()
+        self.next_index.0.load(Ordering::Relaxed) >= self.items.len()
     }
 
     fn steal(&self) -> Steal<T> {
-        let claimed = self.claimed.0.fetch_add(1, Ordering::Relaxed);
-        match self.items.get(claimed) {
+        let item_index = self.next_index.0.fetch_add(1, Ordering::Relaxed);
+        match self.items.get(item_index) {
             Some(item) => Steal::Success(*item),
             None => Steal::Empty,
         }
@@ -898,7 +900,7 @@ impl ScanQueues {
             ..
         } = file;
         let row_group_count = row_groups.len();
-        let mut is_node_handed_a_row_group = vec![false; self.released_reads.len()];
+        let mut nodes_to_notify = vec![false; self.released_reads.len()];
         for mut row_group in row_groups {
             row_group.hold_deleted_rows(deleted);
             let metadata = row_group.get_metadata();
@@ -908,15 +910,15 @@ impl ScanQueues {
             } else {
                 self.released_reads[node].push(row_group);
             }
-            is_node_handed_a_row_group[node] = true;
+            nodes_to_notify[node] = true;
         }
         // The row groups are queued before they stop counting as waiting,
         // so the scan never looks drained in between.
         self.note_deletes_settled(row_group_count);
         drop(reservation);
         // A push into a queue, unlike a channel send, wakes nobody.
-        for (node, is_handed_a_row_group) in is_node_handed_a_row_group.into_iter().enumerate() {
-            if is_handed_a_row_group {
+        for (node, should_notify) in nodes_to_notify.into_iter().enumerate() {
+            if should_notify {
                 dispatch::waker::waker_set().notify_one_near(node);
             }
         }
@@ -1063,10 +1065,10 @@ pub struct FilesAwaitingDeletes {
 }
 
 impl ScanQueues {
-    /// Whether no row group expected to be in memory is left to claim for
-    /// now: one that waits for a read of its file's deleted positions is in
-    /// no queue yet.
-    fn has_no_in_memory_row_group(&self) -> bool {
+    /// Whether the queues of what is expected to be in memory have nothing
+    /// left to claim for now: a row group that waits for a read of its
+    /// file's deleted positions is in no queue yet.
+    fn are_in_memory_queues_empty(&self) -> bool {
         self.in_memory.iter().all(|queue| queue.is_empty())
             && self.released_in_memory.iter().all(|queue| queue.is_empty())
     }
@@ -1112,13 +1114,14 @@ impl FilesAwaitingDeletes {
         queues.release(file, deleted);
     }
 
-    /// Whether `node` has an in-memory row group to take, before the
-    /// positions of one more file a worker of it read are decoded. A Top-N
-    /// scan says no whatever is queued: its throttle may keep a worker from
+    /// Whether a worker of `node` should take an in-memory row group before
+    /// the positions of one more file a worker of it read are decoded:
+    /// whether the node has one to take. A Top-N scan says no whatever is
+    /// queued: its throttle may keep a worker from
     /// a row group that is there, and a file whose positions wait holds a
     /// slot of the allowance the throttle counts. Queues still to be filled
     /// have none to take yet.
-    pub fn has_in_memory_row_group_to_take(&self, node: usize) -> bool {
+    pub fn should_prioritize_in_memory_work(&self, node: usize) -> bool {
         self.queues.get().is_some_and(|queues| {
             queues.speculation.is_none()
                 && !(queues.in_memory[node].is_empty()
@@ -1163,7 +1166,7 @@ impl FilesAwaitingDeletesFactory {
     /// Runs on the worker thread, as the scan's queues are filled by the
     /// first worker to build a handle on them.
     pub(crate) fn build(&self) -> FilesAwaitingDeletes {
-        self.queues.fill_unless_taken();
+        self.queues.try_fill_once();
         FilesAwaitingDeletes {
             queues: self.queues.clone(),
         }
@@ -1189,7 +1192,7 @@ type FillScanQueues = Box<dyn FnOnce() -> ScanQueues + Send>;
 impl LazyScanQueues {
     /// Fill the queues on the calling worker, unless a worker has taken that
     /// on before it.
-    fn fill_unless_taken(&self) {
+    fn try_fill_once(&self) {
         let fill = match self.fill.try_lock() {
             Ok(mut fill) => fill.take(),
             // The worker holding the lock is taking the fill, or finding it
@@ -1363,13 +1366,13 @@ fn fill_scan_queues(
 
     // What the scan claims, in its order: a row group, or a file standing
     // where the first of its row groups does.
-    let mut claims = Vec::with_capacity(order.len());
+    let mut queued_items = Vec::with_capacity(order.len());
     let mut queued_files: Vec<QueuedFile> = Vec::new();
     let mut file_indices: HashMap<usize, usize> = HashMap::new();
     let mut row_groups_awaiting_deletes = 0;
     for &index in &order {
         let Some(deletes) = awaited_deletes[index] else {
-            claims.push(QueuedItem::RowGroup(index));
+            queued_items.push(QueuedItem::RowGroup(index));
             continue;
         };
         row_groups_awaiting_deletes += 1;
@@ -1378,7 +1381,7 @@ fn fill_scan_queues(
             continue;
         }
         file_indices.insert(identify_file(deletes), queued_files.len());
-        claims.push(QueuedItem::File(queued_files.len()));
+        queued_items.push(QueuedItem::File(queued_files.len()));
         queued_files.push(QueuedFile {
             deletes: deletes.clone(),
             row_group_indices: vec![index],
@@ -1400,8 +1403,8 @@ fn fill_scan_queues(
 
     let mut in_memory: Vec<Vec<QueuedItem>> = vec![Vec::new(); node_count];
     let mut reads: Vec<Vec<QueuedItem>> = vec![Vec::new(); node_count];
-    for claim in claims {
-        let (first_row_group, waits_in_memory) = match claim {
+    for queued_item in queued_items {
+        let (first_row_group, waits_in_memory) = match queued_item {
             QueuedItem::RowGroup(index) => (index, is_expected_in_memory[index]),
             QueuedItem::File(file_index) => {
                 let file = &queued_files[file_index];
@@ -1413,7 +1416,7 @@ fn fill_scan_queues(
         } else {
             &mut reads
         };
-        node_queues[affinity_nodes[first_row_group]].push(claim);
+        node_queues[affinity_nodes[first_row_group]].push(queued_item);
     }
 
     // A row group that awaits deleted rows is queued once they are at hand.
@@ -1457,7 +1460,7 @@ impl RootChannelFactory<ScanClaim> for RowGroupInjectorFactory {
     /// worker to build a handle on them. `context` is the fetcher's, which
     /// the receiver feeds and reports as.
     fn build(self, context: &dispatch::OperatorBuildContext) -> Self::Receiver {
-        self.queues.fill_unless_taken();
+        self.queues.try_fill_once();
         RowGroupInjector {
             numa_node_idx: dispatch::worker::current_node(),
             queues: self.queues,
@@ -1474,7 +1477,7 @@ impl RootChannelFactory<ScanClaim> for ReadInjectorFactory {
     /// worker to build a handle on them. `context` is the fetcher's, which
     /// the receiver feeds and reports as.
     fn build(self, context: &dispatch::OperatorBuildContext) -> Self::Receiver {
-        self.queues.fill_unless_taken();
+        self.queues.try_fill_once();
         ReadInjector {
             numa_node_idx: dispatch::worker::current_node(),
             queues: self.queues,
@@ -1567,7 +1570,7 @@ impl Receiver<ScanClaim> for RowGroupInjector {
     /// on their way into them.
     fn is_empty(&self) -> bool {
         let queues = self.queues.get();
-        queues.is_some_and(ScanQueues::has_no_in_memory_row_group)
+        queues.is_some_and(ScanQueues::are_in_memory_queues_empty)
     }
 
     /// Pull eagerly from this node's own queue. The injector is the *only*
@@ -1631,7 +1634,7 @@ impl ReadInjector {
     /// cheap way to tighten the boundary, and a row group claimed before it
     /// has tightened is read for nothing.
     fn must_wait_for_in_memory_row_groups(queues: &ScanQueues) -> bool {
-        queues.speculation.is_some() && !queues.has_no_in_memory_row_group()
+        queues.speculation.is_some() && !queues.are_in_memory_queues_empty()
     }
 }
 
@@ -2276,10 +2279,10 @@ mod tests {
         );
     }
 
-    /// A table of `row_groups_per_file` row groups of each of `files`, in turn,
+    /// A table of `row_groups_per_run` row groups of each of `files`, in turn,
     /// then of each of them once more, so every file has two runs of row
     /// groups.
-    fn table_of_files(files: &[OpenFile], row_groups_per_file: usize) -> Arc<ParquetTable> {
+    fn table_of_files(files: &[OpenFile], row_groups_per_run: usize) -> Arc<ParquetTable> {
         let dummy = dummy_row_group();
         let row_groups = files
             .iter()
@@ -2287,11 +2290,10 @@ mod tests {
             .enumerate()
             .flat_map(|(run, open_file)| {
                 let dummy = dummy.clone();
-                (0..row_groups_per_file).map(move |index_in_run| {
+                (0..row_groups_per_run).map(move |index_in_run| {
                     Arc::new(RowGroupMetadata {
                         open_file: open_file.clone(),
-                        file_row_group_idx: (run / files.len()) * row_groups_per_file
-                            + index_in_run,
+                        file_row_group_idx: (run / files.len()) * row_groups_per_run + index_in_run,
                         ..dummy.as_ref().clone()
                     })
                 })
@@ -2364,8 +2366,8 @@ mod tests {
             FetcherInput::RowGroup(row_group) => row_group,
             FetcherInput::File(_) => panic!("no file of the table awaits deletes"),
         };
-        let claimed_in_memory = std::iter::from_fn(|| take_claim(&in_memory));
-        let claimed_reads = std::iter::from_fn(|| take_claim(&reads));
+        let claimed_in_memory = std::iter::from_fn(|| take_fetcher_input(&in_memory));
+        let claimed_reads = std::iter::from_fn(|| take_fetcher_input(&reads));
         [
             claimed_in_memory.map(expect_row_group).collect(),
             claimed_reads.map(expect_row_group).collect(),
@@ -2374,7 +2376,7 @@ mod tests {
 
     /// What a fetcher takes of the next claim on `source`, the way it
     /// claims with nothing else to do: the claim with its metadata built.
-    fn take_claim(source: &impl Receiver<ScanClaim>) -> Option<FetcherInput> {
+    fn take_fetcher_input(source: &impl Receiver<ScanClaim>) -> Option<FetcherInput> {
         source.steal().map(FetcherInput::from)
     }
 
@@ -2458,7 +2460,7 @@ mod tests {
     /// The source of a scan of `table` as one worker of a one-node pool
     /// claims from it, its queues filled as the caches of the calling
     /// thread's pool stand.
-    fn fill_scan_source(
+    fn build_scan_source_with_current_caches(
         table: &Arc<ParquetTable>,
         scan_order: Option<ScanOrder>,
     ) -> (RowGroupInjector, ReadInjector, FilesAwaitingDeletes) {
@@ -2480,7 +2482,7 @@ mod tests {
 
     /// The source of a scan of `table` as one worker of a one-node pool
     /// whose caches hold nothing claims from it.
-    fn build_scan_source(
+    fn build_scan_source_with_fresh_caches(
         table: &Arc<ParquetTable>,
         filter: Option<RowGroupFilter>,
         scan_order: Option<ScanOrder>,
@@ -2501,11 +2503,11 @@ mod tests {
     /// out until it has nothing left: each row group that awaits no deleted
     /// rows, and for a file, the row group handed back once the file's
     /// deleted rows are taken from the cache.
-    fn claim_as_a_fetcher(
+    fn drain_in_memory_row_groups(
         in_memory: &RowGroupInjector,
         files: &FilesAwaitingDeletes,
     ) -> Vec<QueryRowGroupMetadata> {
-        let claimed = std::iter::from_fn(|| take_claim(in_memory));
+        let claimed = std::iter::from_fn(|| take_fetcher_input(in_memory));
         claimed
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
@@ -2517,7 +2519,7 @@ mod tests {
     /// What `reads` hands out until it has nothing left, each row group by
     /// its index and each file by the indices of its row groups.
     fn drain_reads(reads: &ReadInjector) -> Vec<Vec<usize>> {
-        std::iter::from_fn(|| take_claim(reads))
+        std::iter::from_fn(|| take_fetcher_input(reads))
             .map(|next| match next {
                 FetcherInput::RowGroup(row_group) => vec![row_group.index()],
                 FetcherInput::File(file) => file
@@ -2533,7 +2535,7 @@ mod tests {
     fn a_plain_scan_claims_a_file_awaiting_deletes_where_its_first_row_group_stands() {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[None, Some(&deletes), None, Some(&deletes)]);
-        let (reads, _files) = build_scan_source(&table, None, None);
+        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, None);
 
         let claimed = drain_reads(&reads);
 
@@ -2548,7 +2550,7 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, _files) = build_scan_source(&table, None, Some(order));
+        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
 
         let claimed = drain_reads(&reads);
 
@@ -2563,8 +2565,8 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, files) = build_scan_source(&table, None, Some(order));
-        let Some(FetcherInput::File(file)) = take_claim(&reads) else {
+        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
+        let Some(FetcherInput::File(file)) = take_fetcher_input(&reads) else {
             panic!("the file stands first in the key's order");
         };
 
@@ -2584,18 +2586,18 @@ mod tests {
                 .live_decompressed_pages
                 .store(1, Ordering::Relaxed);
         }
-        let (reads, files) = build_scan_source(&table, None, None);
+        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, None);
         let in_memory = RowGroupInjector {
             queues: reads.queues.clone(),
             numa_node_idx: 0,
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
-        let Some(FetcherInput::File(file)) = take_claim(&reads) else {
+        let Some(FetcherInput::File(file)) = take_fetcher_input(&reads) else {
             panic!("the file stands first among the reads");
         };
 
         files.release(file, &Arc::new(build_empty_bitmap()));
-        let claimed_in_memory: Vec<usize> = claim_as_a_fetcher(&in_memory, &files)
+        let claimed_in_memory: Vec<usize> = drain_in_memory_row_groups(&in_memory, &files)
             .iter()
             .map(QueryRowGroupMetadata::index)
             .collect();
@@ -2609,7 +2611,7 @@ mod tests {
     #[test]
     fn a_row_groups_metadata_is_built_when_a_fetcher_takes_its_claim_and_not_before() {
         let table = table_of(1);
-        let (reads, _files) = build_scan_source(&table, None, None);
+        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, None);
         let holders_before_the_claim = Arc::strong_count(&table.row_groups[0]);
 
         let claim = reads.steal().unwrap();
@@ -2623,7 +2625,7 @@ mod tests {
 
     #[test]
     fn claiming_the_last_row_group_of_a_scan_wakes_the_pool() {
-        let (reads, _files) = build_scan_source(&table_of(2), None, None);
+        let (reads, _files) = build_scan_source_with_fresh_caches(&table_of(2), None, None);
         let waker = dispatch::waker::worker_waker();
         let wakes_with_two_left = waker.wake_count();
 
@@ -2694,7 +2696,8 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
         let prune_files_with_deletes: RowGroupFilter =
             Arc::new(|row_group| row_group.deletes.is_none());
-        let (reads, files) = build_scan_source(&table, Some(prune_files_with_deletes), None);
+        let (reads, files) =
+            build_scan_source_with_fresh_caches(&table, Some(prune_files_with_deletes), None);
 
         let claimed = drain_reads(&reads);
 
@@ -2708,9 +2711,10 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), Some(&deletes)]);
         let prune_the_second: RowGroupFilter =
             Arc::new(|row_group| row_group.file_row_group_idx != 1);
-        let (reads, _files) = build_scan_source(&table, Some(prune_the_second), None);
+        let (reads, _files) =
+            build_scan_source_with_fresh_caches(&table, Some(prune_the_second), None);
 
-        let claimed = take_claim(&reads);
+        let claimed = take_fetcher_input(&reads);
 
         let Some(FetcherInput::File(file)) = claimed else {
             panic!("the file is all the scan has to claim");
@@ -2750,7 +2754,7 @@ mod tests {
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
 
-        let claimed = [take_claim(&reads), take_claim(&reads)];
+        let claimed = [take_fetcher_input(&reads), take_fetcher_input(&reads)];
 
         let [
             Some(FetcherInput::File(file)),
@@ -2840,7 +2844,7 @@ mod tests {
                 cache_deleted_rows(&deletes);
             }
 
-            let (in_memory, reads, _files) = fill_scan_source(&table, None);
+            let (in_memory, reads, _files) = build_scan_source_with_current_caches(&table, None);
 
             let waits_in_memory = !Receiver::is_empty(&in_memory);
             assert_eq!(
@@ -2859,10 +2863,11 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), None, Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 3]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = fill_scan_source(&table, None);
+        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
 
-        let claimed_in_memory = claim_as_a_fetcher(&in_memory, &files);
-        let claimed_reads: Vec<FetcherInput> = std::iter::from_fn(|| take_claim(&reads)).collect();
+        let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &files);
+        let claimed_reads: Vec<FetcherInput> =
+            std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
 
         let list_row_group = |row_group: &QueryRowGroupMetadata| {
             (row_group.index(), row_group.awaits_deleted_rows())
@@ -2888,9 +2893,9 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 1]);
         cache_deleted_rows(&deletes_before);
-        let (_, reads, _files) = fill_scan_source(&table, None);
+        let (_, reads, _files) = build_scan_source_with_current_caches(&table, None);
 
-        let claimed = take_claim(&reads);
+        let claimed = take_fetcher_input(&reads);
 
         let Some(FetcherInput::File(file)) = claimed else {
             panic!("the file's second object is still to be read");
@@ -2905,10 +2910,10 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = fill_scan_source(&table, None);
+        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
         memory_ctx().deleted_rows_cache().clear();
 
-        let Some(FetcherInput::File(claimed)) = take_claim(&in_memory) else {
+        let Some(FetcherInput::File(claimed)) = take_fetcher_input(&in_memory) else {
             panic!("the file waits among the row groups expected to be in memory");
         };
         let handed_back = files.take_cached_deleted_rows(claimed, 0);
@@ -2916,7 +2921,7 @@ mod tests {
         let file = files.take_file_missing_deletes().unwrap();
         let row_groups_left_to_the_fetcher = file.row_groups().len();
         files.release(file, &Arc::new(build_empty_bitmap()));
-        let claimed_once_released = claim_as_a_fetcher(&in_memory, &files);
+        let claimed_once_released = drain_in_memory_row_groups(&in_memory, &files);
 
         assert!(handed_back.is_none() && !is_scan_drained);
         assert_eq!(row_groups_left_to_the_fetcher, 2);
@@ -2971,10 +2976,10 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (in_memory, _reads, files) = fill_scan_source(&table, Some(order));
+        let (in_memory, _reads, files) = build_scan_source_with_current_caches(&table, Some(order));
         memory_ctx().deleted_rows_cache().clear();
 
-        let handed_back = claim_as_a_fetcher(&in_memory, &files);
+        let handed_back = drain_in_memory_row_groups(&in_memory, &files);
         let left_to_the_fetchers: Vec<FileAwaitingDeletes> =
             std::iter::from_fn(|| files.take_file_missing_deletes()).collect();
 
@@ -2989,7 +2994,7 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = fill_scan_source(&table, None);
+        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
         // A claim that asked the cache for the file's deleted rows would
         // find none and leave the file to a fetcher.
         memory_ctx().deleted_rows_cache().clear();
@@ -3016,7 +3021,8 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (in_memory, _reads, _files) = fill_scan_source(&table, Some(order));
+        let (in_memory, _reads, _files) =
+            build_scan_source_with_current_caches(&table, Some(order));
 
         let claimed_and_dropped = std::iter::from_fn(|| in_memory.steal()).count();
 
@@ -3034,9 +3040,10 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, files) = build_scan_source(&table, None, Some(order));
+        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
 
-        let mut claimed: Vec<FetcherInput> = std::iter::from_fn(|| take_claim(&reads)).collect();
+        let mut claimed: Vec<FetcherInput> =
+            std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
         let Some(FetcherInput::File(file)) = claimed.pop() else {
             panic!("every file's deleted positions are still to be read");
         };
