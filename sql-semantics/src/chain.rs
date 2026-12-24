@@ -22,20 +22,6 @@ use dispatch::{
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
-/// The body of a function Verus trusts and does not read.
-#[cfg(not(verus_only))]
-macro_rules! trusted_body {
-    ($body:expr) => {
-        $body
-    };
-}
-#[cfg(verus_only)]
-macro_rules! trusted_body {
-    ($body:expr) => {
-        unimplemented!()
-    };
-}
-
 verus! {
 
 /// An item that says which worker it has to go to.
@@ -152,6 +138,17 @@ impl<U: 'static> StepFactory<U> {
                 &&& step.definition() == definition
                 &&& step.history() == Seq::<Taken<I, O>>::empty()
             }
+    }
+
+    /// Moves `step` to the worker that runs it.
+    #[verifier::external_body]
+    pub fn from_step(step: U) -> (factory: StepFactory<U>) where U: Send
+        ensures
+            forall|created: U| #[trigger] factory.can_create(created) ==> created == step,
+    {
+        trusted_body!(StepFactory {
+            create: Box::new(move |_| Built { inner: step, evictor: None }),
+        })
     }
 
     /// Creates what `wrap` returns for the step this creates.
@@ -292,12 +289,12 @@ impl<O: Send + 'static> Chain<O> {
             forall|w: int|
                 0 <= w < factories.len() ==> (#[trigger] factories[w]).creates(definitions@[w]),
             forall|sent: Seq<Seq<O>>, w: int, i: int|
-                self.can_send(sent, false) && 0 <= w < sent.len() && 0 <= i < sent[w].len()
+                sent.len() == self.worker_count() && self.can_send(sent, false) && 0 <= w < sent.len() && 0 <= i < sent[w].len()
                     ==> channels.can_carry(#[trigger] sent[w][i]),
             forall|sent: Seq<Seq<O>>, received: Seq<Seq<O>>, w: int, i: int|
-                self.can_send(sent, false) && #[trigger] channels.can_deliver(sent, received, false)
+                sent.len() == self.worker_count() && self.can_send(sent, false) && #[trigger] channels.can_deliver(sent, received, false)
                     && 0 <= w < received.len() && 0 <= i < received[w].len()
-                    ==> definitions@[w].accepts(#[trigger] received[w][i]),
+                    ==> definitions@[w].accepts(received[w].take(i), #[trigger] received[w][i]),
         ensures
             chain.worker_count() == self.worker_count(),
             forall|next: Seq<Seq<Next>>, is_finished: bool| #[trigger]

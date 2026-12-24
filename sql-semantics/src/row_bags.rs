@@ -306,8 +306,9 @@ pub proof fn put_one_in<K>(bags: Map<K, Rows>, key: K, bag: Rows)
     assert(bags.insert(key, bag).remove(key) =~= bags);
 }
 
-/// The rows of all items together, where `rows_of` says which rows an item has.
-pub open spec fn rows_of_items<T>(items: Seq<T>, rows_of: spec_fn(T) -> Rows) -> Rows
+/// The rows of all items together, where `rows_of` says which rows an item has. A row
+/// can be any value here, such as one that knows its place.
+pub open spec fn rows_of_items<T, V>(items: Seq<T>, rows_of: spec_fn(T) -> Multiset<V>) -> Multiset<V>
     decreases items.len(),
 {
     if items.len() == 0 {
@@ -317,7 +318,7 @@ pub open spec fn rows_of_items<T>(items: Seq<T>, rows_of: spec_fn(T) -> Rows) ->
     }
 }
 
-pub proof fn rows_of_both<T>(first: Seq<T>, second: Seq<T>, rows_of: spec_fn(T) -> Rows)
+pub proof fn rows_of_both<T, V>(first: Seq<T>, second: Seq<T>, rows_of: spec_fn(T) -> Multiset<V>)
     ensures
         rows_of_items(first + second, rows_of) == rows_of_items(first, rows_of).add(
             rows_of_items(second, rows_of),
@@ -340,7 +341,7 @@ pub proof fn rows_of_both<T>(first: Seq<T>, second: Seq<T>, rows_of: spec_fn(T) 
 }
 
 /// It does not matter whether the items are in one list or in several.
-pub proof fn rows_of_lists<T>(lists: Seq<Seq<T>>, rows_of: spec_fn(T) -> Rows)
+pub proof fn rows_of_lists<T, V>(lists: Seq<Seq<T>>, rows_of: spec_fn(T) -> Multiset<V>)
     ensures
         rows_of_items(lists.flatten_alt(), rows_of) == rows_of_items(
             lists,
@@ -354,7 +355,7 @@ pub proof fn rows_of_lists<T>(lists: Seq<Seq<T>>, rows_of: spec_fn(T) -> Rows)
     }
 }
 
-pub proof fn take_item_out<T>(items: Seq<T>, i: int, rows_of: spec_fn(T) -> Rows)
+pub proof fn take_item_out<T, V>(items: Seq<T>, i: int, rows_of: spec_fn(T) -> Multiset<V>)
     requires
         0 <= i < items.len(),
     ensures
@@ -384,10 +385,10 @@ pub proof fn take_item_out<T>(items: Seq<T>, i: int, rows_of: spec_fn(T) -> Rows
 }
 
 /// Of fewer items there are no other rows, whatever order the items are in.
-pub proof fn fewer_items_have_fewer_rows<T>(
+pub proof fn fewer_items_have_fewer_rows<T, V>(
     some: Seq<T>,
     all: Seq<T>,
-    rows_of: spec_fn(T) -> Rows,
+    rows_of: spec_fn(T) -> Multiset<V>,
 )
     requires
         some.to_multiset().subset_of(all.to_multiset()),
@@ -410,15 +411,15 @@ pub proof fn fewer_items_have_fewer_rows<T>(
 }
 
 /// Items without rows can be left out.
-pub proof fn items_without_rows_do_not_matter<T>(
+pub proof fn items_without_rows_do_not_matter<T, V>(
     some: Seq<T>,
     all: Seq<T>,
     is_included: spec_fn(T) -> bool,
-    rows_of: spec_fn(T) -> Rows,
+    rows_of: spec_fn(T) -> Multiset<V>,
 )
     requires
         some.to_multiset() == all.to_multiset().filter(is_included),
-        forall|item: T| !is_included(item) ==> #[trigger] rows_of(item) == Multiset::<Row>::empty(),
+        forall|item: T| !is_included(item) ==> #[trigger] rows_of(item) == Multiset::<V>::empty(),
     ensures
         rows_of_items(some, rows_of) == rows_of_items(all, rows_of),
     decreases all.len(),

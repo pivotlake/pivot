@@ -1,17 +1,12 @@
-//! The interface of a step of a pipeline, and what a wrapper around one has to
-//! prove.
+//! The interface of a step of a pipeline.
 //!
 //! A step takes items in and sends items on, like the page decoder or a map. Its
 //! [`StepDefinition`] is about its whole history: the items it took in, each with
 //! what it sent from then until it took in the next. Nothing is sent before the
 //! first item.
 //!
-//! A wrapper carries info past a step that does not know about it. It is a step
-//! itself, proved against [`AddsInfo`] or [`KeepsInfo`] of the wrapped step's
-//! definition, for any step.
-//!
-//! The proof is about what is sent, not about getting there: a wrapper that never
-//! calls the step's `run` could wait forever, but not send anything wrong.
+//! The proof is about what is sent, not about getting there: a step could wait
+//! forever or fail, but not send anything wrong.
 
 use crate::batch::Batch;
 use crate::value::Row;
@@ -35,6 +30,12 @@ pub struct StepError {
 #[verifier::external_body]
 pub struct OperatorIO {
     phantom: PhantomData<()>,
+}
+
+/// The error of a step that got something it cannot go on with.
+#[verifier::external_body]
+pub fn create_error(message: &'static str) -> StepError {
+    trusted_body!(StepError::Operator(message.into()))
 }
 
 /// Where a step sends its items.
@@ -74,8 +75,8 @@ pub open spec fn items_sent<I, O>(history: Seq<Taken<I, O>>) -> Seq<O> {
 
 /// What a step has to send.
 pub trait StepDefinition<I, O>: Sized {
-    /// Which items the step can be given.
-    spec fn accepts(&self, item: I) -> bool;
+    /// Whether `item` can come after the items `earlier`.
+    spec fn accepts(&self, earlier: Seq<I>, item: I) -> bool;
 
     /// Whether `history` is right: all of it when `is_finished`, and otherwise what
     /// happened so far.
@@ -110,6 +111,17 @@ pub open spec fn is_continued<I, O>(
     &&& sent_before.is_prefix_of(sent_after)
     &&& after == continue_history(before, sent_between(sent_before, sent_after))
     &&& before.len() == 0 ==> sent_after == sent_before
+}
+
+/// A step that sends nothing leaves the history as it is.
+pub proof fn nothing_was_sent<I, O>(history: Seq<Taken<I, O>>, sent: Seq<O>)
+    ensures
+        continue_history(history, sent_between(sent, sent)) == history,
+{
+    if history.len() > 0 {
+        assert(history.last().sent + sent_between(sent, sent) =~= history.last().sent);
+        assert(continue_history(history, sent_between(sent, sent)) =~= history);
+    }
 }
 
 pub trait Step<I, O, D: StepDefinition<I, O>>: Sized {
@@ -153,7 +165,7 @@ pub trait Step<I, O, D: StepDefinition<I, O>>: Sized {
         requires
             old(self).invariant(),
             old(self).is_ready(),
-            old(self).definition().accepts(item),
+            old(self).definition().accepts(items_taken(old(self).history()), item),
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
@@ -217,7 +229,7 @@ pub ghost struct MapsEach<I, O> {
 }
 
 impl<I, O> StepDefinition<I, O> for MapsEach<I, O> {
-    open spec fn accepts(&self, item: I) -> bool {
+    open spec fn accepts(&self, earlier: Seq<I>, item: I) -> bool {
         (self.domain)(item)
     }
 
@@ -243,7 +255,7 @@ pub open spec fn all_rows<B: Batch>(batches: Seq<B>) -> Seq<Row> {
 }
 
 impl<I, B: Batch> StepDefinition<I, B> for SendsRows<I> {
-    open spec fn accepts(&self, item: I) -> bool {
+    open spec fn accepts(&self, earlier: Seq<I>, item: I) -> bool {
         (self.domain)(item)
     }
 
@@ -255,89 +267,6 @@ impl<I, B: Batch> StepDefinition<I, B> for SendsRows<I> {
                 ||| all_rows(sent).is_prefix_of((self.rows_of)(item)) && i == history.len() - 1
                     && !is_finished
             }
-    }
-}
-
-/// An item with something the wrapped steps do not know about, such as the
-/// worker that asked for it.
-pub struct WithInfo<Info, T> {
-    pub info: Info,
-    pub item: T,
-}
-
-pub open spec fn with_info<Info, T>(info: Info, items: Seq<T>) -> Seq<WithInfo<Info, T>> {
-    items.map_values(|item: T| WithInfo { info, item })
-}
-
-pub open spec fn without_info<Info, T>(items: Seq<WithInfo<Info, T>>) -> Seq<T> {
-    items.map_values(|item: WithInfo<Info, T>| item.item)
-}
-
-pub open spec fn all_have_info<Info, T>(items: Seq<WithInfo<Info, T>>, info: Info) -> bool {
-    forall|i: int| 0 <= i < items.len() ==> (#[trigger] items[i]).info == info
-}
-
-/// Sends what `definition` says, each with the info of the item it was sent after.
-pub ghost struct KeepsInfo<D> {
-    pub definition: D,
-}
-
-impl<Info, I, O, D: StepDefinition<I, O>> StepDefinition<
-    WithInfo<Info, I>,
-    WithInfo<Info, O>,
-> for KeepsInfo<D> {
-    open spec fn accepts(&self, item: WithInfo<Info, I>) -> bool {
-        self.definition.accepts(item.item)
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<WithInfo<Info, I>, WithInfo<Info, O>>>,
-        is_finished: bool,
-    ) -> bool {
-        &&& self.definition.allows(
-            history.map_values(
-                |taken: Taken<WithInfo<Info, I>, WithInfo<Info, O>>|
-                    Taken { item: taken.item.item, sent: without_info(taken.sent) },
-            ),
-            is_finished,
-        )
-        &&& forall|i: int|
-            0 <= i < history.len() ==> all_have_info(
-                (#[trigger] history[i]).sent,
-                history[i].item.info,
-            )
-    }
-}
-
-/// Sends what `definition` says, each with `info`.
-pub ghost struct AddsInfo<Info, D> {
-    pub info: Info,
-    pub definition: D,
-}
-
-impl<Info, I, O, D: StepDefinition<I, O>> StepDefinition<I, WithInfo<Info, O>> for AddsInfo<
-    Info,
-    D,
-> {
-    open spec fn accepts(&self, item: I) -> bool {
-        self.definition.accepts(item)
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<I, WithInfo<Info, O>>>,
-        is_finished: bool,
-    ) -> bool {
-        &&& self.definition.allows(
-            history.map_values(
-                |taken: Taken<I, WithInfo<Info, O>>|
-                    Taken { item: taken.item, sent: without_info(taken.sent) },
-            ),
-            is_finished,
-        )
-        &&& forall|i: int|
-            0 <= i < history.len() ==> all_have_info((#[trigger] history[i]).sent, self.info)
     }
 }
 

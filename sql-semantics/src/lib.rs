@@ -6,29 +6,25 @@
 //! - `value`, `expression` and `operator` define which rows each step of a plan
 //!   returns. They never run and are as simple as possible, so that a person can
 //!   check them by reading. Verus cannot tell whether they match SQL.
-//! - `verified_operator` is the interface of an operator, and what it has to prove.
-//!   It knows nothing about tables.
-//! - `batch` and `table_reads` say what pivot promises about its own code: what
-//!   the functions on a batch do, and what comes back for a request sent into the
-//!   injector. `arrow_batch` is the code behind `batch`, for Arrow batches, and
-//!   `request_injector` is the injector.
-//! - `verified_query` is what has to be proved about a whole query: that what all
-//!   workers send together is the answer.
-//! - `step` is the interface of a step of a pipeline, and what a wrapper around one
-//!   has to prove.
+//! - `query` says what it means that a query returns the right rows.
+//! - `batch` says what the functions on a batch do. `arrow_batch` is the code behind
+//!   it, for Arrow batches.
+//! - `step` is the interface of a step of a pipeline.
 //! - `chain` says what pivot promises about running a chain of steps on several
 //!   workers: which worker runs which step, and where the items in the channels
 //!   between two steps go. `run_on_dispatch` is the code behind it.
-//! - `scan_steps` says what pivot promises about the steps of a scan.
-//!   `parquet_scan` has these steps, for a Parquet table.
+//! - `table_reads` says what a request for rows of a table asks for, and
+//!   `request_injector` where a step sends one.
+//! - `scan_steps` says what pivot promises about a scan, from the requests to the
+//!   batches. `parquet_scan` is the code behind it, for a Parquet table.
 //!
-//! Verus does not read `arrow_batch`, `request_injector`, `run_on_dispatch` and
-//! `parquet_scan`.
+//! Verus does not read `arrow_batch`, `run_on_dispatch` and `parquet_scan`, nor the
+//! parts of the other modules that are marked `#[cfg(not(verus_only))]`.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
-//! definitions are right, `row_bags` has facts that operator proofs share, and
-//! `examples` has a query, wrappers and the setup of a scan written against the
-//! interfaces.
+//! definitions are right, `row_bags` has facts that other proofs share, and `examples`
+//! has a whole query written against the interfaces. Its last function builds the
+//! chain for the query, and ensures that the chain returns the right rows.
 //!
 //! Check everything with:
 //!
@@ -53,6 +49,20 @@
     )
 )]
 
+/// The body of a function Verus trusts and does not read.
+#[cfg(not(verus_only))]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        $body
+    };
+}
+#[cfg(verus_only)]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        unimplemented!()
+    };
+}
+
 #[cfg(not(verus_only))]
 mod arrow_batch;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -67,7 +77,9 @@ pub mod expression;
 pub mod operator;
 #[cfg(not(verus_only))]
 pub mod parquet_scan;
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod query;
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod request_injector;
 #[cfg(not(verus_only))]
 pub mod run_on_dispatch;
@@ -79,10 +91,6 @@ pub mod step;
 pub mod table_reads;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod value;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod verified_operator;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod verified_query;
 
 pub mod examples;
 #[cfg(verus_only)]

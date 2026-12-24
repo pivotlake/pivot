@@ -6,9 +6,9 @@ use crate::batch::is_null_or;
 use crate::expression::{CompareType, Expression};
 #[cfg(verus_only)]
 use crate::operator::filter;
+use crate::query::QueryDefinition;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
-use crate::verified_query::QueryDefinition;
 use vstd::prelude::*;
 
 verus! {

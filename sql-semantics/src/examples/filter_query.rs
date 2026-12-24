@@ -1,31 +1,46 @@
 //! The whole query around [`FilterColumnsFirst`]: `SELECT * FROM table WHERE
-//! column = constant`.
+//! column = constant`, as a chain of steps.
 
-use super::filter_columns_first::{FilterColumnsFirst, FilterRequested, ReadFor};
 #[cfg(verus_only)]
-use super::filter_columns_first::{is_first_request, owed, requested_rows};
+use super::carry_info::WithInfo;
+use super::filter_columns_first::{FilterColumnsFirst, ReadFor};
+#[cfg(verus_only)]
+use super::filter_columns_first::{
+    FiltersRequested, can_start, is_first_request, is_second_request, owed, requested_rows,
+};
 use super::integer_equals::IntegerEquals;
+#[cfg(verus_only)]
+use super::locate_rows::{
+    LocatedBatch, are_located_for, rows_of_batches, rows_of_two_located_lists,
+};
+use super::pending_reads::TableReads;
+#[cfg(verus_only)]
+use super::return_rows::rows_are_at_their_reader;
+use super::return_rows::turn_pages_into_rows;
+#[cfg(verus_only)]
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::batch::has_columns;
+use crate::chain::{Chain, StepFactory};
+#[cfg(verus_only)]
+use crate::chain::{arrives_at_its_worker, step_can_send, steps_can_send};
+#[cfg(verus_only)]
+use crate::query::{QueryDefinition, accepts_table, rows_of_workers, table_rows};
+use crate::request_injector::MarkHandled;
+#[cfg(verus_only)]
+use crate::request_injector::{RequestPlan, are_handed_out};
 #[cfg(verus_only)]
 use crate::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
+use crate::scan_steps::Table;
 #[cfg(verus_only)]
-use crate::step::all_rows;
-use crate::step::{Sender, StepError, WithInfo};
-use crate::table_reads::{ReadRequest, RowSelection, Table};
+use crate::step::{Step, StepDefinition, Taken, all_rows, items_sent, items_taken};
+use crate::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
-use crate::table_reads::{ReadRows, TableReads};
+use crate::table_reads::{
+    Request, RequestedRow, arrive_once, can_be_read, is_from_table, view_requests,
+};
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
-#[cfg(verus_only)]
-use crate::verified_operator::OperatorDefinition;
-use crate::verified_operator::VerifiedOperator;
-use crate::verified_query::VerifiedQuery;
-#[cfg(verus_only)]
-use crate::verified_query::{
-    QueryDefinition, accepts_table, requests_of_worker, rows_of_workers, table_rows,
-};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -39,8 +54,18 @@ broadcast use {
     vstd::set::group_set_lemmas,
 };
 
-pub struct FilterQuery {
-    pub query: IntegerEquals,
+/// The part of the first requests that `worker` reads.
+spec fn requests_of_worker(
+    all: TableReads<ReadFor>,
+    worker_of: spec_fn(ReadFor) -> int,
+    worker: int,
+) -> TableReads<ReadFor> {
+    TableReads {
+        pending: all.pending.restrict(
+            all.pending.dom().filter(|info: ReadFor| worker_of(info) == worker),
+        ),
+        ..all
+    }
 }
 
 /// The bags of the requests handed to the first `worker_count` workers.
@@ -178,101 +203,474 @@ proof fn covers_one_more(
     }
 }
 
-impl<B: Batch> VerifiedQuery<IntegerEquals, ReadFor, B> for FilterQuery {
-    type Definition = FilterRequested;
-
-    type Operator = FilterColumnsFirst<B>;
-
-    open spec fn query(&self) -> IntegerEquals {
-        self.query
-    }
-
-    open spec fn operator_definition(&self) -> FilterRequested {
-        FilterRequested { query: self.query }
-    }
-
-    closed spec fn are_first_requests(&self, all: TableReads<ReadFor>) -> bool {
-        covers_row_groups(self.query, all, all.table.len() as int)
-    }
-
-    fn create_operator(&self) -> FilterColumnsFirst<B> {
-        let IntegerEquals { column, constant, column_count } = self.query;
-        FilterColumnsFirst::create(
-            FilterRequested { query: IntegerEquals { column, constant, column_count } },
-        )
-    }
-
-    fn send_first_requests<T: Table, I: Sender<WithInfo<ReadFor, ReadRequest>>>(
-        &self,
-        table: &T,
-        injector: &mut I,
-    ) -> Result<(), StepError> {
-        let ghost none = TableReads::<ReadFor>::none(table.row_groups());
-        let row_group_count = table.count_row_groups();
-        let mut row_group: usize = 0;
-        proof {
-            assert(owed(self.query, none).dom() =~= Set::empty());
-            assert(none.table.take(0) =~= Seq::empty());
-            assert(self.query.expected_output(Multiset::empty()) =~= Multiset::empty());
-            assert(injector.sent() =~= Seq::empty());
+/// Whether `requests` ask for the filtered column of the first `row_group_count` row
+/// groups, and are what is pending in `all`.
+spec fn are_first_requests(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    requests: Seq<ReadRequest>,
+    row_group_count: int,
+) -> bool {
+    &&& accepts_table(query, all.table)
+    &&& covers_row_groups(query, all, row_group_count)
+    &&& forall|i: int|
+        0 <= i < requests.len() ==> {
+            let request = #[trigger] requests[i];
+            let info = ReadFor::FilteredColumn { row_group: request.row_group };
+            &&& request.row_group < row_group_count
+            &&& can_be_read(request.view_in(all.table))
+            &&& all.pending.contains_key(info)
+            &&& all.request(info) == request.view_in(all.table)
         }
-        while row_group < row_group_count
-            invariant
-                row_group <= row_group_count == table.row_groups().len(),
-                none == TableReads::<ReadFor>::none(table.row_groups()),
-                accepts_table(self.query, none.table),
-                none.can_read_all(injector.sent()),
-                none.after_all_requested(injector.sent()).table == none.table,
-                covers_row_groups(
-                    self.query,
-                    none.after_all_requested(injector.sent()),
-                    row_group as int,
-                ),
-            decreases row_group_count - row_group,
-        {
-            let ghost sent = injector.sent();
-            let ghost reads = none.after_all_requested(sent);
-            if table.count_rows(row_group) > 0 {
-                let columns = vec![self.query.column];
-                let request = WithInfo {
-                    info: ReadFor::FilteredColumn { row_group },
-                    item: ReadRequest { row_group, columns, selection: RowSelection::All },
-                };
-                proof {
-                    assert(columns@ =~= seq![self.query.column]);
-                    covers_one_more(self.query, reads, row_group, Some(request));
-                    assert(sent.push(request).drop_last() =~= sent);
+    &&& forall|i: int, j: int|
+        0 <= i < j < requests.len() ==> (#[trigger] requests[i]).row_group < (
+        #[trigger] requests[j]).row_group
+    &&& forall|info: ReadFor| #[trigger]
+        all.pending.contains_key(info) ==> exists|i: int|
+            0 <= i < requests.len() && info == (ReadFor::FilteredColumn {
+                row_group: (#[trigger] requests[i]).row_group,
+            })
+}
+
+/// Requests the filtered column of every row group that has rows.
+fn list_first_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
+    Vec<ReadRequest>,
+    Ghost<TableReads<ReadFor>>,
+))
+    requires
+        accepts_table(*query, table.row_groups()),
+    ensures
+        listed.1@.table == table.row_groups(),
+        are_first_requests(
+            *query,
+            listed.1@,
+            listed.0@,
+            table.row_groups().len() as int,
+        ),
+{
+    let mut requests: Vec<ReadRequest> = Vec::new();
+    let ghost mut all = TableReads::<ReadFor>::none(table.row_groups());
+    let row_group_count = table.count_row_groups();
+    let mut row_group: usize = 0;
+    proof {
+        assert(owed(*query, all).dom() =~= Set::empty());
+        assert(all.table.take(0) =~= Seq::empty());
+        assert(query.expected_output(Multiset::empty()) =~= Multiset::empty());
+    }
+    while row_group < row_group_count
+        invariant
+            row_group <= row_group_count == table.row_groups().len(),
+            all.table == table.row_groups(),
+            are_first_requests(*query, all, requests@, row_group as int),
+        decreases row_group_count - row_group,
+    {
+        if table.count_rows(row_group) > 0 {
+            let columns = vec![query.column];
+            let request = ReadRequest { row_group, columns, selection: RowSelection::All };
+            let ghost before = all;
+            let ghost earlier = requests@;
+            let ghost info = ReadFor::FilteredColumn { row_group };
+            proof {
+                let request = WithInfo { info, item: request };
+                assert(columns@ =~= seq![query.column]);
+                covers_one_more(*query, all, row_group, Some(request));
+                all = all.after_read_requested(request);
+            }
+            requests.push(request);
+            proof {
+                assert(all.request(info) == request.view_in(all.table));
+                assert forall|i: int| 0 <= i < requests.len() implies {
+                    let request = #[trigger] requests[i];
+                    let info = ReadFor::FilteredColumn { row_group: request.row_group };
+                    &&& request.row_group < row_group + 1
+                    &&& can_be_read(request.view_in(all.table))
+                    &&& all.pending.contains_key(info)
+                    &&& all.request(info) == request.view_in(all.table)
+                } by {
+                    if i < earlier.len() {
+                        assert(requests[i] == earlier[i]);
+                    }
                 }
-                injector.send(request)?;
-            } else {
-                proof {
-                    covers_one_more(self.query, reads, row_group, None);
+                assert forall|other: ReadFor| #[trigger] all.pending.contains_key(other) implies exists|
+                    i: int,
+                |
+                    0 <= i < requests.len() && other == (ReadFor::FilteredColumn {
+                        row_group: (#[trigger] requests[i]).row_group,
+                    }) by {
+                    if other == info {
+                        assert(requests[earlier.len() as int].row_group == row_group);
+                    } else {
+                        assert(before.pending.contains_key(other));
+                        let i = choose|i: int|
+                            0 <= i < earlier.len() && other == (ReadFor::FilteredColumn {
+                                row_group: (#[trigger] earlier[i]).row_group,
+                            });
+                        assert(requests[i] == earlier[i]);
+                    }
                 }
             }
-            row_group += 1;
+        } else {
+            proof {
+                covers_one_more(*query, all, row_group, None);
+            }
         }
-        Ok(())
+        row_group += 1;
     }
+    (requests, Ghost(all))
+}
 
-    proof fn every_worker_can_start(
-        &self,
-        all: TableReads<ReadFor>,
-        worker_of: spec_fn(ReadFor) -> int,
-        worker: int,
-    ) {
+proof fn first_requests_can_be_sent(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    requests: Seq<ReadRequest>,
+    row_group_count: int,
+)
+    requires
+        are_first_requests(query, all, requests, row_group_count),
+    ensures
+        forall|i: int|
+            0 <= i < requests.len() ==> can_be_read(
+                #[trigger] view_requests(requests, all.table)[i],
+            ),
+        view_requests(requests, all.table).no_duplicates(),
+{
+    let viewed = view_requests(requests, all.table);
+    assert forall|i: int| 0 <= i < requests.len() implies can_be_read(#[trigger] viewed[i]) by {
+        assert(can_be_read(requests[i].view_in(all.table)));
     }
+    assert forall|i: int, j: int|
+        0 <= i < viewed.len() && 0 <= j < viewed.len() && i != j implies viewed[i]
+        != viewed[j] by {
+        assert(viewed[i].row_group == requests[i].row_group);
+        assert(viewed[j].row_group == requests[j].row_group);
+    }
+}
 
-    proof fn workers_send_the_answer(
-        &self,
-        all: TableReads<ReadFor>,
-        worker_of: spec_fn(ReadFor) -> int,
-        sent: Seq<Seq<B>>,
-    ) {
-        workers_send_what_is_owed(self.query, all, worker_of, sent);
-        assert(bags_of_first_workers(owed(self.query, all), worker_of, sent.len() as int)
-            =~= owed(self.query, all));
-        assert(all.table.take(all.table.len() as int) =~= all.table);
+/// The worker that reads the request `info` is for.
+spec fn find_worker(all: TableReads<ReadFor>, requests: Seq<Seq<Request>>) -> spec_fn(
+    ReadFor,
+) -> int {
+    |info: ReadFor|
+        choose|w: int|
+            0 <= w < requests.len() && #[trigger] requests[w].contains(all.request(info))
+}
+
+/// What the operator of each worker does.
+spec fn define_operators(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    requests: Seq<Seq<Request>>,
+) -> Seq<FiltersRequested> {
+    Seq::new(
+        requests.len(),
+        |w: int|
+            FiltersRequested {
+                query,
+                start: requests_of_worker(all, find_worker(all, requests), w),
+                requests: requests[w],
+            },
+    )
+}
+
+/// However the first requests are handed out, each worker can start.
+proof fn every_worker_can_start(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    first_requests: Seq<ReadRequest>,
+    row_group_count: int,
+    plan: RequestPlan,
+    requests: Seq<Seq<Request>>,
+    w: int,
+)
+    requires
+        are_first_requests(query, all, first_requests, row_group_count),
+        plan == (RequestPlan {
+            table: all.table,
+            first_requests: view_requests(first_requests, all.table),
+            can_follow: |request: Request| is_second_request(query, request),
+        }),
+        are_handed_out(plan, requests),
+        0 <= w < requests.len(),
+    ensures
+        can_start(define_operators(query, all, requests)[w], plan),
+{
+    let worker_of = find_worker(all, requests);
+    let definition = define_operators(query, all, requests)[w];
+    let start = definition.start;
+    let first = plan.first_requests;
+    pending_requests_have_a_worker(query, all, first_requests, row_group_count, plan, requests);
+    assert forall|request: Request| #[trigger] first.contains(request) implies request.columns
+        == seq![query.column] by {
+        let i = first.index_of(request);
+        let info = ReadFor::FilteredColumn { row_group: first_requests[i].row_group };
+        assert(all.pending.contains_key(info));
+        assert(is_first_request(query, all.table, info, all.pending[info]));
     }
+    assert forall|info: ReadFor| #[trigger] start.pending.contains_key(info) implies {
+        &&& is_first_request(query, start.table, info, start.pending[info])
+        &&& requests[w].contains(start.request(info))
+    } by {
+        assert(all.pending.contains_key(info));
+        assert(worker_of(info) == w);
+        assert(start.request(info) == all.request(info));
+    }
+    assert forall|request: Request| #[trigger] requests[w].contains(request) implies {
+        &&& can_be_read(request)
+        &&& request.table == start.table
+        &&& is_second_request(query, request) || exists|info: ReadFor| #[trigger]
+            start.pending.contains_key(info) && start.request(info) == request
+    } by {
+        let k = requests[w].index_of(request);
+        assert(requests[w][k] == request);
+        if !is_second_request(query, request) {
+            assert(first.contains(request));
+            let i = first.index_of(request);
+            assert(first[i] == first_requests[i].view_in(all.table));
+            let info = ReadFor::FilteredColumn { row_group: first_requests[i].row_group };
+            assert(all.pending.contains_key(info));
+            assert(all.request(info) == request);
+            let v = worker_of(info);
+            assert(requests[v].contains(request));
+            assert(v == w);
+            assert(start.pending.contains_key(info));
+            assert(start.request(info) == request);
+        }
+    }
+}
+
+/// Each first request is read by one of the workers.
+proof fn pending_requests_have_a_worker(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    first_requests: Seq<ReadRequest>,
+    row_group_count: int,
+    plan: RequestPlan,
+    requests: Seq<Seq<Request>>,
+)
+    requires
+        are_first_requests(query, all, first_requests, row_group_count),
+        plan.first_requests == view_requests(first_requests, all.table),
+        are_handed_out(plan, requests),
+    ensures
+        forall|info: ReadFor| #[trigger]
+            all.pending.contains_key(info) ==> {
+                let w = find_worker(all, requests)(info);
+                &&& 0 <= w < requests.len()
+                &&& requests[w].contains(all.request(info))
+            },
+{
+    assert forall|info: ReadFor| #[trigger] all.pending.contains_key(info) implies {
+        let w = find_worker(all, requests)(info);
+        &&& 0 <= w < requests.len()
+        &&& requests[w].contains(all.request(info))
+    } by {
+        let i = choose|i: int|
+            0 <= i < first_requests.len() && info == (ReadFor::FilteredColumn {
+                row_group: (#[trigger] first_requests[i]).row_group,
+            });
+        assert(plan.first_requests[i] == all.request(info));
+        assert(plan.first_requests.contains(all.request(info)));
+    }
+}
+
+/// A batch that reached its worker is accepted, whatever came before it.
+proof fn received_batches_are_accepted<B: Batch>(
+    received: Seq<LocatedBatch<B>>,
+    requests: Seq<Request>,
+    i: int,
+)
+    requires
+        arrive_once(rows_of_batches(received).to_multiset(), requests, false),
+        0 <= i < received.len(),
+    ensures
+        arrive_once(
+            rows_of_batches(received.take(i).push(received[i])).to_multiset(),
+            requests,
+            false,
+        ),
+{
+    let some = received.take(i).push(received[i]);
+    let others = received.skip(i + 1);
+    assert(received =~= some + others);
+    rows_of_two_located_lists(some, others);
+    vstd::seq_lib::lemma_multiset_commutative(rows_of_batches(some), rows_of_batches(others));
+    let all_rows = rows_of_batches(received).to_multiset();
+    let some_rows = rows_of_batches(some).to_multiset();
+    assert(all_rows == some_rows.add(rows_of_batches(others).to_multiset()));
+    assert forall|row: RequestedRow| {
+        let is_requested = requests.contains(row.request) && is_from_table(row);
+        #[trigger] some_rows.count(row) <= if is_requested { 1nat } else { 0 }
+    } by {
+        assert(some_rows.count(row) <= all_rows.count(row));
+    }
+}
+
+/// What all workers send is the answer.
+proof fn workers_send_the_answer<B: Batch>(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    first_requests: Seq<ReadRequest>,
+    plan: RequestPlan,
+    requests: Seq<Seq<Request>>,
+    received: Seq<Seq<LocatedBatch<B>>>,
+    sent: Seq<Seq<B>>,
+)
+    requires
+        are_first_requests(query, all, first_requests, all.table.len() as int),
+        plan.first_requests == view_requests(first_requests, all.table),
+        are_handed_out(plan, requests),
+        received.len() == requests.len(),
+        rows_are_at_their_reader(requests, received, true),
+        steps_can_send(define_operators(query, all, requests), received, sent, true),
+    ensures
+        rows_of_workers(sent) == query.expected_output(table_rows(all.table)),
+{
+    let worker_of = find_worker(all, requests);
+    let definitions = define_operators(query, all, requests);
+    pending_requests_have_a_worker(
+        query,
+        all,
+        first_requests,
+        all.table.len() as int,
+        plan,
+        requests,
+    );
+    assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
+        == add_all(owed(query, requests_of_worker(all, worker_of, w))) by {
+        assert(step_can_send(definitions[w], received[w], sent[w], true));
+        let history = choose|history: Seq<Taken<LocatedBatch<B>, B>>|
+            {
+                &&& #[trigger] definitions[w].allows(history, true)
+                &&& items_taken(history) == received[w]
+                &&& items_sent(history) == sent[w]
+            };
+        assert(are_located_for(received[w], w));
+        assert(arrive_once(rows_of_batches(received[w]).to_multiset(), requests[w], true));
+    }
+    workers_send_what_is_owed(query, all, worker_of, sent);
+    assert(bags_of_first_workers(owed(query, all), worker_of, sent.len() as int) =~= owed(
+        query,
+        all,
+    ));
+    assert(all.table.take(all.table.len() as int) =~= all.table);
+}
+
+/// The chain that answers `query`.
+pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<T::Batch>)
+    requires
+        accepts_table(query, table.row_groups()),
+    ensures
+        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+            answer.can_send(sent, true) ==> rows_of_workers(sent) == query.expected_output(
+                table_rows(table.row_groups()),
+            ),
+{
+    let (first_requests, Ghost(all)) = list_first_requests(&query, table);
+    let ghost first = first_requests@;
+    let ghost row_group_count = table.row_groups().len() as int;
+    let ghost can_follow = |request: Request| is_second_request(query, request);
+    proof {
+        first_requests_can_be_sent(query, all, first, row_group_count);
+    }
+    let (injector, senders) = table.create_injector(first_requests, Ghost(can_follow));
+    let ghost requests = injector.requests();
+    let ghost plan = RequestPlan {
+        table: all.table,
+        first_requests: view_requests(first, all.table),
+        can_follow,
+    };
+    let ghost definitions = define_operators(query, all, requests);
+    let mut operators: Vec<StepFactory<MarkHandled<FilterColumnsFirst<T::Batch>>>> = Vec::new();
+    for sender in iter: senders
+        invariant
+            iter.seq() == senders@,
+            operators.len() == iter.index(),
+            senders.len() == requests.len(),
+            definitions == define_operators(query, all, requests),
+            plan == (RequestPlan {
+                table: all.table,
+                first_requests: view_requests(first, all.table),
+                can_follow: |request: Request| is_second_request(query, request),
+            }),
+            are_first_requests(query, all, first, row_group_count),
+            are_handed_out(plan, requests),
+            forall|w: int|
+                0 <= w < senders.len() ==> {
+                    let sender = #[trigger] senders[w];
+                    &&& sender.plan() == plan
+                    &&& sender.requests() == requests[w]
+                    &&& sender.sent() == Seq::<Request>::empty()
+                },
+            forall|w: int|
+                0 <= w < operators.len() ==> (#[trigger] operators[w]).creates(definitions[w]),
+    {
+        let ghost w = operators.len() as int;
+        proof {
+            every_worker_can_start(query, all, first, row_group_count, plan, requests, w);
+            assert(senders[w] == sender);
+        }
+        let IntegerEquals { column, constant, column_count } = query;
+        let handled_rows = sender.count_handled_rows();
+        let operator = FilterColumnsFirst::create(
+            IntegerEquals { column, constant, column_count },
+            sender,
+            Ghost(definitions[w].start),
+        );
+        operators.push(StepFactory::from_step(MarkHandled::wrap(operator, handled_rows)));
+    }
+    proof {
+        assert forall|w: int, i: int|
+            0 <= w < requests.len() && 0 <= i < requests[w].len() implies can_be_read(
+            #[trigger] requests[w][i],
+        ) by {}
+    }
+    let rows = turn_pages_into_rows(
+        table.read_pages(injector),
+        table.create_range_cutters(),
+        table.create_decoders(),
+        Ghost(requests),
+    );
+    let channels = rows.return_to_worker();
+    proof {
+        assert forall|
+            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
+            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            w: int,
+            i: int,
+        |
+            sent.len() == rows.worker_count() && rows.can_send(sent, false)
+                && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
+                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+            LocatedBatch<T::Batch>,
+            T::Batch,
+        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+            assert(arrives_at_its_worker(sent, received, false));
+            assert(rows_are_at_their_reader(requests, received, false));
+            assert(are_located_for(received[w], w));
+            received_batches_are_accepted(received[w], requests[w], i);
+        }
+    }
+    let answer = rows.chain(channels, operators, Ghost(definitions));
+    proof {
+        assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+            answer.can_send(sent, true) implies rows_of_workers(sent) == query.expected_output(
+            table_rows(table.row_groups()),
+        ) by {
+            let (batches, received) = choose|
+                batches: Seq<Seq<LocatedBatch<T::Batch>>>,
+                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            |
+                {
+                    &&& batches.len() == rows.worker_count()
+                    &&& #[trigger] rows.can_send(batches, true)
+                    &&& #[trigger] channels.can_deliver(batches, received, true)
+                    &&& steps_can_send(definitions, received, sent, true)
+                };
+            assert(arrives_at_its_worker(batches, received, true));
+            workers_send_the_answer(query, all, first, plan, requests, received, sent);
+        }
+    }
+    answer
 }
 
 } // verus!

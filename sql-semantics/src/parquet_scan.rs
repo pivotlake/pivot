@@ -1,22 +1,25 @@
-//! The steps of pivot's scan of a Parquet table, for proved code to chain.
+//! Pivot's scan of a Parquet table, for proved code to chain steps to.
 //!
 //! Verus does not read this file. It has to do what `scan_steps` says.
 
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
-use crate::request_injector::RequestInjector;
+use crate::request_injector::{RequestInjector, RequestSender};
 use crate::run_on_dispatch::DispatchStep;
-use crate::scan_steps::{CutsReads, DecodeRange, Page};
+use crate::scan_steps::{CutsRequests, DecodeRange, Page, Table};
 use crate::step::SendsRows;
+use crate::table_reads::{ReadRequest, Request, RowSelection};
+use arrow_array::RecordBatch;
 use dispatch::{
-    DataFlowDispatcher, OperatorSpec, RECORD_BATCH_SIZE, RootUnaryOperatorFactory, UnaryFactory,
-    shared_work_queue, stealable,
+    DataFlowDispatcher, OperatorSpec, Projection, RECORD_BATCH_SIZE, RootUnaryOperatorFactory,
+    UnaryFactory, shared_work_queue, stealable,
 };
 use parquet_engine::{
-    DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, RangeCutterFactory,
-    RowGroupFetcherFactory, WorkerAllocator,
+    DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, ParquetTable,
+    QueryRowGroupMetadata, RangeCutterFactory, RowGroupFetcherFactory, WorkerAllocator,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use vstd::prelude::{FnSpec, Ghost};
 
 impl ReturnsToWorker for DecompressedPage {
     fn worker_id(&self) -> usize {
@@ -26,17 +29,63 @@ impl ReturnsToWorker for DecompressedPage {
 
 impl Page for DecompressedPage {}
 
-impl DecodeRange for parquet_engine::DecodeRange {}
+impl DecodeRange for parquet_engine::DecodeRange {
+    fn read_row_group(&self) -> usize {
+        self.metadata().index()
+    }
+
+    fn read_first_column(&self) -> usize {
+        self.metadata().projection().indices()[0]
+    }
+
+    fn read_first_row(&self) -> u32 {
+        self.rows().start
+    }
+
+    fn count_requested_rows(&self) -> u32 {
+        count_rows(self.metadata())
+    }
+}
+
+/// How many rows `read` asks for.
+pub(crate) fn count_rows(read: &QueryRowGroupMetadata) -> u32 {
+    match read.selection() {
+        parquet_engine::RowSelection::All => read.num_rows() as u32,
+        parquet_engine::RowSelection::Range(rows) => rows.len() as u32,
+        parquet_engine::RowSelection::Indices(positions) => positions.len() as u32,
+    }
+}
+
+/// The read of `table` that `request` asks for.
+pub(crate) fn create_read(table: &ParquetTable, request: ReadRequest) -> QueryRowGroupMetadata {
+    let ReadRequest {
+        row_group,
+        columns,
+        selection,
+    } = request;
+    let selection = match selection {
+        RowSelection::All => parquet_engine::RowSelection::All,
+        RowSelection::Positions(positions) => {
+            parquet_engine::RowSelection::Indices(positions.into())
+        }
+    };
+    // Nothing comes back for such a request.
+    assert!(!columns.is_empty(), "a request reads a column");
+    let columns = Arc::new(Projection::columns(columns));
+    let read = QueryRowGroupMetadata::new(table, row_group, selection, columns);
+    assert!(count_rows(&read) > 0, "a request reads a row");
+    read
+}
 
 /// The range cutter of pivot's scan.
 pub type RangeCutter = DispatchStep<
     <RangeCutterFactory as UnaryFactory<DecompressedPage, parquet_engine::DecodeRange>>::Unary,
-    CutsReads,
+    CutsRequests,
 >;
 
 /// The page decoder of pivot's scan.
 pub type Decoder = DispatchStep<
-    <DecoderFactory as UnaryFactory<parquet_engine::DecodeRange, arrow_array::RecordBatch>>::Unary,
+    <DecoderFactory as UnaryFactory<parquet_engine::DecodeRange, RecordBatch>>::Unary,
     SendsRows<parquet_engine::DecodeRange>,
 >;
 
@@ -49,66 +98,108 @@ pub enum UnsupportedScan {
     DeletedRows,
 }
 
-/// Reads what `requests` asks for, up to its decompressed pages. A worker is done
-/// once it handled all rows it read and no first request is left.
-pub fn read_pages(
-    dispatcher: &DataFlowDispatcher,
-    requests: &RequestInjector,
-) -> Chain<DecompressedPage> {
-    let worker_count = dispatcher.worker_count();
-    let topology = dispatcher.topology();
-    let workers_left = Arc::new(AtomicUsize::new(worker_count));
-    let fetchers =
-        shared_work_queue(worker_count)
-            .into_iter()
-            .enumerate()
-            .map(|(worker, cache_misses)| {
+/// A Parquet table, scanned by the workers of a dispatcher.
+pub struct ParquetScan {
+    dispatcher: DataFlowDispatcher,
+    table: Arc<ParquetTable>,
+}
+
+impl ParquetScan {
+    pub fn new(
+        dispatcher: &DataFlowDispatcher,
+        table: Arc<ParquetTable>,
+    ) -> Result<Self, UnsupportedScan> {
+        let mut row_groups = table.row_groups().iter();
+        if row_groups.any(|row_group| row_group.deleted_rows.is_some()) {
+            return Err(UnsupportedScan::DeletedRows);
+        }
+        Ok(Self {
+            dispatcher: dispatcher.clone(),
+            table,
+        })
+    }
+}
+
+impl Table for ParquetScan {
+    type Page = DecompressedPage;
+    type Range = parquet_engine::DecodeRange;
+    type Batch = RecordBatch;
+    type RangeCutter = RangeCutter;
+    type Decoder = Decoder;
+
+    fn count_row_groups(&self) -> usize {
+        self.table.row_groups().len()
+    }
+
+    fn count_rows(&self, row_group: usize) -> u32 {
+        self.table.row_groups()[row_group].num_rows as u32
+    }
+
+    fn count_workers(&self) -> usize {
+        self.dispatcher.worker_count()
+    }
+
+    fn create_injector(
+        &self,
+        first_requests: Vec<ReadRequest>,
+        _can_follow: Ghost<FnSpec<(Request,), bool>>,
+    ) -> (RequestInjector, Vec<RequestSender>) {
+        RequestInjector::create(self.table.clone(), first_requests, self.count_workers())
+    }
+
+    /// A worker is done once it handled all rows it read and no first request is left.
+    fn read_pages(&self, injector: RequestInjector) -> Chain<DecompressedPage> {
+        let worker_count = self.count_workers();
+        let topology = self.dispatcher.topology();
+        let workers_left = Arc::new(AtomicUsize::new(worker_count));
+        let fetchers = shared_work_queue(worker_count).into_iter().enumerate().map(
+            |(worker, cache_misses)| {
                 RootUnaryOperatorFactory::new(
                     RowGroupFetcherFactory::new(
-                        requests.table().get_read_medium(),
+                        injector.table().get_read_medium(),
                         true, // reads_ahead_of_cpu_work
-                        requests.create_receiver(worker),
+                        injector.create_receiver(worker),
                         // Stays empty: only what comes in over the channel below can go
                         // there, and with it to another worker.
                         cache_misses,
                     ),
                     (),
                     workers_left.clone(),
-                    dispatcher.plan_node_id(),
+                    self.dispatcher.plan_node_id(),
                 )
-            });
-    let decompressors = (0..worker_count).map(|_| DecompressorFactory {
-        use_page_cache: true,
-    });
-    let pages = OperatorSpec::new(dispatcher.clone(), fetchers)
-        .chain(
-            stealable(topology).into_iter().collect(),
-            IndexerFactory::create_for_workers(worker_count),
-        )
-        .chain(
-            stealable(topology).into_iter().collect(),
-            decompressors.collect(),
+            },
         );
-    Chain::from_spec(pages)
-}
+        let decompressors = (0..worker_count).map(|_| DecompressorFactory {
+            use_page_cache: true,
+        });
+        let pages = OperatorSpec::new(self.dispatcher.clone(), fetchers)
+            .chain(
+                stealable(topology).into_iter().collect(),
+                IndexerFactory::create_for_workers(worker_count),
+            )
+            .chain(
+                stealable(topology).into_iter().collect(),
+                decompressors.collect(),
+            );
+        Chain::from_spec(pages)
+    }
 
-/// One range cutter per worker, for pages of [`read_pages`].
-pub fn create_range_cutters(worker_count: usize) -> Vec<StepFactory<RangeCutter>> {
-    let factories = (0..worker_count).map(|_| RangeCutterFactory {
-        // Predicates make it leave out row groups.
-        eq_predicates: Arc::default(),
-        outstanding_row_groups: None,
-        allocator: Arc::new(WorkerAllocator::new()),
-    });
-    factories.map(StepFactory::from_dispatch).collect()
-}
+    fn create_range_cutters(&self) -> Vec<StepFactory<RangeCutter>> {
+        let factories = (0..self.count_workers()).map(|_| RangeCutterFactory {
+            // Predicates make it leave out row groups.
+            eq_predicates: Arc::default(),
+            outstanding_row_groups: None,
+            allocator: Arc::new(WorkerAllocator::new()),
+        });
+        factories.map(StepFactory::from_dispatch).collect()
+    }
 
-/// One page decoder per worker, for the ranges of [`create_range_cutters`].
-pub fn create_decoders(worker_count: usize) -> Vec<StepFactory<Decoder>> {
-    let factories = (0..worker_count).map(|_| DecoderFactory {
-        batch_size: RECORD_BATCH_SIZE,
-        add_row_group_metadata: false,
-        allocator: Arc::new(WorkerAllocator::new()),
-    });
-    factories.map(StepFactory::from_dispatch).collect()
+    fn create_decoders(&self) -> Vec<StepFactory<Decoder>> {
+        let factories = (0..self.count_workers()).map(|_| DecoderFactory {
+            batch_size: RECORD_BATCH_SIZE,
+            add_row_group_metadata: false,
+            allocator: Arc::new(WorkerAllocator::new()),
+        });
+        factories.map(StepFactory::from_dispatch).collect()
+    }
 }

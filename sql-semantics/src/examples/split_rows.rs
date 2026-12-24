@@ -5,7 +5,7 @@ use crate::batch::Batch;
 use crate::row_bags::rows_at;
 use crate::step::{OperatorIO, Sender, SendsRows, Step, StepError, Taken};
 #[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows, continue_history, sent_between};
+use crate::step::{StepDefinition, all_rows, continue_history, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use crate::value::Row;
 use vstd::prelude::*;
@@ -166,16 +166,6 @@ impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(self.active.is_none())
-    }
-}
-
-proof fn nothing_was_sent<B>(history: Seq<Taken<B, B>>, sent: Seq<B>)
-    ensures
-        continue_history(history, sent_between(sent, sent)) == history,
-{
-    if history.len() > 0 {
-        assert(history.last().sent + sent_between(sent, sent) =~= history.last().sent);
-        assert(continue_history(history, sent_between(sent, sent)) =~= history);
     }
 }
 

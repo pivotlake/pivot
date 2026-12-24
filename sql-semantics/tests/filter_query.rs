@@ -1,137 +1,130 @@
-//! Runs the example query, compiled without its proofs, over a table in memory.
+//! Runs the proved chain for a query over a Parquet file, compiled without its proofs.
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+use arrow_ord::sort::sort_to_indices;
+use arrow_select::concat::concat_batches;
+use arrow_select::take::take_record_batch;
+use dispatch::{Dispatch, Projection, RecordBatchOperatorSpec};
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use parquet_engine::{ParquetTable, table_input};
 use sql_semantics::batch::Batch;
-use sql_semantics::examples::filter_columns_first::ReadFor;
-use sql_semantics::examples::filter_query::FilterQuery;
+use sql_semantics::examples::filter_query::answer_query;
 use sql_semantics::examples::integer_equals::IntegerEquals;
-use sql_semantics::step::{Sender, StepError, WithInfo};
-use sql_semantics::table_reads::{ReadRequest, ReadRows, RowSelection, Table};
-use sql_semantics::verified_operator::VerifiedOperator;
-use sql_semantics::verified_query::VerifiedQuery;
+use sql_semantics::parquet_scan::{ParquetScan, UnsupportedScan};
+use std::fs::File;
 use std::sync::Arc;
-use vstd::prelude::Ghost;
+use tempfile::TempDir;
 
-type Row = Vec<Option<i64>>;
+const ROWS_PER_ROW_GROUP: usize = 200_000;
 
-/// The columns that were read, and at which positions.
-type Read = (Vec<usize>, Vec<u32>);
-
-fn create_batch(rows: &[Row]) -> RecordBatch {
-    let read_column = |column: usize| rows.iter().map(move |row| row[column]);
-    let columns = (0..3).map(|column| {
-        let values: ArrayRef = Arc::new(Int64Array::from_iter(read_column(column)));
-        (format!("column {column}"), values, true)
-    });
-    RecordBatch::try_from_iter_with_nullable(columns).unwrap()
+/// Writes `batch` with several pages and decode ranges in each row group.
+fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<ParquetTable>) {
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ROWS_PER_ROW_GROUP))
+        .set_data_page_row_count_limit(7_000)
+        .set_write_batch_size(1_000)
+        .build();
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("data.parquet");
+    let file = File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    let table = ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+    (directory, Arc::new(table))
 }
 
-fn read_rows(batch: &RecordBatch) -> Vec<Row> {
-    let read_row = |row| {
-        let columns = 0..batch.num_columns();
-        columns.map(|column| batch.read(column, row)).collect()
+/// Rows that count up in the first column. The second holds NULL, or the hundreds of the
+/// row, so that no row group but the first has a value below 2000.
+fn create_rows(row_count: usize) -> RecordBatch {
+    let rows = 0..row_count as i64;
+    let hundreds = rows.clone().map(|row| (row % 3 != 0).then_some(row / 100));
+    let text = rows.clone().map(|row| format!("text of row {row}"));
+    RecordBatch::try_from_iter([
+        (
+            "row",
+            Arc::new(Int64Array::from_iter_values(rows)) as ArrayRef,
+        ),
+        ("hundreds", Arc::new(Int64Array::from_iter(hundreds))),
+        ("text", Arc::new(StringViewArray::from_iter_values(text))),
+    ])
+    .unwrap()
+}
+
+/// The rows of all `batches`, in the order of their first column.
+fn sort_rows(batches: &[RecordBatch]) -> RecordBatch {
+    let rows = concat_batches(&batches[0].schema(), batches).unwrap();
+    let order = sort_to_indices(rows.column(0), None, None).unwrap();
+    take_record_batch(&rows, &order).unwrap()
+}
+
+/// Checks the rows whose `column` is `constant` against a scan of the whole table, which
+/// are filtered here.
+fn check_query(row_count: usize, column: usize, constant: i64) {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let (_directory, table) = write_table(&dispatch, &create_rows(row_count));
+    let query = IntegerEquals {
+        column,
+        constant,
+        column_count: 3,
     };
-    (0..batch.count_rows()).map(read_row).collect()
-}
 
-struct MemoryTable(Vec<RecordBatch>);
-
-impl Table for MemoryTable {
-    fn count_row_groups(&self) -> usize {
-        self.0.len()
-    }
-
-    fn count_rows(&self, row_group: usize) -> u32 {
-        self.0[row_group].count_rows()
-    }
-}
-
-struct SentItems<T>(Vec<T>);
-
-impl<T> Sender<T> for SentItems<T> {
-    type Identity = ();
-
-    fn send(&mut self, item: T) -> Result<(), StepError> {
-        self.0.push(item);
-        Ok(())
-    }
-}
-
-/// Runs the query, answering the newest request first and one row at a time.
-/// Returns the rows it sent and what it read.
-fn run_query(query: IntegerEquals, table: MemoryTable) -> (Vec<Row>, Vec<Read>) {
-    let query = FilterQuery { query };
-    let mut injector: SentItems<WithInfo<ReadFor, ReadRequest>> = SentItems(Vec::new());
-    let mut sender: SentItems<RecordBatch> = SentItems(Vec::new());
-    let mut operator = VerifiedQuery::<_, _, RecordBatch>::create_operator(&query);
-    let mut reads = Vec::new();
-
-    VerifiedQuery::<_, _, RecordBatch>::send_first_requests(&query, &table, &mut injector).unwrap();
-    while let Some(WithInfo {
-        info,
-        item: request,
-    }) = injector.0.pop()
-    {
-        let row_group = &table.0[request.row_group];
-        let positions = match request.selection {
-            RowSelection::All => (0..row_group.count_rows()).collect(),
-            RowSelection::Positions(positions) => positions,
-        };
-        for (i, &position) in positions.iter().enumerate() {
-            let read = ReadRows {
-                first_row: i as u32,
-                is_last: i + 1 == positions.len(),
-                batch: row_group
-                    .select_rows(&[position])
-                    .select_columns(&request.columns),
-            };
-            let info = match info {
-                ReadFor::FilteredColumn { row_group } => ReadFor::FilteredColumn { row_group },
-                ReadFor::OtherColumns { row_group } => ReadFor::OtherColumns { row_group },
-            };
-            operator
-                .consume(
-                    WithInfo { info, item: read },
-                    &mut injector,
-                    &mut sender,
-                    Ghost::assume_new(),
-                    Ghost::assume_new(),
-                )
-                .unwrap();
-        }
-        reads.push((request.columns, positions));
-    }
-    operator
-        .finish(&mut sender, Ghost::assume_new(), Ghost::assume_new())
+    let scan = ParquetScan::new(dispatch.dispatcher(), table.clone()).unwrap();
+    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan).into_spec())
+        .collect()
         .unwrap();
+    let all = table_input(dispatch.dispatcher(), &table, Projection::all(3), false)
+        .collect()
+        .unwrap();
+    dispatch.exit();
 
-    (sender.0.iter().flat_map(read_rows).collect(), reads)
+    let all = sort_rows(&all);
+    let passes = |row: &u32| all.read::<i64>(column, *row) == Some(constant);
+    let expected = all.select_rows(&(0..all.count_rows()).filter(passes).collect::<Vec<_>>());
+    assert!(expected.num_rows() > 0);
+    assert_eq!(sort_rows(&answer), expected);
 }
 
 #[test]
-fn returns_the_passing_rows_and_reads_the_other_columns_only_for_them() {
+fn returns_the_rows_that_pass_in_any_row_group() {
+    check_query(3 * ROWS_PER_ROW_GROUP + 1_234, 1, 2_345);
+}
+
+#[test]
+fn filters_by_the_first_column() {
+    check_query(ROWS_PER_ROW_GROUP + 1, 0, ROWS_PER_ROW_GROUP as i64);
+}
+
+#[test]
+fn returns_nothing_if_no_row_passes() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let (_directory, table) = write_table(&dispatch, &create_rows(1_000));
     let query = IntegerEquals {
         column: 1,
-        constant: 7,
+        constant: -1,
         column_count: 3,
     };
-    let row = |first, filtered, last| vec![Some(first), filtered, Some(last)];
-    let table = MemoryTable(vec![
-        create_batch(&[row(1, Some(7), 10), row(2, None, 20), row(3, Some(7), 30)]),
-        create_batch(&[]),
-        create_batch(&[row(4, Some(8), 40)]),
-    ]);
 
-    let (mut rows, reads) = run_query(query, table);
+    let scan = ParquetScan::new(dispatch.dispatcher(), table).unwrap();
+    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan).into_spec())
+        .collect()
+        .unwrap();
+    dispatch.exit();
 
-    rows.sort();
-    assert_eq!(rows, vec![row(1, Some(7), 10), row(3, Some(7), 30)]);
-    assert_eq!(
-        reads,
-        vec![
-            (vec![1], vec![0]),
-            (vec![1], vec![0, 1, 2]),
-            (vec![0, 2], vec![0, 2])
-        ],
-    );
+    assert!(answer.iter().all(|batch| batch.num_rows() == 0));
+}
+
+#[test]
+fn a_table_with_deleted_rows_is_refused() {
+    let dispatch = Dispatch::spin_up(1, 64, None);
+    let (_directory, table) = write_table(&dispatch, &create_rows(10));
+    let mut table = Arc::unwrap_or_clone(table);
+    let row_group = Arc::make_mut(&mut table.row_groups_mut()[0]);
+    row_group.deleted_rows = Some(Arc::new([row_group.file_row_offset].into_iter().collect()));
+
+    let scan = ParquetScan::new(dispatch.dispatcher(), Arc::new(table));
+
+    assert_eq!(scan.err(), Some(UnsupportedScan::DeletedRows));
+    dispatch.exit();
 }
