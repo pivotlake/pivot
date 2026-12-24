@@ -5920,6 +5920,7 @@ dependencies = [
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
+ "crossbeam-queue",
  "dispatch",
  "parquet",
  "parquet-engine",

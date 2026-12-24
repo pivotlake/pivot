@@ -3,16 +3,17 @@
 //! Verus does not read this file. It has to do what `scan_steps` says.
 
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
+use crate::request_injector::RequestInjector;
 use crate::run_on_dispatch::DispatchStep;
 use crate::scan_steps::{CutsReads, DecodeRange, Page};
 use crate::step::SendsRows;
 use dispatch::{
-    DataFlowDispatcher, OperatorSpec, Projection, RECORD_BATCH_SIZE, RootUnaryOperatorFactory,
-    UnaryFactory, shared_work_queue, stealable,
+    DataFlowDispatcher, OperatorSpec, RECORD_BATCH_SIZE, RootUnaryOperatorFactory, UnaryFactory,
+    shared_work_queue, stealable,
 };
 use parquet_engine::{
-    DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, ParquetTable,
-    RangeCutterFactory, RowGroupFetcherFactory, RowGroupInjectorFactory, WorkerAllocator,
+    DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, RangeCutterFactory,
+    RowGroupFetcherFactory, WorkerAllocator,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -46,55 +47,36 @@ pub enum UnsupportedScan {
     /// be of different reads.
     #[error("the table has deleted rows")]
     DeletedRows,
-    /// Without a column there are no pages to read.
-    #[error("the scan reads no columns")]
-    NoColumns,
 }
 
-/// Reads `projection` of every row group of `table` once, up to its decompressed
-/// pages. Any worker can read a row group.
+/// Reads what `requests` asks for, up to its decompressed pages. It is over once the
+/// query has no rows left to handle.
 pub fn read_pages(
     dispatcher: &DataFlowDispatcher,
-    table: &Arc<ParquetTable>,
-    projection: Projection,
-) -> Result<Chain<DecompressedPage>, UnsupportedScan> {
-    let has_deleted_rows = |row_group: &Arc<_>| {
-        let row_group: &parquet_engine::RowGroupMetadata = row_group;
-        row_group.deleted_rows.is_some()
-    };
-    if table.row_groups().iter().any(has_deleted_rows) {
-        return Err(UnsupportedScan::DeletedRows);
-    }
-    if projection.indices().is_empty() {
-        return Err(UnsupportedScan::NoColumns);
-    }
+    requests: &RequestInjector,
+) -> Chain<DecompressedPage> {
     let worker_count = dispatcher.worker_count();
     let topology = dispatcher.topology();
-    // No filter and no order: both make the scan leave out row groups.
-    let (cached_row_groups, uncached_row_groups, _) =
-        RowGroupInjectorFactory::create_by_expected_need(
-            table,
-            projection,
-            None,
-            None,
-            topology.node_count,
-        );
     let workers_left = Arc::new(AtomicUsize::new(worker_count));
-    let fetchers = shared_work_queue(worker_count)
-        .into_iter()
-        .map(|cache_misses| {
-            RootUnaryOperatorFactory::new(
-                RowGroupFetcherFactory::new(
-                    table.get_read_medium(),
-                    true, // reads_ahead_of_cpu_work
-                    uncached_row_groups.clone(),
-                    cache_misses,
-                ),
-                cached_row_groups.clone(),
-                workers_left.clone(),
-                dispatcher.plan_node_id(),
-            )
-        });
+    let fetchers =
+        shared_work_queue(worker_count)
+            .into_iter()
+            .enumerate()
+            .map(|(worker, cache_misses)| {
+                RootUnaryOperatorFactory::new(
+                    RowGroupFetcherFactory::new(
+                        requests.table().get_read_medium(),
+                        true, // reads_ahead_of_cpu_work
+                        requests.create_receiver(worker),
+                        // Stays empty: only what comes in over the channel below can go
+                        // there, and with it to another worker.
+                        cache_misses,
+                    ),
+                    (),
+                    workers_left.clone(),
+                    dispatcher.plan_node_id(),
+                )
+            });
     let decompressors = (0..worker_count).map(|_| DecompressorFactory {
         use_page_cache: true,
     });
@@ -107,7 +89,7 @@ pub fn read_pages(
             stealable(topology).into_iter().collect(),
             decompressors.collect(),
         );
-    Ok(Chain::from_spec(pages))
+    Chain::from_spec(pages)
 }
 
 /// One range cutter per worker, for pages of [`read_pages`].

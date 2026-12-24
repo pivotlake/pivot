@@ -12,6 +12,7 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
+crossbeam-queue = { workspace = true }
 thiserror = { workspace = true }
 # Verus' standard library. It has to be the version that belongs to the Verus
 # release the proofs are checked with.

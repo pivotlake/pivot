@@ -10,7 +10,8 @@
 //!   It knows nothing about tables.
 //! - `batch` and `table_reads` say what pivot promises about its own code: what
 //!   the functions on a batch do, and what comes back for a request sent into the
-//!   injector. `arrow_batch` is the code behind `batch`, for Arrow batches.
+//!   injector. `arrow_batch` is the code behind `batch`, for Arrow batches, and
+//!   `request_injector` is the injector.
 //! - `verified_query` is what has to be proved about a whole query: that what all
 //!   workers send together is the answer.
 //! - `step` is the interface of a step of a pipeline, and what a wrapper around one
@@ -21,7 +22,8 @@
 //! - `scan_steps` says what pivot promises about the steps of a scan.
 //!   `parquet_scan` has these steps, for a Parquet table.
 //!
-//! Verus does not read `arrow_batch`, `run_on_dispatch` and `parquet_scan`.
+//! Verus does not read `arrow_batch`, `request_injector`, `run_on_dispatch` and
+//! `parquet_scan`.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
 //! definitions are right, `row_bags` has facts that operator proofs share, and
@@ -65,6 +67,8 @@ pub mod expression;
 pub mod operator;
 #[cfg(not(verus_only))]
 pub mod parquet_scan;
+#[cfg(not(verus_only))]
+pub mod request_injector;
 #[cfg(not(verus_only))]
 pub mod run_on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
