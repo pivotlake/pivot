@@ -1,60 +1,53 @@
-//! The stages that gather the deleted positions of a table's files (see
-//! [`FileDeletes`]) from what a scan's fetcher read of them.
+//! The operators that turn what a scan's fetcher read of a file's deleted
+//! positions (see [`FileDeletes`]) into the file's deleted rows:
+//! [`FetchedPositionsDecoder`] and [`parquet_files::PositionsCollector`],
+//! with the operators that decode any Parquet row group between them.
 //!
-//! The fetcher claims a file with row groups that wait for a read of its
-//! positions, reads each object they are stored in, and hands each read on
-//! as one [`FetchedPositions`] (see [`crate::reading::fetching`]). The
-//! stages here take it from there:
+//! ```text
+//!                 │ a file whose row groups wait for its deleted positions
+//!                 ▼
+//!   ┌───────────────────────────┐
+//!   │      RowGroupFetcher      │
+//!   └───────────────────────────┘
+//!                 │ FetchedPositions: the bytes of one object,
+//!                 │ for any worker to take
+//!                 ▼
+//!   ┌───────────────────────────┐  a blob: checked, the file's bitmap as is
+//!   │  FetchedPositionsDecoder  │─────────────────────────────────┐
+//!   └───────────────────────────┘                                 │
+//!                 │ a Parquet file of positions: its row groups   │
+//!                 ▼                                               │
+//!   ┌───────────────────────────┐                                 │
+//!   │          Indexer          │                                 │
+//!   │        Decompressor       │                                 │
+//!   │        RangeCutter        │                                 │
+//!   │          Decoder          │                                 │
+//!   └───────────────────────────┘                                 │
+//!                 │ batches of the Parquet file's rows            │
+//!                 ▼                                               │
+//!   ┌───────────────────────────┐                                 │
+//!   │     PositionsCollector    │                                 │
+//!   └───────────────────────────┘                                 │
+//!                 │ the data file's positions, once all are in    │
+//!                 └────────────────────────┬──────────────────────┘
+//!                                          ▼
+//!                    cache of deleted rows: one bitmap per data file
+//!                                          ▼
+//!                    the file's row groups are queued, each holding the bitmap
+//! ```
 //!
-//! - A [`FetchedPositionsDecoder`] takes a blob, a roaring bitmap of every
-//!   position deleted from its file, as the file's positions: it checks the
-//!   blob as the table format frames it, and nothing is gathered. A Parquet
-//!   file of positions it cuts into its row groups, which it sends on.
-//! - Those row groups go through the stages that cut any Parquet row group
-//!   into its ranges and decode them, and a
-//!   [`parquet_files::PositionsCollector`] takes the positions out of each
-//!   batch decoded.
+//! The positions Parquet files delete from one data file are added to one
+//! [`GatheredPositions`] by whichever workers decode them. The worker that
+//! adds the last writes them as a roaring bitmap into the cache of deleted
+//! rows and queues the file's row groups for any worker's fetcher to claim
+//! (see [`FilesAwaitingDeletes::release`]). [`cache`] says what the cache
+//! holds of a file and how a later scan uses it.
 //!
-//! The positions Parquet files delete from one data file are gathered in
-//! one [`GatheredPositions`], a bit per row in ring memory, by whichever
-//! workers decode the files. The worker that gathers the last of them
-//! writes them as a roaring bitmap, the form a scan reads deleted positions
-//! in (see [`crate::types::deletion_bitmap`]), and queues the row groups
-//! that waited for them, each holding the bitmap from then on, for any
-//! worker's fetcher to claim like the row groups of the files with nothing
-//! to read (see [`FilesAwaitingDeletes::release`]).
-//!
-//! The bitmap is written into the cache of deleted rows (see [`cache`]), one
-//! per data file with the objects it was gathered from, and the row groups
-//! read it there. A blob's bitmap is copied there as the blob holds it. A
-//! scan that finds, when it fills its queues, that the bitmap kept there
-//! covers a file's every object queues the file among the row groups it
-//! expects in memory, and the fetcher of whoever claims it takes the bitmap
-//! (see [`DeletedRowsKey::find_whole`]): the scan reads no object of the file,
-//! and none of these stages hears of it. So does a fetcher that claims a
-//! file whose bitmap was kept since: it queues the file's row groups at
-//! once. Where the bitmap covers only some of the file's objects, the
-//! fetcher reads the others, and the positions gathered from them are added
-//! to those it holds.
-//!
-//! So an object of deleted positions is kept as the bytes the fetcher read,
-//! in the compressed cache, and as the rows it deletes, in the cache of
-//! deleted rows, and a scan that finds the rows reads none of the bytes. A
-//! blob's bytes are checked against its checksum every time a read hands
-//! them back. A Parquet file's pages are decompressed into working memory
-//! and gone once decoded: none is looked for in the decompressed cache and
-//! none is kept there. A scan that does not find the rows of an object kept
-//! reads the object again, from the compressed cache while it holds the
-//! bytes.
-//!
-//! # Where the stages stand in a scan
-//!
-//! No row group of the table passes through these stages: the fetcher sends
-//! each one straight to the stage that takes a scan's row groups. That stage
-//! takes these stages as a second input, which sends it nothing: it places
-//! them after the fetcher in the order a worker looks for work (see
-//! [`dispatch::ConvergingUnaryOperatorFactory`]). A worker runs the stage
-//! nearest the end of the scan that has work, so positions the fetcher
+//! No row group of the table passes through these operators: the fetcher
+//! sends each one straight to the operator that takes a scan's row groups.
+//! That operator takes these as a second input, which sends it nothing, so
+//! a worker looks for work in them before it asks its fetcher (see
+//! [`dispatch::ConvergingUnaryOperatorFactory`]): positions the fetcher
 //! handed on are gathered before the fetcher is asked for anything else.
 
 mod cache;
