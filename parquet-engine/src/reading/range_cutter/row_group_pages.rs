@@ -139,7 +139,8 @@ struct ColumnPages {
     /// Indexed by page number; `None` until the page arrives, and again
     /// once the last range over it has been cut.
     pages: Vec<Option<Arc<StoredPage>>>,
-    /// Number of requested pages received without a gap from the first.
+    /// Number of requested pages received, from the first, with none missing
+    /// between them.
     contiguous_pages: usize,
     /// Exclusive input row position reached by those pages.
     contiguous_end_row: u32,
@@ -181,13 +182,15 @@ impl RowGroupPages {
             RowSelection::All => split_ranges(0..row_group_rows),
             RowSelection::Range(rows) => split_ranges(rows.clone()),
             // The surviving rows of a row group are decoded as one range:
-            // their masks address pages by row group position, so the whole
-            // row group has to be in place.
-            RowSelection::Indices(indices) if indices.is_empty() => (Vec::new(), Vec::new()),
-            RowSelection::Indices(indices) => {
-                let every_surviving_row = 0..indices.len() as u32;
-                (vec![every_surviving_row], vec![row_group_rows])
-            }
+            // their masks address pages by row group position, so every page
+            // up to the last surviving row has to be in place.
+            RowSelection::Indices(indices) => match indices.last() {
+                Some(last_row) => {
+                    let every_surviving_row = 0..indices.len() as u32;
+                    (vec![every_surviving_row], vec![last_row + 1])
+                }
+                None => (Vec::new(), Vec::new()),
+            },
         };
         let columns = (0..plan.leaf_count())
             .map(|_| ColumnPages {
@@ -246,7 +249,7 @@ impl RowGroupPages {
             content,
         }));
         while let Some(Some(next)) = pages.pages.get(pages.contiguous_pages) {
-            // A partial read may begin well into the input row group.
+            // A partial read may leave out the pages before this one.
             pages.contiguous_end_row = next.row_span().end;
             pages.contiguous_pages += 1;
         }
