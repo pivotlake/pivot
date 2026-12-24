@@ -6,7 +6,7 @@
 
 use super::carry_info::{AddInfo, KeepInfo};
 use crate::batch::Batch;
-use crate::chain::{Chain, ReturnsToWorker, StepFactory, return_to_worker, stealable};
+use crate::chain::{Chain, ReturnsToWorker, StepFactory};
 #[cfg(verus_only)]
 use crate::chain::{arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send};
 #[cfg(verus_only)]
@@ -586,7 +586,7 @@ proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
 }
 
 /// Whether all that `chain` sends names one of the workers.
-pub open spec fn names_a_worker<T: ReturnsToWorker>(chain: Chain<T>) -> bool {
+pub open spec fn names_a_worker<T: ReturnsToWorker + Send + 'static>(chain: Chain<T>) -> bool {
     forall|sent: Seq<Seq<T>>, w: int, i: int|
         chain.can_send(sent, false) && 0 <= w < sent.len() && 0 <= i < sent[w].len() ==> 0 <= (
         #[trigger] sent[w][i]).worker() < chain.worker_count()
@@ -643,11 +643,11 @@ proof fn batches_name_a_worker<P: Page, R: DecodeRange, B: Batch>(
 /// Adds the steps that turn pages into rows. If what comes out is returned to the
 /// worker it names, the rows end up at the worker that read them.
 pub fn turn_pages_into_rows<
-    P: Page,
-    R: DecodeRange,
-    B: Batch,
-    Cutter: Step<P, R, CutsReads>,
-    Decoder: Step<R, B, SendsRows<R>>,
+    P: Page + Send + 'static,
+    R: DecodeRange + Send + 'static,
+    B: Batch + Send + 'static,
+    Cutter: Step<P, R, CutsReads> + 'static,
+    Decoder: Step<R, B, SendsRows<R>> + 'static,
 >(
     pages: Chain<P>,
     range_cutters: Vec<StepFactory<Cutter>>,
@@ -701,7 +701,7 @@ pub fn turn_pages_into_rows<
     {
         let worker = wrapped_cutters.len();
         let wrapped = range_cutter.wrap(
-            |step: Cutter| -> (wrapped: AddInfo<Reader, Cutter>)
+            move |step: Cutter| -> (wrapped: AddInfo<Reader, Cutter>)
                 requires
                     step.invariant(),
                     step.definition() == (CutsReads {  }),
@@ -730,7 +730,7 @@ pub fn turn_pages_into_rows<
                 ),
     {
         let wrapped = decoder.wrap(
-            |step: Decoder| -> (wrapped: KeepInfo<Reader, R, B, Decoder>)
+            move |step: Decoder| -> (wrapped: KeepInfo<Reader, R, B, Decoder>)
                 requires
                     step.invariant(),
                     step.definition() == decodes_ranges::<R>(),
@@ -745,8 +745,10 @@ pub fn turn_pages_into_rows<
         );
         wrapped_decoders.push(wrapped);
     }
-    let ranges = pages.chain(return_to_worker(worker_count), wrapped_cutters, Ghost(cutters));
-    let rows = ranges.chain(stealable(worker_count), wrapped_decoders, Ghost(keeping_decoders));
+    let page_channels = pages.return_to_worker();
+    let ranges = pages.chain(page_channels, wrapped_cutters, Ghost(cutters));
+    let range_channels = ranges.stealable_fifo();
+    let rows = ranges.chain(range_channels, wrapped_decoders, Ghost(keeping_decoders));
     proof {
         assert forall|batches: Seq<Seq<WithInfo<Reader, B>>>, w: int, i: int|
             rows.can_send(batches, false) && 0 <= w < batches.len() && 0 <= i

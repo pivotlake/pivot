@@ -22,7 +22,7 @@ use crate::row_bags::{
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
 };
-use crate::step::{Sender, WithInfo};
+use crate::step::{Sender, StepError, WithInfo};
 #[cfg(verus_only)]
 use crate::step::{all_rows, sent_between};
 #[cfg(verus_only)]
@@ -893,26 +893,28 @@ impl<B: Batch> FilterColumnsFirst<B> {
         sender: &mut S,
         start: Ghost<TableReads<ReadFor>>,
         before: Ghost<TableReads<ReadFor>>,
-    )
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).is_consistent_with(start@, before@, old(sender).sent()),
             before@.can_arrive(
                 WithInfo { info: ReadFor::FilteredColumn { row_group }, item: read },
             ),
         ensures
-            final(self).definition == old(self).definition,
-            final(injector).identity() == old(injector).identity(),
-            final(sender).identity() == old(sender).identity(),
-            old(injector).sent().is_prefix_of(final(injector).sent()),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            final(self).is_consistent_after(
-                start@,
-                before@.after_arrival(
-                    WithInfo { info: ReadFor::FilteredColumn { row_group }, item: read },
-                ),
-                sent_between(old(injector).sent(), final(injector).sent()),
-                final(sender).sent(),
-            ),
+            result is Ok ==> {
+                &&& final(self).definition == old(self).definition
+                &&& final(injector).identity() == old(injector).identity()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(injector).sent().is_prefix_of(final(injector).sent())
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& final(self).is_consistent_after(
+                    start@,
+                    before@.after_arrival(
+                        WithInfo { info: ReadFor::FilteredColumn { row_group }, item: read },
+                    ),
+                    sent_between(old(injector).sent(), final(injector).sent()),
+                    final(sender).sent(),
+                )
+            },
     {
         let ghost info = ReadFor::FilteredColumn { row_group };
         let ghost arrived = before@.after_arrival(WithInfo { info, item: read });
@@ -975,7 +977,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 sender,
                 start,
                 Ghost(arrived),
-            );
+            )?;
         } else {
             self.gathered.insert(row_group, gathered);
             proof {
@@ -993,6 +995,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 one_request(arrived, arbitrary());
             }
         }
+        Ok(())
     }
 
     /// Requests the other columns of the rows that pass, once all passing values of
@@ -1005,7 +1008,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         sender: &mut S,
         start: Ghost<TableReads<ReadFor>>,
         now: Ghost<TableReads<ReadFor>>,
-    )
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).knows_all(now@),
             row_group < now@.table.len(),
@@ -1021,17 +1024,19 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 ) == add_all(owed(query, start@))
             }),
         ensures
-            final(self).definition == old(self).definition,
-            final(injector).identity() == old(injector).identity(),
-            final(sender).identity() == old(sender).identity(),
-            old(injector).sent().is_prefix_of(final(injector).sent()),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            final(self).is_consistent_after(
-                start@,
-                now@,
-                sent_between(old(injector).sent(), final(injector).sent()),
-                final(sender).sent(),
-            ),
+            result is Ok ==> {
+                &&& final(self).definition == old(self).definition
+                &&& final(injector).identity() == old(injector).identity()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(injector).sent().is_prefix_of(final(injector).sent())
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& final(self).is_consistent_after(
+                    start@,
+                    now@,
+                    sent_between(old(injector).sent(), final(injector).sent()),
+                    final(sender).sent(),
+                )
+            },
     {
         let ghost query = self.definition.query;
         let ghost now = now@;
@@ -1056,7 +1061,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 assert(query.expected_output(table_rows.to_multiset()).add(add_all(owed_now))
                     =~= add_all(owed_now));
             }
-            return ;
+            return Ok(());
         }
         let (positions, kept) = gathered.merge(Ghost(query), Ghost(table_rows));
         let ghost passing = rows_at(table_rows, positions@);
@@ -1085,8 +1090,8 @@ impl<B: Batch> FilterColumnsFirst<B> {
                     passing.to_multiset().add(add_all(owed_now)),
                 ));
             }
-            sender.send(kept);
-            return ;
+            sender.send(kept)?;
+            return Ok(());
         }
         let columns = list_other_columns(&self.definition.query);
         proof {
@@ -1108,7 +1113,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             one_request(now, request);
             assert(now.can_read(request));
         }
-        injector.send(request);
+        injector.send(request)?;
         self.kept.insert(row_group, kept);
         proof {
             broadcast use vstd::set_lib::range_set_properties;
@@ -1126,6 +1131,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Puts the kept values next to the columns that arrived and sends the rows.
@@ -1136,21 +1142,23 @@ impl<B: Batch> FilterColumnsFirst<B> {
         sender: &mut S,
         start: Ghost<TableReads<ReadFor>>,
         before: Ghost<TableReads<ReadFor>>,
-    )
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).is_consistent_with(start@, before@, old(sender).sent()),
             before@.can_arrive(WithInfo { info: ReadFor::OtherColumns { row_group }, item: read }),
         ensures
-            final(self).definition == old(self).definition,
-            final(sender).identity() == old(sender).identity(),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            final(self).is_consistent_with(
-                start@,
-                before@.after_arrival(
-                    WithInfo { info: ReadFor::OtherColumns { row_group }, item: read },
-                ),
-                final(sender).sent(),
-            ),
+            result is Ok ==> {
+                &&& final(self).definition == old(self).definition
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& final(self).is_consistent_with(
+                    start@,
+                    before@.after_arrival(
+                        WithInfo { info: ReadFor::OtherColumns { row_group }, item: read },
+                    ),
+                    final(sender).sent(),
+                )
+            },
     {
         let ghost info = ReadFor::OtherColumns { row_group };
         let ghost arrived = before@.after_arrival(WithInfo { info, item: read });
@@ -1218,7 +1226,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             sent_rows_grow(sender.sent(), result);
             sent_nothing_or_one(sender.sent(), result);
         }
-        sender.send(result);
+        sender.send(result)?;
         if is_last {
             self.kept.remove(&row_group);
         }
@@ -1242,6 +1250,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1304,20 +1313,21 @@ impl<B: Batch> VerifiedOperator<
         sender: &mut S,
         start: Ghost<TableReads<ReadFor>>,
         before: Ghost<TableReads<ReadFor>>,
-    ) {
+    ) -> Result<(), StepError> {
         let WithInfo { info, item: read } = item;
         match info {
             ReadFor::FilteredColumn { row_group } => {
-                self.consume_filtered_column(row_group, read, injector, sender, start, before);
+                self.consume_filtered_column(row_group, read, injector, sender, start, before)?;
             },
             ReadFor::OtherColumns { row_group } => {
-                self.consume_other_columns(row_group, read, sender, start, before);
+                self.consume_other_columns(row_group, read, sender, start, before)?;
                 proof {
                     sent_nothing_or_one(injector.sent(), arbitrary());
                     one_request(before@.after_arrival(item), arbitrary());
                 }
             },
         }
+        Ok(())
     }
 
     fn finish<S: Sender<B>>(
@@ -1325,7 +1335,7 @@ impl<B: Batch> VerifiedOperator<
         sender: &mut S,
         start: Ghost<TableReads<ReadFor>>,
         before: Ghost<TableReads<ReadFor>>,
-    ) {
+    ) -> Result<(), StepError> {
         proof {
             let owed_now = owed(self.definition.query, before@);
             assert(owed_now.dom() =~= before@.pending.dom());
@@ -1334,6 +1344,7 @@ impl<B: Batch> VerifiedOperator<
             ).to_multiset());
             sent_nothing_or_one(sender.sent(), arbitrary());
         }
+        Ok(())
     }
 }
 

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+dispatch = { workspace = true }
 # Verus' standard library. It has to be the version that belongs to the Verus
 # release the proofs are checked with.
 vstd = "=0.0.0-2026-12-20-0236"

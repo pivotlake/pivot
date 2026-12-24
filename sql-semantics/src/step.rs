@@ -15,9 +15,27 @@
 
 use crate::batch::Batch;
 use crate::value::Row;
+#[cfg(not(verus_only))]
+pub use dispatch::{OperatorIO, UnaryError as StepError};
+#[cfg(verus_only)]
+use std::marker::PhantomData;
 use vstd::prelude::*;
 
 verus! {
+
+/// Why a step failed. The query it is part of then fails and returns nothing.
+#[cfg(verus_only)]
+#[verifier::external_body]
+pub struct StepError {
+    phantom: PhantomData<()>,
+}
+
+/// What a step does its reads and writes through.
+#[cfg(verus_only)]
+#[verifier::external_body]
+pub struct OperatorIO {
+    phantom: PhantomData<()>,
+}
 
 /// Where a step sends its items.
 pub trait Sender<O>: Sized {
@@ -31,10 +49,12 @@ pub trait Sender<O>: Sized {
     #[verifier::prophetic]
     spec fn identity(&self) -> Self::Identity;
 
-    fn send(&mut self, item: O)
+    fn send(&mut self, item: O) -> (result: Result<(), StepError>)
         ensures
-            final(self).sent() == old(self).sent().push(item),
-            final(self).identity() == old(self).identity(),
+            result is Ok ==> {
+                &&& final(self).sent() == old(self).sent().push(item)
+                &&& final(self).identity() == old(self).identity()
+            },
     ;
 }
 
@@ -124,53 +144,68 @@ pub trait Step<I, O, D: StepDefinition<I, O>>: Sized {
             is_ready == final(self).is_ready(),
     ;
 
-    fn consume<S: Sender<O>>(&mut self, item: I, sender: &mut S)
+    fn consume<S: Sender<O>>(
+        &mut self,
+        item: I,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).invariant(),
             old(self).is_ready(),
             old(self).definition().accepts(item),
         ensures
-            final(self).invariant(),
-            final(self).definition() == old(self).definition(),
-            final(sender).identity() == old(sender).identity(),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            final(self).history() == old(self).history().push(
-                Taken { item, sent: sent_between(old(sender).sent(), final(sender).sent()) },
-            ),
+            result is Ok ==> {
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& final(self).history() == old(self).history().push(
+                    Taken { item, sent: sent_between(old(sender).sent(), final(sender).sent()) },
+                )
+            },
     ;
 
     /// Called when the step gets no new item, to go on with those it has. Returns
     /// whether there was something to do.
-    fn run<S: Sender<O>>(&mut self, sender: &mut S) -> (did_work: bool)
+    fn run<S: Sender<O>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> (result: Result<bool, StepError>)
         requires
             old(self).invariant(),
         ensures
-            final(self).invariant(),
-            final(self).definition() == old(self).definition(),
-            final(sender).identity() == old(sender).identity(),
-            is_continued(
-                old(self).history(),
-                final(self).history(),
-                old(sender).sent(),
-                final(sender).sent(),
-            ),
+            result is Ok ==> {
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& is_continued(
+                    old(self).history(),
+                    final(self).history(),
+                    old(sender).sent(),
+                    final(sender).sent(),
+                )
+            },
     ;
 
     /// Called when no item comes any more, until it returns true.
-    fn finish<S: Sender<O>>(&mut self, sender: &mut S) -> (is_done: bool)
+    fn finish<S: Sender<O>>(&mut self, sender: &mut S) -> (result: Result<bool, StepError>)
         requires
             old(self).invariant(),
         ensures
-            final(self).invariant(),
-            final(self).definition() == old(self).definition(),
-            final(sender).identity() == old(sender).identity(),
-            is_continued(
-                old(self).history(),
-                final(self).history(),
-                old(sender).sent(),
-                final(sender).sent(),
-            ),
-            is_done ==> final(self).definition().allows(final(self).history(), true),
+            result is Ok ==> {
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& is_continued(
+                    old(self).history(),
+                    final(self).history(),
+                    old(sender).sent(),
+                    final(sender).sent(),
+                )
+                &&& result->Ok_0 ==> final(self).definition().allows(final(self).history(), true)
+            },
     ;
 }
 

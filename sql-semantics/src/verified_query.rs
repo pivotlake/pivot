@@ -8,7 +8,7 @@
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::step::all_rows;
-use crate::step::{Sender, WithInfo};
+use crate::step::{Sender, StepError, WithInfo};
 use crate::table_reads::{ReadRequest, ReadRows, Table, TableReads};
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
@@ -107,17 +107,19 @@ pub trait VerifiedQuery<Q: QueryDefinition, Info, B: Batch>: Sized {
         &self,
         table: &T,
         injector: &mut I,
-    )
+    ) -> (result: Result<(), StepError>)
         requires
             accepts_table(self.query(), table.row_groups()),
             old(injector).sent().len() == 0,
         ensures
-            ({
-                let none = TableReads::<Info>::none(table.row_groups());
-                let requests = final(injector).sent();
-                &&& none.can_read_all(requests)
-                &&& self.are_first_requests(none.after_all_requested(requests))
-            }),
+            result is Ok ==> {
+                &&& ({
+                        let none = TableReads::<Info>::none(table.row_groups());
+                        let requests = final(injector).sent();
+                        &&& none.can_read_all(requests)
+                        &&& self.are_first_requests(none.after_all_requested(requests))
+                })
+            },
     ;
 
     /// However the first requests are handed out, each worker can start.

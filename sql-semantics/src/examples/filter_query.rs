@@ -12,7 +12,7 @@ use crate::batch::has_columns;
 use crate::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
 #[cfg(verus_only)]
 use crate::step::all_rows;
-use crate::step::{Sender, WithInfo};
+use crate::step::{Sender, StepError, WithInfo};
 use crate::table_reads::{ReadRequest, RowSelection, Table};
 #[cfg(verus_only)]
 use crate::table_reads::{ReadRows, TableReads};
@@ -206,7 +206,7 @@ impl<B: Batch> VerifiedQuery<IntegerEquals, ReadFor, B> for FilterQuery {
         &self,
         table: &T,
         injector: &mut I,
-    ) {
+    ) -> Result<(), StepError> {
         let ghost none = TableReads::<ReadFor>::none(table.row_groups());
         let row_group_count = table.count_row_groups();
         let mut row_group: usize = 0;
@@ -243,7 +243,7 @@ impl<B: Batch> VerifiedQuery<IntegerEquals, ReadFor, B> for FilterQuery {
                     covers_one_more(self.query, reads, row_group, Some(request));
                     assert(sent.push(request).drop_last() =~= sent);
                 }
-                injector.send(request);
+                injector.send(request)?;
             } else {
                 proof {
                     covers_one_more(self.query, reads, row_group, None);
@@ -251,6 +251,7 @@ impl<B: Batch> VerifiedQuery<IntegerEquals, ReadFor, B> for FilterQuery {
             }
             row_group += 1;
         }
+        Ok(())
     }
 
     proof fn every_worker_can_start(

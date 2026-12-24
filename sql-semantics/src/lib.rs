@@ -17,7 +17,8 @@
 //!   has to prove.
 //! - `chain` says what pivot promises about running a chain of steps on several
 //!   workers: which worker runs which step, and where the items in the channels
-//!   between two steps go. Its functions are not connected to dispatch yet.
+//!   between two steps go. `run_on_dispatch` is the code behind it, which Verus
+//!   does not read.
 //! - `scan_steps` says what pivot promises about the steps of a scan.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
@@ -58,6 +59,8 @@ pub mod expression;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod operator;
+#[cfg(not(verus_only))]
+pub mod run_on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod scan_steps;
 #[cfg_attr(verus_only, verus::trusted)]

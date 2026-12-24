@@ -4,7 +4,7 @@ use sql_semantics::batch::Batch;
 use sql_semantics::examples::filter_columns_first::ReadFor;
 use sql_semantics::examples::filter_query::FilterQuery;
 use sql_semantics::examples::integer_equals::IntegerEquals;
-use sql_semantics::step::{Sender, WithInfo};
+use sql_semantics::step::{Sender, StepError, WithInfo};
 use sql_semantics::table_reads::{ReadRequest, ReadRows, RowSelection, Table};
 use sql_semantics::verified_operator::VerifiedOperator;
 use sql_semantics::verified_query::VerifiedQuery;
@@ -70,8 +70,9 @@ struct SentItems<T>(Vec<T>);
 impl<T> Sender<T> for SentItems<T> {
     type Identity = ();
 
-    fn send(&mut self, item: T) {
+    fn send(&mut self, item: T) -> Result<(), StepError> {
         self.0.push(item);
+        Ok(())
     }
 }
 
@@ -84,7 +85,7 @@ fn run_query(query: IntegerEquals, table: MemoryTable) -> (Vec<Row>, Vec<Read>) 
     let mut operator = VerifiedQuery::<_, _, MemoryBatch>::create_operator(&query);
     let mut reads = Vec::new();
 
-    VerifiedQuery::<_, _, MemoryBatch>::send_first_requests(&query, &table, &mut injector);
+    VerifiedQuery::<_, _, MemoryBatch>::send_first_requests(&query, &table, &mut injector).unwrap();
     while let Some(WithInfo {
         info,
         item: request,
@@ -107,17 +108,21 @@ fn run_query(query: IntegerEquals, table: MemoryTable) -> (Vec<Row>, Vec<Read>) 
                 ReadFor::FilteredColumn { row_group } => ReadFor::FilteredColumn { row_group },
                 ReadFor::OtherColumns { row_group } => ReadFor::OtherColumns { row_group },
             };
-            operator.consume(
-                WithInfo { info, item: read },
-                &mut injector,
-                &mut sender,
-                Ghost::assume_new(),
-                Ghost::assume_new(),
-            );
+            operator
+                .consume(
+                    WithInfo { info, item: read },
+                    &mut injector,
+                    &mut sender,
+                    Ghost::assume_new(),
+                    Ghost::assume_new(),
+                )
+                .unwrap();
         }
         reads.push((request.columns, positions));
     }
-    operator.finish(&mut sender, Ghost::assume_new(), Ghost::assume_new());
+    operator
+        .finish(&mut sender, Ghost::assume_new(), Ghost::assume_new())
+        .unwrap();
 
     (MemoryBatch::concat(sender.0).0, reads)
 }

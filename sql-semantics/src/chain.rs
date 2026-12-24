@@ -7,13 +7,34 @@
 //! that it received.
 //!
 //! None of the functions here has a proof: what they `ensure` is what dispatch
-//! does.
+//! does. If a step fails, so does the query, and nothing it sent counts.
 
+#[cfg(not(verus_only))]
+use crate::run_on_dispatch::{
+    ChannelBetweenSteps, CreateStep, RunStepFactory, create_return_to_worker, create_stealable_fifo,
+};
 use crate::step::{Step, StepDefinition};
 #[cfg(verus_only)]
 use crate::step::{Taken, items_sent, items_taken};
+#[cfg(not(verus_only))]
+use dispatch::{Built, OperatorFactory, OperatorSpec};
+#[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
+
+/// The body of a function Verus trusts and does not read.
+#[cfg(not(verus_only))]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        $body
+    };
+}
+#[cfg(verus_only)]
+macro_rules! trusted_body {
+    ($body:expr) => {
+        unimplemented!()
+    };
+}
 
 verus! {
 
@@ -62,7 +83,10 @@ pub open spec fn arrives_at_its_worker<T: ReturnsToWorker>(
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
 pub struct Channels<T> {
+    #[cfg(verus_only)]
     phantom: PhantomData<T>,
+    #[cfg(not(verus_only))]
+    by_worker: Vec<ChannelBetweenSteps<T>>,
 }
 
 impl<T> Channels<T> {
@@ -80,47 +104,17 @@ impl<T> Channels<T> {
     ) -> bool;
 }
 
-/// A worker with nothing to do takes items that wait on another one.
-#[verifier::external_body]
-pub fn stealable<T>(worker_count: usize) -> (channels: Channels<T>)
-    ensures
-        channels.worker_count() == worker_count,
-        forall|item: T| channels.can_carry(item),
-        forall|sent: Seq<Seq<T>>, received: Seq<Seq<T>>, is_finished: bool|
-            #[trigger] channels.can_deliver(sent, received, is_finished) ==> arrives_at_any_worker(
-                sent,
-                received,
-                is_finished,
-            ),
-{
-    unimplemented!()
-}
-
-/// Each item goes to the worker it names.
-#[verifier::external_body]
-pub fn return_to_worker<T: ReturnsToWorker>(worker_count: usize) -> (channels: Channels<T>)
-    ensures
-        channels.worker_count() == worker_count,
-        forall|item: T|
-            0 <= item.worker() < worker_count ==> #[trigger] channels.can_carry(item),
-        forall|sent: Seq<Seq<T>>, received: Seq<Seq<T>>, is_finished: bool|
-            #[trigger] channels.can_deliver(sent, received, is_finished) ==> arrives_at_its_worker(
-                sent,
-                received,
-                is_finished,
-            ),
-{
-    unimplemented!()
-}
-
 /// Creates the instance of a step one worker runs, on that worker.
 #[verifier::external_body]
 #[verifier::reject_recursive_types(U)]
 pub struct StepFactory<U> {
+    #[cfg(verus_only)]
     phantom: PhantomData<U>,
+    #[cfg(not(verus_only))]
+    pub(crate) create: CreateStep<U>,
 }
 
-impl<U> StepFactory<U> {
+impl<U: 'static> StepFactory<U> {
     /// Whether `step` can be what this creates.
     pub uninterp spec fn can_create(&self, step: U) -> bool;
 
@@ -138,7 +132,8 @@ impl<U> StepFactory<U> {
 
     /// Creates what `wrap` returns for the step this creates.
     #[verifier::external_body]
-    pub fn wrap<Outer, F: FnOnce(U) -> Outer>(self, wrap: F) -> (wrapped: StepFactory<Outer>)
+    pub fn wrap<Outer: 'static, F: FnOnce(U) -> Outer + Send + 'static>(self, wrap: F) -> (wrapped:
+        StepFactory<Outer>)
         requires
             forall|step: U| #[trigger] self.can_create(step) ==> wrap.requires((step,)),
         ensures
@@ -146,7 +141,15 @@ impl<U> StepFactory<U> {
                 wrapped.can_create(outer) ==> exists|step: U|
                     #[trigger] self.can_create(step) && wrap.ensures((step,), outer),
     {
-        unimplemented!()
+        trusted_body!({
+            let create = self.create;
+            StepFactory {
+                create: Box::new(move |context| {
+                    let Built { inner, evictor } = create(context);
+                    Built { inner: wrap(inner), evictor }
+                }),
+            }
+        })
     }
 }
 
@@ -186,10 +189,13 @@ pub open spec fn steps_can_send<I, O, D: StepDefinition<I, O>>(
 #[verifier::external_body]
 #[verifier::reject_recursive_types(O)]
 pub struct Chain<O> {
+    #[cfg(verus_only)]
     phantom: PhantomData<O>,
+    #[cfg(not(verus_only))]
+    pub(crate) spec: OperatorSpec<O, Box<dyn OperatorFactory<O>>>,
 }
 
-impl<O> Chain<O> {
+impl<O: Send + 'static> Chain<O> {
     pub uninterp spec fn worker_count(&self) -> nat;
 
     /// Whether the workers can have sent `sent`: by the end when `is_finished`, and
@@ -201,13 +207,51 @@ impl<O> Chain<O> {
         ensures
             worker_count == self.worker_count(),
     {
-        unimplemented!()
+        trusted_body!(self.spec.dispatcher().worker_count())
+    }
+
+    /// Channels to the next step. A worker with nothing to do takes items that wait on
+    /// another one.
+    #[verifier::external_body]
+    pub fn stealable_fifo(&self) -> (channels: Channels<O>)
+        ensures
+            channels.worker_count() == self.worker_count(),
+            forall|item: O| channels.can_carry(item),
+            forall|sent: Seq<Seq<O>>, received: Seq<Seq<O>>, is_finished: bool| #[trigger]
+                channels.can_deliver(sent, received, is_finished) ==> arrives_at_any_worker(
+                    sent,
+                    received,
+                    is_finished,
+                ),
+    {
+        trusted_body!(Channels { by_worker: create_stealable_fifo(self.spec.dispatcher()) })
+    }
+
+    /// Channels to the next step. Each item goes to the worker it names.
+    #[verifier::external_body]
+    pub fn return_to_worker(&self) -> (channels: Channels<O>) where O: ReturnsToWorker
+        ensures
+            channels.worker_count() == self.worker_count(),
+            forall|item: O|
+                0 <= item.worker() < self.worker_count() ==> #[trigger] channels.can_carry(item),
+            forall|sent: Seq<Seq<O>>, received: Seq<Seq<O>>, is_finished: bool| #[trigger]
+                channels.can_deliver(sent, received, is_finished) ==> arrives_at_its_worker(
+                    sent,
+                    received,
+                    is_finished,
+                ),
+    {
+        trusted_body!(Channels { by_worker: create_return_to_worker(self.spec.dispatcher()) })
     }
 
     /// Adds a step. The one `factories[w]` creates runs on worker `w`, and takes
     /// what `channels` bring to that worker.
     #[verifier::external_body]
-    pub fn chain<Next, D: StepDefinition<O, Next>, U: Step<O, Next, D>>(
+    pub fn chain<
+        Next: Send + 'static,
+        D: StepDefinition<O, Next> + 'static,
+        U: Step<O, Next, D> + 'static,
+    >(
         self,
         channels: Channels<O>,
         factories: Vec<StepFactory<U>>,
@@ -240,7 +284,10 @@ impl<O> Chain<O> {
                         &&& steps_can_send(definitions@, received, next, is_finished)
                     },
     {
-        unimplemented!()
+        trusted_body!({
+            let steps = factories.into_iter().map(RunStepFactory::new).collect();
+            Chain::from_spec(self.spec.chain(channels.by_worker, steps))
+        })
     }
 }
 

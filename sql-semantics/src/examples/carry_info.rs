@@ -4,7 +4,9 @@
 //! [`AddInfo`] puts the same info on everything a step sends. [`KeepInfo`] takes
 //! the info off each item and puts it on what the step sends for that item.
 
-use crate::step::{AddsInfo, KeepsInfo, Sender, Step, StepDefinition, Taken, WithInfo};
+use crate::step::{
+    AddsInfo, KeepsInfo, OperatorIO, Sender, Step, StepDefinition, StepError, Taken, WithInfo,
+};
 #[cfg(verus_only)]
 use crate::step::{
     all_have_info, continue_history, is_continued, sent_between, with_info, without_info,
@@ -55,11 +57,11 @@ impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> Sender<O> for InfoSender<'
         }
     }
 
-    fn send(&mut self, item: O) {
+    fn send(&mut self, item: O) -> Result<(), StepError> {
         let info = self.info;
         let ghost before = self.sender.sent();
         let ghost plain = self.plain@;
-        self.sender.send(WithInfo { info, item });
+        self.sender.send(WithInfo { info, item })?;
         self.plain = Ghost(plain.push(item));
         proof {
             let start = self.sent_before@;
@@ -74,6 +76,7 @@ impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> Sender<O> for InfoSender<'
                     + with_info(info, plain));
             }
         }
+        Ok(())
     }
 }
 
@@ -241,10 +244,15 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         self.step.ready_for_more_work()
     }
 
-    fn consume<S: Sender<WithInfo<Info, O>>>(&mut self, item: I, sender: &mut S) {
+    fn consume<S: Sender<WithInfo<Info, O>>>(
+        &mut self,
+        item: I,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
         let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
-        self.step.consume(item, &mut info_sender);
+        self.step.consume(item, &mut info_sender, io)?;
         proof {
             let plain = info_sender.sent();
             arrives_with_info(self.info, info_sender.sent_before@, plain);
@@ -253,29 +261,34 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
                 history,
             ).push(Taken { item, sent: with_info(self.info, plain) }));
         }
+        Ok(())
     }
 
-    fn run<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+    fn run<S: Sender<WithInfo<Info, O>>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
         let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
-        let did_work = self.step.run(&mut info_sender);
+        let did_work = self.step.run(&mut info_sender, io)?;
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
             info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
         }
-        did_work
+        Ok(did_work)
     }
 
-    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
         let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
-        let is_done = self.step.finish(&mut info_sender);
+        let is_done = self.step.finish(&mut info_sender)?;
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
             info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
             putting_info_can_be_undone(self.info, self.step.history());
         }
-        is_done
+        Ok(is_done)
     }
 }
 
@@ -406,13 +419,14 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         &mut self,
         item: WithInfo<Info, I>,
         sender: &mut S,
-    ) {
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
         let ghost earlier = self.history@;
         let ghost whole = item;
         let WithInfo { info, item } = item;
         self.info = Some(info);
         let mut info_sender = InfoSender::new(info, sender);
-        self.step.consume(item, &mut info_sender);
+        self.step.consume(item, &mut info_sender, io)?;
         proof {
             let plain = info_sender.sent();
             arrives_with_info(info, info_sender.sent_before@, plain);
@@ -431,46 +445,51 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
                 }
             }
         }
+        Ok(())
     }
 
-    fn run<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+    fn run<S: Sender<WithInfo<Info, O>>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
         // Before the first item there is nothing to go on with.
         let Some(info) = self.info else {
             proof {
                 assert(self.history@ =~= Seq::empty());
             }
-            return false;
+            return Ok(false);
         };
         let ghost earlier = self.history@;
         let mut info_sender = InfoSender::new(info, sender);
-        let did_work = self.step.run(&mut info_sender);
+        let did_work = self.step.run(&mut info_sender, io)?;
         proof {
             let plain = info_sender.sent();
             arrives_with_info(info, info_sender.sent_before@, plain);
             Self::continue_with_info(earlier, info, plain);
             self.history@ = continue_history(earlier, with_info(info, plain));
         }
-        did_work
+        Ok(did_work)
     }
 
-    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
         let Some(info) = self.info else {
             proof {
                 self.step.sends_what_is_defined();
                 assert(self.history@ =~= Seq::empty());
             }
-            return true;
+            return Ok(true);
         };
         let ghost earlier = self.history@;
         let mut info_sender = InfoSender::new(info, sender);
-        let is_done = self.step.finish(&mut info_sender);
+        let is_done = self.step.finish(&mut info_sender)?;
         proof {
             let plain = info_sender.sent();
             arrives_with_info(info, info_sender.sent_before@, plain);
             Self::continue_with_info(earlier, info, plain);
             self.history@ = continue_history(earlier, with_info(info, plain));
         }
-        is_done
+        Ok(is_done)
     }
 }
 

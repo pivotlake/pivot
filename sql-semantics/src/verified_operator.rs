@@ -8,9 +8,9 @@
 //! Pivot runs one instance of an operator per worker. It calls one method of an
 //! instance at a time, so an operator is ordinary single-threaded code.
 
-use crate::step::Sender;
 #[cfg(verus_only)]
 use crate::step::sent_between;
+use crate::step::{Sender, StepError};
 use vstd::prelude::*;
 
 verus! {
@@ -76,38 +76,47 @@ pub trait VerifiedOperator<
         sender: &mut S,
         start: Ghost<A>,
         before: Ghost<A>,
-    )
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).invariant(start@, before@, old(sender).sent()),
             before@.can_arrive(item),
         ensures
-            final(self).definition() == old(self).definition(),
-            final(injector).identity() == old(injector).identity(),
-            final(sender).identity() == old(sender).identity(),
-            old(injector).sent().is_prefix_of(final(injector).sent()),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            ({
-                let arrived = before@.after_arrival(item);
-                let requests = sent_between(old(injector).sent(), final(injector).sent());
-                &&& arrived.can_request(requests)
-                &&& final(self).invariant(
-                    start@,
-                    arrived.after_requests(requests),
-                    final(sender).sent(),
-                )
-            }),
+            result is Ok ==> {
+                &&& final(self).definition() == old(self).definition()
+                &&& final(injector).identity() == old(injector).identity()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(injector).sent().is_prefix_of(final(injector).sent())
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& ({
+                        let arrived = before@.after_arrival(item);
+                        let requests = sent_between(old(injector).sent(), final(injector).sent());
+                        &&& arrived.can_request(requests)
+                        &&& final(self).invariant(
+                            start@,
+                            arrived.after_requests(requests),
+                            final(sender).sent(),
+                        )
+                })
+            },
     ;
 
     /// Called once, when nothing can arrive any more. Everything has to be sent
     /// when it returns.
-    fn finish<S: Sender<O>>(&mut self, sender: &mut S, start: Ghost<A>, before: Ghost<A>)
+    fn finish<S: Sender<O>>(
+        &mut self,
+        sender: &mut S,
+        start: Ghost<A>,
+        before: Ghost<A>,
+    ) -> (result: Result<(), StepError>)
         requires
             old(self).invariant(start@, before@, old(sender).sent()),
             before@.is_over(),
         ensures
-            final(sender).identity() == old(sender).identity(),
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            old(self).definition().is_result(start@, final(sender).sent()),
+            result is Ok ==> {
+                &&& final(sender).identity() == old(sender).identity()
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& old(self).definition().is_result(start@, final(sender).sent())
+            },
     ;
 }
 

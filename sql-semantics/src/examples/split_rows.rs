@@ -3,7 +3,7 @@
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::row_bags::rows_at;
-use crate::step::{Sender, SendsRows, Step, Taken};
+use crate::step::{OperatorIO, Sender, SendsRows, Step, StepError, Taken};
 #[cfg(verus_only)]
 use crate::step::{StepDefinition, all_rows, continue_history, sent_between};
 #[cfg(verus_only)]
@@ -32,24 +32,26 @@ impl<B: Batch> SplitRows<B> {
     }
 
     /// Sends the next piece of the active batch.
-    fn send_piece<S: Sender<B>>(&mut self, sender: &mut S)
+    fn send_piece<S: Sender<B>>(&mut self, sender: &mut S) -> (result: Result<(), StepError>)
         requires
             old(self).invariant(),
             old(self).active is Some,
         ensures
-            final(self).invariant(),
-            final(sender).identity() == old(sender).identity(),
-            final(sender).sent().len() == old(sender).sent().len() + 1,
-            old(sender).sent().is_prefix_of(final(sender).sent()),
-            final(self).history() == continue_history(
-                old(self).history(),
-                sent_between(old(sender).sent(), final(sender).sent()),
-            ),
+            result is Ok ==> {
+                &&& final(self).invariant()
+                &&& final(sender).identity() == old(sender).identity()
+                &&& final(sender).sent().len() == old(sender).sent().len() + 1
+                &&& old(sender).sent().is_prefix_of(final(sender).sent())
+                &&& final(self).history() == continue_history(
+                    old(self).history(),
+                    sent_between(old(sender).sent(), final(sender).sent()),
+                )
+            },
     {
         let ghost before = self.history@.last();
         let ghost sent_before = sender.sent();
         let Some((batch, start)) = self.active.take() else {
-            return ;
+            return Ok(());
         };
         let row_count = batch.count_rows();
         let left = row_count - start;
@@ -67,7 +69,7 @@ impl<B: Batch> SplitRows<B> {
             row += 1;
         }
         let piece = batch.select_rows(&positions);
-        sender.send(piece);
+        sender.send(piece)?;
         self.history = Ghost(continue_history(self.history@, seq![piece]));
         proof {
             let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
@@ -81,6 +83,7 @@ impl<B: Batch> SplitRows<B> {
         if end < row_count {
             self.active = Some((batch, end));
         }
+        Ok(())
     }
 }
 
@@ -122,37 +125,47 @@ impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
         self.active.is_none()
     }
 
-    fn consume<S: Sender<B>>(&mut self, batch: B, sender: &mut S) {
+    fn consume<S: Sender<B>>(
+        &mut self,
+        batch: B,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
         let ghost earlier = self.history@;
         self.history = Ghost(earlier.push(Taken { item: batch, sent: Seq::empty() }));
         self.active = Some((batch, 0));
         proof {
             assert(all_rows(Seq::<B>::empty()) =~= batch.rows().take(0));
         }
-        self.send_piece(sender);
+        self.send_piece(sender)?;
         proof {
             let sent = sent_between(old(sender).sent(), sender.sent());
             assert(Seq::<B>::empty() + sent =~= sent);
             assert(self.history@ =~= earlier.push(Taken { item: batch, sent }));
         }
+        Ok(())
     }
 
-    fn run<S: Sender<B>>(&mut self, sender: &mut S) -> bool {
+    fn run<S: Sender<B>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
         if self.active.is_none() {
             proof {
                 nothing_was_sent(self.history@, sender.sent());
             }
-            return false;
+            return Ok(false);
         }
-        self.send_piece(sender);
-        true
+        self.send_piece(sender)?;
+        Ok(true)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> bool {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
-        self.active.is_none()
+        Ok(self.active.is_none())
     }
 }
 
