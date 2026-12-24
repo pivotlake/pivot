@@ -5915,7 +5915,15 @@ dependencies = [
 name = "sql-semantics"
 version = "0.1.1"
 dependencies = [
+ "arrow-array",
+ "arrow-ord",
+ "arrow-schema",
+ "arrow-select",
  "dispatch",
+ "parquet",
+ "parquet-engine",
+ "tempfile",
+ "thiserror 2.0.18",
  "vstd",
 ]
 

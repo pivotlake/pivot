@@ -7,9 +7,19 @@ publish.workspace = true
 
 [dependencies]
 dispatch = { workspace = true }
+parquet-engine = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+thiserror = { workspace = true }
 # Verus' standard library. It has to be the version that belongs to the Verus
 # release the proofs are checked with.
 vstd = "=0.0.0-2026-12-20-0236"
+
+[dev-dependencies]
+arrow-ord = { workspace = true }
+parquet = { workspace = true }
+tempfile = { workspace = true }
 
 [lints.rust]
 # Set by Verus while it checks the proofs.
