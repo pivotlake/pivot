@@ -1,14 +1,17 @@
-//! What the steps of a query plan mean, written for the Verus verifier.
+//! What the steps of a query plan mean, and operators proved to do just that,
+//! written for the Verus verifier.
 //!
-//! Every function in `value`, `expression` and `operator` is a definition: it
-//! says which rows a step returns, never runs, and is as simple as possible so
-//! that a person can check it by reading. An operator is correct when Verus
-//! proves that it returns the rows these definitions give.
+//! The trusted modules have to be right, because every proof builds on them:
 //!
-//! Verus cannot tell whether a definition matches SQL. These modules are
-//! therefore marked as trusted: a proof is only worth as much as they are
-//! right. `properties` is not trusted. It proves facts that must hold if the
-//! definitions are right.
+//! - `value`, `expression` and `operator` define which rows each step of a plan
+//!   returns. They never run and are as simple as possible, so that a person can
+//!   check them by reading. Verus cannot tell whether they match SQL.
+//! - `batch` and `verified_operator` are the interface between pivot and an
+//!   operator, with what pivot promises about its own code.
+//!
+//! The rest is not trusted. `properties` proves facts that must hold if the
+//! definitions are right, `row_bags` has facts that operator proofs share, and
+//! `examples` has operators written against the interface.
 //!
 //! Check everything with:
 //!
@@ -17,10 +20,16 @@
 //! ```
 
 #[verus::trusted]
+pub mod batch;
+#[verus::trusted]
 pub mod expression;
 #[verus::trusted]
 pub mod operator;
 #[verus::trusted]
 pub mod value;
+#[verus::trusted]
+pub mod verified_operator;
 
+pub mod examples;
 mod properties;
+pub mod row_bags;
