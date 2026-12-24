@@ -403,24 +403,26 @@ enum Claimed {
 
 impl ScanClaim {
     /// Claim `next`, taken off a queue `scan` filled, for a worker of
-    /// `node`: `None` (and the ticket released) when the row-group filter
-    /// [prunes](ScanQueues::prune) the row group, or every row group of the
-    /// file. A row group is [admitted](ScanQueues::admit_claim); a file
-    /// keeps the ticket's slot of the allowance until its row groups are
-    /// queued. `queues` are `scan`'s, filled.
-    fn admit_queued(
+    /// `node`: [`Admission::Pruned`], with the ticket for the claim's next,
+    /// when the row-group filter [prunes](ScanQueues::prune) the row group,
+    /// or every row group of the file. A row group is
+    /// [admitted](ScanQueues::admit_claim); a file keeps the ticket's slot of
+    /// the allowance until its row groups are queued. `queues` are `scan`'s,
+    /// filled.
+    fn admit_queued<'a>(
         scan: &Arc<LazyScanQueues>,
         queues: &ScanQueues,
         next: QueuedItem,
-        ticket: SpeculationTicket<'_>,
+        ticket: SpeculationTicket<'a>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<Self> {
+        counts: &mut ClaimCounts<'_>,
+    ) -> Admission<'a, Self> {
         let claimed = match next {
             QueuedItem::RowGroup(index) => {
-                queues.note_claimed(1);
+                counts.note_claimed(1);
                 if queues.prune(&queues.table.row_groups[index], custom_stat_sender) {
-                    return None;
+                    return Admission::Pruned(ticket);
                 }
                 queues.admit_claim(ticket, node);
                 Claimed::RowGroup {
@@ -429,8 +431,11 @@ impl ScanClaim {
                 }
             }
             QueuedItem::File(file_index) => {
-                let row_group_indices =
-                    queues.prune_claimed_file(file_index, custom_stat_sender)?;
+                let kept_row_groups =
+                    queues.prune_claimed_file(file_index, custom_stat_sender, counts);
+                let Some(row_group_indices) = kept_row_groups else {
+                    return Admission::Pruned(ticket);
+                };
                 Claimed::File(ClaimedFile {
                     queues: scan.clone(),
                     file_index,
@@ -439,21 +444,30 @@ impl ScanClaim {
                 })
             }
         };
-        Some(Self(claimed))
+        Admission::Claimed(Self(claimed))
     }
 
     /// Claim a row group of a released file for a worker of `node` (see
     /// [`ScanQueues::admit_released_unless_pruned`]).
-    fn admit_released(
+    fn admit_released<'a>(
         queues: &ScanQueues,
         row_group: QueryRowGroupMetadata,
-        ticket: SpeculationTicket<'_>,
+        ticket: SpeculationTicket<'a>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<Self> {
-        let row_group =
-            queues.admit_released_unless_pruned(row_group, ticket, node, custom_stat_sender)?;
-        Some(Self(Claimed::Released(row_group)))
+        counts: &mut ClaimCounts<'_>,
+    ) -> Admission<'a, Self> {
+        let admission = queues.admit_released_unless_pruned(
+            row_group,
+            ticket,
+            node,
+            custom_stat_sender,
+            counts,
+        );
+        match admission {
+            Admission::Claimed(row_group) => Admission::Claimed(Self(Claimed::Released(row_group))),
+            Admission::Pruned(ticket) => Admission::Pruned(ticket),
+        }
     }
 }
 
@@ -733,10 +747,10 @@ const SPECULATION_ALLOWANCE_FLOOR: usize = 16;
 /// the boundary needs to converge, and each admitted round tightens it before
 /// deeper row groups are judged. Once the boundary is tight enough to prune
 /// the next row group, the sorted order means the entire remaining queue
-/// prunes too - pruned claims release their ticket immediately, so draining
-/// the tail is a cheap stats check per row group, not a read. A boundary that
-/// never arms (or a scan the boundary cannot prune) converges to an
-/// unthrottled scan through the allowance ramp (see
+/// prunes too - a claim whose row group is pruned takes the next one with the
+/// same ticket, so draining the tail is a cheap stats check per row group,
+/// not a read. A boundary that never arms (or a scan the boundary cannot
+/// prune) converges to an unthrottled scan through the allowance ramp (see
 /// [`ScanQueues::acquire_speculation_ticket`]).
 ///
 /// A file whose deleted positions are still to be read holds one slot of the
@@ -755,10 +769,12 @@ pub struct SpeculationGate {
     admitted_claims: AtomicUsize,
 }
 
-/// A reserved slot in the speculation allowance, held from queue pop to claim
-/// admission (see [`ScanQueues::acquire_speculation_ticket`]). Dropping
-/// the ticket releases the reservation, so every claim path that produces no
-/// row group gives its slot back without further ceremony.
+/// A reserved slot in the speculation allowance, held from before a claim's
+/// first queue pop to its admission (see
+/// [`ScanQueues::acquire_speculation_ticket`]), through every item the claim
+/// finds pruned on the way. Dropping the ticket releases the reservation, so
+/// every claim path that produces no row group gives its slot back without
+/// further ceremony.
 enum SpeculationTicket<'a> {
     /// The scan is not throttled (no Top-N boundary): claims need no
     /// reservation.
@@ -942,26 +958,28 @@ impl ScanQueues {
     }
 
     /// Claim a row group of a released file, one that holds its file's
-    /// deleted rows: `None` (and the ticket released) when the row-group
-    /// filter [prunes](Self::prune) it. While more released row groups wait
-    /// at `node`, the claiming worker's, one more worker is woken for them: a
-    /// release wakes one worker however many row groups it queues.
-    fn admit_released_unless_pruned(
+    /// deleted rows: [`Admission::Pruned`], with the ticket for the claim's
+    /// next, when the row-group filter [prunes](Self::prune) it. While more
+    /// released row groups wait at `node`, the claiming worker's, one more
+    /// worker is woken for them: a release wakes one worker however many
+    /// row groups it queues.
+    fn admit_released_unless_pruned<'a>(
         &self,
         row_group: QueryRowGroupMetadata,
-        ticket: SpeculationTicket<'_>,
+        ticket: SpeculationTicket<'a>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<QueryRowGroupMetadata> {
-        self.note_claimed(1);
+        counts: &mut ClaimCounts<'_>,
+    ) -> Admission<'a, QueryRowGroupMetadata> {
+        counts.note_claimed(1);
         if self.prune(row_group.get_metadata(), custom_stat_sender) {
-            return None;
+            return Admission::Pruned(ticket);
         }
         self.admit_claim(ticket, node);
         if !(self.released_in_memory[node].is_empty() && self.released_reads[node].is_empty()) {
             dispatch::waker::waker_set().notify_one_near(node);
         }
-        Some(row_group)
+        Admission::Claimed(row_group)
     }
 
     /// Whether the row-group filter proves `row_group` holds no matching
@@ -1047,6 +1065,7 @@ impl ScanQueues {
         &self,
         file_index: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
+        counts: &mut ClaimCounts<'_>,
     ) -> Option<Vec<usize>> {
         let file = &self.queued_files[file_index];
         let queued_row_groups = file.row_group_indices.iter().copied();
@@ -1056,8 +1075,8 @@ impl ScanQueues {
             })
             .collect();
         let pruned_row_groups = file.row_group_indices.len() - kept_row_groups.len();
-        self.note_claimed(pruned_row_groups);
-        self.note_deletes_settled(pruned_row_groups);
+        counts.note_claimed(pruned_row_groups);
+        counts.note_deletes_settled(pruned_row_groups);
         (!kept_row_groups.is_empty()).then_some(kept_row_groups)
     }
 
@@ -1071,6 +1090,54 @@ impl ScanQueues {
         if row_groups > 0 && awaited.fetch_sub(row_groups, Ordering::AcqRel) == row_groups {
             dispatch::waker::waker_set().notify_all();
         }
+    }
+}
+
+/// What became of an item a claim took off a queue.
+enum Admission<'a, C> {
+    /// The claiming worker is handed it, and its ticket went with it.
+    Claimed(C),
+    /// The row-group filter pruned every row group of it. The ticket comes
+    /// back, for the claim to take the queue's next item with.
+    Pruned(SpeculationTicket<'a>),
+}
+
+/// The row groups one claim counts off its scan's: those it pruned on its
+/// way to the item it hands out, and that item's. They are counted off
+/// together when the claim ends, so a claim that prunes a run of row groups
+/// writes the counts every worker of the scan shares once, and the scan
+/// looks no more drained meanwhile than it is.
+struct ClaimCounts<'a> {
+    queues: &'a ScanQueues,
+    /// See [`ScanQueues::note_claimed`].
+    claimed_row_groups: usize,
+    /// See [`ScanQueues::note_deletes_settled`].
+    row_groups_with_deletes_settled: usize,
+}
+
+impl<'a> ClaimCounts<'a> {
+    fn new(queues: &'a ScanQueues) -> Self {
+        Self {
+            queues,
+            claimed_row_groups: 0,
+            row_groups_with_deletes_settled: 0,
+        }
+    }
+
+    fn note_claimed(&mut self, row_groups: usize) {
+        self.claimed_row_groups += row_groups;
+    }
+
+    fn note_deletes_settled(&mut self, row_groups: usize) {
+        self.row_groups_with_deletes_settled += row_groups;
+    }
+}
+
+impl Drop for ClaimCounts<'_> {
+    fn drop(&mut self) {
+        self.queues.note_claimed(self.claimed_row_groups);
+        self.queues
+            .note_deletes_settled(self.row_groups_with_deletes_settled);
     }
 }
 
@@ -1576,13 +1643,20 @@ impl RootChannelFactory<ScanClaim> for ReadInjectorFactory {
 
 /// Claim one item of `queue`, a queue of `node`'s or another node's, for a
 /// worker of `node`: `None` when the scan is throttled, the queue is empty or
-/// another worker was at it, or the item claimed was pruned. A single
-/// non-spinning attempt, so a hot loop does not spin on `Steal::Retry`; the
-/// next call retries.
-fn claim_one<T, C>(
-    queues: &ScanQueues,
+/// another worker was at it.
+///
+/// An item the row-group filter prunes is not the claim's end: the claim
+/// takes the queue's next with the ticket it holds, until an item survives
+/// or the queue has none to give. So a run of pruned row groups costs the
+/// scan one slot of its allowance and one pass of the worker, however long
+/// it is.
+///
+/// Each item is one non-spinning attempt, so a hot loop does not spin on
+/// `Steal::Retry`; the next call retries.
+fn claim_one<'a, T, C>(
+    queues: &'a ScanQueues,
     queue: &impl ClaimQueue<T>,
-    admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<C>,
+    mut admit: impl FnMut(T, SpeculationTicket<'a>, &mut ClaimCounts<'a>) -> Admission<'a, C>,
 ) -> Option<C> {
     // This pre-check is a plain load; once the queue drains (every pass
     // for the rest of the query) it avoids a write to what the queue's
@@ -1590,29 +1664,37 @@ fn claim_one<T, C>(
     if queue.is_empty() {
         return None;
     }
-    let ticket = queues.acquire_speculation_ticket()?;
-    match queue.steal() {
-        Steal::Success(item) => admit(item, ticket),
+    let mut ticket = queues.acquire_speculation_ticket()?;
+    let mut counts = ClaimCounts::new(queues);
+    loop {
         // Dropping the ticket releases its reservation; the next call
         // retries.
-        Steal::Retry | Steal::Empty => None,
+        let Steal::Success(item) = queue.steal() else {
+            return None;
+        };
+        match admit(item, ticket, &mut counts) {
+            Admission::Claimed(claimed) => return Some(claimed),
+            Admission::Pruned(returned_ticket) => ticket = returned_ticket,
+        }
     }
 }
 
 /// Claim from the queues of every node, the one of `node` first, until an
 /// item is admitted: `None` when the scan is throttled or every queue is
-/// drained.
-fn claim_from_any_node<T, C>(
-    queues: &ScanQueues,
+/// drained. The items pruned on the way are claimed with one ticket, as
+/// [`claim_one`] claims them.
+fn claim_from_any_node<'a, T, C>(
+    queues: &'a ScanQueues,
     node_queues: &[impl ClaimQueue<T>],
     node: usize,
-    mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<C>,
+    mut admit: impl FnMut(T, SpeculationTicket<'a>, &mut ClaimCounts<'a>) -> Admission<'a, C>,
 ) -> Option<C> {
     let queue_count = node_queues.len();
-    // A ticket is acquired only once a non-empty queue is found; a lost
-    // steal race or a queue drained under us carries it to the next
-    // attempt rather than bouncing the reservation off the gate.
+    // A ticket is acquired only once a non-empty queue is found; a pruned
+    // item, a lost steal race or a queue drained under us carries it to the
+    // next attempt rather than bouncing the reservation off the gate.
     let mut ticket = None;
+    let mut counts = ClaimCounts::new(queues);
     for offset in 0..queue_count {
         let queue = &node_queues[(node + offset) % queue_count];
         while !queue.is_empty() {
@@ -1621,14 +1703,10 @@ fn claim_from_any_node<T, C>(
                 None => queues.acquire_speculation_ticket()?,
             };
             match queue.steal() {
-                Steal::Success(item) => {
-                    // A pruned item released the ticket; keep claiming
-                    // (back through the gate) rather than handing the
-                    // worker a no-op.
-                    if let Some(claimed) = admit(item, held) {
-                        return Some(claimed);
-                    }
-                }
+                Steal::Success(item) => match admit(item, held, &mut counts) {
+                    Admission::Claimed(claimed) => return Some(claimed),
+                    Admission::Pruned(returned_ticket) => ticket = Some(returned_ticket),
+                },
                 Steal::Retry => ticket = Some(held),
                 Steal::Empty => {
                     ticket = Some(held);
@@ -1664,8 +1742,8 @@ impl Receiver<ScanClaim> for RowGroupInjector {
     /// Pull eagerly from this node's own queue. The injector is the *only*
     /// source of row groups, so it must be reachable from `run_cpu_work` (which
     /// calls `try_recv`), otherwise row groups are claimed only in the worker's
-    /// idle branch, one at a time. A pruned row group also returns `None`:
-    /// the next call takes the queue's next.
+    /// idle branch, one at a time. A pruned row group is passed over for the
+    /// queue's next within the call (see [`claim_one`]).
     ///
     /// A file whose deleted rows the cache of deleted rows seemed to keep is
     /// claimed here as any file is: the cache is asked nothing until a
@@ -1675,12 +1753,20 @@ impl Receiver<ScanClaim> for RowGroupInjector {
         let (node, custom_stat_sender) = (self.numa_node_idx, &self.custom_stat_sender);
         let released = &queues.released_in_memory[node];
         if !released.is_empty() {
-            return claim_one(queues, released, |row_group, ticket| {
-                ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
+            return claim_one(queues, released, |row_group, ticket, counts| {
+                ScanClaim::admit_released(
+                    queues,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                    counts,
+                )
             });
         }
-        claim_one(queues, &queues.in_memory[node], |next, ticket| {
-            ScanClaim::admit_queued(&self.queues, queues, next, ticket, node, custom_stat_sender)
+        claim_one(queues, &queues.in_memory[node], |next, ticket, counts| {
+            let scan = &self.queues;
+            ScanClaim::admit_queued(scan, queues, next, ticket, node, custom_stat_sender, counts)
         })
     }
 
@@ -1691,13 +1777,21 @@ impl Receiver<ScanClaim> for RowGroupInjector {
         let queues = self.queues.get()?;
         let (node, custom_stat_sender) = (self.numa_node_idx, &self.custom_stat_sender);
         let released = &queues.released_in_memory;
-        claim_from_any_node(queues, released, node, |row_group, ticket| {
-            ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
+        claim_from_any_node(queues, released, node, |row_group, ticket, counts| {
+            ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender, counts)
         })
         .or_else(|| {
-            claim_from_any_node(queues, &queues.in_memory, node, |next, ticket| {
+            claim_from_any_node(queues, &queues.in_memory, node, |next, ticket, counts| {
                 let scan = &self.queues;
-                ScanClaim::admit_queued(scan, queues, next, ticket, node, custom_stat_sender)
+                ScanClaim::admit_queued(
+                    scan,
+                    queues,
+                    next,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                    counts,
+                )
             })
         })
     }
@@ -1747,12 +1841,20 @@ impl Receiver<ScanClaim> for ReadInjector {
         let (node, custom_stat_sender) = (self.numa_node_idx, &self.custom_stat_sender);
         let released = &queues.released_reads[node];
         if !released.is_empty() {
-            return claim_one(queues, released, |row_group, ticket| {
-                ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
+            return claim_one(queues, released, |row_group, ticket, counts| {
+                ScanClaim::admit_released(
+                    queues,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                    counts,
+                )
             });
         }
-        claim_one(queues, &queues.reads[node], |next, ticket| {
-            ScanClaim::admit_queued(&self.queues, queues, next, ticket, node, custom_stat_sender)
+        claim_one(queues, &queues.reads[node], |next, ticket, counts| {
+            let scan = &self.queues;
+            ScanClaim::admit_queued(scan, queues, next, ticket, node, custom_stat_sender, counts)
         })
     }
 
@@ -1764,13 +1866,21 @@ impl Receiver<ScanClaim> for ReadInjector {
         }
         let (node, custom_stat_sender) = (self.numa_node_idx, &self.custom_stat_sender);
         let released = &queues.released_reads;
-        claim_from_any_node(queues, released, node, |row_group, ticket| {
-            ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
+        claim_from_any_node(queues, released, node, |row_group, ticket, counts| {
+            ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender, counts)
         })
         .or_else(|| {
-            claim_from_any_node(queues, &queues.reads, node, |next, ticket| {
+            claim_from_any_node(queues, &queues.reads, node, |next, ticket, counts| {
                 let scan = &self.queues;
-                ScanClaim::admit_queued(scan, queues, next, ticket, node, custom_stat_sender)
+                ScanClaim::admit_queued(
+                    scan,
+                    queues,
+                    next,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                    counts,
+                )
             })
         })
     }
@@ -1791,8 +1901,11 @@ mod tests {
         Int64Array, StringViewArray, TimestampMicrosecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
+    use dispatch::BoundarySlot;
     use dispatch::io::{LocalFile, RemoteFile};
     use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
+    use planner::catalog::DynamicScanPredicate;
+    use planner::expression::CompareType;
     use std::cmp::Ordering as CmpOrdering;
 
     fn table_of(count: usize) -> Arc<ParquetTable> {
@@ -3153,6 +3266,103 @@ mod tests {
             claimed_once_released,
             vec![vec![SPECULATION_ALLOWANCE_FLOOR - 1]]
         );
+    }
+
+    #[test]
+    fn a_run_of_row_groups_the_filter_prunes_is_passed_over_in_one_claim() {
+        let table = table_of_bounds(vec![int64_bounds((0..100).map(Some))]);
+        let keep_the_last: RowGroupFilter =
+            Arc::new(|row_group| row_group.file_row_group_idx == 99);
+        let (reads, _files) =
+            build_scan_source_with_fresh_caches(&table, Some(keep_the_last), None);
+
+        let claimed = reads.try_recv().map(FetcherInput::from);
+
+        let Some(FetcherInput::RowGroup(row_group)) = claimed else {
+            panic!("the claim goes on to the row group the filter keeps");
+        };
+        assert_eq!(row_group.index(), 99);
+    }
+
+    #[test]
+    fn files_whose_row_groups_are_all_pruned_are_passed_over_in_one_claim() {
+        let files_deletes = [build_unread_deletes(), build_unread_deletes()];
+        let [first, second] = &files_deletes;
+        let table = table_with_deletes(&[Some(first), Some(first), Some(second), None]);
+        let prune_files_with_deletes: RowGroupFilter =
+            Arc::new(|row_group| row_group.deletes.is_none());
+        let (reads, files) =
+            build_scan_source_with_fresh_caches(&table, Some(prune_files_with_deletes), None);
+
+        let claimed = reads.try_recv().map(FetcherInput::from);
+
+        let Some(FetcherInput::RowGroup(row_group)) = claimed else {
+            panic!("the claim goes on to the row group of the file with nothing deleted");
+        };
+        assert_eq!(row_group.index(), 3);
+        assert!(!files.has_row_groups_awaiting_deletes());
+    }
+
+    #[test]
+    fn the_row_groups_a_claim_prunes_take_no_slot_of_a_top_n_scans_allowance() {
+        dispatch::memory::init_test_free_pool(0);
+        let table = table_of_bounds(vec![int64_bounds((0..100).map(Some))]);
+        let keep_the_last: RowGroupFilter =
+            Arc::new(|row_group| row_group.file_row_group_idx == 99);
+        let order = ScanOrder {
+            column_idx: 0,
+            descending: false,
+        };
+        let (_, reads, _, outstanding_row_groups) = create_scan_source(
+            &table,
+            Projection::columns([]),
+            Some(keep_the_last),
+            Some(order),
+            1,
+            &[],
+        );
+        reads.queues.try_fill_once();
+        let reads = ReadInjector {
+            queues: reads.queues,
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+
+        let claimed = reads.try_recv().map(FetcherInput::from);
+
+        assert!(
+            matches!(claimed, Some(FetcherInput::RowGroup(row_group)) if row_group.index() == 99)
+        );
+        assert_eq!(outstanding_row_groups.unwrap().load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_boundary_published_while_a_claim_prunes_a_run_prunes_the_rest_of_the_run() {
+        let table = table_of_bounds(vec![int64_bounds([Some(60), Some(30), Some(10)])]);
+        let slot = Arc::new(BoundarySlot::new());
+        slot.publish_value(Arc::new(Int64Array::from(vec![55])));
+        let below_the_boundary = DynamicScanPredicate {
+            column_idx: 0,
+            compare_type: CompareType::Less,
+            slot: slot.clone(),
+        };
+        let below_the_boundary = table.build_row_group_filter(vec![below_the_boundary]);
+        let below_the_boundary = below_the_boundary.unwrap();
+        let tighten_at_the_second: RowGroupFilter = Arc::new(move |row_group| {
+            if row_group.file_row_group_idx == 1 {
+                slot.publish_value(Arc::new(Int64Array::from(vec![25])));
+            }
+            below_the_boundary(row_group)
+        });
+        let (reads, _files) =
+            build_scan_source_with_fresh_caches(&table, Some(tighten_at_the_second), None);
+
+        let claimed = reads.try_recv().map(FetcherInput::from);
+
+        let Some(FetcherInput::RowGroup(row_group)) = claimed else {
+            panic!("the row group below both boundaries is claimed");
+        };
+        assert_eq!(row_group.index(), 2);
     }
 
     #[test]
