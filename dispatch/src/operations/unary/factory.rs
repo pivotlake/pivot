@@ -17,7 +17,7 @@ use crate::api::{BuildContext, OperatorBuildContext, OperatorFactory};
 use crate::operations::Built;
 use crate::operations::channels::ChannelFactory;
 use crate::operations::channels::{RootChannelFactory, Sender};
-use crate::operations::unary::{Unary, UnaryOperator};
+use crate::operations::unary::{Unary, UnaryOperator, WrappedUnaryFactory};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -33,6 +33,17 @@ pub trait UnaryFactory<I, O>: Send + 'static {
     /// operator of which dataflow the transform is, and hands out the sender
     /// of that operator's custom stats; most transforms ignore it.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary>;
+
+    /// A factory of the transform `wrap` returns, which is given the one this
+    /// factory builds. The two can take in and send different types, so an outer
+    /// transform can carry something the inner one does not know about.
+    fn wrap<Outer, F>(self, wrap: F) -> WrappedUnaryFactory<Self, F, I, O>
+    where
+        Self: Sized,
+        F: FnOnce(Self::Unary) -> Outer + Send + 'static,
+    {
+        WrappedUnaryFactory::new(self, wrap)
+    }
 }
 
 /// An [`OperatorFactory`] that chains a head factory with a unary stage.
