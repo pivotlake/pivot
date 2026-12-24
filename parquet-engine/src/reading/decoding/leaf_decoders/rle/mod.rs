@@ -540,14 +540,14 @@ impl RleDecoder {
 mod tests {
     use super::*;
     use crate::reading::decoding::leaf_decoders::ArrayBuilder;
-    use crate::reading::decoding::leaf_decoders::Dict;
-    use crate::reading::decoding::leaf_decoders::bytes_view::dict::{DictFactory, ViewDict};
+    use crate::reading::decoding::leaf_decoders::bytes_view::dict::ViewDict;
+    use crate::reading::decoding::leaf_decoders::{Dict, DictFromBytes};
     use arrow_array::types::StringViewType;
     use arrow_array::{Array, StringViewArray};
     use bytes::Bytes;
     use dispatch::arrays::ViewBuilder;
-    use dispatch::memory::SlabAllocator;
     use dispatch::memory::init_test_free_pool;
+    use dispatch::memory::{SlabAllocator, SlabBuffer};
 
     fn encode_plain_strings(strings: &[&str]) -> Vec<u8> {
         let mut data = Vec::new();
@@ -558,9 +558,11 @@ mod tests {
         data
     }
 
-    fn make_dict(entries: &[&str]) -> ViewDict<StringViewType> {
-        let data = vec![Bytes::from(encode_plain_strings(entries))];
-        DictFactory::new(data, entries.len()).create_dict()
+    type StringDict = ViewDict<StringViewType, SlabBuffer<u128>>;
+
+    fn make_dict(entries: &[&str]) -> StringDict {
+        let data = Bytes::from(encode_plain_strings(entries));
+        StringDict::new_from_bytes(data, entries.len(), &mut SlabAllocator::new(true))
     }
 
     fn make_data(data: Vec<u8>) -> Vec<Bytes> {
@@ -584,7 +586,7 @@ mod tests {
     fn push_all(
         allocator: &mut SlabAllocator,
         decoder: &mut RleDecoder,
-        dict: &ViewDict<StringViewType>,
+        dict: &StringDict,
         size: usize,
     ) -> Vec<String> {
         let mut buf = ViewBuilder::with_capacity(allocator, size);

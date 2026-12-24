@@ -3,8 +3,8 @@
 //!
 //! The dictionary page contains plain-encoded (length-prefixed) strings.
 //! [`DictFactory`] walks those strings — handling cross-buffer boundaries —
-//! and builds a `Vec<u128>` of Arrow views so that each RLE index can be
-//! resolved to a view in O(1).
+//! and builds one Arrow view per entry, in slab memory, so that each RLE
+//! index can be resolved to a view in O(1).
 
 use crate::reading::decoding::leaf_decoders::bytes_view::plain_page_decoder::{
     WALK_PREFETCH_BYTES, prefetch_line, read_u32_le_at, view_at,
@@ -18,8 +18,11 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, Buffer, ScalarBuffer};
 use bytes::Bytes;
 use dispatch::arrays::ViewBuilder;
-use dispatch::memory::{MultiBufferReader, ReaderPosition, SlabAllocator};
+use dispatch::memory::{
+    BUFFER_SIZE, MultiBufferReader, MultiSlabBuffer, ReaderPosition, SlabAllocator, SlabBuffer,
+};
 use std::marker::PhantomData;
+use std::ops::{Index, IndexMut};
 
 /// Internal signal for cross-buffer boundary conditions during dictionary
 /// parsing.
@@ -31,21 +34,35 @@ enum Error {
 }
 
 /// Parses plain-encoded strings from scattered buffers into a [`ViewDict`].
-pub(crate) struct DictFactory {
+pub(crate) struct DictFactory<B> {
     data: Vec<Bytes>,
     buffers: Vec<Buffer>,
     position: ReaderPosition,
-    views: Vec<u128>,
+    /// Room for `total_entries` views.
+    views: B,
+    /// How many entries have been parsed.
+    len: usize,
+    /// How many entries the page's header counts. The page's bytes past
+    /// them are not parsed: `views` has no room for more.
+    total_entries: usize,
 }
 
-impl DictFactory {
-    pub fn new(data: Vec<Bytes>, total_entries: usize) -> Self {
+impl<B: IndexMut<usize, Output = u128>> DictFactory<B> {
+    /// `views` must have room for `total_entries` views.
+    pub fn new(data: Vec<Bytes>, total_entries: usize, views: B) -> Self {
         Self {
             buffers: data.iter().map(|b| Buffer::from(b.clone())).collect(),
             data,
             position: Default::default(),
-            views: Vec::with_capacity(total_entries),
+            views,
+            len: 0,
+            total_entries,
         }
+    }
+
+    fn push_view(&mut self, view: u128) {
+        self.views[self.len] = view;
+        self.len += 1;
     }
 
     /// Fast path: decode entries entirely within the current buffer.
@@ -57,7 +74,7 @@ impl DictFactory {
         let buffer: &[u8] = self.buffers[self.position.buffer_index].as_ref();
         let end = buffer.len();
         let mut offset = self.position.offset;
-        while offset < end {
+        while offset < end && self.len < self.total_entries {
             if offset + 4 > end {
                 self.position.offset = offset;
                 return Err(Error::Len);
@@ -74,8 +91,9 @@ impl DictFactory {
                 return Err(Error::String(len));
             }
             // SAFETY: the entry's bytes lie inside `buffer`.
-            self.views
-                .push(unsafe { view_at(buffer, start, len, block_id) });
+            let view = unsafe { view_at(buffer, start, len, block_id) };
+            self.views[self.len] = view;
+            self.len += 1;
             offset = stop;
         }
         self.position.offset = offset;
@@ -88,15 +106,14 @@ impl DictFactory {
     fn read_string_across_boundaries(&mut self, length: usize) {
         let mut reader = MultiBufferReader::new(&self.data, &mut self.position);
         let bytes = reader.read_bytes(length);
-        self.views
-            .push(make_view(bytes.as_ref(), self.buffers.len() as u32, 0));
+        self.push_view(make_view(bytes.as_ref(), self.buffers.len() as u32, 0));
         self.buffers.push(Buffer::from(bytes));
     }
 
     /// Consumes the factory, parsing all dictionary entries and returning the
     /// finished [`ViewDict`].
-    pub fn create_dict<V: ByteViewType>(mut self) -> ViewDict<V> {
-        while self.position.buffer_index < self.data.len() {
+    pub fn create_dict<V: ByteViewType>(mut self) -> ViewDict<V, B> {
+        while self.position.buffer_index < self.data.len() && self.len < self.total_entries {
             match self.decode_entries_for_current_buffer() {
                 Ok(_) => {
                     self.position.buffer_index += 1;
@@ -118,6 +135,7 @@ impl DictFactory {
         ViewDict {
             data: self.buffers,
             views: self.views,
+            len: self.len,
             phantom: PhantomData,
         }
     }
@@ -128,34 +146,43 @@ impl DictFactory {
 /// `views[i]` is the 128-bit Arrow view for dictionary entry `i`. `data`
 /// holds the backing blocks referenced by non-inline views. `V` names the
 /// flavour of [`ViewBuilder`] the entries feed into (string or binary).
-pub struct ViewDict<V: ByteViewType> {
+///
+/// `B` is the slab memory holding the views. A dictionary whose views fit
+/// one 2MB ring slot keeps them in a single [`SlabBuffer`], where every
+/// lookup is plain pointer arithmetic. A larger one keeps them in a
+/// [`MultiSlabBuffer`] and its per-element slab addressing.
+pub struct ViewDict<V: ByteViewType, B> {
     /// Backing data blocks (original page buffers + any cross-boundary copies).
     data: Vec<Buffer>,
     /// One 128-bit view per dictionary entry.
-    views: Vec<u128>,
+    views: B,
+    /// How many entries `views` holds.
+    len: usize,
     phantom: PhantomData<fn() -> V>,
 }
 
-impl<V: ByteViewType> ViewDict<V> {
+impl<V: ByteViewType, B: Index<usize, Output = u128>> ViewDict<V, B> {
     #[inline(always)]
     pub fn view(&self, idx: usize) -> u128 {
+        assert!(
+            idx < self.len,
+            "entry {idx} of a dictionary of {}",
+            self.len
+        );
         self.views[idx]
     }
 
     /// The dictionary's entries as an Arrow array, so entry bytes can be
     /// read through Arrow's own view decoding.
     fn as_arrow_array(&self) -> GenericByteViewArray<V> {
-        GenericByteViewArray::<V>::new(
-            ScalarBuffer::from(self.views.clone()),
-            self.data.clone(),
-            None,
-        )
+        let views: Vec<u128> = (0..self.len).map(|idx| self.views[idx]).collect();
+        GenericByteViewArray::<V>::new(ScalarBuffer::from(views), self.data.clone(), None)
     }
 
     #[cfg(test)]
     fn get_str(&self, idx: usize) -> String {
         use dispatch::env::MAX_INLINE_STRING_VIEW;
-        let view = self.views[idx];
+        let view = self.view(idx);
         let bytes = view.to_le_bytes();
         let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
         if len <= MAX_INLINE_STRING_VIEW {
@@ -168,7 +195,9 @@ impl<V: ByteViewType> ViewDict<V> {
     }
 }
 
-impl<V: ByteViewType> Dict for ViewDict<V> {
+impl<V: ByteViewType, B: Index<usize, Output = u128> + Send + Sync + 'static> Dict
+    for ViewDict<V, B>
+{
     type Builder = ViewBuilder<V>;
     type Item = u128;
     type EqConstant = Vec<u8>;
@@ -182,7 +211,7 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
     }
 
     fn len(&self) -> usize {
-        self.views.len()
+        self.len
     }
 
     #[inline(always)]
@@ -192,7 +221,7 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
 
     #[inline(always)]
     unsafe fn entry_unchecked(&self, idx: usize) -> Self::Item {
-        unsafe { *self.views.get_unchecked(idx) }
+        self.views[idx]
     }
 
     fn register_onto(&self, builder: &mut Self::Builder) {
@@ -232,7 +261,7 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
             .set_indices()
             .next()
             .expect("true_count is one");
-        let matching_view = self.views[matching_entry];
+        let matching_view = self.view(matching_entry);
 
         let views = batch
             .column(column)
@@ -249,20 +278,23 @@ impl<V: ByteViewType> Dict for ViewDict<V> {
     }
 }
 
-// Views are `Vec<u128>`-backed either way (unlike a fixed-width dictionary,
-// the view count doesn't shrink with the page's byte size, so one contiguous
-// buffer doesn't bound them); the split only decides what `DictFactory` has
-// to handle. A single buffer can't straddle, so entries parse on the fast
-// path throughout.
-impl<V: ByteViewType> DictFromBytes for ViewDict<V> {
-    fn new_from_bytes(data: Bytes, size: usize, _allocator: &mut SlabAllocator) -> Self {
-        DictFactory::new(vec![data], size).create_dict()
+// Unlike a fixed-width dictionary, the view count doesn't shrink with the
+// page's byte size, so one contiguous page doesn't bound the views to one
+// slab: `MAX_ENTRIES` does. A single buffer can't straddle, so its entries
+// parse on the fast path throughout.
+impl<V: ByteViewType> DictFromBytes for ViewDict<V, SlabBuffer<u128>> {
+    const MAX_ENTRIES: usize = BUFFER_SIZE / size_of::<u128>();
+
+    fn new_from_bytes(data: Bytes, size: usize, allocator: &mut SlabAllocator) -> Self {
+        let views = allocator.create_slab_buffer(size, false);
+        DictFactory::new(vec![data], size, views).create_dict()
     }
 }
 
-impl<V: ByteViewType> DictFromVecBytes for ViewDict<V> {
-    fn new_from_vec_bytes(data: Vec<Bytes>, size: usize, _allocator: &mut SlabAllocator) -> Self {
-        DictFactory::new(data, size).create_dict()
+impl<V: ByteViewType> DictFromVecBytes for ViewDict<V, MultiSlabBuffer<u128>> {
+    fn new_from_vec_bytes(data: Vec<Bytes>, size: usize, allocator: &mut SlabAllocator) -> Self {
+        let views = allocator.create_multi_slab_buffer(size, false);
+        DictFactory::new(data, size, views).create_dict()
     }
 }
 
@@ -271,6 +303,7 @@ mod tests {
     use super::*;
     use arrow_array::types::StringViewType;
     use bytes::Bytes;
+    use dispatch::memory::init_test_free_pool;
 
     fn encode_plain(strings: &[&str]) -> Vec<u8> {
         let mut data = Vec::new();
@@ -281,8 +314,12 @@ mod tests {
         data
     }
 
-    fn decode_entries(data: Vec<Bytes>, num_entries: usize) -> ViewDict<StringViewType> {
-        DictFactory::new(data, num_entries).create_dict()
+    fn decode_entries(
+        data: Vec<Bytes>,
+        num_entries: usize,
+    ) -> ViewDict<StringViewType, MultiSlabBuffer<u128>> {
+        init_test_free_pool(4);
+        ViewDict::new_from_vec_bytes(data, num_entries, &mut SlabAllocator::new(true))
     }
 
     #[test]
@@ -290,7 +327,7 @@ mod tests {
         let data = vec![Bytes::from(encode_plain(&["aa", "bb", "cc"]))];
         let dict = decode_entries(data, 3);
 
-        assert_eq!(dict.views.len(), 3);
+        assert_eq!(dict.len(), 3);
         assert_eq!(dict.get_str(0), "aa");
         assert_eq!(dict.get_str(1), "bb");
         assert_eq!(dict.get_str(2), "cc");
@@ -304,7 +341,7 @@ mod tests {
         ];
         let dict = decode_entries(data, 2);
 
-        assert_eq!(dict.views.len(), 2);
+        assert_eq!(dict.len(), 2);
         assert_eq!(dict.get_str(0), "aa");
         assert_eq!(dict.get_str(1), "bb");
     }
@@ -318,7 +355,7 @@ mod tests {
         ];
         let dict = decode_entries(data, 2);
 
-        assert_eq!(dict.views.len(), 2);
+        assert_eq!(dict.len(), 2);
         assert_eq!(dict.get_str(0), "aa");
         assert_eq!(dict.get_str(1), "hello");
     }
@@ -332,7 +369,7 @@ mod tests {
         ];
         let dict = decode_entries(data, 2);
 
-        assert_eq!(dict.views.len(), 2);
+        assert_eq!(dict.len(), 2);
         assert_eq!(dict.get_str(0), "aa");
         assert_eq!(dict.get_str(1), "bb");
     }
@@ -346,9 +383,33 @@ mod tests {
         ];
         let dict = decode_entries(data, 3);
 
-        assert_eq!(dict.views.len(), 3);
+        assert_eq!(dict.len(), 3);
         assert_eq!(dict.get_str(0), "aa");
         assert_eq!(dict.get_str(1), "bb");
         assert_eq!(dict.get_str(2), "cc");
+    }
+
+    #[test]
+    fn a_dictionary_of_more_entries_than_one_slab_holds_keeps_them_all() {
+        let entry_count = BUFFER_SIZE / size_of::<u128>() + 1000;
+        let mut strings = vec![""; entry_count];
+        strings[entry_count - 1] = "last";
+        let data = vec![Bytes::from(encode_plain(&strings))];
+
+        let dict = decode_entries(data, entry_count);
+
+        assert_eq!(dict.len(), entry_count);
+        assert_eq!(dict.get_str(0), "");
+        assert_eq!(dict.get_str(entry_count - 1), "last");
+    }
+
+    #[test]
+    fn entries_past_the_count_in_the_page_header_are_not_parsed() {
+        let data = vec![Bytes::from(encode_plain(&["aa", "bb", "cc"]))];
+
+        let dict = decode_entries(data, 2);
+
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict.get_str(1), "bb");
     }
 }
