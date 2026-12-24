@@ -569,12 +569,12 @@ pub trait BoundTable: Debug + Send + Sync {
 
     /// The table's total row count, if it can be answered without scanning
     /// any rows: from metadata (e.g. summing Parquet row-group row counts,
-    /// with no predicates pushed into this binding), and from what the pool
-    /// of `dispatcher` holds in memory where the metadata leaves rows
-    /// uncounted. `None` means "unknown, scan instead" and is always a safe
-    /// answer. Answered from the binding's captured snapshot, as in
+    /// with no predicates pushed into this binding), or from what the table
+    /// already holds in memory where the metadata leaves rows uncounted.
+    /// `None` means "unknown, scan instead" and is always a safe answer.
+    /// Answered from the binding's captured snapshot, as in
     /// [`compile_scan`](BoundTable::compile_scan).
-    fn row_count(&self, _dispatcher: &DataFlowDispatcher) -> Option<i64> {
+    fn row_count(&self) -> Option<i64> {
         None
     }
 

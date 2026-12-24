@@ -114,6 +114,10 @@ pub struct ParquetTableBinding {
     /// compiled from a clone of this binding, reuse the one load. A plan
     /// kept for a later execution keeps the footers it reads here.
     cached_scan_selection: Arc<Mutex<Option<Arc<ScanSelection>>>>,
+    /// The worker pool whose caches may count the table's rows where its
+    /// metadata does not: planning runs off the pool, and only a worker
+    /// reaches those caches.
+    dispatcher: DataFlowDispatcher,
 }
 
 impl std::fmt::Debug for ParquetTableBinding {
@@ -127,9 +131,14 @@ impl std::fmt::Debug for ParquetTableBinding {
 }
 
 impl ParquetTableBinding {
-    /// A binding over `table` with no filters pushed yet. Nothing of the
-    /// table is read.
-    pub fn new(reference: TableReference, table: impl ParquetBackedTable + 'static) -> Self {
+    /// A binding over `table` with no filters pushed yet, which asks the
+    /// pool of `dispatcher` what the table's metadata leaves it to count.
+    /// Nothing of the table is read.
+    pub fn new(
+        reference: TableReference,
+        table: impl ParquetBackedTable + 'static,
+        dispatcher: DataFlowDispatcher,
+    ) -> Self {
         let columns = table.columns();
         Self {
             reference,
@@ -137,6 +146,7 @@ impl ParquetTableBinding {
             columns,
             filters: Vec::new(),
             cached_scan_selection: Arc::default(),
+            dispatcher,
         }
     }
 
@@ -338,7 +348,7 @@ impl BoundTable for ParquetTableBinding {
         self.load_pruned_parquet().ok()?.column_min_max(column)
     }
 
-    fn row_count(&self, dispatcher: &DataFlowDispatcher) -> Option<i64> {
+    fn row_count(&self) -> Option<i64> {
         // Only sound for the whole, unfiltered table: a pushed-down filter
         // means the scan this binding stands for excludes rows.
         if !self.is_unfiltered() {
@@ -351,7 +361,7 @@ impl BoundTable for ParquetTableBinding {
         self.table.count_rows().or_else(|| {
             let row_groups = self.load_pruned_parquet().ok()?;
             let count_live_rows = move || row_groups.count_live_rows_from_caches();
-            dispatcher.run_on_worker(count_live_rows).ok()?
+            self.dispatcher.run_on_worker(count_live_rows).ok()?
         })
     }
 

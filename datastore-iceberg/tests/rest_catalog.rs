@@ -1649,9 +1649,9 @@ fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_kept_the_d
     let (catalog, mut planner) = harness.pivot();
     let count = "SELECT COUNT(*) FROM counted_twice.orders";
 
-    let uncounted = bind_orders(&catalog, "counted_twice").row_count(harness.dispatcher());
+    let uncounted = bind_orders(&catalog, "counted_twice").row_count();
     let scanned = harness.query(&catalog, &mut planner, count);
-    let counted = bind_orders(&catalog, "counted_twice").row_count(harness.dispatcher());
+    let counted = bind_orders(&catalog, "counted_twice").row_count();
     let repeated = harness.query(&catalog, &mut planner, count);
 
     assert_eq!(uncounted, None);
