@@ -394,13 +394,8 @@ impl Table {
         if files.is_empty() || delete_manifests.is_empty() {
             return Ok(Vec::new());
         }
-        let scanned_partitions: HashSet<&Partition> =
-            HashSet::from_iter(partitions.iter().map(|(partition, _)| &**partition));
-        let wants = |partition: &Arc<Partition>| {
-            Ok(scanned_partitions.contains(&**partition)
-                || !self.scopes_deletes_to_partition(partition.spec_id()))
-        };
-        let deletes = self.load_partition_deletes(&delete_manifests, wants, read_parts)?;
+        let deletes =
+            self.load_deletes_of_scanned_partitions(&delete_manifests, partitions, read_parts)?;
         locate_file_deletes(partitions, files, &deletes, &self.location)
     }
 
@@ -594,6 +589,41 @@ impl Table {
         Ok(parsed)
     }
 
+    /// The live delete files `manifests`, delete manifests of this version,
+    /// hold of the partitions a scan reads a file of, which `partitions`
+    /// counts the files of (see
+    /// [`load_deletes_of_wanted_partitions`](Self::load_deletes_of_wanted_partitions)).
+    ///
+    /// Those of a partition spec that does not scope a delete file to its
+    /// own partition come with them: every scan looks at the delete
+    /// manifests of such a spec, so a delete file in one that is not
+    /// applied fails the scan.
+    fn load_deletes_of_scanned_partitions(
+        &self,
+        manifests: &[&ListedManifest],
+        partitions: &[(Arc<Partition>, usize)],
+        read_parts: &mut Vec<CachedPartKey>,
+    ) -> Result<DeletesByPartition> {
+        let scanned_partitions: HashSet<&Partition> =
+            HashSet::from_iter(partitions.iter().map(|(partition, _)| &**partition));
+        let wants = |partition: &Arc<Partition>| {
+            Ok(scanned_partitions.contains(&**partition)
+                || !self.scopes_deletes_to_partition(partition.spec_id()))
+        };
+        self.load_deletes_of_wanted_partitions(manifests, wants, read_parts)
+    }
+
+    /// The live delete files `manifests`, delete manifests of this version,
+    /// hold of every partition (see
+    /// [`load_deletes_of_wanted_partitions`](Self::load_deletes_of_wanted_partitions)).
+    fn load_deletes_of_every_partition(
+        &self,
+        manifests: &[&ListedManifest],
+        read_parts: &mut Vec<CachedPartKey>,
+    ) -> Result<DeletesByPartition> {
+        self.load_deletes_of_wanted_partitions(manifests, |_| Ok(true), read_parts)
+    }
+
     /// The live delete files of each partition `wants` accepts that one of
     /// `manifests`, delete manifests of this version, holds one of: what
     /// each of those manifests lists of them, in the order given. They are
@@ -601,7 +631,7 @@ impl Table {
     /// are added to `read_parts`: a manifest is read and parsed only for a
     /// part the cache does not hold, and one with an entry that is not
     /// applied fails the read.
-    fn load_partition_deletes(
+    fn load_deletes_of_wanted_partitions(
         &self,
         manifests: &[&ListedManifest],
         mut wants: impl FnMut(&Arc<Partition>) -> Result<bool>,
@@ -649,7 +679,7 @@ impl Table {
         let delete_manifests = Vec::from_iter(self.manifest_list.list_delete_manifests());
         let mut read_parts = Vec::new();
         let deletes = self
-            .load_partition_deletes(&delete_manifests, |_| Ok(true), &mut read_parts)
+            .load_deletes_of_every_partition(&delete_manifests, &mut read_parts)
             .ok()?;
         let deleted = count_deleted_rows(deletes.values().flatten().map(|deletes| &**deletes));
         self.cache_slot.cache.mark_manifest_parts_used(
