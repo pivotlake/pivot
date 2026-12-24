@@ -19,7 +19,7 @@ use crate::reading::deleted_positions::{
     PositionsFileDecoding, count_positions_file_columns,
 };
 use crate::reading::empty_projection_scan::{
-    LiveRowEmitterFactory, count_rows_to_emit, empty_projection_scan,
+    LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
     DeletedPositionsReadsFactory, FetchedPositionsQueues, FilesAwaitingDeletesFactory,
@@ -282,7 +282,7 @@ pub fn table_input_with_filter_and_eq_predicates(
     // and hands each of the table's row groups on with nothing else read,
     // for its live rows to be emitted.
     if projection.indices().is_empty() {
-        let rows_to_emit = count_rows_to_emit(table, &filter, add_row_group_metadata);
+        let rows_to_emit = count_rows_to_emit_per_row_group(table, &filter, add_row_group_metadata);
         if rows_to_emit.iter().all(Option::is_some) {
             return empty_projection_scan(
                 dispatcher,

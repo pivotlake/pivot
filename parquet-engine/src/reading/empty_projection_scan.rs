@@ -23,10 +23,10 @@
 //! file's rows less that many are emitted (see
 //! [`count_live_rows_per_row_group`]), which the table's metadata may say.
 //! Otherwise the file's deleted rows are gathered first
-//! ([`count_rows_to_emit`] tells which it is), as any scan gathers them,
-//! and those of no file that is counted: the row groups go through the
-//! scan's fetcher, which reads the positions of the files that are not, or
-//! finds their deleted rows in the cache of deleted rows (see
+//! ([`count_rows_to_emit_per_row_group`] tells which it is), as any scan
+//! gathers them, and those of no file that is counted: the row groups go
+//! through the scan's fetcher, which reads the positions of the files that
+//! are not, or finds their deleted rows in the cache of deleted rows (see
 //! [`crate::reading::deleted_positions`]), and nothing of a row group, and
 //! hands each row group to the [`LiveRowEmitter`] that ends the chain, which
 //! emits its live rows, counted or left by the rows gathered.
@@ -186,7 +186,7 @@ fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>])
 /// asked which rows it emits (`add_row_group_metadata`), may leave row
 /// groups out (`filter`), or cannot count the file's live rows (see
 /// [`count_live_rows_per_row_group`]).
-pub(crate) fn count_rows_to_emit(
+pub(crate) fn count_rows_to_emit_per_row_group(
     table: &ParquetTable,
     filter: &Option<RowGroupFilter>,
     add_row_group_metadata: bool,
@@ -209,7 +209,7 @@ pub(crate) fn count_rows_to_emit(
 
 /// Build a scan that emits the rows of an empty (zero-data-column) projection
 /// of `table`: `live_rows` of each row group, by its index, as
-/// [`count_rows_to_emit`] counted them.
+/// [`count_rows_to_emit_per_row_group`] counted them.
 pub(crate) fn empty_projection_scan(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -429,7 +429,7 @@ mod tests {
         table: &Arc<ParquetTable>,
         add_row_group_metadata: bool,
     ) -> RecordBatchOperatorSpec {
-        let live_rows = count_rows_to_emit(table, &None, add_row_group_metadata);
+        let live_rows = count_rows_to_emit_per_row_group(table, &None, add_row_group_metadata);
         let live_rows = live_rows
             .into_iter()
             .map(|live_rows| live_rows.expect("no file has deleted rows"))
