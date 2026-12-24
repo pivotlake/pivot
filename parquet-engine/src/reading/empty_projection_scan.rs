@@ -133,16 +133,15 @@ impl ParquetTable {
     /// `None` when the cache does not keep the deleted rows of such a file
     /// whole: only a scan, which reads them, counts the rows they leave.
     pub fn count_live_rows_without_reading(&self) -> Option<i64> {
-        let are_of_one_file_with_deletes =
-            |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
-                let deletes = row_group.deletes.as_ref();
-                let deletes_of_next = next.deletes.as_ref();
-                deletes
-                    .zip(deletes_of_next)
-                    .is_some_and(|(deletes, of_next)| Arc::ptr_eq(deletes, of_next))
-            };
+        // The row groups a table holds of one file with deletes are counted
+        // together; every other row group on its own.
         self.row_groups
-            .chunk_by(are_of_one_file_with_deletes)
+            .chunk_by(|row_group, next| {
+                matches!(
+                    (&row_group.deletes, &next.deletes),
+                    (Some(deletes), Some(deletes_of_next)) if Arc::ptr_eq(deletes, deletes_of_next)
+                )
+            })
             .map(count_live_rows_of_file_without_reading)
             .sum()
     }
@@ -173,11 +172,10 @@ fn count_live_rows_of_file_without_reading(row_groups: &[Arc<RowGroupMetadata>])
             let deleted = key.find_whole(memory_ctx().deleted_rows_cache())?;
             // Row groups that follow one another in the file are counted as
             // one stretch of its positions.
-            let do_touch = |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
-                row_group.file_positions().end == next.file_positions().start
-            };
             row_groups
-                .chunk_by(do_touch)
+                .chunk_by(|row_group, next| {
+                    row_group.file_positions().end == next.file_positions().start
+                })
                 .map(|touching| {
                     let start = touching[0].file_positions().start;
                     let end = touching[touching.len() - 1].file_positions().end;
