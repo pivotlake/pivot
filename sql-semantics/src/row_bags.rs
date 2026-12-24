@@ -306,4 +306,147 @@ pub proof fn put_one_in<K>(bags: Map<K, Rows>, key: K, bag: Rows)
     assert(bags.insert(key, bag).remove(key) =~= bags);
 }
 
+/// The rows of all items together, where `rows_of` says which rows an item has.
+pub open spec fn rows_of_items<T>(items: Seq<T>, rows_of: spec_fn(T) -> Rows) -> Rows
+    decreases items.len(),
+{
+    if items.len() == 0 {
+        Multiset::empty()
+    } else {
+        rows_of_items(items.drop_last(), rows_of).add(rows_of(items.last()))
+    }
+}
+
+pub proof fn rows_of_both<T>(first: Seq<T>, second: Seq<T>, rows_of: spec_fn(T) -> Rows)
+    ensures
+        rows_of_items(first + second, rows_of) == rows_of_items(first, rows_of).add(
+            rows_of_items(second, rows_of),
+        ),
+    decreases second.len(),
+{
+    if second.len() == 0 {
+        assert(first + second =~= first);
+        assert(rows_of_items(first, rows_of).add(Multiset::empty()) =~= rows_of_items(
+            first,
+            rows_of,
+        ));
+    } else {
+        rows_of_both(first, second.drop_last(), rows_of);
+        assert((first + second).drop_last() =~= first + second.drop_last());
+        assert(rows_of_items(first + second, rows_of) =~= rows_of_items(first, rows_of).add(
+            rows_of_items(second, rows_of),
+        ));
+    }
+}
+
+/// It does not matter whether the items are in one list or in several.
+pub proof fn rows_of_lists<T>(lists: Seq<Seq<T>>, rows_of: spec_fn(T) -> Rows)
+    ensures
+        rows_of_items(lists.flatten_alt(), rows_of) == rows_of_items(
+            lists,
+            |items: Seq<T>| rows_of_items(items, rows_of),
+        ),
+    decreases lists.len(),
+{
+    if lists.len() > 0 {
+        rows_of_lists(lists.drop_last(), rows_of);
+        rows_of_both(lists.drop_last().flatten_alt(), lists.last(), rows_of);
+    }
+}
+
+pub proof fn take_item_out<T>(items: Seq<T>, i: int, rows_of: spec_fn(T) -> Rows)
+    requires
+        0 <= i < items.len(),
+    ensures
+        items.remove(i).to_multiset() == items.to_multiset().remove(items[i]),
+        rows_of_items(items, rows_of) == rows_of_items(items.remove(i), rows_of).add(
+            rows_of(items[i]),
+        ),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let before = items.take(i);
+    let after = items.skip(i + 1);
+    let one = seq![items[i]];
+    items.to_multiset_ensures();
+    assert(one.drop_last() =~= Seq::empty());
+    assert(rows_of_items(one, rows_of) =~= rows_of(items[i])) by {
+        reveal_with_fuel(rows_of_items, 2);
+    }
+    assert(items =~= before + (one + after));
+    assert(items.remove(i) =~= before + after);
+    rows_of_both(before, one + after, rows_of);
+    rows_of_both(one, after, rows_of);
+    rows_of_both(before, after, rows_of);
+    assert(rows_of_items(items, rows_of) =~= rows_of_items(items.remove(i), rows_of).add(
+        rows_of(items[i]),
+    ));
+}
+
+/// Of fewer items there are no other rows, whatever order the items are in.
+pub proof fn fewer_items_have_fewer_rows<T>(
+    some: Seq<T>,
+    all: Seq<T>,
+    rows_of: spec_fn(T) -> Rows,
+)
+    requires
+        some.to_multiset().subset_of(all.to_multiset()),
+    ensures
+        rows_of_items(some, rows_of).subset_of(rows_of_items(all, rows_of)),
+    decreases some.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    if some.len() > 0 {
+        let item = some.last();
+        assert(some.to_multiset().contains(item));
+        assert(all.to_multiset().contains(item));
+        let i = all.index_of(item);
+        take_item_out(some, some.len() - 1, rows_of);
+        take_item_out(all, i, rows_of);
+        assert(some.remove(some.len() - 1) =~= some.drop_last());
+        fewer_items_have_fewer_rows(some.drop_last(), all.remove(i), rows_of);
+    }
+}
+
+/// Items without rows can be left out.
+pub proof fn items_without_rows_do_not_matter<T>(
+    some: Seq<T>,
+    all: Seq<T>,
+    is_included: spec_fn(T) -> bool,
+    rows_of: spec_fn(T) -> Rows,
+)
+    requires
+        some.to_multiset() == all.to_multiset().filter(is_included),
+        forall|item: T| !is_included(item) ==> #[trigger] rows_of(item) == Multiset::<Row>::empty(),
+    ensures
+        rows_of_items(some, rows_of) == rows_of_items(all, rows_of),
+    decreases all.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    if all.len() == 0 {
+        if some.len() > 0 {
+            assert(some.to_multiset().contains(some[0]));
+        }
+    } else {
+        let item = all.last();
+        let others = all.drop_last();
+        take_item_out(all, all.len() - 1, rows_of);
+        assert(all.remove(all.len() - 1) =~= others);
+        assert(all.to_multiset().contains(item));
+        if is_included(item) {
+            assert(some.to_multiset().contains(item));
+            let i = some.index_of(item);
+            take_item_out(some, i, rows_of);
+            assert(some.remove(i).to_multiset() =~= others.to_multiset().filter(is_included));
+            items_without_rows_do_not_matter(some.remove(i), others, is_included, rows_of);
+        } else {
+            assert(some.to_multiset() =~= others.to_multiset().filter(is_included));
+            items_without_rows_do_not_matter(some, others, is_included, rows_of);
+            assert(rows_of_items(all, rows_of) =~= rows_of_items(others, rows_of));
+        }
+    }
+}
+
 } // verus!

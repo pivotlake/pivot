@@ -4,9 +4,11 @@
 //! [`AddInfo`] puts the same info on everything a step sends. [`KeepInfo`] takes
 //! the info off each item and puts it on what the step sends for that item.
 
-use crate::step::{AddsInfo, KeepsInfo, Sender, Step, StepDefinition, WithInfo};
+use crate::step::{AddsInfo, KeepsInfo, Sender, Step, StepDefinition, Taken, WithInfo};
 #[cfg(verus_only)]
-use crate::step::{Taken, is_continued, sent_between, with_info};
+use crate::step::{
+    all_have_info, continue_history, is_continued, sent_between, with_info, without_info,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -131,6 +133,53 @@ proof fn arrives_with_info<Info, O>(
     }
 }
 
+/// What a step has done, with `info` on everything it sent.
+spec fn put_info<Info, I, O>(info: Info, history: Seq<Taken<I, O>>) -> Seq<
+    Taken<I, WithInfo<Info, O>>,
+> {
+    history.map_values(
+        |taken: Taken<I, O>| Taken { item: taken.item, sent: with_info(info, taken.sent) },
+    )
+}
+
+proof fn putting_info_can_be_undone<Info, I, O>(info: Info, history: Seq<Taken<I, O>>)
+    ensures
+        put_info(info, history).map_values(
+            |taken: Taken<I, WithInfo<Info, O>>|
+                Taken { item: taken.item, sent: without_info(taken.sent) },
+        ) == history,
+{
+    let undone = put_info(info, history).map_values(
+        |taken: Taken<I, WithInfo<Info, O>>|
+            Taken { item: taken.item, sent: without_info(taken.sent) },
+    );
+    assert forall|i: int| 0 <= i < history.len() implies #[trigger] undone[i] == history[i] by {
+        assert(without_info(with_info(info, history[i].sent)) =~= history[i].sent);
+    }
+    assert(undone =~= history);
+}
+
+proof fn info_is_put_on_what_is_sent_next<Info, I, O>(
+    info: Info,
+    history: Seq<Taken<I, O>>,
+    sent: Seq<O>,
+)
+    ensures
+        put_info(info, continue_history(history, sent)) == continue_history(
+            put_info(info, history),
+            with_info(info, sent),
+        ),
+{
+    if history.len() > 0 {
+        assert(with_info(info, history.last().sent + sent) =~= with_info(info, history.last().sent)
+            + with_info(info, sent));
+    }
+    assert(put_info(info, continue_history(history, sent)) =~= continue_history(
+        put_info(info, history),
+        with_info(info, sent),
+    ));
+}
+
 /// Puts `info` on everything `step` sends.
 pub struct AddInfo<Info, U> {
     step: U,
@@ -143,16 +192,22 @@ impl<Info: Copy, U> AddInfo<Info, U> {
 
         requires
             step.invariant(),
-            step.current() is None,
+            step.history() == Seq::<Taken<I, O>>::empty(),
         ensures
             Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::invariant(&wrapped),
             Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::definition(&wrapped) == (AddsInfo {
                 info,
                 definition: step.definition(),
             }),
-            Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::current(&wrapped) is None,
+            Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::history(&wrapped) == Seq::<
+                Taken<I, WithInfo<Info, O>>,
+            >::empty(),
     {
-        AddInfo { step, info }
+        let wrapped = AddInfo { step, info };
+        proof {
+            assert(put_info(info, step.history()) =~= Seq::empty());
+        }
+        wrapped
     }
 }
 
@@ -169,13 +224,8 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         self.step.invariant()
     }
 
-    closed spec fn current(&self) -> Option<Taken<I, WithInfo<Info, O>>> {
-        match self.step.current() {
-            Some(taken) => Some(
-                Taken { item: taken.item, sent: with_info(self.info, taken.sent) },
-            ),
-            None => None,
-        }
+    closed spec fn history(&self) -> Seq<Taken<I, WithInfo<Info, O>>> {
+        put_info(self.info, self.step.history())
     }
 
     closed spec fn is_ready(&self) -> bool {
@@ -184,16 +234,7 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
 
     proof fn sends_what_is_defined(&self) {
         self.step.sends_what_is_defined();
-        if let Some(taken) = self.step.current() {
-            let definition = AddsInfo { info: self.info, definition: self.step.definition() };
-            assert(definition.definition.allows(taken.item, taken.sent, self.step.is_ready()));
-            assert(StepDefinition::<I, WithInfo<Info, O>>::allows(
-                &definition,
-                taken.item,
-                with_info(self.info, taken.sent),
-                self.step.is_ready(),
-            ));
-        }
+        putting_info_can_be_undone(self.info, self.step.history());
     }
 
     fn ready_for_more_work(&mut self) -> bool {
@@ -201,62 +242,123 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
     }
 
     fn consume<S: Sender<WithInfo<Info, O>>>(&mut self, item: I, sender: &mut S) {
+        let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
         self.step.consume(item, &mut info_sender);
         proof {
-            arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
+            let plain = info_sender.sent();
+            arrives_with_info(self.info, info_sender.sent_before@, plain);
+            assert(put_info(self.info, history.push(Taken { item, sent: plain })) =~= put_info(
+                self.info,
+                history,
+            ).push(Taken { item, sent: with_info(self.info, plain) }));
         }
     }
 
     fn run<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+        let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
         let did_work = self.step.run(&mut info_sender);
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
+            info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
         }
         did_work
     }
 
     fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
+        let ghost history = self.step.history();
         let mut info_sender = InfoSender::new(self.info, sender);
         let is_done = self.step.finish(&mut info_sender);
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
+            info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
+            putting_info_can_be_undone(self.info, self.step.history());
         }
         is_done
     }
 }
 
-/// What a wrapped step has done, with `info` on it.
-spec fn put_info<Info, I, O>(info: Info, taken: Taken<I, O>) -> Taken<
-    WithInfo<Info, I>,
-    WithInfo<Info, O>,
+type HistoryWithInfo<Info, I, O> = Seq<Taken<WithInfo<Info, I>, WithInfo<Info, O>>>;
+
+/// What a step that does not see the info of `history` has done.
+spec fn hide_info<Info, I, O>(history: HistoryWithInfo<Info, I, O>) -> Seq<
+    Taken<I, O>,
 > {
-    Taken { item: WithInfo { info, item: taken.item }, sent: with_info(info, taken.sent) }
+    history.map_values(
+        |taken: Taken<WithInfo<Info, I>, WithInfo<Info, O>>|
+            Taken { item: taken.item.item, sent: without_info(taken.sent) },
+    )
 }
 
-/// Takes the info off each item and puts it on what `step` sends for it.
-pub struct KeepInfo<Info, U> {
+/// Takes the info off each item and puts it on what `step` sends until the next.
+pub struct KeepInfo<Info, I, O, U> {
     step: U,
-    /// The info of the item the step works on.
+    /// The info of the item taken in last.
     info: Option<Info>,
+    history: Ghost<HistoryWithInfo<Info, I, O>>,
 }
 
-impl<Info, U> KeepInfo<Info, U> {
-    pub fn wrap<I, O, D: StepDefinition<I, O>>(step: U) -> (wrapped: Self) where
-        U: Step<I, O, D>,
-        Info: Copy,
-
+impl<Info: Copy, I, O, U> KeepInfo<Info, I, O, U> {
+    pub fn wrap<D: StepDefinition<I, O>>(step: U) -> (wrapped: Self) where U: Step<I, O, D>
         requires
             step.invariant(),
-            step.current() is None,
+            step.history() == Seq::<Taken<I, O>>::empty(),
         ensures
             Step::<WithInfo<Info, I>, WithInfo<Info, O>, KeepsInfo<D>>::invariant(&wrapped),
             Step::<WithInfo<Info, I>, WithInfo<Info, O>, KeepsInfo<D>>::definition(&wrapped)
                 == (KeepsInfo { definition: step.definition() }),
-            Step::<WithInfo<Info, I>, WithInfo<Info, O>, KeepsInfo<D>>::current(&wrapped) is None,
+            Step::<WithInfo<Info, I>, WithInfo<Info, O>, KeepsInfo<D>>::history(&wrapped)
+                == Seq::<Taken<WithInfo<Info, I>, WithInfo<Info, O>>>::empty(),
     {
-        KeepInfo { step, info: None }
+        let wrapped = KeepInfo { step, info: None, history: Ghost(Seq::empty()) };
+        proof {
+            assert(hide_info(wrapped.history@) =~= step.history());
+        }
+        wrapped
+    }
+
+    /// Notes what the step sent since it took in the last item.
+    proof fn continue_with_info(
+        history: HistoryWithInfo<Info, I, O>,
+        info: Info,
+        sent: Seq<O>,
+    )
+        requires
+            history.len() > 0,
+            history.last().item.info == info,
+            forall|i: int|
+                0 <= i < history.len() ==> all_have_info(
+                    (#[trigger] history[i]).sent,
+                    history[i].item.info,
+                ),
+        ensures
+            ({
+                let after = continue_history(history, with_info(info, sent));
+                &&& hide_info(after) == continue_history(hide_info(history), sent)
+                &&& after.last().item.info == info
+                &&& forall|i: int|
+                    0 <= i < after.len() ==> all_have_info(
+                        (#[trigger] after[i]).sent,
+                        after[i].item.info,
+                    )
+            }),
+    {
+        let after = continue_history(history, with_info(info, sent));
+        assert(without_info(history.last().sent + with_info(info, sent)) =~= without_info(
+            history.last().sent,
+        ) + sent);
+        assert(hide_info(after) =~= continue_history(hide_info(history), sent));
+        assert forall|i: int| 0 <= i < after.len() implies all_have_info(
+            (#[trigger] after[i]).sent,
+            after[i].item.info,
+        ) by {
+            if i < history.len() - 1 {
+                assert(after[i] == history[i]);
+            } else {
+                assert(all_have_info(history[i].sent, info));
+            }
+        }
     }
 }
 
@@ -264,21 +366,28 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
     WithInfo<Info, I>,
     WithInfo<Info, O>,
     KeepsInfo<D>,
-> for KeepInfo<Info, U> {
+> for KeepInfo<Info, I, O, U> {
     closed spec fn definition(&self) -> KeepsInfo<D> {
         KeepsInfo { definition: self.step.definition() }
     }
 
     closed spec fn invariant(&self) -> bool {
+        let history = self.history@;
         &&& self.step.invariant()
-        &&& self.step.current() is Some ==> self.info is Some
+        &&& self.step.history() == hide_info(history)
+        &&& forall|i: int|
+            0 <= i < history.len() ==> all_have_info(
+                (#[trigger] history[i]).sent,
+                history[i].item.info,
+            )
+        &&& match self.info {
+            Some(info) => history.len() > 0 && history.last().item.info == info,
+            None => history.len() == 0,
+        }
     }
 
-    closed spec fn current(&self) -> Option<Taken<WithInfo<Info, I>, WithInfo<Info, O>>> {
-        match self.step.current() {
-            Some(taken) => Some(put_info(self.info.unwrap(), taken)),
-            None => None,
-        }
+    closed spec fn history(&self) -> HistoryWithInfo<Info, I, O> {
+        self.history@
     }
 
     closed spec fn is_ready(&self) -> bool {
@@ -287,21 +396,6 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
 
     proof fn sends_what_is_defined(&self) {
         self.step.sends_what_is_defined();
-        if let Some(taken) = self.step.current() {
-            let wrapped = put_info(self.info.unwrap(), taken);
-            let definition = KeepsInfo { definition: self.step.definition() };
-            assert(definition.definition.allows(
-                wrapped.item.item,
-                taken.sent,
-                self.step.is_ready(),
-            ));
-            assert(StepDefinition::<WithInfo<Info, I>, WithInfo<Info, O>>::allows(
-                &definition,
-                wrapped.item,
-                wrapped.sent,
-                self.step.is_ready(),
-            ));
-        }
     }
 
     fn ready_for_more_work(&mut self) -> bool {
@@ -313,24 +407,48 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         item: WithInfo<Info, I>,
         sender: &mut S,
     ) {
+        let ghost earlier = self.history@;
+        let ghost whole = item;
         let WithInfo { info, item } = item;
         self.info = Some(info);
         let mut info_sender = InfoSender::new(info, sender);
         self.step.consume(item, &mut info_sender);
         proof {
-            arrives_with_info(info, info_sender.sent_before@, info_sender.sent());
+            let plain = info_sender.sent();
+            arrives_with_info(info, info_sender.sent_before@, plain);
+            let taken = Taken { item: whole, sent: with_info(info, plain) };
+            self.history@ = earlier.push(taken);
+            assert(without_info(taken.sent) =~= plain);
+            assert(hide_info(self.history@) =~= hide_info(earlier).push(
+                Taken { item, sent: plain },
+            ));
+            assert forall|i: int| 0 <= i < self.history@.len() implies all_have_info(
+                (#[trigger] self.history@[i]).sent,
+                self.history@[i].item.info,
+            ) by {
+                if i < earlier.len() {
+                    assert(self.history@[i] == earlier[i]);
+                }
+            }
         }
     }
 
     fn run<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> bool {
         // Before the first item there is nothing to go on with.
         let Some(info) = self.info else {
+            proof {
+                assert(self.history@ =~= Seq::empty());
+            }
             return false;
         };
+        let ghost earlier = self.history@;
         let mut info_sender = InfoSender::new(info, sender);
         let did_work = self.step.run(&mut info_sender);
         proof {
-            arrives_with_info(info, info_sender.sent_before@, info_sender.sent());
+            let plain = info_sender.sent();
+            arrives_with_info(info, info_sender.sent_before@, plain);
+            Self::continue_with_info(earlier, info, plain);
+            self.history@ = continue_history(earlier, with_info(info, plain));
         }
         did_work
     }
@@ -339,13 +457,18 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         let Some(info) = self.info else {
             proof {
                 self.step.sends_what_is_defined();
+                assert(self.history@ =~= Seq::empty());
             }
             return true;
         };
+        let ghost earlier = self.history@;
         let mut info_sender = InfoSender::new(info, sender);
         let is_done = self.step.finish(&mut info_sender);
         proof {
-            arrives_with_info(info, info_sender.sent_before@, info_sender.sent());
+            let plain = info_sender.sent();
+            arrives_with_info(info, info_sender.sent_before@, plain);
+            Self::continue_with_info(earlier, info, plain);
+            self.history@ = continue_history(earlier, with_info(info, plain));
         }
         is_done
     }

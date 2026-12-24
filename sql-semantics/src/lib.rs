@@ -13,12 +13,17 @@
 //!   injector.
 //! - `verified_query` is what has to be proved about a whole query: that what all
 //!   workers send together is the answer.
-//! - `step` is the interface of a step that can be wrapped, and what a wrapper
+//! - `step` is the interface of a step of a pipeline, and what a wrapper around one
 //!   has to prove.
+//! - `chain` says what pivot promises about running a chain of steps on several
+//!   workers: which worker runs which step, and where the items in the channels
+//!   between two steps go. Its functions are not connected to dispatch yet.
+//! - `scan_steps` says what pivot promises about the steps of a scan.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
 //! definitions are right, `row_bags` has facts that operator proofs share, and
-//! `examples` has a query and wrappers written against the interfaces.
+//! `examples` has a query, wrappers and the setup of a scan written against the
+//! interfaces.
 //!
 //! Check everything with:
 //!
@@ -45,12 +50,16 @@
 
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod batch;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod chain;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod expression;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod operator;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod scan_steps;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod step;
 #[cfg_attr(verus_only, verus::trusted)]
