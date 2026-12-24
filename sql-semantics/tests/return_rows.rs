@@ -14,7 +14,7 @@ use sql_semantics::examples::return_rows::{Reader, turn_pages_into_rows};
 use sql_semantics::parquet_scan::{
     UnsupportedScan, create_decoders, create_range_cutters, read_pages,
 };
-use sql_semantics::request_injector::{RequestInjector, RowsLeft};
+use sql_semantics::request_injector::RequestInjector;
 use sql_semantics::step::WithInfo;
 use sql_semantics::table_reads::{ReadRequest, RowSelection};
 use std::collections::HashSet;
@@ -77,15 +77,14 @@ impl WorkerIdOutput for ToReader {
 fn run_scan<T: Send + 'static>(
     dispatch: &Dispatch,
     injector: &RequestInjector,
-    rows_left: &RowsLeft,
     handle_batch: impl Fn(RecordBatch, usize) -> T + Clone + Send + 'static,
 ) -> Vec<T> {
     let handlers = (0..WORKERS).map(|worker| {
-        let (rows_left, handle_batch) = (rows_left.clone(), handle_batch.clone());
+        let (injector, handle_batch) = (injector.clone(), handle_batch.clone());
         MapFactory(move |ToReader(batch)| {
             let row_count = batch.item.num_rows();
             let handled = handle_batch(copy_out(&batch.item)?, worker);
-            rows_left.mark_handled(row_count);
+            injector.mark_handled(worker, row_count);
             Ok(handled)
         })
     });
@@ -108,8 +107,7 @@ fn run_scan<T: Send + 'static>(
 fn every_row_of_a_table_reaches_the_worker_that_read_it() {
     let dispatch = Dispatch::spin_up(WORKERS, 256, None);
     let (_directory, table) = write_table(&dispatch);
-    let rows_left = RowsLeft::default();
-    let injector = RequestInjector::new(table.clone(), WORKERS, &rows_left).unwrap();
+    let injector = RequestInjector::new(table.clone(), WORKERS).unwrap();
     (0..ROW_GROUPS).for_each(|row_group| {
         injector.send_first(ReadRequest {
             row_group,
@@ -118,9 +116,7 @@ fn every_row_of_a_table_reaches_the_worker_that_read_it() {
         });
     });
 
-    let received = run_scan(&dispatch, &injector, &rows_left, |batch, worker| {
-        (batch, worker)
-    });
+    let received = run_scan(&dispatch, &injector, |batch, worker| (batch, worker));
     let columns = Projection::columns([0, 1, 2]);
     let scanned = table_input(dispatch.dispatcher(), &table, columns, false)
         .collect()
@@ -144,8 +140,7 @@ fn every_row_of_a_table_reaches_the_worker_that_read_it() {
 fn a_request_sent_while_the_scan_runs_is_read_by_the_worker_that_sent_it() {
     let dispatch = Dispatch::spin_up(WORKERS, 256, None);
     let (_directory, table) = write_table(&dispatch);
-    let rows_left = RowsLeft::default();
-    let injector = RequestInjector::new(table, WORKERS, &rows_left).unwrap();
+    let injector = RequestInjector::new(table, WORKERS).unwrap();
     let read_row_7 = |row_group, column| ReadRequest {
         row_group,
         columns: vec![column],
@@ -154,7 +149,7 @@ fn a_request_sent_while_the_scan_runs_is_read_by_the_worker_that_sent_it() {
     (0..ROW_GROUPS).for_each(|row_group| injector.send_first(read_row_7(row_group, 0)));
 
     let own_injector = injector.clone();
-    let mut received = run_scan(&dispatch, &injector, &rows_left, move |batch, worker| {
+    let mut received = run_scan(&dispatch, &injector, move |batch, worker| {
         if batch.schema().field(0).name() == "text" {
             let text = batch.read::<&[u8]>(0, 0).unwrap();
             return (String::from_utf8(text.to_vec()).unwrap(), worker);
@@ -181,7 +176,7 @@ fn a_table_with_deleted_rows_is_refused() {
     let row_group = Arc::make_mut(&mut table.row_groups_mut()[1]);
     row_group.deleted_rows = Some(Arc::new([row_group.file_row_offset].into_iter().collect()));
 
-    let injector = RequestInjector::new(Arc::new(table), 1, &RowsLeft::default());
+    let injector = RequestInjector::new(Arc::new(table), 1);
 
     assert_eq!(injector.err(), Some(UnsupportedScan::DeletedRows));
     dispatch.exit();

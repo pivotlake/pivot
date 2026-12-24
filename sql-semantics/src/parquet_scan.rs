@@ -49,8 +49,8 @@ pub enum UnsupportedScan {
     DeletedRows,
 }
 
-/// Reads what `requests` asks for, up to its decompressed pages. It is over once the
-/// query has no rows left to handle.
+/// Reads what `requests` asks for, up to its decompressed pages. A worker is done
+/// once it handled all rows it read and no first request is left.
 pub fn read_pages(
     dispatcher: &DataFlowDispatcher,
     requests: &RequestInjector,
