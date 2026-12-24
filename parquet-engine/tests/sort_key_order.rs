@@ -603,7 +603,7 @@ fn rejects_a_file_whose_deleted_positions_are_still_to_be_read() {
             file: DataFile::local("deleted.bin".into(), 8),
             range: dispatch::io::FileRange::new(0, 8),
         },
-        open: Arc::new(|_, _, _| Ok(DeletionBitmap::default())),
+        open: Arc::new(|_, _| Ok(DeletionBitmap::from_treemap(&roaring::RoaringTreemap::new()))),
     });
     input.mark_deletes(FileDeletes::new(None, Some(unread), None));
     let table = Arc::new(ParquetTable::new(input.row_groups));

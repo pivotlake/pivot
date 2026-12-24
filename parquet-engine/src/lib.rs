@@ -86,8 +86,8 @@ pub use types::arrow_map::{
 };
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
-    BlobChecksum, CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile,
-    FileDeletes, OpenDeletedPositions, UnreadDeletes,
+    CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
+    OpenDeletedPositions, UnreadDeletes,
 };
 pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapError, PositionOutsideFile};
 pub use types::deletion_bitmap_builder::DeletionBitmapBuilder;

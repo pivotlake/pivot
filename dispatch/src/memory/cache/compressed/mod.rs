@@ -29,17 +29,6 @@
 //! table's write lock before recycling its slot, so a reader never pins a slot
 //! recycled out from under the extent it just read.
 //!
-//! ## Checked ranges
-//!
-//! A reader that checks a range's bytes where the cache holds them, against
-//! a checksum the bytes carry, can have the cache note it (see
-//! [`CompressedCache::note_checked`]), and a later reader of the range is
-//! told so with the bytes (see [`ResidentRange`]). The note is kept with
-//! the slots the bytes are in. A slot's bytes are written once between two
-//! recyclings of it, and recycling it drops its notes, so a note never
-//! outlives the bytes it was made of: bytes read into the cache again are
-//! unchecked.
-//!
 //! ## Many instances
 //!
 //! Every family that keeps raw bytes has its own `CompressedCache`, so those
@@ -65,8 +54,8 @@ use crate::memory::context::memory_ctx;
 use crate::memory::write_buffer::ProbedSlot;
 use bytes::Bytes;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// One `(file, first_file_block)` packed into a slot, recorded so the evictor
 /// can drop the extent when it recycles the slot.
@@ -82,49 +71,11 @@ struct LookupStep {
     next_file_block: usize,
 }
 
-/// A run of a slot's bytes a reader checked as part of a range of their
-/// file.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CheckedRun {
-    /// Where the run starts in its slot.
-    slot_offset: usize,
-    /// The range of the file the reader looked up, which the run is a part
-    /// of.
-    range_offset: usize,
-    range_len: usize,
-}
-
-/// The bytes of a range of a file, every one of them present in a
-/// [`CompressedCache`] and pinned there for as long as this is held.
-pub struct ResidentRange {
-    /// In file order.
-    bytes: Vec<Bytes>,
-    /// The slot of each run of the bytes, with the run.
-    runs: Vec<(usize, CheckedRun)>,
-    is_checked: bool,
-}
-
-impl ResidentRange {
-    /// The bytes, in file order.
-    pub fn bytes(&self) -> &[Bytes] {
-        &self.bytes
-    }
-
-    /// Whether a reader [noted](CompressedCache::note_checked) that it
-    /// checked the range while the cache held these very bytes.
-    pub fn is_checked(&self) -> bool {
-        self.is_checked
-    }
-}
-
 pub struct CompressedCache {
     id: CacheId,
     files: FileMap<ExtentTable>,
     /// Which of each slot's blocks have been read in, by ring slot.
     valid: Box<[ValidBitmap]>,
-    /// The runs of each slot's bytes a reader noted as checked, by ring
-    /// slot.
-    checked: Box<[Mutex<HashSet<CheckedRun>>]>,
     tenants: SlotTenants<Tenant>,
 }
 
@@ -135,7 +86,6 @@ impl CompressedCache {
             id,
             files: FileMap::new(),
             valid: (0..slot_count).map(|_| ValidBitmap::default()).collect(),
-            checked: (0..slot_count).map(|_| Mutex::default()).collect(),
             tenants: SlotTenants::new(slot_count),
         }
     }
@@ -151,98 +101,6 @@ impl CompressedCache {
         file: &OpenFile,
         offset: usize,
         len: usize,
-    ) -> Vec<Segment<Bytes>> {
-        self.pin_resident_ranges(file, offset, len, |_, _| ())
-    }
-
-    /// The bytes of `[offset, offset + len)` of `file` when every block of
-    /// them is present: pinned for as long as they are held, and their slots
-    /// touched as a read of them through [`get`](Self::get) touches them.
-    /// `None` when a block is absent or still being filled. This lookup
-    /// never reserves space or joins a fill.
-    pub fn find_resident_range(
-        &self,
-        file: &OpenFile,
-        offset: usize,
-        len: usize,
-    ) -> Option<ResidentRange> {
-        let mut runs = Vec::new();
-        let segments = self.pin_resident_ranges(file, offset, len, |slot, slot_offset| {
-            memory_ctx().clock().touch(slot);
-            let run = CheckedRun {
-                slot_offset,
-                range_offset: offset,
-                range_len: len,
-            };
-            runs.push((slot, run));
-        });
-        let resident = segments.into_iter().map(|segment| match segment {
-            Segment::Cached { value, .. } => Some(value),
-            Segment::Gap { .. } => None,
-        });
-        let bytes = resident.collect::<Option<Vec<Bytes>>>()?;
-        let is_checked = runs
-            .iter()
-            .all(|(slot, run)| self.checked[*slot].lock().unwrap().contains(run));
-        Some(ResidentRange {
-            bytes,
-            runs,
-            is_checked,
-        })
-    }
-
-    /// Note that a reader checked `range`, whose bytes it found here: the
-    /// range is [found checked](ResidentRange::is_checked) from now on, for
-    /// as long as the cache holds every one of these bytes. Once a slot
-    /// holding any of them is recycled the note is gone, and bytes read in
-    /// their place are found unchecked.
-    pub fn note_checked(&self, range: &ResidentRange) {
-        // `range` pins its slots, so none of them is recycled meanwhile and
-        // the runs are still the bytes the reader checked.
-        for (slot, run) in &range.runs {
-            self.checked[*slot].lock().unwrap().insert(*run);
-        }
-    }
-
-    /// Whether every block of `[offset, offset + len)` of `file` is present:
-    /// whether [`find_resident_range`](Self::find_resident_range) would find
-    /// the bytes. Nothing is pinned and no slot's clock is touched, so asking
-    /// leaves the cache as it was. It is a forecast, not a hold: a block
-    /// counted here may be evicted by the time the range is looked up.
-    pub fn holds_range(&self, file: &OpenFile, offset: usize, len: usize) -> bool {
-        if len == 0 {
-            return true;
-        }
-        let first_block = offset / BLOCK_SIZE;
-        let last_block = (offset + len - 1) / BLOCK_SIZE;
-        let is_held = self.files.with_table(file, |table| {
-            let mut next_block = first_block;
-            for extent in table.iter_overlapping(first_block, last_block) {
-                if extent.first_file_block > next_block {
-                    return false;
-                }
-                let valid = self.valid_blocks(extent.slot_idx as usize);
-                let last = last_block.min(extent.last_file_block());
-                let mut blocks = next_block..=last;
-                if !blocks.all(|block| valid.is_set(extent.slot_block_of(block))) {
-                    return false;
-                }
-                next_block = last + 1;
-            }
-            next_block > last_block
-        });
-        is_held == Some(true)
-    }
-
-    /// The segments of [`resident_ranges`](Self::resident_ranges).
-    /// `visit_run` is handed the slot of each run of bytes pinned and where
-    /// the run starts in it.
-    fn pin_resident_ranges(
-        &self,
-        file: &OpenFile,
-        offset: usize,
-        len: usize,
-        mut visit_run: impl FnMut(usize, usize),
     ) -> Vec<Segment<Bytes>> {
         let mut segments = SegmentList::new(offset, len);
         if len == 0 {
@@ -273,7 +131,6 @@ impl CompressedCache {
                         block += 1;
                     }
                     let bytes = extent.clipped_bytes(&pin, start, end.min(block * BLOCK_SIZE));
-                    visit_run(slot, extent.slot_offset_of(start));
                     segments.push_cached(start, bytes.len(), bytes);
                 }
             }
@@ -466,7 +323,7 @@ impl CompressedCache {
     fn rotate_fill_slot(&self, cursor: &mut FillCursor) {
         let write_buffer = memory_ctx().get_write_buffer(false);
         let slot_idx = write_buffer.slot_idx;
-        self.forget_slot_bytes(slot_idx);
+        self.valid_blocks(slot_idx).clear();
         self.tenants.clear(slot_idx);
         memory_ctx().clock().bind(slot_idx, self.id);
         cursor.rotate_to(write_buffer);
@@ -493,16 +350,8 @@ impl CompressedCache {
     /// Reset a slot's validity and release it from the clock. Sound only while
     /// the slot is held exclusively and its tenant list has been taken.
     fn recycle_slot(&self, slot_idx: usize) {
-        self.forget_slot_bytes(slot_idx);
-        memory_ctx().clock().release(slot_idx);
-    }
-
-    /// Reset what is known of the bytes in a slot: which blocks have been
-    /// read in, and which runs a reader checked. Sound only while the slot
-    /// is held exclusively.
-    fn forget_slot_bytes(&self, slot_idx: usize) {
         self.valid_blocks(slot_idx).clear();
-        self.checked[slot_idx].lock().unwrap().clear();
+        memory_ctx().clock().release(slot_idx);
     }
 
     /// Take `slot_idx` exclusively if it is still ours: drop every extent packed

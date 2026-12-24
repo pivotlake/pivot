@@ -107,8 +107,8 @@
 
 use super::ReleaseOrder;
 use crate::reading::deleted_positions::{
-    CachedDeletes, DeletedRowsKey, FetchedPositions, GatheredPositions, KeptDeletedRows,
-    OpenedPositionsObject, PositionsObject,
+    DeletedRowsKey, FetchedPositions, GatheredPositions, KeptDeletedRows, OpenedPositionsObject,
+    PositionsObject,
 };
 use crate::reading::fetching::table_source::{FileAwaitingDeletes, FilesAwaitingDeletes, NextRead};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
@@ -370,15 +370,13 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         Ok(())
     }
 
-    /// Queue the row groups of `file` with the deleted rows the caches hold
-    /// for it whole: those the cache of deleted rows keeps, when it keeps
-    /// those of every object the file's positions are stored in, or those of
-    /// a blob the compressed cache holds the bytes of (see
-    /// [`CachedDeletes::find`]). Otherwise ask for the objects whose rows no
-    /// cache holds, every one of them when none holds anything the scan can
-    /// start from: the row groups are queued once the positions of the last
-    /// one are gathered, and the file counts against the read-ahead budget,
-    /// and holds its place in a Top-N scan's allowance, until then.
+    /// Queue the row groups of `file` with the deleted rows the cache of
+    /// deleted rows keeps for it, when it keeps those of every object the
+    /// file's positions are stored in. Otherwise ask for the objects whose
+    /// rows it does not keep, every one of them when it keeps nothing the
+    /// scan can start from: the row groups are queued once the positions of
+    /// the last one are gathered, and the file counts against the read-ahead
+    /// budget, and holds its place in a Top-N scan's allowance, until then.
     fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
@@ -387,15 +385,7 @@ impl<R: Receiver<NextRead>> RowGroupFetcher<R> {
         let key = DeletedRowsKey::new(file.open_file(), file.deletes());
         let kept = match &key {
             Some(key) => key.find_deleted_rows(memory_ctx().deleted_rows_cache()),
-            // No rows are kept by a key for a file whose positions a blob
-            // stores: they are read where the blob's bytes are.
-            None => {
-                let cached_deletes = CachedDeletes::locate(file.open_file(), file.deletes());
-                match cached_deletes.and_then(|cached| cached.find(file.deletes())) {
-                    Some(deleted) => KeptDeletedRows::Whole(deleted),
-                    None => KeptDeletedRows::Nothing,
-                }
-            }
+            None => KeptDeletedRows::Nothing,
         };
         let partial = match kept {
             KeptDeletedRows::Whole(deleted) => {

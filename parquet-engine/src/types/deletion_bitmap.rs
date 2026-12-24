@@ -414,14 +414,14 @@ fn clear_bits_of_word(live: &mut [u64], word: u64, bit: i64) {
 }
 
 /// The positions deleted from a data file: a 64-bit roaring bitmap, read
-/// where its bytes are. A position past the last one held is not deleted,
-/// and the default holds none.
+/// where its bytes are. A position past the last one held is not deleted.
 ///
 /// It holds the bytes until it is dropped: its last holder has to drop it on
 /// a worker when they are a cache's.
-#[derive(Default)]
 pub struct DeletionBitmap {
     bytes: SegmentedBytes,
+    /// Where in `bytes` the roaring bitmap is.
+    vector: Range<usize>,
     /// Ascending by their positions.
     containers: Vec<Container>,
 }
@@ -491,7 +491,11 @@ impl DeletionBitmap {
                 reader.end - reader.at
             ));
         }
-        let deleted = Self { bytes, containers };
+        let deleted = Self {
+            bytes,
+            vector,
+            containers,
+        };
         if let Some(row_count) = row_count
             && let Some(last) = deleted.find_last_position()
             && last >= row_count
@@ -503,6 +507,17 @@ impl DeletionBitmap {
             .into());
         }
         Ok(deleted)
+    }
+
+    /// How many bytes the roaring bitmap takes.
+    pub(crate) fn count_roaring_bytes(&self) -> usize {
+        self.vector.len()
+    }
+
+    /// Hand `write` the bytes of the roaring bitmap in order, a piece at a
+    /// time: bytes [`from_roaring`](Self::from_roaring) reads as this bitmap.
+    pub(crate) fn write_roaring_bytes(&self, write: impl FnMut(&[u8])) {
+        self.bytes.visit_slices(self.vector.clone(), write);
     }
 
     /// The bytes of `container`'s values.

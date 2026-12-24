@@ -5,11 +5,11 @@
 //! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
 //! reaches the file, and holds them only while it reads the file's row
 //! groups. A blob stores every deleted position of its file as a roaring
-//! bitmap, which a scan reads where the blob's bytes are, every time.
-//! Positions stored in Parquet files are gathered, but for those whose rows
-//! the cache of deleted rows keeps as a scan before it gathered them.
-//! Positions planning did read arrive already read, and a scan takes them
-//! as they are.
+//! bitmap, which is the file's deleted rows as it is. Positions stored in
+//! Parquet files are gathered. Either way the cache of deleted rows keeps
+//! the rows of a file once a scan has them, and a scan that finds them
+//! there reads none of the file's positions. Positions planning did read
+//! arrive already read, and a scan takes them as they are.
 
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::DeletionBitmap;
@@ -25,24 +25,12 @@ use std::sync::Arc;
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
-/// Whether the bytes of a [`DeletedPositionsBlob`] handed to its `open`
-/// have passed the checksum the blob carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlobChecksum {
-    /// Nothing says they have: `open` checks them.
-    Unverified,
-    /// An `open` of these very bytes, where they are still held, found them
-    /// to pass: `open` need not compute the checksum again.
-    Verified,
-}
-
 /// Reads the bytes of a [`DeletedPositionsBlob`], where they are, as the
 /// positions they delete from a data file of that many rows (see
-/// [`DeletionBitmap::from_roaring`]), refusing bytes that are
-/// [unverified](BlobChecksum) and fail the blob's checksum.
-pub type OpenDeletedPositions = Arc<
-    dyn Fn(SegmentedBytes, u64, BlobChecksum) -> Result<DeletionBitmap, DeleteError> + Send + Sync,
->;
+/// [`DeletionBitmap::from_roaring`]), refusing bytes that fail the blob's
+/// checksum.
+pub type OpenDeletedPositions =
+    Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
 /// delete to those collected so far, on any number of workers at once.
@@ -99,28 +87,13 @@ pub enum UnreadDeletes {
     ParquetFiles(Vec<DeletedPositionsFile>),
 }
 
-impl UnreadDeletes {
-    /// Hand `visit` the file of each object the positions are stored in.
-    pub(crate) fn visit_files(&self, mut visit: impl FnMut(&DataFile)) {
-        match self {
-            Self::Blob(blob) => visit(&blob.slice.file),
-            Self::ParquetFiles(files) => {
-                for file in files {
-                    visit(&file.file);
-                }
-            }
-        }
-    }
-}
-
 /// The rows deleted from one data file, shared by the row groups of the file
 /// that may hold any.
 pub struct FileDeletes {
     /// The deleted positions already read, by position in the file.
     read_positions: Option<Arc<DeletionBitmap>>,
     /// Where the rest are stored. A scan reads them when it reaches the
-    /// file, or takes the rows Parquet files delete from the cache of
-    /// deleted rows.
+    /// file, or takes the rows they delete from the cache of deleted rows.
     unread: Option<UnreadDeletes>,
     /// How many of the file's rows its blob deletes, when the table's
     /// metadata counts them exactly.
@@ -204,9 +177,8 @@ impl FileDeletes {
         &self,
         blob: &DeletedPositionsBlob,
         bytes: SegmentedBytes,
-        checksum: BlobChecksum,
     ) -> Result<DeletionBitmap, DeleteError> {
-        let deleted = (blob.open)(bytes, self.stored_row_count, checksum)?;
+        let deleted = (blob.open)(bytes, self.stored_row_count)?;
         let opened = deleted.count_deleted_in(0..u64::MAX);
         match self.deleted_row_count {
             Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {

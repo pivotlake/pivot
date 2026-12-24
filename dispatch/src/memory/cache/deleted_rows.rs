@@ -4,8 +4,9 @@
 //! A table format stores the rows it deleted from a data file in objects of
 //! its own, and a scan gathers them. The cache keeps one entry per data file:
 //! the bytes whoever keeps the rows writes them as, which may be split
-//! across slots at any byte, and beside them where the objects they were
-//! gathered from are stored ([`ObjectLocation`]).
+//! across slots at any byte, and beside them the objects they were gathered
+//! from, each by where it is stored and the bytes of it that were read
+//! ([`ObjectSlice`]).
 //!
 //! The objects a table stores a file's deleted rows in change as it deletes
 //! more of them, so whoever looks an entry up compares the objects it covers
@@ -17,6 +18,7 @@
 //! the data file, so it is no other form of what the pages family holds: the
 //! cache is a family of its own.
 
+use crate::io::FileRange;
 use crate::memory::cache::cached::Cached;
 use crate::memory::slab::FrozenSlab;
 use std::collections::HashSet;
@@ -33,6 +35,14 @@ pub enum ObjectLocation {
     Remote(String),
 }
 
+/// The bytes of an object that deleted rows were gathered from: a whole
+/// object, or the part of one that holds the rows of one data file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectSlice {
+    pub location: ObjectLocation,
+    pub range: FileRange,
+}
+
 /// The rows deleted from a data file, pinned for as long as this is held.
 pub struct DeletedRows {
     /// The bytes the rows were written as, in order.
@@ -46,7 +56,7 @@ pub struct DeletedRowsMeta {
     /// The objects the rows were gathered from, every one of them. Where an
     /// object is stored names it for good: an object of deletes is never
     /// rewritten in place.
-    pub covered_objects: Arc<HashSet<ObjectLocation>>,
+    pub covered_objects: Arc<HashSet<ObjectSlice>>,
 }
 
 impl Cached for DeletedRows {

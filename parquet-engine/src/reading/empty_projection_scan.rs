@@ -41,13 +41,14 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::Schema;
 use crossbeam_deque::{Injector, Steal};
+use dispatch::memory::memory_ctx;
 use dispatch::{
     DataFlowDispatcher, Nullary, NullaryFactory, NullaryResult, RECORD_BATCH_SIZE,
     RecordBatchOperatorSpec, Sender, WorkStatus,
 };
 
 use crate::RowGroupFilter;
-use crate::reading::deleted_positions::CachedDeletes;
+use crate::reading::deleted_positions::DeletedRowsKey;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
 use crate::types::deletes::FileDeletes;
@@ -135,13 +136,13 @@ impl ParquetTable {
     /// read: each row group's rows less its deleted ones. Where some of a
     /// file's deleted positions are still to be read, its deleted rows are
     /// as many as the table's metadata counts, or, when it does not count
-    /// them, as many as the caches of the pool hold of the file (see
-    /// [`CachedDeletes::find`]), a position named more than once counted
-    /// once. The caches are asked once for the file, whose row groups a
-    /// table holds one after another, and pin nothing past the count. They
-    /// are the caches of the pool whose worker this is asked on.
+    /// them, as many as the cache of deleted rows of the pool keeps of the
+    /// file (see [`DeletedRowsKey::find_whole`]), a position named more than
+    /// once counted once. The cache is asked once for the file, whose row
+    /// groups a table holds one after another, and pins nothing past the
+    /// count. It is the cache of the pool whose worker this is asked on.
     ///
-    /// `None` when the caches do not hold the deleted rows of such a file
+    /// `None` when the cache does not keep the deleted rows of such a file
     /// whole: only a scan, which reads them, counts the rows they leave.
     pub fn count_live_rows_from_caches(&self) -> Option<i64> {
         let are_of_one_file_awaiting_deletes =
@@ -180,7 +181,8 @@ fn count_live_rows_with_caches(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i
     let deleted_rows = match counted_rows {
         Some(deleted_rows) => deleted_rows,
         None => {
-            let deleted = CachedDeletes::locate(&first.open_file, deletes)?.find(deletes)?;
+            let key = DeletedRowsKey::new(&first.open_file, deletes)?;
+            let deleted = key.find_whole(memory_ctx().deleted_rows_cache())?;
             // Row groups that follow one another in the file are counted as
             // one stretch of its positions.
             let do_touch = |row_group: &Arc<RowGroupMetadata>, next: &Arc<RowGroupMetadata>| {
