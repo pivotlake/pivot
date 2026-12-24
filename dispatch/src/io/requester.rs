@@ -2139,12 +2139,21 @@ mod tests {
 
     /// Read one whole upload request off `stream` and return its body.
     fn read_upload_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        read_upload_body_unless_abandoned(stream)
+            .expect("the connection closed before the whole upload arrived")
+    }
+
+    /// The body of the upload arriving on `stream`, or `None` when the client
+    /// closed the connection before the whole upload arrived.
+    fn read_upload_body_unless_abandoned(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
         let mut wire = Vec::new();
         let mut chunk = [0u8; 4096];
         let (head_len, content_len) = loop {
-            let n = stream.read(&mut chunk).unwrap();
-            assert!(n > 0);
-            wire.extend_from_slice(&chunk[..n]);
+            let received = stream
+                .read(&mut chunk)
+                .ok()
+                .filter(|received| *received > 0)?;
+            wire.extend_from_slice(&chunk[..received]);
             if let Some(end) = wire.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head_len = end + 4;
                 let head = String::from_utf8_lossy(&wire[..head_len]);
@@ -2159,11 +2168,13 @@ mod tests {
             }
         };
         while wire.len() < head_len + content_len {
-            let n = stream.read(&mut chunk).unwrap();
-            assert!(n > 0);
-            wire.extend_from_slice(&chunk[..n]);
+            let received = stream
+                .read(&mut chunk)
+                .ok()
+                .filter(|received| *received > 0)?;
+            wire.extend_from_slice(&chunk[..received]);
         }
-        wire[head_len..head_len + content_len].to_vec()
+        Some(wire[head_len..head_len + content_len].to_vec())
     }
 
     /// An upload payload held as ring memory, in two runs, so the upload path
@@ -2423,17 +2434,47 @@ mod tests {
     fn a_put_restarts_from_the_first_byte_after_two_stalled_sends() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let upload_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_upload_finished = upload_finished.clone();
         let server = thread::spawn(move || {
             // Keep both connections open without draining either socket.
             let _stalled = [listener.accept().unwrap(), listener.accept().unwrap()];
-            answer_put(&listener)
+            // On a busy host an answer can take longer than the client waits
+            // for it, and the client then sends the upload again. Each attempt
+            // is answered on its own thread, so a slow one never holds up the
+            // next, until the upload has finished.
+            thread::scope(|scope| {
+                let mut attempts = Vec::new();
+                for connection in listener.incoming() {
+                    let mut connection = connection.unwrap();
+                    if server_upload_finished.load(Ordering::Acquire) {
+                        break;
+                    }
+                    attempts.push(scope.spawn(move || {
+                        let body = read_upload_body_unless_abandoned(&mut connection)?;
+                        // The client may have given up on this connection.
+                        let _ = connection.write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: final\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        Some(body)
+                    }));
+                }
+                attempts
+                    .into_iter()
+                    .filter_map(|attempt| attempt.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
         });
         let data = upload_larger_than_the_socket_buffers();
 
         put_and_wait(&mut short_deadline_requester(), addr, data.clone());
 
+        upload_finished.store(true, Ordering::Release);
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        let whole_bodies = server.join().unwrap();
         let sent: Vec<u8> = data.runs().flatten().copied().collect();
-        assert_eq!(server.join().unwrap(), sent);
+        assert!(!whole_bodies.is_empty());
+        assert!(whole_bodies.iter().all(|body| *body == sent));
     }
 
     #[cfg(target_os = "linux")]
