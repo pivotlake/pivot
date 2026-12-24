@@ -110,7 +110,7 @@ fn every_row_of_a_table_reaches_the_worker_that_read_it() {
 
     let readers = readers.lock().unwrap();
     for (batch, worker) in &received {
-        let row_group = batch.read_integer(0, 0).unwrap() as usize / ROWS_PER_ROW_GROUP;
+        let row_group = batch.read::<i64>(0, 0).unwrap() as usize / ROWS_PER_ROW_GROUP;
         assert_eq!(readers[&row_group], *worker);
     }
     let batches: Vec<_> = received.into_iter().map(|(batch, _)| batch).collect();

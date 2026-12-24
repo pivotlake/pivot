@@ -1,7 +1,11 @@
 //! A batch of rows, as an operator sees it.
 
+#[cfg(not(verus_only))]
+use crate::arrow_batch::{read_boolean, read_integer, read_text};
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
+#[cfg(not(verus_only))]
+use arrow_array::Array;
 use vstd::prelude::*;
 
 verus! {
@@ -19,14 +23,14 @@ pub trait Batch: Sized {
             count == self.rows().len(),
     ;
 
-    /// The integer in `column` of row `row`, or `None` when it is NULL.
-    fn read_integer(&self, column: usize, row: u32) -> (integer: Option<i64>)
+    /// The value in `column` of row `row`, or `None` when it is NULL.
+    fn read<'a, T: ColumnValue<'a>>(&'a self, column: usize, row: u32) -> (value: Option<T>)
         requires
             row < self.rows().len(),
-            is_integer_or_null(self.rows()[row as int], column as int),
+            is_null_or::<T>(self.rows()[row as int], column as int),
         ensures
-            self.rows()[row as int][column as int] == match integer {
-                Some(integer) => Value::Integer(integer as int),
+            self.rows()[row as int][column as int] == match value {
+                Some(value) => value.sql_value(),
                 None => Value::Null,
             },
     ;
@@ -73,13 +77,55 @@ pub trait Batch: Sized {
     ;
 }
 
-/// Whether `column` of `row` is NULL or an integer of at most 64 bits.
-pub open spec fn is_integer_or_null(row: Row, column: int) -> bool {
-    0 <= column < row.len() && match row[column] {
-        Value::Null => true,
-        Value::Integer(integer) => i64::MIN <= integer <= i64::MAX,
-        _ => false,
+/// A type to read the values of a column as.
+pub trait ColumnValue<'a>: Sized {
+    /// The SQL value this is.
+    spec fn sql_value(self) -> Value;
+
+    /// Reads row `row` of `values`, which is not NULL.
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self;
+}
+
+impl<'a> ColumnValue<'a> for bool {
+    open spec fn sql_value(self) -> Value {
+        Value::Boolean(self)
     }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_boolean(values, row)
+    }
+}
+
+/// Reads an integer column of any width.
+impl<'a> ColumnValue<'a> for i64 {
+    open spec fn sql_value(self) -> Value {
+        Value::Integer(self as int)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_integer(values, row)
+    }
+}
+
+/// Reads text, as its UTF-8 bytes.
+impl<'a> ColumnValue<'a> for &'a [u8] {
+    open spec fn sql_value(self) -> Value {
+        Value::Text(self@)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_text(values, row)
+    }
+}
+
+/// Whether `column` of `row` is NULL or a value of type `T`.
+pub open spec fn is_null_or<'a, T: ColumnValue<'a>>(row: Row, column: int) -> bool {
+    0 <= column < row.len() && (row[column] == Value::Null || exists|value: T| #[trigger]
+        value.sql_value() == row[column])
 }
 
 pub open spec fn has_columns(row: Row, columns: Seq<usize>) -> bool {

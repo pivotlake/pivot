@@ -1,7 +1,7 @@
 //! The definition the example operator is proved against.
 
 #[cfg(verus_only)]
-use crate::batch::is_integer_or_null;
+use crate::batch::is_null_or;
 #[cfg(verus_only)]
 use crate::expression::{CompareType, Expression};
 #[cfg(verus_only)]
@@ -34,7 +34,7 @@ impl IntegerEquals {
 
 impl QueryDefinition for IntegerEquals {
     open spec fn accepts(&self, row: Row) -> bool {
-        row.len() == self.column_count && is_integer_or_null(row, self.column as int)
+        row.len() == self.column_count && is_null_or::<i64>(row, self.column as int)
     }
 
     open spec fn expected_output(&self, table: Rows) -> Rows {

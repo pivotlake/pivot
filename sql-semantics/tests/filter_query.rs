@@ -29,9 +29,7 @@ fn create_batch(rows: &[Row]) -> RecordBatch {
 fn read_rows(batch: &RecordBatch) -> Vec<Row> {
     let read_row = |row| {
         let columns = 0..batch.num_columns();
-        columns
-            .map(|column| batch.read_integer(column, row))
-            .collect()
+        columns.map(|column| batch.read(column, row)).collect()
     };
     (0..batch.count_rows()).map(read_row).collect()
 }

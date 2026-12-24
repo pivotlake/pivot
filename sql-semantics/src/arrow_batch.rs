@@ -2,9 +2,11 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::batch::Batch;
+use crate::batch::{Batch, ColumnValue};
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, UInt32Array, downcast_integer_array};
-use arrow_schema::Schema;
+use arrow_buffer::ArrowNativeType;
+use arrow_schema::{DataType, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use std::sync::Arc;
@@ -14,16 +16,10 @@ impl Batch for RecordBatch {
         u32::try_from(self.num_rows()).expect("a batch has less than 2^32 rows")
     }
 
-    fn read_integer(&self, column: usize, row: u32) -> Option<i64> {
+    fn read<'a, T: ColumnValue<'a>>(&'a self, column: usize, row: u32) -> Option<T> {
         let values = self.column(column);
         let row = row as usize;
-        if values.is_null(row) {
-            return None;
-        }
-        downcast_integer_array!(
-            values => Some(i64::try_from(values.value(row)).expect("the integer has at most 64 bits")),
-            other => panic!("column {column} has no integers but {other}")
-        )
+        values.is_valid(row).then(|| T::read_from(values, row))
     }
 
     fn select_rows(&self, positions: &[u32]) -> Self {
@@ -53,4 +49,25 @@ impl Batch for RecordBatch {
     fn concat(batches: Vec<Self>) -> Self {
         concat_batches(&batches[0].schema(), &batches).expect("the batches have the same columns")
     }
+}
+
+pub(crate) fn read_boolean(values: &dyn Array, row: usize) -> bool {
+    values.as_boolean().value(row)
+}
+
+pub(crate) fn read_integer(values: &dyn Array, row: usize) -> i64 {
+    downcast_integer_array!(
+        values => values.value(row).to_i64().expect("the integer has at most 64 bits"),
+        other => panic!("a column of {other} has no integers")
+    )
+}
+
+pub(crate) fn read_text(values: &dyn Array, row: usize) -> &[u8] {
+    let text = match values.data_type() {
+        DataType::Utf8 => values.as_string::<i32>().value(row),
+        DataType::LargeUtf8 => values.as_string::<i64>().value(row),
+        DataType::Utf8View => values.as_string_view().value(row),
+        other => panic!("a column of {other} has no text"),
+    };
+    text.as_bytes()
 }

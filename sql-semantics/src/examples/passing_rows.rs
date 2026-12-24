@@ -38,6 +38,7 @@ pub proof fn passes_when_equal(definition: IntegerEquals, row: Row)
 
 /// The positions of the batch's rows that pass, where `column` of the batch holds
 /// the filtered column of `rows`.
+#[verifier::loop_isolation(false)]
 pub fn find_passing_positions<B: Batch>(
     definition: &IntegerEquals,
     batch: &B,
@@ -68,15 +69,7 @@ pub fn find_passing_positions<B: Batch>(
     let mut row: u32 = 0;
     while row < row_count
         invariant
-            row <= row_count == rows.len(),
-            batch.rows().len() == rows.len(),
-            forall|i: int|
-                0 <= i < rows.len() ==> {
-                    &&& definition.accepts(#[trigger] rows[i])
-                    &&& column < batch.rows()[i].len()
-                    &&& batch.rows()[i][column as int] == rows[i][definition.column as int]
-                },
-            passes == (|row: Row| passes_all(definition.conditions(), row)),
+            row <= row_count,
             are_passing_positions(positions@, rows, passes, row as int),
         decreases row_count - row,
     {
@@ -85,7 +78,7 @@ pub fn find_passing_positions<B: Batch>(
             add_passing_position(positions@, rows, passes, row);
             passes_when_equal(*definition, rows[row as int]);
         }
-        if let Some(integer) = batch.read_integer(column, row) {
+        if let Some(integer) = batch.read::<i64>(column, row) {
             if integer == definition.constant {
                 positions.push(row);
             }
