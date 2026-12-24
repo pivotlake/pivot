@@ -92,61 +92,47 @@ pub(crate) struct DeletionVector {
     deleted_row_count: u64,
 }
 
-/// What a delete manifest entry records of a Parquet position-delete file,
-/// which lists (data file URI, position) rows for any number of data files.
+/// A Parquet position-delete file, which lists (data file URI, position)
+/// rows, as a scan reads it.
 #[derive(Debug)]
 pub(crate) struct PositionDeleteFile {
     path: String,
     size: u64,
     /// The file applies to data files of this sequence number or older.
     sequence_number: u64,
-    /// The one data file every row names, when the entry records it.
-    referenced_data_file: Option<String>,
-    /// The bounds of the file-path column, when the entry records them.
+}
+
+/// A position-delete file whose every row names `data_file`, by the URI
+/// the data file's own manifest entry records.
+#[derive(Debug)]
+pub(crate) struct DeletesOfOneDataFile {
+    data_file: String,
+    delete_file: PositionDeleteFile,
+}
+
+/// A position-delete file that may name several data files: any whose URI
+/// lies within `path_bounds`, the bounds of its file-path column, when its
+/// entry records them.
+#[derive(Debug)]
+pub(crate) struct SharedDeletes {
+    delete_file: PositionDeleteFile,
     path_bounds: Option<(String, String)>,
 }
 
-impl PositionDeleteFile {
-    /// Whether a row of this file may delete from the data file at `uri`, of
-    /// data sequence number `sequence_number`: the data file is not newer
-    /// than the deletes, and its URI is one this file may name.
-    fn may_delete_from(&self, uri: &str, sequence_number: u64) -> bool {
-        self.sequence_number >= sequence_number
-            && self
-                .referenced_data_file
-                .as_ref()
-                .is_none_or(|referenced| referenced == uri)
-            && self
-                .path_bounds
-                .as_ref()
-                .is_none_or(|(lower, upper)| lower.as_str() <= uri && uri <= upper.as_str())
+impl SharedDeletes {
+    /// Whether a row of the file may name the data file at `uri`.
+    fn may_name(&self, uri: &str) -> bool {
+        let path_bounds = self.path_bounds.as_ref();
+        path_bounds.is_none_or(|(lower, upper)| lower.as_str() <= uri && uri <= upper.as_str())
     }
+}
 
-    /// An estimate of the heap memory the entry holds outside itself.
-    fn estimate_heap_bytes(&self) -> usize {
-        let bounds = self.path_bounds.iter();
-        measure_allocation(self.path.len())
-            + self
-                .referenced_data_file
-                .as_ref()
-                .map_or(0, |referenced| measure_allocation(referenced.len()))
-            + bounds
-                .map(|(lower, upper)| {
-                    measure_allocation(lower.len()) + measure_allocation(upper.len())
-                })
-                .sum::<usize>()
-    }
-
-    /// The one data file every row of this file names, when its entry says
-    /// there is one: it records the file, or the same lower and upper bound
-    /// for the file-path column.
-    fn find_only_data_file(&self) -> Option<&str> {
-        match (&self.referenced_data_file, &self.path_bounds) {
-            (Some(referenced), _) => Some(referenced),
-            (None, Some((lower, upper))) if lower == upper => Some(lower),
-            (None, _) => None,
-        }
-    }
+/// A position-delete file, by what its manifest entry says of the data
+/// files its rows name.
+#[derive(Debug)]
+pub(crate) enum PositionDeletes {
+    OfOneDataFile(DeletesOfOneDataFile),
+    Shared(SharedDeletes),
 }
 
 /// The live delete files of one partition in one delete manifest. The
@@ -156,11 +142,10 @@ impl PositionDeleteFile {
 pub(crate) struct CachedPartitionDeletes {
     /// In the order of their data files' URIs: one vector to a data file.
     deletion_vectors: Vec<DeletionVector>,
-    /// The position-delete files whose every row names one data file, in
-    /// the order of the URIs they name those data files by.
-    of_one_data_file: Vec<PositionDeleteFile>,
-    /// The position-delete files that may name several data files.
-    of_several_data_files: Vec<PositionDeleteFile>,
+    /// In the order of the URIs they name their data files by.
+    of_one_data_file: Vec<DeletesOfOneDataFile>,
+    /// In the manifest's order.
+    shared: Vec<SharedDeletes>,
     heap_bytes: u64,
 }
 
@@ -169,25 +154,25 @@ impl CachedPartitionDeletes {
     /// manifest's order. Two deletion vectors of one data file are refused.
     pub(crate) fn new(
         mut deletion_vectors: Vec<DeletionVector>,
-        position_deletes: Vec<PositionDeleteFile>,
+        position_deletes: Vec<PositionDeletes>,
     ) -> Result<Self> {
         deletion_vectors.sort_unstable_by(|left, right| left.data_file.cmp(&right.data_file));
         let mut neighbours = deletion_vectors.windows(2);
         if let Some(repeated) = neighbours.find(|pair| pair[0].data_file == pair[1].data_file) {
             return Err(report_second_deletion_vector(&repeated[0].data_file));
         }
-        let (mut of_one_data_file, of_several_data_files): (Vec<_>, Vec<_>) = position_deletes
-            .into_iter()
-            .partition(|delete_file| delete_file.find_only_data_file().is_some());
-        of_one_data_file.sort_by(|left, right| {
-            let (left, right) = (left.find_only_data_file(), right.find_only_data_file());
-            left.cmp(&right)
-        });
-        let position_deletes = of_one_data_file.iter().chain(&of_several_data_files);
+        let (mut of_one_data_file, mut shared) = (Vec::new(), Vec::new());
+        for deletes in position_deletes {
+            match deletes {
+                PositionDeletes::OfOneDataFile(deletes) => of_one_data_file.push(deletes),
+                PositionDeletes::Shared(deletes) => shared.push(deletes),
+            }
+        }
+        of_one_data_file.sort_by(|left, right| left.data_file.cmp(&right.data_file));
         let heap_bytes = measure_shared_allocation(size_of::<Self>())
             + measure_allocation(size_of_val(deletion_vectors.as_slice()))
             + measure_allocation(size_of_val(of_one_data_file.as_slice()))
-            + measure_allocation(size_of_val(of_several_data_files.as_slice()))
+            + measure_allocation(size_of_val(shared.as_slice()))
             + deletion_vectors
                 .iter()
                 .map(|deletion_vector| {
@@ -195,13 +180,29 @@ impl CachedPartitionDeletes {
                         + measure_allocation(deletion_vector.puffin_path.len())
                 })
                 .sum::<usize>()
-            + position_deletes
-                .map(PositionDeleteFile::estimate_heap_bytes)
+            + of_one_data_file
+                .iter()
+                .map(|deletes| {
+                    measure_allocation(deletes.data_file.len())
+                        + measure_allocation(deletes.delete_file.path.len())
+                })
+                .sum::<usize>()
+            + shared
+                .iter()
+                .map(|deletes| {
+                    let bounds = deletes.path_bounds.iter();
+                    measure_allocation(deletes.delete_file.path.len())
+                        + bounds
+                            .map(|(lower, upper)| {
+                                measure_allocation(lower.len()) + measure_allocation(upper.len())
+                            })
+                            .sum::<usize>()
+                })
                 .sum::<usize>();
         Ok(Self {
             deletion_vectors,
             of_one_data_file,
-            of_several_data_files,
+            shared,
             heap_bytes: heap_bytes as u64,
         })
     }
@@ -215,31 +216,35 @@ impl CachedPartitionDeletes {
         Some(&deletion_vectors[position])
     }
 
+    /// The position-delete files whose every row names the data file at
+    /// `file_uri`.
+    fn list_deletes_naming_only(&self, file_uri: &str) -> &[DeletesOfOneDataFile] {
+        let by_data_file = &self.of_one_data_file;
+        let start = by_data_file.partition_point(|deletes| deletes.data_file.as_str() < file_uri);
+        let end = by_data_file.partition_point(|deletes| deletes.data_file.as_str() <= file_uri);
+        &by_data_file[start..end]
+    }
+
     /// The position-delete files that may delete from `file`: those whose
-    /// every row names it, then those that may name several data files in
-    /// the manifest's order.
+    /// every row names it, then the shared ones that may name it in the
+    /// manifest's order, none of them older than the file.
     fn list_position_delete_files<'p>(
         &'p self,
         file: &'p SelectedFile,
     ) -> impl Iterator<Item = &'p PositionDeleteFile> {
-        let (file_uri, sequence_number) = (file.file_uri(), file.sequence_number);
-        let first = self
-            .of_one_data_file
-            .partition_point(|delete_file| delete_file.find_only_data_file() < Some(file_uri));
-        let naming_only = self.of_one_data_file[first..]
-            .iter()
-            .take_while(move |delete_file| delete_file.find_only_data_file() == Some(file_uri))
-            .filter(move |delete_file| delete_file.sequence_number >= sequence_number);
-        let naming_several = self
-            .of_several_data_files
-            .iter()
-            .filter(move |delete_file| delete_file.may_delete_from(file_uri, sequence_number));
-        naming_only.chain(naming_several)
+        let file_uri = file.file_uri();
+        let naming_only = self.list_deletes_naming_only(file_uri).iter();
+        let naming_only = naming_only.map(|deletes| &deletes.delete_file);
+        let shared = self.shared.iter();
+        let shared = shared.filter(move |shared| shared.may_name(file_uri));
+        let shared = shared.map(|shared| &shared.delete_file);
+        let delete_files = naming_only.chain(shared);
+        delete_files.filter(move |delete_file| delete_file.sequence_number >= file.sequence_number)
     }
 
     /// Whether a position-delete file is among them.
     fn has_position_deletes(&self) -> bool {
-        !self.of_one_data_file.is_empty() || !self.of_several_data_files.is_empty()
+        !self.of_one_data_file.is_empty() || !self.shared.is_empty()
     }
 
     /// An estimate of the memory the part holds, itself included.
@@ -554,11 +559,13 @@ fn describe_deletion_vector(
 }
 
 /// The position-delete file `file`, of data sequence number
-/// `sequence_number`, with what its entry says about the files it names.
+/// `sequence_number`, by the data files its entry says its rows name. Every
+/// row names one data file when the entry records the file, or the same
+/// lower and upper bound for the file-path column.
 fn describe_position_delete_file(
     file: &iceberg::spec::DataFile,
     sequence_number: i64,
-) -> Result<PositionDeleteFile> {
+) -> Result<PositionDeletes> {
     let invalid = |message: &str| Error::PositionDeleteFile {
         file: file.file_path().to_string(),
         message: message.to_string(),
@@ -579,13 +586,26 @@ fn describe_position_delete_file(
         (Some(lower), Some(upper)) => Some((lower, upper)),
         _ => None,
     };
-    Ok(PositionDeleteFile {
+    let delete_file = PositionDeleteFile {
         path: file.file_path().to_string(),
         size: file.file_size_in_bytes(),
         sequence_number: u64::try_from(sequence_number)
             .map_err(|_| invalid("its sequence number is negative"))?,
-        referenced_data_file: file.referenced_data_file(),
-        path_bounds,
+    };
+    let only_data_file = match (file.referenced_data_file(), &path_bounds) {
+        (Some(referenced), _) => Some(referenced),
+        (None, Some((lower, upper))) if lower == upper => Some(lower.clone()),
+        (None, _) => None,
+    };
+    Ok(match only_data_file {
+        Some(data_file) => PositionDeletes::OfOneDataFile(DeletesOfOneDataFile {
+            data_file,
+            delete_file,
+        }),
+        None => PositionDeletes::Shared(SharedDeletes {
+            delete_file,
+            path_bounds,
+        }),
     })
 }
 
@@ -697,6 +717,25 @@ mod tests {
             manifest_uri: None,
             sequence_number: 1,
         }
+    }
+
+    /// A data file of data sequence number `sequence_number` whose manifest
+    /// entry records it at `uri`.
+    fn select_file_recorded_at(uri: &str, sequence_number: u64) -> SelectedFile {
+        SelectedFile {
+            manifest_uri: Some(uri.to_string()),
+            sequence_number,
+            ..select_file("file:///t/data.parquet")
+        }
+    }
+
+    /// The paths of the position-delete files of `deletes` that may delete
+    /// from `file`.
+    fn list_applied_paths(deletes: &CachedPartitionDeletes, file: &SelectedFile) -> Vec<String> {
+        let delete_files = deletes.list_position_delete_files(file);
+        delete_files
+            .map(|delete_file| delete_file.path.clone())
+            .collect()
     }
 
     /// A deletion vector of `deleted_rows` rows of `data_file`, in `puffin`.
@@ -858,21 +897,22 @@ mod tests {
         let files = vec![position_delete_file("deletes.parquet", 3).build().unwrap()];
 
         let deletes = group(files, 5).unwrap();
-        let delete_file = &deletes.of_several_data_files[0];
+        let applied_count = [5, 1, 6].map(|sequence_number| {
+            let file = select_file_recorded_at("a.parquet", sequence_number);
+            list_applied_paths(&deletes, &file).len()
+        });
 
-        assert_eq!(delete_file.sequence_number, 5);
-        assert!(delete_file.may_delete_from("a.parquet", 5));
-        assert!(delete_file.may_delete_from("a.parquet", 1));
-        assert!(!delete_file.may_delete_from("a.parquet", 6));
+        assert_eq!(deletes.shared[0].delete_file.sequence_number, 5);
+        assert_eq!(applied_count, [1, 1, 0]);
     }
 
     #[test]
     fn a_position_delete_file_applies_only_to_the_files_its_entry_may_name() {
-        let referencing = position_delete_file("deletes.parquet", 3)
+        let referencing = position_delete_file("referencing.parquet", 3)
             .referenced_data_file(Some("a.parquet".into()))
             .build()
             .unwrap();
-        let bounded = position_delete_file("deletes.parquet", 3)
+        let bounded = position_delete_file("bounded.parquet", 3)
             .lower_bounds(HashMap::from([(
                 FILE_PATH_FIELD_ID,
                 Datum::string("s3://bucket/data/b"),
@@ -883,18 +923,28 @@ mod tests {
             )]))
             .build()
             .unwrap();
+        let data_files = [
+            "a.parquet",
+            "b.parquet",
+            "s3://bucket/data/c.parquet",
+            "s3://bucket/data/a.parquet",
+            "s3://bucket/data/e.parquet",
+        ];
 
         let deletes = group(vec![referencing, bounded], 2).unwrap();
-        let (referencing, bounded) = (
-            &deletes.of_one_data_file[0],
-            &deletes.of_several_data_files[0],
-        );
+        let applied =
+            data_files.map(|uri| list_applied_paths(&deletes, &select_file_recorded_at(uri, 1)));
 
-        assert!(referencing.may_delete_from("a.parquet", 1));
-        assert!(!referencing.may_delete_from("b.parquet", 1));
-        assert!(bounded.may_delete_from("s3://bucket/data/c.parquet", 1));
-        assert!(!bounded.may_delete_from("s3://bucket/data/a.parquet", 1));
-        assert!(!bounded.may_delete_from("s3://bucket/data/e.parquet", 1));
+        assert_eq!(
+            applied,
+            [
+                vec!["referencing.parquet"],
+                vec![],
+                vec!["bounded.parquet"],
+                vec![],
+                vec![]
+            ]
+        );
     }
 
     #[test]
@@ -919,21 +969,11 @@ mod tests {
         ];
 
         let deletes = group(files, 2).unwrap();
-        let list_only_data_files = |delete_files: &[PositionDeleteFile]| -> Vec<Option<String>> {
-            let only_data_files = delete_files.iter().map(|file| file.find_only_data_file());
-            only_data_files
-                .map(|data_file| data_file.map(str::to_string))
-                .collect()
-        };
+        let named_alone = deletes.of_one_data_file.iter();
+        let named_alone = named_alone.map(|deletes| deletes.data_file.as_str());
 
-        assert_eq!(
-            list_only_data_files(&deletes.of_one_data_file),
-            [Some("a.parquet".to_string()), Some("b.parquet".to_string())]
-        );
-        assert_eq!(
-            list_only_data_files(&deletes.of_several_data_files),
-            [None, None]
-        );
+        assert_eq!(Vec::from_iter(named_alone), ["a.parquet", "b.parquet"]);
+        assert_eq!(deletes.shared.len(), 2);
     }
 
     #[test]
