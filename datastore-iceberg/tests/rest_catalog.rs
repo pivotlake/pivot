@@ -1628,12 +1628,11 @@ fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
     assert_eq!(int64_column(&counted, 0), [Some(2)]);
 }
 
-/// A table with a position-delete file is counted by a scan each time: its
-/// metadata does not count the rows the file deletes. The position Spark's
-/// rewrite names twice is counted once by the scan that reads the file and
-/// by the one after it.
+/// A table with a position-delete file is counted by a scan, which reads
+/// the file, and with no scan once one kept the rows the file deletes. The
+/// position Spark's rewrite names twice is counted once either way.
 #[test]
-fn a_position_deleted_twice_is_counted_once_by_a_scan_and_by_the_scan_after_it() {
+fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_kept_the_deleted_rows() {
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("counted_twice", "orders", orders_schema());
     harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
@@ -1650,12 +1649,14 @@ fn a_position_deleted_twice_is_counted_once_by_a_scan_and_by_the_scan_after_it()
     let (catalog, mut planner) = harness.pivot();
     let count = "SELECT COUNT(*) FROM counted_twice.orders";
 
+    let uncounted = bind_orders(&catalog, "counted_twice").row_count();
     let scanned = harness.query(&catalog, &mut planner, count);
-    let counted_from_metadata = bind_orders(&catalog, "counted_twice").row_count();
+    let counted = bind_orders(&catalog, "counted_twice").row_count();
     let repeated = harness.query(&catalog, &mut planner, count);
 
+    assert_eq!(uncounted, None);
     assert_eq!(int64_column(&scanned, 0), [Some(2)]);
-    assert_eq!(counted_from_metadata, None);
+    assert_eq!(counted, Some(2));
     assert_eq!(int64_column(&repeated, 0), [Some(2)]);
 }
 
