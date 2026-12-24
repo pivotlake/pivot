@@ -89,7 +89,7 @@ mod stats;
 use crate::waker::{WakerSet, WorkerWaker};
 use crate::worker::Worker;
 pub use api::*;
-pub use boundary_slot::{BoundaryReader, BoundarySlot};
+pub use boundary_slot::BoundarySlot;
 pub use cpu_features::missing_cpu_features;
 pub use data_flow::{Error as DataFlowError, WorkStatus};
 pub use functions::*;

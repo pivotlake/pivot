@@ -5,14 +5,13 @@
 //! Shared by static filter pushdown and dynamic-filter pruning at scan time, so
 //! every path reasons about statistics identically.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, Datum, Scalar};
 use arrow_schema::{ArrowError, DataType};
 
-use dispatch::BoundaryReader;
 use planner::catalog::DynamicScanPredicate;
 use planner::expression::CompareType;
 
@@ -25,25 +24,17 @@ impl ParquetTable {
     /// Top-N's live boundary from its slot and eliminate any row group whose
     /// statistics prove it can't match. An empty list means no filter. This is
     /// the bridge a Parquet-backed `BoundTable` uses to honour dynamic filters.
-    ///
-    /// The filter is asked about every row group a scan claims, on each of
-    /// the `worker_count` workers of the pool the scan runs on, and reads a
-    /// boundary through the calling worker's own reader of its slot (see
-    /// [`WorkerBoundaryReaders`]).
     pub fn build_row_group_filter(
         &self,
         predicates: Vec<DynamicScanPredicate>,
-        worker_count: usize,
     ) -> Option<RowGroupFilter> {
         if predicates.is_empty() {
             return None;
         }
         let nan_free_columns = self.nan_free_columns();
-        let boundary_readers = WorkerBoundaryReaders::new(&predicates, worker_count);
         Some(Arc::new(move |row_group: &RowGroupMetadata| -> bool {
-            let mut own_readers = boundary_readers.lock_own();
-            for (pred, boundary_reader) in predicates.iter().zip(own_readers.iter_mut()) {
-                let Some(constant) = boundary_reader.read() else {
+            for pred in &predicates {
+                let Some(constant) = pred.slot.boundary() else {
                     continue;
                 };
                 // Dynamic predicates only target top-level columns. DuckDB does
@@ -56,7 +47,7 @@ impl ParquetTable {
                     leaf,
                     is_column_nan_free,
                     pred.compare_type,
-                    constant,
+                    &constant,
                 );
                 if let Ok(true) = eliminated {
                     return false;
@@ -64,42 +55,6 @@ impl ParquetTable {
             }
             true
         }))
-    }
-}
-
-/// A [`BoundaryReader`] of each predicate's slot for each worker of a pool,
-/// in the predicates' order: what lets every worker ask a filter about a row
-/// group without writing memory the other workers read.
-struct WorkerBoundaryReaders {
-    per_worker: Box<[OwnBoundaryReaders]>,
-}
-
-/// One worker's readers. Only that worker locks them, unless a thread that
-/// is no worker of the pool asks the filter, so the lock has cache lines to
-/// itself and is taken unopposed.
-#[repr(align(128))]
-struct OwnBoundaryReaders(Mutex<Vec<BoundaryReader>>);
-
-impl WorkerBoundaryReaders {
-    fn new(predicates: &[DynamicScanPredicate], worker_count: usize) -> Self {
-        assert!(worker_count > 0, "a pool has a worker");
-        let build_own = || {
-            let readers = predicates
-                .iter()
-                .map(|pred| BoundaryReader::new(pred.slot.clone()));
-            OwnBoundaryReaders(Mutex::new(readers.collect()))
-        };
-        Self {
-            per_worker: (0..worker_count).map(|_| build_own()).collect(),
-        }
-    }
-
-    /// The readers of the calling worker. A thread that is no worker of the
-    /// pool is handed those of a worker, which wait for it meanwhile.
-    fn lock_own(&self) -> MutexGuard<'_, Vec<BoundaryReader>> {
-        let own = dispatch::worker::WORKER_IDX.get() % self.per_worker.len();
-        let readers = self.per_worker[own].0.lock();
-        readers.expect("reading a boundary never panics")
     }
 }
 

@@ -53,21 +53,10 @@
 //!
 //! The `RwLock` makes publication and snapshot reads thread-safe. Reading
 //! clones the Arrow scalar's reference-counted array, not its underlying data.
-//!
-//! # Reading on every worker
-//!
-//! A read of the slot writes twice to memory every reader shares: the lock,
-//! and the reference count of the scalar's array. A consumer that reads the
-//! boundary once per row group, on every worker of a pool, spends most of
-//! that read waiting for those cache lines. Such a consumer keeps a
-//! [`BoundaryReader`] per worker: it holds the boundary it last read, and
-//! reads the slot again only once the slot's [version](BoundarySlot::version)
-//! says the boundary has changed.
 
 use arrow::compute::kernels::cmp;
 use arrow_array::{Array, ArrayRef, Datum, Scalar};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 /// The producer-to-consumer cell for one runtime boundary value.
 ///
@@ -84,16 +73,7 @@ pub struct BoundarySlot {
     /// The currently published one-value Arrow scalar. `None` means consumers
     /// must proceed without boundary pruning.
     boundary: RwLock<Option<Scalar<ArrayRef>>>,
-    version: BoundaryVersion,
 }
-
-/// How many times a slot's boundary has changed. It is written with the
-/// slot's lock held for writing, and has cache lines to itself: every read of
-/// the slot writes the lock, and a load of the version waits for none of
-/// them.
-#[derive(Debug, Default)]
-#[repr(align(128))]
-struct BoundaryVersion(AtomicU64);
 
 impl BoundarySlot {
     /// Create an unarmed slot. Consumers initially observe `None` and prune
@@ -114,22 +94,6 @@ impl BoundarySlot {
             .clone()
     }
 
-    /// How many times the boundary has changed since the slot was created.
-    /// It is a load of memory that only a publication that changes the
-    /// boundary writes, so whoever holds the boundary of a version tells
-    /// with it, at no cost to the slot's other readers, whether the slot
-    /// still holds that boundary.
-    pub fn version(&self) -> u64 {
-        self.version.0.load(Ordering::Acquire)
-    }
-
-    /// Replace the boundary `guard` locks with `boundary`, as one more
-    /// version of it.
-    fn replace_boundary(&self, guard: &mut Option<Scalar<ArrayRef>>, boundary: Scalar<ArrayRef>) {
-        *guard = Some(boundary);
-        self.version.0.fetch_add(1, Ordering::Release);
-    }
-
     /// Publish a final boundary unconditionally.
     ///
     /// `boundary` must be a one-element array. This path is for a producer that
@@ -138,8 +102,7 @@ impl BoundarySlot {
     /// arrival. Callers must not publish a partial bound that could later widen.
     pub fn publish_value(&self, boundary: ArrayRef) {
         debug_assert_eq!(boundary.len(), 1);
-        let mut guard = self.boundary.write().expect("boundary slot poisoned");
-        self.replace_boundary(&mut guard, Scalar::new(boundary));
+        *self.boundary.write().expect("boundary slot poisoned") = Some(Scalar::new(boundary));
     }
 
     /// Publish `new_boundary` only if it prunes at least as safely and more
@@ -163,113 +126,7 @@ impl BoundarySlot {
             },
         };
         if tighter {
-            self.replace_boundary(&mut guard, new_boundary);
+            *guard = Some(new_boundary);
         }
-    }
-}
-
-/// One consumer's copy of a slot's boundary, read from the slot again only
-/// once the boundary there has changed (see [`BoundarySlot::version`]).
-///
-/// A reader is one worker's: reading through it writes no memory another
-/// worker reads, where a read of the slot writes the slot's lock.
-#[derive(Debug)]
-pub struct BoundaryReader {
-    slot: Arc<BoundarySlot>,
-    /// The version of the slot's boundary that `boundary` is.
-    version: u64,
-    boundary: Option<Scalar<ArrayRef>>,
-}
-
-impl BoundaryReader {
-    /// A reader of `slot` that holds no boundary, as a slot nothing was
-    /// published to holds none.
-    pub fn new(slot: Arc<BoundarySlot>) -> Self {
-        Self {
-            slot,
-            version: 0,
-            boundary: None,
-        }
-    }
-
-    /// The slot's boundary, or `None` if no safe value has been published
-    /// yet. A publication that returned before this was called is seen; one
-    /// under way may not be, and then the boundary returned is the one
-    /// before it, which prunes less and nothing it should not.
-    pub fn read(&mut self) -> Option<&Scalar<ArrayRef>> {
-        if self.slot.version() != self.version {
-            let guard = self.slot.boundary.read().expect("boundary slot poisoned");
-            // The version cannot change while the lock is held, so it is the
-            // version of the boundary cloned.
-            self.version = self.slot.version();
-            self.boundary = guard.clone();
-        }
-        self.boundary.as_ref()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow_array::Int32Array;
-
-    fn scalar_of(value: i32) -> Scalar<ArrayRef> {
-        Scalar::new(Arc::new(Int32Array::from(vec![value])))
-    }
-
-    fn read_value(reader: &mut BoundaryReader) -> Option<i32> {
-        let boundary = reader.read()?.get().0;
-        Some(boundary.as_any().downcast_ref::<Int32Array>()?.value(0))
-    }
-
-    #[test]
-    fn a_reader_of_a_slot_nothing_was_published_to_reads_no_boundary() {
-        let slot = Arc::new(BoundarySlot::new());
-        let mut reader = BoundaryReader::new(slot);
-
-        let boundary = read_value(&mut reader);
-
-        assert_eq!(boundary, None);
-    }
-
-    #[test]
-    fn a_reader_reads_each_boundary_published_since_it_last_read() {
-        let slot = Arc::new(BoundarySlot::new());
-        let mut reader = BoundaryReader::new(slot.clone());
-
-        slot.publish_if_tighter(scalar_of(10), false);
-        let first = read_value(&mut reader);
-        slot.publish_if_tighter(scalar_of(7), false);
-        let second = read_value(&mut reader);
-
-        assert_eq!((first, second), (Some(10), Some(7)));
-    }
-
-    #[test]
-    fn a_reader_created_after_a_publication_reads_its_boundary() {
-        let slot = Arc::new(BoundarySlot::new());
-        slot.publish_value(Arc::new(Int32Array::from(vec![3])));
-        let mut reader = BoundaryReader::new(slot);
-
-        let boundary = read_value(&mut reader);
-
-        assert_eq!(boundary, Some(3));
-    }
-
-    #[test]
-    fn only_a_publication_that_changes_the_boundary_moves_the_version() {
-        let slot = BoundarySlot::new();
-
-        slot.publish_if_tighter(scalar_of(10), false);
-        let after_the_first = slot.version();
-        slot.publish_if_tighter(scalar_of(12), false);
-        let after_a_looser = slot.version();
-        slot.publish_if_tighter(scalar_of(7), false);
-        let after_a_tighter = slot.version();
-
-        assert_eq!(
-            (after_the_first, after_a_looser, after_a_tighter),
-            (1, 1, 2)
-        );
     }
 }

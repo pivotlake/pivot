@@ -266,7 +266,7 @@ impl BoundTable for ParquetTableBinding {
             &parquet,
             projection,
             emit_row_group_metadata,
-            parquet.build_row_group_filter(dynamic_filters, dispatcher.worker_count()),
+            parquet.build_row_group_filter(dynamic_filters),
             scan_order,
             Arc::new(eq_predicates),
         ))
