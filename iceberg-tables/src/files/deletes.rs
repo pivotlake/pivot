@@ -29,8 +29,7 @@ use iceberg::spec::{
 use object_storage::FileSlice;
 use parquet_engine::{
     CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
-    OpenDeletedPositions, TableColumns, UnreadDeletes, measure_allocation,
-    measure_shared_allocation,
+    OpenDeletedPositions, TableColumns, measure_allocation, measure_shared_allocation,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -340,10 +339,7 @@ pub(crate) fn locate_file_deletes(
         .map(|(partition, file)| {
             if let Some(deletion_vector) = partition.find_deletion_vector(file)? {
                 let blob = locate_deletion_vector(deletion_vector, location)?;
-                return Ok(Some(FileDeletes::new(
-                    UnreadDeletes::Blob(blob),
-                    Some(deletion_vector.deleted_row_count),
-                )));
+                return Ok(Some(FileDeletes::Blob(blob)));
             }
             let delete_files = partition.list_position_delete_files(file);
             if delete_files.is_empty() {
@@ -359,14 +355,13 @@ pub(crate) fn locate_file_deletes(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let unread = UnreadDeletes::ParquetFiles(position_files);
-            Ok(Some(FileDeletes::new(unread, None)))
+            Ok(Some(FileDeletes::ParquetFiles(position_files)))
         })
         .collect()
 }
 
 /// Where the blob of `deletion_vector` is stored, with how it is read as
-/// the positions it deletes.
+/// the positions it deletes and how many rows its entry counts.
 fn locate_deletion_vector(
     deletion_vector: &DeletionVector,
     location: &TableLocation,
@@ -399,6 +394,7 @@ fn locate_deletion_vector(
             ),
         },
         open,
+        deleted_row_count: Some(deletion_vector.deleted_row_count),
     })
 }
 

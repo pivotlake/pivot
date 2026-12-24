@@ -1,5 +1,5 @@
 //! The stages that gather the deleted positions of a table's files (see
-//! [`UnreadDeletes`]) from what a scan's fetcher read of them.
+//! [`FileDeletes`]) from what a scan's fetcher read of them.
 //!
 //! The fetcher claims a file with row groups that wait for a read of its
 //! positions, reads each object they are stored in, and hands each read on
@@ -69,7 +69,7 @@ use crate::reading::fetching::{
     FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
 };
 use crate::types::deletes::{
-    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadDeletes, UnreadableDeletesError,
+    DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, UnreadableDeletesError,
 };
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
@@ -91,11 +91,12 @@ pub(crate) enum PositionsObject {
 }
 
 impl PositionsObject {
-    /// The objects `unread` stores a data file's positions in.
-    pub(crate) fn list(unread: &UnreadDeletes) -> Vec<Self> {
-        match unread {
-            UnreadDeletes::Blob(blob) => vec![Self::Blob(blob.clone())],
-            UnreadDeletes::ParquetFiles(files) => {
+    /// The objects `deletes` stores a data file's positions in.
+    pub(crate) fn list(deletes: &FileDeletes) -> Vec<Self> {
+        match deletes {
+            FileDeletes::Blob(blob) => vec![Self::Blob(blob.clone())],
+            FileDeletes::ParquetFiles(files) => {
+                assert!(!files.is_empty(), "deleted positions are stored somewhere");
                 files.iter().cloned().map(Self::ParquetFile).collect()
             }
         }
@@ -265,9 +266,7 @@ impl GatheredPositions {
             file,
             read_ahead_charge,
         } = claimed.expect("a file is released once");
-        let deleted = file
-            .deletes()
-            .open_blob(blob, bytes, file.get_file_row_count())?;
+        let deleted = blob.open_positions(bytes, file.get_file_row_count())?;
         let deleted = self
             .key
             .keep_opened_rows(memory_ctx().deleted_rows_cache(), deleted);

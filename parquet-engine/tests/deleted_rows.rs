@@ -20,8 +20,8 @@ use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
     DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, UnreadDeletes,
-    table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, table_input,
+    table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -132,6 +132,7 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
                 Some(row_count),
             )?)
         }),
+        deleted_row_count: None,
     }
 }
 
@@ -280,14 +281,22 @@ fn table_of(files: Vec<(FileRowGroups, Option<FileDeletes>)>) -> Arc<ParquetTabl
 /// The deletes of a file whose deleted positions are all in `blob`, which a
 /// scan is left to read.
 fn deletes_in_a_blob(blob: DeletedPositionsBlob) -> Option<FileDeletes> {
-    Some(FileDeletes::new(UnreadDeletes::Blob(blob), None))
+    Some(FileDeletes::Blob(blob))
+}
+
+/// The deletes of a file whose deleted positions are all in `blob`, which
+/// the table's metadata counts as `deleted_row_count` rows.
+fn counted_deletes_in_a_blob(blob: DeletedPositionsBlob, deleted_row_count: u64) -> FileDeletes {
+    FileDeletes::Blob(DeletedPositionsBlob {
+        deleted_row_count: Some(deleted_row_count),
+        ..blob
+    })
 }
 
 /// The deletes of a file whose deleted positions are all in `files`, Parquet
 /// files a scan is left to read.
 fn deletes_in_parquet_files(files: Vec<DeletedPositionsFile>) -> Option<FileDeletes> {
-    let unread = UnreadDeletes::ParquetFiles(files);
-    Some(FileDeletes::new(unread, None))
+    Some(FileDeletes::ParquetFiles(files))
 }
 
 /// Have the cache of deleted rows of `dispatcher`'s pool let go of all it
@@ -1038,7 +1047,7 @@ fn a_file_whose_deleted_rows_metadata_counts_is_counted_with_no_cache_holding_th
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let missing = missing_blob_of_positions(&dir);
-    let counted_deletes = FileDeletes::new(UnreadDeletes::Blob(missing), Some(4));
+    let counted_deletes = counted_deletes_in_a_blob(missing, 4);
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
     let counted = count_live_rows_from_caches(test_dispatcher(), &table);
@@ -1256,7 +1265,7 @@ fn a_scan_of_no_column_counts_a_files_live_rows_without_reading_its_deleted_posi
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let missing = missing_blob_of_positions(&dir);
-    let counted_deletes = FileDeletes::new(UnreadDeletes::Blob(missing), Some(4));
+    let counted_deletes = counted_deletes_in_a_blob(missing, 4);
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::columns([]), false)
@@ -1272,7 +1281,7 @@ fn a_scan_of_no_column_reads_the_deleted_positions_of_only_the_files_metadata_do
     let dir = TempDir::new().unwrap();
     let counted = write_data_file(&dir, "counted.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let missing = missing_blob_of_positions(&dir);
-    let counted_deletes = FileDeletes::new(UnreadDeletes::Blob(missing), Some(4));
+    let counted_deletes = counted_deletes_in_a_blob(missing, 4);
     let uncounted = write_data_file(&dir, "uncounted.parquet", &[vec![6, 7], vec![8, 9]]);
     let blob = write_blob_of_positions(&dir, "deleted.bin", &[1, 2, 3]);
     let table = table_of(vec![
@@ -1298,7 +1307,7 @@ fn a_scan_fails_on_deleted_positions_that_are_not_as_many_as_metadata_counts() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let blob = write_blob_of_positions(&dir, "deleted.bin", &[0, 2, 3]);
-    let miscounted_deletes = FileDeletes::new(UnreadDeletes::Blob(blob), Some(2));
+    let miscounted_deletes = counted_deletes_in_a_blob(blob, 2);
     let table = table_of(vec![(data, Some(miscounted_deletes))]);
 
     let scan = table_input(test_dispatcher(), &table, Projection::all(1), false).collect();
@@ -1315,7 +1324,7 @@ fn a_scan_of_no_column_asked_for_row_positions_reads_the_deleted_positions() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);
     let blob = write_blob_of_positions(&dir, "deleted.bin", &[0, 2, 3]);
-    let counted_deletes = FileDeletes::new(UnreadDeletes::Blob(blob), Some(3));
+    let counted_deletes = counted_deletes_in_a_blob(blob, 3);
     let table = table_of(vec![(data, Some(counted_deletes))]);
 
     let batches = table_input(test_dispatcher(), &table, Projection::columns([]), true)

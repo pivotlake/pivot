@@ -413,7 +413,7 @@ impl<R> RowGroupFetcher<R> {
             KeptDeletedRows::Partial(partial) => Some(partial),
             KeptDeletedRows::Nothing => None,
         };
-        let mut objects = PositionsObject::list(file.deletes().unread());
+        let mut objects = PositionsObject::list(file.deletes());
         if let Some(partial) = &partial {
             objects.retain(|object| !partial.covers(object));
         }

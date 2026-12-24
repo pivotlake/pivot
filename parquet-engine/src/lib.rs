@@ -87,7 +87,7 @@ pub use types::arrow_map::{
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
     CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
-    OpenDeletedPositions, UnreadDeletes,
+    OpenDeletedPositions,
 };
 pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapError, PositionOutsideFile};
 pub use types::deletion_bitmap_builder::DeletionBitmapBuilder;
@@ -117,7 +117,7 @@ pub use values::{
 
 #[cfg(test)]
 pub(crate) mod test_utils {
-    use crate::types::deletes::{DeletedPositionsBlob, FileDeletes, UnreadDeletes};
+    use crate::types::deletes::{DeletedPositionsBlob, FileDeletes};
     use crate::types::deletion_bitmap::DeletionBitmap;
     use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
     use crate::types::table::ParquetTable;
@@ -178,8 +178,9 @@ pub(crate) mod test_utils {
                 range: FileRange::new(0, 8),
             },
             open: Arc::new(|_, _| Ok(read_bitmap_of(&RoaringTreemap::new()))),
+            deleted_row_count: None,
         };
-        Arc::new(FileDeletes::new(UnreadDeletes::Blob(blob), None))
+        Arc::new(FileDeletes::Blob(blob))
     }
 
     pub fn dummy_metadata(selection: RowSelection) -> QueryRowGroupMetadata {

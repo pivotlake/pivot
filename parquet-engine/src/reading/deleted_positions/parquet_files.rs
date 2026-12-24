@@ -12,7 +12,7 @@ use crate::metadata::footer_len_from_tail;
 use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
 use crate::reading::record_batch_metadata::global_row_group;
 use crate::types::deletes::{
-    CollectDeletedPositions, DeleteError, DeletedPositionsFile, UnreadDeletes,
+    CollectDeletedPositions, DeleteError, DeletedPositionsFile, FileDeletes,
 };
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::page_locations::FilePageLocations;
@@ -100,9 +100,9 @@ pub(crate) fn count_positions_file_columns(table: &ParquetTable) -> Option<usize
     let mut column_counts = table
         .row_groups()
         .iter()
-        .filter_map(|row_group| match row_group.deletes.as_ref()?.unread() {
-            UnreadDeletes::ParquetFiles(files) => Some(files),
-            UnreadDeletes::Blob(_) => None,
+        .filter_map(|row_group| match row_group.deletes.as_deref()? {
+            FileDeletes::ParquetFiles(files) => Some(files),
+            FileDeletes::Blob(_) => None,
         })
         .flatten()
         .map(|file| file.columns.columns().len());

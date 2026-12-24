@@ -92,7 +92,7 @@ impl DeletedRowsKey {
     /// The key of the rows the positions `deletes` stores delete from
     /// `data_file`.
     pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Self {
-        let objects = PositionsObject::list(deletes.unread());
+        let objects = PositionsObject::list(deletes);
         let objects = objects.iter().map(PositionsObject::identify);
         Self {
             cache_key: CacheKey::new(data_file.clone(), 0, 0),

@@ -1690,7 +1690,7 @@ mod tests {
     use crate::reading::deleted_positions::DeletedRowsKey;
     use crate::test_utils::{build_unread_deletes, dummy_row_group, read_bitmap_of};
     use crate::types::columns::TableColumns;
-    use crate::types::deletes::{DeletedPositionsFile, UnreadDeletes};
+    use crate::types::deletes::DeletedPositionsFile;
     use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
     use crate::types::metadata::FileLeafStatistics;
     use crate::types::table::scalar_lt;
@@ -2803,8 +2803,7 @@ mod tests {
             columns: TableColumns::by_name(Vec::new()),
             collect: Arc::new(|_, _| Ok(())),
         });
-        let unread = UnreadDeletes::ParquetFiles(files.collect());
-        Arc::new(FileDeletes::new(unread, None))
+        Arc::new(FileDeletes::ParquetFiles(files.collect()))
     }
 
     /// Keep no deleted row, in the cache of deleted rows of the calling

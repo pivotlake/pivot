@@ -2,7 +2,7 @@
 //! file are stored, as the engine carries it from planning into a scan.
 //!
 //! Planning says where a file's deleted positions are stored
-//! ([`UnreadDeletes`]) and reads none of them: a scan reads them when it
+//! ([`FileDeletes`]) and reads none of them: a scan reads them when it
 //! reaches the file, and holds them only while it reads the file's row
 //! groups. A blob stores every deleted position of its file as a roaring
 //! bitmap, which is the file's deleted rows as it is. Positions stored in
@@ -64,6 +64,31 @@ pub struct MiscountedDeletesError {
 pub struct DeletedPositionsBlob {
     pub slice: FileSlice,
     pub open: OpenDeletedPositions,
+    /// How many rows the blob deletes, when the table's metadata counts
+    /// them exactly.
+    pub deleted_row_count: Option<u64>,
+}
+
+impl DeletedPositionsBlob {
+    /// The positions `bytes`, the blob's bytes, delete from its data file,
+    /// a file of `file_row_count` rows, read where the bytes are. Refused
+    /// when they are not as many as the table's metadata counts.
+    pub(crate) fn open_positions(
+        &self,
+        bytes: SegmentedBytes,
+        file_row_count: u64,
+    ) -> Result<DeletionBitmap, DeleteError> {
+        let deleted = (self.open)(bytes, file_row_count)?;
+        let opened = deleted.count_deleted_in(0..u64::MAX);
+        match self.deleted_row_count {
+            Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {
+                blob: self.slice.file.file.path.to_string(),
+                counted,
+                opened,
+            })),
+            _ => Ok(deleted),
+        }
+    }
 }
 
 /// A Parquet file whose rows each name a deleted position. Its bytes are read
@@ -76,75 +101,25 @@ pub struct DeletedPositionsFile {
     pub collect: CollectDeletedPositions,
 }
 
-/// Where the deleted positions of a data file are stored for a scan to read:
-/// in one blob, or in Parquet files, never in both.
-#[derive(Clone)]
-pub enum UnreadDeletes {
+/// Where the rows deleted from one data file are stored: in one blob, or in
+/// Parquet files, never in both. Shared by the row groups of the file: a
+/// scan reads the positions when it reaches the file, or takes the rows they
+/// delete from the cache of deleted rows.
+pub enum FileDeletes {
     Blob(DeletedPositionsBlob),
     /// At least one file. Every such file of a table is read by as many
     /// columns as the others.
     ParquetFiles(Vec<DeletedPositionsFile>),
 }
 
-/// Where the rows deleted from one data file are stored, shared by the row
-/// groups of the file. A scan reads the positions when it reaches the file,
-/// or takes the rows they delete from the cache of deleted rows.
-pub struct FileDeletes {
-    /// Where the file's deleted positions are stored.
-    unread: UnreadDeletes,
-    /// How many of the file's rows its blob deletes, when the table's
-    /// metadata counts them exactly.
-    deleted_row_count: Option<u64>,
-}
-
 impl FileDeletes {
-    /// The deletes of a file whose deleted positions `unread` stores. A blob
-    /// comes with `deleted_row_count`, how many rows it deletes, when the
-    /// table's metadata counts them exactly. Nothing counts the rows Parquet
+    /// How many of the file's rows are deleted, when the table's metadata
+    /// counts them exactly: a blob's count. Nothing counts the rows Parquet
     /// files delete, which may hold a position more than once.
-    pub fn new(unread: UnreadDeletes, deleted_row_count: Option<u64>) -> Self {
-        if let UnreadDeletes::ParquetFiles(files) = &unread {
-            assert!(!files.is_empty(), "deleted positions are stored somewhere");
-        }
-        assert!(
-            deleted_row_count.is_none() || matches!(unread, UnreadDeletes::Blob(_)),
-            "only a blob's deleted rows are counted"
-        );
-        Self {
-            unread,
-            deleted_row_count,
-        }
-    }
-
-    /// Where the file's deleted positions are stored.
-    pub fn unread(&self) -> &UnreadDeletes {
-        &self.unread
-    }
-
-    /// How many of the file's rows its blob deletes, when the table's
-    /// metadata counts them exactly.
-    pub fn deleted_row_count(&self) -> Option<u64> {
-        self.deleted_row_count
-    }
-
-    /// The positions `bytes`, the bytes of `blob`, delete from the file, a
-    /// file of `file_row_count` rows, read where the bytes are. Refused when
-    /// they are not as many as the table's metadata counts.
-    pub(crate) fn open_blob(
-        &self,
-        blob: &DeletedPositionsBlob,
-        bytes: SegmentedBytes,
-        file_row_count: u64,
-    ) -> Result<DeletionBitmap, DeleteError> {
-        let deleted = (blob.open)(bytes, file_row_count)?;
-        let opened = deleted.count_deleted_in(0..u64::MAX);
-        match self.deleted_row_count {
-            Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {
-                blob: blob.slice.file.file.path.to_string(),
-                counted,
-                opened,
-            })),
-            _ => Ok(deleted),
+    pub fn count_deleted_rows(&self) -> Option<u64> {
+        match self {
+            Self::Blob(blob) => blob.deleted_row_count,
+            Self::ParquetFiles(_) => None,
         }
     }
 }

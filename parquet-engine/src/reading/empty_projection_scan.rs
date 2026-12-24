@@ -84,7 +84,7 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Vec<Option<usize>> {
             Entry::Occupied(file) => file.into_mut(),
             Entry::Vacant(file) => file.insert(CountedFile {
                 stored_rows: 0,
-                deleted_rows_left: deletes.deleted_row_count(),
+                deleted_rows_left: deletes.count_deleted_rows(),
             }),
         };
         file.stored_rows += row_group.num_rows as u64;
@@ -164,7 +164,7 @@ fn count_live_rows_with_caches(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i
     // many of the rows of some of its row groups are deleted.
     let is_whole = stored_rows == first.file_row_count;
     let counted_rows = deletes
-        .deleted_row_count()
+        .count_deleted_rows()
         .filter(|deleted_rows| is_whole && *deleted_rows <= stored_rows);
     let deleted_rows = match counted_rows {
         Some(deleted_rows) => deleted_rows,
