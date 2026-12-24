@@ -6,7 +6,7 @@ use crate::expression::{Expression, evaluate};
 use crate::operator::passes_all;
 use crate::row_bags::{add_passing_position, are_passing_positions};
 use crate::value::{Row, Value};
-use crate::verified_operator::OperatorDefinition;
+use crate::verified_query::QueryDefinition;
 use vstd::prelude::*;
 
 verus! {

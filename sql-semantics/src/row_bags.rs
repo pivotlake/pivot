@@ -231,7 +231,7 @@ pub proof fn filter_keeps_all(rows: Seq<Row>, passes: spec_fn(Row) -> bool)
 }
 
 /// All the bags of `bags` in one.
-pub open spec fn add_all(bags: Map<u64, Rows>) -> Rows
+pub open spec fn add_all<K>(bags: Map<K, Rows>) -> Rows
     decreases bags.dom().len(),
 {
     if bags.dom().is_empty() {
@@ -242,7 +242,7 @@ pub open spec fn add_all(bags: Map<u64, Rows>) -> Rows
     }
 }
 
-pub proof fn take_one_out(bags: Map<u64, Rows>, key: u64)
+pub proof fn take_one_out<K>(bags: Map<K, Rows>, key: K)
     requires
         bags.contains_key(key),
     ensures
@@ -258,7 +258,45 @@ pub proof fn take_one_out(bags: Map<u64, Rows>, key: u64)
     }
 }
 
-pub proof fn put_one_in(bags: Map<u64, Rows>, key: u64, bag: Rows)
+pub open spec fn restrict_bags<K>(
+    bags: Map<K, Rows>,
+    is_included: spec_fn(K) -> bool,
+) -> Map<K, Rows> {
+    bags.restrict(bags.dom().filter(is_included))
+}
+
+pub proof fn split_in_two<K>(bags: Map<K, Rows>, is_first: spec_fn(K) -> bool)
+    ensures
+        add_all(bags) == add_all(restrict_bags(bags, is_first)).add(
+            add_all(restrict_bags(bags, |key: K| !is_first(key))),
+        ),
+    decreases bags.dom().len(),
+{
+    let is_second = |key: K| !is_first(key);
+    let first = restrict_bags(bags, is_first);
+    let second = restrict_bags(bags, is_second);
+    if bags.dom().is_empty() {
+        assert(first.dom() =~= Set::empty());
+        assert(second.dom() =~= Set::empty());
+        assert(add_all(bags) =~= add_all(first).add(add_all(second)));
+    } else {
+        let key = bags.dom().choose();
+        let others = bags.remove(key);
+        split_in_two(others, is_first);
+        if is_first(key) {
+            take_one_out(first, key);
+            assert(first.remove(key) =~= restrict_bags(others, is_first));
+            assert(second =~= restrict_bags(others, is_second));
+        } else {
+            take_one_out(second, key);
+            assert(second.remove(key) =~= restrict_bags(others, is_second));
+            assert(first =~= restrict_bags(others, is_first));
+        }
+        assert(add_all(bags) =~= add_all(first).add(add_all(second)));
+    }
+}
+
+pub proof fn put_one_in<K>(bags: Map<K, Rows>, key: K, bag: Rows)
     requires
         !bags.contains_key(key),
     ensures

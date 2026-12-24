@@ -4,7 +4,7 @@ use crate::batch::is_integer_or_null;
 use crate::expression::{CompareType, Expression};
 use crate::operator::filter;
 use crate::value::{Row, Rows, Value};
-use crate::verified_operator::OperatorDefinition;
+use crate::verified_query::QueryDefinition;
 use vstd::prelude::*;
 
 verus! {
@@ -28,21 +28,13 @@ impl IntegerEquals {
     }
 }
 
-impl OperatorDefinition for IntegerEquals {
+impl QueryDefinition for IntegerEquals {
     open spec fn accepts(&self, row: Row) -> bool {
         row.len() == self.column_count && is_integer_or_null(row, self.column as int)
     }
 
-    open spec fn expected_output(&self, input: Rows) -> Rows {
-        filter(input, self.conditions())
-    }
-
-    proof fn output_of_parts_adds_up(&self, first: Rows, second: Rows) {
-        broadcast use vstd::multiset::group_multiset_axioms;
-
-        assert(self.expected_output(first.add(second)) =~= self.expected_output(first).add(
-            self.expected_output(second),
-        ));
+    open spec fn expected_output(&self, table: Rows) -> Rows {
+        filter(table, self.conditions())
     }
 }
 

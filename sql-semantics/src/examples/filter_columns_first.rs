@@ -1,10 +1,10 @@
 //! Reads the filtered column of a row group first, and the other columns only
 //! for the rows that pass.
 //!
-//! 1. Pivot reads the filtered column of every row group. As it arrives, the
-//!    operator keeps the values that pass and where they were.
-//! 2. When all of it has arrived, the operator asks for the other columns of just
-//!    those rows, in one request.
+//! 1. The query requests the filtered column of every row group. As it arrives,
+//!    the operator keeps the values that pass and where they were.
+//! 2. When all of it has arrived, the operator requests the other columns of just
+//!    those rows.
 //! 3. When those arrive, it puts the two side by side and sends them on.
 
 use super::integer_equals::IntegerEquals;
@@ -16,12 +16,11 @@ use crate::row_bags::{
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
 };
-use crate::step::WithInfo;
+use crate::step::{Sender, WithInfo, all_rows, sent_between};
+use crate::table_reads::{PendingRead, ReadRequest, ReadRows, RowSelection, TableReads};
 use crate::value::{Row, Rows, Value};
-use crate::verified_operator::{
-    OperatorDefinition, Output, PendingRequest, Progress, ReadInfo, RowSelection, VerifiedOperator,
-    accepts_table, is_arrival,
-};
+use crate::verified_operator::{Arrivals, OperatorDefinition, VerifiedOperator};
+use crate::verified_query::{QueryDefinition, accepts_table};
 use std::collections::HashMap;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -36,14 +35,20 @@ broadcast use {
     vstd::set::group_set_lemmas,
 };
 
+/// What a request is for. It comes back with every batch of the answer.
+pub enum ReadFor {
+    FilteredColumn { row_group: usize },
+    OtherColumns { row_group: usize },
+}
+
 pub struct FilterColumnsFirst<B: Batch> {
-    definition: IntegerEquals,
-    /// What passed so far of the filtered column, by the first read of its row
-    /// group. Row groups nothing arrived of are not in it.
-    gathered: HashMap<u64, GatheredValues<B>>,
-    /// The passing values of the filtered column of a row group, by the request
-    /// for the other columns of their rows.
-    kept: HashMap<u64, B>,
+    definition: FilterRequested,
+    /// What passed so far of the filtered column, by row group. Row groups nothing
+    /// arrived of are not in it.
+    gathered: HashMap<usize, GatheredValues<B>>,
+    /// The passing values of the filtered column, by row group, while the other
+    /// columns of their rows are requested.
+    kept: HashMap<usize, B>,
 }
 
 /// The passing values of a row group whose filtered column is still arriving.
@@ -476,67 +481,76 @@ proof fn ascending_positions_fit(positions: Seq<u32>, end: int)
     }
 }
 
-spec fn look_up<V>(map: Map<u64, V>, key: u64) -> Option<V> {
+spec fn look_up<V>(map: Map<usize, V>, key: usize) -> Option<V> {
     if map.contains_key(key) { Some(map[key]) } else { None }
 }
 
 /// The table rows a request is for, with all their columns.
-spec fn requested_rows(table: Seq<Seq<Row>>, pending: PendingRequest) -> Seq<Row> {
+pub open spec fn requested_rows(table: Seq<Seq<Row>>, pending: PendingRead) -> Seq<Row> {
     pending.positions.map_values(|position: int| table[pending.row_group][position])
 }
 
-/// The output rows that depend on a read: for the filtered column those of the
+/// The output rows that depend on a request: for the filtered column those of the
 /// whole row group, as nothing is sent before all of it arrived. For the other
 /// columns, those not arrived yet.
-spec fn owed_by(
-    definition: IntegerEquals,
+pub open spec fn owed_by(
+    query: IntegerEquals,
     table: Seq<Seq<Row>>,
-    pending: PendingRequest,
-    is_for_other_columns: bool,
+    info: ReadFor,
+    pending: PendingRead,
 ) -> Rows {
     let rows = requested_rows(table, pending);
-    definition.expected_output(
-        if is_for_other_columns {
-            missing_rows(rows, pending.missing)
-        } else {
-            rows.to_multiset()
+    query.expected_output(
+        match info {
+            ReadFor::FilteredColumn { .. } => rows.to_multiset(),
+            ReadFor::OtherColumns { .. } => missing_rows(rows, pending.missing),
         },
     )
 }
 
-/// Whether the operator has what it needs for a pending read.
-spec fn is_known_request<B: Batch>(
-    definition: IntegerEquals,
+pub open spec fn owed(query: IntegerEquals, reads: TableReads<ReadFor>) -> Map<ReadFor, Rows> {
+    Map::new(
+        reads.pending.dom(),
+        |info: ReadFor| owed_by(query, reads.table, info, reads.pending[info]),
+    )
+}
+
+/// Whether a request is for the filtered column of a whole row group.
+pub open spec fn is_first_request(
+    query: IntegerEquals,
     table: Seq<Seq<Row>>,
-    pending: PendingRequest,
-    kept: Option<B>,
-    gathered: Option<GatheredValues<B>>,
+    info: ReadFor,
+    pending: PendingRead,
 ) -> bool {
-    let table_rows = table[pending.row_group];
-    let requested = requested_rows(table, pending);
+    let row_count = table[pending.row_group].len();
     &&& 0 <= pending.row_group < table.len()
-    &&& forall|i: int|
-        0 <= i < pending.positions.len() ==> 0 <= #[trigger] pending.positions[i]
-            < table_rows.len()
-    &&& forall|i: int| #[trigger]
-        pending.missing.contains(i) ==> 0 <= i < pending.positions.len()
-    &&& match kept {
-        Some(kept) => {
-            &&& gathered is None
-            &&& pending.columns == other_columns(definition)
-            &&& are_filtered_values(definition, kept.rows(), requested)
-            &&& forall|i: int|
-                0 <= i < requested.len() ==> passes(definition)(#[trigger] requested[i])
-        },
-        None => {
-            &&& pending.columns == seq![definition.column]
-            &&& pending.positions == Seq::new(table_rows.len(), |i: int| i)
-            &&& table_rows.len() <= u32::MAX
-            &&& match gathered {
-                Some(gathered) => gathered.is_right(definition, table_rows, pending.missing),
-                None => forall|i: int| 0 <= i < table_rows.len() ==> pending.missing.contains(i),
-            }
-        },
+    &&& info matches ReadFor::FilteredColumn { row_group } && row_group == pending.row_group
+    &&& pending.columns == seq![query.column]
+    &&& pending.positions == Seq::new(row_count, |position: int| position)
+    &&& pending.missing == Set::range(0, row_count as int)
+    &&& row_count <= u32::MAX
+}
+
+/// Sends the rows that pass of the row groups whose filtered column was requested
+/// for it at the start.
+pub struct FilterRequested {
+    pub query: IntegerEquals,
+}
+
+impl<B: Batch> OperatorDefinition<TableReads<ReadFor>, B> for FilterRequested {
+    open spec fn can_start(self, start: TableReads<ReadFor>) -> bool {
+        &&& accepts_table(self.query, start.table)
+        &&& forall|info: ReadFor| #[trigger]
+            start.pending.contains_key(info) ==> is_first_request(
+                self.query,
+                start.table,
+                info,
+                start.pending[info],
+            )
+    }
+
+    open spec fn is_result(self, start: TableReads<ReadFor>, sent: Seq<B>) -> bool {
+        all_rows(sent).to_multiset() == add_all(owed(self.query, start))
     }
 }
 
@@ -563,59 +577,95 @@ proof fn passing_rows_are_expected(
 /// Arriving rows are no longer missing, so less is owed.
 proof fn arrival_reduces_owed(
     definition: IntegerEquals,
-    before: Progress,
-    request: u64,
+    reads: TableReads<ReadFor>,
+    info: ReadFor,
     first_row: int,
     row_count: nat,
 )
     requires
-        before.requests.contains_key(request),
+        info is OtherColumns,
         forall|i: int|
-            0 <= i < row_count ==> #[trigger] before.requests[request].missing.contains(
-                first_row + i,
-            ),
+            0 <= i < row_count ==> #[trigger] reads.pending[info].missing.contains(first_row + i),
         forall|i: int| #[trigger]
-            before.requests[request].missing.contains(i) ==> 0 <= i
-                < before.requests[request].positions.len(),
+            reads.pending[info].missing.contains(i) ==> 0 <= i
+                < reads.pending[info].positions.len(),
         0 <= first_row,
         row_count > 0,
     ensures
         ({
-            let pending = before.requests[request];
-            let missing = before.missing_after_arrival(request, first_row, row_count);
-            let arrived = requested_rows(before.table, pending).skip(first_row).take(
+            let pending = reads.pending[info];
+            let missing = reads.missing_after(info, first_row, row_count);
+            let arrived = requested_rows(reads.table, pending).skip(first_row).take(
                 row_count as int,
             );
-            &&& owed_by(definition, before.table, pending, true) == owed_by(
+            let left = owed_by(
                 definition,
-                before.table,
-                PendingRequest { missing, ..pending },
-                true,
-            ).add(definition.expected_output(arrived.to_multiset()))
-            &&& missing.is_empty() ==> owed_by(
-                definition,
-                before.table,
-                PendingRequest { missing, ..pending },
-                true,
-            ) == Multiset::<Row>::empty()
+                reads.table,
+                info,
+                PendingRead { missing, ..pending },
+            );
+            &&& owed_by(definition, reads.table, info, pending) == left.add(
+                definition.expected_output(arrived.to_multiset()),
+            )
+            &&& missing.is_empty() ==> left == Multiset::<Row>::empty()
         }),
 {
-    let pending = before.requests[request];
-    let rows = requested_rows(before.table, pending);
+    let pending = reads.pending[info];
+    let rows = requested_rows(reads.table, pending);
     let arrived = rows.skip(first_row).take(row_count as int);
-    let missing = before.missing_after_arrival(request, first_row, row_count);
+    let missing = reads.missing_after(info, first_row, row_count);
     assert(pending.missing.contains(first_row + (row_count - 1)));
     assert forall|i: int| first_row <= i < first_row + row_count implies #[trigger]
         pending.missing.contains(i) by {
         assert(pending.missing.contains(first_row + (i - first_row)));
     }
     missing_rows_arrive(rows, pending.missing, missing, first_row, first_row + row_count);
-    definition.output_of_parts_adds_up(missing_rows(rows, missing), arrived.to_multiset());
-    assert(requested_rows(before.table, PendingRequest { missing, ..pending }) =~= rows);
+    assert(definition.expected_output(missing_rows(rows, missing).add(arrived.to_multiset()))
+        =~= definition.expected_output(missing_rows(rows, missing)).add(
+        definition.expected_output(arrived.to_multiset()),
+    ));
+    assert(requested_rows(reads.table, PendingRead { missing, ..pending }) =~= rows);
     if missing.is_empty() {
         missing_no_rows(rows, missing);
         assert(definition.expected_output(Multiset::empty()) =~= Multiset::empty());
     }
+}
+
+/// What sending nothing or one item more does to a list of sent items.
+proof fn sent_nothing_or_one<O>(sent: Seq<O>, item: O)
+    ensures
+        sent_between(sent, sent) == Seq::<O>::empty(),
+        sent_between(sent, sent.push(item)) == seq![item],
+        sent.is_prefix_of(sent),
+        sent.is_prefix_of(sent.push(item)),
+{
+    assert(sent_between(sent, sent) =~= Seq::<O>::empty());
+    assert(sent_between(sent, sent.push(item)) =~= seq![item]);
+}
+
+proof fn one_request(reads: TableReads<ReadFor>, request: WithInfo<ReadFor, ReadRequest>)
+    ensures
+        reads.can_read_all(Seq::empty()),
+        reads.after_all_requested(Seq::empty()) == reads,
+        reads.can_read_all(seq![request]) == reads.can_read(request),
+        reads.after_all_requested(seq![request]) == reads.after_read_requested(request),
+{
+    let requests = seq![request];
+    assert(requests.drop_last() =~= Seq::empty());
+    reveal_with_fuel(TableReads::can_read_all, 2);
+    reveal_with_fuel(TableReads::after_all_requested, 2);
+}
+
+proof fn sent_rows_grow<B: Batch>(sent: Seq<B>, batch: B)
+    ensures
+        all_rows(sent.push(batch)).to_multiset() == all_rows(sent).to_multiset().add(
+            batch.rows().to_multiset(),
+        ),
+{
+    let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+    assert(rows(sent.push(batch)).drop_last() =~= rows(sent));
+    assert(all_rows(sent.push(batch)) =~= all_rows(sent) + batch.rows());
+    vstd::seq_lib::lemma_multiset_commutative(all_rows(sent), batch.rows());
 }
 
 fn list_other_columns(definition: &IntegerEquals) -> (columns: Vec<usize>)
@@ -734,91 +784,139 @@ fn add_to_positions(positions: &Vec<u32>, offset: u32) -> (moved: Vec<u32>)
 }
 
 impl<B: Batch> FilterColumnsFirst<B> {
-    closed spec fn owed(&self, progress: Progress) -> Map<u64, Rows> {
-        Map::new(
-            progress.requests.dom(),
-            |request: u64|
-                owed_by(
-                    self.definition,
-                    progress.table,
-                    progress.requests[request],
-                    self.kept@.contains_key(request),
-                ),
-        )
+    /// Whether the operator has what it needs for a pending request.
+    closed spec fn knows(&self, reads: TableReads<ReadFor>, info: ReadFor) -> bool {
+        let query = self.definition.query;
+        let pending = reads.pending[info];
+        let table_rows = reads.table[pending.row_group];
+        let requested = requested_rows(reads.table, pending);
+        &&& 0 <= pending.row_group < reads.table.len()
+        &&& forall|i: int|
+            0 <= i < pending.positions.len() ==> 0 <= #[trigger] pending.positions[i]
+                < table_rows.len()
+        &&& forall|i: int| #[trigger]
+            pending.missing.contains(i) ==> 0 <= i < pending.positions.len()
+        &&& match info {
+            ReadFor::FilteredColumn { row_group } => {
+                &&& row_group == pending.row_group
+                &&& !reads.pending.contains_key(ReadFor::OtherColumns { row_group })
+                &&& pending.columns == seq![query.column]
+                &&& pending.positions == Seq::new(table_rows.len(), |i: int| i)
+                &&& table_rows.len() <= u32::MAX
+                &&& match look_up(self.gathered@, row_group) {
+                    Some(gathered) => gathered.is_right(query, table_rows, pending.missing),
+                    None => forall|i: int|
+                        0 <= i < table_rows.len() ==> pending.missing.contains(i),
+                }
+            },
+            ReadFor::OtherColumns { row_group } => {
+                &&& row_group == pending.row_group
+                &&& pending.columns == other_columns(query)
+                &&& self.kept@.contains_key(row_group)
+                &&& are_filtered_values(query, self.kept@[row_group].rows(), requested)
+                &&& forall|i: int|
+                    0 <= i < requested.len() ==> passes(query)(#[trigger] requested[i])
+            },
+        }
     }
 
-    closed spec fn knows(&self, progress: Progress, request: u64) -> bool {
-        is_known_request(
-            self.definition,
-            progress.table,
-            progress.requests[request],
-            look_up(self.kept@, request),
-            look_up(self.gathered@, request),
-        )
+    /// Whether the operator has what it needs for every pending request, and
+    /// nothing else.
+    closed spec fn knows_all(&self, reads: TableReads<ReadFor>) -> bool {
+        &&& hash_map_wf(&self.kept)
+        &&& hash_map_wf(&self.gathered)
+        &&& accepts_table(self.definition.query, reads.table)
+        &&& forall|row_group: usize| #[trigger]
+            self.kept@.contains_key(row_group) ==> reads.pending.contains_key(
+                ReadFor::OtherColumns { row_group },
+            )
+        &&& forall|row_group: usize| #[trigger]
+            self.gathered@.contains_key(row_group) ==> reads.pending.contains_key(
+                ReadFor::FilteredColumn { row_group },
+            )
+        &&& forall|info: ReadFor| #[trigger]
+            reads.pending.contains_key(info) ==> self.knows(reads, info)
     }
 
     /// The state between two calls: what was sent, together with what is still
-    /// owed, is the right output for the input so far.
-    closed spec fn is_consistent_with(&self, progress: Progress) -> bool {
-        &&& self.knows_all(progress)
-        &&& progress.sent.add(add_all(self.owed(progress))) == self.definition.expected_output(
-            progress.input,
+    /// owed, is all that was owed at the start.
+    closed spec fn is_consistent_with(
+        &self,
+        start: TableReads<ReadFor>,
+        now: TableReads<ReadFor>,
+        sent: Seq<B>,
+    ) -> bool {
+        let query = self.definition.query;
+        &&& self.knows_all(now)
+        &&& all_rows(sent).to_multiset().add(add_all(owed(query, now))) == add_all(
+            owed(query, start),
         )
     }
 
-    /// Whether the operator has what it needs for every pending read, and nothing
-    /// else.
-    closed spec fn knows_all(&self, progress: Progress) -> bool {
-        &&& hash_map_wf(&self.kept)
-        &&& hash_map_wf(&self.gathered)
-        &&& forall|request: u64| #[trigger]
-            self.kept@.contains_key(request) ==> progress.requests.contains_key(request)
-        &&& forall|request: u64| #[trigger]
-            self.gathered@.contains_key(request) ==> progress.requests.contains_key(request)
-        &&& forall|request: u64| #[trigger]
-            progress.requests.contains_key(request) ==> self.knows(progress, request)
+    /// Whether the operator is consistent after it sent something when `arrived`
+    /// was what could still reach it.
+    closed spec fn is_consistent_after(
+        &self,
+        start: TableReads<ReadFor>,
+        arrived: TableReads<ReadFor>,
+        requests: Seq<WithInfo<ReadFor, ReadRequest>>,
+        sent: Seq<B>,
+    ) -> bool {
+        &&& arrived.can_read_all(requests)
+        &&& self.is_consistent_with(start, arrived.after_all_requested(requests), sent)
     }
 
-    /// Keeps the values that pass. Once the whole column arrived, asks for the
+    /// Keeps the values that pass. Once the whole column arrived, requests the
     /// other columns of their rows.
-    fn consume_filtered_column<O: Output<B>>(
+    fn consume_filtered_column<I: Sender<WithInfo<ReadFor, ReadRequest>>, S: Sender<B>>(
         &mut self,
-        arrived: WithInfo<ReadInfo, B>,
-        output: &mut O,
-        before: Ghost<Progress>,
+        row_group: usize,
+        read: ReadRows<B>,
+        injector: &mut I,
+        sender: &mut S,
+        start: Ghost<TableReads<ReadFor>>,
+        before: Ghost<TableReads<ReadFor>>,
     )
         requires
-            old(self).is_consistent_with(before@),
-            accepts_table(old(self).definition, before@),
-            !old(self).kept@.contains_key(arrived.info.request),
-            is_arrival(before@, arrived, old(output).progress()),
+            old(self).is_consistent_with(start@, before@, old(sender).sent()),
+            before@.can_arrive(
+                WithInfo { info: ReadFor::FilteredColumn { row_group }, item: read },
+            ),
         ensures
             final(self).definition == old(self).definition,
-            final(self).is_consistent_with(final(output).progress()),
+            final(injector).identity() == old(injector).identity(),
+            final(sender).identity() == old(sender).identity(),
+            old(injector).sent().is_prefix_of(final(injector).sent()),
+            old(sender).sent().is_prefix_of(final(sender).sent()),
+            final(self).is_consistent_after(
+                start@,
+                before@.after_arrival(
+                    WithInfo { info: ReadFor::FilteredColumn { row_group }, item: read },
+                ),
+                sent_between(old(injector).sent(), final(injector).sent()),
+                final(sender).sent(),
+            ),
     {
-        let WithInfo { info: ReadInfo { request, row_group, first_row, is_last }, item: batch } = arrived;
-        let ghost pending = before@.requests[request];
-        let ghost table_rows = before@.table[pending.row_group];
-        let ghost after = output.progress();
-        let ghost missing = before@.missing_after_arrival(
-            request,
-            first_row as int,
-            batch.rows().len(),
-        );
-        let ghost owed_before = self.owed(before@);
+        let ghost info = ReadFor::FilteredColumn { row_group };
+        let ghost arrived = before@.after_arrival(WithInfo { info, item: read });
+        let ReadRows { first_row, is_last, batch } = read;
+        let ghost query = self.definition.query;
+        let ghost pending = before@.pending[info];
+        let ghost table_rows = before@.table[row_group as int];
+        let ghost missing = before@.missing_after(info, first_row as int, batch.rows().len());
+        let ghost owed_before = owed(query, before@);
         proof {
-            assert(self.knows(before@, request));
+            assert(self.knows(before@, info));
             assert(requested_rows(before@.table, pending) =~= table_rows);
-            take_one_out(owed_before, request);
+            take_one_out(owed_before, info);
             assert forall|i: int| 0 <= i < batch.rows().len() implies {
                 &&& #[trigger] pending.missing.contains(first_row + i)
                 &&& batch.rows()[i] == pick_columns(
                     table_rows[first_row + i],
-                    seq![self.definition.column],
+                    seq![query.column],
                 )
             } by {
                 let row = first_row + i;
-                assert(before@.can_arrive(request, first_row as int, batch.rows()));
                 assert(pending.missing.contains(row));
                 assert(pending.positions[row] == row);
                 assert(batch.rows()[i] == pick_columns(
@@ -826,18 +924,18 @@ impl<B: Batch> FilterColumnsFirst<B> {
                     pending.columns,
                 ));
             }
-            assert forall|row: int| 0 <= row < table_rows.len() implies self.definition.accepts(
+            assert forall|row: int| 0 <= row < table_rows.len() implies query.accepts(
                 #[trigger] table_rows[row],
             ) by {
-                assert(self.definition.accepts(before@.table[pending.row_group][row]));
+                assert(query.accepts(before@.table[pending.row_group][row]));
             }
         }
-        let mut gathered = match self.gathered.remove(&request) {
+        let mut gathered = match self.gathered.remove(&row_group) {
             Some(gathered) => gathered,
             None => GatheredValues { pieces: Vec::new(), values: Vec::new() },
         };
         gathered.add_batch(
-            &self.definition,
+            &self.definition.query,
             first_row,
             &batch,
             Ghost(table_rows),
@@ -847,177 +945,214 @@ impl<B: Batch> FilterColumnsFirst<B> {
         if is_last {
             proof {
                 assert(missing =~= Set::empty());
-                assert(self.owed(after) =~= owed_before.remove(request));
-                assert forall|other: u64| #[trigger]
-                    after.requests.contains_key(other) implies self.knows(after, other) by {
+                assert(owed(query, arrived) =~= owed_before.remove(info));
+                assert forall|other: ReadFor| #[trigger]
+                    arrived.pending.contains_key(other) implies self.knows(arrived, other) by {
                     assert(old(self).knows(before@, other));
                 }
             }
-            self.request_other_columns(row_group, gathered, output);
+            self.request_other_columns(
+                row_group,
+                gathered,
+                injector,
+                sender,
+                start,
+                Ghost(arrived),
+            );
         } else {
-            self.gathered.insert(request, gathered);
+            self.gathered.insert(row_group, gathered);
             proof {
-                assert(requested_rows(after.table, after.requests[request]) =~= table_rows);
-                assert(self.owed(after) =~= owed_before);
-                assert(self.knows(after, request));
-                assert forall|other: u64| #[trigger]
-                    after.requests.contains_key(other) implies self.knows(after, other) by {
-                    if other != request {
+                assert(requested_rows(arrived.table, arrived.pending[info]) =~= table_rows);
+                assert(owed(query, arrived) =~= owed_before);
+                assert(self.knows(arrived, info));
+                assert forall|other: ReadFor| #[trigger]
+                    arrived.pending.contains_key(other) implies self.knows(arrived, other) by {
+                    if other != info {
                         assert(old(self).knows(before@, other));
                     }
                 }
+                sent_nothing_or_one(injector.sent(), arbitrary());
+                sent_nothing_or_one(sender.sent(), arbitrary());
+                one_request(arrived, arbitrary());
             }
         }
     }
 
-    /// Asks for the other columns of the rows that pass, once all passing values
-    /// of a row group are gathered. Sends the values if there is no other column.
-    fn request_other_columns<O: Output<B>>(
+    /// Requests the other columns of the rows that pass, once all passing values of
+    /// a row group are gathered. Sends the values if there is no other column.
+    fn request_other_columns<I: Sender<WithInfo<ReadFor, ReadRequest>>, S: Sender<B>>(
         &mut self,
         row_group: usize,
         gathered: GatheredValues<B>,
-        output: &mut O,
+        injector: &mut I,
+        sender: &mut S,
+        start: Ghost<TableReads<ReadFor>>,
+        now: Ghost<TableReads<ReadFor>>,
     )
         requires
-            old(self).knows_all(old(output).progress()),
-            accepts_table(old(self).definition, old(output).progress()),
-            row_group < old(output).progress().table.len(),
+            old(self).knows_all(now@),
+            row_group < now@.table.len(),
+            !now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
+            !now@.pending.contains_key(ReadFor::OtherColumns { row_group }),
             ({
-                let progress = old(output).progress();
-                let definition = old(self).definition;
-                let rows = progress.table[row_group as int];
+                let query = old(self).definition.query;
+                let rows = now@.table[row_group as int];
                 &&& rows.len() <= u32::MAX
-                &&& gathered.is_right(definition, rows, Set::empty())
-                &&& progress.sent.add(
-                    definition.expected_output(rows.to_multiset()).add(
-                        add_all(old(self).owed(progress)),
-                    ),
-                ) == definition.expected_output(progress.input)
+                &&& gathered.is_right(query, rows, Set::empty())
+                &&& all_rows(old(sender).sent()).to_multiset().add(
+                    query.expected_output(rows.to_multiset()).add(add_all(owed(query, now@))),
+                ) == add_all(owed(query, start@))
             }),
         ensures
             final(self).definition == old(self).definition,
-            final(self).is_consistent_with(final(output).progress()),
+            final(injector).identity() == old(injector).identity(),
+            final(sender).identity() == old(sender).identity(),
+            old(injector).sent().is_prefix_of(final(injector).sent()),
+            old(sender).sent().is_prefix_of(final(sender).sent()),
+            final(self).is_consistent_after(
+                start@,
+                now@,
+                sent_between(old(injector).sent(), final(injector).sent()),
+                final(sender).sent(),
+            ),
     {
-        let ghost definition = self.definition;
-        let ghost before = output.progress();
-        let ghost table_rows = before.table[row_group as int];
-        let ghost owed_before = self.owed(before);
+        let ghost query = self.definition.query;
+        let ghost now = now@;
+        let ghost table_rows = now.table[row_group as int];
+        let ghost owed_now = owed(query, now);
+        proof {
+            sent_nothing_or_one(injector.sent(), arbitrary());
+            sent_nothing_or_one(sender.sent(), arbitrary());
+            one_request(now, arbitrary());
+        }
         if gathered.pieces.len() == 0 {
             proof {
                 let nothing = Seq::<u32>::empty();
                 assert forall|position: u32|
-                    position < table_rows.len() && #[trigger] passes(definition)(
+                    position < table_rows.len() && #[trigger] passes(query)(
                         table_rows[position as int],
                     ) implies nothing.contains(position) by {
                     assert(is_in_pieces(gathered.pieces@, position));
                 }
-                passing_rows_are_expected(definition, table_rows, nothing);
+                passing_rows_are_expected(query, table_rows, nothing);
                 assert(rows_at(table_rows, nothing).to_multiset() =~= Multiset::empty());
-                assert(definition.expected_output(table_rows.to_multiset()).add(
-                    add_all(owed_before),
-                ) =~= add_all(owed_before));
+                assert(query.expected_output(table_rows.to_multiset()).add(add_all(owed_now))
+                    =~= add_all(owed_now));
             }
             return ;
         }
-        let (positions, kept) = gathered.merge(Ghost(definition), Ghost(table_rows));
+        let (positions, kept) = gathered.merge(Ghost(query), Ghost(table_rows));
         let ghost passing = rows_at(table_rows, positions@);
         proof {
-            passing_rows_are_expected(definition, table_rows, positions@);
+            passing_rows_are_expected(query, table_rows, positions@);
             assert forall|i: int| 0 <= i < passing.len() implies {
-                &&& definition.accepts(#[trigger] passing[i])
-                &&& passes(definition)(passing[i])
+                &&& query.accepts(#[trigger] passing[i])
+                &&& passes(query)(passing[i])
             } by {
-                assert(definition.accepts(before.table[row_group as int][positions[i] as int]));
+                assert(query.accepts(now.table[row_group as int][positions[i] as int]));
             }
-            assert(definition.accepts(passing[0]));
+            assert(query.accepts(passing[0]));
         }
-        if self.definition.column_count == 1 {
+        if self.definition.query.column_count == 1 {
             proof {
                 assert forall|i: int| 0 <= i < passing.len() implies #[trigger] kept.rows()[i]
                     == passing[i] by {
-                    assert(definition.accepts(passing[i]));
+                    assert(query.accepts(passing[i]));
                     assert(kept.rows()[i] =~= passing[i]);
                 }
                 assert(kept.rows() =~= passing);
-            }
-            output.send(kept);
-            proof {
-                let now = output.progress();
-                assert(self.owed(now) =~= owed_before);
-                assert(now.sent.add(add_all(owed_before)) =~= before.sent.add(
-                    passing.to_multiset().add(add_all(owed_before)),
+                sent_rows_grow(sender.sent(), kept);
+                sent_nothing_or_one(sender.sent(), kept);
+                let sent = all_rows(sender.sent()).to_multiset();
+                assert(sent.add(passing.to_multiset()).add(add_all(owed_now)) =~= sent.add(
+                    passing.to_multiset().add(add_all(owed_now)),
                 ));
-                assert forall|other: u64| #[trigger]
-                    now.requests.contains_key(other) implies self.knows(now, other) by {
-                    assert(self.knows(before, other));
-                }
             }
+            sender.send(kept);
             return ;
         }
-        let columns = list_other_columns(&self.definition);
+        let columns = list_other_columns(&self.definition.query);
         proof {
             assert forall|row: int| 0 <= row < table_rows.len() implies has_columns(
                 #[trigger] table_rows[row],
                 columns@,
             ) by {
-                assert(definition.accepts(before.table[row_group as int][row]));
+                assert(query.accepts(now.table[row_group as int][row]));
             }
         }
-        let selection = RowSelection::Positions(positions);
-        let request = output.request(row_group, columns, selection);
-        self.kept.insert(request, kept);
+        let request = WithInfo {
+            info: ReadFor::OtherColumns { row_group },
+            item: ReadRequest { row_group, columns, selection: RowSelection::Positions(positions) },
+        };
+        let ghost info = request.info;
+        let ghost requested = now.after_read_requested(request);
+        proof {
+            sent_nothing_or_one(injector.sent(), request);
+            one_request(now, request);
+            assert(now.can_read(request));
+        }
+        injector.send(request);
+        self.kept.insert(row_group, kept);
         proof {
             broadcast use vstd::set_lib::range_set_properties;
 
-            let now = output.progress();
-            let requested = requested_rows(now.table, now.requests[request]);
-            assert(requested =~= passing);
-            missing_all_rows(requested, now.requests[request].missing);
-            assert(self.owed(now) =~= owed_before.insert(request, passing.to_multiset()));
-            put_one_in(owed_before, request, passing.to_multiset());
-            assert(self.knows(now, request));
-            assert forall|other: u64| #[trigger]
-                now.requests.contains_key(other) implies self.knows(now, other) by {
-                if other != request {
-                    assert(old(self).knows(before, other));
+            let rows = requested_rows(requested.table, requested.pending[info]);
+            assert(rows =~= passing);
+            missing_all_rows(rows, requested.pending[info].missing);
+            assert(owed(query, requested) =~= owed_now.insert(info, passing.to_multiset()));
+            put_one_in(owed_now, info, passing.to_multiset());
+            assert(self.knows(requested, info));
+            assert forall|other: ReadFor| #[trigger]
+                requested.pending.contains_key(other) implies self.knows(requested, other) by {
+                if other != info {
+                    assert(old(self).knows(now, other));
                 }
             }
         }
     }
 
     /// Puts the kept values next to the columns that arrived and sends the rows.
-    fn consume_other_columns<O: Output<B>>(
+    fn consume_other_columns<S: Sender<B>>(
         &mut self,
-        arrived: WithInfo<ReadInfo, B>,
-        output: &mut O,
-        before: Ghost<Progress>,
+        row_group: usize,
+        read: ReadRows<B>,
+        sender: &mut S,
+        start: Ghost<TableReads<ReadFor>>,
+        before: Ghost<TableReads<ReadFor>>,
     )
         requires
-            old(self).is_consistent_with(before@),
-            accepts_table(old(self).definition, before@),
-            old(self).kept@.contains_key(arrived.info.request),
-            is_arrival(before@, arrived, old(output).progress()),
+            old(self).is_consistent_with(start@, before@, old(sender).sent()),
+            before@.can_arrive(WithInfo { info: ReadFor::OtherColumns { row_group }, item: read }),
         ensures
             final(self).definition == old(self).definition,
-            final(self).is_consistent_with(final(output).progress()),
+            final(sender).identity() == old(sender).identity(),
+            old(sender).sent().is_prefix_of(final(sender).sent()),
+            final(self).is_consistent_with(
+                start@,
+                before@.after_arrival(
+                    WithInfo { info: ReadFor::OtherColumns { row_group }, item: read },
+                ),
+                final(sender).sent(),
+            ),
     {
-        let WithInfo { info: ReadInfo { request, first_row, is_last, .. }, item: batch } = arrived;
-        let ghost definition = self.definition;
-        let ghost pending = before@.requests[request];
+        let ghost info = ReadFor::OtherColumns { row_group };
+        let ghost arrived = before@.after_arrival(WithInfo { info, item: read });
+        let ReadRows { first_row, is_last, batch } = read;
+        let ghost definition = self.definition.query;
+        let ghost pending = before@.pending[info];
         let ghost requested = requested_rows(before@.table, pending);
         let ghost rows = requested.skip(first_row as int).take(batch.rows().len() as int);
-        let ghost after = output.progress();
-        let ghost owed_before = self.owed(before@);
-        let kept = self.kept.get(&request).unwrap();
+        let ghost owed_before = owed(definition, before@);
+        assert(self.knows(before@, info));
+        let kept = self.kept.get(&row_group).unwrap();
         let _ = kept.count_rows();
         let row_count = batch.count_rows();
         proof {
-            assert(self.knows(before@, request));
             assert(pending.missing.contains(first_row + (batch.rows().len() - 1)));
             arrival_reduces_owed(
                 definition,
                 before@,
-                request,
+                info,
                 first_row as int,
                 batch.rows().len(),
             );
@@ -1036,7 +1171,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         }
         let kept_part = kept.select_rows(&list_positions(first_row, row_count));
         let joined = kept_part.join_columns(&batch);
-        let table_order = list_joined_positions(&self.definition);
+        let table_order = list_joined_positions(&self.definition.query);
         proof {
             assert forall|i: int| 0 <= i < joined.rows().len() implies {
                 &&& #[trigger] joined.rows()[i] == pick_columns(rows[i], seq![definition.column])
@@ -1062,118 +1197,125 @@ impl<B: Batch> FilterColumnsFirst<B> {
             }
             filter_keeps_all(rows, passes(definition));
         }
-        output.send(result);
+        proof {
+            sent_rows_grow(sender.sent(), result);
+            sent_nothing_or_one(sender.sent(), result);
+        }
+        sender.send(result);
         if is_last {
-            self.kept.remove(&request);
+            self.kept.remove(&row_group);
         }
         proof {
-            let now = output.progress();
-            let owed_now = self.owed(now);
-            take_one_out(owed_before, request);
-            assert(owed_now.remove(request) =~= owed_before.remove(request));
+            let owed_now = owed(definition, arrived);
+            take_one_out(owed_before, info);
+            assert(owed_now.remove(info) =~= owed_before.remove(info));
             if is_last {
-                assert(owed_now =~= owed_now.remove(request));
+                assert(owed_now =~= owed_now.remove(info));
             } else {
-                take_one_out(owed_now, request);
+                take_one_out(owed_now, info);
             }
-            assert(now.sent.add(add_all(owed_now)) =~= before@.sent.add(add_all(owed_before)));
-            assert forall|other: u64| #[trigger]
-                now.requests.contains_key(other) implies self.knows(now, other) by {
+            assert(all_rows(sender.sent()).to_multiset().add(add_all(owed_now)) =~= all_rows(
+                old(sender).sent(),
+            ).to_multiset().add(add_all(owed_before)));
+            assert forall|other: ReadFor| #[trigger]
+                arrived.pending.contains_key(other) implies self.knows(arrived, other) by {
                 assert(old(self).knows(before@, other));
-                if other == request {
-                    assert(requested_rows(now.table, now.requests[request]) =~= requested);
+                if other == info {
+                    assert(requested_rows(arrived.table, arrived.pending[info]) =~= requested);
                 }
             }
         }
     }
 }
 
-impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for FilterColumnsFirst<B> {
-    closed spec fn definition(&self) -> IntegerEquals {
+impl<B: Batch> VerifiedOperator<
+    WithInfo<ReadFor, ReadRequest>,
+    WithInfo<ReadFor, ReadRows<B>>,
+    B,
+    TableReads<ReadFor>,
+    FilterRequested,
+> for FilterColumnsFirst<B> {
+    closed spec fn definition(&self) -> FilterRequested {
         self.definition
     }
 
-    closed spec fn invariant(&self, progress: Progress) -> bool {
-        self.is_consistent_with(progress)
+    closed spec fn invariant(
+        &self,
+        start: TableReads<ReadFor>,
+        now: TableReads<ReadFor>,
+        sent: Seq<B>,
+    ) -> bool {
+        self.is_consistent_with(start, now, sent)
     }
 
-    open spec fn columns_read_first(definition: IntegerEquals) -> Seq<usize> {
-        seq![definition.column]
-    }
-
-    fn list_columns_read_first(definition: &IntegerEquals) -> Vec<usize> {
-        let mut columns: Vec<usize> = Vec::new();
-        columns.push(definition.column);
-        assert(columns@ =~= seq![definition.column]);
-        columns
-    }
-
-    fn create(definition: IntegerEquals) -> Self {
+    fn create(definition: FilterRequested) -> Self {
         let operator = FilterColumnsFirst {
             definition,
             gathered: HashMap::new(),
             kept: HashMap::new(),
         };
         proof {
-            assert forall|table: Seq<Seq<Row>>|
-                operator.is_consistent_with(#[trigger] Progress::start(table)) by {
-                let start = Progress::start(table);
-                assert(start.sent.add(add_all(operator.owed(start)))
-                    =~= definition.expected_output(start.input));
+            broadcast use vstd::set_lib::range_set_properties;
+
+            assert forall|start: TableReads<ReadFor>| #[trigger]
+                OperatorDefinition::<TableReads<ReadFor>, B>::can_start(
+                    definition,
+                    start,
+                ) implies operator.is_consistent_with(start, start, Seq::empty()) by {
+                assert forall|info: ReadFor| #[trigger]
+                    start.pending.contains_key(info) implies operator.knows(start, info) by {
+                    assert(is_first_request(
+                        definition.query,
+                        start.table,
+                        info,
+                        start.pending[info],
+                    ));
+                }
+                assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
+                assert(all_rows(Seq::<B>::empty()).to_multiset().add(
+                    add_all(owed(definition.query, start)),
+                ) =~= add_all(owed(definition.query, start)));
             }
         }
         operator
     }
 
-    /// The row group is part of the input from here on, and all of its output is
-    /// owed.
-    proof fn first_read_starts(
-        &self,
-        before: Progress,
-        request: u64,
-        row_group: int,
-        columns: Seq<usize>,
-    ) {
-        broadcast use vstd::set_lib::range_set_properties;
-
-        let definition = self.definition;
-        let rows = before.table[row_group];
-        let after = before.after_first_read_started(request, row_group, columns);
-        let bag = definition.expected_output(rows.to_multiset());
-        assert(requested_rows(after.table, after.requests[request]) =~= rows);
-        assert(self.owed(after) =~= self.owed(before).insert(request, bag));
-        put_one_in(self.owed(before), request, bag);
-        definition.output_of_parts_adds_up(before.input, rows.to_multiset());
-        assert(after.sent.add(add_all(self.owed(after))) =~= definition.expected_output(
-            after.input,
-        ));
-        assert(self.knows(after, request));
-        assert forall|other: u64| #[trigger]
-            after.requests.contains_key(other) implies self.knows(after, other) by {
-            if other != request {
-                assert(self.knows(before, other));
-            }
-        }
-    }
-
-    fn consume(
+    fn consume<I: Sender<WithInfo<ReadFor, ReadRequest>>, S: Sender<B>>(
         &mut self,
-        arrived: WithInfo<ReadInfo, B>,
-        output: &mut O,
-        before: Ghost<Progress>,
+        item: WithInfo<ReadFor, ReadRows<B>>,
+        injector: &mut I,
+        sender: &mut S,
+        start: Ghost<TableReads<ReadFor>>,
+        before: Ghost<TableReads<ReadFor>>,
     ) {
-        if self.kept.contains_key(&arrived.info.request) {
-            self.consume_other_columns(arrived, output, before);
-        } else {
-            self.consume_filtered_column(arrived, output, before);
+        let WithInfo { info, item: read } = item;
+        match info {
+            ReadFor::FilteredColumn { row_group } => {
+                self.consume_filtered_column(row_group, read, injector, sender, start, before);
+            },
+            ReadFor::OtherColumns { row_group } => {
+                self.consume_other_columns(row_group, read, sender, start, before);
+                proof {
+                    sent_nothing_or_one(injector.sent(), arbitrary());
+                    one_request(before@.after_arrival(item), arbitrary());
+                }
+            },
         }
     }
 
-    fn finish(&mut self, output: &mut O) {
+    fn finish<S: Sender<B>>(
+        &mut self,
+        sender: &mut S,
+        start: Ghost<TableReads<ReadFor>>,
+        before: Ghost<TableReads<ReadFor>>,
+    ) {
         proof {
-            let progress = output.progress();
-            assert(self.owed(progress).dom() =~= progress.requests.dom());
-            assert(progress.sent =~= self.definition.expected_output(progress.input));
+            let owed_now = owed(self.definition.query, before@);
+            assert(owed_now.dom() =~= before@.pending.dom());
+            assert(all_rows(sender.sent()).to_multiset().add(add_all(owed_now)) =~= all_rows(
+                sender.sent(),
+            ).to_multiset());
+            sent_nothing_or_one(sender.sent(), arbitrary());
         }
     }
 }
