@@ -316,6 +316,13 @@ impl FileAwaitingDeletes {
         let row_group = row_group.expect("a file is claimed with a row group left to read");
         &row_group.get_metadata().open_file
     }
+
+    /// How many rows the data file stores, deleted ones included.
+    pub fn get_file_row_count(&self) -> u64 {
+        let row_group = self.row_groups.first();
+        let row_group = row_group.expect("a file is claimed with a row group left to read");
+        row_group.get_metadata().file_row_count
+    }
 }
 
 /// The rest of a file claimed from the row groups expected to be in memory,
