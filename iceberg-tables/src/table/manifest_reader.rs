@@ -441,11 +441,11 @@ impl<'t> ManifestReader<'t> {
                     ManifestContentType::Data => {
                         refuse_entries_not_parquet_data(&table_name, &parsed)?;
                         let grouped = GroupedManifest::group(&table_name, parsed)?;
-                        self.keep_parts(manifest, &grouped, wants)?;
+                        self.cache_data_manifest_parts(manifest, &grouped, wants)?;
                     }
                     ManifestContentType::Deletes => {
                         let grouped = GroupedManifest::group(&table_name, parsed)?;
-                        self.keep_delete_parts(manifest, &grouped, wants)?;
+                        self.cache_delete_manifest_parts(manifest, &grouped, wants)?;
                     }
                 }
             }
@@ -453,10 +453,10 @@ impl<'t> ManifestReader<'t> {
         Ok(())
     }
 
-    /// Keep what the plan reads of `grouped`, the parsed manifest `listed`
-    /// names, and store every part of it in the cache: see
+    /// Store in the cache every part of `grouped`, the parsed data manifest
+    /// `listed` names, and keep what the plan reads of it: see
     /// [`read_and_cache_manifests`](Self::read_and_cache_manifests).
-    fn keep_parts(
+    fn cache_data_manifest_parts(
         &mut self,
         listed: &ListedManifest,
         grouped: &GroupedManifest,
@@ -593,13 +593,13 @@ impl<'t> ManifestReader<'t> {
         Ok(())
     }
 
-    /// Keep what the plan reads of `grouped`, the parsed delete manifest
-    /// `listed` names, and store every part of it in the cache: the
-    /// partitions it holds and the delete files of those `wants` accepts as
-    /// used now, and the delete files of the others as the first the cache
-    /// lets go of, while it has room for them. The delete files of every
-    /// partition are built before any part is stored.
-    fn keep_delete_parts(
+    /// Store in the cache every part of `grouped`, the parsed delete
+    /// manifest `listed` names, and keep what the plan reads of it: the
+    /// partitions it holds and the delete files of those `wants` accepts
+    /// are stored as used now, and the delete files of the others as the
+    /// first the cache lets go of, while it has room for them. The delete
+    /// files of every partition are built before any part is stored.
+    fn cache_delete_manifest_parts(
         &mut self,
         listed: &ListedManifest,
         grouped: &GroupedManifest,
