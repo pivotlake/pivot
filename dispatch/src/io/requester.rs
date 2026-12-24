@@ -2524,7 +2524,17 @@ mod tests {
 
     /// Read one range request and write back its `206` response body.
     fn serve_one_range<S: Read + Write>(tls: &mut S) {
-        let head = read_head(tls);
+        try_serve_one_range(tls).unwrap();
+    }
+
+    /// Read one range request and write back its `206` response body. Fails
+    /// when the client closes the connection before it has sent the whole
+    /// request or taken the whole response.
+    fn try_serve_one_range<S: Read + Write>(tls: &mut S) -> std::io::Result<()> {
+        let head = try_read_head(tls)?;
+        if !head.ends_with(b"\r\n\r\n") {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         let (start, end) = parse_range(&head);
         let len = end - start + 1;
         let body: Vec<u8> = (0..len).map(|i| pattern(start + i)).collect();
@@ -2534,9 +2544,9 @@ mod tests {
              Content-Range: bytes {start}-{end}/1000000\r\n\
              Connection: keep-alive\r\n\r\n"
         );
-        tls.write_all(resp.as_bytes()).unwrap();
-        tls.write_all(&body).unwrap();
-        tls.flush().unwrap();
+        tls.write_all(resp.as_bytes())?;
+        tls.write_all(&body)?;
+        tls.flush()
     }
 
     /// Spawn a loopback HTTPS server that serves `num_requests` range GETs on a
@@ -2582,8 +2592,8 @@ mod tests {
     }
 
     /// Spawn a server whose first connection is accepted and then never
-    /// answered, as when the peer's reply is lost on the way, and whose second
-    /// connection serves one range GET.
+    /// answered, as when the peer's reply is lost on the way, and whose later
+    /// connections each serve one range GET.
     #[cfg(target_os = "linux")]
     fn spawn_silent_then_serving_server() -> u16 {
         let server_config = server_tls_config();
@@ -2592,10 +2602,18 @@ mod tests {
 
         thread::spawn(move || {
             let (_silent, _) = listener.accept().unwrap();
-            let (tcp, _) = listener.accept().unwrap();
-            let conn = rustls::ServerConnection::new(server_config).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            serve_one_range(&mut tls);
+            // On a busy host a connection can be slower than the client's
+            // deadline, and the client then reads over a new one. Each is
+            // served on its own thread, so a slow one never holds up the next.
+            for tcp in listener.incoming() {
+                let server_config = server_config.clone();
+                thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(server_config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp.unwrap());
+                    // The client may have given up on this connection.
+                    let _ = try_serve_one_range(&mut tls);
+                });
+            }
         });
 
         port
@@ -2663,10 +2681,17 @@ mod tests {
 
     /// Read a request head (up to and including the blank-line terminator).
     fn read_head<R: Read>(r: &mut R) -> Vec<u8> {
+        try_read_head(r).unwrap()
+    }
+
+    /// Read a request head (up to and including the blank-line terminator),
+    /// or as much of it as arrived before the peer closed the connection.
+    /// Fails when the connection breaks instead.
+    fn try_read_head<R: Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            let n = r.read(&mut byte).unwrap();
+            let n = r.read(&mut byte)?;
             if n == 0 {
                 break;
             }
@@ -2675,7 +2700,7 @@ mod tests {
                 break;
             }
         }
-        buf
+        Ok(buf)
     }
 
     /// Parse the inclusive `[start, end]` from a `Range: bytes=START-END` header.
@@ -2912,9 +2937,12 @@ mod tests {
         }
 
         // Keep the first attempt open until the client abandons it. A fixed
-        // sleep can accidentally fit inside a deadline learned on a busy host.
+        // sleep can accidentally fit inside a deadline learned on a busy host,
+        // so the wait only ends once it is longer than any deadline the
+        // client can learn.
         fn stall_until_retry(socket: &mut TcpStream) -> std::io::Result<()> {
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            const LONGER_THAN_ANY_GET_DEADLINE: Duration = Duration::from_secs(60);
+            socket.set_read_timeout(Some(LONGER_THAN_ANY_GET_DEADLINE))?;
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
             Ok(())
         }
