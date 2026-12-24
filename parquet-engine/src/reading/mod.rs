@@ -8,6 +8,8 @@
 //!   into decode ranges.
 //! - [`decoding`] — decodes ranges into Arrow arrays.
 //! - [`materializer`] — late materialization: re-reads surviving rows by row id.
+//! - [`scan_stages`] — reads the columns of the pushed-down filters first, then
+//!   the rest for the rows that pass.
 //! - [`scan`] — the builders that chain the stages into one spec.
 //! - [`scan_live_stats`] — what the scan reports to a query's live stats.
 //!
@@ -38,8 +40,12 @@ pub mod scan_live_stats;
 
 mod empty_projection_scan;
 
+mod scan_stages;
+pub(crate) use scan_stages::FilterRead;
+
 mod scan;
 pub(crate) use scan::compaction_scan;
 pub use scan::{
     materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    table_input_with_pushed_filters,
 };

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{ArrayRef, Scalar};
 use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
 use planner::catalog::{
-    BoundTable, Column, DynamicScanPredicate, Result as CatalogResult, TableReference,
-    TableRevision,
+    BoundTable, Column, DynamicScanPredicate, Error as CatalogError, Result as CatalogResult,
+    TableReference, TableRevision,
 };
 use planner::expression::Expression;
 
@@ -21,8 +21,7 @@ use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
 use crate::{
-    ParquetTable, PushedPredicate, equality_predicates, materialize, scan_order_from,
-    table_input_with_filter_and_eq_predicates,
+    ParquetTable, PushedPredicate, materialize, scan_order_from, table_input_with_pushed_filters,
 };
 
 /// What a scan over some filters reads of a table version.
@@ -226,10 +225,6 @@ impl BoundTable for ParquetTableBinding {
         // statistics.
         let parquet = self.load_pruned_parquet()?;
 
-        // A variant path predicate reaches its shredded typed leaf only in the
-        // files that shred it, so each row group resolves the path itself.
-        let eq_predicates = equality_predicates(&self.list_pushed_predicates());
-
         // Only a query with live stats is told how many files and row
         // groups the scan chose from and which row groups the statistics
         // ruled out, so only it pays for selecting the scan again as it was
@@ -251,15 +246,16 @@ impl BoundTable for ParquetTableBinding {
         // Order the scan by the Top-N's key so its boundary tightens after the
         // first row group and the rest get pruned, instead of racing file order.
         let scan_order = scan_order_from(&dynamic_filters);
-        Ok(table_input_with_filter_and_eq_predicates(
+        table_input_with_pushed_filters(
             dispatcher,
             &parquet,
             projection,
             emit_row_group_metadata,
             parquet.build_row_group_filter(dynamic_filters),
             scan_order,
-            Arc::new(eq_predicates),
-        ))
+            &self.filters,
+        )
+        .map_err(|error| CatalogError::Other(Box::new(error)))
     }
 
     fn compile_insert(

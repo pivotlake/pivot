@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use crate::RowGroupFilter;
 use crate::reading::empty_projection_scan::empty_projection_scan;
+use crate::reading::scan_stages::ScanStages;
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
@@ -20,11 +20,14 @@ use dispatch::{
     shared_work_queue_waking_io_waiters, stealable, stealable_fifo, to_single_worker_mpsc,
 };
 
+use planner::compile::Error as CompileError;
+use planner::expression::Expression;
+
 use crate::{
     CompressedPage, DecodeRange, DecoderFactory, DecompressedPage, DecompressorFactory,
-    IndexerFactory, MaterializerFactory, ParquetTable, RangeCutterFactory, RowGroupBuffer,
-    RowGroupFetcherFactory, RowGroupInjectorFactory, ScanEqualityPredicate, ScanOrder,
-    WorkerAllocator,
+    IndexerFactory, MaterializerFactory, ParquetTable, PushedPredicate, RangeCutterFactory,
+    RowGroupBuffer, RowGroupFetcherFactory, RowGroupFilter, RowGroupInjectorFactory,
+    ScanEqualityPredicate, ScanOrder, WorkerAllocator, equality_predicates,
 };
 
 /// Builds a scan from requests that specify the columns and rows to read
@@ -239,7 +242,6 @@ pub fn table_input_with_filter_and_eq_predicates(
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
 ) -> RecordBatchOperatorSpec {
-    let n = dispatcher.worker_count();
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
     // that emits each row group's rows straight from `num_rows` (no IO, no
@@ -249,6 +251,83 @@ pub fn table_input_with_filter_and_eq_predicates(
     if projection.indices().is_empty() {
         return empty_projection_scan(dispatcher, table, filter, add_row_group_metadata);
     }
+    let (input, outstanding_row_groups) =
+        fetch_row_groups(dispatcher, table, projection, filter, scan_order, None);
+    read_parquet(
+        input,
+        true,  // populate_page_cache
+        false, // prefer_request_order
+        add_row_group_metadata,
+        eq_predicates,
+        outstanding_row_groups,
+    )
+}
+
+/// Like [`table_input`] but skipping what it can of the rows that fail
+/// `pushed_filters`, whose references are to the table's columns. The query
+/// still has to filter what the scan emits. `dynamic_filter` is consulted as
+/// each row group is claimed.
+pub fn table_input_with_pushed_filters(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+    dynamic_filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    pushed_filters: &[Expression],
+) -> Result<RecordBatchOperatorSpec, CompileError> {
+    if projection.indices().is_empty() {
+        return Ok(empty_projection_scan(
+            dispatcher,
+            table,
+            dynamic_filter,
+            add_row_group_metadata,
+        ));
+    }
+    let predicates: Vec<PushedPredicate> = pushed_filters
+        .iter()
+        .flat_map(PushedPredicate::from_filter)
+        .collect();
+    // The scan of a Top-N or of a late materialization feeds an operator that
+    // cuts its reads down itself.
+    let scan_stages = if add_row_group_metadata || scan_order.is_some() {
+        None
+    } else {
+        ScanStages::create(table, pushed_filters, &projection)?
+    };
+    let (input, outstanding_row_groups) = fetch_row_groups(
+        dispatcher,
+        table,
+        projection,
+        dynamic_filter,
+        scan_order,
+        scan_stages,
+    );
+    Ok(read_parquet(
+        input,
+        true,  // populate_page_cache
+        false, // prefer_request_order
+        add_row_group_metadata,
+        Arc::new(equality_predicates(&predicates)),
+        outstanding_row_groups,
+    ))
+}
+
+/// The source of a table scan: claims the row groups of `table` and fetches
+/// their projected columns, in the stages of `scan_stages` if any. Also returns
+/// the count of claimed row groups a Top-N scan is throttled by.
+fn fetch_row_groups(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    filter: Option<RowGroupFilter>,
+    scan_order: Option<ScanOrder>,
+    scan_stages: Option<Arc<ScanStages>>,
+) -> (
+    OperatorSpec<RowGroupBuffer, impl OperatorFactory<RowGroupBuffer> + 'static>,
+    Option<Arc<AtomicUsize>>,
+) {
+    let n = dispatcher.worker_count();
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
     let reads_ahead_of_cpu_work = scan_order.is_none();
@@ -271,20 +350,16 @@ pub fn table_input_with_filter_and_eq_predicates(
                     reads_ahead_of_cpu_work,
                     io_row_groups_injector.clone(),
                     uncached_row_groups_channel,
-                ),
+                )
+                .with_scan_stages(scan_stages.clone()),
                 in_memory_injector.clone(),
                 siblings.clone(),
                 dispatcher.plan_node_id(),
             )
         })
         .collect();
-    let input = OperatorSpec::new(dispatcher.clone(), factories);
-    read_parquet(
-        input,
-        true,  // populate_page_cache
-        false, // prefer_request_order
-        add_row_group_metadata,
-        eq_predicates,
+    (
+        OperatorSpec::new(dispatcher.clone(), factories),
         outstanding_row_groups,
     )
 }

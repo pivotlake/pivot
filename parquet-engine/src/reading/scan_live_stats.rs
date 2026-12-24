@@ -29,8 +29,8 @@ pub const FILES_SELECTED: &str = "files_selected";
 /// abandoned before it reached the row group. A planning stat.
 pub const ROW_GROUPS_IN_SELECTED_FILES: &str = "row_groups_in_selected_files";
 
-/// The fetcher asked for the row group's projected columns, because the
-/// decompressed cache did not hold them all. The value also holds `bytes`,
+/// The fetcher asked for the row group's projected columns, or only for those
+/// of its first filter, because the decompressed cache did not hold them all. The value also holds `bytes`,
 /// how many it asked for. The compressed cache may serve some of those from
 /// memory; the operator's IO counters say what storage was really read.
 pub const ROW_GROUP_READ: &str = "row_group_read";
@@ -38,6 +38,12 @@ pub const ROW_GROUP_READ: &str = "row_group_read";
 /// Every projected column of the row group was already in memory, so the
 /// fetcher read nothing for it.
 pub const ROW_GROUP_FROM_MEMORY: &str = "row_group_from_memory";
+
+/// Some rows of the row group passed a pushed-down filter whose columns were
+/// read first, so the fetcher asked for more of its columns, for those rows.
+/// Reported once per such read, after the row group's one [`ROW_GROUP_READ`] or
+/// [`ROW_GROUP_FROM_MEMORY`]. The value also holds `bytes`, as theirs does.
+pub const ROW_GROUP_READ_AFTER_FILTER: &str = "row_group_read_after_filter";
 
 /// The statistics in the file's footer proved no row of the row group can
 /// match a pushed-down predicate, so the scan was planned without it. A

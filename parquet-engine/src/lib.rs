@@ -55,6 +55,7 @@ pub use reading::{
     IndexerFactory, MaterializerFactory, RangeCutterFactory, RowGroupFetcherFactory,
     RowGroupInjectorFactory, ScanEqualityPredicate, WorkerAllocator, materialize, table_input,
     table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    table_input_with_pushed_filters,
 };
 
 pub mod writing;

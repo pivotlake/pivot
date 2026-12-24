@@ -122,10 +122,14 @@ impl DecodeRange {
     /// Records the range as decoded, and the row group with it when this was
     /// its last range.
     pub fn decoded(self) {
-        if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Some(outstanding) = &self.0.outstanding_row_groups
-        {
+        if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        if let Some(outstanding) = &self.0.outstanding_row_groups {
             outstanding.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(filter_read) = self.0.metadata.filter_read() {
+            filter_read.finish();
         }
     }
 }

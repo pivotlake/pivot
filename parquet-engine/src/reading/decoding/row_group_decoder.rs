@@ -146,6 +146,8 @@ impl DecodePlan {
 /// them, a bit per row of the batch set for the rows it left live.
 pub struct DecodedBatch {
     pub batch: RecordBatch,
+    /// How many rows of the read come before the batch's first.
+    pub first_row: usize,
     pub live_rows: Option<BooleanBuffer>,
 }
 
@@ -172,9 +174,9 @@ pub struct RowGroupDecoder {
     /// Whether to append row-group-id / row-index metadata columns.
     add_row_group_metadata: bool,
     /// Whether emitted batches may drop rows that fail a pushed-down
-    /// equality constant. The materializer path must not: it addresses rows
-    /// by their position inside the row group, so every row has to stay in
-    /// place.
+    /// equality constant. The materializer path and a read that finds the
+    /// rows passing some filters must not: they address rows by their position
+    /// inside the row group, so every row has to stay in place.
     filter_batches: bool,
 }
 
@@ -189,8 +191,9 @@ impl RowGroupDecoder {
     ) -> Result<Self> {
         let metadata = range.metadata().clone();
         let plan = range.plan().clone();
-        let filter_batches =
-            !add_row_group_metadata && !matches!(metadata.selection(), RowSelection::Indices(_));
+        let filter_batches = !add_row_group_metadata
+            && metadata.filter_read().is_none()
+            && !matches!(metadata.selection(), RowSelection::Indices(_));
         let mut leaf_decoders = plan.create_leaf_decoders(&metadata)?;
         for (leaf, decoder) in leaf_decoders.iter_mut().enumerate() {
             if let Some(dictionary) = &range.column(leaf).dictionary {
@@ -215,6 +218,10 @@ impl RowGroupDecoder {
 
     pub fn request_id(&self) -> usize {
         self.metadata.request_id()
+    }
+
+    pub fn metadata(&self) -> &QueryRowGroupMetadata {
+        &self.metadata
     }
 
     pub fn row_group_index(&self) -> usize {
@@ -412,7 +419,11 @@ impl RowGroupDecoder {
             } else {
                 record_batch
             };
-            Ok(Some(DecodedBatch { batch, live_rows }))
+            Ok(Some(DecodedBatch {
+                batch,
+                first_row,
+                live_rows,
+            }))
         } else {
             Ok(None)
         }

@@ -2726,3 +2726,72 @@ fn late_materialization_rows_satisfy_their_own_predicate() {
         .collect();
     assert_eq!(bands, vec![6; 4]);
 }
+
+/// Writes one row group of a VARIANT `doc` shredded by `age`, each age once and
+/// out of order, beside a much wider `note`.
+fn write_noted_ages(ages: i64) -> TempDir {
+    use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
+
+    let json: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..ages).map(|row| format!(r#"{{"age":{}}}"#, row * 7 % ages)),
+    ));
+    let by_age = ShreddedSchemaBuilder::new()
+        .with_path("age", &DataType::Int64)
+        .unwrap()
+        .build();
+    let doc = shred_variant(&json_to_variant(&json).unwrap(), &by_age).unwrap();
+    let notes =
+        StringArray::from_iter_values((0..ages).map(|row| format!("{:0500}", row * 7 % ages)));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            doc.field("doc"),
+            Field::new("note", DataType::Utf8, false),
+        ])),
+        vec![Arc::new(doc.into_inner()) as ArrayRef, Arc::new(notes)],
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(100)
+        .set_write_batch_size(100)
+        .build();
+    let file = File::create(dir.path().join("docs.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    dir
+}
+
+#[test]
+fn a_filter_on_a_variant_path_reads_other_columns_only_where_it_passes() {
+    let dir = write_noted_ages(5000);
+    let columns = vec![
+        Column {
+            name: "doc".to_string(),
+            col_type: Type::Variant,
+        },
+        Column {
+            name: "note".to_string(),
+            col_type: Type::Utf8,
+        },
+    ];
+    let (_database, datastore) = empty_datastore();
+    create_table(&datastore, create_request("t", dir.path(), columns)).unwrap();
+
+    let (rows, stats) = run_sql_with_stats(
+        &datastore,
+        "SELECT note FROM t WHERE CAST(doc->'age' AS BIGINT) = 4321",
+    );
+
+    assert_eq!(
+        common::collect_strings(&rows, 0),
+        [format!("{:0500}", 4321)]
+    );
+    let file_bytes = dir.path().join("docs.parquet").metadata().unwrap().len();
+    assert!(
+        stats.disk_bytes < file_bytes / 5,
+        "read {} of the file's {file_bytes} bytes",
+        stats.disk_bytes
+    );
+}

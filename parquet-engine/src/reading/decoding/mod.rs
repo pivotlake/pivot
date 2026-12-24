@@ -10,6 +10,7 @@
 
 use crate::reading::range_cutter::DecodeRange;
 use crate::reading::record_batch_metadata::with_row_group;
+use crate::reading::scan_stages::StageEvaluators;
 use arrow_array::{ArrayRef, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
 use dispatch::OperatorBuildContext;
@@ -126,6 +127,8 @@ pub struct Decoder {
     /// Accumulates the live rows of partially deleted batches until a full
     /// batch of them is ready, all of one row group: a batch carries one.
     live_row_accumulator: Option<LiveRowAccumulator>,
+    /// Test the rows of the reads that find which rows pass some filters.
+    stage_evaluators: StageEvaluators,
 }
 
 /// The live rows held back, all of row group `group`.
@@ -147,6 +150,7 @@ impl Decoder {
             idle: Vec::new(),
             add_row_group_metadata,
             live_row_accumulator: None,
+            stage_evaluators: StageEvaluators::default(),
         }
     }
 
@@ -238,8 +242,21 @@ impl Decoder {
         Ok(())
     }
 
-    /// Emits one batch of the active range, retiring the range once its
-    /// rows are all emitted. Returns whether a batch was sent.
+    /// Gives up the active range once all its rows are decoded.
+    fn retire_exhausted_range(&mut self) {
+        let Some(mut decoder) = self.active.take_if(|decoder| decoder.exhausted()) else {
+            return;
+        };
+        decoder.finish_range().decoded();
+        self.idle.push(decoder);
+        // A row group whose ranges are all decoded gets no further range on
+        // any worker; its decoders go, and with them the pages they still hold.
+        self.idle.retain(|idle| !idle.row_group_done());
+    }
+
+    /// Emits one batch of the active range, or tests its rows when the read is
+    /// for some filters. Retires the range after its last rows. Returns whether
+    /// a batch was decoded.
     fn produce_batch(
         &mut self,
         sender: &mut dyn Sender<RecordBatch>,
@@ -247,23 +264,24 @@ impl Decoder {
         let Some(decoder) = self.active.as_mut() else {
             return Ok(false);
         };
-        let Some(DecodedBatch { batch, live_rows }) = self
+        let Some(DecodedBatch {
+            batch,
+            first_row,
+            live_rows,
+        }) = self
             .allocator
             .with(|allocator| decoder.try_read(allocator))
             .map_err(crate::op_err)?
         else {
             return Ok(false);
         };
-        let group = decoder.row_group_index();
-        if decoder.exhausted() {
-            let mut decoder = self.active.take().unwrap();
-            decoder.finish_range().decoded();
-            self.idle.push(decoder);
-            // A row group whose ranges are all decoded gets no further range
-            // on any worker; its decoders go, and with them the pages they
-            // still hold.
-            self.idle.retain(|idle| !idle.row_group_done());
+        if let Some(filter_read) = decoder.metadata().filter_read() {
+            filter_read.test_rows(batch, first_row, live_rows, &mut self.stage_evaluators)?;
+            self.retire_exhausted_range();
+            return Ok(true);
         }
+        let group = decoder.row_group_index();
+        self.retire_exhausted_range();
         match live_rows {
             Some(live_rows) => self.hold_live_rows(&batch, &live_rows, group, sender)?,
             None => {

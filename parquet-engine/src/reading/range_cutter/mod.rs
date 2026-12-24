@@ -104,9 +104,16 @@ impl RangeCutter {
             .open
             .remove(&request_id)
             .expect("a request is closed once");
-        open.pages.metadata().mark_closed();
+        let metadata = open.pages.metadata();
+        metadata.mark_closed();
+        // A pruned row group has no range left to end the filter read.
+        if metadata.is_pruned()
+            && let Some(filter_read) = metadata.filter_read()
+        {
+            filter_read.finish();
+        }
         if let Some(outstanding) = &self.outstanding_row_groups
-            && (open.pages.range_count() == 0 || open.pages.metadata().is_pruned())
+            && (open.pages.range_count() == 0 || metadata.is_pruned())
         {
             outstanding.fetch_sub(1, Ordering::Relaxed);
         }

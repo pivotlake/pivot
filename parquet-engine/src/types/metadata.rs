@@ -8,6 +8,7 @@
 //! the byte-level layout of an individual column chunk needed by the
 //! decompressor to locate pages on disk.
 
+use crate::reading::FilterRead;
 use crate::thrift::general::CompressionCodec;
 use crate::types::leaves::{plan_leaves, resolve_output_reads};
 use crate::types::page_locations::{LeafPages, PageLocation};
@@ -441,6 +442,9 @@ pub struct QueryRowGroupMetadata {
     /// Position in the producer's request queue when reads share a release order.
     /// Ordinary scans have no release order and ignore this field.
     pub(crate) request_number: usize,
+    /// Set when this read finds the rows that pass some filters instead of
+    /// emitting its rows.
+    filter_read: Option<Arc<FilterRead>>,
     request: Arc<ReadRequest>,
 }
 
@@ -458,8 +462,36 @@ impl QueryRowGroupMetadata {
             projection,
             row_group_index: index,
             request_number: 0,
+            filter_read: None,
             request: Arc::default(),
         }
+    }
+
+    /// Read `projection`, the columns of the filters `filter_read` tests, for
+    /// the rows it selects from.
+    pub(crate) fn for_filter_read(filter_read: FilterRead, projection: Arc<Projection>) -> Self {
+        let row_group = filter_read.last_read().clone();
+        Self {
+            projection,
+            request: Arc::default(),
+            filter_read: Some(Arc::new(filter_read)),
+            ..row_group
+        }
+    }
+
+    /// The same read for only the rows of `selection`.
+    pub(crate) fn select_rows(&self, selection: RowSelection) -> Self {
+        Self {
+            selection,
+            request: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// What to test on the rows of this read instead of emitting them, if
+    /// anything.
+    pub(crate) fn filter_read(&self) -> Option<&Arc<FilterRead>> {
+        self.filter_read.as_ref()
     }
 
     /// Identifies a read while it is alive. All clones share the allocation.

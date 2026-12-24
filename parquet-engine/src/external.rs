@@ -17,8 +17,7 @@ use planner::expression::Expression;
 use planner::types::{Type, type_from_physical};
 
 use crate::{
-    ParquetTable, PushedPredicate, is_variant_field, materialize,
-    table_input_with_filter_and_eq_predicates,
+    ParquetTable, PushedPredicate, is_variant_field, materialize, table_input_with_pushed_filters,
 };
 use object_storage::{
     DataFile, ExternalStoreFactory, FileRef, ObjectPath, ObjectStore, StoreScheme, local_path,
@@ -71,6 +70,8 @@ struct ExternalParquetTable {
     columns: Vec<Column>,
     parquet: Arc<ParquetTable>,
     predicates: Vec<PushedPredicate>,
+    /// The pushed filters, which `predicates` holds the simple comparisons of.
+    filters: Vec<Expression>,
 }
 
 impl BoundTable for ExternalParquetTable {
@@ -104,7 +105,6 @@ impl BoundTable for ExternalParquetTable {
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
-        let equality_predicates = crate::equality_predicates(&self.predicates);
         let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));
         // Only a query with live stats is told how many row groups the
         // files hold and which of them that removed.
@@ -116,15 +116,16 @@ impl BoundTable for ExternalParquetTable {
             self.parquet
                 .report_row_groups_pruned_by_statistics(&self.predicates, dispatcher);
         }
-        Ok(table_input_with_filter_and_eq_predicates(
+        table_input_with_pushed_filters(
             dispatcher,
             &parquet,
             projection,
             emit_row_group_metadata,
             parquet.build_row_group_filter(dynamic_filters),
             None,
-            Arc::new(equality_predicates),
-        ))
+            &self.filters,
+        )
+        .map_err(|error| planner::catalog::Error::Other(Box::new(error)))
     }
 
     fn applies_variant_extracts(&self) -> bool {
@@ -158,6 +159,7 @@ impl BoundTable for ExternalParquetTable {
     fn pushdown_filter(&mut self, filter: Expression) -> CatalogResult<bool> {
         self.predicates
             .extend(PushedPredicate::from_filter(&filter));
+        self.filters.push(filter);
         // Statistics and dictionaries may skip work, but the SQL filter stays
         // above the scan and remains responsible for query correctness.
         Ok(false)
@@ -189,6 +191,7 @@ fn bind_external_table(
         columns,
         parquet: Arc::new(parquet),
         predicates: Vec::new(),
+        filters: Vec::new(),
     })
 }
 

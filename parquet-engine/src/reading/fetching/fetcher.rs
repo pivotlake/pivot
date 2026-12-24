@@ -8,7 +8,7 @@
 //! slot/routing/in-flight bookkeeping lives in the dispatch requester; this
 //! type retains only the [`RowGroupRequest`] keyed by the logical request id.
 //!
-//! Row groups reach the fetcher from three places:
+//! Row groups reach the fetcher from four places:
 //!
 //! - Those expected to be in memory arrive on its input channel and are taken
 //!   on the worker's CPU turn, which reaches the fetcher only when nothing
@@ -19,16 +19,20 @@
 //!   itself.
 //! - The uncached row groups, shared by every worker's fetcher, are kept in
 //!   the order they were found.
+//! - Those with rows that passed a pushed-down filter come back from the
+//!   decoders for the columns not read yet (see
+//!   [`ScanStages`](crate::reading::scan_stages::ScanStages)).
 //!
-//! The next read asked for is always an uncached row group when there is one,
-//! and only then one expected to need a read: the cache holds part of an
-//! uncached row group, so its read is the smaller one and those pages are
-//! there to be used before they are evicted. A plain scan asks for the next
-//! read whenever the worker saturates the available IO, ahead of its CPU work,
-//! so the read is on its way before the worker needs it. A Top-N scan asks
-//! only on the CPU turn, once no in-memory row group is left: a row group it
-//! asks for early is judged against a boundary that has not tightened yet,
-//! and is read for nothing.
+//! The next read asked for is one of a row group that came back when there is
+//! one, then of an uncached row group, and only then of one expected to need a
+//! read: the cache holds part of a row group of the first two kinds, so its
+//! read is the smaller one and those pages are there to be used before they
+//! are evicted. A plain scan asks for the next read whenever the worker
+//! saturates the available IO, ahead of its CPU work, so the read is on its
+//! way before the worker needs it. A Top-N scan asks only on the CPU turn,
+//! once no in-memory row group is left: a row group it asks for early is
+//! judged against a boundary that has not tightened yet, and is read for
+//! nothing.
 //!
 //! Every read counts its row group's projected bytes against the worker's
 //! read-ahead budget for the medium the table is read from (see
@@ -41,7 +45,10 @@
 //! in-memory row group is left, so what is in memory is worked on first.
 
 use super::ReleaseOrder;
-use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
+use crate::reading::scan_live_stats::{
+    ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ, ROW_GROUP_READ_AFTER_FILTER,
+};
+use crate::reading::scan_stages::ScanStages;
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use dispatch::Receiver;
@@ -86,6 +93,8 @@ pub struct RowGroupFetcher<IoRowGroupsReceiver: Receiver<QueryRowGroupMetadata>>
     /// What this fetcher reports each row group it reads or finds in memory
     /// through. It sends nothing for a query without live stats.
     custom_stat_sender: dispatch::CustomStatSender,
+    /// Plans the reads of a scan that reads its filters' columns first.
+    scan_stages: Option<Arc<ScanStages>>,
 }
 
 impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
@@ -109,6 +118,35 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
             release_order,
             fetched_row_groups: VecDeque::new(),
             custom_stat_sender,
+            scan_stages: None,
+        }
+    }
+
+    pub(super) fn with_scan_stages(mut self, scan_stages: Option<Arc<ScanStages>>) -> Self {
+        self.scan_stages = scan_stages;
+        self
+    }
+
+    /// The first read of a claimed row group.
+    fn plan_first_read(&self, row_group: QueryRowGroupMetadata) -> QueryRowGroupMetadata {
+        match &self.scan_stages {
+            Some(scan_stages) => scan_stages.plan_first_read(row_group),
+            None => row_group,
+        }
+    }
+
+    /// Reports the read of a row group no stage has filtered yet.
+    fn report_first_read(&self, request: &RowGroupRequest) {
+        if request.reads_nothing() {
+            self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
+                request
+                    .metadata
+                    .row_group_metadata
+                    .describe_for_live_stats()
+            });
+        } else {
+            self.custom_stat_sender
+                .report(ROW_GROUP_READ, || request.describe_for_live_stats());
         }
     }
 
@@ -124,19 +162,31 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         self.fetched_row_groups.remove(index)
     }
 
-    /// Ask for the next read while the read-ahead budget has room: an
-    /// uncached row group when there is one, otherwise one expected to need a
-    /// read, this worker's own queue first, then a peer's.
+    /// Ask for the next read while the read-ahead budget has room: a row group
+    /// that came back from the decoders when there is one, then an uncached
+    /// one, otherwise one expected to need a read, this worker's own queue
+    /// first, then a peer's.
     fn issue_next_read(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
-        let next = self
-            .cache_misses
+        let read_after_filter = self
+            .scan_stages
             .as_ref()
-            .and_then(|(_, receiver)| receiver.try_recv())
-            .or_else(|| self.io_row_groups_receiver.try_recv())
-            .or_else(|| self.io_row_groups_receiver.steal());
+            .and_then(|scan_stages| scan_stages.take_next_read());
+        let passed_a_filter = read_after_filter.is_some();
+        let next = read_after_filter
+            .or_else(|| {
+                let (_, receiver) = self.cache_misses.as_ref()?;
+                receiver.try_recv()
+            })
+            .or_else(|| {
+                let claimed = self
+                    .io_row_groups_receiver
+                    .try_recv()
+                    .or_else(|| self.io_row_groups_receiver.steal())?;
+                Some(self.plan_first_read(claimed))
+            });
         let Some(row_group) = next else {
             return Ok(WorkStatus::Pending);
         };
@@ -144,27 +194,20 @@ impl<I: Receiver<QueryRowGroupMetadata>> RowGroupFetcher<I> {
         let projected_bytes = row_group.compute_projected_bytes();
         let read_ahead_charge = io.charge_read_ahead(self.read_medium, projected_bytes);
         let request = RowGroupRequest::from(row_group);
+        if passed_a_filter {
+            self.custom_stat_sender
+                .report(ROW_GROUP_READ_AFTER_FILTER, || {
+                    request.describe_for_live_stats()
+                });
+        } else {
+            self.report_first_read(&request);
+        }
         if request.reads_nothing() {
-            self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
-                request
-                    .metadata
-                    .row_group_metadata
-                    .describe_for_live_stats()
-            });
             // In memory after all. It still waits its turn behind the row
             // groups that were expected to be.
             self.fetched_row_groups
                 .push_back(request.into_row_group_buffer(None, Some(read_ahead_charge)));
         } else {
-            self.custom_stat_sender.report(ROW_GROUP_READ, || {
-                let mut row_group = request
-                    .metadata
-                    .row_group_metadata
-                    .describe_for_live_stats();
-                let bytes: usize = request.file_ranges().map(|range| range.len).sum();
-                row_group["bytes"] = bytes.into();
-                row_group
-            });
             let file = request.open_file().clone();
             let cache = &memory_ctx().page_caches().compressed;
             let id = if self.populate_cache {
@@ -194,17 +237,12 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
         sender: &mut dyn Sender<RowGroupBuffer>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
+        let request = RowGroupRequest::from(self.plan_first_read(row_group));
         let (misses, _) = self.cache_misses.as_mut().ok_or_else(|| {
             crate::op_err(std::io::Error::other("direct read received a cache probe"))
         })?;
-        let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
-            self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
-                request
-                    .metadata
-                    .row_group_metadata
-                    .describe_for_live_stats()
-            });
+            self.report_first_read(&request);
             sender.send(request.into_row_group_buffer(None, None))?;
             return Ok(());
         }
@@ -270,8 +308,9 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
     }
 
     /// The row groups still to be asked for or sent on keep the fetcher from
-    /// finishing. Those in the shared queues do so on every worker: any of
-    /// them may be the one to take the next.
+    /// finishing. Those in the shared queues, and those the decoders may still
+    /// send back, do so on every worker: any of them may be the one to take the
+    /// next.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
             || !self.io_row_groups_receiver.is_empty()
@@ -279,5 +318,9 @@ impl<I: Receiver<QueryRowGroupMetadata>> Unary<QueryRowGroupMetadata, RowGroupBu
                 .cache_misses
                 .as_ref()
                 .is_some_and(|(_, receiver)| !receiver.is_empty())
+            || self
+                .scan_stages
+                .as_ref()
+                .is_some_and(|scan_stages| scan_stages.has_row_groups_in_stages())
     }
 }

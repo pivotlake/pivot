@@ -161,6 +161,15 @@ impl RowGroupRequest {
         self.metadata
     }
 
+    /// The row group and the bytes left to read of it, as live stats report
+    /// them.
+    pub fn describe_for_live_stats(&self) -> serde_json::Value {
+        let mut row_group = self.metadata.row_group_metadata.describe_for_live_stats();
+        let bytes: usize = self.file_ranges().map(|range| range.len).sum();
+        row_group["bytes"] = bytes.into();
+        row_group
+    }
+
     /// Whether nothing is left to read: every projected leaf is absent from
     /// the file or entirely held by the decompressed cache, so the buffer is
     /// built with no response

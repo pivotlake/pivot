@@ -37,6 +37,8 @@ pub struct RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
     populate_cache: bool,
     /// Regular scans can move a predicted hit to this queue after eviction.
     cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
+    /// Reads the columns of the pushed-down filters ahead of the others.
+    scan_stages: Option<std::sync::Arc<ScanStages>>,
 }
 
 impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFactory> {
@@ -53,7 +55,14 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             release_order: None,
             populate_cache: true,
             cache_misses: Some(uncached_row_groups_channel),
+            scan_stages: None,
         }
+    }
+
+    /// Read each row group in the stages of `scan_stages`, if any.
+    pub fn with_scan_stages(mut self, scan_stages: Option<std::sync::Arc<ScanStages>>) -> Self {
+        self.scan_stages = scan_stages;
+        self
     }
 
     /// Direct reads come exclusively from the I/O receiver.
@@ -69,6 +78,7 @@ impl<IoRowGroupsReceiverFactory> RowGroupFetcherFactory<IoRowGroupsReceiverFacto
             release_order,
             populate_cache: false,
             cache_misses: None,
+            scan_stages: None,
         }
     }
 }
@@ -84,7 +94,7 @@ where
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        Built::new(RowGroupFetcher::new(
+        let fetcher = RowGroupFetcher::new(
             self.read_medium,
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
@@ -94,7 +104,8 @@ where
             self.cache_misses.map(dispatch::ChannelFactory::build),
             self.release_order,
             context.create_custom_stat_sender(),
-        ))
+        );
+        Built::new(fetcher.with_scan_stages(self.scan_stages))
     }
 }
 mod fetcher;
@@ -103,6 +114,7 @@ pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::fetching::fetcher::RowGroupFetcher;
+use crate::reading::scan_stages::ScanStages;
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
