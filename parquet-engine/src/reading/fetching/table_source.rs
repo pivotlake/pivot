@@ -280,7 +280,7 @@ struct QueuedFile {
     /// among the row groups expected to be in memory: the fetcher of the
     /// worker that claims it takes the rows by it. `None` for a file that
     /// waits among the reads.
-    kept_rows_key: Option<DeletedRowsKey>,
+    cached_rows_key: Option<DeletedRowsKey>,
 }
 
 /// A data file whose deleted positions are still to be read, with
@@ -850,15 +850,15 @@ impl ScanQueues {
     ///   of the allowance until they are read.
     ///
     /// `node` is the calling worker's.
-    fn take_kept_deleted_rows(
+    fn take_cached_deleted_rows(
         &self,
         mut file: FileAwaitingDeletes,
         node: usize,
     ) -> Option<QueryRowGroupMetadata> {
-        let kept_rows_key = self.queued_files[file.file_index].kept_rows_key.as_ref();
-        let kept_rows_key = kept_rows_key
+        let cached_rows_key = self.queued_files[file.file_index].cached_rows_key.as_ref();
+        let cached_rows_key = cached_rows_key
             .expect("a file waits among the row groups in memory with what keeps its deleted rows");
-        let Some(deleted) = kept_rows_key.find_whole(memory_ctx().deleted_rows_cache()) else {
+        let Some(deleted) = cached_rows_key.find_whole(memory_ctx().deleted_rows_cache()) else {
             self.files_missing_deletes.push(file);
             // A push into a queue, unlike a channel send, wakes nobody.
             dispatch::waker::waker_set().notify_one_near(node);
@@ -1093,15 +1093,15 @@ impl FilesAwaitingDeletes {
     /// the calling worker, one of `node`, is to work on is handed back
     /// holding them; `None` when no row group of the file is in memory, or
     /// the cache keeps the rows no longer and the file is left to the
-    /// fetchers (see [`ScanQueues::take_kept_deleted_rows`]).
-    pub fn take_kept_deleted_rows(
+    /// fetchers (see [`ScanQueues::take_cached_deleted_rows`]).
+    pub fn take_cached_deleted_rows(
         &self,
         file: FileAwaitingDeletes,
         node: usize,
     ) -> Option<QueryRowGroupMetadata> {
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
-        queues.take_kept_deleted_rows(file, node)
+        queues.take_cached_deleted_rows(file, node)
     }
 
     /// Queue the row groups of `file` now that `deleted`, every position
@@ -1267,10 +1267,10 @@ fn find_awaited_deletes<'a>(
 /// - Among the row groups expected to be in memory, when the decompressed
 ///   cache holds pages of one of them and the cache of deleted rows of the
 ///   pool the scan runs on seems to keep the file's deleted rows whole (see
-///   [`DeletedRowsKey::seems_kept_whole`]), which is asked once for such a
+///   [`DeletedRowsKey::peek_is_cached_whole`]), which is asked once for such a
 ///   file, pins nothing and leaves the order the caches evict in as it was.
 ///   The fetcher of the worker that claims the file takes the rows from
-///   the cache (see [`ScanQueues::take_kept_deleted_rows`]).
+///   the cache (see [`ScanQueues::take_cached_deleted_rows`]).
 /// - Among the reads otherwise. Whoever claims the file reads the
 ///   positions.
 ///
@@ -1382,7 +1382,7 @@ fn fill_scan_queues(
         queued_files.push(QueuedFile {
             deletes: deletes.clone(),
             row_group_indices: vec![index],
-            kept_rows_key: None,
+            cached_rows_key: None,
         });
     }
     // The caches are asked only about a file with a row group the scan
@@ -1393,7 +1393,8 @@ fn fill_scan_queues(
             let open_file = &table.row_groups[file.row_group_indices[0]].open_file;
             let key = DeletedRowsKey::new(open_file, &file.deletes);
             let deleted_rows_cache = memory_ctx().deleted_rows_cache();
-            file.kept_rows_key = Some(key).filter(|key| key.seems_kept_whole(deleted_rows_cache));
+            file.cached_rows_key =
+                Some(key).filter(|key| key.peek_is_cached_whole(deleted_rows_cache));
         }
     }
 
@@ -1404,7 +1405,7 @@ fn fill_scan_queues(
             QueuedItem::RowGroup(index) => (index, is_expected_in_memory[index]),
             QueuedItem::File(file_index) => {
                 let file = &queued_files[file_index];
-                (file.row_group_indices[0], file.kept_rows_key.is_some())
+                (file.row_group_indices[0], file.cached_rows_key.is_some())
             }
         };
         let node_queues = if waits_in_memory {
@@ -2508,7 +2509,7 @@ mod tests {
         claimed
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
-                FetcherInput::File(file) => files.take_kept_deleted_rows(file, 0),
+                FetcherInput::File(file) => files.take_cached_deleted_rows(file, 0),
             })
             .collect()
     }
@@ -2809,12 +2810,12 @@ mod tests {
     /// Keep no deleted row, in the cache of deleted rows of the calling
     /// thread's pool, as the rows the positions `deletes` stores
     /// delete from the file of the tables of [`table_with_deletes`].
-    fn keep_deleted_rows(deletes: &FileDeletes) {
+    fn cache_deleted_rows(deletes: &FileDeletes) {
         let data_file = &dummy_row_group().open_file;
         let key = DeletedRowsKey::new(data_file, deletes);
         let mut allocator = SlabAllocator::new(true);
         let gathered = DeletionBitmapBuilder::new(64, &mut allocator);
-        key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), &gathered.encode());
+        key.cache_deleted_rows(memory_ctx().deleted_rows_cache(), &gathered.encode());
     }
 
     /// Have a scan expect the row groups of `table` at `indices` in memory.
@@ -2829,14 +2830,14 @@ mod tests {
     fn a_file_waits_in_memory_only_with_a_row_group_in_memory_and_its_deleted_rows_kept() {
         dispatch::memory::init_test_free_pool(8);
         let cases = [(true, true), (true, false), (false, true), (false, false)];
-        for (has_deleted_rows_kept, has_row_group_in_memory) in cases {
+        for (has_deleted_rows_cached, has_row_group_in_memory) in cases {
             let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
             let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
             if has_row_group_in_memory {
                 mark_in_memory(&table, &[1]);
             }
-            if has_deleted_rows_kept {
-                keep_deleted_rows(&deletes);
+            if has_deleted_rows_cached {
+                cache_deleted_rows(&deletes);
             }
 
             let (in_memory, reads, _files) = fill_scan_source(&table, None);
@@ -2844,7 +2845,7 @@ mod tests {
             let waits_in_memory = !Receiver::is_empty(&in_memory);
             assert_eq!(
                 waits_in_memory,
-                has_deleted_rows_kept && has_row_group_in_memory
+                has_deleted_rows_cached && has_row_group_in_memory
             );
             assert_eq!(Receiver::is_empty(&reads), waits_in_memory);
             memory_ctx().deleted_rows_cache().clear();
@@ -2857,7 +2858,7 @@ mod tests {
         let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), None, Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 3]);
-        keep_deleted_rows(&deletes);
+        cache_deleted_rows(&deletes);
         let (in_memory, reads, files) = fill_scan_source(&table, None);
 
         let claimed_in_memory = claim_as_a_fetcher(&in_memory, &files);
@@ -2886,7 +2887,7 @@ mod tests {
         let deletes = build_deletes_in_parquet_files(&["first.parquet", "second.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 1]);
-        keep_deleted_rows(&deletes_before);
+        cache_deleted_rows(&deletes_before);
         let (_, reads, _files) = fill_scan_source(&table, None);
 
         let claimed = take_claim(&reads);
@@ -2903,14 +2904,14 @@ mod tests {
         let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
-        keep_deleted_rows(&deletes);
+        cache_deleted_rows(&deletes);
         let (in_memory, reads, files) = fill_scan_source(&table, None);
         memory_ctx().deleted_rows_cache().clear();
 
         let Some(FetcherInput::File(claimed)) = take_claim(&in_memory) else {
             panic!("the file waits among the row groups expected to be in memory");
         };
-        let handed_back = files.take_kept_deleted_rows(claimed, 0);
+        let handed_back = files.take_cached_deleted_rows(claimed, 0);
         let is_scan_drained = !files.has_row_groups_awaiting_deletes();
         let file = files.take_file_missing_deletes().unwrap();
         let row_groups_left_to_the_fetcher = file.row_groups().len();
@@ -2931,7 +2932,7 @@ mod tests {
         let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
-        keep_deleted_rows(&deletes);
+        cache_deleted_rows(&deletes);
         let prune_every_row_group: RowGroupFilter = Arc::new(|_| false);
         let (in_memory, _, files, _) = create_scan_source(
             &table,
@@ -2965,7 +2966,7 @@ mod tests {
         let table = table_with_deletes(&deletes);
         let every_row_group: Vec<usize> = (0..deletes.len()).collect();
         mark_in_memory(&table, &every_row_group);
-        keep_deleted_rows(&files_deletes[0]);
+        cache_deleted_rows(&files_deletes[0]);
         let order = ScanOrder {
             column_idx: 0,
             descending: false,
@@ -2987,7 +2988,7 @@ mod tests {
         let deletes = build_deletes_in_parquet_files(&["positions.parquet"]);
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
-        keep_deleted_rows(&deletes);
+        cache_deleted_rows(&deletes);
         let (in_memory, reads, files) = fill_scan_source(&table, None);
         // A claim that asked the cache for the file's deleted rows would
         // find none and leave the file to a fetcher.
@@ -3010,7 +3011,7 @@ mod tests {
         let table = table_with_deletes(&deletes);
         let every_row_group: Vec<usize> = (0..deletes.len()).collect();
         mark_in_memory(&table, &every_row_group);
-        keep_deleted_rows(&files_deletes[0]);
+        cache_deleted_rows(&files_deletes[0]);
         let order = ScanOrder {
             column_idx: 0,
             descending: false,

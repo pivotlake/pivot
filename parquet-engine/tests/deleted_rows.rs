@@ -301,7 +301,7 @@ fn deletes_in_parquet_files(files: Vec<DeletedPositionsFile>) -> Option<FileDele
 
 /// Have the cache of deleted rows of `dispatcher`'s pool let go of all it
 /// keeps, so the next scan gathers the deleted rows of every file again.
-fn drop_kept_deleted_rows(dispatcher: &DataFlowDispatcher) {
+fn drop_cached_deleted_rows(dispatcher: &DataFlowDispatcher) {
     dispatcher
         .run_on_worker(|| dispatch::memory_ctx().deleted_rows_cache().clear())
         .unwrap();
@@ -333,7 +333,7 @@ fn leave_no_deleted_positions_to_read(
 
 /// How many pages of the file at `path` the decompressed cache of
 /// `dispatcher`'s pool holds.
-fn count_decompressed_pages_kept(dispatcher: &DataFlowDispatcher, path: &Path) -> usize {
+fn count_decompressed_pages_cached(dispatcher: &DataFlowDispatcher, path: &Path) -> usize {
     let size = std::fs::metadata(path).unwrap().len() as usize;
     let footer = ParquetTable::from_files(dispatcher, &[path], &[]).unwrap();
     let open_file = footer.row_groups()[0].open_file.clone();
@@ -341,10 +341,10 @@ fn count_decompressed_pages_kept(dispatcher: &DataFlowDispatcher, path: &Path) -
         .run_on_worker(move || {
             let decompressed = &dispatch::memory_ctx().page_caches().decompressed;
             let segments = decompressed.get_range(&open_file, 0, size);
-            let kept = segments
+            let cached = segments
                 .iter()
                 .filter(|segment| matches!(segment, Segment::Cached { .. }));
-            kept.count()
+            cached.count()
         })
         .unwrap()
 }
@@ -652,9 +652,9 @@ fn a_scan_keeps_no_decompressed_page_of_a_parquet_file_of_positions() {
 
     assert_eq!(sorted_values(&batches), vec![11, 12, 14]);
     let data_pages =
-        count_decompressed_pages_kept(pool.dispatcher(), &dir.path().join("data.parquet"));
+        count_decompressed_pages_cached(pool.dispatcher(), &dir.path().join("data.parquet"));
     let positions_pages =
-        count_decompressed_pages_kept(pool.dispatcher(), &dir.path().join("positions.parquet"));
+        count_decompressed_pages_cached(pool.dispatcher(), &dir.path().join("positions.parquet"));
     assert!(data_pages > 0);
     assert_eq!(positions_pages, 0);
     pool.exit();
@@ -893,7 +893,7 @@ fn scans_at_once_that_add_an_objects_rows_to_those_kept_each_return_the_rows_lef
 
     let rounds: Vec<Vec<Vec<i64>>> = (0..40)
         .map(|_| {
-            drop_kept_deleted_rows(dispatcher);
+            drop_cached_deleted_rows(dispatcher);
             scan_sorted_values(dispatcher, &earlier_table);
             std::thread::scope(|scope| {
                 let scans = [&table, &table, &earlier_table, &table];
@@ -1020,7 +1020,7 @@ fn a_table_is_not_counted_from_caches_that_let_go_of_its_deleted_rows() {
     let dir = TempDir::new().unwrap();
     let table = write_table_with_a_position_named_more_than_once(&dir);
     scan_sorted_values(pool.dispatcher(), &table);
-    drop_kept_deleted_rows(pool.dispatcher());
+    drop_cached_deleted_rows(pool.dispatcher());
 
     let counted = count_live_rows_without_reading(pool.dispatcher(), &table);
 
@@ -1468,7 +1468,7 @@ fn write_table_partly_in_memory(
         .collect();
     let table = table_of(files);
     read_row_groups_of_two_rows(dispatcher, &table);
-    drop_kept_deleted_rows(dispatcher);
+    drop_cached_deleted_rows(dispatcher);
     events.lock().unwrap().clear();
     table
 }
@@ -1832,7 +1832,7 @@ fn a_scan_reads_again_the_deleted_positions_whose_rows_the_cache_let_go_of() {
         let pool = spin_up_four_workers();
         let dispatcher = pool.dispatcher();
         let table = write_table_read_once(&dir, dispatcher, 4, write_deletes, &events);
-        drop_kept_deleted_rows(dispatcher);
+        drop_cached_deleted_rows(dispatcher);
 
         let batches = table_input(dispatcher, &table, Projection::all(1), false)
             .collect()

@@ -530,7 +530,7 @@ where
     /// A file arrives in place of a row group when the cache of deleted
     /// rows seemed to keep its rows: they are taken from the cache here,
     /// for the file's every row group (see
-    /// [`FilesAwaitingDeletes::take_kept_deleted_rows`]). When the cache
+    /// [`FilesAwaitingDeletes::take_cached_deleted_rows`]). When the cache
     /// keeps them no longer the file is left for a fetcher to read its
     /// positions, and nothing is sent on.
     fn consume(
@@ -550,7 +550,7 @@ where
                     reads.expect("a file is claimed by a scan with deleted positions to read");
                 match reads
                     .files
-                    .take_kept_deleted_rows(file, reads.numa_node_idx)
+                    .take_cached_deleted_rows(file, reads.numa_node_idx)
                 {
                     Some(holding_deleted_rows) => holding_deleted_rows,
                     None => return Ok(()),

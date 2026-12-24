@@ -187,7 +187,7 @@ pub(crate) struct GatheredPositions {
     /// The rows of the file's objects that are not read, as the cache of
     /// deleted rows kept them: the positions gathered start from these.
     /// `None` for a file whose every object is read.
-    kept_rows: Option<DeletionBitmap>,
+    cached_rows: Option<DeletionBitmap>,
     /// The data file with what it counts against the read-ahead budget of
     /// the worker that claimed it; `None` once it is released.
     claimed: Mutex<Option<ClaimedFile>>,
@@ -200,7 +200,7 @@ struct ClaimedFile {
 
 impl GatheredPositions {
     /// The positions of `file`, to be gathered from `object_count` objects
-    /// on top of `kept_rows`, the rows of its other objects, and kept by
+    /// on top of `cached_rows`, the rows of its other objects, and kept by
     /// `key`. The file counts `read_ahead_charge` against the budget of the
     /// worker that claimed it until it is released.
     pub(crate) fn new(
@@ -208,13 +208,13 @@ impl GatheredPositions {
         read_ahead_charge: ReadAheadCharge,
         object_count: usize,
         key: DeletedRowsKey,
-        kept_rows: Option<DeletionBitmap>,
+        cached_rows: Option<DeletionBitmap>,
     ) -> Self {
         Self {
             deleted: OnceLock::new(),
             parts_left: AtomicUsize::new(object_count),
             key,
-            kept_rows,
+            cached_rows,
             claimed: Mutex::new(Some(ClaimedFile {
                 file,
                 read_ahead_charge,
@@ -240,8 +240,8 @@ impl GatheredPositions {
         // The allocator takes its first buffer for the first file gathered.
         let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(true));
         let deleted = DeletionBitmapBuilder::new(file_row_count, allocator);
-        if let Some(kept_rows) = &self.kept_rows {
-            deleted.add_bitmap(kept_rows)?;
+        if let Some(cached_rows) = &self.cached_rows {
+            deleted.add_bitmap(cached_rows)?;
         }
         // Another worker may have started them meanwhile: its are kept.
         Ok(self.deleted.get_or_init(|| deleted))
@@ -269,7 +269,7 @@ impl GatheredPositions {
         let deleted = blob.open_positions(bytes, file.get_file_row_count())?;
         let deleted = self
             .key
-            .keep_opened_rows(memory_ctx().deleted_rows_cache(), deleted);
+            .cache_opened_rows(memory_ctx().deleted_rows_cache(), deleted);
         files.release(file, &Arc::new(deleted));
         // The file counts against the budget until its row groups are queued.
         drop(read_ahead_charge);
@@ -303,7 +303,7 @@ impl GatheredPositions {
         // were gathered in is given back with `self`.
         let deleted = self
             .key
-            .keep_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
+            .cache_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
         let claimed = self.claimed.lock().unwrap().take();
         let ClaimedFile {
             file,

@@ -807,9 +807,9 @@ fn deleted_rows_no_query_reads_give_way_to_pages_before_the_ones_read() {
 
     read_pages_through_the_pool(0, 48);
 
-    let is_kept = |bitmap| deleted_rows().get(&key(bitmap)).is_some();
-    assert!(read_keys.clone().all(is_kept));
-    assert!(!(2..4).any(is_kept));
+    let is_cached = |bitmap| deleted_rows().get(&key(bitmap)).is_some();
+    assert!(read_keys.clone().all(is_cached));
+    assert!(!(2..4).any(is_cached));
 }
 
 /// The one page slot is this worker's to fill, so it counts as a slot the

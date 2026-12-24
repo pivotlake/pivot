@@ -35,7 +35,7 @@
 //!
 //! A scan asks twice whether the cache holds a file's deleted rows whole:
 //! when it fills its queues, a forecast that pins nothing (see
-//! [`DeletedRowsKey::seems_kept_whole`]), and when a fetcher is handed a
+//! [`DeletedRowsKey::peek_is_cached_whole`]), and when a fetcher is handed a
 //! file they seemed to be held for, when the rows are taken where the cache
 //! holds them (see [`DeletedRowsKey::find_whole`]).
 
@@ -110,7 +110,7 @@ impl DeletedRowsKey {
         if !covered_objects.is_subset(&self.objects) {
             return CachedDeletedRows::Unusable;
         }
-        let deleted = read_kept_rows(kept.bytes);
+        let deleted = read_cached_rows(kept.bytes);
         if covered_objects.len() == self.objects.len() {
             return CachedDeletedRows::Whole(deleted);
         }
@@ -125,9 +125,9 @@ impl DeletedRowsKey {
     /// find them [whole](CachedDeletedRows::Whole). Nothing is pinned and the
     /// cache is left as it was, so the rows may be gone by the time they are
     /// looked up.
-    pub(crate) fn seems_kept_whole(&self, cache: &Cache<DeletedRows>) -> bool {
-        let covers_these_objects = cache.inspect_meta(&self.cache_key, |kept| {
-            *kept.covered_objects == *self.objects
+    pub(crate) fn peek_is_cached_whole(&self, cache: &Cache<DeletedRows>) -> bool {
+        let covers_these_objects = cache.inspect_meta(&self.cache_key, |cached| {
+            *cached.covered_objects == *self.objects
         });
         covers_these_objects == Some(true)
     }
@@ -148,7 +148,7 @@ impl DeletedRowsKey {
     /// it is held.
     ///
     /// The bitmap reads bytes on the heap when the cache keeps nothing.
-    pub(crate) fn keep_deleted_rows(
+    pub(crate) fn cache_deleted_rows(
         &self,
         cache: &Cache<DeletedRows>,
         encoding: &RoaringEncoding,
@@ -156,7 +156,7 @@ impl DeletedRowsKey {
         if !cache.is_enabled() {
             return encoding.to_bitmap();
         }
-        self.keep_roaring_bytes(cache, encoding.count_bytes(), |write| encoding.write(write))
+        self.cache_roaring_bytes(cache, encoding.count_bytes(), |write| encoding.write(write))
     }
 
     /// Copy `deleted`, the rows of this key's one object as a scan opened
@@ -165,7 +165,7 @@ impl DeletedRowsKey {
     /// pinned for as long as it is held.
     ///
     /// `deleted` itself is handed back when the cache keeps nothing.
-    pub(crate) fn keep_opened_rows(
+    pub(crate) fn cache_opened_rows(
         &self,
         cache: &Cache<DeletedRows>,
         deleted: DeletionBitmap,
@@ -173,7 +173,7 @@ impl DeletedRowsKey {
         if !cache.is_enabled() {
             return deleted;
         }
-        self.keep_roaring_bytes(cache, deleted.count_roaring_bytes(), |write| {
+        self.cache_roaring_bytes(cache, deleted.count_roaring_bytes(), |write| {
             deleted.write_roaring_bytes(write)
         })
     }
@@ -182,13 +182,13 @@ impl DeletedRowsKey {
     /// hands over a piece at a time, into the cache in place of what it
     /// keeps of the file, as the rows of every object of this key, and hand
     /// back the bitmap that reads them there.
-    fn keep_roaring_bytes(
+    fn cache_roaring_bytes(
         &self,
         cache: &Cache<DeletedRows>,
         byte_count: usize,
         write_bitmap: impl FnOnce(&mut dyn FnMut(&[u8])),
     ) -> DeletionBitmap {
-        let kept = cache.insert(self.cache_key.clone(), |fill| {
+        let cached = cache.insert(self.cache_key.clone(), |fill| {
             let mut slabs = fill.get_bytes(byte_count).into_iter();
             let mut slab = slabs.next().expect("a bitmap takes at least its count");
             let mut written = 0;
@@ -208,14 +208,14 @@ impl DeletedRowsKey {
                 covered_objects: self.objects.clone(),
             })
         });
-        let Ok(kept) = kept;
-        read_kept_rows(kept.bytes)
+        let Ok(cached) = cached;
+        read_cached_rows(cached.bytes)
     }
 }
 
 /// The bitmap that reads the roaring bitmap `slabs` hold between them, as a
 /// [`DeletedRowsKey`] wrote it.
-fn read_kept_rows(slabs: Vec<FrozenSlab>) -> DeletionBitmap {
+fn read_cached_rows(slabs: Vec<FrozenSlab>) -> DeletionBitmap {
     let segments = slabs.into_iter().map(Bytes::from_owner).collect();
     let bytes = SegmentedBytes::new(segments);
     let len = bytes.len();
@@ -250,7 +250,7 @@ mod tests {
         let data_file = OpenFile::Local(data_file.unwrap());
         let key = DeletedRowsKey::new(&data_file, &crate::test_utils::build_unread_deletes());
 
-        let kept = key.keep_deleted_rows(cache, &encoding);
+        let kept = key.cache_deleted_rows(cache, &encoding);
         let CachedDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
             panic!("the rows are kept for the objects they were gathered from");
         };
