@@ -103,14 +103,14 @@ impl DeletedRowsKey {
     /// What the cache keeps of the file's rows that a scan of this key's
     /// objects can use.
     pub(crate) fn find_deleted_rows(&self, cache: &Cache<DeletedRows>) -> CachedDeletedRows {
-        let Some(kept) = cache.get(&self.cache_key) else {
+        let Some(cached) = cache.get(&self.cache_key) else {
             return CachedDeletedRows::Unusable;
         };
-        let covered_objects = kept.meta.covered_objects;
+        let covered_objects = cached.meta.covered_objects;
         if !covered_objects.is_subset(&self.objects) {
             return CachedDeletedRows::Unusable;
         }
-        let deleted = read_cached_rows(kept.bytes);
+        let deleted = read_cached_rows(cached.bytes);
         if covered_objects.len() == self.objects.len() {
             return CachedDeletedRows::Whole(deleted);
         }
@@ -250,14 +250,14 @@ mod tests {
         let data_file = OpenFile::Local(data_file.unwrap());
         let key = DeletedRowsKey::new(&data_file, &crate::test_utils::build_unread_deletes());
 
-        let kept = key.cache_deleted_rows(cache, &encoding);
+        let cached = key.cache_deleted_rows(cache, &encoding);
         let CachedDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
             panic!("the rows are kept for the objects they were gathered from");
         };
 
         let gathered_count = encoding.to_bitmap().count_deleted_in(0..row_count);
         assert!(encoding.count_bytes() > BUFFER_SIZE);
-        for deleted in [kept, found] {
+        for deleted in [cached, found] {
             let middle = row_count / 2;
             assert_eq!(deleted.count_deleted_in(0..row_count), gathered_count);
             assert_eq!(
