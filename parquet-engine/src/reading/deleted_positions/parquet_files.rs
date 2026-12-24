@@ -1,6 +1,6 @@
 //! Gathering the deleted positions a file has in Parquet files: cutting each
-//! such file into its row groups, and the stage that decodes their ranges
-//! and takes the positions out of each batch it decodes.
+//! such file into its row groups, and the stage that takes the positions
+//! out of each batch decoded of them.
 //!
 //! A data file may have several Parquet files of positions, each of several
 //! row groups, decoded on different workers. Every row group counts as one
@@ -9,9 +9,8 @@
 
 use super::{GatheredPositions, PositionsFileDecoding, fail_to_read};
 use crate::metadata::footer_len_from_tail;
-use crate::reading::decoding::{Decoder, WorkerAllocator};
 use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
-use crate::reading::range_cutter::DecodeRange;
+use crate::reading::record_batch_metadata::global_row_group;
 use crate::types::deletes::{
     CollectDeletedPositions, DeleteError, DeletedPositionsFile, UnreadDeletes,
 };
@@ -21,13 +20,13 @@ use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use crate::types::table::{
     Error as TableError, ParquetTable, parse_footer_thrift, row_groups_from_metadata,
 };
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt32Type;
 use bytes::Bytes;
 use dispatch::io::{OpenFile, OperatorIO, ReadData};
 use dispatch::memory::SlabAllocator;
-use dispatch::{
-    Built, BuiltUnary, OperatorBuildContext, RECORD_BATCH_SIZE, Sender, Unary, UnaryFactory,
-    WorkStatus,
-};
+use dispatch::{Built, BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,7 +48,7 @@ const DECODING_ROW_GROUP_PARTS: usize = 64;
 /// groups of every such file of the scan, which those stages tell row groups
 /// apart by.
 ///
-/// Every worker's decoder looks a row group up as it turns to a range of
+/// Every worker's collector looks a row group up as it turns to a batch of
 /// it, so the row groups are kept in parts, each behind a lock of its own:
 /// two workers wait on each other only when their row groups fall in one
 /// part.
@@ -210,21 +209,18 @@ fn build_row_group_buffer(
     Ok(request.into_row_group_buffer_of(resolved, None))
 }
 
-/// Builds one worker's [`PositionsRangeDecoder`].
-pub(crate) struct PositionsRangeDecoderFactory {
+/// Builds one worker's [`PositionsCollector`].
+pub(crate) struct PositionsCollectorFactory {
     pub(crate) files: FilesAwaitingDeletesFactory,
     pub(crate) decoding: Arc<DecodingRowGroups>,
-    /// The worker's allocator for the batches it decodes.
-    pub(crate) batch_allocator: Arc<WorkerAllocator>,
 }
 
-impl UnaryFactory<DecodeRange, RowGroupBuffer> for PositionsRangeDecoderFactory {
-    type Unary = PositionsRangeDecoder;
+impl UnaryFactory<RecordBatch, RowGroupBuffer> for PositionsCollectorFactory {
+    type Unary = PositionsCollector;
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        Built::new(PositionsRangeDecoder {
-            decoder: Decoder::new(RECORD_BATCH_SIZE, false, self.batch_allocator),
-            decoded_row_group: None,
+        Built::new(PositionsCollector {
+            latest_row_group: None,
             files: self.files.build(),
             decoding: self.decoding,
             allocator: None,
@@ -232,35 +228,50 @@ impl UnaryFactory<DecodeRange, RowGroupBuffer> for PositionsRangeDecoderFactory 
     }
 }
 
-/// Decodes the ranges of the row groups of Parquet files of positions, a
-/// batch at a time as a [`Decoder`] does, and takes the deleted positions out
-/// of each batch as it is decoded, into those of the data file they are
-/// deleted from. It sends nothing on: a data file whose positions are all
-/// gathered is released to the scan's fetchers.
-pub(crate) struct PositionsRangeDecoder {
-    decoder: Decoder,
-    /// The row group the decoder's range is of, under its index; `None`
-    /// before the first range.
-    decoded_row_group: Option<(usize, Arc<DecodingRowGroup>)>,
+/// Takes the deleted positions out of each batch a
+/// [`Decoder`](crate::reading::decoding::Decoder) decoded of a Parquet file
+/// of positions, into those of the data file they are deleted from. A batch
+/// names its row group in the column the decoder adds after the file's own
+/// (see [`global_row_group`]), and holds at least one row: a decoder sends
+/// no batch without one. It sends nothing on: a data file whose positions
+/// are all gathered is released to the scan's fetchers.
+pub(crate) struct PositionsCollector {
+    /// The row group of the latest batch, under its index: a worker mostly
+    /// takes one row group's batches one after another. `None` before the
+    /// first batch and once the row group's last row is collected.
+    latest_row_group: Option<(usize, Arc<DecodingRowGroup>)>,
     files: FilesAwaitingDeletes,
     decoding: Arc<DecodingRowGroups>,
     /// Carves the ring memory each file's deleted positions are held in.
     allocator: Option<SlabAllocator>,
 }
 
-impl PositionsRangeDecoder {
-    /// Decode one batch of the range being decoded and take its positions.
-    /// Returns whether a batch was decoded.
-    fn decode_and_collect(&mut self) -> dispatch::UnaryResult<bool> {
-        let Some((batch, row_group_index)) = self.decoder.decode_batch()? else {
-            return Ok(false);
-        };
-        let row_group = self
-            .decoded_row_group
-            .as_ref()
-            .filter(|(index, _)| *index == row_group_index)
-            .map(|(_, row_group)| row_group)
-            .expect("a batch is of the row group whose range is being decoded");
+impl PositionsCollector {
+    /// The row group of index `row_group_index`, which a batch just named.
+    fn find_row_group(&mut self, row_group_index: usize) -> Arc<DecodingRowGroup> {
+        match &self.latest_row_group {
+            Some((index, row_group)) if *index == row_group_index => row_group.clone(),
+            _ => {
+                let row_group = self.decoding.get(row_group_index);
+                self.latest_row_group = Some((row_group_index, row_group.clone()));
+                row_group
+            }
+        }
+    }
+}
+
+impl Unary<RecordBatch, RowGroupBuffer> for PositionsCollector {
+    fn consume(
+        &mut self,
+        batch: RecordBatch,
+        _sender: &mut dyn Sender<RowGroupBuffer>,
+        _io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<()> {
+        let row_group_index = global_row_group(&batch)
+            .values()
+            .as_primitive::<UInt32Type>()
+            .value(0) as usize;
+        let row_group = self.find_row_group(row_group_index);
         let deleted = row_group
             .gathered
             .start_or_continue(&mut self.allocator)
@@ -270,53 +281,13 @@ impl PositionsRangeDecoder {
         // last row of the data file's last row group releases the file.
         let rows = batch.num_rows();
         if row_group.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
+            self.latest_row_group = None;
             self.decoding.remove(row_group_index);
             row_group
                 .gathered
                 .finish_part(&self.files, &mut self.allocator)
                 .map_err(dispatch::UnaryError::Operator)?;
         }
-        Ok(true)
-    }
-}
-
-impl Unary<DecodeRange, RowGroupBuffer> for PositionsRangeDecoder {
-    fn consume(
-        &mut self,
-        range: DecodeRange,
-        _sender: &mut dyn Sender<RowGroupBuffer>,
-        _io: &mut OperatorIO,
-    ) -> dispatch::UnaryResult<()> {
-        let row_group_index = range.metadata().row_group_index;
-        let is_decoded_row_group = self
-            .decoded_row_group
-            .as_ref()
-            .is_some_and(|(index, _)| *index == row_group_index);
-        if !is_decoded_row_group {
-            self.decoded_row_group = Some((row_group_index, self.decoding.get(row_group_index)));
-        }
-        self.decoder.start_range(range)?;
-        self.decode_and_collect()?;
         Ok(())
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        !self.decoder.is_decoding()
-    }
-
-    fn run(
-        &mut self,
-        _sender: &mut dyn Sender<RowGroupBuffer>,
-        _io: &mut OperatorIO,
-    ) -> dispatch::UnaryResult<WorkStatus> {
-        if self.decode_and_collect()? {
-            Ok(WorkStatus::Ran)
-        } else {
-            Ok(WorkStatus::Pending)
-        }
-    }
-
-    fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
-        Ok(self.decoder.finish_ranges())
     }
 }

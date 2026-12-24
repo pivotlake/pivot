@@ -151,43 +151,21 @@ impl Decoder {
         Ok(())
     }
 
-    /// Turns to `range`, which is then decoded a batch at a time (see
-    /// [`decode_batch`](Self::decode_batch)).
-    pub(crate) fn start_range(&mut self, range: DecodeRange) -> dispatch::UnaryResult<()> {
-        assert!(self.active.is_none(), "a decoder takes one range at a time");
-        let request_id = range.metadata().request_id();
-        let mut decoder = match self
-            .idle
-            .iter()
-            .position(|idle| idle.request_id() == request_id)
-        {
-            Some(pos) => self.idle.swap_remove(pos),
-            None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
-                .map_err(crate::op_err)?,
-        };
-        decoder.attach(range).map_err(crate::op_err)?;
-        self.active = Some(decoder);
-        Ok(())
-    }
-
-    /// Whether a range is being decoded.
-    pub(crate) fn is_decoding(&self) -> bool {
-        self.active.is_some()
-    }
-
-    /// Decodes one batch of the range being decoded, retiring the range once
-    /// its rows are all decoded. Returns the batch with the index of the row
-    /// group it is of, or `None` when nothing was decoded.
-    pub(crate) fn decode_batch(&mut self) -> dispatch::UnaryResult<Option<(RecordBatch, usize)>> {
+    /// Emits one batch of the active range, retiring the range once its
+    /// rows are all decoded. Returns whether a batch was decoded.
+    fn produce_batch(
+        &mut self,
+        sender: &mut dyn Sender<RecordBatch>,
+    ) -> dispatch::UnaryResult<bool> {
         let Some(decoder) = self.active.as_mut() else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(batch) = self
             .allocator
             .with(|allocator| decoder.try_read(allocator))
             .map_err(crate::op_err)?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let group = decoder.row_group_index();
         if decoder.exhausted() {
@@ -199,25 +177,6 @@ impl Decoder {
             // still hold.
             self.idle.retain(|idle| !idle.row_group_done());
         }
-        Ok(Some((batch, group)))
-    }
-
-    /// Drops the decoders kept for a next range of their row group, once no
-    /// range can arrive. Returns whether no range is being decoded either.
-    pub(crate) fn finish_ranges(&mut self) -> bool {
-        self.idle.clear();
-        self.active.is_none()
-    }
-
-    /// Emits one batch of the active range. Returns whether a batch was
-    /// decoded.
-    fn produce_batch(
-        &mut self,
-        sender: &mut dyn Sender<RecordBatch>,
-    ) -> dispatch::UnaryResult<bool> {
-        let Some((batch, group)) = self.decode_batch()? else {
-            return Ok(false);
-        };
         // A batch whose rows were all deleted has none to send.
         if batch.num_rows() > 0 {
             self.send(batch, group, sender)?;
@@ -233,13 +192,25 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
         output: &mut dyn Sender<RecordBatch>,
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        self.start_range(range)?;
+        assert!(self.active.is_none(), "a decoder takes one range at a time");
+        let request_id = range.metadata().request_id();
+        let mut decoder = match self
+            .idle
+            .iter()
+            .position(|idle| idle.request_id() == request_id)
+        {
+            Some(pos) => self.idle.swap_remove(pos),
+            None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
+                .map_err(crate::op_err)?,
+        };
+        decoder.attach(range).map_err(crate::op_err)?;
+        self.active = Some(decoder);
         self.produce_batch(output)?;
         Ok(())
     }
 
     fn ready_for_more_work(&mut self) -> bool {
-        !self.is_decoding()
+        self.active.is_none()
     }
 
     fn run(
@@ -255,8 +226,10 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
     }
 
     fn finish(&mut self, _output: &mut dyn Sender<RecordBatch>) -> dispatch::UnaryResult<bool> {
-        // No range arrives after this.
-        Ok(self.finish_ranges())
+        // No range arrives after this, so the decoders kept for a next range
+        // are done with.
+        self.idle.clear();
+        Ok(self.active.is_none())
     }
 }
 

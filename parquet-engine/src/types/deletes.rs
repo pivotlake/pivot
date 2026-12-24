@@ -34,7 +34,8 @@ pub type OpenDeletedPositions =
     Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
-/// delete to those collected so far, on any number of workers at once.
+/// delete to those collected so far, on any number of workers at once. The
+/// batch holds the columns the file is read by first, in their order.
 pub type CollectDeletedPositions =
     Arc<dyn Fn(&RecordBatch, &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
 
