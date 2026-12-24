@@ -287,6 +287,40 @@ impl Function {
         }
     }
 
+    /// Whether a call to this function can fail the query over some values
+    /// (see [`Expression::can_fail`]).
+    pub fn can_fail(&self) -> bool {
+        match self {
+            Function::Contains(_)
+            | Function::Prefix(_)
+            | Function::Suffix(_)
+            | Function::Like(_)
+            | Function::Length(_)
+            | Function::ByteLength(_)
+            | Function::FormatBytes(_)
+            | Function::RegexpReplace(_)
+            | Function::RegexpExtract(_)
+            | Function::RegexpFullMatch(_)
+            | Function::RegexpJitReplace(_)
+            | Function::Concat(_)
+            | Function::Substring(_)
+            | Function::DatePart(_)
+            | Function::StructPack(_)
+            | Function::StructExtract(_) => false,
+            Function::Arithmetic(_)
+            | Function::Divide(_)
+            | Function::Round(_)
+            | Function::Logarithm(_)
+            | Function::DateTrunc(_)
+            | Function::TimeBucket(_)
+            | Function::IntervalArithmetic(_)
+            | Function::TemporalConvert(_)
+            | Function::NormalizedInterval(_)
+            | Function::DropCache => true,
+            Function::VariantGet(get) => get.can_fail(),
+        }
+    }
+
     /// The type a call to this function yields.
     pub fn result_type(&self) -> Type {
         match self {

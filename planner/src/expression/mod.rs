@@ -252,56 +252,89 @@ impl Expression {
     }
 
     /// Visit every column reference in this expression, in expression order.
+    pub fn visit_column_refs_mut(&mut self, visit: &mut impl FnMut(&mut Ref)) {
+        self.visit_mut(&mut |expression| {
+            if let Expression::Ref(reference) = expression {
+                visit(reference);
+            }
+            true
+        });
+    }
+
+    /// Visit this expression, then the expressions under it, in expression
+    /// order. `visit` returns whether to go on to the expressions under the one
+    /// it was given, so it can replace a whole subexpression and stop there.
     /// An exhaustive walk keeps transformations over bound references in one
     /// place instead of making each transformation know every expression
     /// shape.
-    pub fn visit_column_refs_mut(&mut self, visit: &mut impl FnMut(&mut Ref)) {
+    pub fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Expression) -> bool) {
+        if !visit(self) {
+            return;
+        }
         match self {
-            Expression::Ref(r) => visit(r),
-            Expression::Constant(_) => {}
+            Expression::Ref(_) | Expression::Constant(_) => {}
             Expression::Compare(c) => {
-                c.left.visit_column_refs_mut(visit);
-                c.right.visit_column_refs_mut(visit);
+                c.left.visit_mut(visit);
+                c.right.visit_mut(visit);
             }
             Expression::Between(b) => {
-                b.input.visit_column_refs_mut(visit);
-                b.lower.visit_column_refs_mut(visit);
-                b.upper.visit_column_refs_mut(visit);
+                b.input.visit_mut(visit);
+                b.lower.visit_mut(visit);
+                b.upper.visit_mut(visit);
             }
             Expression::AggregateFunc(a) => {
                 for argument in a.arguments_mut() {
-                    argument.visit_column_refs_mut(visit);
+                    argument.visit_mut(visit);
                 }
             }
             Expression::Function(f) => {
-                f.for_each_argument_mut(&mut |argument| argument.visit_column_refs_mut(visit));
+                f.for_each_argument_mut(&mut |argument| argument.visit_mut(visit));
             }
             Expression::InList(l) => {
-                l.input.visit_column_refs_mut(visit);
+                l.input.visit_mut(visit);
                 for value in &mut l.values {
-                    value.visit_column_refs_mut(visit);
+                    value.visit_mut(visit);
                 }
             }
             Expression::Conjunction(c) => {
                 for child in &mut c.children {
-                    child.visit_column_refs_mut(visit);
+                    child.visit_mut(visit);
                 }
             }
             Expression::Case(c) => {
                 for check in &mut c.checks {
-                    check.when.visit_column_refs_mut(visit);
-                    check.then.visit_column_refs_mut(visit);
+                    check.when.visit_mut(visit);
+                    check.then.visit_mut(visit);
                 }
-                c.else_expr.visit_column_refs_mut(visit);
+                c.else_expr.visit_mut(visit);
             }
             Expression::MaybeError(m) => {
-                m.check.visit_column_refs_mut(visit);
-                m.message.visit_column_refs_mut(visit);
-                m.value.visit_column_refs_mut(visit);
+                m.check.visit_mut(visit);
+                m.message.visit_mut(visit);
+                m.value.visit_mut(visit);
             }
-            Expression::Not(n) => n.input.visit_column_refs_mut(visit),
-            Expression::IsNull(n) => n.input.visit_column_refs_mut(visit),
-            Expression::Cast(c) => c.source.visit_column_refs_mut(visit),
+            Expression::Not(n) => n.input.visit_mut(visit),
+            Expression::IsNull(n) => n.input.visit_mut(visit),
+            Expression::Cast(c) => c.source.visit_mut(visit),
+        }
+    }
+
+    /// Whether this expression can fail the query over some values, whatever the
+    /// expressions under it do. A filter that can may be relying on the filters
+    /// before it to drop those values.
+    pub fn can_fail(&self) -> bool {
+        match self {
+            Expression::Cast(_) | Expression::MaybeError(_) | Expression::AggregateFunc(_) => true,
+            Expression::Function(function) => function.can_fail(),
+            Expression::Ref(_)
+            | Expression::Constant(_)
+            | Expression::Compare(_)
+            | Expression::Between(_)
+            | Expression::InList(_)
+            | Expression::Conjunction(_)
+            | Expression::Case(_)
+            | Expression::Not(_)
+            | Expression::IsNull(_) => false,
         }
     }
 

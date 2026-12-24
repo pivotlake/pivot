@@ -32,6 +32,12 @@ impl VariantGet {
         self.as_type.clone().unwrap_or(Type::Variant)
     }
 
+    /// Whether the read can meet a value it cannot convert. Every value has a
+    /// text form.
+    pub fn can_fail(&self) -> bool {
+        !matches!(self.as_type, None | Some(Type::Utf8))
+    }
+
     /// Returns whether a variant can be read as `t`.
     pub(crate) fn supports_cast_to(t: &Type) -> bool {
         !matches!(t, Type::Variant)
