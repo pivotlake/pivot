@@ -1,4 +1,4 @@
-//! Locate the pages covering a range of rows in a column chunk.
+//! Locate the pages holding a read's selected rows in a column chunk.
 //! The footer points to each chunk's offset index. Each index entry gives
 //! the file offset, compressed size and first row of one data page.
 
@@ -9,6 +9,7 @@ use dispatch::io::FileRange;
 
 use crate::thrift::footer::{FileMetaData, OffsetIndex};
 use crate::thrift::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
+use crate::types::metadata::RowSelection;
 use crate::types::table::{Error, Result};
 
 /// One data page of a column chunk.
@@ -22,63 +23,80 @@ pub struct PageLocation {
     pub first_row: u32,
 }
 
-impl PageLocation {
-    /// The offset index lists pages in row order, starting at row zero.
-    pub(crate) fn containing_row(pages: &[Self], row: u32) -> Option<&Self> {
-        let end = pages.partition_point(|page| page.first_row <= row);
-        pages[..end].last()
-    }
-}
-
-/// Whole pages covering a contiguous range of input rows in one leaf.
+/// The pages of one leaf that hold the rows a read selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeafPages {
     /// The chunk's dictionary page, if it has one.
     pub dictionary_page: Option<FileRange>,
-    /// Contiguous data pages covering the requested rows. The first and last
-    /// pages can include extra rows.
-    pub data_pages: FileRange,
+    /// The data pages holding a selected row, in file order. A page can hold
+    /// other rows too, and pages with no selected row are left out.
+    pub data_pages: Vec<SelectedPage>,
+}
+
+/// A data page that holds a selected row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedPage {
+    pub location: PageLocation,
+    /// Every row of the page, counted from the first row of its row group.
+    pub rows: Range<u32>,
 }
 
 impl LeafPages {
-    /// A partial read can skip data pages between the dictionary and the
-    /// first requested page. The indexer still receives them in file order.
+    /// The bytes to read, in file order. Pages that follow each other in the
+    /// file are read together.
     pub(crate) fn file_ranges(&self) -> impl Iterator<Item = FileRange> {
-        let data = self.data_pages;
-        let ranges = match self.dictionary_page {
-            Some(page) if page.offset + page.len == data.offset => {
-                // A read starting at the first data page needs only one IO.
-                [None, Some(FileRange::new(page.offset, page.len + data.len))]
+        let data_pages = self.data_pages.iter().map(|page| {
+            FileRange::new(
+                page.location.offset as usize,
+                page.location.compressed_size as usize,
+            )
+        });
+        let mut ranges: Vec<FileRange> = Vec::new();
+        for page in self.dictionary_page.into_iter().chain(data_pages) {
+            match ranges.last_mut() {
+                Some(previous) if previous.offset + previous.len == page.offset => {
+                    previous.len += page.len;
+                }
+                _ => ranges.push(page),
             }
-            dictionary => [dictionary, Some(data)],
-        };
-        ranges.into_iter().flatten()
+        }
+        ranges.into_iter()
     }
 
-    pub(crate) fn for_rows(
+    /// The pages of `leaf` holding a row of `selection`. Returns `None` when
+    /// the read takes the whole chunk: every row is selected, or the file does
+    /// not say where the chunk's pages are.
+    pub(crate) fn for_selection(
         group: &crate::RowGroupMetadata,
         leaf: usize,
-        rows: &Range<u32>,
+        selection: &RowSelection,
     ) -> Option<Self> {
         let chunk = &group.columns[leaf];
-        if chunk.absent || chunk.pages.is_empty() || rows.is_empty() {
+        if matches!(selection, RowSelection::All) || chunk.absent || chunk.pages.is_empty() {
             return None;
         }
-
-        // The first page starts at zero. Find the pages containing the
-        // first and last requested rows, including any extra rows at either edge.
         let pages = group.list_pages(leaf);
-        let first_data_page = PageLocation::containing_row(pages, rows.start)?;
-        let last_data_page = PageLocation::containing_row(pages, rows.end - 1)?;
-        let data_pages_end_offset = last_data_page.offset + last_data_page.compressed_size as u64;
+        let page_ends = pages[1..]
+            .iter()
+            .map(|next| next.first_row)
+            .chain([group.num_rows as u32]);
+        let data_pages: Vec<SelectedPage> = pages
+            .iter()
+            .zip(page_ends)
+            .map(|(&location, end)| SelectedPage {
+                location,
+                rows: location.first_row..end,
+            })
+            .filter(|page| selection.selects_any_of(&page.rows))
+            .collect();
+        if data_pages.is_empty() {
+            return None;
+        }
         Some(Self {
             dictionary_page: chunk.dictionary_page_offset.map(|offset| {
                 FileRange::new(offset as usize, (chunk.data_page_offset - offset) as usize)
             }),
-            data_pages: FileRange::new(
-                first_data_page.offset as usize,
-                (data_pages_end_offset - first_data_page.offset) as usize,
-            ),
+            data_pages,
         })
     }
 }

@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema};
-use dispatch::io::FileRange;
 use dispatch::{DataFlowDispatcher, Dispatch, Projection};
 use object_storage::DataFile;
 use parquet::arrow::ArrowWriter;
@@ -368,11 +367,8 @@ fn gathers_the_remainder_of_a_split_input_group() {
     assert!(values.into_iter().eq(0..ROWS_IN_FIRST_FETCH as i64 + 4));
 }
 
-fn page_span(pages: &[PageLocation]) -> FileRange {
-    let first = pages.first().unwrap();
-    let last = pages.last().unwrap();
-    let end = last.offset + last.compressed_page_size as i64;
-    FileRange::new(first.offset as usize, (end - first.offset) as usize)
+fn page_offsets(pages: &[PageLocation]) -> Vec<u64> {
+    pages.iter().map(|page| page.offset as u64).collect()
 }
 
 fn last_group_page_locations(directory: &TempDir, leaf_index: usize) -> Vec<PageLocation> {
@@ -384,17 +380,22 @@ fn last_group_page_locations(directory: &TempDir, leaf_index: usize) -> Vec<Page
         .to_vec()
 }
 
-fn requested_spans(table: &ParquetTable, group: usize, rows: Range<u32>) -> Vec<FileRange> {
-    let request = QueryRowGroupMetadata::new(
-        table,
-        group,
-        RowSelection::Range(rows),
-        Arc::new(Projection::columns([1])),
-    );
+/// Where the data pages start that a read of `selection` asks for in the
+/// second column of row group `group`, for each leaf of the column.
+fn requested_page_offsets(
+    table: &ParquetTable,
+    group: usize,
+    selection: RowSelection,
+) -> Vec<Vec<u64>> {
+    let request =
+        QueryRowGroupMetadata::new(table, group, selection, Arc::new(Projection::columns([1])));
     request
         .projected_leaves()
         .into_iter()
-        .map(|leaf| request.selected_pages(leaf).unwrap().data_pages)
+        .map(|leaf| {
+            let pages = request.selected_pages(leaf).unwrap().data_pages;
+            pages.iter().map(|page| page.location.offset).collect()
+        })
         .collect()
 }
 
@@ -403,11 +404,28 @@ fn requests_include_whole_pages_covering_the_range() {
     let (directory, table) = table_with_split_last_group(&["price"]);
     let pages = last_group_page_locations(&directory, 1);
 
-    let first = requested_spans(&table, 1, 0..4);
-    let second = requested_spans(&table, 1, 4..8);
+    let first = requested_page_offsets(&table, 1, RowSelection::Range(0..4));
+    let second = requested_page_offsets(&table, 1, RowSelection::Range(4..8));
 
-    assert_eq!(first, [page_span(&pages[..2])]);
-    assert_eq!(second, [page_span(&pages[1..])]);
+    assert_eq!(first, [page_offsets(&pages[..2])]);
+    assert_eq!(second, [page_offsets(&pages[1..])]);
+}
+
+#[test]
+fn requests_leave_out_the_pages_between_selected_rows() {
+    let (directory, table) = table_with_split_last_group(&["price"]);
+    let pages = last_group_page_locations(&directory, 1);
+
+    let requested = requested_page_offsets(&table, 1, RowSelection::Indices(vec![0, 7].into()));
+
+    assert!(pages.len() > 2);
+    assert_eq!(
+        requested,
+        [page_offsets(&[
+            pages[0].clone(),
+            pages.last().unwrap().clone()
+        ])]
+    );
 }
 
 #[test]
@@ -699,11 +717,11 @@ fn allows_required_struct_fields_to_become_nullable() {
 fn partial_fetch_requests_both_leaves_of_a_nested_column() {
     let (directory, table) = write_table(&[vec![nested_rows()]]);
     let expected =
-        [1, 2].map(|leaf_index| page_span(&last_group_page_locations(&directory, leaf_index)));
+        [1, 2].map(|leaf_index| page_offsets(&last_group_page_locations(&directory, leaf_index)));
 
-    let spans = requested_spans(&table, 0, 0..19);
+    let requested = requested_page_offsets(&table, 0, RowSelection::Range(0..19));
 
-    assert_eq!(spans, expected);
+    assert_eq!(requested, expected);
 }
 
 fn rows_with_seven_non_key_columns() -> RecordBatch {

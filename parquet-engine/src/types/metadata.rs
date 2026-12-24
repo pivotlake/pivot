@@ -397,6 +397,22 @@ pub enum RowSelection {
     Indices(Arc<[u32]>),
 }
 
+impl RowSelection {
+    /// Whether any of `rows`, positions in the row group, is selected.
+    pub(crate) fn selects_any_of(&self, rows: &Range<u32>) -> bool {
+        match self {
+            RowSelection::All => !rows.is_empty(),
+            RowSelection::Range(selected) => {
+                selected.start.max(rows.start) < selected.end.min(rows.end)
+            }
+            RowSelection::Indices(indices) => {
+                let next = indices.partition_point(|&index| index < rows.start);
+                indices.get(next).is_some_and(|&index| index < rows.end)
+            }
+        }
+    }
+}
+
 /// One allocation per read, shared by its pages and decode ranges.
 /// A second read of the same row group gets independent state.
 #[derive(Default)]
@@ -507,13 +523,10 @@ impl QueryRowGroupMetadata {
         plan_leaves(&reads).file_leaves
     }
 
-    /// With an offset index a contiguous selection only needs the pages
-    /// it overlaps. Otherwise read the full chunk and filter in the indexer.
+    /// The pages of `leaf` this read needs. Returns `None` when it reads the
+    /// whole chunk, and the indexer then masks the rows not selected.
     pub fn selected_pages(&self, leaf: usize) -> Option<LeafPages> {
-        match self.selection() {
-            RowSelection::Range(rows) => LeafPages::for_rows(self.get_metadata(), leaf, rows),
-            _ => None,
-        }
+        LeafPages::for_selection(self.get_metadata(), leaf, self.selection())
     }
 
     /// The compressed bytes of the chunks a read of the projection fetches.
