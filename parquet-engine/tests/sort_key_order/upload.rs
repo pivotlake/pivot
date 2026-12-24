@@ -56,6 +56,7 @@ pub fn compact_with_columns(
         CompactionSize {
             row_group_rows: group_rows.unwrap_or(ROW_GROUP_ROWS),
             target_file_bytes: usize::MAX,
+            max_waiting_bytes_in_memory: usize::MAX,
         },
     );
     // An empty connection ends the capture even if planning failed before any PUT.

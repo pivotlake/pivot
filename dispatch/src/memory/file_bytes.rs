@@ -16,17 +16,18 @@
 //! finding the run holding that byte and continuing from partway into it.
 
 use crate::memory::slab::{FrozenSlab, Slab, SlabAllocator};
+use bytes::Bytes;
 
-/// The bytes of one output file, as the runs they were produced in. The runs
-/// are frozen: a file's bytes are never changed once they are in it, only
-/// written out, and freezing is what lets the same slab also be held
-/// elsewhere, as a spilled buffer's rows are.
+/// The bytes of one output file, as the runs they were produced in, or read
+/// back from a file in. The runs are frozen: a file's bytes are never changed
+/// once they are in it, only written out, and freezing is what lets the same
+/// slab also be held elsewhere, as a spilled buffer's rows are.
 ///
 /// Every run is ring memory, so the last owner has to drop on a dispatch
 /// worker: releasing a slab reaches the worker's memory context.
 #[derive(Default)]
 pub struct FileBytes {
-    runs: Vec<FrozenSlab>,
+    runs: Vec<Bytes>,
     len: usize,
 }
 
@@ -45,6 +46,13 @@ impl FileBytes {
     /// Append a run that is already frozen, which may also be held elsewhere.
     pub fn push_frozen_slab(&mut self, run: FrozenSlab) {
         self.len += run.size();
+        self.runs.push(Bytes::from_owner(run));
+    }
+
+    /// Append a run that a direct read brought back into ring memory, as a
+    /// [`ReadData`](crate::ReadData) holds it.
+    pub fn push_read_back(&mut self, run: Bytes) {
+        self.len += run.len();
         self.runs.push(run);
     }
 
@@ -61,13 +69,13 @@ impl FileBytes {
         let mut index = 0;
         while remaining > 0 {
             let run = &mut self.runs[index];
-            if remaining < run.size() {
+            if remaining < run.len() {
                 let suffix = run.split_off(remaining);
                 self.runs.insert(index + 1, suffix);
                 index += 1;
                 break;
             }
-            remaining -= run.size();
+            remaining -= run.len();
             index += 1;
         }
         let suffix = Self {
@@ -130,7 +138,7 @@ impl FileBytes {
 
     /// The runs in order. Concatenated, they are the file.
     pub fn runs(&self) -> impl Iterator<Item = &[u8]> {
-        self.runs.iter().map(FrozenSlab::as_slice)
+        self.runs.iter().map(|run| &run[..])
     }
 
     /// Everything left to write once `offset` bytes have been written, run by
@@ -144,7 +152,7 @@ impl FileBytes {
         );
         let mut run_start = 0;
         self.runs.iter().filter_map(move |run| {
-            let bytes = run.as_slice();
+            let bytes = &run[..];
             let start = run_start;
             run_start += bytes.len();
             if offset >= start + bytes.len() {
@@ -170,7 +178,7 @@ impl FileBytes {
         );
         let mut start = 0;
         for run in &self.runs {
-            let bytes = run.as_slice();
+            let bytes = &run[..];
             if offset < start + bytes.len() {
                 return &bytes[offset - start..];
             }
@@ -258,6 +266,17 @@ mod tests {
         assert_eq!(file.run_at(4), b"efgh");
         assert_eq!(file.run_at(7), b"h");
         assert_eq!(file.run_at(8), b"");
+    }
+
+    #[test]
+    fn a_run_read_back_splits_like_a_produced_one() {
+        let (mut file, _allocator) = file(&[b"abc"]);
+
+        file.push_read_back(Bytes::from_static(b"defg"));
+        let rest = file.split_off(5);
+
+        assert_eq!(written(&file), b"abcde");
+        assert_eq!(written(&rest), b"fg");
     }
 
     #[test]

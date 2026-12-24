@@ -36,10 +36,21 @@ fn compact(
     target: usize,
 ) -> Vec<bytes::Bytes> {
     let dispatcher = common::dispatch_with_buffers(4, 256);
-    let (_directory, table) = common::parquet_table(&dispatcher, std::slice::from_ref(rows), false);
+    compact_on(&dispatcher, store, rows, sort_keys, target, usize::MAX)
+}
+
+fn compact_on(
+    dispatcher: &common::DispatchGuard,
+    store: Arc<dyn ObjectStore>,
+    rows: &RecordBatch,
+    sort_keys: &[String],
+    target: usize,
+    max_waiting_bytes_in_memory: usize,
+) -> Vec<bytes::Bytes> {
+    let (_directory, table) = common::parquet_table(dispatcher, std::slice::from_ref(rows), false);
     let directory = ObjectPath::new("output");
     let files = compact_to_object_store(
-        &dispatcher,
+        dispatcher,
         &table,
         parquet_engine::writing::compactions::InputOrder::Sorted(sort_keys),
         store.clone(),
@@ -48,6 +59,7 @@ fn compact(
         parquet_engine::writing::compactions::CompactionSize {
             row_group_rows: parquet_engine::writing::ROW_GROUP_ROWS,
             target_file_bytes: target,
+            max_waiting_bytes_in_memory,
         },
     )
     .unwrap();
@@ -113,6 +125,38 @@ fn multipart_round_trip_keeps_row_groups_contiguous() {
     assert_eq!(files.len(), 1);
     assert!(files[0].len() >= target_bytes);
     assert_eq!(reader.metadata().num_row_groups(), 3);
+    assert_contiguous(reader.metadata());
+    let batches = reader
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        arrow_select::concat::concat_batches(&rows.schema(), &batches).unwrap(),
+        rows
+    );
+}
+
+#[test]
+fn row_groups_spilled_while_they_wait_are_read_back_in_order() {
+    let Some(backend) = test_support::s3("compaction-spill") else {
+        return;
+    };
+    let spill_directory = tempfile::tempdir().unwrap();
+    let dispatcher = common::dispatch_spilling_into(4, 256, spill_directory.path());
+    let rows = input(4 * ROW_GROUP_ROWS + 1);
+
+    let files = compact_on(
+        &dispatcher,
+        backend.store.into(),
+        &rows,
+        &["key".into()],
+        usize::MAX,
+        0,
+    );
+    let reader = ParquetRecordBatchReaderBuilder::try_new(files[0].clone()).unwrap();
+
+    assert_eq!(files.len(), 1);
     assert_contiguous(reader.metadata());
     let batches = reader
         .build()

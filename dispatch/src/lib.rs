@@ -215,6 +215,8 @@ pub struct DataFlowDispatcher {
     waker_set: WakerSet,
     /// Total ring slots across all nodes, used to size group-by working memory.
     buffers: usize,
+    /// Where the pool's workers spill to, if the pool was given a directory.
+    spill_directory: Option<SpillDirectory>,
     /// Shared by every clone so arbitrary single-worker stages rotate across
     /// this pool rather than accumulating on its first worker.
     next_worker: Arc<AtomicUsize>,
@@ -339,6 +341,12 @@ impl DataFlowDispatcher {
     /// worker.
     pub fn worker_count(&self) -> usize {
         self.topology.total_workers()
+    }
+
+    /// The directory this pool spills to. `None` for a pool that spills
+    /// nothing.
+    pub fn spill_directory(&self) -> Option<&SpillDirectory> {
+        self.spill_directory.as_ref()
     }
 
     /// Wake workers when shared state changes outside a dispatch channel.
@@ -555,6 +563,7 @@ impl Dispatch {
                 topology,
                 waker_set: waker_set.clone(),
                 buffers: layout.total_slots(),
+                spill_directory,
                 next_worker: Arc::new(AtomicUsize::new(0)),
                 shutdown_flag: should_exit.clone(),
                 #[cfg(feature = "perf")]
