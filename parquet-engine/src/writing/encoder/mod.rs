@@ -113,7 +113,7 @@ impl<V: ColumnValues> LeafPlan<V> {
         let dictionary = dictionary::collect_distinct_values(&leaf.values)?;
         let (pages, data_page_encoding, statistics) = if let Some(entries) = dictionary {
             // Distinct values give the same bounds without scanning repeated rows.
-            let statistics = leaf_statistics(&leaf, std::slice::from_ref(&entries.values));
+            let statistics = leaf_statistics(&leaf, &entries.list_values_to_bound());
             let pages = Pages::Dictionary {
                 entries,
                 rows: leaf.rows(),

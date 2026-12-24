@@ -29,6 +29,7 @@ crossbeam-queue = { workspace = true }
 indexmap = "2"
 uuid = { version = "1", features = ["v4"] }
 ahash = { workspace = true }
+hashbrown = { workspace = true }
 # The custom stats a scan reports about its row groups for live stats.
 serde_json = { workspace = true }
 roaring = { workspace = true }
