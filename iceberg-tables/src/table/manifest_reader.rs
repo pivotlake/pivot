@@ -415,7 +415,7 @@ impl<'t> ManifestReader<'t> {
     /// first the cache lets go of, while the cache has room for it. A
     /// delete manifest one of whose entries is refused fails the plan, and
     /// no part of it is stored.
-    fn parse_manifests(
+    fn read_and_cache_manifests(
         &mut self,
         manifests: &[&ListedManifest],
         wants: &mut PartitionCheck<'_>,
@@ -455,7 +455,7 @@ impl<'t> ManifestReader<'t> {
 
     /// Keep what the plan reads of `grouped`, the parsed manifest `listed`
     /// names, and store every part of it in the cache: see
-    /// [`parse_manifests`](Self::parse_manifests).
+    /// [`read_and_cache_manifests`](Self::read_and_cache_manifests).
     fn keep_parts(
         &mut self,
         listed: &ListedManifest,
@@ -672,7 +672,7 @@ impl<'t> ManifestReader<'t> {
         wants: &mut PartitionCheck<'_>,
     ) -> Result<Vec<Arc<ManifestPartitions>>> {
         let missing = self.find_partitions(manifests);
-        self.parse_manifests(&missing, wants)?;
+        self.read_and_cache_manifests(&missing, wants)?;
         Ok(manifests
             .iter()
             .map(|manifest| Arc::clone(&self.partitions[manifest.path()]))
@@ -784,7 +784,7 @@ impl<'t> ManifestReader<'t> {
             .map(|(manifest, _)| *manifest)
             .filter(|manifest| unparsed_paths.insert(manifest.path()))
             .collect();
-        self.parse_manifests(&unparsed, wants)?;
+        self.read_and_cache_manifests(&unparsed, wants)?;
         // A manifest just parsed holds no file of a partition it kept
         // nothing for.
         for (manifest, partition) in unresolved {
@@ -890,10 +890,9 @@ impl<'t> ManifestReader<'t> {
             }
         }
         let wanted: HashSet<&Partition> = matched.iter().map(|held| &*held.partition).collect();
-        self.parse_manifests(
-            &unparsed,
-            &mut |partition| Ok(wanted.contains(&**partition)),
-        )?;
+        self.read_and_cache_manifests(&unparsed, &mut |partition| {
+            Ok(wanted.contains(&**partition))
+        })?;
         // A manifest just parsed holds no delete file of a partition it
         // kept nothing for.
         for (manifest, partition) in unknown {
