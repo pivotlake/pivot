@@ -205,18 +205,22 @@ impl ParquetTable {
         Ok(Self::new(row_groups))
     }
 
-    /// How many rows the table holds, summed over its row groups' footers less
-    /// their deleted rows: the exact count with no data pages read.
+    /// How many rows the table holds, summed over its row groups' footers:
+    /// the exact count with no data pages read.
     ///
     /// # Panics
     ///
-    /// When some of a file's deleted positions are still to be read: the
-    /// table format that left them to the scan counts the table's rows.
+    /// When a file has deleted rows: the table format that left their
+    /// positions to the scan counts the table's rows.
     pub fn total_rows(&self) -> i64 {
-        self.row_groups
-            .iter()
-            .map(|row_group| row_group.num_rows - row_group.count_deleted_rows() as i64)
-            .sum()
+        let count_stored_rows = |row_group: &Arc<RowGroupMetadata>| {
+            assert!(
+                row_group.deletes.is_none(),
+                "the rows of a file with deleted rows are counted once those are read"
+            );
+            row_group.num_rows
+        };
+        self.row_groups.iter().map(count_stored_rows).sum()
     }
 
     /// The `column`'s lower and upper bound over every row group, folded from
@@ -1108,7 +1112,7 @@ pub fn is_variant_field(field: &Field) -> bool {
 mod tests {
     use super::*;
     use crate::PushedPredicate;
-    use crate::test_utils::deleted_rows;
+    use crate::test_utils::build_unread_deletes;
     use crate::types::metadata::ColumnStatistics;
     use arrow_array::{
         BinaryViewArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, Scalar,
@@ -1160,9 +1164,9 @@ mod tests {
         bound.expect("bound should be present").into_inner()
     }
 
-    /// A table of two row groups, `[1, 9, 9]` and `[2, 9, 9]`, with the rows
-    /// `deleted` of each row group marked deleted.
-    fn two_row_groups_with_deleted(deleted: [&[u32]; 2]) -> (TempDir, ParquetTable) {
+    /// A table of two row groups, `[1, 9, 9]` and `[2, 9, 9]`, each marked
+    /// with deletes where `has_deletes` says so.
+    fn two_row_groups_with_deletes(has_deletes: [bool; 2]) -> (TempDir, ParquetTable) {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 9, 9, 2, 9, 9]));
         let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
         let dir = TempDir::new().unwrap();
@@ -1176,9 +1180,8 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let mut table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
-        for (row_group, rows) in table.row_groups_mut().iter_mut().zip(deleted) {
-            let row_group = Arc::get_mut(row_group).unwrap();
-            row_group.deletes = deleted_rows(row_group.file_row_offset, rows);
+        for (row_group, has_deletes) in table.row_groups_mut().iter_mut().zip(has_deletes) {
+            Arc::get_mut(row_group).unwrap().deletes = has_deletes.then(build_unread_deletes);
         }
         (dir, table)
     }
@@ -1194,8 +1197,8 @@ mod tests {
 
     #[test]
     fn a_bound_held_by_a_row_group_with_deleted_rows_is_no_bound() {
-        let (_dir, deleted_in_second) = two_row_groups_with_deleted([&[], &[0]]);
-        let (_dir, deleted_in_first) = two_row_groups_with_deleted([&[0], &[]]);
+        let (_dir, deleted_in_second) = two_row_groups_with_deletes([false, true]);
+        let (_dir, deleted_in_first) = two_row_groups_with_deletes([true, false]);
 
         let (min, max) = deleted_in_second
             .column_min_max(0)
@@ -1266,13 +1269,6 @@ mod tests {
         let min_max = table.column_min_max(0);
 
         assert!(min_max.is_none());
-    }
-
-    #[test]
-    fn total_rows_leaves_out_deleted_rows() {
-        let (_dir, table) = two_row_groups_with_deleted([&[0, 2], &[1]]);
-
-        assert_eq!(table.total_rows(), 3);
     }
 
     #[test]

@@ -577,7 +577,21 @@ fn rejects_deleted_rows() {
     let mut files =
         load_file_row_groups(test_dispatcher(), &[file], TableColumns::by_name([])).unwrap();
     let mut input = files.pop().unwrap();
-    input.mark_deletes(FileDeletes::from_positions([1].into_iter().collect()));
+    let deleted_positions = UnreadDeletes::Blob(DeletedPositionsBlob {
+        slice: object_storage::FileSlice {
+            file: DataFile::local(directory.path().join("deleted.bin"), 8),
+            range: FileRange::new(0, 8),
+        },
+        open: Arc::new(|bytes, row_count| {
+            let len = bytes.len();
+            Ok(DeletionBitmap::from_roaring(
+                bytes,
+                0..len,
+                Some(row_count),
+            )?)
+        }),
+    });
+    input.mark_deletes(FileDeletes::new(deleted_positions, None));
     let table = Arc::new(ParquetTable::new(input.row_groups));
 
     let outcomes = [vec![], vec!["key".into()]].map(|keys| compact(&table, &keys, None));
@@ -588,32 +602,6 @@ fn rejects_deleted_rows() {
             Err(MultipartError::Plan(SortKeyOrderError::DeletedRows))
         ));
     }
-}
-
-#[test]
-fn rejects_a_file_whose_deleted_positions_are_still_to_be_read() {
-    let (directory, _) = write_table(&[vec![row_group_of_keys([1, 2, 3])]]);
-    let path = directory.path().join("input-0.parquet");
-    let file = DataFile::local(path.clone(), path.metadata().unwrap().len());
-    let mut files =
-        load_file_row_groups(test_dispatcher(), &[file], TableColumns::by_name([])).unwrap();
-    let mut input = files.pop().unwrap();
-    let unread = UnreadDeletes::Blob(DeletedPositionsBlob {
-        slice: object_storage::FileSlice {
-            file: DataFile::local("deleted.bin".into(), 8),
-            range: dispatch::io::FileRange::new(0, 8),
-        },
-        open: Arc::new(|_, _| Ok(DeletionBitmap::from_treemap(&roaring::RoaringTreemap::new()))),
-    });
-    input.mark_deletes(FileDeletes::new(None, Some(unread), None));
-    let table = Arc::new(ParquetTable::new(input.row_groups));
-
-    let outcome = compact(&table, &["key".into()], None);
-
-    assert!(matches!(
-        outcome,
-        Err(MultipartError::Plan(SortKeyOrderError::DeletedRows))
-    ));
 }
 
 #[test]

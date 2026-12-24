@@ -100,7 +100,7 @@ mod sort_key_merge_executor;
 pub use error::{MultipartError, SortKeyOrderError};
 use std::sync::Arc;
 
-use crate::{FileRowGroups, ParquetTable, RowGroupMetadata, TableColumns};
+use crate::{FileRowGroups, ParquetTable, TableColumns};
 use column_encoder::{LeafEncoder, PageEncoder};
 use crossbeam_queue::SegQueue;
 use dispatch::{DataFlowDispatcher, DefaultUnaryFactory, shared_work_queue_waking_io_waiters};
@@ -145,12 +145,8 @@ pub fn compact_to_object_store(
     }
     // Both scans must agree on physical positions. Reject deletes before
     // starting either scan so deleted values can never reappear in the output.
-    // A file whose deleted positions are still to be read may have some.
-    let may_have_deleted_rows = |group: &Arc<RowGroupMetadata>| {
-        let deletes = group.deletes.as_ref();
-        deletes.is_some_and(|deletes| deletes.may_delete_from(group.file_positions()))
-    };
-    if table.row_groups().iter().any(may_have_deleted_rows) {
+    let mut row_groups = table.row_groups().iter();
+    if row_groups.any(|group| group.deletes.is_some()) {
         return Err(SortKeyOrderError::DeletedRows.into());
     }
     let group_count = (table.total_rows() as usize).div_ceil(size.row_group_rows);

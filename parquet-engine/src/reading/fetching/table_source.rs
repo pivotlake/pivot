@@ -266,7 +266,7 @@ fn unpack_row_group_index(handout_key: u128) -> usize {
     handout_key as u32 as usize
 }
 
-/// A data file some of whose deleted positions are still to be read, as it
+/// A data file whose deleted positions are still to be read, as it
 /// waits in a queue: its row groups a scan may read, which wait for the
 /// positions, are held as their indices in the table.
 struct QueuedFile {
@@ -280,7 +280,7 @@ struct QueuedFile {
     kept_rows_key: Option<DeletedRowsKey>,
 }
 
-/// A data file some of whose deleted positions are still to be read, with
+/// A data file whose deleted positions are still to be read, with
 /// the row groups of it the scan's filter did not prune, which wait for a
 /// read of them. Whoever takes it off a queue reads the positions for those
 /// row groups.
@@ -1129,7 +1129,7 @@ impl LazyScanQueues {
 }
 
 /// Whether a scan of `table` has a file whose deleted positions it is still
-/// to read: one with positions planning left unread and a row group whose
+/// to read: one with deleted positions and a row group whose
 /// live rows `counted_live_rows` does not count (see
 /// [`create_scan_source`]). It is told from the table's metadata, so a scan
 /// knows which stages it has before its queues are filled.
@@ -1145,7 +1145,7 @@ pub(crate) fn has_files_awaiting_deletes(
 
 /// The deletes of the file of `row_group`, the row group at `index` of a
 /// scan's table, when the scan reads the row group only once it has read the
-/// file's deleted positions: some are still to be read, and
+/// file's deleted positions: the file has some, and
 /// `counted_live_rows` does not count the row group's live rows.
 fn find_awaited_deletes<'a>(
     row_group: &'a RowGroupMetadata,
@@ -1154,7 +1154,7 @@ fn find_awaited_deletes<'a>(
 ) -> Option<&'a Arc<FileDeletes>> {
     let deletes = row_group.deletes.as_ref()?;
     let is_counted = counted_live_rows.get(index).copied().flatten().is_some();
-    (deletes.has_unread_positions() && !is_counted).then_some(deletes)
+    (!is_counted).then_some(deletes)
 }
 
 /// What a scan of `table` claims, as the factories of three handles on the
@@ -1308,7 +1308,7 @@ fn fill_scan_queues(
             let open_file = &table.row_groups[file.row_group_indices[0]].open_file;
             let key = DeletedRowsKey::new(open_file, &file.deletes);
             let deleted_rows_cache = memory_ctx().deleted_rows_cache();
-            file.kept_rows_key = key.filter(|key| key.seems_kept_whole(deleted_rows_cache));
+            file.kept_rows_key = Some(key).filter(|key| key.seems_kept_whole(deleted_rows_cache));
         }
     }
 
@@ -1745,7 +1745,7 @@ impl<R: Receiver<QueryRowGroupMetadata>> Receiver<NextRead> for RowGroupReads<R>
 mod tests {
     use super::*;
     use crate::reading::deleted_positions::DeletedRowsKey;
-    use crate::test_utils::dummy_row_group;
+    use crate::test_utils::{build_unread_deletes, dummy_row_group, read_bitmap_of};
     use crate::types::columns::TableColumns;
     use crate::types::deletes::{DeletedPositionsFile, UnreadDeletes};
     use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
@@ -2485,20 +2485,7 @@ mod tests {
 
     /// A bitmap of no deleted position.
     fn build_empty_bitmap() -> DeletionBitmap {
-        DeletionBitmap::from_treemap(&roaring::RoaringTreemap::new())
-    }
-
-    /// The deletes of a file whose deleted positions are still to be read.
-    fn build_unread_deletes() -> Arc<FileDeletes> {
-        let blob = crate::types::deletes::DeletedPositionsBlob {
-            slice: object_storage::FileSlice {
-                file: object_storage::DataFile::local("deleted.bin".into(), 8),
-                range: dispatch::io::FileRange::new(0, 8),
-            },
-            open: Arc::new(|_, _| Ok(build_empty_bitmap())),
-        };
-        let unread = crate::types::deletes::UnreadDeletes::Blob(blob);
-        Arc::new(FileDeletes::new(None, Some(unread), None))
+        read_bitmap_of(&roaring::RoaringTreemap::new())
     }
 
     /// A table with a row group per entry of `deletes`, each a row group of
@@ -2836,15 +2823,15 @@ mod tests {
             collect: Arc::new(|_, _| Ok(())),
         });
         let unread = UnreadDeletes::ParquetFiles(files.collect());
-        Arc::new(FileDeletes::new(None, Some(unread), None))
+        Arc::new(FileDeletes::new(unread, None))
     }
 
     /// Keep no deleted row, in the cache of deleted rows of the calling
-    /// thread's pool, as the rows the positions `deletes` leaves unread
+    /// thread's pool, as the rows the positions `deletes` stores
     /// delete from the file of the tables of [`table_with_deletes`].
     fn keep_deleted_rows(deletes: &FileDeletes) {
         let data_file = &dummy_row_group().open_file;
-        let key = DeletedRowsKey::new(data_file, deletes).unwrap();
+        let key = DeletedRowsKey::new(data_file, deletes);
         let mut allocator = SlabAllocator::new(true);
         let gathered = DeletionBitmapBuilder::new(64, &mut allocator);
         key.keep_deleted_rows(memory_ctx().deleted_rows_cache(), &gathered.encode());

@@ -409,8 +409,7 @@ pub(crate) fn locate_file_deletes(
             if let Some(deletion_vector) = partition.find_deletion_vector(file)? {
                 let blob = locate_deletion_vector(deletion_vector, file, location)?;
                 return Ok(Some(FileDeletes::new(
-                    None,
-                    Some(UnreadDeletes::Blob(blob)),
+                    UnreadDeletes::Blob(blob),
                     Some(deletion_vector.deleted_row_count),
                 )));
             }
@@ -429,7 +428,7 @@ pub(crate) fn locate_file_deletes(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let unread = UnreadDeletes::ParquetFiles(position_files);
-            Ok(Some(FileDeletes::new(None, Some(unread), None)))
+            Ok(Some(FileDeletes::new(unread, None)))
         })
         .collect()
 }
