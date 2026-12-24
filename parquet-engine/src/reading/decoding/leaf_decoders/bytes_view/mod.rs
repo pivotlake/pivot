@@ -30,6 +30,7 @@ use crate::reading::decoding::leaf_decoders::bytes_view::dict::ViewDict;
 use crate::reading::decoding::leaf_decoders::bytes_view::plain_page_decoder::PlainPageDecoder;
 use crate::reading::decoding::leaf_decoders::{LeafType, TypedLeafDecoder, Unsupported};
 use dispatch::arrays::ViewBuilder;
+use dispatch::memory::{MultiSlabBuffer, SlabBuffer};
 
 pub(crate) mod delta_length_page_decoder;
 pub(crate) mod dict;
@@ -47,8 +48,8 @@ impl<V: ByteViewType> LeafType for BytesViewLeaf<V> {
     type DeltaLengthByteArray = DeltaLengthPageDecoder<V>;
     type Rle = Unsupported<ViewBuilder<V>>;
 
-    type ContiguousDict = ViewDict<V>;
-    type ScatteredDict = ViewDict<V>;
+    type ContiguousDict = ViewDict<V, SlabBuffer<u128>>;
+    type ScatteredDict = ViewDict<V, MultiSlabBuffer<u128>>;
 }
 
 /// Ready-to-use column decoder for variable-length string/binary types.

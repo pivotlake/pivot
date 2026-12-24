@@ -321,8 +321,12 @@ pub trait Dict: Send + Sync + 'static {
 /// [`SlabBuffer`](dispatch::memory::SlabBuffer) indexed by plain pointer
 /// arithmetic with no per-element slab lookup.
 pub trait DictFromBytes: Dict {
+    /// The most entries this representation can hold. A page of more
+    /// entries is built as a scattered one, whatever buffers it arrives in.
+    const MAX_ENTRIES: usize = usize::MAX;
+
     /// Builds the dictionary from one buffer of raw page bytes containing
-    /// `size` entries.
+    /// `size` entries, at most [`Self::MAX_ENTRIES`].
     fn new_from_bytes(data: Bytes, size: usize, allocator: &mut SlabAllocator) -> Self;
 }
 
