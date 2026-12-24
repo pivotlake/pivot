@@ -276,7 +276,7 @@ impl Decoder {
             return Ok(false);
         };
         if let Some(filter_read) = decoder.metadata().filter_read() {
-            filter_read.test_rows(batch, first_row, live_rows, &mut self.stage_evaluators)?;
+            filter_read.test_rows(&batch, first_row, live_rows, &mut self.stage_evaluators)?;
             self.retire_exhausted_range();
             return Ok(true);
         }

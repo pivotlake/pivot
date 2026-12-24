@@ -10,6 +10,11 @@
 //! 3. The row group goes back to the fetchers with the passing rows selected.
 //!    The next read leaves out the pages that hold none of them.
 //!
+//! Waiting for a filter that most rows pass costs more than it saves. Once
+//! enough row groups have shown that of a stage, no read waits for it alone:
+//! its columns are read along with those of the next stage that is worth
+//! waiting for, or by the last read when there is none.
+//!
 //! The last read takes the scan's own projection, the filter columns included.
 //! Their pages were just decompressed, so they usually come from the cache. A
 //! row group with no passing row is not read again.
@@ -37,8 +42,16 @@ use planner::compile::{Error as CompileError, ExprEvalFn, ExprFn};
 use planner::expression::{Expression, Function, Ref, VariantGet};
 use planner::types::{Type, physical_arrow_type};
 use std::mem;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// How many row groups a stage filters before it is judged by how many rows
+/// pass.
+const ROW_GROUPS_TO_SAMPLE: usize = 8;
+
+/// The largest share of its rows a stage may pass and still be waited for.
+const MAX_PASSING_PERCENT: usize = 20;
 
 /// A column, or a path of a variant column, that a scan or a filter reads.
 type ColumnRead = (usize, Option<VariantExtract>);
@@ -165,6 +178,11 @@ struct FilterStage {
     column_reads: Vec<ColumnRead>,
     /// The filters, compiled over batches holding just `column_reads`.
     filters: Vec<ExprFn>,
+    /// The row groups tested so far, and how many of their rows were tested
+    /// and passed.
+    row_groups_tested: AtomicUsize,
+    rows_tested: AtomicUsize,
+    rows_passed: AtomicUsize,
 }
 
 impl FilterStage {
@@ -192,6 +210,9 @@ impl FilterStage {
                     let stage = Self {
                         column_reads: staged.column_reads,
                         filters: vec![filter],
+                        row_groups_tested: AtomicUsize::new(0),
+                        rows_tested: AtomicUsize::new(0),
+                        rows_passed: AtomicUsize::new(0),
                     };
                     if staged.can_fail {
                         stages_that_can_fail.push(stage);
@@ -204,6 +225,14 @@ impl FilterStage {
         stages.sort_by_cached_key(|stage| count_bytes(&stage.column_reads));
         stages.append(&mut stages_that_can_fail);
         Ok(stages)
+    }
+
+    /// Whether to find the rows that pass before reading any later column.
+    fn is_worth_waiting_for(&self) -> bool {
+        let rows_tested = self.rows_tested.load(Ordering::Relaxed);
+        let rows_passed = self.rows_passed.load(Ordering::Relaxed);
+        self.row_groups_tested.load(Ordering::Relaxed) < ROW_GROUPS_TO_SAMPLE
+            || rows_passed * 100 <= rows_tested * MAX_PASSING_PERCENT
     }
 
     /// Drops from `rows`, positions in `batch`, those that fail a filter. The
@@ -235,7 +264,9 @@ impl FilterStage {
                 passing = &passing & nulls.inner();
             }
         }
+        self.rows_tested.fetch_add(rows.len(), Ordering::Relaxed);
         *rows = passing.set_indices().map(|row| rows[row]).collect();
+        self.rows_passed.fetch_add(rows.len(), Ordering::Relaxed);
         Ok(())
     }
 }
@@ -300,7 +331,8 @@ impl ScanStages {
         })))
     }
 
-    /// The first read of a row group `output_read` would read whole.
+    /// The first read of a row group `output_read` would read whole: that one
+    /// when no stage is worth waiting for.
     pub fn plan_first_read(
         self: &Arc<Self>,
         output_read: QueryRowGroupMetadata,
@@ -309,8 +341,13 @@ impl ScanStages {
         if output_read.num_rows() == 0 {
             return output_read;
         }
-        self.row_groups_in_stages.fetch_add(1, Ordering::Relaxed);
-        self.plan_read(output_read, 0)
+        match self.plan_filter_read(&output_read, 0) {
+            Some(filter_read) => {
+                self.row_groups_in_stages.fetch_add(1, Ordering::Relaxed);
+                filter_read
+            }
+            None => output_read,
+        }
     }
 
     /// The next read of a row group with passing rows, if one is waiting.
@@ -320,7 +357,13 @@ impl ScanStages {
                 Steal::Success(SelectedRowGroup {
                     last_read,
                     next_stage,
-                }) => return Some(self.plan_read(last_read, next_stage)),
+                }) => {
+                    let filter_read = self.plan_filter_read(&last_read, next_stage);
+                    return Some(filter_read.unwrap_or_else(|| {
+                        self.count_out_row_group();
+                        last_read
+                    }));
+                }
                 Steal::Retry => continue,
                 Steal::Empty => return None,
             }
@@ -332,27 +375,29 @@ impl ScanStages {
         self.row_groups_in_stages.load(Ordering::Acquire) > 0
     }
 
-    /// The read that tests the filters of `next_stage`, or `last_read` when no
-    /// stage is left.
-    fn plan_read(
+    /// The read that tests the filters from `next_stage` up to the first worth
+    /// waiting for. `None` when none is left.
+    fn plan_filter_read(
         self: &Arc<Self>,
-        last_read: QueryRowGroupMetadata,
+        last_read: &QueryRowGroupMetadata,
         next_stage: usize,
-    ) -> QueryRowGroupMetadata {
-        if next_stage == self.stages.len() {
-            self.count_out_row_group();
-            return last_read;
-        }
-        let projection = Arc::new(project(&self.stages[next_stage].column_reads));
-        QueryRowGroupMetadata::for_filter_read(
+    ) -> Option<QueryRowGroupMetadata> {
+        let stage_to_wait_for = (next_stage..self.stages.len())
+            .find(|&stage| self.stages[stage].is_worth_waiting_for())?;
+        let stages = next_stage..stage_to_wait_for + 1;
+        let column_reads: Vec<ColumnRead> = self.stages[stages.clone()]
+            .iter()
+            .flat_map(|stage| stage.column_reads.iter().cloned())
+            .collect();
+        Some(QueryRowGroupMetadata::for_filter_read(
             FilterRead {
                 scan: self.clone(),
-                stage: next_stage,
-                last_read,
+                stages,
+                last_read: last_read.clone(),
                 passing_rows: Mutex::default(),
             },
-            projection,
-        )
+            Arc::new(project(&column_reads)),
+        ))
     }
 
     /// Counts a row group out of the stages. The last one wakes every worker,
@@ -369,11 +414,12 @@ fn project(column_reads: &[ColumnRead]) -> Projection {
     Projection::columns_with_extracts(columns, extracts)
 }
 
-/// A read that finds the rows of a row group passing a stage's filters, and
-/// emits no batch.
+/// A read that finds the rows of a row group passing the filters of some
+/// stages, and emits no batch.
 pub struct FilterRead {
     scan: Arc<ScanStages>,
-    stage: usize,
+    /// The stages tested. The read holds the columns of each in turn.
+    stages: Range<usize>,
     /// The read of the scan's own projection that this one selects rows for.
     last_read: QueryRowGroupMetadata,
     /// The rows found to pass so far, by position in the row group. Several
@@ -387,12 +433,12 @@ impl FilterRead {
         &self.last_read
     }
 
-    /// Tests the stage's filters on `batch` and keeps the rows that pass. The
+    /// Tests the stages' filters on `batch` and keeps the rows that pass. The
     /// first row of `batch` is the `first_row`th this read decodes, and
     /// `live_rows` has a bit per row when the table format deleted some.
     pub fn test_rows(
         &self,
-        batch: RecordBatch,
+        batch: &RecordBatch,
         first_row: usize,
         live_rows: Option<BooleanBuffer>,
         evaluators: &mut StageEvaluators,
@@ -401,8 +447,18 @@ impl FilterRead {
             Some(live_rows) => live_rows.set_indices().map(|row| row as u32).collect(),
             None => (0..batch.num_rows() as u32).collect(),
         };
-        let evaluators = evaluators.for_stage(&self.scan, self.stage);
-        self.scan.stages[self.stage].retain_passing_rows(batch, &mut rows, evaluators)?;
+        let mut first_column = 0;
+        for stage_idx in self.stages.clone() {
+            let stage = &self.scan.stages[stage_idx];
+            let end_column = first_column + stage.column_reads.len();
+            let columns: Vec<usize> = (first_column..end_column).collect();
+            stage.retain_passing_rows(
+                batch.project(&columns).map_err(crate::op_err)?,
+                &mut rows,
+                evaluators.for_stage(stage_idx, stage),
+            )?;
+            first_column = end_column;
+        }
         let decoded_rows = rows.into_iter().map(|row| first_row + row as usize);
         let mut passing_rows = self.passing_rows.lock().unwrap();
         match self.last_read.selection() {
@@ -419,6 +475,9 @@ impl FilterRead {
     /// Ends the read once all its rows are tested or known not to pass, and
     /// sends the row group back to the fetchers when some passed.
     pub fn finish(&self) {
+        for stage in &self.scan.stages[self.stages.clone()] {
+            stage.row_groups_tested.fetch_add(1, Ordering::Relaxed);
+        }
         let mut passing_rows = mem::take(&mut *self.passing_rows.lock().unwrap());
         if passing_rows.is_empty() {
             self.scan.count_out_row_group();
@@ -434,7 +493,7 @@ impl FilterRead {
         };
         self.scan.selected_row_groups.push(SelectedRowGroup {
             last_read,
-            next_stage: self.stage + 1,
+            next_stage: self.stages.end,
         });
         waker_set().notify_one_near(current_node());
     }
@@ -445,10 +504,98 @@ impl FilterRead {
 pub struct StageEvaluators(HashMap<usize, Vec<ExprEvalFn>>);
 
 impl StageEvaluators {
-    fn for_stage(&mut self, scan: &ScanStages, stage: usize) -> &mut [ExprEvalFn] {
-        self.0.entry(stage).or_insert_with(|| {
-            let filters = scan.stages[stage].filters.iter();
+    fn for_stage(&mut self, stage_idx: usize, stage: &FilterStage) -> &mut [ExprEvalFn] {
+        self.0.entry(stage_idx).or_insert_with(|| {
+            let filters = stage.filters.iter();
             filters.map(|create_evaluator| create_evaluator()).collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reading::decoding::tests::{i32_schema, make_test_table};
+    use arrow_array::{ArrayRef, Int32Array, Scalar};
+    use dispatch::memory::init_test_free_pool;
+    use planner::expression::{Compare, CompareType};
+    use planner::types::Type;
+
+    const ROWS: i64 = 100;
+
+    fn less_than(column_idx: usize, value: i32) -> Expression {
+        let value: ArrayRef = Arc::new(Int32Array::from(vec![value]));
+        Expression::Compare(Compare {
+            left: Box::new(Expression::Ref(Ref {
+                column_idx,
+                return_type: Type::Int32,
+                name: None,
+            })),
+            right: Box::new(Expression::Constant(Scalar::new(value))),
+            compare_type: CompareType::Less,
+            return_type: Type::Boolean,
+        })
+    }
+
+    /// The columns the first read of a row group takes, once `row_groups` row
+    /// groups went through every stage of a scan filtered by `filters`. Every
+    /// column holds the numbers up to [`ROWS`].
+    fn columns_read_first_after(row_groups: usize, filters: &[Expression]) -> Vec<usize> {
+        let table = make_test_table(i32_schema(&["a", "b", "c"]), ROWS);
+        let output = Projection::columns([0, 1, 2]);
+        let stages = ScanStages::create(&table, filters, &output)
+            .unwrap()
+            .unwrap();
+        let output_read =
+            QueryRowGroupMetadata::new(&table, 0, RowSelection::All, Arc::new(output));
+        let numbers: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS as i32));
+        let mut evaluators = StageEvaluators::default();
+        for _ in 0..row_groups {
+            let mut read = Some(stages.plan_first_read(output_read.clone()));
+            while let Some(filter_read) = read.as_ref().and_then(|read| read.filter_read()) {
+                let columns = read.as_ref().unwrap().projection().column_indices.len();
+                let batch = RecordBatch::try_from_iter(
+                    (0..columns).map(|column| (column.to_string(), numbers.clone())),
+                )
+                .unwrap();
+                filter_read
+                    .test_rows(&batch, 0, None, &mut evaluators)
+                    .unwrap();
+                filter_read.finish();
+                read = stages.take_next_read();
+            }
+        }
+        let first_read = stages.plan_first_read(output_read);
+        first_read.projection().column_indices.clone()
+    }
+
+    #[test]
+    fn a_filter_few_rows_pass_is_always_read_first() {
+        init_test_free_pool(4);
+        let columns = columns_read_first_after(ROW_GROUPS_TO_SAMPLE, &[less_than(0, 5)]);
+
+        assert_eq!(columns, [0]);
+    }
+
+    #[test]
+    fn a_filter_most_rows_pass_is_not_waited_for_once_sampled() {
+        init_test_free_pool(4);
+        let filters = [less_than(0, 95)];
+
+        let while_sampling = columns_read_first_after(ROW_GROUPS_TO_SAMPLE - 1, &filters);
+        let once_sampled = columns_read_first_after(ROW_GROUPS_TO_SAMPLE, &filters);
+
+        assert_eq!(while_sampling, [0]);
+        assert_eq!(once_sampled, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_filter_most_rows_pass_is_read_with_the_next_worth_waiting_for() {
+        init_test_free_pool(4);
+        let filters = [less_than(0, 95), less_than(1, 5)];
+
+        let columns = columns_read_first_after(ROW_GROUPS_TO_SAMPLE, &filters);
+
+        assert_eq!(columns, [0, 1]);
     }
 }
