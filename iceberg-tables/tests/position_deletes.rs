@@ -1,12 +1,11 @@
 //! What a scan reads of a table carrying Parquet position-delete files: the
 //! rows a delete file names are left out of the data file it names, a delete
 //! file whose manifest entry rules out every file the scan reads is not read
-//! at all, and one whose entry says it names a single data file is read by
-//! the scan of that file, not when the scan is selected. A data file with a
-//! deletion vector loses the rows the vector names and no other. Rows are
-//! counted from the manifests only where every delete file is a deletion
-//! vector. The tests show what is read with a delete file the store does not
-//! hold.
+//! at all, and any other is read by the scan of each data file it may name,
+//! never when the scan is selected. A data file with a deletion vector loses
+//! the rows the vector names and no other. Rows are counted from the
+//! manifests only where every delete file is a deletion vector. The tests
+//! show what is read with a delete file the store does not hold.
 //!
 //! In a partitioned table a scan takes the delete files of the partitions
 //! it reads a data file of, through the parts the cache holds of the delete
@@ -139,6 +138,40 @@ fn write_position_deletes_naming(
     data_file_uri: &str,
     positions: &[i64],
 ) -> DataFileBuilder {
+    let rows: Vec<(String, i64)> = positions
+        .iter()
+        .map(|position| (data_file_uri.to_string(), *position))
+        .collect();
+    write_position_delete_rows(fixture, name, &rows)
+}
+
+/// Write the position-delete file `name`, deleting from each data file of
+/// `deletes` the positions listed with it, and hand back its manifest
+/// entry, which says nothing of the data files the rows name.
+fn write_position_deletes_of_files(
+    fixture: &Fixture,
+    name: &str,
+    deletes: &[(&str, &[i64])],
+) -> DataFileBuilder {
+    let rows: Vec<(String, i64)> = deletes
+        .iter()
+        .flat_map(|(data_file, positions)| {
+            let uri = build_uri(fixture, data_file);
+            positions
+                .iter()
+                .map(move |position| (uri.clone(), *position))
+        })
+        .collect();
+    write_position_delete_rows(fixture, name, &rows)
+}
+
+/// Write the position-delete file `name`, a row per entry of `rows`: the
+/// URI of a data file and a position in it. Hand back its manifest entry.
+fn write_position_delete_rows(
+    fixture: &Fixture,
+    name: &str,
+    rows: &[(String, i64)],
+) -> DataFileBuilder {
     let field = |name: &str, data_type: DataType, field_id: i32| {
         Field::new(name, data_type, false).with_metadata(HashMap::from([(
             PARQUET_FIELD_ID_META_KEY.to_string(),
@@ -149,8 +182,10 @@ fn write_position_deletes_naming(
         field("file_path", DataType::Utf8, FILE_PATH_FIELD_ID),
         field("pos", DataType::Int64, POSITION_FIELD_ID),
     ]));
-    let paths: ArrayRef = Arc::new(StringArray::from(vec![data_file_uri; positions.len()]));
-    let positions: ArrayRef = Arc::new(Int64Array::from(positions.to_vec()));
+    let paths: Vec<&str> = rows.iter().map(|(uri, _)| uri.as_str()).collect();
+    let positions: Vec<i64> = rows.iter().map(|(_, position)| *position).collect();
+    let paths: ArrayRef = Arc::new(StringArray::from(paths));
+    let positions: ArrayRef = Arc::new(Int64Array::from(positions));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![paths, positions]).unwrap();
     let mut bytes = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
@@ -700,10 +735,98 @@ async fn a_position_delete_file_whose_path_bounds_exclude_the_scanned_files_is_n
     let table = commit_delete_file(&fixture, &table, delete_file).await;
 
     let deleted = list_deleted_rows(&table, &v_equals(2));
-    let selection_of_every_file = table.select_scan(&[]);
 
     assert_eq!(deleted, [("b.parquet".to_string(), vec![])]);
-    assert!(selection_of_every_file.is_err());
+}
+
+#[tokio::test]
+async fn a_position_delete_file_that_may_name_several_data_files_is_read_by_the_scan_alone() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let delete_file = build_absent_position_deletes(&fixture, "deletes.parquet")
+        .build()
+        .unwrap();
+    let table = commit_delete_file(&fixture, &table, delete_file).await;
+
+    let selection_of_every_file = table.select_scan(&[]).unwrap();
+    let scan_of_every_file = scan_deleted_rows(selected(&table, &[]), &selection_of_every_file);
+
+    let error = scan_of_every_file.unwrap_err();
+    assert!(error.contains("deletes.parquet"), "{error}");
+}
+
+#[tokio::test]
+async fn data_files_sharing_a_position_delete_file_each_lose_the_rows_it_names_of_them() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletes: [(&str, &[i64]); 2] = [("a.parquet", &[0, 3]), ("b.parquet", &[9])];
+    let delete_file = write_position_deletes_of_files(&fixture, "deletes.parquet", &deletes);
+
+    let table = commit_delete_file(&fixture, &table, delete_file.build().unwrap()).await;
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![0, 3]),
+            ("b.parquet".to_string(), vec![9])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_shared_position_delete_file_row_naming_an_unread_data_file_is_passed_over() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletes: [(&str, &[i64]); 3] = [
+        ("a.parquet", &[0, 3]),
+        ("b.parquet", &[9]),
+        ("rewritten.parquet", &[5]),
+    ];
+    let delete_file = write_position_deletes_of_files(&fixture, "deletes.parquet", &deletes);
+    let table = commit_delete_file(&fixture, &table, delete_file.build().unwrap()).await;
+
+    let deleted = list_deleted_rows(&table, &v_equals(2));
+
+    assert_eq!(deleted, [("b.parquet".to_string(), vec![9])]);
+}
+
+#[tokio::test]
+async fn a_data_file_newer_than_a_shared_position_delete_file_keeps_the_rows_it_names() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletes: [(&str, &[i64]); 2] = [("a.parquet", &[1]), ("c.parquet", &[0])];
+    let delete_file = write_position_deletes_of_files(&fixture, "deletes.parquet", &deletes);
+    let table = commit_delete_file(&fixture, &table, delete_file.build().unwrap()).await;
+
+    let table = append(
+        &table,
+        vec![fixture.write_data_file(entry("c", 10, 3, 3), 3)],
+    )
+    .await;
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![1]),
+            ("b.parquet".to_string(), vec![]),
+            ("c.parquet".to_string(), vec![])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_data_file_with_a_deletion_vector_loses_no_row_to_a_shared_position_delete_file() {
+    let (fixture, table) = create_table_of_two_files().await;
+    let deletion_vector = write_deletion_vector(&fixture, "vectors.puffin", "a.parquet", &[0, 3]);
+    let deletes: [(&str, &[i64]); 2] = [("a.parquet", &[5]), ("b.parquet", &[9])];
+    let shared = write_position_deletes_of_files(&fixture, "shared.parquet", &deletes);
+
+    let delete_files = vec![deletion_vector, shared.build().unwrap()];
+    let table = commit_delete_files(&fixture, &table, delete_files).await;
+
+    assert_eq!(
+        list_deleted_rows(&table, &[]),
+        [
+            ("a.parquet".to_string(), vec![0, 3]),
+            ("b.parquet".to_string(), vec![9])
+        ]
+    );
 }
 
 #[tokio::test]
@@ -830,7 +953,7 @@ async fn a_count_left_to_the_scan_by_a_position_delete_file_repeated_reads_no_ma
 }
 
 #[tokio::test]
-async fn a_position_delete_file_that_may_name_several_data_files_is_read_for_its_partition_alone() {
+async fn a_position_delete_file_naming_several_data_files_is_read_by_its_partitions_scans() {
     let (fixture, table) = create_table_of_two_partitions().await;
     let mut of_several_files = build_absent_position_deletes(&fixture, "of-several-files.parquet");
     of_several_files.partition(Struct::from_iter([Some(Literal::long(2))]));
@@ -842,8 +965,12 @@ async fn a_position_delete_file_that_may_name_several_data_files_is_read_for_its
     );
     let table = commit_delete_file(&fixture, &table, of_several_files).await;
 
-    let of_another_partition = table.select_scan(&v_equals(1));
-    let of_its_partition = table.select_scan(&v_equals(2));
+    let scan = |filters: &[Expression]| {
+        let selection = table.select_scan(filters).unwrap();
+        scan_deleted_rows(selected(&table, filters), &selection)
+    };
+    let of_another_partition = scan(&v_equals(1));
+    let of_its_partition = scan(&v_equals(2));
 
     assert!(of_another_partition.is_ok());
     assert!(of_its_partition.is_err());

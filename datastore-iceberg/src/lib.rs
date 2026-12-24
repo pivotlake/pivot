@@ -98,12 +98,13 @@
 //! does: a restarted server finds them on local disk. Position-delete files
 //! are Parquet, read by the engine like a data file. Which delete files apply
 //! to a data file is decided when a scan is selected, from what the delete
-//! manifests list of the file's partition; the positions a deletion vector,
-//! or a position-delete file naming one data file, deletes are read by the
-//! scan when it reaches that data file, and held only while it reads the
-//! file's row groups. A position-delete file that may name several data
-//! files is read whole when the scan is selected. A filtered query reads
-//! only the footers of the files whose partition values and column bounds
+//! manifests list of the file's partition, with no delete file read; the
+//! positions a deletion vector or a position-delete file deletes are read
+//! by the scan when it reaches a data file they may delete from, and held
+//! only while it reads the file's row groups. A position-delete file that
+//! may name several data files is read once for each of them. A filtered
+//! query reads only the footers of the files whose partition values and
+//! column bounds
 //! admit its predicates, and of the delete manifests whose partition
 //! summaries do, the delete files of the partitions it reads a data file
 //! of. Data files are Parquet, read by the same engine that reads

@@ -394,8 +394,7 @@ impl Table {
     /// The delete files are matched to the files here, from the manifests
     /// alone, and the positions they delete are read by the scan when it
     /// reaches each file: a file's row groups come with where the positions
-    /// are stored. Only a position-delete file that may name several data
-    /// files is read here, and its positions come already read.
+    /// are stored. No delete file is read here.
     ///
     /// The footers are taken from the cache, where those read are kept: a
     /// file whose footer is held and which nothing deletes from is read
@@ -435,7 +434,7 @@ impl Table {
             let deletes = self.load_partition_deletes(&delete_manifests, wants, &mut read_parts)?;
             let scanned = list_scanned_files(&files, &uris_spelled_otherwise, &sequence_numbers);
             let scanned = list_scanned_partitions(&partitions, &scanned, &deletes);
-            locate_file_deletes(&scanned, &self.location, &self.dispatcher)?
+            locate_file_deletes(&scanned, &self.location)?
         };
         let mut footers = self.open_footers(&files, true, &read_parts)?;
         self.cache_slot.cache.mark_manifest_parts_used(
