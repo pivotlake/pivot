@@ -24,7 +24,7 @@ use crate::thrift::parquet_thrift::{ParquetError, ThriftReadInputProtocol};
 use crate::types::filter_mask::FilterMask;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::page::CompressedPage;
-use crate::types::page_locations::PageLocation;
+use crate::types::page_locations::SelectedPage;
 use crate::types::requests::{CachedColumnChunk, ColumnBuffer, RowGroupBuffer};
 use bytes::Bytes;
 use dispatch::DefaultUnaryFactory;
@@ -70,15 +70,17 @@ enum PagePayload {
 /// identity and codec, the query's view of the row group, the worker that
 /// claimed it, and the running [`PageCursor`] threaded across the column's
 /// parts.
-struct ColumnPageBuilder {
+struct ColumnPageBuilder<'a> {
     col_idx: usize,
     codec: CompressionCodec,
     query_row_group_metadata: QueryRowGroupMetadata,
     worker_id: usize,
     cursor: PageCursor,
+    /// The data pages read, when the read left some of the chunk's out.
+    selected_pages: &'a [SelectedPage],
 }
 
-impl ColumnPageBuilder {
+impl ColumnPageBuilder<'_> {
     /// Build one `CompressedPage`, attaching the current query's filter mask
     /// and advancing the cursor.
     fn build_page(
@@ -88,6 +90,10 @@ impl ColumnPageBuilder {
         header: PageHeader,
         payload: PagePayload,
     ) -> CompressedPage {
+        // The pages left out before this one hold rows too.
+        if let Some(page) = self.selected_pages.get(self.cursor.data_page_idx) {
+            self.cursor.row_offset = page.rows.start;
+        }
         let (page_idx, row_offset) = self.cursor.advance(&header);
         // Masks use absolute input positions. Only boundary pages of a
         // contiguous range need a mask when the offset index is available.
@@ -179,7 +185,7 @@ fn build_column_pages(
     col_idx: usize,
     query_row_group_metadata: QueryRowGroupMetadata,
     column: ColumnBuffer,
-    indexed_pages: &[PageLocation],
+    selected_pages: &[SelectedPage],
     worker_id: usize,
 ) -> Result<Vec<CompressedPage>, ParquetError> {
     let (codec, parts) = match column {
@@ -191,6 +197,7 @@ fn build_column_pages(
                 query_row_group_metadata,
                 worker_id,
                 cursor: PageCursor::default(),
+                selected_pages,
             };
             let rows = builder.query_row_group_metadata.num_rows().max(0) as i32;
             let header = PageHeader {
@@ -222,10 +229,8 @@ fn build_column_pages(
         codec,
         query_row_group_metadata,
         worker_id,
-        cursor: PageCursor {
-            data_page_idx: 0,
-            row_offset: indexed_pages.first().map_or(0, |page| page.first_row),
-        },
+        cursor: PageCursor::default(),
+        selected_pages,
     };
     let mut pages = Vec::with_capacity(128);
     for part in parts {
@@ -246,23 +251,19 @@ fn build_column_pages(
             )),
         }
     }
-    // The index determines where a partial read starts and stops. A wrong
-    // boundary can shift every value after it or leave the decoder waiting
-    // for a row we never requested. Check even the last page of this read
-    // against the next index entry, which may lie outside the read.
-    if !indexed_pages.is_empty() {
-        let group_rows = builder.query_row_group_metadata.num_rows();
+    // The index says which rows each page of a partial read holds. A wrong
+    // entry can shift every value after it or leave the decoder waiting for a
+    // row we never requested, so check it against the header of every page.
+    if !selected_pages.is_empty() {
         for page in pages
             .iter()
             .filter(|page| page.header.r#type == PageType::DATA_PAGE)
         {
-            let expected_end = indexed_pages
-                .get(page.page_idx + 1)
-                .map_or(group_rows, |next| i64::from(next.first_row));
-            let end = i64::from(page.first_row) + i64::from(page.header.data_page_num_values());
-            if end != expected_end || end > group_rows {
+            let expected_end = selected_pages.get(page.page_idx).map(|page| page.rows.end);
+            let end = page.first_row + page.header.data_page_num_values() as u32;
+            if Some(end) != expected_end {
                 return Err(ParquetError::General(format!(
-                    "column {col_idx} offset index expects page to end at row {expected_end}, header gives {end}"
+                    "column {col_idx} offset index expects page to end at row {expected_end:?}, header gives {end}"
                 )));
             }
         }
@@ -302,12 +303,9 @@ impl<const FIFO: bool> Unary<RowGroupBuffer, CompressedPage> for Indexer<FIFO> {
         // The buffer is in projection order. Only partial reads need to
         // look up the corresponding file leaf in the offset index.
         let metadata = &buffer.metadata;
-        let group = metadata.get_metadata();
-        let partial_read = match metadata.selection() {
-            RowSelection::Range(rows) if !rows.is_empty() => {
-                Some((metadata.projected_leaves(), rows.start))
-            }
-            _ => None,
+        let partial_read_leaves = match metadata.selection() {
+            RowSelection::All => None,
+            RowSelection::Range(_) | RowSelection::Indices(_) => Some(metadata.projected_leaves()),
         };
         let mut pages_per_column: Vec<_> = buffer
             .columns
@@ -315,18 +313,15 @@ impl<const FIFO: bool> Unary<RowGroupBuffer, CompressedPage> for Indexer<FIFO> {
             .enumerate()
             .map(|(col_idx, column)| {
                 // Without an offset index the reader fetched the whole chunk.
-                let indexed_pages = partial_read.as_ref().map_or(&[][..], |(leaves, start)| {
-                    let pages = group.list_pages(leaves[col_idx]);
-                    let first = pages
-                        .partition_point(|page| page.first_row <= *start)
-                        .saturating_sub(1);
-                    &pages[first..]
-                });
+                let selected_pages = partial_read_leaves
+                    .as_ref()
+                    .and_then(|leaves| metadata.selected_pages(leaves[col_idx]))
+                    .map_or(Vec::new(), |pages| pages.data_pages);
                 build_column_pages(
                     col_idx,
                     metadata.clone(),
                     column,
-                    indexed_pages,
+                    &selected_pages,
                     buffer.worker_id,
                 )
             })
@@ -385,7 +380,8 @@ impl<const FIFO: bool> Unary<RowGroupBuffer, CompressedPage> for Indexer<FIFO> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::dummy_metadata;
+    use crate::reading::decoding::tests::{i32_schema, make_test_table};
+    use crate::test_utils::first_row_group_metadata;
     use crate::thrift::general::Encoding;
     use crate::thrift::headers::{
         DataPageHeader as ThriftDataPageHeader, DictionaryPageHeader as ThriftDictionaryPageHeader,
@@ -459,8 +455,9 @@ mod tests {
         columns: Vec<Vec<CachedColumnChunk>>,
         selection: RowSelection,
     ) -> RowGroupBuffer {
+        let table = make_test_table(i32_schema(&["key", "price"][..columns.len()]), 20);
         RowGroupBuffer {
-            metadata: dummy_metadata(selection),
+            metadata: first_row_group_metadata(&table, selection),
             columns: columns
                 .into_iter()
                 .map(|parts| ColumnBuffer::Resolved {
@@ -474,7 +471,7 @@ mod tests {
     }
 
     fn table_with_two_price_pages() -> std::sync::Arc<crate::types::table::ParquetTable> {
-        use crate::reading::decoding::tests::{i32_schema, make_test_table};
+        use crate::types::page_locations::PageLocation;
         use std::sync::Arc;
 
         let mut table = make_test_table(i32_schema(&["key", "price"]), 15);
