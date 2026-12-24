@@ -533,6 +533,43 @@ fn a_blob_comes_with_no_position_read_at_planning() {
 }
 
 #[test]
+fn a_file_with_unread_positions_may_delete_any_of_its_rows() {
+    let dir = TempDir::new().unwrap();
+    let deletes = deletes_in_a_blob(missing_blob_of_positions(&dir)).unwrap();
+
+    let may_delete = deletes.may_delete_from(0..10);
+
+    assert!(may_delete);
+}
+
+#[test]
+fn a_file_whose_positions_are_read_may_delete_a_row_among_them() {
+    let deletes = FileDeletes::from_positions([7].into_iter().collect());
+
+    let may_delete = deletes.may_delete_from(5..10);
+
+    assert!(may_delete);
+}
+
+#[test]
+fn a_file_whose_positions_are_read_deletes_no_row_outside_them() {
+    let deletes = FileDeletes::from_positions([4, 10].into_iter().collect());
+
+    let may_delete = deletes.may_delete_from(5..10);
+
+    assert!(!may_delete);
+}
+
+#[test]
+fn a_file_with_no_deleted_position_deletes_no_row() {
+    let deletes = FileDeletes::from_positions(RoaringTreemap::new());
+
+    let may_delete = deletes.may_delete_from(0..10);
+
+    assert!(!may_delete);
+}
+
+#[test]
 fn a_file_loses_the_rows_each_of_its_parquet_files_of_positions_names() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![10, 11, 12, 13, 14]]);

@@ -148,7 +148,7 @@ pub fn compact_to_object_store(
     // A file whose deleted positions are still to be read may have some.
     let may_have_deleted_rows = |group: &Arc<RowGroupMetadata>| {
         let deletes = group.deletes.as_ref();
-        deletes.is_some_and(|deletes| !deletes.is_read() || group.count_deleted_rows() > 0)
+        deletes.is_some_and(|deletes| deletes.may_delete_from(group.file_positions()))
     };
     if table.row_groups().iter().any(may_have_deleted_rows) {
         return Err(SortKeyOrderError::DeletedRows.into());

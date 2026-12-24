@@ -197,6 +197,13 @@ struct ClaimedFile {
     read_ahead_charge: ReadAheadCharge,
 }
 
+/// How many rows the data file `file` holds, deleted ones included.
+fn read_file_row_count(file: &FileAwaitingDeletes) -> u64 {
+    let row_group = file.row_groups().first();
+    let row_group = row_group.expect("a file is claimed with a row group left to read");
+    row_group.get_metadata().file_row_count
+}
+
 impl GatheredPositions {
     /// The positions of `file`, to be gathered from `object_count` objects
     /// on top of `kept_rows`, the rows of its other objects, and kept by
@@ -232,14 +239,15 @@ impl GatheredPositions {
         if let Some(deleted) = self.deleted.get() {
             return Ok(deleted);
         }
-        let deletes = {
+        let (deletes, file_row_count) = {
             let claimed = self.claimed.lock().unwrap();
             let claimed = claimed.as_ref().expect("a part of a file not yet released");
-            claimed.file.deletes().clone()
+            let file = &claimed.file;
+            (file.deletes().clone(), read_file_row_count(file))
         };
         // The allocator takes its first buffer for the first file gathered.
         let allocator = allocator.get_or_insert_with(|| SlabAllocator::new(true));
-        let deleted = DeletionBitmapBuilder::new(deletes.stored_row_count(), allocator);
+        let deleted = DeletionBitmapBuilder::new(file_row_count, allocator);
         if let Some(read) = deletes.read_positions() {
             deleted.add_bitmap(read)?;
         }
@@ -269,7 +277,9 @@ impl GatheredPositions {
             file,
             read_ahead_charge,
         } = claimed.expect("a file is released once");
-        let deleted = file.deletes().open_blob(blob, bytes)?;
+        let deleted = file
+            .deletes()
+            .open_blob(blob, bytes, read_file_row_count(&file))?;
         let key = self.key.as_ref();
         let key = key.expect("planning reads no position of a file whose positions a blob stores");
         let deleted = key.keep_opened_rows(memory_ctx().deleted_rows_cache(), deleted);

@@ -267,6 +267,7 @@ mod tests {
             statistics: Arc::default(),
             num_rows,
             file_row_offset: 0,
+            file_row_count: num_rows as u64,
             deletes: None,
             file_row_group_idx: 0,
             page_locations: Arc::from([]),

@@ -255,6 +255,9 @@ pub struct RowGroupMetadata {
     /// The position in the file of this row group's first row: how many rows
     /// the row groups before it hold.
     pub file_row_offset: u64,
+    /// How many rows the file holds in all its row groups, deleted ones
+    /// included.
+    pub file_row_count: u64,
     /// The rows a table format's row-level deletes removed from the file,
     /// shared by every row group of the file that may hold any; `None` for a
     /// row group holding none. The file still holds them: a scan reads the
@@ -310,7 +313,7 @@ impl RowGroupMetadata {
             return 0;
         };
         assert!(
-            deletes.is_read(),
+            !deletes.has_unread_positions(),
             "a row group's deleted rows are counted once they are all read"
         );
         deletes
@@ -452,7 +455,9 @@ impl QueryRowGroupMetadata {
         let row_group_metadata = table.row_groups[index].clone();
         let deleted_rows = match (&row_group_metadata.deletes, &selection) {
             (None, _) | (_, RowSelection::Indices(_)) => DeletedRows::None,
-            (Some(deletes), RowSelection::All | RowSelection::Range(_)) if !deletes.is_read() => {
+            (Some(deletes), RowSelection::All | RowSelection::Range(_))
+                if deletes.has_unread_positions() =>
+            {
                 DeletedRows::Unread
             }
             (Some(deletes), RowSelection::All | RowSelection::Range(_)) => {
@@ -721,6 +726,7 @@ mod tests {
         let table = ParquetTable::new(vec![Arc::new(RowGroupMetadata {
             num_rows: 6,
             file_row_offset: 62,
+            file_row_count: 68,
             deletes: Some(Arc::new(FileDeletes::from_positions(
                 RoaringTreemap::from_iter([61, 63, 65, 68]),
             ))),

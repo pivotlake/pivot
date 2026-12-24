@@ -1154,7 +1154,7 @@ fn find_awaited_deletes<'a>(
 ) -> Option<&'a Arc<FileDeletes>> {
     let deletes = row_group.deletes.as_ref()?;
     let is_counted = counted_live_rows.get(index).copied().flatten().is_some();
-    (!deletes.is_read() && !is_counted).then_some(deletes)
+    (deletes.has_unread_positions() && !is_counted).then_some(deletes)
 }
 
 /// What a scan of `table` claims, as the factories of three handles on the
@@ -1814,6 +1814,7 @@ mod tests {
             statistics: Arc::default(),
             num_rows: 0,
             file_row_offset: 0,
+            file_row_count: 0,
             deletes: None,
             file_row_group_idx: 0,
             page_locations: Arc::from([]),
@@ -1939,6 +1940,7 @@ mod tests {
                         statistics: statistics.clone(),
                         num_rows: 0,
                         file_row_offset: 0,
+                        file_row_count: 0,
                         deletes: None,
                         file_row_group_idx,
                         page_locations: Arc::from([]),

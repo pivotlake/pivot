@@ -94,7 +94,7 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Vec<Option<usize>> {
             let file = files
                 .get_mut(&Arc::as_ptr(deletes))
                 .expect("every such file was counted");
-            let is_whole = file.stored_rows == deletes.stored_row_count;
+            let is_whole = file.stored_rows == row_group.file_row_count;
             file.deleted_rows_left = file
                 .deleted_rows_left
                 .filter(|deleted_rows| is_whole && *deleted_rows <= file.stored_rows);
@@ -128,7 +128,7 @@ fn find_unread_deletes(row_group: &RowGroupMetadata) -> Option<&Arc<FileDeletes>
     row_group
         .deletes
         .as_ref()
-        .filter(|deletes| !deletes.is_read())
+        .filter(|deletes| deletes.has_unread_positions())
 }
 
 impl ParquetTable {
@@ -174,7 +174,7 @@ fn count_live_rows_with_caches(row_groups: &[Arc<RowGroupMetadata>]) -> Option<i
         .sum();
     // The metadata's count is of the whole file: it says nothing of how
     // many of the rows of some of its row groups are deleted.
-    let is_whole = stored_rows == deletes.stored_row_count;
+    let is_whole = stored_rows == first.file_row_count;
     let counted_rows = deletes
         .deleted_row_count()
         .filter(|deleted_rows| is_whole && *deleted_rows <= stored_rows);
@@ -434,6 +434,7 @@ mod tests {
             .map(|(index, (rows, deleted))| {
                 Arc::new(RowGroupMetadata {
                     num_rows: *rows,
+                    file_row_count: *rows as u64,
                     deletes: deleted_rows(0, deleted),
                     file_row_group_idx: index,
                     page_locations: Arc::from([]),
