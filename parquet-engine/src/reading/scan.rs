@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::deleted_positions::{
-    DecodingRowGroups, FetchedPositions, FetchedPositionsDecoderFactory, PositionsCollectorFactory,
-    PositionsFileDecoding, count_positions_file_columns,
+    DecodingRowGroups, DeletedPositionsCollectorFactory, DeletedPositionsOpenerFactory,
+    FetchedPositions, PositionsFileDecoding, count_positions_file_columns,
 };
 use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
@@ -462,9 +462,9 @@ fn gather_deleted_positions(
     let file_column_count = count_positions_file_columns(table);
     let decoding_row_groups = Arc::new(DecodingRowGroups::default());
     let siblings = Arc::new(AtomicUsize::new(n));
-    let decoders = fetched_positions.into_iter().map(|fetched_positions| {
+    let openers = fetched_positions.into_iter().map(|fetched_positions| {
         RootUnaryOperatorFactory::new(
-            FetchedPositionsDecoderFactory {
+            DeletedPositionsOpenerFactory {
                 files: files.clone(),
                 file_decoding: file_column_count.map(|column_count| PositionsFileDecoding {
                     file_projection: Arc::new(Projection::all(column_count)),
@@ -476,15 +476,15 @@ fn gather_deleted_positions(
             dispatcher.plan_node_id(),
         )
     });
-    let decoded = OperatorSpec::new(dispatcher.clone(), decoders);
+    let opened = OperatorSpec::new(dispatcher.clone(), openers);
     if file_column_count.is_none() {
-        let decoders = decoded.factories().into_iter();
-        return decoders
-            .map(|decoder| Box::new(decoder) as Box<dyn OperatorFactory<RowGroupBuffer>>)
+        let openers = opened.factories().into_iter();
+        return openers
+            .map(|opener| Box::new(opener) as Box<dyn OperatorFactory<RowGroupBuffer>>)
             .collect();
     }
     let topology = dispatcher.topology();
-    let pages = decoded.chain(
+    let pages = opened.chain(
         stealable::<RowGroupBuffer>(topology).into_iter().collect(),
         IndexerFactory::create_for_workers(n),
     );
@@ -515,7 +515,7 @@ fn gather_deleted_positions(
     let gathered = batches.chain(
         stealable::<RecordBatch>(topology).into_iter().collect(),
         (0..n)
-            .map(|_| PositionsCollectorFactory {
+            .map(|_| DeletedPositionsCollectorFactory {
                 files: files.clone(),
                 decoding: decoding_row_groups.clone(),
             })

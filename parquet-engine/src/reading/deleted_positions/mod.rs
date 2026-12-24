@@ -1,7 +1,9 @@
 //! The operators that turn what a scan's fetcher read of a file's deleted
 //! positions (see [`FileDeletes`]) into the file's deleted rows:
-//! [`FetchedPositionsDecoder`] and [`parquet_files::PositionsCollector`],
-//! with the operators that decode any Parquet row group between them.
+//! [`DeletedPositionsOpener`] and
+//! [`parquet_files::DeletedPositionsCollector`], with the operators that
+//! decode any Parquet row group between them. Solid arrows carry data. The
+//! dashed line is a write to a cache.
 //!
 //! ```text
 //!                 │ a file whose row groups wait for its deleted positions
@@ -13,7 +15,7 @@
 //!                 │ for any worker to take
 //!                 ▼
 //!   ┌───────────────────────────┐  a blob: checked, the file's bitmap as is
-//!   │  FetchedPositionsDecoder  │─────────────────────────────────┐
+//!   │   DeletedPositionsOpener  │─────────────────────────────────┐
 //!   └───────────────────────────┘                                 │
 //!                 │ a Parquet file of positions: its row groups   │
 //!                 ▼                                               │
@@ -26,21 +28,25 @@
 //!                 │ batches of the Parquet file's rows            │
 //!                 ▼                                               │
 //!   ┌───────────────────────────┐                                 │
-//!   │     PositionsCollector    │                                 │
+//!   │ DeletedPositionsCollector │                                 │
 //!   └───────────────────────────┘                                 │
 //!                 │ the data file's positions, once all are in    │
 //!                 └────────────────────────┬──────────────────────┘
 //!                                          ▼
-//!                    cache of deleted rows: one bitmap per data file
-//!                                          ▼
-//!                    the file's row groups are queued, each holding the bitmap
+//!                  the file's row groups are queued for the scan's fetchers,
+//!                  each holding the file's bitmap where the cache keeps it
+//!                                          ┆
+//!                  cache of deleted rows: the bitmap is written there before
+//!                  the row groups are queued, and a later scan finds it there
 //! ```
 //!
 //! The positions Parquet files delete from one data file are added to one
 //! [`GatheredPositions`] by whichever workers decode them. The worker that
 //! adds the last writes them as a roaring bitmap into the cache of deleted
 //! rows and queues the file's row groups for any worker's fetcher to claim
-//! (see [`FilesAwaitingDeletes::release`]). [`cache`] says what the cache
+//! (see [`FilesAwaitingDeletes::release`]). The row groups read the bitmap
+//! where the cache keeps it; with the cache off, one on the heap, or a
+//! blob's bytes as the read handed them back. [`cache`] says what the cache
 //! holds of a file and how a later scan uses it.
 //!
 //! No row group of the table passes through these operators: the fetcher
@@ -55,7 +61,7 @@ mod parquet_files;
 
 pub(crate) use cache::{CachedDeletedRows, DeletedRowsKey};
 pub(crate) use parquet_files::{
-    DecodingRowGroups, PositionsCollectorFactory, count_positions_file_columns,
+    DecodingRowGroups, DeletedPositionsCollectorFactory, count_positions_file_columns,
 };
 
 use crate::reading::fetching::{
@@ -314,19 +320,19 @@ pub(crate) struct PositionsFileDecoding {
     pub(crate) row_groups: Arc<DecodingRowGroups>,
 }
 
-/// Builds each worker's [`FetchedPositionsDecoder`].
-pub(crate) struct FetchedPositionsDecoderFactory {
+/// Builds each worker's [`DeletedPositionsOpener`].
+pub(crate) struct DeletedPositionsOpenerFactory {
     pub(crate) files: FilesAwaitingDeletesFactory,
     /// `None` for a scan none of whose files has its positions in Parquet
     /// files.
     pub(crate) file_decoding: Option<PositionsFileDecoding>,
 }
 
-impl UnaryFactory<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoderFactory {
-    type Unary = FetchedPositionsDecoder;
+impl UnaryFactory<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpenerFactory {
+    type Unary = DeletedPositionsOpener;
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        dispatch::Built::new(FetchedPositionsDecoder {
+        dispatch::Built::new(DeletedPositionsOpener {
             files: self.files.build(),
             file_decoding: self.file_decoding,
             allocator: None,
@@ -337,7 +343,7 @@ impl UnaryFactory<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoderF
 /// Takes each read of deleted positions a fetcher hands on. A blob is the
 /// positions of its data file, which is released with them. A Parquet file
 /// is cut into its row groups, which are sent on to be decoded.
-pub(crate) struct FetchedPositionsDecoder {
+pub(crate) struct DeletedPositionsOpener {
     files: FilesAwaitingDeletes,
     file_decoding: Option<PositionsFileDecoding>,
     /// Carves the ring memory each file's deleted positions are gathered
@@ -345,7 +351,7 @@ pub(crate) struct FetchedPositionsDecoder {
     allocator: Option<SlabAllocator>,
 }
 
-impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
+impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
     fn consume(
         &mut self,
         fetched: FetchedPositions,
@@ -387,7 +393,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for FetchedPositionsDecoder {
     }
 
     /// A row group that still waits for its file's deleted rows keeps every
-    /// worker's decoder from finishing: a read of the file's positions may
+    /// worker's opener from finishing: a read of the file's positions may
     /// still be handed on, to any of them.
     fn has_pending_work(&self) -> bool {
         self.files.has_row_groups_awaiting_deletes()

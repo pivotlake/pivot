@@ -208,17 +208,17 @@ fn build_row_group_buffer(
     Ok(request.into_row_group_buffer_of(resolved, None))
 }
 
-/// Builds one worker's [`PositionsCollector`].
-pub(crate) struct PositionsCollectorFactory {
+/// Builds one worker's [`DeletedPositionsCollector`].
+pub(crate) struct DeletedPositionsCollectorFactory {
     pub(crate) files: FilesAwaitingDeletesFactory,
     pub(crate) decoding: Arc<DecodingRowGroups>,
 }
 
-impl UnaryFactory<RecordBatch, RowGroupBuffer> for PositionsCollectorFactory {
-    type Unary = PositionsCollector;
+impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFactory {
+    type Unary = DeletedPositionsCollector;
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        Built::new(PositionsCollector {
+        Built::new(DeletedPositionsCollector {
             latest_row_group: None,
             files: self.files.build(),
             decoding: self.decoding,
@@ -234,7 +234,7 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for PositionsCollectorFactory {
 /// (see [`global_row_group`]), and holds at least one row: a decoder sends
 /// no batch without one. It sends nothing on: a data file whose positions
 /// are all gathered is released to the scan's fetchers.
-pub(crate) struct PositionsCollector {
+pub(crate) struct DeletedPositionsCollector {
     /// The row group of the latest batch, under its index: a worker mostly
     /// takes one row group's batches one after another. `None` before the
     /// first batch and once the row group's last row is collected.
@@ -245,7 +245,7 @@ pub(crate) struct PositionsCollector {
     allocator: Option<SlabAllocator>,
 }
 
-impl PositionsCollector {
+impl DeletedPositionsCollector {
     /// The row group of index `row_group_index`, which a batch just named.
     fn find_row_group(&mut self, row_group_index: usize) -> Arc<DecodingRowGroup> {
         match &self.latest_row_group {
@@ -259,7 +259,7 @@ impl PositionsCollector {
     }
 }
 
-impl Unary<RecordBatch, RowGroupBuffer> for PositionsCollector {
+impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
     fn consume(
         &mut self,
         batch: RecordBatch,
