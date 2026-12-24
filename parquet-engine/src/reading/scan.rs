@@ -22,8 +22,8 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    DeletedPositionsReadsFactory, FetchedPositionsQueues, FilesAwaitingDeletesFactory,
-    create_scan_source, has_files_awaiting_deletes,
+    DeleteReadHandoffFactory, FilesAwaitingDeletesFactory, create_scan_source,
+    has_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -412,15 +412,12 @@ fn fetch_row_groups(
                 &files_awaiting_deletes,
                 fetched_positions.clone(),
             );
-            let waiting_positions = Arc::new(FetchedPositionsQueues::new(node_count));
-            let reads = fetched_positions.into_iter().map(move |fetched_channel| {
-                DeletedPositionsReadsFactory {
-                    files: files_awaiting_deletes.clone(),
-                    waiting_positions: waiting_positions.clone(),
-                    fetched_channel,
-                }
-            });
-            reads.zip(gatherers)
+            let handoffs = DeleteReadHandoffFactory::create_for_workers(
+                &files_awaiting_deletes,
+                fetched_positions,
+                node_count,
+            );
+            handoffs.into_iter().zip(gatherers)
         });
     let siblings = Arc::new(AtomicUsize::new(n));
     let read_medium = table.get_read_medium();
@@ -431,14 +428,14 @@ fn fetch_row_groups(
                 let of_this_worker = by_worker.next();
                 of_this_worker.expect("a scan's stages are built once for each worker")
             });
-            let (deleted_positions_reads, gatherer) = of_this_worker.unzip();
+            let (delete_read_handoff, gatherer) = of_this_worker.unzip();
             let fetcher = RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
                     read_medium,
                     reads_ahead_of_cpu_work,
                     read_injector.clone(),
                     uncached_row_groups_channel,
-                    deleted_positions_reads,
+                    delete_read_handoff,
                 ),
                 in_memory_injector.clone(),
                 siblings.clone(),

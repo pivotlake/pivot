@@ -73,18 +73,16 @@
 //! 4. If idle, try the in-memory queues on any node.
 
 use super::ReleaseOrder;
+use super::delete_read_handoff::DeleteReadHandoff;
 use crate::reading::deleted_positions::{
     CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, OpenedPositionsObject,
     PositionsObject,
 };
-use crate::reading::fetching::table_source::{
-    FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes,
-};
+use crate::reading::fetching::table_source::{FetcherInput, FileAwaitingDeletes};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use crate::types::segmented_bytes::SegmentedBytes;
-use crossbeam_deque::{Injector, Steal};
 use dispatch::Receiver;
 use dispatch::Sender;
 use dispatch::Unary;
@@ -117,81 +115,6 @@ enum InFlightRead {
     },
 }
 
-/// The reads of deleted positions of a scan that have come back and wait
-/// to be handed on, oldest first, by the node of the worker that asked for
-/// them. A worker hands on those of its node first, whichever of its
-/// workers asked, then those of another node.
-///
-/// A read waits while its node has an in-memory row group to take, and a
-/// worker of any node may be the one to take the last of those, which wakes
-/// nobody. So no read is left to the workers of its node alone: whichever
-/// worker takes that row group comes to the read itself, on the turn it
-/// finds nothing else to do.
-pub struct FetchedPositionsQueues {
-    by_node: Box<[Injector<FetchedPositions>]>,
-}
-
-impl FetchedPositionsQueues {
-    pub(crate) fn new(node_count: usize) -> Self {
-        Self {
-            by_node: (0..node_count).map(|_| Injector::new()).collect(),
-        }
-    }
-
-    /// Keep `fetched`, asked for by a worker of `node`, for any worker of
-    /// the node to hand on.
-    fn push(&self, node: usize, fetched: FetchedPositions) {
-        self.by_node[node].push(fetched);
-        // A push into a queue, unlike a channel send, wakes nobody.
-        dispatch::waker::waker_set().notify_one_near(node);
-    }
-
-    /// Take the oldest read waiting on `node`.
-    fn take(&self, node: usize) -> Option<FetchedPositions> {
-        loop {
-            match self.by_node[node].steal() {
-                Steal::Success(fetched) => return Some(fetched),
-                Steal::Empty => return None,
-                Steal::Retry => {}
-            }
-        }
-    }
-
-    /// Take the oldest read waiting on `node`, or with none there, on the
-    /// next node in turn that has one. A node `can_hand_on` is false of is
-    /// passed over.
-    fn take_from_any_node(
-        &self,
-        node: usize,
-        can_hand_on: impl Fn(usize) -> bool,
-    ) -> Option<FetchedPositions> {
-        let node_count = self.by_node.len();
-        (0..node_count)
-            .map(|offset| (node + offset) % node_count)
-            .filter(|&node| can_hand_on(node))
-            .find_map(|node| self.take(node))
-    }
-
-    fn is_empty(&self) -> bool {
-        self.by_node.iter().all(Injector::is_empty)
-    }
-}
-
-/// What a table scan's fetcher reads deleted positions with.
-pub struct DeletedPositionsReads {
-    /// The files with row groups that wait for a read of their deleted
-    /// positions.
-    pub(super) files: FilesAwaitingDeletes,
-    /// The reads of positions that have come back, waiting to be handed on
-    /// until no in-memory row group is left.
-    pub(super) waiting_positions: Arc<FetchedPositionsQueues>,
-    /// Where a read of positions that has come back is handed on, for any
-    /// worker to decode.
-    pub(super) fetched_sender: SharedWorkQueueSender<FetchedPositions>,
-    /// Index of this worker's node's queues of row groups.
-    pub(super) numa_node_idx: usize,
-}
-
 /// `ReadsReceiver` is the source of what is expected to need a read: a table
 /// scan's injector, or the queue a late materialization or a compaction
 /// sends row groups to as the dataflow runs. It hands out what the fetcher's
@@ -216,7 +139,7 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// `None` for a scan none of whose files has any still to be read, for a
     /// late materialization, whose rows already passed a scan, and for a
     /// compaction.
-    deleted_positions: Option<DeletedPositionsReads>,
+    deletes: Option<DeleteReadHandoff>,
     /// The reads on their way.
     in_flight: HashMap<ReadRequestId, InFlightRead>,
     /// Shared across workers of one ordered scan. Other scans send in completion order.
@@ -237,7 +160,7 @@ impl<R> RowGroupFetcher<R> {
         populate_cache: bool,
         cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
-        deleted_positions: Option<DeletedPositionsReads>,
+        deletes: Option<DeleteReadHandoff>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
@@ -247,7 +170,7 @@ impl<R> RowGroupFetcher<R> {
             reads_receiver,
             populate_cache,
             cache_misses,
-            deleted_positions,
+            deletes,
             in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
@@ -281,8 +204,9 @@ impl<R> RowGroupFetcher<R> {
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
-        let reads = self.deleted_positions.as_ref();
-        let file_missing_deletes = reads.and_then(|reads| reads.files.take_file_missing_deletes());
+        let deletes = self.deletes.as_ref();
+        let file_missing_deletes =
+            deletes.and_then(|deletes| deletes.files.take_file_missing_deletes());
         let next = file_missing_deletes
             .map(FetcherInput::File)
             .or_else(|| {
@@ -365,10 +289,8 @@ impl<R> RowGroupFetcher<R> {
         let key = DeletedRowsKey::new(file.open_file(), file.deletes());
         let partial = match key.find_deleted_rows(memory_ctx().deleted_rows_cache()) {
             CachedDeletedRows::Whole(deleted) => {
-                let reads = self.deleted_positions.as_ref();
-                let reads =
-                    reads.expect("a file is claimed by a scan with deleted positions to read");
-                reads.files.release(file, &Arc::new(deleted));
+                let deletes = self.expect_deletes();
+                deletes.files.release(file, &Arc::new(deleted));
                 return Ok(());
             }
             CachedDeletedRows::Partial(partial) => Some(partial),
@@ -405,12 +327,13 @@ impl<R> RowGroupFetcher<R> {
             let slice = object.locate();
             if slice.range.len == 0 {
                 // The ring is never asked for an empty range.
-                self.keep_fetched_positions(FetchedPositions {
+                let fetched = FetchedPositions {
                     object,
                     open_file,
                     bytes: SegmentedBytes::default(),
                     gathered: gathered.clone(),
-                });
+                };
+                self.expect_deletes().keep_fetched_positions(fetched);
                 continue;
             }
             let id = io.read(
@@ -430,50 +353,12 @@ impl<R> RowGroupFetcher<R> {
         Ok(())
     }
 
-    /// Keep a read of deleted positions that has come back, with those of
-    /// this worker's node, until a worker hands it on.
-    fn keep_fetched_positions(&self, fetched: FetchedPositions) {
-        let reads = self
-            .deleted_positions
-            .as_ref()
-            .expect("deleted positions are read by a scan with files that have some to read");
-        reads.waiting_positions.push(reads.numa_node_idx, fetched);
-    }
-
-    /// Hand on the oldest read of deleted positions that has come back to a
-    /// worker of this one's node, for any worker to decode, or with none
-    /// waiting there, one that has come back to a worker of another node.
-    /// None is handed on while this worker's node has an in-memory row group
-    /// to take: the worker that found none may only have lost it to another.
-    /// Nor is a read of a node that has one, which is taken first by its own
-    /// workers or by this one.
-    fn hand_on_fetched_positions(&mut self) -> dispatch::UnaryResult<WorkStatus> {
-        let Some(reads) = &mut self.deleted_positions else {
-            return Ok(WorkStatus::Pending);
-        };
-        let files = &reads.files;
-        if files.has_in_memory_row_group_to_take(reads.numa_node_idx) {
-            return Ok(WorkStatus::Pending);
-        }
-        let fetched = reads
-            .waiting_positions
-            .take_from_any_node(reads.numa_node_idx, |node| {
-                !files.has_in_memory_row_group_to_take(node)
-            });
-        let Some(fetched) = fetched else {
-            return Ok(WorkStatus::Pending);
-        };
-        reads.fetched_sender.send(fetched)?;
-        Ok(WorkStatus::Ran)
-    }
-
-    /// Whether an in-memory row group of the worker's node is still to be
-    /// taken in a scan with deleted positions to read.
-    fn awaits_in_memory_row_groups(&self) -> bool {
-        self.deleted_positions.as_ref().is_some_and(|reads| {
-            let files = &reads.files;
-            files.has_in_memory_row_group_to_take(reads.numa_node_idx)
-        })
+    /// What this fetcher reads deleted positions with: a file, and a read of
+    /// a file's positions, reach only the fetcher of a scan that has some to
+    /// read.
+    fn expect_deletes(&self) -> &DeleteReadHandoff {
+        let deletes = self.deletes.as_ref();
+        deletes.expect("a file is claimed by a scan with deleted positions to read")
     }
 }
 
@@ -491,7 +376,7 @@ where
     /// A file arrives in place of a row group when the cache of deleted
     /// rows seemed to keep its rows: they are taken from the cache here,
     /// for the file's every row group (see
-    /// [`FilesAwaitingDeletes::take_cached_deleted_rows`]). When the cache
+    /// [`DeleteReadHandoff::take_cached_deleted_rows`]). When the cache
     /// keeps them no longer the file is left for a fetcher to read its
     /// positions, and nothing is sent on.
     fn consume(
@@ -506,13 +391,10 @@ where
         let row_group = match claimed.into() {
             FetcherInput::RowGroup(row_group) => row_group,
             FetcherInput::File(file) => {
-                let reads = self.deleted_positions.as_ref();
-                let reads =
-                    reads.expect("a file is claimed by a scan with deleted positions to read");
-                match reads
-                    .files
-                    .take_cached_deleted_rows(file, reads.numa_node_idx)
-                {
+                let deletes = self.deletes.as_ref();
+                let deletes =
+                    deletes.expect("a file is claimed by a scan with deleted positions to read");
+                match deletes.take_cached_deleted_rows(file) {
                     Some(holding_deleted_rows) => holding_deleted_rows,
                     None => return Ok(()),
                 }
@@ -572,12 +454,15 @@ where
                 object,
                 open_file,
                 gathered,
-            } => self.keep_fetched_positions(FetchedPositions {
-                object,
-                open_file,
-                bytes: SegmentedBytes::new(response.into_segments()),
-                gathered,
-            }),
+            } => {
+                let fetched = FetchedPositions {
+                    object,
+                    open_file,
+                    bytes: SegmentedBytes::new(response.into_segments()),
+                    gathered,
+                };
+                self.expect_deletes().keep_fetched_positions(fetched);
+            }
         }
         Ok(())
     }
@@ -592,11 +477,14 @@ where
         sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
-        if let WorkStatus::Ran = self.hand_on_fetched_positions()? {
+        if let Some(deletes) = &mut self.deletes
+            && let WorkStatus::Ran = deletes.hand_on_fetched_positions()?
+        {
             return Ok(WorkStatus::Ran);
         }
         let read_status = self.issue_next_read(io)?;
-        if self.awaits_in_memory_row_groups() {
+        let deletes = self.deletes.as_ref();
+        if deletes.is_some_and(DeleteReadHandoff::awaits_in_memory_row_groups) {
             return Ok(read_status);
         }
         match self.next_ready_read() {
@@ -613,10 +501,9 @@ where
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
-        let has_no_waiting_positions = self
-            .deleted_positions
-            .as_ref()
-            .is_none_or(|reads| reads.waiting_positions.is_empty());
+        let deletes = self.deletes.as_ref();
+        let has_no_waiting_positions =
+            deletes.is_none_or(|deletes| !deletes.has_waiting_positions());
         Ok(self.in_flight.is_empty()
             && self.fetched_row_groups.is_empty()
             && has_no_waiting_positions)
@@ -635,8 +522,8 @@ where
                 .as_ref()
                 .is_some_and(|(_, receiver)| !receiver.is_empty())
             || self
-                .deleted_positions
+                .deletes
                 .as_ref()
-                .is_some_and(|reads| reads.files.has_row_groups_awaiting_deletes())
+                .is_some_and(|deletes| deletes.files.has_row_groups_awaiting_deletes())
     }
 }
