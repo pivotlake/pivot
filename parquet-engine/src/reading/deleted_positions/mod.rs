@@ -125,26 +125,13 @@ impl PositionsObject {
             range,
         }
     }
-}
 
-/// One object of a data file's deleted positions, opened: where its bytes
-/// are read from.
-pub(crate) struct OpenedPositionsObject {
-    pub(crate) object: PositionsObject,
-    pub(crate) open_file: OpenFile,
-}
-
-impl OpenedPositionsObject {
-    /// Open each of `objects`. Nothing of a remote object is asked of its
-    /// store.
-    pub(crate) fn open_all(objects: Vec<PositionsObject>) -> Result<Vec<Self>, DeleteError> {
-        let open = |object: PositionsObject| {
-            let (file, _) = object.find_bytes();
-            let open_file = file.source.clone().open_read(file.file.size);
-            let open_file = open_file.map_err(|error| fail_to_read(file, error))?;
-            Ok(Self { object, open_file })
-        };
-        objects.into_iter().map(open).collect()
+    /// Open the object's file for a scan to read it. Nothing of a remote
+    /// object is asked of its store.
+    pub(crate) fn open(&self) -> Result<OpenFile, DeleteError> {
+        let (file, _) = self.find_bytes();
+        let open_file = file.source.clone().open_read(file.file.size);
+        open_file.map_err(|error| fail_to_read(file, error))
     }
 }
 

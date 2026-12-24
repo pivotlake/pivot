@@ -57,11 +57,18 @@
 //! without a read or a budget charge. If cached rows cover only some objects,
 //! it reads the rest. The stages add their positions to the cached rows.
 //!
+//! Each object is opened as its read is asked for, and each read counts
+//! against the reads a turn may ask for. The objects of a file that a turn
+//! has no read left for wait in the fetcher that claimed the file. It asks
+//! for them on its next turns whatever room the budget has: the file's
+//! charge already counts their bytes.
+//!
 //! The fetcher chooses the next read in this order.
 //!
-//! 1. A file from the in-memory queue whose deleted rows were not fully cached.
-//! 2. An uncached row group.
-//! 3. The next row group or whole file from its `reads_receiver`.
+//! 1. An object of a file it claimed that waits for a turn with a read left.
+//! 2. A file from the in-memory queue whose deleted rows were not fully cached.
+//! 3. An uncached row group.
+//! 4. The next row group or whole file from its `reads_receiver`.
 //!
 //! # What the fetcher does on a CPU turn
 //!
@@ -69,14 +76,14 @@
 //!
 //! 1. Process a row group or file from this node's in-memory queues.
 //! 2. Pass on one finished read of deleted positions, local node first.
-//! 3. Request the next read if the budget allows. Also send a ready row group.
+//! 3. Request the next read: a waiting object of deleted positions, or another
+//!    read if the budget allows. Also send a ready row group.
 //! 4. If idle, try the in-memory queues on any node.
 
 use super::ReleaseOrder;
 use super::delete_read_handoff::DeleteReadHandoff;
 use crate::reading::deleted_positions::{
-    CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, OpenedPositionsObject,
-    PositionsObject,
+    CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, PositionsObject,
 };
 use crate::reading::fetching::table_source::{FetcherInput, FileAwaitingDeletes};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
@@ -140,6 +147,9 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// late materialization, whose rows already passed a scan, and for a
     /// compaction.
     deletes: Option<DeleteReadHandoff>,
+    /// The objects of a file this fetcher claimed that wait for a turn with
+    /// a read left, each with what its positions are gathered in.
+    positions_objects_to_read: VecDeque<(PositionsObject, Arc<GatheredPositions>)>,
     /// The reads on their way.
     in_flight: HashMap<ReadRequestId, InFlightRead>,
     /// Shared across workers of one ordered scan. Other scans send in completion order.
@@ -171,6 +181,7 @@ impl<R> RowGroupFetcher<R> {
             populate_cache,
             cache_misses,
             deletes,
+            positions_objects_to_read: VecDeque::new(),
             in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
@@ -190,7 +201,9 @@ impl<R> RowGroupFetcher<R> {
         self.fetched_row_groups.remove(index)
     }
 
-    /// Ask for the next read while the read-ahead budget has room: the
+    /// Ask for the next read. The objects of a claimed file that wait for a
+    /// turn with a read left come first, whatever room the read-ahead budget
+    /// has. Anything else is asked for while the budget has room: the
     /// deleted positions of a file claimed with them expected in the caches
     /// that turned out to wait for them when there is one, otherwise an
     /// uncached row group, otherwise what is expected to need a read, this
@@ -201,6 +214,9 @@ impl<R> RowGroupFetcher<R> {
         I: Into<FetcherInput>,
         R: Receiver<I>,
     {
+        if !self.positions_objects_to_read.is_empty() {
+            return self.read_waiting_positions_objects(io);
+        }
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
         }
@@ -281,6 +297,10 @@ impl<R> RowGroupFetcher<R> {
     /// scan can start from: the row groups are queued once the positions of
     /// the last one are gathered, and the file counts against the read-ahead
     /// budget, and holds its place in a Top-N scan's allowance, until then.
+    ///
+    /// The objects are asked for as the reads a turn may ask for allow: the
+    /// first with the file's charge, which counts one read, and the others
+    /// one read each, those the turn has none left for on the turns after.
     fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
@@ -302,8 +322,6 @@ impl<R> RowGroupFetcher<R> {
         }
         // Only what is read counts against the budget.
         let position_bytes: usize = objects.iter().map(|object| object.find_bytes().1.len).sum();
-        let objects =
-            OpenedPositionsObject::open_all(objects).map_err(dispatch::UnaryError::Operator)?;
         // The row groups the decompressed cache holds no page of are asked
         // for as soon as the positions are gathered, so their bytes count
         // from here.
@@ -323,33 +341,76 @@ impl<R> RowGroupFetcher<R> {
             key,
             partial.map(|partial| partial.deleted),
         ));
-        for OpenedPositionsObject { object, open_file } in objects {
-            let slice = object.locate();
-            if slice.range.len == 0 {
-                // The ring is never asked for an empty range.
-                let fetched = FetchedPositions {
-                    object,
-                    open_file,
-                    bytes: SegmentedBytes::default(),
-                    gathered: gathered.clone(),
-                };
-                self.expect_deletes().keep_fetched_positions(fetched);
-                continue;
+        let mut objects = objects.into_iter();
+        let first_object = objects
+            .next()
+            .expect("a file whose deleted rows are not all cached has an object to read");
+        // The file's charge counted this read against the turn.
+        self.read_positions_object(first_object, gathered.clone(), io)?;
+        let waiting_objects = objects.map(|object| (object, gathered.clone()));
+        self.positions_objects_to_read.extend(waiting_objects);
+        self.read_waiting_positions_objects(io)?;
+        Ok(())
+    }
+
+    /// Ask for the objects of deleted positions that wait for a turn with a
+    /// read left, as many as this turn has reads left for, each counting
+    /// one. No room is asked of the read-ahead budget: their file's charge
+    /// already counts their bytes, and is given back only once the
+    /// positions of every one of them are gathered.
+    fn read_waiting_positions_objects(
+        &mut self,
+        io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<WorkStatus> {
+        let mut status = WorkStatus::Pending;
+        while io.has_reads_left_this_turn()
+            && let Some((object, gathered)) = self.positions_objects_to_read.pop_front()
+        {
+            // An object with no bytes is kept without a read.
+            if object.find_bytes().1.len > 0 {
+                io.count_read_this_turn();
             }
-            let id = io.read(
-                &memory_ctx().page_caches().compressed,
-                open_file.clone(),
-                [slice.range],
-            )?;
-            self.in_flight.insert(
-                id,
-                InFlightRead::DeletedPositions {
-                    object,
-                    open_file,
-                    gathered: gathered.clone(),
-                },
-            );
+            self.read_positions_object(object, gathered, io)?;
+            status = WorkStatus::Ran;
         }
+        Ok(status)
+    }
+
+    /// Open `object` and ask for the bytes a scan reads of it, for its
+    /// positions to be gathered in `gathered`. One with no bytes is kept as
+    /// read at once.
+    fn read_positions_object(
+        &mut self,
+        object: PositionsObject,
+        gathered: Arc<GatheredPositions>,
+        io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<()> {
+        let open_file = object.open().map_err(dispatch::UnaryError::Operator)?;
+        let slice = object.locate();
+        if slice.range.len == 0 {
+            // The ring is never asked for an empty range.
+            let fetched = FetchedPositions {
+                object,
+                open_file,
+                bytes: SegmentedBytes::default(),
+                gathered,
+            };
+            self.expect_deletes().keep_fetched_positions(fetched);
+            return Ok(());
+        }
+        let id = io.read(
+            &memory_ctx().page_caches().compressed,
+            open_file.clone(),
+            [slice.range],
+        )?;
+        self.in_flight.insert(
+            id,
+            InFlightRead::DeletedPositions {
+                object,
+                open_file,
+                gathered,
+            },
+        );
         Ok(())
     }
 
@@ -505,6 +566,7 @@ where
         let has_no_waiting_positions =
             deletes.is_none_or(|deletes| !deletes.has_waiting_positions());
         Ok(self.in_flight.is_empty()
+            && self.positions_objects_to_read.is_empty()
             && self.fetched_row_groups.is_empty()
             && has_no_waiting_positions)
     }
@@ -513,9 +575,11 @@ where
     /// finishing. The row groups in the shared queues do so on every worker:
     /// any of them may be the one to take the next. So does a row group that
     /// still waits for its file's deleted rows, whichever workers are
-    /// reading, handing on and decoding the positions.
+    /// reading, handing on and decoding the positions, and an object of
+    /// positions this fetcher has still to ask for.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
+            || !self.positions_objects_to_read.is_empty()
             || !self.reads_receiver.is_empty()
             || self
                 .cache_misses

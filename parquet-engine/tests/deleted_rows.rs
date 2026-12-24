@@ -3,6 +3,7 @@
 //! scans after it, and left out of what a scan returns.
 
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -538,6 +539,49 @@ fn a_file_loses_the_rows_each_of_its_parquet_files_of_positions_names() {
         .unwrap();
 
     assert_eq!(sorted_values(&batches), vec![11, 13]);
+}
+
+/// Write under `dir` one Parquet file of positions for each of `positions`,
+/// naming it alone as deleted from the data file `data_file`.
+fn write_parquet_file_of_each_position(
+    dir: &TempDir,
+    data_file: &str,
+    positions: Range<i64>,
+) -> Vec<DeletedPositionsFile> {
+    positions
+        .map(|position| {
+            let name = format!("position-{position}.parquet");
+            write_parquet_file_of_positions(dir, &name, data_file, &[&[position]])
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_loses_the_row_each_of_a_hundred_parquet_files_of_positions_names() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[(0..200).collect()]);
+    let files_of_positions = write_parquet_file_of_each_position(&dir, "data.parquet", 0..100);
+    let table = table_of(vec![(data, deletes_in_parquet_files(files_of_positions))]);
+
+    let live_values = scan_sorted_values(test_dispatcher(), &table);
+
+    assert_eq!(live_values, (100..200).collect::<Vec<i64>>());
+}
+
+#[test]
+fn a_scan_fails_on_the_last_of_a_hundred_parquet_files_of_positions_it_cannot_read() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[(0..200).collect()]);
+    let mut files_of_positions = write_parquet_file_of_each_position(&dir, "data.parquet", 0..99);
+    let missing = parquet_file_of_positions_at(dir.path().join("missing.parquet"), 8);
+    files_of_positions.push(missing);
+    let table = table_of(vec![(data, deletes_in_parquet_files(files_of_positions))]);
+
+    let error = table_input(test_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap_err();
+
+    assert!(error.to_string().contains("missing.parquet"), "{error}");
 }
 
 #[test]

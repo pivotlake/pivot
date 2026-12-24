@@ -1034,24 +1034,35 @@ impl IORequester {
 
     /// Whether this turn has room for another read from this medium.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {
-        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
-            && self.read_ahead_budget(medium).has_room()
+        self.has_reads_left_this_turn() && self.read_ahead_budget(medium).has_room()
     }
 
     /// Whether this turn has room for another disk or network read.
     pub fn has_any_read_ahead_room(&self) -> bool {
-        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+        self.has_reads_left_this_turn()
             && (self.disk_read_ahead.has_room() || self.network_read_ahead.has_room())
     }
 
+    /// Whether this turn has a read left to ask for, whatever room the
+    /// read-ahead budgets have.
+    pub fn has_reads_left_this_turn(&self) -> bool {
+        IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
+    }
+
+    /// Count one more read against the reads this turn may ask for.
+    pub fn count_read_this_turn(&self) {
+        IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
+    }
+
     /// Count `bytes` against this worker's read-ahead budget for `medium`
-    /// until the returned charge is dropped.
+    /// until the returned charge is dropped, and one read against the reads
+    /// this turn may ask for.
     pub fn charge_read_ahead(
         &self,
         medium: crate::io::ReadMedium,
         bytes: usize,
     ) -> crate::io::ReadAheadCharge {
-        IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
+        self.count_read_this_turn();
         self.read_ahead_budget(medium).charge(bytes)
     }
 
