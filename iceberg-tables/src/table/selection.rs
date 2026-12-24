@@ -152,11 +152,11 @@ impl Table {
                         slice.files.size(position),
                     )?;
                     let file_uri = slice.files.file_uri(position);
-                    let manifest_uri =
+                    let recorded_file_uri =
                         (file_uri != located.file.path.as_str()).then(|| file_uri.to_string());
                     files.push(SelectedDataFile {
                         located,
-                        manifest_uri,
+                        recorded_file_uri,
                         sequence_number: slice.files.commit_sequence(position),
                     });
                 }

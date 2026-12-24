@@ -52,7 +52,7 @@ pub(crate) struct SelectedDataFile {
     pub(crate) located: object_storage::DataFile,
     /// The URI the file's manifest entry records, where it spells the
     /// table's root another way than the URI the scan reads the file at.
-    pub(crate) manifest_uri: Option<String>,
+    pub(crate) recorded_file_uri: Option<String>,
     /// The data sequence number, which decides the position-delete files
     /// that apply to the file.
     pub(crate) sequence_number: u64,
@@ -68,8 +68,8 @@ impl SelectedDataFile {
     /// The URI the file's manifest entry records: what the rows and the
     /// path bounds of a position-delete file name it by.
     pub(crate) fn file_uri(&self) -> &str {
-        match &self.manifest_uri {
-            Some(manifest_uri) => manifest_uri,
+        match &self.recorded_file_uri {
+            Some(recorded_file_uri) => recorded_file_uri,
             None => self.scan_uri(),
         }
     }
@@ -688,7 +688,7 @@ mod tests {
         let located = location.locate_file_at_uri("file:///t/data.parquet", 100);
         SelectedDataFile {
             located: located.unwrap(),
-            manifest_uri: Some(uri.to_string()),
+            recorded_file_uri: Some(uri.to_string()),
             sequence_number,
         }
     }
