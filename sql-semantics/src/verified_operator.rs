@@ -57,15 +57,10 @@ impl RowSelection {
     }
 }
 
-/// A row group an operator has claimed.
-pub struct RowGroup {
-    pub index: usize,
-    pub row_count: u32,
-}
-
-/// Rows an operator asked for. A request's rows can arrive in several batches.
+/// Rows read from the table for an operator: those of a first read, or of a
+/// request it made. They can arrive in several batches.
 pub struct RequestedRows<B: Batch> {
-    /// The id [`Output::request`] returned.
+    /// The id [`Output::request`] returned, or the one pivot gave a first read.
     pub request: u64,
     pub row_group: usize,
     /// `batch` holds the requested rows `first_row`, `first_row + 1`, and so on.
@@ -75,7 +70,7 @@ pub struct RequestedRows<B: Batch> {
     pub is_last: bool,
 }
 
-/// A read an operator asked for that has not arrived in full.
+/// A first read or a request that has not arrived in full.
 pub ghost struct PendingRequest {
     pub row_group: int,
     pub columns: Seq<usize>,
@@ -91,11 +86,11 @@ pub ghost struct Progress {
     /// The rows of each row group of the table. This never changes.
     pub table: Seq<Seq<Row>>,
     /// The instance's input: the rows it consumed and those of the row groups
-    /// it claimed.
+    /// whose first read came to it.
     pub input: Rows,
     /// The rows it sent on.
     pub sent: Rows,
-    /// Its requests that have not arrived in full, by id.
+    /// The reads that have not arrived in full, by id.
     pub requests: Map<u64, PendingRequest>,
 }
 
@@ -107,6 +102,24 @@ impl Progress {
     /// After `rows` arrived from the operator below.
     pub open spec fn after_input(self, rows: Seq<Row>) -> Self {
         Progress { input: self.input.add(rows.to_multiset()), ..self }
+    }
+
+    /// After pivot started the first read of a row group for this instance: the
+    /// read is pending, and the row group is part of the input.
+    pub open spec fn after_first_read_started(
+        self,
+        request: u64,
+        row_group: int,
+        columns: Seq<usize>,
+    ) -> Self {
+        let rows = self.table[row_group];
+        let pending = PendingRequest {
+            row_group,
+            columns,
+            positions: RowSelection::All.positions(rows.len()),
+            missing: Set::range(0, rows.len() as int),
+        };
+        Progress { requests: self.requests.insert(request, pending), ..self.after_input(rows) }
     }
 
     /// Whether `rows` can be the requested rows `first_row`,
@@ -165,25 +178,9 @@ pub trait Output<B: Batch>: Sized {
             }),
     ;
 
-    /// Takes a row group no instance has claimed. Its rows are then part of this
-    /// instance's input. Returns `None` when there is none, or when pivot does
-    /// not want more row groups in progress now.
-    fn claim_row_group(&mut self) -> (claimed: Option<RowGroup>)
-        ensures
-            match claimed {
-                Some(row_group) => {
-                    let rows = old(self).progress().table[row_group.index as int];
-                    &&& row_group.index < old(self).progress().table.len()
-                    &&& row_group.row_count == rows.len()
-                    &&& final(self).progress() == old(self).progress().after_input(rows)
-                },
-                None => final(self).progress() == old(self).progress(),
-            },
-    ;
-
-    /// Asks for some columns of some rows of a row group. They arrive through
-    /// [`VerifiedOperator::consume_requested`], in one or more batches and in
-    /// any order.
+    /// Asks for some columns of some rows of a row group. They arrive at the same
+    /// instance, through [`VerifiedOperator::consume_requested`], in one or more
+    /// batches and in any order.
     fn request(&mut self, row_group: usize, columns: Vec<usize>, selection: RowSelection) -> (id:
         u64)
         requires
@@ -257,15 +254,34 @@ pub trait VerifiedOperator<D: OperatorDefinition, B: Batch, O: Output<B>>: Sized
     /// [`finish`](Self::finish).
     spec fn invariant(&self, progress: Progress) -> bool;
 
+    /// The columns pivot reads first of every row group. `None` for an operator
+    /// that gets its rows from the operator below.
+    spec fn columns_read_first(definition: D) -> Option<Seq<usize>>;
+
+    fn list_columns_read_first(definition: &D) -> (columns: Option<Vec<usize>>)
+        ensures
+            match columns {
+                Some(columns) => {
+                    &&& Self::columns_read_first(*definition) == Some(columns@)
+                    &&& columns.len() > 0
+                    &&& forall|row: Row| #[trigger]
+                        definition.accepts(row) ==> has_columns(row, columns@)
+                },
+                None => Self::columns_read_first(*definition) is None,
+            },
+    ;
+
     fn create(definition: D) -> (operator: Self)
         ensures
             operator.definition() == definition,
             forall|table: Seq<Seq<Row>>| operator.invariant(#[trigger] Progress::start(table)),
     ;
 
-    /// Called with each batch the operator below sends.
+    /// Called with each batch the operator below sends. Not called for an operator
+    /// whose rows pivot reads first.
     fn consume(&mut self, batch: B, output: &mut O, before: Ghost<Progress>)
         requires
+            Self::columns_read_first(old(self).definition()) is None,
             old(self).invariant(before@),
             accepts_table(old(self).definition(), before@),
             forall|i: int|
@@ -278,7 +294,28 @@ pub trait VerifiedOperator<D: OperatorDefinition, B: Batch, O: Output<B>>: Sized
             final(self).invariant(final(output).progress()),
     ;
 
-    /// Called with the rows of a request as they arrive.
+    /// Pivot starts the first read of each row group that has rows, for one
+    /// instance, and once. No method is called at that point, so the operator only
+    /// proves that its invariant survives.
+    proof fn first_read_starts(
+        &self,
+        before: Progress,
+        request: u64,
+        row_group: int,
+        columns: Seq<usize>,
+    )
+        requires
+            self.invariant(before),
+            accepts_table(self.definition(), before),
+            Self::columns_read_first(self.definition()) == Some(columns),
+            !before.requests.contains_key(request),
+            0 <= row_group < before.table.len(),
+            0 < before.table[row_group].len() <= u32::MAX,
+        ensures
+            self.invariant(before.after_first_read_started(request, row_group, columns)),
+    ;
+
+    /// Called with the rows of a first read or of a request as they arrive.
     fn consume_requested(
         &mut self,
         arrived: RequestedRows<B>,
@@ -294,20 +331,9 @@ pub trait VerifiedOperator<D: OperatorDefinition, B: Batch, O: Output<B>>: Sized
             final(self).invariant(final(output).progress()),
     ;
 
-    /// Called when there is no batch for the operator, so that it can claim row
-    /// groups. Returns whether it did anything.
-    fn run(&mut self, output: &mut O) -> (did_work: bool)
-        requires
-            old(self).invariant(old(output).progress()),
-            accepts_table(old(self).definition(), old(output).progress()),
-        ensures
-            final(self).definition() == old(self).definition(),
-            final(self).invariant(final(output).progress()),
-    ;
-
-    /// Called once, when all input was consumed, every row group was claimed by
-    /// some instance and no request is pending. Everything has to be sent when
-    /// it returns.
+    /// Called once, when all input was consumed, the first read of every row group
+    /// was started and no read is pending. Everything has to be sent when it
+    /// returns.
     fn finish(&mut self, output: &mut O)
         requires
             old(self).invariant(old(output).progress()),

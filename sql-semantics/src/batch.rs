@@ -61,6 +61,15 @@ pub trait Batch: Sized {
                 |i: int| self.rows()[i] + other.rows()[i],
             ),
     ;
+
+    /// The rows of all `batches`, one batch after the other.
+    fn concat(batches: Vec<Self>) -> (all: Self)
+        requires
+            batches.len() > 0,
+            batches@.map_values(|batch: Self| batch.rows()).flatten_alt().len() <= u32::MAX,
+        ensures
+            all.rows() == batches@.map_values(|batch: Self| batch.rows()).flatten_alt(),
+    ;
 }
 
 /// Whether `column` of `row` is NULL or an integer of at most 64 bits.

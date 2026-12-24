@@ -4,7 +4,9 @@ use super::integer_equals::IntegerEquals;
 use crate::batch::Batch;
 use crate::expression::{Expression, evaluate};
 use crate::operator::passes_all;
-use crate::row_bags::{add_passing_position, are_passing_positions, rows_at};
+use crate::row_bags::{
+    add_passing_position, are_passing_positions, passing_positions_select_filter, rows_at,
+};
 use crate::value::{Row, Value};
 use crate::verified_operator::{
     OperatorDefinition, Output, Progress, RequestedRows, VerifiedOperator,
@@ -56,14 +58,13 @@ pub fn find_passing_positions<B: Batch>(
             |row: Row| passes_all(definition.conditions(), row),
             rows@.len() as int,
         ),
+        rows@.len() <= u32::MAX,
 {
     let ghost rows = rows@;
     let ghost passes = |row: Row| passes_all(definition.conditions(), row);
     let row_count = batch.count_rows();
     let mut positions: Vec<u32> = Vec::new();
     let mut row: u32 = 0;
-    assert(rows.take(0).to_multiset().filter(passes) =~= Multiset::empty());
-    assert(rows_at(rows, positions@).to_multiset() =~= Multiset::empty());
     while row < row_count
         invariant
             row <= row_count == rows.len(),
@@ -107,6 +108,14 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for Filter {
         &&& progress.requests == Map::<u64, _>::empty()
     }
 
+    open spec fn columns_read_first(definition: IntegerEquals) -> Option<Seq<usize>> {
+        None
+    }
+
+    fn list_columns_read_first(definition: &IntegerEquals) -> Option<Vec<usize>> {
+        None
+    }
+
     fn create(definition: IntegerEquals) -> Self {
         assert(definition.expected_output(Multiset::empty()) =~= Multiset::empty());
         Filter { definition }
@@ -122,11 +131,24 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for Filter {
         );
         let selected = batch.select_rows(&positions);
         proof {
-            assert(rows.take(rows.len() as int) == rows);
+            passing_positions_select_filter(
+                positions@,
+                rows,
+                |row: Row| passes_all(self.definition.conditions(), row),
+            );
             assert(selected.rows() == rows_at(rows, positions@));
             self.definition.output_of_parts_adds_up(before@.input, rows.to_multiset());
         }
         output.send(selected);
+    }
+
+    proof fn first_read_starts(
+        &self,
+        before: Progress,
+        request: u64,
+        row_group: int,
+        columns: Seq<usize>,
+    ) {
     }
 
     fn consume_requested(
@@ -135,12 +157,8 @@ impl<B: Batch, O: Output<B>> VerifiedOperator<IntegerEquals, B, O> for Filter {
         output: &mut O,
         before: Ghost<Progress>,
     ) {
-        // It never asks for rows, so none can arrive.
+        // Nothing is ever read for it, so no such rows can arrive.
         assert(false);
-    }
-
-    fn run(&mut self, output: &mut O) -> bool {
-        false
     }
 
     fn finish(&mut self, output: &mut O) {
