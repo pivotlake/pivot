@@ -158,7 +158,7 @@ pub use operations::{
     ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,
     MapFactory, OutputStatus, Outputter, PipelineBreaker, RootUnaryOperatorFactory,
     SingleWorkerUnary, SingleWorkerUnaryFactory, Unary, UnaryFactory, UnaryOperator,
-    UnaryOperatorFactory, WrappedUnaryFactory,
+    UnaryOperatorFactory,
 };
 
 // `max_background_threads` is capped well below its default (one per core):

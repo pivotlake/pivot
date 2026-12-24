@@ -87,9 +87,6 @@ pub use default_unary_factory::DefaultUnaryFactory;
 mod single_worker;
 pub use single_worker::{SingleWorkerUnary, SingleWorkerUnaryFactory};
 
-mod wrapped;
-pub use wrapped::WrappedUnaryFactory;
-
 mod copy_out;
 mod fake_operator;
 mod join;
