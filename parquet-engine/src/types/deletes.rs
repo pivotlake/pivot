@@ -19,6 +19,7 @@ use arrow_array::RecordBatch;
 use object_storage::{DataFile, FileSlice};
 use roaring::RoaringTreemap;
 use std::error::Error;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What reading a file's deleted positions may fail with, as the table
@@ -98,8 +99,6 @@ pub struct FileDeletes {
     /// How many of the file's rows its blob deletes, when the table's
     /// metadata counts them exactly.
     deleted_row_count: Option<u64>,
-    /// How many rows the file stores, deleted ones included.
-    pub(crate) stored_row_count: u64,
 }
 
 impl FileDeletes {
@@ -135,7 +134,6 @@ impl FileDeletes {
                 .map(|positions| Arc::new(DeletionBitmap::from_treemap(&positions))),
             unread,
             deleted_row_count,
-            stored_row_count: 0,
         }
     }
 
@@ -144,19 +142,27 @@ impl FileDeletes {
         Self::new(Some(deleted), None, None)
     }
 
-    /// Whether every deleted position is read.
-    pub fn is_read(&self) -> bool {
-        self.unread.is_none()
+    /// Whether some of the file's deleted positions are still stored and
+    /// not read: until they are, which rows they delete is not known.
+    pub fn has_unread_positions(&self) -> bool {
+        self.unread.is_some()
+    }
+
+    /// Whether one of the file's rows at `positions` may be deleted: any of
+    /// them may be while some deleted positions are still to be read, and
+    /// once all are read, only a position among those read is.
+    pub fn may_delete_from(&self, positions: Range<u64>) -> bool {
+        if self.has_unread_positions() {
+            return true;
+        }
+        self.read_positions
+            .as_ref()
+            .is_some_and(|deleted| deleted.any_deleted_in(positions))
     }
 
     /// The deleted positions already read.
     pub fn read_positions(&self) -> Option<&Arc<DeletionBitmap>> {
         self.read_positions.as_ref()
-    }
-
-    /// How many rows the file stores, deleted ones included.
-    pub fn stored_row_count(&self) -> u64 {
-        self.stored_row_count
     }
 
     /// Where the positions still to be read are stored.
@@ -170,15 +176,16 @@ impl FileDeletes {
         self.deleted_row_count
     }
 
-    /// The positions `bytes`, the bytes of `blob`, delete from the file,
-    /// read where the bytes are. Refused when they are not as many as the
-    /// table's metadata counts.
+    /// The positions `bytes`, the bytes of `blob`, delete from the file, a
+    /// file of `file_row_count` rows, read where the bytes are. Refused when
+    /// they are not as many as the table's metadata counts.
     pub(crate) fn open_blob(
         &self,
         blob: &DeletedPositionsBlob,
         bytes: SegmentedBytes,
+        file_row_count: u64,
     ) -> Result<DeletionBitmap, DeleteError> {
-        let deleted = (blob.open)(bytes, self.stored_row_count)?;
+        let deleted = (blob.open)(bytes, file_row_count)?;
         let opened = deleted.count_deleted_in(0..u64::MAX);
         match self.deleted_row_count {
             Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {

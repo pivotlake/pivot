@@ -63,22 +63,14 @@ impl FileRowGroups {
     /// some are still to be read, those are all of them. A row group
     /// something else holds too, a cache of footers or another plan, is left
     /// as it is: the deletes go on a copy of it, which takes its place here.
-    pub fn mark_deletes(&mut self, mut deletes: FileDeletes) {
-        deletes.stored_row_count = self
-            .row_groups
-            .iter()
-            .map(|row_group| row_group.num_rows as u64)
-            .sum();
+    pub fn mark_deletes(&mut self, deletes: FileDeletes) {
         let deletes = Arc::new(deletes);
         for row_group in &mut self.row_groups {
-            let holds_none = deletes.is_read()
-                && deletes
-                    .read_positions()
-                    .is_none_or(|deleted| !deleted.any_deleted_in(row_group.file_positions()));
-            if holds_none {
-                continue;
+            // A row group none of whose rows can be deleted is left without
+            // deletes, and is scanned as a row group of a file with none.
+            if deletes.may_delete_from(row_group.file_positions()) {
+                Arc::make_mut(row_group).deletes = Some(deletes.clone());
             }
-            Arc::make_mut(row_group).deletes = Some(deletes.clone());
         }
     }
 }
@@ -230,6 +222,7 @@ mod tests {
     /// A file of row groups holding `rows` rows each.
     fn file_of_row_groups(rows: &[i64]) -> FileRowGroups {
         let dummy = dummy_row_group();
+        let file_row_count = rows.iter().sum::<i64>() as u64;
         let mut file_row_offset = 0;
         FileRowGroups {
             file: FileRef {
@@ -243,6 +236,7 @@ mod tests {
                     let row_group = Arc::new(RowGroupMetadata {
                         num_rows: *rows,
                         file_row_offset,
+                        file_row_count,
                         file_row_group_idx: index,
                         ..(*dummy).clone()
                     });

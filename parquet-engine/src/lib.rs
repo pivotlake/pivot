@@ -139,6 +139,7 @@ pub(crate) mod test_utils {
             statistics: Arc::default(),
             num_rows: 0,
             file_row_offset: 0,
+            file_row_count: 0,
             deletes: None,
             file_row_group_idx: 0,
             page_locations: Arc::from([]),

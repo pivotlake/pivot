@@ -397,6 +397,7 @@ pub(crate) fn row_groups_from_metadata(
     );
 
     let page_locations = page_locations.into_pages();
+    let file_row_count = row_counts.iter().sum::<i64>() as u64;
     let mut file_row_offset = 0u64;
     Ok(row_groups
         .into_iter()
@@ -410,6 +411,7 @@ pub(crate) fn row_groups_from_metadata(
                 page_locations: page_locations.clone(),
                 num_rows,
                 file_row_offset,
+                file_row_count,
                 deletes: None,
                 file_row_group_idx: i,
                 live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
