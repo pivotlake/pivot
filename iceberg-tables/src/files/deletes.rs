@@ -47,9 +47,9 @@ const FILE_PATH_FIELD_ID: i32 = i32::MAX - 101;
 const POSITION_FIELD_ID: i32 = i32::MAX - 102;
 
 /// A data file a scan selected, with what its deletes are matched by.
-pub(crate) struct SelectedFile {
+pub(crate) struct SelectedDataFile {
     /// The file, located for reading.
-    pub(crate) file: object_storage::DataFile,
+    pub(crate) located: object_storage::DataFile,
     /// The URI the file's manifest entry records, where it spells the
     /// table's root another way than the URI the scan reads the file at.
     pub(crate) manifest_uri: Option<String>,
@@ -58,11 +58,11 @@ pub(crate) struct SelectedFile {
     pub(crate) sequence_number: u64,
 }
 
-impl SelectedFile {
+impl SelectedDataFile {
     /// The URI the scan reads the file at, under the table's spelling of
     /// the root: what a deletion vector is matched by.
     pub(crate) fn scan_uri(&self) -> &str {
-        self.file.file.path.as_str()
+        self.located.file.path.as_str()
     }
 
     /// The URI the file's manifest entry records: what the rows and the
@@ -226,7 +226,7 @@ impl CachedPartitionDeletes {
     /// manifest's order, none of them older than the file.
     fn list_position_delete_files<'p>(
         &'p self,
-        file: &'p SelectedFile,
+        file: &'p SelectedDataFile,
     ) -> impl Iterator<Item = &'p PositionDeleteFile> {
         let file_uri = file.file_uri();
         let naming_only = self.list_deletes_naming_only(file_uri).iter();
@@ -296,7 +296,7 @@ pub(crate) type DeletesByPartition = HashMap<Arc<Partition>, Vec<Arc<CachedParti
 /// the scan reads them.
 pub(crate) fn locate_file_deletes(
     partitions: &[(Arc<Partition>, usize)],
-    files: &[SelectedFile],
+    files: &[SelectedDataFile],
     deletes: &DeletesByPartition,
     location: &TableLocation,
 ) -> Result<Vec<Option<FileDeletes>>> {
@@ -323,7 +323,7 @@ pub(crate) fn locate_file_deletes(
 /// count of rows its entry records; position-delete files come with none,
 /// in the order of the partition's delete manifests.
 fn locate_deletes_of_file(
-    file: &SelectedFile,
+    file: &SelectedDataFile,
     deletes: &[Arc<CachedPartitionDeletes>],
     location: &TableLocation,
 ) -> Result<Option<FileDeletes>> {
@@ -683,11 +683,11 @@ mod tests {
 
     /// A data file of data sequence number `sequence_number` whose manifest
     /// entry records it at `uri`.
-    fn select_file_recorded_at(uri: &str, sequence_number: u64) -> SelectedFile {
+    fn select_file_recorded_at(uri: &str, sequence_number: u64) -> SelectedDataFile {
         let location = table_location();
-        let file = location.locate_file_at_uri("file:///t/data.parquet", 100);
-        SelectedFile {
-            file: file.unwrap(),
+        let located = location.locate_file_at_uri("file:///t/data.parquet", 100);
+        SelectedDataFile {
+            located: located.unwrap(),
             manifest_uri: Some(uri.to_string()),
             sequence_number,
         }
@@ -695,7 +695,10 @@ mod tests {
 
     /// The paths of the position-delete files of `deletes` that may delete
     /// from `file`.
-    fn list_applied_paths(deletes: &CachedPartitionDeletes, file: &SelectedFile) -> Vec<String> {
+    fn list_applied_paths(
+        deletes: &CachedPartitionDeletes,
+        file: &SelectedDataFile,
+    ) -> Vec<String> {
         let delete_files = deletes.list_position_delete_files(file);
         delete_files
             .map(|delete_file| delete_file.path.clone())

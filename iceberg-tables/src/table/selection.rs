@@ -24,7 +24,7 @@ use planner::expression::Expression;
 
 use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use super::{SelectedFiles, Table};
-use crate::files::deletes::SelectedFile;
+use crate::files::deletes::SelectedDataFile;
 use crate::files::manifest_list::ListedManifest;
 use crate::files::manifest_parts::CachedPartitionFiles;
 use crate::files::partition::Partition;
@@ -147,15 +147,15 @@ impl Table {
                 let is_selected = selector.select_files(slice);
                 column_stats.observe(&slice.files, &is_selected);
                 for position in is_selected.set_indices() {
-                    let file = self.location.locate_file_at_path(
+                    let located = self.location.locate_file_at_path(
                         &ObjectPath::new(slice.files.path(position)),
                         slice.files.size(position),
                     )?;
                     let file_uri = slice.files.file_uri(position);
                     let manifest_uri =
-                        (file_uri != file.file.path.as_str()).then(|| file_uri.to_string());
-                    files.push(SelectedFile {
-                        file,
+                        (file_uri != located.file.path.as_str()).then(|| file_uri.to_string());
+                    files.push(SelectedDataFile {
+                        located,
                         manifest_uri,
                         sequence_number: slice.files.commit_sequence(position),
                     });

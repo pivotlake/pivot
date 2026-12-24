@@ -97,7 +97,7 @@ use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
 use crate::files::deletes::{
-    DeletesByPartition, SelectedFile, count_deleted_rows, locate_file_deletes,
+    DeletesByPartition, SelectedDataFile, count_deleted_rows, locate_file_deletes,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -156,7 +156,7 @@ pub struct Table {
 /// What a scan over some filters selected of a table version.
 pub(crate) struct SelectedFiles {
     /// The files, in the order they are scanned.
-    pub(crate) files: Vec<SelectedFile>,
+    pub(crate) files: Vec<SelectedDataFile>,
     /// Each partition one of `files` is in, in the files' order, with how
     /// many of them are its: a partition's files stand together.
     pub(crate) partitions: Vec<(Arc<Partition>, usize)>,
@@ -344,7 +344,7 @@ impl Table {
         } = self.select_scan_files(&selector)?;
         let file_deletes =
             self.locate_selected_files_deletes(&selector, &partitions, &files, &mut read_parts)?;
-        let located = files.iter().map(|selected| &selected.file);
+        let located = files.iter().map(|selected| &selected.located);
         let mut footers = self.open_footers(located, true, &read_parts)?;
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
@@ -386,7 +386,7 @@ impl Table {
         &self,
         selector: &FileSelector,
         partitions: &[(Arc<Partition>, usize)],
-        files: &[SelectedFile],
+        files: &[SelectedDataFile],
         read_parts: &mut Vec<CachedPartKey>,
     ) -> Result<Vec<Option<FileDeletes>>> {
         let delete_manifests =
