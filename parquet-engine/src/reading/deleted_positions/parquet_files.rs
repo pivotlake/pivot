@@ -37,7 +37,7 @@ struct DecodingRowGroup {
     rows_left: AtomicUsize,
     collect: CollectDeletedPositions,
     /// The deletes of the data file the row group's positions belong to.
-    data_file_deletes: Arc<FileDeletesInProgress>,
+    shared_deleted_positions: Arc<FileDeletesInProgress>,
 }
 
 /// How many parts the row groups of a [`DecodingRowGroups`] are kept in.
@@ -114,26 +114,28 @@ pub(crate) fn count_positions_file_columns(table: &ParquetTable) -> Option<usize
     Some(column_count)
 }
 
-/// The row groups with any row of `file`, the Parquet file whose whole
-/// content is `bytes`, read from `open_file`: each as a fetcher sends a row
-/// group on, built from the bytes in hand, and taken in by `decoding` as one
-/// whose positions go to `data_file_deletes`. A row group with no row has no
-/// page for a stage to see and no position to gather.
+/// The row groups with any row of `positions_file`, the Parquet file whose
+/// whole content is `bytes`, read from `open_positions_file`: each as a
+/// fetcher sends a row group on, built from the bytes in hand, and taken in
+/// by `decoding` as one whose positions go to `shared_deleted_positions`. A
+/// row group with no row has no page for a stage to see and no position to
+/// gather.
 ///
 /// Each row group skips the decompressed cache: what is kept of the file is
 /// the positions gathered from it, in the cache of deleted rows (see
 /// [`super::cache`]), and a scan that finds them there reads none of the
 /// file's pages.
 pub(super) fn cut_into_row_groups(
-    file: &DeletedPositionsFile,
-    open_file: OpenFile,
+    positions_file: &DeletedPositionsFile,
+    open_positions_file: OpenFile,
     bytes: Vec<u8>,
     decoding: &PositionsFileDecoding,
-    data_file_deletes: &Arc<FileDeletesInProgress>,
+    shared_deleted_positions: &Arc<FileDeletesInProgress>,
 ) -> Result<Vec<RowGroupBuffer>, DeleteError> {
-    let wrap_table_error = |error: TableError| wrap_read_error(&file.file, error);
+    let wrap_table_error = |error: TableError| wrap_read_error(&positions_file.file, error);
     let bytes = Bytes::from(bytes);
-    let row_groups = parse_row_groups(&bytes, open_file, file).map_err(wrap_table_error)?;
+    let row_groups =
+        parse_row_groups(&bytes, open_positions_file, positions_file).map_err(wrap_table_error)?;
     let file_table = ParquetTable::new(row_groups);
     (0..file_table.row_groups().len())
         .filter(|&index| file_table.row_groups()[index].num_rows > 0)
@@ -147,8 +149,8 @@ pub(super) fn cut_into_row_groups(
             .skip_decompressed_cache();
             row_group.row_group_index = decoding.row_groups.insert(DecodingRowGroup {
                 rows_left: AtomicUsize::new(row_group.num_rows() as usize),
-                collect: file.collect.clone(),
-                data_file_deletes: data_file_deletes.clone(),
+                collect: positions_file.collect.clone(),
+                shared_deleted_positions: shared_deleted_positions.clone(),
             });
             build_row_group_buffer(row_group, &bytes)
         })
@@ -272,7 +274,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             .value(0) as usize;
         let row_group = self.find_row_group(row_group_index);
         let bitmap_builder = row_group
-            .data_file_deletes
+            .shared_deleted_positions
             .get_or_create_bitmap_builder(&mut self.allocator)
             .map_err(dispatch::UnaryError::Operator)?;
         (row_group.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
@@ -283,7 +285,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             self.latest_row_group = None;
             self.decoding_row_groups.remove(row_group_index);
             row_group
-                .data_file_deletes
+                .shared_deleted_positions
                 .finish_part(&self.files, &mut self.allocator)
                 .map_err(dispatch::UnaryError::Operator)?;
         }

@@ -117,14 +117,15 @@ pub(crate) enum FetchedPositions {
         bytes: Vec<Bytes>,
         pending_release: PendingFileRelease,
     },
-    /// The whole of `file`, one of the Parquet files that delete positions
-    /// from a data file, read from `open_file`.
+    /// The whole of `positions_file`, one of the Parquet files that delete
+    /// positions from a data file, read from `open_positions_file`.
     ParquetFile {
-        file: DeletedPositionsFile,
-        open_file: OpenFile,
+        positions_file: DeletedPositionsFile,
+        open_positions_file: OpenFile,
         bytes: Vec<Bytes>,
-        /// The deletes of the data file the file's positions belong to.
-        data_file_deletes: Arc<FileDeletesInProgress>,
+        /// The data file's deletes, which every read of its Parquet files of
+        /// positions shares.
+        shared_deleted_positions: Arc<FileDeletesInProgress>,
     },
 }
 
@@ -350,27 +351,27 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 .release_with_blob(&self.files, &blob, bytes)
                 .map_err(dispatch::UnaryError::Operator),
             FetchedPositions::ParquetFile {
-                file,
-                open_file,
+                positions_file,
+                open_positions_file,
                 bytes,
-                data_file_deletes,
+                shared_deleted_positions,
             } => {
                 let decoding = self
                     .file_decoding
                     .as_ref()
                     .expect("a scan with a Parquet file of positions has the stages to decode it");
                 let row_groups = parquet_files::cut_into_row_groups(
-                    &file,
-                    open_file,
+                    &positions_file,
+                    open_positions_file,
                     bytes.concat(),
                     decoding,
-                    &data_file_deletes,
+                    &shared_deleted_positions,
                 )
                 .map_err(dispatch::UnaryError::Operator)?;
                 // The row groups count as still to come before the file
                 // counts as cut into them.
-                data_file_deletes.add_pending_row_groups(row_groups.len());
-                data_file_deletes
+                shared_deleted_positions.add_pending_row_groups(row_groups.len());
+                shared_deleted_positions
                     .finish_part(&self.files, &mut self.allocator)
                     .map_err(dispatch::UnaryError::Operator)?;
                 for row_group in row_groups {

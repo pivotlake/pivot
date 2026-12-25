@@ -175,12 +175,14 @@ enum InFlightRead {
         blob: DeletedPositionsBlob,
         pending_release: PendingFileRelease,
     },
-    /// One of the Parquet files that delete positions from a file, read
-    /// whole from `open_file`, with the deletes of that file.
+    /// One of the Parquet files that delete positions from a data file, read
+    /// whole from `open_positions_file`.
     PositionsFile {
-        file: DeletedPositionsFile,
-        open_file: OpenFile,
-        data_file_deletes: Arc<FileDeletesInProgress>,
+        positions_file: DeletedPositionsFile,
+        open_positions_file: OpenFile,
+        /// The data file's deletes, which every read of its Parquet files of
+        /// positions shares.
+        shared_deleted_positions: Arc<FileDeletesInProgress>,
     },
 }
 
@@ -442,7 +444,7 @@ impl<R> RowGroupFetcher<R> {
                 let read_ahead_charge =
                     io.charge_read_ahead(self.read_medium, position_bytes + row_group_bytes);
                 let pending_release = PendingFileRelease::new(file, read_ahead_charge, key);
-                let data_file_deletes = Arc::new(FileDeletesInProgress::new(
+                let shared_deleted_positions = Arc::new(FileDeletesInProgress::new(
                     pending_release,
                     files_to_read.len(),
                     partial.map(|partial| partial.deleted),
@@ -452,9 +454,9 @@ impl<R> RowGroupFetcher<R> {
                     "a file whose deleted rows are not all cached has a file of positions to read",
                 );
                 // The file's charge counted this read against the turn.
-                self.read_positions_file(first_file, data_file_deletes.clone(), io)?;
-                let waiting_files =
-                    files_to_read.map(|positions_file| (positions_file, data_file_deletes.clone()));
+                self.read_positions_file(first_file, shared_deleted_positions.clone(), io)?;
+                let waiting_files = files_to_read
+                    .map(|positions_file| (positions_file, shared_deleted_positions.clone()));
                 self.pending_delete_objects.extend(waiting_files);
                 self.read_pending_delete_objects(io)?;
                 Ok(())
@@ -479,9 +481,9 @@ impl<R> RowGroupFetcher<R> {
                 break;
             }
             let waiting = self.pending_delete_objects.pop_front();
-            let (positions_file, data_file_deletes) =
+            let (positions_file, shared_deleted_positions) =
                 waiting.expect("the file at the front was just seen");
-            self.read_positions_file(positions_file, data_file_deletes, io)?;
+            self.read_positions_file(positions_file, shared_deleted_positions, io)?;
             status = WorkStatus::Ran;
         }
         Ok(status)
@@ -520,35 +522,35 @@ impl<R> RowGroupFetcher<R> {
     }
 
     /// Open `positions_file` and ask for all its bytes, for its positions to
-    /// be gathered in `data_file_deletes`. A file with no bytes is kept as
-    /// read at once.
+    /// be gathered in `shared_deleted_positions`. A file with no bytes is
+    /// kept as read at once.
     fn read_positions_file(
         &mut self,
         positions_file: DeletedPositionsFile,
-        data_file_deletes: Arc<FileDeletesInProgress>,
+        shared_deleted_positions: Arc<FileDeletesInProgress>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let open_file =
+        let open_positions_file =
             open_positions_object(&positions_file.file).map_err(dispatch::UnaryError::Operator)?;
         let range = positions_file.get_byte_range();
         if range.len == 0 {
             // The ring is never asked for an empty range.
             let fetched = FetchedPositions::ParquetFile {
-                file: positions_file,
-                open_file,
+                positions_file,
+                open_positions_file,
                 bytes: Vec::new(),
-                data_file_deletes,
+                shared_deleted_positions,
             };
             let deletes = self.expect_deletes();
             deletes.files.keep_fetched_positions(fetched);
             return Ok(());
         }
         let cache = &memory_ctx().page_caches().compressed;
-        let id = io.read(cache, open_file.clone(), [range])?;
+        let id = io.read(cache, open_positions_file.clone(), [range])?;
         let read = InFlightRead::PositionsFile {
-            file: positions_file,
-            open_file,
-            data_file_deletes,
+            positions_file,
+            open_positions_file,
+            shared_deleted_positions,
         };
         self.in_flight.insert(id, read);
         Ok(())
@@ -663,15 +665,15 @@ where
                 deletes.files.keep_fetched_positions(fetched);
             }
             InFlightRead::PositionsFile {
-                file,
-                open_file,
-                data_file_deletes,
+                positions_file,
+                open_positions_file,
+                shared_deleted_positions,
             } => {
                 let fetched = FetchedPositions::ParquetFile {
-                    file,
-                    open_file,
+                    positions_file,
+                    open_positions_file,
                     bytes: response.into_segments(),
-                    data_file_deletes,
+                    shared_deleted_positions,
                 };
                 let deletes = self.expect_deletes();
                 deletes.files.keep_fetched_positions(fetched);
