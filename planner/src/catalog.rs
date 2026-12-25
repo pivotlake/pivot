@@ -12,6 +12,7 @@
 //! standalone wrapper structs (rather than blanket impls) because the orphan
 //! rule prevents implementing a foreign trait for `Box<dyn BoundTable>` directly.
 
+use std::any::Any;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -420,7 +421,9 @@ pub trait UserCreation: Send + Sync {
 /// Implementations expose their catalog identity and frozen revision, the
 /// column list used during planning, and a way to compile a scan into a
 /// dispatch [`RecordBatchOperatorSpec`].
-pub trait BoundTable: Debug + Send + Sync {
+///
+/// It is [`Any`] so that code which knows how a table is stored can find its own.
+pub trait BoundTable: Any + Debug + Send + Sync {
     /// The qualified name the catalog resolved for this binding, as it was bound.
     fn table_reference(&self) -> TableReference;
 

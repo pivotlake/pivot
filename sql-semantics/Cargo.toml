@@ -21,6 +21,7 @@ vstd = "=0.0.0-2026-12-20-0236"
 
 [dev-dependencies]
 arrow-ord = { workspace = true }
+object-storage = { workspace = true }
 parquet = { workspace = true }
 tempfile = { workspace = true }
 

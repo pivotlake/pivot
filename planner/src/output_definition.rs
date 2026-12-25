@@ -5,9 +5,9 @@
 //! expression writes its own definition, next to its `compile`. What the names in the
 //! definition mean is said in the `sql-semantics` crate.
 //!
-//! An operator, expression or type without a definition is an error. A plan has one
-//! table then, because only operators with one input have a definition.
+//! An operator, expression or type without a definition is an error.
 
+use crate::catalog::BoundTable;
 use crate::compile;
 use crate::expression::Expression;
 use crate::types::Type;
@@ -33,23 +33,38 @@ pub enum Error {
 #[derive(Debug)]
 pub struct OutputDefinition {
     /// The definition, as a Verus module. Two plans with the same module return the same
-    /// rows for the same table and constants.
+    /// rows for the same tables and constants.
     pub module: String,
+    /// The tables of the plan, in the order in which the definition takes them. A table
+    /// that the plan scans twice is here twice, as each scan has its own filters.
+    pub tables: Vec<Box<dyn BoundTable>>,
     /// The constants of the plan. The definition takes them as an argument, so it does
     /// not depend on them.
     pub constants: Vec<Scalar<ArrayRef>>,
 }
 
-/// What the walk over a plan finds out about its table and constants.
+/// What the walk over a plan finds out about its tables and constants.
 #[derive(Default)]
 pub(crate) struct DefinitionParameters {
-    /// What is known about each row of the table.
-    pub(crate) row_facts: Vec<String>,
+    tables: Vec<Box<dyn BoundTable>>,
+    /// What is known about each row of a table.
+    row_facts: Vec<String>,
     constant_facts: Vec<String>,
     constants: Vec<Scalar<ArrayRef>>,
 }
 
 impl DefinitionParameters {
+    /// Makes the rows of `table` an argument of the definition. `facts` hold for each
+    /// `row` of it. Returns how the definition names the rows.
+    pub(crate) fn add_table(&mut self, table: Box<dyn BoundTable>, facts: &[String]) -> String {
+        let index = self.tables.len();
+        let facts = indent(&join_facts(facts));
+        self.row_facts
+            .push(format!("table == {index} ==> {{\n{facts}\n}}"));
+        self.tables.push(table);
+        format!("tables[{index}]")
+    }
+
     /// Makes `value`, which is not NULL, an argument of the definition. Returns how the
     /// definition names it.
     pub(crate) fn add_constant(
@@ -85,8 +100,13 @@ use vstd::prelude::*;
 
 verus! {{
 
-/// What pivot knows about each row of the table.
-pub open spec fn accepts_row(row: Row) -> bool {{
+/// How many tables the plan scans.
+pub open spec fn table_count() -> nat {{
+    {}
+}}
+
+/// What pivot knows about each row of a table, which is given by its number.
+pub open spec fn accepts_row(table: int, row: Row) -> bool {{
 {}
 }}
 
@@ -95,18 +115,20 @@ pub open spec fn accepts_constants(constants: Row) -> bool {{
 {}
 }}
 
-pub open spec fn plan_output(table: Rows, constants: Row) -> Rows {{
+pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
 {}
 }}
 
 }} // verus!
 ",
+            parameters.tables.len(),
             indent(&join_facts(&parameters.row_facts)),
             indent(&join_facts(&constant_facts)),
             indent(&output),
         );
         Ok(OutputDefinition {
             module,
+            tables: parameters.tables,
             constants: parameters.constants,
         })
     }

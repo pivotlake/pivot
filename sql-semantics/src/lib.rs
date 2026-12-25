@@ -20,7 +20,9 @@
 //!
 //! - `examples::pivot_plan` says which rows a plan returns. Pivot writes such a module
 //!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
-//!   writes the module that the chain is proved for.
+//!   writes the module that the chain is proved for. The chain is proved for any row
+//!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
+//!   the row groups that a plan leaves out have no row for it.
 //!
 //! Verus does not read `arrow_batch`, `run_on_dispatch`, `parquet_scan` and
 //! `proved_plan`, nor the parts of the other modules that are marked

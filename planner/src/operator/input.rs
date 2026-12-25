@@ -126,22 +126,21 @@ impl Input {
             return Err(output_definition::Error::DependentScan(self.to_string()));
         }
         let table_columns = self.table.columns();
-        parameters
-            .row_facts
-            .push(format!("row.len() == {}", table_columns.len()));
+        let mut row_facts = vec![format!("row.len() == {}", table_columns.len())];
         for column in &self.columns {
             match column {
                 Expression::Ref(column) if column.column_idx < table_columns.len() => {
                     let fact = define_type("row", column.column_idx, &column.return_type)?;
-                    parameters.row_facts.push(fact);
+                    row_facts.push(fact);
                 }
                 other => {
                     return Err(output_definition::Error::UndefinedExpression(other.clone()));
                 }
             }
         }
+        let table = parameters.add_table(self.table.clone_box(), &row_facts);
         let columns = define_expressions(&self.columns, parameters)?;
-        Ok(format!("project(\n    table,\n{},\n)", indent(&columns)))
+        Ok(format!("project(\n    {table},\n{},\n)", indent(&columns)))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

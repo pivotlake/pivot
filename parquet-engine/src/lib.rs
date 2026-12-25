@@ -70,7 +70,9 @@ pub use metadata::{
 mod pushdown;
 mod table_binding;
 pub use pushdown::{PushedPredicate, equality_predicates};
-pub use table_binding::{ParquetBackedTable, ParquetTableBinding, ScanSelection};
+pub use table_binding::{
+    ParquetBackedTable, ParquetTableBinding, ScanSelection, load_scanned_row_groups,
+};
 
 mod row_group_stats;
 pub use row_group_stats::{

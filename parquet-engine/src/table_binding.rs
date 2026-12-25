@@ -7,6 +7,7 @@
 //! ([`ParquetBackedTable`]); the binding ([`ParquetTableBinding`]) is the same
 //! for all of them.
 
+use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{ArrayRef, Scalar};
@@ -17,6 +18,7 @@ use planner::catalog::{
 };
 use planner::expression::Expression;
 
+use crate::external::ExternalParquetTable;
 use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
@@ -188,6 +190,17 @@ impl ParquetTableBinding {
     fn is_unfiltered(&self) -> bool {
         self.filters.is_empty()
     }
+}
+
+/// The row groups a scan of `table` reads: those of the version it is bound to, less the
+/// ones its pushed filters rule out. `None` for a table that is not kept in Parquet files.
+pub fn load_scanned_row_groups(table: &dyn BoundTable) -> CatalogResult<Option<Arc<ParquetTable>>> {
+    let table: &dyn Any = table;
+    if let Some(binding) = table.downcast_ref::<ParquetTableBinding>() {
+        return binding.load_pruned_parquet().map(Some);
+    }
+    let external = table.downcast_ref::<ExternalParquetTable>();
+    Ok(external.map(ExternalParquetTable::select_row_groups))
 }
 
 impl BoundTable for ParquetTableBinding {

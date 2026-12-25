@@ -1,9 +1,11 @@
-//! What it means that a query over one table returns the right rows.
+//! What it means that a query returns the right rows.
 //!
 //! The answer is what all workers send, in any order.
 
 #[cfg(verus_only)]
 use crate::batch::Batch;
+#[cfg(verus_only)]
+use crate::scan_steps::Table;
 #[cfg(verus_only)]
 use crate::step::all_rows;
 #[cfg(verus_only)]
@@ -40,6 +42,11 @@ pub open spec fn table_rows(table: Seq<Seq<Row>>) -> Rows
     } else {
         table_rows(table.drop_last()).add(table.last().to_multiset())
     }
+}
+
+/// The rows of each table.
+pub open spec fn rows_of_tables<T: Table>(tables: Seq<T>) -> Seq<Rows> {
+    tables.map_values(|table: T| table_rows(table.row_groups()))
 }
 
 /// The rows all workers sent.

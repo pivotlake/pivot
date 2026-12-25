@@ -8,12 +8,19 @@ use vstd::prelude::*;
 
 verus! {
 
-/// What pivot knows about each row of the table.
-pub open spec fn accepts_row(row: Row) -> bool {
-    &&& row.len() == 3
-    &&& is_null_or::<i64>(row, 1)
-    &&& is_null_or::<i64>(row, 0)
-    &&& is_null_or::<&[u8]>(row, 2)
+/// How many tables the plan scans.
+pub open spec fn table_count() -> nat {
+    1
+}
+
+/// What pivot knows about each row of a table, which is given by its number.
+pub open spec fn accepts_row(table: int, row: Row) -> bool {
+    &&& table == 0 ==> {
+        &&& row.len() == 3
+        &&& is_null_or::<i64>(row, 1)
+        &&& is_null_or::<i64>(row, 0)
+        &&& is_null_or::<&[u8]>(row, 2)
+    }
 }
 
 /// What pivot knows about the constants of the query.
@@ -23,11 +30,11 @@ pub open spec fn accepts_constants(constants: Row) -> bool {
     &&& constants[0] != Value::Null
 }
 
-pub open spec fn plan_output(table: Rows, constants: Row) -> Rows {
+pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {
     project(
         filter(
             project(
-                table,
+                tables[0],
                 seq![
                     Expression::Column(1),
                     Expression::Column(0),

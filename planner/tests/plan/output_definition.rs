@@ -17,11 +17,18 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
 
     let (_, plan_output) = definition.module.split_once("verus! {").unwrap();
     assert_snapshot!(plan_output.trim(), @"
-    /// What pivot knows about each row of the table.
-    pub open spec fn accepts_row(row: Row) -> bool {
-        &&& row.len() == 4
-        &&& is_null_or::<i64>(row, 1)
-        &&& is_null_or::<&[u8]>(row, 3)
+    /// How many tables the plan scans.
+    pub open spec fn table_count() -> nat {
+        1
+    }
+
+    /// What pivot knows about each row of a table, which is given by its number.
+    pub open spec fn accepts_row(table: int, row: Row) -> bool {
+        &&& table == 0 ==> {
+            &&& row.len() == 4
+            &&& is_null_or::<i64>(row, 1)
+            &&& is_null_or::<&[u8]>(row, 3)
+        }
     }
 
     /// What pivot knows about the constants of the query.
@@ -33,11 +40,11 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         &&& constants[1] != Value::Null
     }
 
-    pub open spec fn plan_output(table: Rows, constants: Row) -> Rows {
+    pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {
         project(
             filter(
                 project(
-                    table,
+                    tables[0],
                     seq![
                         Expression::Column(1),
                         Expression::Column(3),
@@ -92,7 +99,9 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
 
     let limit = define("SELECT a FROM example_table LIMIT 2");
     let arithmetic = define("SELECT a + 1 FROM example_table");
+    let join = define("SELECT one.a FROM example_table one JOIN example_table two USING (b)");
 
     assert!(matches!(limit, Err(Error::UndefinedOperator(_))));
     assert!(matches!(arithmetic, Err(Error::UndefinedExpression(_))));
+    assert!(join.is_err());
 }

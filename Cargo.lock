@@ -5922,6 +5922,7 @@ dependencies = [
  "arrow-select",
  "crossbeam-queue",
  "dispatch",
+ "object-storage",
  "parquet",
  "parquet-engine",
  "planner",
