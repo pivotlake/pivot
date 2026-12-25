@@ -15,6 +15,7 @@ use crate::operator::{Limit, OrderByDirection, OrderByNode};
 use crate::types::Type;
 use crate::{Operator, Plan, PlanNode};
 use arrow_array::{ArrayRef, Int64Array, Scalar};
+use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -70,16 +71,22 @@ pub(crate) struct DefinitionParameters {
     constants: Vec<Scalar<ArrayRef>>,
     function_facts: Vec<String>,
     functions: Vec<DefinedFunction>,
-    /// The outputs of operators that can return one of several.
-    choices: Vec<Choice>,
+    steps: Vec<Step>,
+    /// How the definition names the rows of each common table expression, by its index.
+    shared_rows: HashMap<usize, String>,
 }
 
-/// The output that an operator returned, out of several right ones. All operators above it take
-/// in this one.
-struct Choice {
-    rows_type: &'static str,
-    /// Which outputs are right.
-    answers: String,
+/// Rows that the definition names, because more than one part of it can take them in.
+enum Step {
+    /// The output that an operator returned, out of several right ones. All operators above it
+    /// take in this one.
+    Choice {
+        rows_type: &'static str,
+        /// Which outputs are right.
+        answers: String,
+    },
+    /// The rows of a common table expression.
+    Shared { rows: String },
 }
 
 impl DefinitionParameters {
@@ -152,16 +159,43 @@ impl DefinitionParameters {
     }
 
     fn add_choice(&mut self, rows_type: &'static str, answers: String) -> String {
-        self.choices.push(Choice { rows_type, answers });
-        format!("rows_{}", self.choices.len() - 1)
+        self.add_step(Step::Choice { rows_type, answers })
     }
 
-    /// Writes down that there is a right output for each choice, so that `condition` holds.
-    fn write_choices(&self, condition: String) -> String {
-        let choices = self.choices.iter().enumerate().rev();
-        choices.fold(condition, |condition, (i, choice)| {
-            let goes_on = format!("|rows_{i}: {}|\n{}", choice.rows_type, indent(&condition));
-            write_call("holds_for_one_of", &[choice.answers.clone(), goes_on])
+    fn add_step(&mut self, step: Step) -> String {
+        self.steps.push(step);
+        format!("rows_{}", self.steps.len() - 1)
+    }
+
+    /// Lets every scan of the common table expression `cte_index` read `rows`.
+    pub(crate) fn add_shared_rows(&mut self, cte_index: usize, rows: String) {
+        let name = self.add_step(Step::Shared { rows });
+        self.shared_rows.insert(cte_index, name);
+    }
+
+    /// How the definition names the rows of the common table expression `cte_index`.
+    pub(crate) fn find_shared_rows(&self, cte_index: usize) -> String {
+        self.shared_rows[&cte_index].clone()
+    }
+
+    fn has_choices(&self) -> bool {
+        let mut steps = self.steps.iter();
+        steps.any(|step| matches!(step, Step::Choice { .. }))
+    }
+
+    /// Writes down what the names in `definition` stand for. With a choice, `definition` has to
+    /// be a condition: it holds if there is a right output for each choice so that it does.
+    fn write_steps(&self, definition: String) -> String {
+        let steps = self.steps.iter().enumerate().rev();
+        steps.fold(definition, |definition, (i, step)| match step {
+            Step::Choice { rows_type, answers } => {
+                let goes_on = format!("|rows_{i}: {rows_type}|\n{}", indent(&definition));
+                write_call("holds_for_one_of", &[answers.clone(), goes_on])
+            }
+            Step::Shared { rows } => {
+                let goes_on = format!("let rows_{i} = {rows};\n{definition}");
+                format!("{{\n{}\n}}", indent(&goes_on))
+            }
         })
     }
 
@@ -177,11 +211,11 @@ impl Plan {
         let is_ordered = self.root.has_ordered_output();
         let output = if is_ordered {
             let answers = self.root.define_answers(&mut parameters)?;
-            let answers = if parameters.choices.is_empty() {
-                answers
-            } else {
-                let is_answer = parameters.write_choices(format!("{answers}(output)"));
+            let answers = if parameters.has_choices() {
+                let is_answer = parameters.write_steps(format!("{answers}(output)"));
                 format!("|output: Seq<Row>|\n{}", indent(&is_answer))
+            } else {
+                parameters.write_steps(answers)
             };
             write_plan_function(
                 "/// Which lists of rows the plan may return.",
@@ -191,20 +225,20 @@ impl Plan {
             )
         } else {
             let output = self.root.define_output(&mut parameters)?;
-            if parameters.choices.is_empty() {
-                write_plan_function(
-                    "/// The rows that the plan returns, in any order.",
-                    "plan_output",
-                    "Rows",
-                    &output,
-                )
-            } else {
-                let is_right = parameters.write_choices(format!("output == {output}"));
+            if parameters.has_choices() {
+                let is_right = parameters.write_steps(format!("output == {output}"));
                 write_plan_function(
                     "/// Which rows the plan may return. They can be in any order.",
                     "plan_outputs",
                     "PossibleRows",
                     &format!("|output: Rows|\n{}", indent(&is_right)),
+                )
+            } else {
+                write_plan_function(
+                    "/// The rows that the plan returns, in any order.",
+                    "plan_output",
+                    "Rows",
+                    &parameters.write_steps(output),
                 )
             }
         };
@@ -290,16 +324,20 @@ impl PlanNode {
         match &self.operator {
             Operator::OrderBy(_) | Operator::TopN(_) | Operator::Limit(_) => true,
             Operator::Projection(_) => self.inputs[0].has_ordered_output(),
+            Operator::Cte(_) => self.inputs[1].has_ordered_output(),
             _ => false,
         }
     }
 
     /// Defines which lists of rows are right.
     fn define_answers(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
-        let [input] = self.inputs.as_slice() else {
-            return Err(Error::UndefinedOperator(self.operator.to_string()));
-        };
+        let input = &self.inputs[0];
         match &self.operator {
+            Operator::Cte(cte) => {
+                let rows = input.define_output(parameters)?;
+                parameters.add_shared_rows(cte.cte_index, rows);
+                self.inputs[1].define_answers(parameters)
+            }
             Operator::Projection(projection) if input.has_ordered_output() => {
                 let answers = input.define_answers(parameters)?;
                 projection.define_answers(answers, parameters)
@@ -361,6 +399,28 @@ impl PlanNode {
                 let probe = probe.define_output(parameters)?;
                 let build = build.define_output(parameters)?;
                 join.define_output(probe, build, probe_column_count, parameters)
+            }
+            Operator::Cte(cte) => {
+                let rows = self.inputs[0].define_output(parameters)?;
+                parameters.add_shared_rows(cte.cte_index, rows);
+                self.inputs[1].define_output(parameters)
+            }
+            Operator::CteScan(scan) => Ok(parameters.find_shared_rows(scan.cte_index)),
+            Operator::Distinct(distinct) => {
+                let input = self.inputs[0].define_output(parameters)?;
+                distinct.define_output(input, parameters)
+            }
+            Operator::Unnest(unnest) => {
+                let input = self.inputs[0].define_output(parameters)?;
+                unnest.define_output(input, parameters)
+            }
+            Operator::UnionAll(_) => {
+                let mut rows = self.inputs[0].define_output(parameters)?;
+                for input in &self.inputs[1..] {
+                    let others = input.define_output(parameters)?;
+                    rows = write_call("union_all", &[rows, others]);
+                }
+                Ok(rows)
             }
             other => Err(Error::UndefinedOperator(other.to_string())),
         }

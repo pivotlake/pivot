@@ -8,6 +8,9 @@
 
 use crate::compile::{Error, ExprEvalFn, ExprFn};
 use crate::expression::Expression;
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, write_call, write_sequence,
+};
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{ArrayRef, RecordBatch, new_null_array};
 use arrow_schema::DataType;
@@ -66,6 +69,19 @@ impl Unnest {
                         .any(|element| element.nullability(input))
             })
             .collect()
+    }
+
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let lists = self
+            .lists
+            .iter()
+            .map(|list| define_expressions(&list.elements, parameters))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(write_call("unnest", &[input, write_sequence(&lists)]))
     }
 
     pub(crate) fn compile(

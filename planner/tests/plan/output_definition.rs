@@ -371,6 +371,29 @@ fn goes_on_with_one_of_several_right_outputs(mut testing_planner: TestingPlanner
 }
 
 #[rstest]
+fn defines_operators_that_put_rows_together(mut testing_planner: TestingPlanner) {
+    let mut define_output = |sql: &str| {
+        let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+        let (_, output) = definition.module.split_once("fn plan_output").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let union = define_output("SELECT a FROM example_table UNION ALL SELECT b FROM example_table");
+    let unnest = define_output("SELECT unnest([a, b]) FROM example_table");
+    let shared = define_output(
+        "WITH counts AS MATERIALIZED (SELECT b, count(*) FROM example_table GROUP BY b)
+        SELECT * FROM counts UNION ALL SELECT * FROM counts",
+    );
+
+    assert!(union.contains("union_all(project(project(tables[0],"));
+    assert!(union.contains("project(project(tables[1],"));
+    assert!(unnest.contains("seq![seq![Expression::Column("));
+    assert!(shared.contains("->Rows{{letrows_0="));
+    assert!(shared.contains("union_all(project(rows_0,"));
+    assert_eq!(shared.matches("tables[").count(), 1);
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 

@@ -14,7 +14,10 @@ use crate::sql::expression::{
 };
 use crate::sql::float::float_sum;
 use crate::sql::number::{ArithmeticOperator, calculate_exactly, wrap_around};
-use crate::sql::operator::{evaluate_each, filter, pair_with_each, passes_all, product, project};
+use crate::sql::operator::{
+    distinct, evaluate_each, filter, find_element, find_longest, for_each_row, pair_with_each,
+    passes_all, product, project, unnest,
+};
 use crate::sql::order::{SortKey, comes_before, limit, smaller_of, sort, take_rows};
 use crate::sql::text::matches;
 use crate::sql::time::{find_time_bucket, is_infinite};
@@ -652,6 +655,86 @@ pub proof fn project_adds_a_row(input: Rows, expressions: Seq<Expression>, row: 
             first_value,
         ).insert(value));
     }
+}
+
+/// One more row adds the rows created for it, whichever row the definition of `for_each_row`
+/// starts with.
+pub proof fn for_each_row_adds_a_row(input: Rows, create: spec_fn(Row) -> Rows, row: Row)
+    ensures
+        for_each_row(input.insert(row), create) == for_each_row(input, create).add(create(row)),
+    decreases input.len(),
+{
+    let all = input.insert(row);
+    let first = all.choose();
+    assert(all.count(row) > 0);
+    assert(all.len() > 0);
+    if first == row {
+        assert(all.remove(row) =~= input);
+    } else {
+        let others = input.remove(first);
+        assert(all.count(first) > 0);
+        assert(all.remove(first) =~= others.insert(row));
+        assert(others.insert(first) =~= input);
+        for_each_row_adds_a_row(others, create, row);
+        for_each_row_adds_a_row(others, create, first);
+        let created = for_each_row(others, create);
+        assert(created.add(create(row)).add(create(first)) =~= created.add(create(first)).add(
+            create(row),
+        ));
+    }
+}
+
+/// A row that is there twice is returned once.
+proof fn distinct_drops_duplicates(input: Rows, row: Row)
+    ensures
+        distinct(input).count(row) == if input.count(row) > 0 {
+            1nat
+        } else {
+            0
+        },
+{
+}
+
+/// The second list is shorter, so it has NULL in the second row.
+proof fn unnest_fills_up_shorter_lists(first: Value, second: Value, other: Value)
+    ensures
+        ({
+            let lists = seq![
+                seq![Expression::Constant(first), Expression::Constant(second)],
+                seq![Expression::Column(0)],
+            ];
+            unnest(Multiset::singleton(seq![other]), lists) == Multiset::empty().insert(
+                seq![other, first, other],
+            ).insert(seq![other, second, Value::Null])
+        }),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let lists = seq![
+        seq![Expression::Constant(first), Expression::Constant(second)],
+        seq![Expression::Column(0)],
+    ];
+    let row = seq![other];
+    let nothing = Multiset::<Row>::empty();
+    let create = |row: Row|
+        Seq::new(
+            find_longest(lists),
+            |i: int| row + lists.map_values(|list: Seq<Expression>| find_element(list, i, row)),
+        ).to_multiset();
+    reveal_with_fuel(find_longest, 3);
+    assert(lists.drop_last().last() == lists[0]);
+    assert(find_longest(lists) == 2);
+    for_each_row_adds_a_row(nothing, create, row);
+    assert(nothing.insert(row) =~= Multiset::singleton(row));
+    let created = Seq::new(
+        2,
+        |i: int| row + lists.map_values(|list: Seq<Expression>| find_element(list, i, row)),
+    );
+    let (first_row, second_row) = (seq![other, first, other], seq![other, second, Value::Null]);
+    assert(created[0] =~= first_row);
+    assert(created[1] =~= second_row);
+    assert(created =~= Seq::empty().push(first_row).push(second_row));
+    assert(nothing.add(created.to_multiset()) =~= nothing.insert(first_row).insert(second_row));
 }
 
 } // verus!

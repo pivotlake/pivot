@@ -1,6 +1,6 @@
 //! Which rows each step of a plan returns.
 
-use crate::sql::expression::{CompareType, Expression, compare, evaluate};
+use crate::sql::expression::{Expression, evaluate};
 use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -57,6 +57,65 @@ pub open spec fn pair_with_each(row: Row, others: Rows) -> Rows
     } else {
         let other = others.choose();
         pair_with_each(row, others.remove(other)).insert(row + other)
+    }
+}
+
+/// The rows that `create` returns for each row, all together.
+pub open spec fn for_each_row(input: Rows, create: spec_fn(Row) -> Rows) -> Rows
+    decreases input.len(),
+{
+    if input.len() == 0 {
+        Multiset::empty()
+    } else {
+        let row = input.choose();
+        for_each_row(input.remove(row), create).add(create(row))
+    }
+}
+
+/// `SELECT DISTINCT`: every row once, however often the input has it. NULL is the same as NULL
+/// here.
+pub open spec fn distinct(input: Rows) -> Rows {
+    Multiset::from_set(input.dom())
+}
+
+/// `first UNION ALL second`
+pub open spec fn union_all(first: Rows, second: Rows) -> Rows {
+    first.add(second)
+}
+
+/// `SELECT *, unnest(list), ..`: every row once for each element of the longest list, with that
+/// element of each list in a column of its own. After the end of a shorter list, that is NULL.
+pub open spec fn unnest(input: Rows, lists: Seq<Seq<Expression>>) -> Rows {
+    for_each_row(
+        input,
+        |row: Row|
+            Seq::new(
+                find_longest(lists),
+                |i: int| row + lists.map_values(|list: Seq<Expression>| find_element(list, i, row)),
+            ).to_multiset(),
+    )
+}
+
+pub open spec fn find_longest(lists: Seq<Seq<Expression>>) -> nat
+    decreases lists.len(),
+{
+    if lists.len() == 0 {
+        0
+    } else {
+        let others = find_longest(lists.drop_last());
+        if others < lists.last().len() {
+            lists.last().len()
+        } else {
+            others
+        }
+    }
+}
+
+pub open spec fn find_element(list: Seq<Expression>, i: int, row: Row) -> Value {
+    if i < list.len() {
+        evaluate(list[i], row)
+    } else {
+        Value::Null
     }
 }
 
