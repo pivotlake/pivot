@@ -380,47 +380,17 @@ impl RecordBatchOperatorSpec {
         others: impl IntoIterator<Item = Self>,
         channels: impl IntoIterator<Item = C>,
         transforms: impl IntoIterator<Item = UF>,
-    ) -> OperatorSpec<O, MergedInputsFactory<C, UF>>
+    ) -> OperatorSpec<O, MergedInputsFactory<RecordBatch, C, UF>>
     where
         C: crate::ChannelFactory<RecordBatch>,
         C::Sender: Clone,
         UF: UnaryFactory<RecordBatch, O>,
     {
-        let workers = self.worker_count();
-        let mut inputs_by_worker: Vec<_> =
-            self.factories.into_iter().map(|head| vec![head]).collect();
-        for other in others {
-            assert_eq!(
-                workers,
-                other.worker_count(),
-                "inputs must use the same worker count"
-            );
-            assert!(
-                self.dispatcher
-                    .waker_set
-                    .wakes_same_pool(&other.dispatcher.waker_set),
-                "inputs must use the same worker pool"
-            );
-            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
-                inputs.push(head);
-            }
-        }
-        let siblings_left = Arc::new(AtomicUsize::new(workers));
-        let plan_node_id = self.dispatcher.plan_node_id();
-        let factories = inputs_by_worker
+        let others = others
             .into_iter()
-            .zip(channels)
-            .zip(transforms)
-            .map(
-                |((inputs, channel_factory), transform)| MergedInputsFactory {
-                    inputs,
-                    channel_factory,
-                    transform,
-                    siblings_left: siblings_left.clone(),
-                    plan_node_id,
-                },
-            );
-        OperatorSpec::new(self.dispatcher, factories)
+            .map(|other| OperatorSpec::new(other.dispatcher, other.factories));
+        OperatorSpec::new(self.dispatcher, self.factories)
+            .merge_inputs(others, channels, transforms)
     }
 
     /// Borrow the dispatcher this spec was built against.

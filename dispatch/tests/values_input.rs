@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use dispatch::values_input;
+use dispatch::{OperatorFactory, OperatorSpec, values_input};
 
 /// A worker count that exercises fan-out without exceeding the core count.
 fn worker_count() -> usize {
@@ -38,4 +38,21 @@ fn empty_input_produces_no_output() {
         .unwrap();
 
     assert!(out.is_empty());
+}
+
+#[test]
+fn union_all_has_the_items_of_every_input() {
+    let dispatch = dispatch(worker_count());
+    let [first, second, third] = [0..1000i64, 1000..1000, 1000..1500].map(|numbers| {
+        let (dispatcher, factories) = values_input(&dispatch, numbers).into_parts();
+        let factories = factories
+            .into_iter()
+            .map(|factory| Box::new(factory) as Box<dyn OperatorFactory<i64>>);
+        OperatorSpec::new(dispatcher, factories)
+    });
+
+    let mut items = first.union_all([second, third]).collect().unwrap();
+    items.sort_unstable();
+
+    assert_eq!(items, Vec::from_iter(0..1500));
 }

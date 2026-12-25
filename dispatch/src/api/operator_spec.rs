@@ -5,8 +5,8 @@ use crate::operations::channels::{
 };
 use crate::operations::{
     ChannelInputSender, ChannelSourceFactory, DefaultUnaryFactory, Forward, InjectorSourceFactory,
-    MapFactory, RootUnaryOperatorFactory, SingleWorkerUnaryFactory, UnaryFactory,
-    UnaryOperatorFactory,
+    MapFactory, MergedInputsFactory, RootUnaryOperatorFactory, SingleWorkerUnaryFactory,
+    UnaryFactory, UnaryOperatorFactory,
 };
 use crate::stats::DataFlowLiveStats;
 use crate::{DataFlowBuilder, DataFlowDispatcher, DataFlowHandle, OperatorGraphBuilder};
@@ -212,6 +212,68 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
             .collect();
         let unaries: Vec<_> = (0..worker_count).map(|_| MapFactory(f.clone())).collect();
         self.chain(channels, unaries)
+    }
+}
+
+impl<O: Send + 'static> OperatorSpec<O, Box<dyn OperatorFactory<O>>> {
+    /// The items of this spec and of every spec in `others`, in whatever order they arrive.
+    /// All of them run concurrently in the one dataflow.
+    pub fn union_all(
+        self,
+        others: impl IntoIterator<Item = Self>,
+    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+        let worker_count = self.factories.len();
+        let channels = stealable::<O>(self.dispatcher.topology());
+        let transforms = DefaultUnaryFactory::<Forward<O>>::create_for_workers(worker_count);
+        self.merge_inputs(others, channels, transforms)
+    }
+
+    pub(super) fn merge_inputs<O2: 'static, C, UF>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        channels: impl IntoIterator<Item = C>,
+        transforms: impl IntoIterator<Item = UF>,
+    ) -> OperatorSpec<O2, MergedInputsFactory<O, C, UF>>
+    where
+        C: ChannelFactory<O>,
+        C::Sender: Clone,
+        UF: UnaryFactory<O, O2>,
+    {
+        let workers = self.factories.len();
+        let mut inputs_by_worker: Vec<_> =
+            self.factories.into_iter().map(|head| vec![head]).collect();
+        for other in others {
+            assert_eq!(
+                workers,
+                other.factories.len(),
+                "inputs must use the same worker count"
+            );
+            assert!(
+                self.dispatcher
+                    .waker_set
+                    .wakes_same_pool(&other.dispatcher.waker_set),
+                "inputs must use the same worker pool"
+            );
+            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
+                inputs.push(head);
+            }
+        }
+        let siblings_left = Arc::new(AtomicUsize::new(workers));
+        let plan_node_id = self.dispatcher.plan_node_id();
+        let factories = inputs_by_worker
+            .into_iter()
+            .zip(channels)
+            .zip(transforms)
+            .map(
+                |((inputs, channel_factory), transform)| MergedInputsFactory {
+                    inputs,
+                    channel_factory,
+                    transform,
+                    siblings_left: siblings_left.clone(),
+                    plan_node_id,
+                },
+            );
+        OperatorSpec::new(self.dispatcher, factories)
     }
 }
 

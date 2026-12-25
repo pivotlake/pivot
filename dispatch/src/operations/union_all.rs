@@ -106,11 +106,11 @@ impl UnaryFactory<RecordBatch, RecordBatch> for UnionAll {
     }
 }
 
-/// Feed several record-batch streams into the same transform. The transform
+/// Feed several streams into the same transform. For record batches, the transform
 /// decides whether to keep the original schemas or normalize them for SQL.
-pub struct MergedInputsFactory<C, UF> {
+pub struct MergedInputsFactory<I, C, UF> {
     /// The head of each input chain, in input order.
-    pub inputs: Vec<Box<dyn OperatorFactory<RecordBatch>>>,
+    pub inputs: Vec<Box<dyn OperatorFactory<I>>>,
     /// This worker's endpoint of the channel every input sends into.
     pub channel_factory: C,
     /// How many workers' converging stages have not finished yet.
@@ -121,11 +121,11 @@ pub struct MergedInputsFactory<C, UF> {
     pub plan_node_id: Option<crate::Identifier>,
 }
 
-impl<C, UF, O: 'static> OperatorFactory<O> for MergedInputsFactory<C, UF>
+impl<I: 'static, C, UF, O: 'static> OperatorFactory<O> for MergedInputsFactory<I, C, UF>
 where
-    C: ChannelFactory<RecordBatch>,
+    C: ChannelFactory<I>,
     C::Sender: Clone,
-    UF: UnaryFactory<RecordBatch, O>,
+    UF: UnaryFactory<I, O>,
 {
     /// Build the converging stage over the first input's chain, then every
     /// other input as a side graph feeding that same stage.
