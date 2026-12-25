@@ -314,7 +314,7 @@ pub struct DataFileAwaitingDeletes {
     /// The row groups, in the order the scan claims them.
     row_groups: Vec<QueryRowGroupMetadata>,
     /// The data file's place in a Top-N scan's allowance of outstanding
-    /// claims, held while its positions are read.
+    /// claims, held until its row groups are released.
     reservation: Option<SpeculationReservation>,
     /// The data file's index among the scan's
     /// [planned data files](ScanQueues::planned_data_files).
@@ -913,9 +913,7 @@ impl SpeculationTicket<'_> {
     fn hold_for_file(self) -> Option<SpeculationReservation> {
         let reservation = match &self {
             SpeculationTicket::Unthrottled => None,
-            SpeculationTicket::Reserved(gate) => {
-                Some(SpeculationReservation(Some(Arc::clone(gate))))
-            }
+            SpeculationTicket::Reserved(gate) => Some(SpeculationReservation(Arc::clone(gate))),
         };
         std::mem::forget(self);
         reservation
@@ -923,24 +921,12 @@ impl SpeculationTicket<'_> {
 }
 
 /// A slot of the speculation allowance held past the claim that reserved it.
-/// Dropping it gives the slot back, unless a [ticket](Self::into_ticket)
-/// took it over.
-struct SpeculationReservation(Option<Arc<SpeculationGate>>);
-
-impl SpeculationReservation {
-    /// The slot as the ticket of a claim of `gate`'s scan, which holds it
-    /// from here on.
-    fn into_ticket(mut self, gate: &Arc<SpeculationGate>) -> SpeculationTicket<'_> {
-        self.0 = None;
-        SpeculationTicket::Reserved(gate)
-    }
-}
+/// Dropping it gives the slot back.
+struct SpeculationReservation(Arc<SpeculationGate>);
 
 impl Drop for SpeculationReservation {
     fn drop(&mut self) {
-        if let Some(gate) = &self.0 {
-            gate.outstanding.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.0.outstanding.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -980,58 +966,36 @@ impl ScanQueues {
         }
     }
 
-    /// Take the deleted rows of `data_file_awaiting_deletes`, claimed from
-    /// what is expected to be in memory with the row groups its claim left
-    /// it, from the cache of deleted rows, once for those row groups:
-    ///
-    /// - Where the cache keeps them whole, the first of the row groups with
-    ///   pages in the decompressed cache is handed back holding them,
-    ///   [admitted](Self::admit_claim) with the data file's slot of the
-    ///   allowance, and the others are [released](Self::release). With no
-    ///   such row group every one is released and the slot goes back.
-    /// - Where it does not, the data file goes with its row groups to the
-    ///   deleted-rows cache misses, for a fetcher to read its positions. It
-    ///   keeps its slot of the allowance until they are read.
-    ///
-    /// `node` is the calling worker's.
-    fn try_take_row_group_with_cached_deletes(
+    /// The deleted rows of `data_file_awaiting_deletes`, claimed from what is
+    /// expected to be in memory, when the cache of deleted rows keeps them
+    /// whole: every position deleted from the data file, pinned for as long
+    /// as the bitmap is held.
+    fn find_cached_deleted_rows(
         &self,
-        mut data_file_awaiting_deletes: DataFileAwaitingDeletes,
-        node: usize,
-    ) -> Option<QueryRowGroupMetadata> {
+        data_file_awaiting_deletes: &DataFileAwaitingDeletes,
+    ) -> Option<Arc<DeletionBitmap>> {
         let planned_data_file = &self.planned_data_files[data_file_awaiting_deletes.file_index];
         let cached_rows_key = planned_data_file.cached_rows_key.as_ref();
         let cached_rows_key = cached_rows_key
             .expect("a data file expected in memory waits with what keeps its deleted rows");
-        let Some(deleted) = cached_rows_key.find_whole(memory_ctx().deleted_rows_cache()) else {
-            self.deleted_rows_cache_misses
-                .push(data_file_awaiting_deletes);
-            // A push into a queue, unlike a channel send, wakes nobody.
-            dispatch::waker::waker_set().notify_one_near(node);
-            return None;
-        };
-        let deleted = Arc::new(deleted);
-        let first_in_memory = data_file_awaiting_deletes
-            .row_groups
-            .iter()
-            .position(|row_group| {
-                let pages = &row_group.get_metadata().live_decompressed_pages;
-                pages.load(Ordering::Relaxed) > 0
-            });
-        let claimed =
-            first_in_memory.map(|position| data_file_awaiting_deletes.row_groups.remove(position));
-        let reservation = data_file_awaiting_deletes.reservation.take();
-        self.release(data_file_awaiting_deletes, &deleted);
-        let mut row_group = claimed?;
-        row_group.hold_deleted_rows(&deleted);
-        self.note_claimed(1);
-        self.note_deletes_settled(1);
-        let ticket = match (reservation, &self.speculation) {
-            (Some(reservation), Some(gate)) => reservation.into_ticket(gate),
-            _ => SpeculationTicket::Unthrottled,
-        };
-        self.admit_claim(ticket, node);
-        Some(row_group)
+        let deleted_rows = cached_rows_key.find_whole(memory_ctx().deleted_rows_cache())?;
+        Some(Arc::new(deleted_rows))
+    }
+
+    /// Queue `data_file_awaiting_deletes`, whose deleted rows the cache of
+    /// deleted rows does not keep whole, with its row groups among the
+    /// deleted-rows cache misses, for a fetcher to read its deleted
+    /// positions. It keeps its slot of the allowance until they are read.
+    /// One worker near `node`, the calling worker's, is woken for it.
+    fn queue_deleted_rows_cache_miss(
+        &self,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
+        node: usize,
+    ) {
+        self.deleted_rows_cache_misses
+            .push(data_file_awaiting_deletes);
+        // A push into a queue, unlike a channel send, wakes nobody.
+        dispatch::waker::waker_set().notify_one_near(node);
     }
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
@@ -1280,6 +1244,34 @@ impl ScanQueues {
 }
 
 impl ScanDeleteQueues {
+    /// The deleted rows of `data_file_awaiting_deletes`, claimed from what is
+    /// expected to be in memory, when the cache of deleted rows keeps them
+    /// whole (see [`ScanQueues::find_cached_deleted_rows`]). The data file
+    /// is then [released](Self::release) with them, and otherwise
+    /// [queued for a read](Self::queue_deleted_rows_cache_miss).
+    pub fn find_cached_deleted_rows(
+        &self,
+        data_file_awaiting_deletes: &DataFileAwaitingDeletes,
+    ) -> Option<Arc<DeletionBitmap>> {
+        let queues = self.queues.get();
+        let queues = queues.expect("a file is claimed from the queues once they are filled");
+        queues.find_cached_deleted_rows(data_file_awaiting_deletes)
+    }
+
+    /// Queue `data_file_awaiting_deletes`, claimed from what is expected to
+    /// be in memory, among the deleted-rows cache misses: the cache of
+    /// deleted rows does not keep its deleted rows whole, so a fetcher is to
+    /// read its deleted positions (see
+    /// [`ScanQueues::queue_deleted_rows_cache_miss`]).
+    pub fn queue_deleted_rows_cache_miss(
+        &self,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
+    ) {
+        let queues = self.queues.get();
+        let queues = queues.expect("a file is claimed from the queues once they are filled");
+        queues.queue_deleted_rows_cache_miss(data_file_awaiting_deletes, self.numa_node_idx);
+    }
+
     /// Take a data file claimed from what is expected to be in memory whose
     /// deleted rows the cache of deleted rows did not keep whole when a
     /// fetcher came to take them, to read its deleted positions for the row
@@ -1297,25 +1289,8 @@ impl ScanDeleteQueues {
         }
     }
 
-    /// Take from the cache of deleted rows the rows of
-    /// `data_file_awaiting_deletes`, claimed from what is expected to be in
-    /// memory. The row group of the data file the calling worker is to work
-    /// on is handed back holding them; `None` when no row group of the data
-    /// file is in memory, or the cache does not keep the rows whole and the
-    /// data file is left to the fetchers (see
-    /// [`ScanQueues::try_take_row_group_with_cached_deletes`]).
-    pub fn try_take_row_group_with_cached_deletes(
-        &self,
-        data_file_awaiting_deletes: DataFileAwaitingDeletes,
-    ) -> Option<QueryRowGroupMetadata> {
-        let queues = self.queues.get();
-        let queues = queues.expect("a file is claimed from the queues once they are filled");
-        queues
-            .try_take_row_group_with_cached_deletes(data_file_awaiting_deletes, self.numa_node_idx)
-    }
-
     /// Queue the row groups of `data_file_awaiting_deletes` now that
-    /// `deleted`, every position deleted from it, is read (see
+    /// `deleted`, every position deleted from it, is at hand (see
     /// [`ScanQueues::release`]).
     pub fn release(
         &self,
@@ -1532,8 +1507,9 @@ fn find_awaited_deletes<'a>(
 ///   runs on seems to keep the file's deleted rows whole (see
 ///   [`DeletedRowsKey::peek_is_cached_whole`]), which is asked once for such a
 ///   file, pins nothing and leaves the order the caches evict in as it was.
-///   The fetcher of the worker that claims the file takes the rows from
-///   the cache (see [`ScanQueues::try_take_row_group_with_cached_deletes`]).
+///   The fetcher of the worker that claims the file asks the cache for the
+///   rows (see [`ScanQueues::find_cached_deleted_rows`]), and releases the
+///   file's row groups with them.
 /// - In the expected reads otherwise. Whoever claims the file reads the
 ///   positions.
 ///
@@ -2793,10 +2769,11 @@ mod tests {
         (reads, delete_queues)
     }
 
-    /// What a worker's fetcher is left to send on of what `in_memory` hands
-    /// out until it has nothing left: each row group that awaits no deleted
-    /// rows, and for a file, the row group handed back once the file's
-    /// deleted rows are taken from the cache.
+    /// The row groups `in_memory` hands a worker's fetcher until it has
+    /// nothing left. A file it hands out is released with its deleted rows
+    /// where the cache keeps them whole, so its row groups in memory follow
+    /// as row groups, and is queued among the deleted-rows cache misses
+    /// where it does not.
     fn drain_in_memory_row_groups(
         in_memory: &InMemoryInjector,
         delete_queues: &ScanDeleteQueues,
@@ -2806,7 +2783,15 @@ mod tests {
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
                 FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
-                    delete_queues.try_take_row_group_with_cached_deletes(data_file_awaiting_deletes)
+                    match delete_queues.find_cached_deleted_rows(&data_file_awaiting_deletes) {
+                        Some(deleted_rows) => {
+                            delete_queues.release(data_file_awaiting_deletes, &deleted_rows)
+                        }
+                        None => {
+                            delete_queues.queue_deleted_rows_cache_miss(data_file_awaiting_deletes)
+                        }
+                    }
+                    None
                 }
             })
             .collect()
@@ -3233,20 +3218,14 @@ mod tests {
         let (in_memory, reads, delete_queues) = build_scan_source_with_current_caches(&table, None);
         memory_ctx().deleted_rows_cache().clear();
 
-        let Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) =
-            take_fetcher_input(&in_memory)
-        else {
-            panic!("the file waits among the row groups expected to be in memory");
-        };
-        let handed_back =
-            delete_queues.try_take_row_group_with_cached_deletes(data_file_awaiting_deletes);
+        let claimed_before_the_read = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let is_scan_drained = !delete_queues.has_row_groups_awaiting_deletes();
         let data_file_awaiting_deletes = delete_queues.take_deleted_rows_cache_miss().unwrap();
         let row_groups_left_to_the_fetcher = data_file_awaiting_deletes.row_groups().len();
         delete_queues.release(data_file_awaiting_deletes, &Arc::new(build_empty_bitmap()));
         let claimed_once_released = drain_in_memory_row_groups(&in_memory, &delete_queues);
 
-        assert!(handed_back.is_none() && !is_scan_drained);
+        assert!(claimed_before_the_read.is_empty() && !is_scan_drained);
         assert_eq!(row_groups_left_to_the_fetcher, 2);
         assert_eq!(claimed_once_released.len(), 1);
         assert_eq!(claimed_once_released[0].index(), 0);
@@ -3307,11 +3286,11 @@ mod tests {
             build_scan_source_with_current_caches(&table, Some(order));
         memory_ctx().deleted_rows_cache().clear();
 
-        let handed_back = drain_in_memory_row_groups(&in_memory, &delete_queues);
+        let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let left_to_the_fetchers: Vec<DataFileAwaitingDeletes> =
             std::iter::from_fn(|| delete_queues.take_deleted_rows_cache_miss()).collect();
 
-        assert!(handed_back.is_empty());
+        assert!(claimed_in_memory.is_empty());
         assert_eq!(left_to_the_fetchers.len(), SPECULATION_ALLOWANCE_FLOOR);
     }
 

@@ -116,10 +116,10 @@
 //!    memory (1) when a row group of it has cached pages and its deleted
 //!    rows seem cached. No delete file is ever an item of a queue.
 //! 2. A fetcher takes it. On the CPU turn ([`RowGroupFetcher::consume`]) it
-//!    takes the deleted rows from the cache: the first row group with cached
-//!    pages is handed back at once and the others are queued. Where the
-//!    cache does not keep the rows whole, the data file goes to the
-//!    deleted-rows cache misses (2b). When the fetcher asks for a read
+//!    asks the cache for the deleted rows. Where the cache keeps them whole,
+//!    the data file is released with them as in step 6, with no read and no
+//!    charge. Where it does not, the data file goes to the deleted-rows
+//!    cache misses (2b). When the fetcher asks for a read
 //!    (`issue_next_read`), it takes the data file from 2b or 3.
 //! 3. [`DeleteReadState::read_deletes_of_data_file`] asks the cache once more,
 //!    and releases the data file with no read and no charge if its rows are
@@ -407,12 +407,13 @@ where
     /// no in-memory row group is left.
     ///
     /// A data file awaiting deletes arrives in place of a row group when the
-    /// cache of deleted rows seemed to keep its deleted rows: they are taken
-    /// from that cache here, for the data file's every row group (see
-    /// [`ScanDeleteQueues::try_take_row_group_with_cached_deletes`](super::ScanDeleteQueues::try_take_row_group_with_cached_deletes)).
-    /// When the cache does not keep them whole the data file goes to the
-    /// deleted-rows cache misses, for a fetcher to read its deleted
-    /// positions, and nothing is sent on.
+    /// cache of deleted rows seemed to keep its deleted rows. Nothing is
+    /// sent on for it here. When the cache keeps the rows whole the data
+    /// file is released with them (see
+    /// [`ScanDeleteQueues::release`](super::ScanDeleteQueues::release)), and
+    /// its row groups arrive next, each as a row group. When it does not,
+    /// the data file goes to the deleted-rows cache misses, for a fetcher to
+    /// read its deleted positions.
     fn consume(
         &mut self,
         claimed: I,
@@ -425,13 +426,14 @@ where
                 let delete_reads = self.delete_reads.as_ref();
                 let delete_reads = delete_reads
                     .expect("a data file awaiting deletes reaches a fetcher that reads deletes");
-                match delete_reads
-                    .delete_queues
-                    .try_take_row_group_with_cached_deletes(data_file_awaiting_deletes)
-                {
-                    Some(row_group) => row_group,
-                    None => return Ok(()),
+                let delete_queues = &delete_reads.delete_queues;
+                match delete_queues.find_cached_deleted_rows(&data_file_awaiting_deletes) {
+                    Some(deleted_rows) => {
+                        delete_queues.release(data_file_awaiting_deletes, &deleted_rows)
+                    }
+                    None => delete_queues.queue_deleted_rows_cache_miss(data_file_awaiting_deletes),
                 }
+                return Ok(());
             }
         };
         let (misses, _) = self.row_group_cache_misses.as_mut().ok_or_else(|| {
