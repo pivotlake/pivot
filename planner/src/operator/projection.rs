@@ -60,6 +60,20 @@ impl Projection {
         ))
     }
 
+    /// The same as [`Self::define_output`] for an input whose rows are in an order.
+    pub(crate) fn define_answers(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let projections = define_expressions(&self.projections, parameters)?;
+        Ok(format!(
+            "project_in_order(\n{},\n{},\n)",
+            indent(&input),
+            indent(&projections)
+        ))
+    }
+
     pub fn compile(
         &self,
         input: RecordBatchOperatorSpec,

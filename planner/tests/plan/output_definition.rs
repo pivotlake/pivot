@@ -146,6 +146,36 @@ fn takes_the_width_of_a_time_bucket_as_a_constant(mut testing_planner: TestingPl
 }
 
 #[rstest]
+fn defines_an_order_and_any_page_of_it(mut testing_planner: TestingPlanner) {
+    let mut define = |page: &str| {
+        let sql = format!(
+            "SELECT b FROM example_table GROUP BY b ORDER BY count(*) DESC, b NULLS FIRST {page}"
+        );
+        testing_planner.plan(&sql).unwrap().define_output().unwrap()
+    };
+
+    let all_rows = define("");
+    let first_page = define("LIMIT 10");
+    let third_page = define("LIMIT 20 OFFSET 40");
+
+    let output: String = all_rows.module.split_whitespace().collect();
+    let by_count = "SortKey{expression:Expression::Column(1),is_descending:true,\
+         has_nulls_first:false,}";
+    let by_b = "SortKey{expression:Expression::Column(0),is_descending:false,\
+         has_nulls_first:true,}";
+    assert!(output.contains("->Answers{project_in_order(sort(project(aggregate("));
+    assert!(output.contains(&format!("seq![{by_count},{by_b},]")));
+    assert!(all_rows.is_ordered && first_page.is_ordered);
+    assert_ne!(first_page.module, all_rows.module);
+    assert_eq!(first_page.module, third_page.module);
+    let page = third_page.constants.iter().map(|constant| {
+        let constant = constant.clone().into_inner();
+        constant.as_primitive::<Int64Type>().value(0)
+    });
+    assert_eq!(page.collect::<Vec<_>>(), [20, 40]);
+}
+
+#[rstest]
 fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output().unwrap();
 
@@ -163,13 +193,19 @@ fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlan
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
-    let limit = define("SELECT a FROM example_table LIMIT 2");
+    let offset = define("SELECT a FROM example_table OFFSET 2");
     let arithmetic = define("SELECT a + 1 FROM example_table");
+    let limit_in_subquery =
+        define("SELECT count(*) FROM (SELECT a FROM example_table ORDER BY b LIMIT 2) GROUP BY a");
     let average = define("SELECT avg(a) FROM example_table GROUP BY b");
     let join = define("SELECT one.a FROM example_table one JOIN example_table two USING (b)");
 
-    assert!(matches!(limit, Err(Error::UndefinedOperator(_))));
+    assert!(matches!(offset, Err(Error::UndefinedOperator(_))));
     assert!(matches!(arithmetic, Err(Error::UndefinedExpression(_))));
+    assert!(matches!(
+        limit_in_subquery,
+        Err(Error::UndefinedOperator(_))
+    ));
     assert!(average.is_err());
     assert!(join.is_err());
 }

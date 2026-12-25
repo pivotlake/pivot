@@ -54,6 +54,7 @@ impl ProvedPlan {
             module,
             tables,
             constants,
+            is_ordered,
         } = plan.define_output()?;
         if module != self.output_definition {
             return Err(Error::OtherOutput);
@@ -73,7 +74,13 @@ impl ProvedPlan {
             .root
             .output_types()
             .map_err(output_definition::Error::from)?;
-        let batches = cast_columns(RecordBatchOperatorSpec::from_spec(chain), &types);
+        let batches = RecordBatchOperatorSpec::from_spec(chain);
+        let batches = if is_ordered {
+            batches.keep_order()
+        } else {
+            batches
+        };
+        let batches = cast_columns(batches, &types);
         Ok(stamp_output_names(batches, &plan.output_names))
     }
 }

@@ -39,7 +39,7 @@ fn does_not_run_in_place_of_a_plan_without_a_definition() {
     let (_, answer) = run_both_ways(
         &PROVED_PLAN,
         &create_rows(500_000),
-        "SELECT * FROM test_table WHERE hundreds = 7 LIMIT 1",
+        "SELECT * FROM test_table WHERE hundreds = 7 OFFSET 2",
     );
 
     assert!(matches!(answer, Err(Error::UndefinedOutput(_))));

@@ -10,9 +10,11 @@
 use crate::catalog::BoundTable;
 use crate::compile;
 use crate::expression::Expression;
+use crate::operator::{Limit, OrderByDirection, OrderByNode};
 use crate::types::Type;
 use crate::{Operator, Plan, PlanNode};
-use arrow_array::{ArrayRef, Scalar};
+use arrow_array::{ArrayRef, Int64Array, Scalar};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -25,6 +27,8 @@ pub enum Error {
     UndefinedType(Type),
     #[error("the rows of the scan {0} depend on another part of the plan")]
     DependentScan(String),
+    #[error("a limit of {0} rows does not fit into 64 bits with a sign")]
+    TooManyRows(usize),
     #[error(transparent)]
     ExpressionType(#[from] compile::Error),
 }
@@ -41,6 +45,8 @@ pub struct OutputDefinition {
     /// The constants of the plan. The definition takes them as an argument, so it does
     /// not depend on them.
     pub constants: Vec<Scalar<ArrayRef>>,
+    /// Whether the rows have to arrive in the order in which the plan returns them.
+    pub is_ordered: bool,
 }
 
 /// What the walk over a plan finds out about its tables and constants.
@@ -81,6 +87,15 @@ impl DefinitionParameters {
         Ok(name)
     }
 
+    /// Makes a number of rows an argument of the definition.
+    fn add_count(&mut self, count: usize) -> Result<String, Error> {
+        let count = i64::try_from(count).map_err(|_| Error::TooManyRows(count))?;
+        let value: ArrayRef = Arc::new(Int64Array::from(vec![count]));
+        let name = self.add_constant(&Scalar::new(value), &Type::Int64)?;
+        self.add_constant_fact(format!("{name}->Integer_0 >= 0"));
+        Ok(name)
+    }
+
     /// Adds something that is known about constants the definition already has.
     pub(crate) fn add_constant_fact(&mut self, fact: String) {
         self.constant_facts.push(fact);
@@ -90,7 +105,27 @@ impl DefinitionParameters {
 impl Plan {
     pub fn define_output(&self) -> Result<OutputDefinition, Error> {
         let mut parameters = DefinitionParameters::default();
-        let output = self.root.define_output(&mut parameters)?;
+        let is_ordered = self.root.has_ordered_output();
+        let output = if is_ordered {
+            let answers = self.root.define_answers(&mut parameters)?;
+            format!(
+                "\
+/// Which lists of rows the plan may return.
+pub open spec fn plan_answers(tables: Seq<Rows>, constants: Row) -> Answers {{
+{}
+}}",
+                indent(&answers)
+            )
+        } else {
+            let output = self.root.define_output(&mut parameters)?;
+            format!(
+                "\
+pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
+{}
+}}",
+                indent(&output)
+            )
+        };
         let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
         constant_facts.append(&mut parameters.constant_facts);
         let module = format!(
@@ -120,26 +155,67 @@ pub open spec fn accepts_constants(constants: Row) -> bool {{
 {}
 }}
 
-pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
-{}
-}}
+{output}
 
 }} // verus!
 ",
             parameters.tables.len(),
             indent(&join_facts(&parameters.row_facts)),
             indent(&join_facts(&constant_facts)),
-            indent(&output),
         );
         Ok(OutputDefinition {
             module,
             tables: parameters.tables,
             constants: parameters.constants,
+            is_ordered,
         })
     }
 }
 
 impl PlanNode {
+    /// Whether the rows come out in an order that matters, or are the ones that happened to
+    /// come first.
+    fn has_ordered_output(&self) -> bool {
+        match &self.operator {
+            Operator::OrderBy(_) | Operator::TopN(_) | Operator::Limit(_) => true,
+            Operator::Projection(_) => self.inputs[0].has_ordered_output(),
+            _ => false,
+        }
+    }
+
+    /// Defines which lists of rows are right. Only for the operators at the top of a plan:
+    /// one that takes in rows in no order, like an aggregate, has no definition for an input
+    /// that can be one of several.
+    fn define_answers(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
+        let [input] = self.inputs.as_slice() else {
+            return Err(Error::UndefinedOperator(self.operator.to_string()));
+        };
+        match &self.operator {
+            Operator::Projection(projection) if input.has_ordered_output() => {
+                let answers = input.define_answers(parameters)?;
+                projection.define_answers(answers, parameters)
+            }
+            Operator::OrderBy(order_by) => {
+                let rows = input.define_output(parameters)?;
+                define_sort(rows, &order_by.order_bys, parameters)
+            }
+            Operator::TopN(top_n) => {
+                let rows = input.define_output(parameters)?;
+                let sorted = define_sort(rows, &top_n.order_bys, parameters)?;
+                define_limit(sorted, top_n.limit, top_n.offset, parameters)
+            }
+            Operator::Limit(Limit {
+                limit: Some(limit),
+                offset,
+            }) => {
+                let rows = input.define_output(parameters)?;
+                let in_any_order = define_sort(rows, &[], parameters)?;
+                define_limit(in_any_order, *limit, *offset, parameters)
+            }
+            other => Err(Error::UndefinedOperator(other.to_string())),
+        }
+    }
+
     fn define_output(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
         match &self.operator {
             Operator::Input(input) => input.define_output(parameters),
@@ -158,6 +234,42 @@ impl PlanNode {
             other => Err(Error::UndefinedOperator(other.to_string())),
         }
     }
+}
+
+fn define_sort(
+    input: String,
+    order_bys: &[OrderByNode],
+    parameters: &mut DefinitionParameters,
+) -> Result<String, Error> {
+    let keys = order_bys
+        .iter()
+        .map(|order_by| {
+            let expression = order_by.expression.define_value(parameters)?;
+            let is_descending = matches!(order_by.direction, OrderByDirection::Desc);
+            Ok(format!(
+                "SortKey {{\n{},\n    is_descending: {is_descending},\n    has_nulls_first: {},\n}}",
+                indent(&format!("expression: {expression}")),
+                order_by.nulls_first,
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let keys = indent(&write_sequence(&keys));
+    Ok(format!("sort(\n{},\n{keys},\n)", indent(&input)))
+}
+
+/// Both numbers are constants, so that one definition is for any page of a result.
+fn define_limit(
+    input: String,
+    row_count: usize,
+    skipped: usize,
+    parameters: &mut DefinitionParameters,
+) -> Result<String, Error> {
+    let row_count = parameters.add_count(row_count)?;
+    let skipped = parameters.add_count(skipped)?;
+    Ok(format!(
+        "limit(\n{},\n    {row_count},\n    {skipped},\n)",
+        indent(&input)
+    ))
 }
 
 /// That column `column` of the row called `row` is NULL or a value of `value_type`.
