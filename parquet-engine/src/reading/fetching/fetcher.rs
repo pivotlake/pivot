@@ -10,6 +10,48 @@
 //! slot/routing/in-flight bookkeeping lives in the dispatch requester; this
 //! type retains only the [`RowGroupRequest`] keyed by the logical request id.
 //!
+//! A table scan's fetcher. Solid arrows are what it takes and sends on.
+//! Dashed arrows are what is put in the scan's queues as the scan runs.
+//!
+//! ```text
+//!   ┌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┐
+//!   ╎ a table scan's queues: state its workers share, not an operator ╎◀┄┄┄┄┄┄┄┐
+//!   └╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┘        ┆
+//!        │ 1            │ 2            │ 3*               ▲                    ┆
+//!        │              │              │                  ┆ 5*                 ┆ 6*
+//!        ▼              ▼              ▼                  ▼                    ┆
+//!   ┌─────────────────────────────────────────────────────────────────┐        ┆
+//!   │                         RowGroupFetcher                         │◀──▶ 4  ┆
+//!   └─────────────────────────────────────────────────────────────────┘        ┆
+//!        │ RowGroupBuffer                 │ FetchedPositions*                  ┆
+//!        ▼                                ▼                                    ┆
+//!   the next stage              ┌─────────────────────────────────────┐        ┆
+//!                               │ stages gathering deleted positions* │┄┄┄┄┄┄┄┄┘
+//!                               └─────────────────────────────────────┘
+//!
+//!   1  The in-memory injector, the operator's input, taken in `consume`: a row
+//!      group expected to be in memory, or a file whose deleted rows seemed
+//!      cached.
+//!   2  The read injector, which the fetcher holds, taken when it asks for a
+//!      read: a row group, or a file whose deleted positions are to be read.
+//!   3* A file of 1 whose deleted rows the cache keeps no longer, taken when
+//!      the fetcher asks for a read.
+//!   4  The uncached row groups, a queue every worker's fetcher shares: pushed
+//!      to in `consume`, taken from when the fetcher asks for a read.
+//!   5* A read of positions that has come back is kept in the scan's queues,
+//!      by node, until a fetcher takes it to hand it on.
+//!   6* Once a file's deleted rows are at hand its row groups are queued, each
+//!      holding the file's bitmap, for 1 and 2 to hand out: by the stages, or
+//!      by the fetcher where the cache of deleted rows keeps them.
+//! ```
+//!
+//! What is marked `*` is there only in a scan with files whose deleted
+//! positions are still to be read; the stages that gather them are those of
+//! [`crate::reading::deleted_positions`]. A late materialization's fetcher
+//! takes 1 and 2 from queues its materializer sends row groups to, and a
+//! compaction's takes 2 alone, from the queue its row groups are sent to:
+//! neither has a scan's queues.
+//!
 //! Row groups reach the fetcher from three places:
 //!
 //! - Those expected to be in memory arrive on its input channel and are taken
