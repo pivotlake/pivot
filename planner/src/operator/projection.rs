@@ -47,6 +47,13 @@ impl Projection {
         }
     }
 
+    /// The same projection, which also returns the given columns of its input after its own.
+    pub(crate) fn with_columns(&self, columns: Vec<(usize, Type)>) -> Self {
+        let mut projections = self.projections.clone();
+        projections.extend(Self::of_columns(columns).projections);
+        Self { projections }
+    }
+
     pub(crate) fn define_output(
         &self,
         input: String,

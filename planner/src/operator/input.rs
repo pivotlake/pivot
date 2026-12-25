@@ -120,12 +120,12 @@ impl Input {
         &self,
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
-        if self.emit_row_group_metadata {
-            return Err(output_definition::Error::DependentScan(self.to_string()));
-        }
         let table_columns = self.table.columns();
         let mut row_facts = vec![format!("row.len() == {}", table_columns.len())];
         let mut columns = self.columns.clone();
+        if self.emit_row_group_metadata {
+            columns.extend_from_slice(parameters.late_columns());
+        }
         for column in &mut columns {
             match column {
                 Expression::Ref(placeholder) if placeholder.column_idx == usize::MAX => {

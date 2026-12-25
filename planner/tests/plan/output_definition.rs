@@ -460,6 +460,23 @@ fn defines_window_functions(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn defines_columns_that_are_read_late_as_read_by_the_scan(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT * FROM example_table WHERE a > 1 ORDER BY b LIMIT 2";
+    let plan = testing_planner.plan(sql).unwrap();
+
+    let definition = plan.define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(plan.to_string().contains("Materialize("));
+    assert_eq!(definition.tables.len(), 1);
+    // `a` and `b` for the filter and the sort, and then all columns of the result.
+    assert!(output.contains(
+        "project(tables[0],seq![Expression::Column(0),Expression::Column(1),\
+        Expression::Column(0),Expression::Column(1),"
+    ));
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 

@@ -11,7 +11,7 @@
 use crate::catalog::BoundTable;
 use crate::compile;
 use crate::expression::Expression;
-use crate::operator::{Limit, OrderByDirection, OrderByNode};
+use crate::operator::{Limit, OrderByDirection, OrderByNode, Projection};
 use crate::types::Type;
 use crate::{Operator, Plan, PlanNode};
 use arrow_array::{ArrayRef, Int64Array, Scalar};
@@ -25,8 +25,6 @@ pub enum Error {
     UndefinedOperator(String),
     #[error("no definition for the expression {0}")]
     UndefinedExpression(Expression),
-    #[error("the rows of the scan {0} depend on another part of the plan")]
-    DependentScan(String),
     #[error("a limit of {0} rows does not fit into 64 bits with a sign")]
     TooManyRows(usize),
     #[error(transparent)]
@@ -74,6 +72,10 @@ pub(crate) struct DefinitionParameters {
     steps: Vec<Step>,
     /// How the definition names the rows of each common table expression, by its index.
     shared_rows: HashMap<usize, String>,
+    /// The columns that a [`Materialize`](crate::operator::Materialize) above the scan which is being defined reads later. The
+    /// scan is defined as reading them itself, after its own columns, and the operators in
+    /// between as keeping them.
+    late_columns: Vec<Expression>,
 }
 
 /// Rows that the definition names, because more than one part of it can take them in.
@@ -171,6 +173,10 @@ impl DefinitionParameters {
     pub(crate) fn add_shared_rows(&mut self, cte_index: usize, rows: String) {
         let name = self.add_step(Step::Shared { rows });
         self.shared_rows.insert(cte_index, name);
+    }
+
+    pub(crate) fn late_columns(&self) -> &[Expression] {
+        &self.late_columns
     }
 
     /// How the definition names the rows of the common table expression `cte_index`.
@@ -331,6 +337,35 @@ impl PlanNode {
         }
     }
 
+    /// Whether a [`Materialize`](crate::operator::Materialize) above reads more columns of the rows that come out.
+    fn has_late_columns(&self) -> bool {
+        match &self.operator {
+            Operator::Input(input) => input.emit_row_group_metadata,
+            Operator::Projection(_)
+            | Operator::Filter(_)
+            | Operator::OrderBy(_)
+            | Operator::TopN(_)
+            | Operator::Limit(_) => self.inputs[0].has_late_columns(),
+            _ => false,
+        }
+    }
+
+    /// The columns that [`DefinitionParameters::late_columns`] have in the output, which come
+    /// after its other columns.
+    fn find_late_columns(
+        &self,
+        parameters: &DefinitionParameters,
+    ) -> Result<Vec<(usize, Type)>, Error> {
+        if !self.has_late_columns() {
+            return Ok(Vec::new());
+        }
+        let first_column = self.output_types()?.len();
+        let columns = parameters.late_columns.iter().enumerate();
+        columns
+            .map(|(i, column)| Ok((first_column + i, column.result_type()?)))
+            .collect()
+    }
+
     /// Defines which lists of rows are right.
     fn define_answers(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
         let input = &self.inputs[0];
@@ -342,6 +377,8 @@ impl PlanNode {
             }
             Operator::Projection(projection) if input.has_ordered_output() => {
                 let answers = input.define_answers(parameters)?;
+                let late_columns = input.find_late_columns(parameters)?;
+                let projection = projection.with_columns(late_columns);
                 projection.define_answers(answers, parameters)
             }
             Operator::OrderBy(order_by) => {
@@ -386,8 +423,16 @@ impl PlanNode {
                 filter.define_output(input, parameters)
             }
             Operator::Projection(projection) => {
+                let late_columns = self.inputs[0].find_late_columns(parameters)?;
                 let input = self.inputs[0].define_output(parameters)?;
+                let projection = projection.with_columns(late_columns);
                 projection.define_output(input, parameters)
+            }
+            Operator::Materialize(materialize) => {
+                parameters.late_columns = materialize.columns.clone();
+                let late_columns = self.inputs[0].find_late_columns(parameters)?;
+                let input = self.inputs[0].define_output(parameters)?;
+                Projection::of_columns(late_columns).define_output(input, parameters)
             }
             Operator::Aggregate(aggregate) => {
                 let input = self.inputs[0].define_output(parameters)?;
