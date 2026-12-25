@@ -294,11 +294,12 @@ impl<R> RowGroupFetcher<R> {
             None => return Ok(WorkStatus::Pending),
             Some(FetcherInput::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
             Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) => {
-                let read_medium = self.read_medium;
-                let delete_reads = self.expect_delete_reads();
+                let delete_reads = self.delete_reads.as_mut();
+                let delete_reads = delete_reads
+                    .expect("a data file awaiting deletes reaches a fetcher that reads deletes");
                 delete_reads.read_deletes_of_data_file(
                     data_file_awaiting_deletes,
-                    read_medium,
+                    self.read_medium,
                     io,
                 )?;
             }
@@ -392,16 +393,6 @@ impl<R> RowGroupFetcher<R> {
         }
         Ok(())
     }
-
-    /// What this fetcher reads deleted positions with: a data file awaiting
-    /// deletes, and a read of a data file's deleted positions, reach only
-    /// the fetcher of a scan that has some to read.
-    fn expect_delete_reads(&mut self) -> &mut DeleteReadState {
-        let delete_reads = self.delete_reads.as_mut();
-        delete_reads.expect(
-            "a data file awaiting deletes is claimed by a scan with deleted positions to read",
-        )
-    }
 }
 
 impl<I, R> Unary<I, RowGroupBuffer> for RowGroupFetcher<R>
@@ -431,8 +422,11 @@ where
         let row_group = match claimed.into() {
             FetcherInput::RowGroup(row_group) => row_group,
             FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
-                let delete_queues = &self.expect_delete_reads().delete_queues;
-                match delete_queues
+                let delete_reads = self.delete_reads.as_ref();
+                let delete_reads = delete_reads
+                    .expect("a data file awaiting deletes reaches a fetcher that reads deletes");
+                match delete_reads
+                    .delete_queues
                     .try_take_row_group_with_cached_deletes(data_file_awaiting_deletes)
                 {
                     Some(row_group) => row_group,
