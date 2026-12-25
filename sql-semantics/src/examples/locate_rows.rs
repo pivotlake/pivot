@@ -7,7 +7,7 @@ use super::carry_info::WithInfo;
 use super::return_rows::Reader;
 use crate::batch::Batch;
 use crate::chain::ReturnsToWorker;
-use crate::request_injector::HoldsRows;
+use crate::request_injector::AnsweredRequest;
 use crate::scan_steps::DecodeRange;
 #[cfg(verus_only)]
 use crate::scan_steps::{decodes_ranges, rows_of_range};
@@ -16,7 +16,6 @@ use crate::step::{
 };
 #[cfg(verus_only)]
 use crate::step::{all_rows, continue_history, is_continued, items_taken, sent_between};
-use crate::table_reads::Request;
 #[cfg(verus_only)]
 use crate::table_reads::{RequestedRow, number_rows};
 #[cfg(verus_only)]
@@ -29,11 +28,7 @@ verus! {
 pub struct Location {
     /// The worker that read them.
     pub worker: usize,
-    pub request: Ghost<Request>,
-    pub row_group: usize,
-    /// The first column the request asks for.
-    pub first_column: usize,
-    pub requested_count: u32,
+    pub request: AnsweredRequest,
     pub first_row: u32,
 }
 
@@ -44,21 +39,10 @@ pub struct LocatedBatch<B> {
 }
 
 impl Location {
-    /// Whether what runs can see of the request is right.
-    pub open spec fn is_right(&self) -> bool {
-        let request = self.request@;
-        &&& self.row_group == request.row_group
-        &&& request.columns.len() > 0 ==> self.first_column == request.columns[0]
-        &&& self.requested_count == request.positions.len()
-    }
-
     /// Whether both are for the same worker and request.
     pub open spec fn has_same_request(&self, other: Location) -> bool {
         &&& self.worker == other.worker
-        &&& self.request == other.request
-        &&& self.row_group == other.row_group
-        &&& self.first_column == other.first_column
-        &&& self.requested_count == other.requested_count
+        &&& self.request@ == other.request@
     }
 }
 
@@ -69,12 +53,6 @@ impl<B> ReturnsToWorker for LocatedBatch<B> {
 
     fn worker_id(&self) -> usize {
         self.location.worker
-    }
-}
-
-impl<B: Batch> HoldsRows for LocatedBatch<B> {
-    fn count_rows(&self) -> u32 {
-        self.batch.count_rows()
     }
 }
 
@@ -90,13 +68,10 @@ pub open spec fn rows_of_batches<B: Batch>(located: Seq<LocatedBatch<B>>) -> Seq
     located.map_values(|located: LocatedBatch<B>| rows_of_batch(located)).flatten_alt()
 }
 
-/// Whether all batches are for `worker`, and their locations are right.
+/// Whether all batches are for `worker`.
 pub open spec fn are_located_for<B>(located: Seq<LocatedBatch<B>>, worker: int) -> bool {
     forall|i: int|
-        0 <= i < located.len() ==> {
-            &&& (#[trigger] located[i]).worker() == worker
-            &&& located[i].location.is_right()
-        }
+        0 <= i < located.len() ==> (#[trigger] located[i]).worker() == worker
 }
 
 /// Sends the rows of each range, and says which they are.
@@ -333,24 +308,14 @@ impl<'a, B: Batch, S: Sender<LocatedBatch<B>>> Sender<B> for LocatingSender<'a, 
         let ghost sent_before = sent_between(self.sent_before@, self.sender.sent());
         let ghost plain = self.plain@;
         let ghost middle = self.next;
-        let Location {
-            worker,
-            request,
-            row_group,
-            first_column,
-            requested_count,
-            first_row,
-        } = self.next;
+        let first_row = self.next.first_row;
         let row_count = batch.count_rows();
         let Some(next_row) = first_row.checked_add(row_count) else {
             return Err(create_error("a range has more rows than its row group"));
         };
         let location = Location {
-            worker,
-            request,
-            row_group,
-            first_column,
-            requested_count,
+            worker: self.next.worker,
+            request: self.next.request.clone(),
             first_row,
         };
         let ghost located = LocatedBatch { location, batch };
@@ -397,7 +362,6 @@ spec fn hide_locations<R, B>(history: LocatedHistory<R, B>) -> Seq<Taken<R, B>> 
 
 /// The location of the first row of a range.
 spec fn is_start_of<R: DecodeRange>(start: Location, range: WithInfo<Reader, R>) -> bool {
-    &&& start.is_right()
     &&& start.worker == range.info.worker
     &&& start.request@ == range.item.request()
     &&& start.first_row == range.item.first_row()
@@ -587,10 +551,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> Step<
         let WithInfo { info: Reader { worker }, item: range } = range;
         let next = Location {
             worker,
-            request: Ghost(range.request()),
-            row_group: range.read_row_group(),
-            first_column: range.read_first_column(),
-            requested_count: range.count_requested_rows(),
+            request: range.read_request(),
             first_row: range.read_first_row(),
         };
         let ghost start = next;

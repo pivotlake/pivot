@@ -513,10 +513,8 @@ proof fn rows_of_batches_for_worker<B: Batch>(
         let earlier = batches.drop_last();
         let last = batches.last();
         assert(batches[batches.len() - 1].worker() == reader);
-        assert forall|i: int| 0 <= i < earlier.len() implies {
-            &&& (#[trigger] earlier[i]).worker() == reader
-            &&& earlier[i].location.is_right()
-        } by {
+        assert forall|i: int| 0 <= i < earlier.len() implies (#[trigger] earlier[i]).worker()
+            == reader by {
             assert(batches[i].worker() == reader);
         }
         rows_of_batches_for_worker(earlier, reader, w);
@@ -688,17 +686,6 @@ proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
         }
         decoders_keep_the_reader(stolen, batches, w, is_finished);
         received_items_are_for_the_worker(batches, received, w, is_finished);
-        assert forall|i: int| 0 <= i < received[w].len() implies (
-        #[trigger] received[w][i]).location.is_right() by {
-            assert(received[w].to_multiset().contains(received[w][i]));
-            assert(all_batches.to_multiset().contains(received[w][i]));
-            let k = all_batches.index_of(received[w][i]);
-            each_item_is_in_a_list(batches, k);
-            let (v, j) = choose|v: int, j: int|
-                0 <= v < batches.len() && 0 <= j < batches[v].len() && #[trigger] batches[v][j]
-                    == all_batches[k];
-            batches_have_a_reader(pages, ranges, stolen, batches, v, j, is_finished);
-        }
         rows_of_batches_for_worker(received[w], w, w);
         fewer_items_have_fewer_rows(received[w], all_batches, batch_rows_for::<B>(w));
         if is_finished {
@@ -738,7 +725,6 @@ proof fn batches_have_a_reader<P: Page, R: DecodeRange, B: Batch>(
         0 <= i < batches[v].len(),
     ensures
         0 <= batches[v][i].worker() < pages.len(),
-        batches[v][i].location.is_right(),
 {
     let decoder = decoder_definitions(pages.len())[v];
     assert(step_can_send(decoder, stolen[v], batches[v], is_finished));

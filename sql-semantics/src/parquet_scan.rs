@@ -3,7 +3,7 @@
 //! Verus does not read this file. It has to do what `scan_steps` says.
 
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
-use crate::request_injector::{RequestInjector, RequestSender};
+use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 use crate::run_on_dispatch::DispatchStep;
 use crate::scan_steps::{CutsRequests, DecodeRange, Page, Table};
 use crate::step::SendsRows;
@@ -30,20 +30,14 @@ impl ReturnsToWorker for DecompressedPage {
 impl Page for DecompressedPage {}
 
 impl DecodeRange for parquet_engine::DecodeRange {
-    fn read_row_group(&self) -> usize {
-        self.metadata().index()
-    }
-
-    fn read_first_column(&self) -> usize {
-        self.metadata().projection().indices()[0]
+    fn read_request(&self) -> AnsweredRequest {
+        AnsweredRequest {
+            read: self.metadata().clone(),
+        }
     }
 
     fn read_first_row(&self) -> u32 {
         self.rows().start
-    }
-
-    fn count_requested_rows(&self) -> u32 {
-        count_rows(self.metadata())
     }
 }
 
@@ -147,7 +141,6 @@ impl Table for ParquetScan {
         RequestInjector::create(self.table.clone(), first_requests, self.count_workers())
     }
 
-    /// A worker is done once it handled all rows it read and no first request is left.
     fn read_pages(&self, injector: RequestInjector) -> Chain<DecompressedPage> {
         let worker_count = self.count_workers();
         let topology = self.dispatcher.topology();

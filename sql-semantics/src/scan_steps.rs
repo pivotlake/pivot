@@ -6,7 +6,7 @@
 
 use crate::batch::Batch;
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
-use crate::request_injector::{RequestInjector, RequestSender};
+use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 #[cfg(verus_only)]
 use crate::request_injector::{RequestPlan, are_handed_out};
 use crate::step::{SendsRows, Step, StepDefinition};
@@ -41,24 +41,14 @@ pub trait DecodeRange: Sized {
 
     spec fn rows(&self) -> Seq<Row>;
 
-    fn read_row_group(&self) -> (row_group: usize)
+    fn read_request(&self) -> (request: AnsweredRequest)
         ensures
-            row_group == self.request().row_group,
-    ;
-
-    fn read_first_column(&self) -> (column: usize)
-        ensures
-            self.request().columns.len() > 0 ==> column == self.request().columns[0],
+            request@ == self.request(),
     ;
 
     fn read_first_row(&self) -> (first_row: u32)
         ensures
             first_row == self.first_row(),
-    ;
-
-    fn count_requested_rows(&self) -> (row_count: u32)
-        ensures
-            row_count == self.request().positions.len(),
     ;
 }
 
@@ -227,6 +217,7 @@ pub trait Table: Sized {
                         &&& sender.plan() == plan
                         &&& sender.requests() == injector.requests()[w]
                         &&& sender.sent() == Seq::<Request>::empty()
+                        &&& !sender.closed()
                     }
             }),
     ;

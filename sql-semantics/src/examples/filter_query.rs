@@ -26,7 +26,6 @@ use crate::chain::{Chain, StepFactory};
 use crate::chain::{arrives_at_its_worker, step_can_send, steps_can_send};
 #[cfg(verus_only)]
 use crate::query::{QueryDefinition, accepts_table, rows_of_workers, table_rows};
-use crate::request_injector::MarkHandled;
 #[cfg(verus_only)]
 use crate::request_injector::{RequestPlan, are_handed_out};
 #[cfg(verus_only)]
@@ -389,6 +388,7 @@ proof fn every_worker_can_start(
             first_requests: view_requests(first_requests, all.table),
             can_follow: |request: Request| is_second_request(query, request),
         }),
+        first_requests.len() <= usize::MAX,
         are_handed_out(plan, requests),
         0 <= w < requests.len(),
     ensures
@@ -408,6 +408,7 @@ proof fn every_worker_can_start(
     }
     assert forall|info: ReadFor| #[trigger] start.pending.contains_key(info) implies {
         &&& is_first_request(query, start.table, info, start.pending[info])
+        &&& plan.first_requests.contains(start.request(info))
         &&& requests[w].contains(start.request(info))
     } by {
         assert(all.pending.contains_key(info));
@@ -457,12 +458,14 @@ proof fn pending_requests_have_a_worker(
                 let w = find_worker(all, requests)(info);
                 &&& 0 <= w < requests.len()
                 &&& requests[w].contains(all.request(info))
+                &&& plan.first_requests.contains(all.request(info))
             },
 {
     assert forall|info: ReadFor| #[trigger] all.pending.contains_key(info) implies {
         let w = find_worker(all, requests)(info);
         &&& 0 <= w < requests.len()
         &&& requests[w].contains(all.request(info))
+        &&& plan.first_requests.contains(all.request(info))
     } by {
         let i = choose|i: int|
             0 <= i < first_requests.len() && info == (ReadFor::FilteredColumn {
@@ -567,6 +570,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
 {
     let (first_requests, Ghost(all)) = list_first_requests(&query, table);
     let ghost first = first_requests@;
+    assert(first.len() == first_requests.len());
     let ghost row_group_count = table.row_groups().len() as int;
     let ghost can_follow = |request: Request| is_second_request(query, request);
     proof {
@@ -580,7 +584,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         can_follow,
     };
     let ghost definitions = define_operators(query, all, requests);
-    let mut operators: Vec<StepFactory<MarkHandled<FilterColumnsFirst<T::Batch>>>> = Vec::new();
+    let mut operators: Vec<StepFactory<FilterColumnsFirst<T::Batch>>> = Vec::new();
     for sender in iter: senders
         invariant
             iter.seq() == senders@,
@@ -593,6 +597,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                 can_follow: |request: Request| is_second_request(query, request),
             }),
             are_first_requests(query, all, first, row_group_count),
+            first.len() <= usize::MAX,
             are_handed_out(plan, requests),
             forall|w: int|
                 0 <= w < senders.len() ==> {
@@ -600,6 +605,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                     &&& sender.plan() == plan
                     &&& sender.requests() == requests[w]
                     &&& sender.sent() == Seq::<Request>::empty()
+                    &&& !sender.closed()
                 },
             forall|w: int|
                 0 <= w < operators.len() ==> (#[trigger] operators[w]).creates(definitions[w]),
@@ -610,13 +616,12 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             assert(senders[w] == sender);
         }
         let IntegerEquals { column, constant, column_count } = query;
-        let handled_rows = sender.count_handled_rows();
         let operator = FilterColumnsFirst::create(
             IntegerEquals { column, constant, column_count },
             sender,
             Ghost(definitions[w].start),
         );
-        operators.push(StepFactory::from_step(MarkHandled::wrap(operator, handled_rows)));
+        operators.push(StepFactory::from_step(operator));
     }
     proof {
         assert forall|w: int, i: int|
