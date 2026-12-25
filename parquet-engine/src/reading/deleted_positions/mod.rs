@@ -78,23 +78,12 @@ use crate::types::deletion_bitmap_builder::{DeletionBitmapBuilder, RoaringEncodi
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use bytes::Bytes;
-use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
-use dispatch::memory::{ObjectSlice, SlabAllocator, memory_ctx};
+use dispatch::io::{OpenFile, OperatorIO, ReadAheadCharge};
+use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use object_storage::DataFile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-/// What tells an object of deleted positions from every other the table
-/// stores positions in, with nothing of it opened: `file`, where it is
-/// stored, and `range`, the bytes of it a scan reads. That is a blob's slice
-/// of its file, and a Parquet file whole.
-pub(crate) fn identify_positions_object(file: &DataFile, range: FileRange) -> ObjectSlice {
-    ObjectSlice {
-        location: file.source.identify(),
-        range,
-    }
-}
 
 /// Open `file`, which stores deleted positions, for a scan to read it.
 /// Nothing of a remote object is asked of its store.

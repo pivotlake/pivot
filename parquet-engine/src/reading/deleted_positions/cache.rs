@@ -47,7 +47,6 @@
 //! file they seemed to be held for, when the rows are taken where the cache
 //! holds them (see [`DeletedRowsKey::find_whole`]).
 
-use crate::reading::deleted_positions::identify_positions_object;
 use crate::types::deletes::{DeletedPositionsFile, FileDeletes};
 use crate::types::deletion_bitmap::{CheckedRoaringBitmap, DeletionBitmap};
 use crate::types::deletion_bitmap_builder::RoaringEncoding;
@@ -84,7 +83,10 @@ pub(crate) struct PartialDeletedRows {
 impl PartialDeletedRows {
     /// Whether the rows hold those `file` deletes.
     pub(crate) fn covers(&self, file: &DeletedPositionsFile) -> bool {
-        let object = identify_positions_object(&file.file, file.get_byte_range());
+        let object = ObjectSlice {
+            location: file.file.source.identify(),
+            range: file.get_byte_range(),
+        };
         self.covered_objects.contains(&object)
     }
 }
@@ -96,7 +98,9 @@ pub(crate) struct DeletedRowsKey {
     /// kept at no offset of it and span none.
     cache_key: CacheKey,
     /// The objects the table stores the file's positions in, however it
-    /// lists them: each by where it is and the bytes of it a scan reads.
+    /// lists them: each by where it is and the bytes of it a scan reads, a
+    /// blob's slice of its file or a Parquet file whole. That tells it from
+    /// every other with nothing of it opened.
     objects: Arc<HashSet<ObjectSlice>>,
 }
 
@@ -106,14 +110,18 @@ impl DeletedRowsKey {
     pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Self {
         let objects = match deletes {
             FileDeletes::Blob(blob) => {
-                let object = identify_positions_object(&blob.slice.file, blob.slice.range);
+                let object = ObjectSlice {
+                    location: blob.slice.file.source.identify(),
+                    range: blob.slice.range,
+                };
                 HashSet::from([object])
             }
             FileDeletes::ParquetFiles(files) => {
                 assert!(!files.is_empty(), "deleted positions are stored somewhere");
-                let objects = files
-                    .iter()
-                    .map(|file| identify_positions_object(&file.file, file.get_byte_range()));
+                let objects = files.iter().map(|file| ObjectSlice {
+                    location: file.file.source.identify(),
+                    range: file.get_byte_range(),
+                });
                 objects.collect()
             }
         };
