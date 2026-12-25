@@ -770,10 +770,17 @@ struct ScanQueues {
     ///
     /// A read is not handed on while its node has an in-memory row group to
     /// take, and a worker of any node may be the one to take the last of
-    /// those, which wakes nobody. So no read is left to the workers of its
-    /// node alone: whichever worker takes that row group comes to the read
-    /// itself, on the turn it finds nothing else to do (see
+    /// those, which wakes no other worker. So no read is left to the workers
+    /// of its node alone: whichever worker takes that row group comes to the
+    /// read itself (see
     /// [`ScanDeleteQueues::take_fetched_positions_to_hand_on`]).
+    ///
+    /// - A worker that sends the row group on did work, so it has turns
+    ///   until one finds nothing else to do and hands the read on.
+    /// - A worker whose claim prunes the row group on its CPU turn goes on
+    ///   to the read in that turn.
+    /// - A worker whose claim prunes it as it steals, with nothing else to
+    ///   do, wakes itself for one more turn (see [`InMemoryInjector::steal`]).
     fetched_positions_by_node: Vec<Injector<FetchedPositions>>,
     /// The row groups that still wait for their file's deleted rows: the
     /// count when the queues were filled, less each one that has taken them
@@ -1195,6 +1202,27 @@ impl ScanQueues {
             }
         }
     }
+
+    /// The nodes a worker of `node` hands reads of deleted positions on
+    /// from, as the queues stand, its own first. None while its own node
+    /// has an in-memory row group to take: the worker that found none may
+    /// only have lost it to another. Nor a node that has one, whose reads
+    /// are taken first by its own workers or by this one.
+    fn find_nodes_to_hand_on_from(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        let is_own_node_held = self.should_prioritize_in_memory_work(node);
+        let node_count = self.fetched_positions_by_node.len();
+        (0..node_count)
+            .filter(move |_| !is_own_node_held)
+            .map(move |offset| (node + offset) % node_count)
+            .filter(|&candidate| !self.should_prioritize_in_memory_work(candidate))
+    }
+
+    /// Whether a worker of `node` has a read of deleted positions to hand
+    /// on, as the queues stand: one waits at a node it hands reads on from.
+    fn can_hand_on_fetched_positions(&self, node: usize) -> bool {
+        self.find_nodes_to_hand_on_from(node)
+            .any(|candidate| !self.fetched_positions_by_node[candidate].is_empty())
+    }
 }
 
 impl ScanDeleteQueues {
@@ -1250,19 +1278,13 @@ impl ScanDeleteQueues {
     /// worker of this one's node, to hand it on, or with none waiting
     /// there, one that has come back to a worker of the next node in turn
     /// that has one. None is taken while this worker's node has an
-    /// in-memory row group to take: the worker that found none may only
-    /// have lost it to another. Nor is a read of a node that has one, which
-    /// is taken first by its own workers or by this one. Queues still to be
+    /// in-memory row group to take, nor is a read of a node that has one
+    /// (see [`ScanQueues::find_nodes_to_hand_on_from`]). Queues still to be
     /// filled hold no read.
     pub(crate) fn take_fetched_positions_to_hand_on(&self) -> Option<FetchedPositions> {
         let queues = self.queues.get()?;
-        if queues.should_prioritize_in_memory_work(self.numa_node_idx) {
-            return None;
-        }
-        let node_count = queues.fetched_positions_by_node.len();
-        (0..node_count)
-            .map(|offset| (self.numa_node_idx + offset) % node_count)
-            .filter(|&node| !queues.should_prioritize_in_memory_work(node))
+        queues
+            .find_nodes_to_hand_on_from(self.numa_node_idx)
             .find_map(|node| queues.take_fetched_positions(node))
     }
 
@@ -1780,14 +1802,28 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     /// Pull on the idle path: drain this node's queue first, then fall back
     /// to other nodes' queues so a node that finished its share keeps its
     /// CPUs busy instead of waiting out the tail.
+    ///
+    /// A steal that hands nothing back may have taken a node's last
+    /// in-memory row group off its queue, pruned. A read of deleted
+    /// positions that was held for that row group can then be handed on,
+    /// by a fetcher whose turn is over: it found the read held, and a
+    /// pruned claim wakes nobody. So a worker that steals nothing and has
+    /// such a read to hand on wakes itself for one more turn, which hands
+    /// it on. A read that is still held asks for no turn: the worker that
+    /// takes the row group it is held for comes to it.
     fn steal(&self) -> Option<ScanClaim> {
         let queues = self.queues.get()?;
-        queues.expected_in_memory.claim_from_every_node(
+        let claimed = queues.expected_in_memory.claim_from_every_node(
             &self.queues,
             queues,
             self.numa_node_idx,
             &self.custom_stat_sender,
-        )
+        );
+        if claimed.is_none() && queues.can_hand_on_fetched_positions(self.numa_node_idx) {
+            let this_worker = dispatch::worker::WORKER_IDX.get();
+            dispatch::waker::waker_set().notify_worker(this_worker);
+        }
+        claimed
     }
 }
 
@@ -1858,7 +1894,7 @@ impl Receiver<ScanClaim> for ReadInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reading::deleted_positions::DeletedRowsKey;
+    use crate::reading::deleted_positions::{DeletedRowsKey, PendingFileRelease};
     use crate::test_utils::{build_unread_deletes, dummy_row_group, read_bitmap_of};
     use crate::types::columns::TableColumns;
     use crate::types::deletes::DeletedPositionsFile;
@@ -1870,7 +1906,7 @@ mod tests {
         Int64Array, StringViewArray, TimestampMicrosecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
-    use dispatch::io::{LocalFile, RemoteFile};
+    use dispatch::io::{LocalFile, ReadAheadBudget, RemoteFile};
     use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
     use std::cmp::Ordering as CmpOrdering;
 
@@ -3260,6 +3296,91 @@ mod tests {
         assert_eq!(
             claimed_once_released,
             vec![vec![SPECULATION_ALLOWANCE_FLOOR - 1]]
+        );
+    }
+
+    /// A scan, as one worker of a one-node pool with fresh caches claims
+    /// from it, of two in-memory row groups its filter prunes at their
+    /// claim and of a file whose deleted positions are still to be read:
+    /// what the scan expects in memory, the worker's handle for reading
+    /// deleted positions, and a read of the file's positions that has come
+    /// back, which the in-memory row groups hold while it is kept.
+    fn build_scan_with_a_read_held_for_prunable_row_groups()
+    -> (InMemoryInjector, ScanDeleteQueues, FetchedPositions) {
+        dispatch::memory::init_test_free_pool(0);
+        let deletes = build_unread_deletes();
+        let table = table_with_deletes(&[None, None, Some(&deletes)]);
+        mark_in_memory(&table, &[0, 1]);
+        let keep_files_with_deletes: RowGroupFilter =
+            Arc::new(|row_group| row_group.deletes.is_some());
+        let ScanSource {
+            in_memory_injector: in_memory,
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(
+            &table,
+            Projection::columns([]),
+            Some(keep_files_with_deletes),
+            None,
+            1,
+            &[],
+        );
+        let delete_queues = build_delete_queues_of_first_node(&delete_queues);
+        let in_memory = InMemoryInjector {
+            queues: in_memory.queues,
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+        let reads = ReadInjector {
+            queues: reads.queues,
+            numa_node_idx: 0,
+            custom_stat_sender: dispatch::CustomStatSender::default(),
+        };
+        let Some(FetcherInput::File(file)) = take_fetcher_input(&reads) else {
+            panic!("the file is the scan's one expected read");
+        };
+        let FileDeletes::Blob(blob) = deletes.as_ref() else {
+            panic!("the file's deleted positions are in a blob");
+        };
+        let key = DeletedRowsKey::new(file.open_file(), &deletes);
+        let read_ahead_charge = ReadAheadBudget::of_bytes(1).charge(0);
+        let fetched = FetchedPositions::Blob {
+            blob: blob.clone(),
+            bytes: Vec::new(),
+            pending_release: PendingFileRelease::new(file, read_ahead_charge, key),
+        };
+        (in_memory, delete_queues, fetched)
+    }
+
+    #[test]
+    fn an_idle_steal_that_prunes_the_row_groups_a_read_is_held_for_wakes_its_worker() {
+        let (in_memory, delete_queues, fetched) =
+            build_scan_with_a_read_held_for_prunable_row_groups();
+        delete_queues.keep_fetched_positions(fetched);
+        let was_held = delete_queues.take_fetched_positions_to_hand_on().is_none();
+        let wake_count_before = dispatch::waker::worker_waker().wake_count();
+
+        let stolen = in_memory.steal();
+
+        let wake_count_after = dispatch::waker::worker_waker().wake_count();
+        assert!(was_held && stolen.is_none());
+        assert_eq!(wake_count_after, wake_count_before + 1);
+        assert!(delete_queues.take_fetched_positions_to_hand_on().is_some());
+    }
+
+    #[test]
+    fn an_idle_steal_that_prunes_wakes_no_worker_with_no_read_to_hand_on() {
+        let (in_memory, _delete_queues, _fetched) =
+            build_scan_with_a_read_held_for_prunable_row_groups();
+        let wake_count_before = dispatch::waker::worker_waker().wake_count();
+
+        let stolen = in_memory.steal();
+
+        assert!(stolen.is_none());
+        assert_eq!(
+            dispatch::waker::worker_waker().wake_count(),
+            wake_count_before
         );
     }
 
