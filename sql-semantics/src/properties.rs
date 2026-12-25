@@ -5,10 +5,11 @@ use crate::expression::{
     CompareType, Expression, and, are_conditions, compare, evaluate, find_time_bucket, is_infinite,
     not, or,
 };
+use crate::joined_rows::join_two_rows;
 use crate::operator::{
     AggregateFunction, SortKey, aggregate, comes_before, evaluate_aggregate, evaluate_aggregates,
-    evaluate_each, evaluate_group_key, filter, limit, passes_all, project, select_group,
-    smaller_of, sort, take_rows,
+    evaluate_each, evaluate_group_key, filter, limit, pair_with_each, passes_all, product, project,
+    select_group, smaller_of, sort, take_rows,
 };
 use crate::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
@@ -294,6 +295,73 @@ proof fn sum_takes_every_row(one: Row, two: Row, null: Row)
     sum_adds_a_row(column, nothing.insert(one).insert(two).insert(two), null);
     assert(group.count(two) > 0);
     extreme_is_found(2, column, CompareType::GreaterEqual, group);
+}
+
+/// `FROM left, right` has as many rows as there are pairs, and each pair is one of them.
+proof fn product_has_every_pair(left: Rows, right: Rows, row: Row, other: Row)
+    ensures
+        product(left, right).len() == left.len() * right.len(),
+        left.count(row) > 0 && right.count(other) > 0 ==> product(left, right).count(row + other)
+            > 0,
+    decreases left.len(),
+{
+    if left.len() == 0 {
+        assert(left.len() * right.len() == 0) by (nonlinear_arith)
+            requires
+                left.len() == 0,
+        ;
+    } else {
+        let chosen = left.choose();
+        let rest = left.remove(chosen);
+        product_has_every_pair(rest, right, row, other);
+        each_pair_is_there(chosen, right, other);
+        assert(left.len() * right.len() == rest.len() * right.len() + right.len())
+            by (nonlinear_arith)
+            requires
+                left.len() == rest.len() + 1,
+        ;
+    }
+}
+
+proof fn each_pair_is_there(row: Row, others: Rows, other: Row)
+    ensures
+        pair_with_each(row, others).len() == others.len(),
+        others.count(other) > 0 ==> pair_with_each(row, others).count(row + other) > 0,
+    decreases others.len(),
+{
+    if others.len() > 0 {
+        each_pair_is_there(row, others.remove(others.choose()), other);
+    }
+}
+
+/// `ON left = right` does not join two rows whose keys are NULL.
+proof fn null_keys_do_not_match(row: Row, other: Row)
+    requires
+        row == seq![Value::Null],
+        other == seq![Value::Null],
+    ensures
+        filter(
+            product(Multiset::singleton(row), Multiset::singleton(other)),
+            seq![
+                Expression::Compare {
+                    left: Box::new(Expression::Column(0)),
+                    compare_type: CompareType::Equal,
+                    right: Box::new(Expression::Column(1)),
+                },
+            ],
+        ).len() == 0,
+{
+    let conditions = seq![
+        Expression::Compare {
+            left: Box::new(Expression::Column(0)),
+            compare_type: CompareType::Equal,
+            right: Box::new(Expression::Column(1)),
+        },
+    ];
+    join_two_rows(row, other, conditions);
+    reveal_with_fuel(evaluate, 2);
+    assert(evaluate(conditions[0], row + other) == Value::Null);
+    assert(!passes_all(conditions, row + other));
 }
 
 /// Sorting one column: of two rows in the wrong order, only the other order is right. NULL

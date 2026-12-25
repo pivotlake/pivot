@@ -26,7 +26,8 @@ fn returns_any_page_in_the_order_of_the_plan() {
         ("LIMIT 1000 OFFSET 1200", 54),
         ("LIMIT 5 OFFSET 9000", 0),
     ] {
-        let (expected, answer) = run_both_ways(&PROVED_PLAN, &rows, &rank_services(page));
+        let (expected, answer) =
+            run_both_ways(&PROVED_PLAN, &[("logs", &rows)], &rank_services(page));
 
         let expected = join_batches(&expected);
         assert_eq!(expected.num_rows(), row_count, "{page}");
@@ -39,7 +40,7 @@ fn refuses_another_order() {
     let rows = create_log_rows(1_000);
     let sql = rank_services("LIMIT 10").replace("DESC", "ASC");
 
-    let (_, answer) = run_both_ways(&PROVED_PLAN, &rows, &sql);
+    let (_, answer) = run_both_ways(&PROVED_PLAN, &[("logs", &rows)], &sql);
 
     assert!(matches!(answer, Err(Error::OtherOutput)));
 }

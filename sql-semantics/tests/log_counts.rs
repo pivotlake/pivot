@@ -21,7 +21,7 @@ fn counts_the_rows_of_each_service() {
     let rows = create_log_rows(500_000);
     let sql = count_by_service("1970-01-02", "1970-01-05");
 
-    let (expected, answer) = run_both_ways(&PROVED_PLAN, &rows, &sql);
+    let (expected, answer) = run_both_ways(&PROVED_PLAN, &[("logs", &rows)], &sql);
 
     let expected = sort_rows(&expected);
     assert!(expected.num_rows() > 1_000);
@@ -33,7 +33,7 @@ fn returns_no_service_if_no_row_is_in_the_range() {
     let rows = create_log_rows(100_000);
     let sql = count_by_service("1980-01-01", "1980-01-02");
 
-    let (expected, answer) = run_both_ways(&PROVED_PLAN, &rows, &sql);
+    let (expected, answer) = run_both_ways(&PROVED_PLAN, &[("logs", &rows)], &sql);
 
     assert_eq!(count_rows(&expected), 0);
     assert_eq!(count_rows(&answer.unwrap()), 0);
@@ -44,7 +44,7 @@ fn refuses_to_count_something_else() {
     let rows = create_log_rows(1_000);
     let sql = "SELECT service, count(message) FROM logs GROUP BY service";
 
-    let (_, answer) = run_both_ways(&PROVED_PLAN, &rows, sql);
+    let (_, answer) = run_both_ways(&PROVED_PLAN, &[("logs", &rows)], sql);
 
     assert!(matches!(answer, Err(Error::OtherOutput)));
 }

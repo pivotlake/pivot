@@ -15,7 +15,8 @@ fn returns_the_rows_of_the_plan_for_any_constant() {
     for constant in [7, 4_321] {
         let sql = format!("SELECT * FROM test_table WHERE hundreds = {constant}");
 
-        let (expected, answer) = run_both_ways(&PROVED_PLAN, &create_rows(500_000), &sql);
+        let (expected, answer) =
+            run_both_ways(&PROVED_PLAN, &[("test_table", &create_rows(500_000))], &sql);
 
         let expected = sort_rows(&expected);
         assert!(expected.num_rows() > 0);
@@ -27,7 +28,7 @@ fn returns_the_rows_of_the_plan_for_any_constant() {
 fn does_not_run_in_place_of_another_plan() {
     let (_, answer) = run_both_ways(
         &PROVED_PLAN,
-        &create_rows(500_000),
+        &[("test_table", &create_rows(500_000))],
         "SELECT * FROM test_table WHERE hundreds <> 7",
     );
 
@@ -38,7 +39,7 @@ fn does_not_run_in_place_of_another_plan() {
 fn does_not_run_in_place_of_a_plan_without_a_definition() {
     let (_, answer) = run_both_ways(
         &PROVED_PLAN,
-        &create_rows(500_000),
+        &[("test_table", &create_rows(500_000))],
         "SELECT * FROM test_table WHERE hundreds = 7 OFFSET 2",
     );
 
@@ -49,7 +50,7 @@ fn does_not_run_in_place_of_a_plan_without_a_definition() {
 fn a_plan_says_which_row_groups_of_each_table_it_reads() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let sql = "SELECT * FROM test_table WHERE hundreds = 4321";
-    let (_directory, _, plan) = plan(&dispatch, &create_rows(500_000), sql);
+    let (_directories, _, plan) = plan(&dispatch, &[("test_table", &create_rows(500_000))], sql);
 
     let tables = plan.define_output().unwrap().tables;
 

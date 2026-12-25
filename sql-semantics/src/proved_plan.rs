@@ -38,7 +38,7 @@ pub struct ProvedPlan {
     /// The module the proof is about, as pivot wrote it for the plan.
     pub output_definition: &'static str,
     /// Creates the chain for a batch with one row, which holds the constants, and for the
-    /// tables that the definition takes.
+    /// tables that the definition takes. The same workers scan all of them.
     pub create_chain: fn(&RecordBatch, &[ParquetScan]) -> Chain<RecordBatch>,
 }
 

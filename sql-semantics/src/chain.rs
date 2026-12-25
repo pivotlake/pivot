@@ -65,6 +65,19 @@ pub open spec fn arrives_at_its_worker<T: ReturnsToWorker>(
         }
 }
 
+/// Each item of `first` and `second` is once in `sent`.
+pub open spec fn are_items_of_both<T>(
+    first: Seq<Seq<T>>,
+    second: Seq<Seq<T>>,
+    sent: Seq<Seq<T>>,
+    is_finished: bool,
+) -> bool {
+    let both = (first.flatten_alt() + second.flatten_alt()).to_multiset();
+    let all_sent = sent.flatten_alt().to_multiset();
+    &&& all_sent.subset_of(both)
+    &&& is_finished ==> all_sent == both
+}
+
 /// Which channels of dispatch are between two steps. It is part of the type of the
 /// channels, so that receiving from them is a direct call.
 pub trait ChannelKind<T> {
@@ -266,6 +279,29 @@ impl<O: Send + 'static> Chain<O> {
         trusted_body!(Channels {
             by_worker: ReturningChannel::create_for_workers(self.spec.dispatcher().worker_count()),
         })
+    }
+
+    /// The items of both chains, which run at the same time. Any worker can send any item,
+    /// and the items of one chain can come before, between and after those of the other.
+    #[verifier::external_body]
+    pub fn union_all(self, other: Chain<O>) -> (both: Chain<O>)
+        requires
+            self.worker_count() == other.worker_count(),
+        ensures
+            both.worker_count() == self.worker_count(),
+            forall|sent: Seq<Seq<O>>, is_finished: bool| #[trigger]
+                both.can_send(sent, is_finished) ==> exists|
+                    first: Seq<Seq<O>>,
+                    second: Seq<Seq<O>>,
+                |
+                    {
+                        &&& first.len() == second.len() == self.worker_count()
+                        &&& #[trigger] self.can_send(first, is_finished)
+                        &&& #[trigger] other.can_send(second, is_finished)
+                        &&& are_items_of_both(first, second, sent, is_finished)
+                    },
+    {
+        trusted_body!(Chain::from_spec(self.spec.union_all([other.spec])))
     }
 
     /// Adds a step. The one `factories[w]` creates runs on worker `w`, and takes

@@ -47,8 +47,9 @@ fn sums_up_every_bucket_of_any_width() {
     let five_minutes = sum_over_time("5 minutes", "1969-12-31 03:01:07", "1970-01-03");
     let three_days = sum_over_time("3 days", "1969-12-01", "1970-02-01");
 
-    let (expected, answer) = run_both_ways(&PROVED_PLAN, &requests, &five_minutes);
-    let (expected_days, answer_days) = run_both_ways(&PROVED_PLAN, &requests, &three_days);
+    let (expected, answer) = run_both_ways(&PROVED_PLAN, &[("requests", &requests)], &five_minutes);
+    let (expected_days, answer_days) =
+        run_both_ways(&PROVED_PLAN, &[("requests", &requests)], &three_days);
 
     let expected = sort_rows(&expected);
     assert!(expected.num_rows() > 500);
@@ -66,7 +67,7 @@ fn sums_up_every_bucket_of_any_width() {
 fn fails_if_the_range_has_too_many_buckets() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let sql = sum_over_time("1 millisecond", "1969-12-31", "1970-01-03");
-    let (_directory, _, plan) = plan(&dispatch, &create_requests(500_000), &sql);
+    let (_directories, _, plan) = plan(&dispatch, &[("requests", &create_requests(500_000))], &sql);
 
     let answer = PROVED_PLAN.create_chain_for(&plan, dispatch.dispatcher());
     let batches = answer.unwrap().collect();

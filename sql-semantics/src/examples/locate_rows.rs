@@ -5,6 +5,8 @@
 
 use super::carry_info::WithInfo;
 use super::return_rows::Reader;
+#[cfg(verus_only)]
+use crate::arrivals::rows_of_two_lists;
 use crate::batch::Batch;
 use crate::chain::ReturnsToWorker;
 use crate::request_injector::AnsweredRequest;
@@ -125,23 +127,6 @@ spec fn is_located<B: Batch>(
     )
     &&& forall|i: int|
         0 <= i < located.len() ==> (#[trigger] located[i]).location.has_same_request(start)
-}
-
-proof fn rows_of_two_lists<B: Batch>(first: Seq<B>, second: Seq<B>)
-    ensures
-        all_rows(first + second) == all_rows(first) + all_rows(second),
-    decreases second.len(),
-{
-    let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
-    if second.len() == 0 {
-        assert(first + second =~= first);
-        assert(all_rows(first) =~= all_rows(first) + all_rows(second));
-    } else {
-        rows_of_two_lists(first, second.drop_last());
-        assert(rows(first + second).drop_last() =~= rows(first + second.drop_last()));
-        assert(rows(second).drop_last() =~= rows(second.drop_last()));
-        assert(all_rows(first + second) =~= all_rows(first) + all_rows(second));
-    }
 }
 
 pub proof fn rows_of_two_located_lists<B: Batch>(

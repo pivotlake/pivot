@@ -49,6 +49,13 @@ pub open spec fn rows_of_tables<T: Table>(tables: Seq<T>) -> Seq<Rows> {
     tables.map_values(|table: T| table_rows(table.row_groups()))
 }
 
+/// Whether the same workers scan all tables.
+pub open spec fn have_same_workers<T: Table>(tables: Seq<T>) -> bool {
+    forall|table: int|
+        0 <= table < tables.len() ==> (#[trigger] tables[table]).worker_count()
+            == tables[0].worker_count()
+}
+
 /// The rows all workers sent.
 pub open spec fn rows_of_workers<B: Batch>(sent: Seq<Seq<B>>) -> Rows
     decreases sent.len(),

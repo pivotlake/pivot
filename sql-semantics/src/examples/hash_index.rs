@@ -30,7 +30,7 @@ impl HashIndex {
         HashIndex { buckets: create_buckets(16), hashes: Vec::new() }
     }
 
-    /// The items that may have `hash`. Others can be among them.
+    /// The items that may have `hash`, in order. Others can be among them.
     pub fn list_candidates(&self, hash: u64) -> (candidates: &Vec<usize>)
         requires
             self.is_consistent(),
@@ -40,6 +40,7 @@ impl HashIndex {
                     ==> candidates@.contains(item as usize),
             forall|i: int|
                 0 <= i < candidates.len() ==> #[trigger] candidates[i] < self.hashes().len(),
+            forall|i: int, j: int| 0 <= i < j < candidates.len() ==> candidates[i] < candidates[j],
     {
         &self.buckets[(hash % self.buckets.len() as u64) as usize]
     }
@@ -88,7 +89,7 @@ impl HashIndex {
 }
 
 /// Whether each of the first `count` items is in the bucket of its hash, and no other item
-/// is in any.
+/// is in any. The items of a bucket are in order.
 spec fn are_in_their_buckets(buckets: Seq<Vec<usize>>, hashes: Seq<u64>, count: int) -> bool {
     &&& count <= hashes.len()
     &&& forall|item: int|
@@ -96,6 +97,9 @@ spec fn are_in_their_buckets(buckets: Seq<Vec<usize>>, hashes: Seq<u64>, count: 
     &&& forall|bucket: int, i: int|
         0 <= bucket < buckets.len() && 0 <= i < buckets[bucket].len()
             ==> #[trigger] buckets[bucket]@[i] < count
+    &&& forall|bucket: int, i: int, j: int|
+        0 <= bucket < buckets.len() && 0 <= i < j < buckets[bucket].len()
+            ==> #[trigger] buckets[bucket]@[i] < #[trigger] buckets[bucket]@[j]
 }
 
 fn create_buckets(count: usize) -> (buckets: Vec<Vec<usize>>)
@@ -145,6 +149,14 @@ fn put_in_bucket(buckets: &mut Vec<Vec<usize>>, hashes: Ghost<Seq<u64>>, item: u
             < item + 1 by {
             if b != bucket || i < before[b].len() {
                 assert(before[b]@[i] < item);
+            }
+        }
+        assert forall|b: int, i: int, j: int|
+            0 <= b < buckets.len() && 0 <= i < j < buckets[b].len() implies #[trigger] buckets[b]@[i]
+            < #[trigger] buckets[b]@[j] by {
+            assert(before[b]@[i] < item);
+            if b != bucket || j < before[b].len() {
+                assert(before[b]@[i] < before[b]@[j]);
             }
         }
     }

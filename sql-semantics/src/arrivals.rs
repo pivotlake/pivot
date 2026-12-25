@@ -133,6 +133,23 @@ pub proof fn taking_in_goes_on<I, O>(history: Seq<Taken<I, O>>, item: I)
     assert(items_sent(continued) =~= items_sent(history));
 }
 
+/// Taking an item in and sending `sent` for it.
+pub proof fn taking_in_and_sending_goes_on<I, O>(
+    history: Seq<Taken<I, O>>,
+    item: I,
+    sent: Seq<O>,
+)
+    ensures
+        items_taken(history.push(Taken { item, sent })) == items_taken(history).push(item),
+        items_sent(history.push(Taken { item, sent })) == items_sent(history) + sent,
+{
+    let continued = history.push(Taken { item, sent });
+    let sent_of = |taken: Taken<I, O>| taken.sent;
+    assert(items_taken(continued) =~= items_taken(history).push(item));
+    assert(continued.map_values(sent_of).drop_last() =~= history.map_values(sent_of));
+    assert(items_sent(continued) =~= items_sent(history) + sent);
+}
+
 pub proof fn rows_of_one<B: Batch>(batch: B)
     ensures
         all_rows(seq![batch]) == batch.rows(),
@@ -142,6 +159,23 @@ pub proof fn rows_of_one<B: Batch>(batch: B)
     assert(lists.last() == batch.rows());
     assert(lists.flatten_alt() =~= batch.rows()) by {
         reveal_with_fuel(Seq::flatten_alt, 2);
+    }
+}
+
+pub proof fn rows_of_two_lists<B: Batch>(first: Seq<B>, second: Seq<B>)
+    ensures
+        all_rows(first + second) == all_rows(first) + all_rows(second),
+    decreases second.len(),
+{
+    let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+    if second.len() == 0 {
+        assert(first + second =~= first);
+        assert(all_rows(first) =~= all_rows(first) + all_rows(second));
+    } else {
+        rows_of_two_lists(first, second.drop_last());
+        assert(rows(first + second).drop_last() =~= rows(first + second.drop_last()));
+        assert(rows(second).drop_last() =~= rows(second.drop_last()));
+        assert(all_rows(first + second) =~= all_rows(first) + all_rows(second));
     }
 }
 

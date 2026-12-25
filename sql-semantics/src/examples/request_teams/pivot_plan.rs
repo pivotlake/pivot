@@ -1,0 +1,75 @@
+//! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
+
+use sql_semantics::batch::*;
+use sql_semantics::expression::*;
+use sql_semantics::operator::*;
+use sql_semantics::value::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// How many tables the plan scans.
+pub open spec fn table_count() -> nat {
+    2
+}
+
+/// What pivot knows about each row of a table, which is given by its number.
+pub open spec fn accepts_row(table: int, row: Row) -> bool {
+    &&& table == 0 ==> {
+        &&& row.len() == 2
+        &&& is_null_or::<i64>(row, 1)
+        &&& is_null_or::<i64>(row, 0)
+    }
+    &&& table == 1 ==> {
+        &&& row.len() == 2
+        &&& is_null_or::<i64>(row, 0)
+        &&& is_null_or::<&[u8]>(row, 1)
+    }
+}
+
+/// What pivot knows about the constants of the query.
+pub open spec fn accepts_constants(constants: Row) -> bool {
+    &&& constants.len() == 0
+}
+
+pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {
+    project(
+        project(
+            filter(
+                product(
+                    project(
+                        tables[0],
+                        seq![
+                            Expression::Column(1),
+                            Expression::Column(0),
+                        ],
+                    ),
+                    project(
+                        tables[1],
+                        seq![
+                            Expression::Column(0),
+                            Expression::Column(1),
+                        ],
+                    ),
+                ),
+                seq![
+                    Expression::Compare {
+                        left: Box::new(Expression::Column(0)),
+                        compare_type: CompareType::Equal,
+                        right: Box::new(Expression::Column(2)),
+                    },
+                ],
+            ),
+            seq![
+                Expression::Column(1),
+                Expression::Column(3),
+            ],
+        ),
+        seq![
+            Expression::Column(0),
+            Expression::Column(1),
+        ],
+    )
+}
+
+} // verus!
