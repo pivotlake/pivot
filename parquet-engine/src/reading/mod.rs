@@ -18,7 +18,7 @@
 //! pipeline produced at `CREATE`/`ATTACH` time.
 
 mod fetching;
-pub use fetching::{RowGroupFetcherFactory, RowGroupInjectorFactory};
+pub use fetching::{InMemoryInjectorFactory, RowGroupFetcherFactory};
 
 pub(crate) mod deleted_positions;
 

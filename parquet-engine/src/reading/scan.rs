@@ -417,7 +417,7 @@ fn fetch_row_groups(
     let read_medium = table.get_read_medium();
     let inputs = shared_work_queue::<QueryRowGroupMetadata>(n)
         .into_iter()
-        .map(|uncached_row_groups_channel| {
+        .map(|row_group_cache_misses| {
             let of_this_worker = deleted_positions_by_worker.as_mut().map(|by_worker| {
                 let of_this_worker = by_worker.next();
                 of_this_worker.expect("a scan's stages are built once for each worker")
@@ -427,7 +427,7 @@ fn fetch_row_groups(
                 read_medium,
                 reads_ahead_of_cpu_work,
                 read_injector.clone(),
-                uncached_row_groups_channel,
+                row_group_cache_misses,
             );
             if let Some(fetched_positions) = fetched_positions {
                 fetcher = fetcher
@@ -561,7 +561,7 @@ pub fn materialize(
         // read go to another queue every worker's fetcher takes from.
         .zip(shared_work_queue::<QueryRowGroupMetadata>(n))
         .map(
-            |(((rb_ch, rq_ch), io_row_groups_channel), uncached_row_groups_channel)| {
+            |(((rb_ch, rq_ch), io_row_groups_channel), row_group_cache_misses)| {
                 UnaryOperatorFactory::new(
                     UnaryOperatorFactory::new(
                         heads.pop_front().unwrap(),
@@ -578,7 +578,7 @@ pub fn materialize(
                         read_medium,
                         true,
                         io_row_groups_channel,
-                        uncached_row_groups_channel,
+                        row_group_cache_misses,
                     ),
                     rq_ch,
                     siblings_fetcher.clone(),

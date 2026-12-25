@@ -7,17 +7,16 @@
 //! column chunks from disk via io-uring, with cache lookups to avoid redundant
 //! reads.
 //!
-//! - [`create_scan_source`] / `RowGroupInjector` / `ReadInjector` — the root
+//! - [`create_scan_source`] / `InMemoryInjector` / `ReadInjector` — the root
 //!   data source that enqueues every row group in a
 //!   [`ParquetTable`](crate::ParquetTable) into queues the workers claim
-//!   from, so they can pull row groups on demand: one set for the row groups
-//!   expected to be in memory, one for those expected to need a read. The
+//!   from, so they can pull row groups on demand: one set for what is
+//!   expected to be in memory, one for what is expected to need a read. The
 //!   row groups of a file whose deleted positions are still to be read wait
 //!   together in one of the two, and are enqueued one by one once the rows
-//!   the positions delete are at hand: taken from the caches by the fetcher
-//!   of the worker that claims the file, or read by a fetcher and all
-//!   gathered (see
-//!   [`crate::reading::deleted_positions`]).
+//!   the positions delete are at hand: taken from the cache of deleted rows
+//!   by the fetcher of the worker that claims the file, or read by a fetcher
+//!   and all gathered (see [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, builds its metadata where
 //!   the claim comes without (a table scan's), plans its read against the
@@ -31,22 +30,23 @@
 /// is read from (see
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
-/// the receiver of what is expected to need a read (a table scan's
+/// the receiver of the expected reads (a table scan's
 /// [`table_source::ReadInjectorFactory`], or the queue a late
 /// materialization's materializer or a compaction sends row groups to), the
-/// queue every worker's fetcher pushes the uncached row
-/// groups to and takes them from, and, for a table scan with files whose
+/// queue of row-group cache misses every worker's fetcher pushes to and
+/// takes from, and, for a table scan with files whose
 /// deleted positions are still to be read, those files with the queue the
 /// fetcher hands a read of positions on through.
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
-    reads_receiver_factory: ReadsReceiverFactory,
+    expected_reads_factory: ReadsReceiverFactory,
     /// Shared by the workers that release non-key reads in request order.
     release_order: Option<std::sync::Arc<ReleaseOrder>>,
     populate_cache: bool,
-    /// Regular scans can move a predicted hit to this queue after eviction.
-    cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
+    /// A row group expected to be in memory that needs a read after all is
+    /// moved to this queue.
+    row_group_cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
     deletes: Option<(
         FilesAwaitingDeletesFactory,
         dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
@@ -57,16 +57,16 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
     pub fn new(
         read_medium: dispatch::io::ReadMedium,
         reads_ahead_of_cpu_work: bool,
-        reads_receiver_factory: ReadsReceiverFactory,
-        uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
+        expected_reads_factory: ReadsReceiverFactory,
+        row_group_cache_misses: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
             read_medium,
             reads_ahead_of_cpu_work,
-            reads_receiver_factory,
+            expected_reads_factory,
             release_order: None,
             populate_cache: true,
-            cache_misses: Some(uncached_row_groups_channel),
+            row_group_cache_misses: Some(row_group_cache_misses),
             deletes: None,
         }
     }
@@ -93,10 +93,10 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         Self {
             read_medium,
             reads_ahead_of_cpu_work: true,
-            reads_receiver_factory: requests,
+            expected_reads_factory: requests,
             release_order,
             populate_cache: false,
-            cache_misses: None,
+            row_group_cache_misses: None,
             deletes: None,
         }
     }
@@ -119,14 +119,16 @@ where
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
-            dispatch::RootChannelFactory::build(self.reads_receiver_factory, context),
+            dispatch::RootChannelFactory::build(self.expected_reads_factory, context),
             self.populate_cache,
-            self.cache_misses.map(dispatch::ChannelFactory::build),
+            self.row_group_cache_misses
+                .map(dispatch::ChannelFactory::build),
             self.release_order,
-            self.deletes.map(|(files, fetched_positions)| DeleteReads {
-                files: files.build(),
-                fetched_sender: fetched_positions.build_sender(),
-            }),
+            self.deletes
+                .map(|(files, fetched_positions)| DeleteReadHandles {
+                    files: files.build(),
+                    fetched_sender: fetched_positions.build_sender(),
+                }),
             context.create_custom_stat_sender(),
         ))
     }
@@ -137,12 +139,12 @@ pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::deleted_positions::FetchedPositions;
-use crate::reading::fetching::fetcher::{DeleteReads, RowGroupFetcher};
+use crate::reading::fetching::fetcher::{DeleteReadHandles, RowGroupFetcher};
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub use table_source::{
     FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
-    RowGroupInjectorFactory, create_scan_source,
+    InMemoryInjectorFactory, create_scan_source,
 };
 pub(crate) use table_source::{has_files_awaiting_deletes, plain_scan_order};
