@@ -511,7 +511,7 @@ impl DeletionBitmap {
 
     /// The bytes of `container`'s values.
     fn view_values_of(&self, container: &Container) -> Cow<'_, [u8]> {
-        self.bytes.slice(container.values.clone())
+        self.bytes.read_range(container.values.clone())
     }
 
     /// The highest deleted position.
@@ -709,7 +709,7 @@ fn read_bitmap(
     let cookie = u32::from_le_bytes(reader.take_array()?);
     let (container_count, run_flags) = if cookie & 0xFFFF == COOKIE_WITH_RUNS {
         let container_count = (cookie >> 16) as usize + 1;
-        let run_flags = reader.take(container_count.div_ceil(8))?.into_owned();
+        let run_flags = reader.take(container_count.div_ceil(8))?;
         (container_count, Some(run_flags))
     } else if cookie == COOKIE_WITHOUT_RUNS {
         let container_count = u32::from_le_bytes(reader.take_array()?) as usize;
@@ -720,7 +720,7 @@ fn read_bitmap(
     if container_count as u64 > CONTAINERS_PER_BITMAP {
         return refuse_malformed(format!("a bitmap of {container_count} containers"));
     }
-    let headers = reader.take(container_count * 4)?.into_owned();
+    let headers = reader.take(container_count * 4)?;
     if run_flags.is_none() || container_count >= OFFSETS_FROM_CONTAINERS {
         reader.skip(container_count * 4)?;
     }
@@ -775,7 +775,7 @@ impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<Cow<'a, [u8]>, DeletionBitmapError> {
         let start = self.at;
         self.skip(len)?;
-        Ok(self.bytes.slice(start..start + len))
+        Ok(self.bytes.read_range(start..start + len))
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], DeletionBitmapError> {

@@ -154,8 +154,8 @@ fn write_summed_blob_of_positions(
     blob.slice.range = dispatch::io::FileRange::new(0, bytes.len());
     blob.open = Arc::new(|bytes: SegmentedBytes, row_count| {
         let bitmap = 0..bytes.len() - 1;
-        let stored_sum = bytes.slice(bitmap.end..bytes.len())[0];
-        if sum_bytes(&bytes.slice(bitmap.clone())) != stored_sum {
+        let stored_sum = bytes.read_range(bitmap.end..bytes.len())[0];
+        if sum_bytes(&bytes.read_range(bitmap.clone())) != stored_sum {
             return Err("the sum of the bytes is not the one stored".into());
         }
         Ok(DeletionBitmap::from_roaring(

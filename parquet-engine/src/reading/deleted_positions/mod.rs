@@ -361,7 +361,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 let row_groups = parquet_files::cut_into_row_groups(
                     &file,
                     open_file,
-                    bytes.to_vec(),
+                    bytes.copy_to_vec(),
                     decoding,
                     &data_file_deletes,
                 )

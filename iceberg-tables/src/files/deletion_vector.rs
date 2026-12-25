@@ -52,7 +52,7 @@ pub(crate) fn open_deletion_vector(
         return Err(ends_short(MAGIC.len() - length));
     }
     let vector = body.start + MAGIC.len()..body.end;
-    if *blob.slice(body.start..vector.start) != MAGIC {
+    if *blob.read_range(body.start..vector.start) != MAGIC {
         return Err("the magic bytes are wrong".to_string());
     }
     DeletionBitmap::from_roaring(blob, vector, Some(row_count)).map_err(|error| error.to_string())
@@ -60,7 +60,7 @@ pub(crate) fn open_deletion_vector(
 
 /// The big-endian number at `offset` of `blob`, which holds its four bytes.
 fn read_u32(blob: &SegmentedBytes, offset: usize) -> u32 {
-    let bytes = blob.slice(offset..offset + 4);
+    let bytes = blob.read_range(offset..offset + 4);
     u32::from_be_bytes(bytes.as_ref().try_into().expect("four bytes"))
 }
 
