@@ -1354,16 +1354,16 @@ impl ScanDeleteQueuesFactory {
     }
 }
 
-/// A scan's queues, filled by the first worker to build an operator of the
-/// scan, on that worker: filling them asks the caches of the pool the scan
-/// runs on what they hold, which a worker does.
+/// A scan's queues, filled once by the first worker to build a handle on
+/// them: filling asks the pool's cache of deleted rows what it holds, which
+/// only a worker can.
 ///
-/// No worker waits for them. A worker that builds an operator of the scan
-/// meanwhile is handed queues still to be filled: it finds nothing in them to
-/// claim and the scan unfinished, as a worker does whose claim a Top-N scan's
-/// throttle turns away, and the pool is woken once they are filled.
+/// Two fields so that no worker waits for the one filling. `fill` goes to one
+/// worker; until it is done the others see `filled` empty, find nothing to
+/// claim and the scan unfinished, and are woken when it is set. A `LazyLock`
+/// would block them instead.
 struct LazyScanQueues {
-    /// What fills the queues, until a worker takes it to.
+    /// Fills the queues; taken by the one worker that runs it.
     fill: Mutex<Option<FillScanQueues>>,
     filled: OnceLock<ScanQueues>,
 }
