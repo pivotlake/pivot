@@ -96,5 +96,5 @@ fn refuses_other_joins() {
     );
 
     assert!(matches!(on_other_columns, Err(Error::OtherOutput)));
-    assert!(matches!(outer, Err(Error::UndefinedOutput(_))));
+    assert!(matches!(outer, Err(Error::OtherOutput)));
 }

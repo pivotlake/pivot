@@ -16,6 +16,9 @@ pub mod float;
 pub mod function;
 #[cfg(verus_only)]
 #[verus::trusted]
+pub mod join;
+#[cfg(verus_only)]
+#[verus::trusted]
 pub mod number;
 #[cfg(verus_only)]
 #[verus::trusted]

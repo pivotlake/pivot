@@ -3,7 +3,8 @@
 use crate::facts::projected_rows::project_both;
 use crate::facts::row_bags::{find_item_with_row, rows_of_items};
 use crate::sql::expression::Expression;
-use crate::sql::operator::{evaluate_each, filter, pair_with_each, passes_all, product, project};
+use crate::sql::join::{pair_with_each, product};
+use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

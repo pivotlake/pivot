@@ -13,10 +13,11 @@ use crate::sql::expression::{
     CompareType, Expression, and, are_conditions, choose_case, compare, evaluate, not, or,
 };
 use crate::sql::float::float_sum;
+use crate::sql::join::{pair_with_each, product};
 use crate::sql::number::{ArithmeticOperator, calculate_exactly, wrap_around};
 use crate::sql::operator::{
-    distinct, evaluate_each, filter, find_element, find_longest, for_each_row, pair_with_each,
-    passes_all, product, project, unnest,
+    distinct, evaluate_each, filter, find_element, find_longest, for_each_row, passes_all, project,
+    unnest,
 };
 use crate::sql::order::{SortKey, comes_before, limit, smaller_of, sort, take_rows};
 use crate::sql::text::matches;
@@ -301,6 +302,7 @@ proof fn an_integer_that_fits_does_not_wrap_around(value: int)
         i8::MIN <= value <= i8::MAX ==> wrap_around(value, i8::MIN as int, i8::MAX as int) == value,
         wrap_around(128, i8::MIN as int, i8::MAX as int) == -128,
 {
+    assert(wrap_around(128, -128, 127) == -128) by (compute_only);
     if i8::MIN <= value <= i8::MAX {
         vstd::arithmetic::div_mod::lemma_small_mod((value - i8::MIN) as nat, 256);
     }

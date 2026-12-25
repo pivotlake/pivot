@@ -254,6 +254,7 @@ use sql_semantics::pipeline::batch::*;
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
+use sql_semantics::sql::join::*;
 use sql_semantics::sql::number::*;
 use sql_semantics::sql::operator::*;
 use sql_semantics::sql::order::*;
@@ -396,9 +397,10 @@ impl PlanNode {
                     unreachable!("a join has two inputs")
                 };
                 let probe_column_count = probe.output_types()?.len();
-                let probe = probe.define_output(parameters)?;
-                let build = build.define_output(parameters)?;
-                join.define_output(probe, build, probe_column_count, parameters)
+                let build_column_count = build.output_types()?.len();
+                let probe = (probe.define_output(parameters)?, probe_column_count);
+                let build = (build.define_output(parameters)?, build_column_count);
+                join.define_output(probe, build, parameters)
             }
             Operator::Cte(cte) => {
                 let rows = self.inputs[0].define_output(parameters)?;

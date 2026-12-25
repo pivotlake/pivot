@@ -165,41 +165,108 @@ impl fmt::Display for Join {
 }
 
 impl Join {
-    /// Writes down the pairs of a probe and a build row that have the same keys. In a pair, the
-    /// `probe_column_count` columns of the probe row come first.
+    /// Writes down which rows the join returns, given the rows and the number of columns of both
+    /// inputs.
     pub(crate) fn define_output(
         &self,
-        probe: String,
-        build: String,
-        probe_column_count: usize,
+        (probe, probe_column_count): (String, usize),
+        (build, build_column_count): (String, usize),
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
-        if !matches!(self.kind, JoinKind::Inner) || !self.residual_filters.is_empty() {
-            return Err(output_definition::Error::UndefinedOperator(
-                self.to_string(),
-            ));
+        // Each kind of join is defined for the first of two inputs. Where pivot returns the rows
+        // of the build input instead, that one comes first.
+        let is_build_first = matches!(
+            self.kind,
+            JoinKind::BuildOuter | JoinKind::BuildSemi | JoinKind::BuildAnti
+        );
+        let (inputs, first_probe_column, first_build_column, other_column_count) = if is_build_first
+        {
+            ([build, probe], build_column_count, 0, probe_column_count)
+        } else {
+            ([probe, build], 0, probe_column_count, build_column_count)
+        };
+        let mut conditions =
+            self.define_conditions(first_probe_column, first_build_column, parameters)?;
+
+        let [first, second] = inputs;
+        let rows = match self.kind {
+            JoinKind::Inner | JoinKind::Range(_) => {
+                let pairs = write_call("product", &[first, second]);
+                write_call("filter", &[pairs, write_sequence(&conditions)])
+            }
+            JoinKind::ProbeSemi | JoinKind::BuildSemi => {
+                write_call("semi_join", &[first, second, write_sequence(&conditions)])
+            }
+            JoinKind::ProbeAnti | JoinKind::BuildAnti => {
+                write_call("anti_join", &[first, second, write_sequence(&conditions)])
+            }
+            JoinKind::ProbeOuter | JoinKind::BuildOuter => {
+                let conditions = write_sequence(&conditions);
+                let other_column_count = other_column_count.to_string();
+                write_call(
+                    "left_join",
+                    &[first, second, conditions, other_column_count],
+                )
+            }
+            JoinKind::ProbeMark => {
+                assert_eq!(conditions.len(), 1, "a mark join compares one key");
+                write_call("mark_join", &[first, second, conditions.remove(0)])
+            }
+        };
+
+        let probe_columns = self.probe_output.iter().map(|i| first_probe_column + i);
+        let probe_columns = probe_columns.zip(&self.probe_column_types);
+        let build_columns = self.build_output.iter().map(|i| first_build_column + i);
+        let build_columns = build_columns.zip(&self.build_column_types);
+        let mut columns: Vec<(usize, Type)> = probe_columns
+            .chain(build_columns)
+            .map(|(i, (column_type, _))| (i, column_type.clone()))
+            .collect();
+        if matches!(self.kind, JoinKind::ProbeMark) {
+            columns.push((probe_column_count, Type::Boolean));
         }
-        let pairs = write_call("product", &[probe, build]);
-        let conditions: Vec<String> = self
-            .probe_keys
-            .iter()
-            .zip(&self.build_keys)
+        Projection::of_columns(columns).define_output(rows, parameters)
+    }
+
+    /// Writes down when a probe and a build row match. In the pair of them, the columns of each
+    /// start at the given index.
+    fn define_conditions(
+        &self,
+        first_probe_column: usize,
+        first_build_column: usize,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Vec<String>, output_definition::Error> {
+        let compare_type = match self.kind {
+            JoinKind::Range(RangeCompare::Less) => CompareType::Less,
+            JoinKind::Range(RangeCompare::LessEq) => CompareType::LessEqual,
+            JoinKind::Range(RangeCompare::Greater) => CompareType::Greater,
+            JoinKind::Range(RangeCompare::GreaterEq) => CompareType::GreaterEqual,
+            _ => CompareType::Equal,
+        };
+        let keys = self.probe_keys.iter().zip(&self.build_keys);
+        let mut conditions: Vec<String> = keys
             .map(|(probe_key, build_key)| {
-                CompareType::Equal.define_comparison(
-                    &format!("Expression::Column({probe_key})"),
-                    &format!("Expression::Column({})", probe_column_count + build_key),
+                compare_type.define_comparison(
+                    &format!("Expression::Column({})", first_probe_column + probe_key),
+                    &format!("Expression::Column({})", first_build_column + build_key),
                 )
             })
             .collect();
-        let matches = write_call("filter", &[pairs, write_sequence(&conditions)]);
-        let types = self
-            .probe_column_types
-            .iter()
-            .chain(&self.build_column_types);
-        let build_output = self.build_output.iter().map(|i| probe_column_count + i);
-        let columns = self.probe_output.iter().copied().chain(build_output);
-        let columns = columns.zip(types.map(|(column_type, _)| column_type.clone()));
-        Projection::of_columns(columns).define_output(matches, parameters)
+
+        let probe_columns = self.residual_probe_columns.iter();
+        let build_columns = self.residual_build_columns.iter();
+        let residual_columns: Vec<usize> = probe_columns
+            .map(|i| first_probe_column + i)
+            .chain(build_columns.map(|i| first_build_column + i))
+            .collect();
+        for filter in &self.residual_filters {
+            let mut filter = filter.clone();
+            filter.visit_column_refs_mut(&mut |column| {
+                column.column_idx = residual_columns[column.column_idx];
+            });
+            conditions.push(filter.define_value(parameters)?);
+        }
+        Ok(conditions)
     }
 
     pub(crate) fn compile(

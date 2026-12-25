@@ -36,30 +36,6 @@ pub open spec fn evaluate_each(expressions: Seq<Expression>, row: Row) -> Row {
     expressions.map_values(|expression: Expression| evaluate(expression, row))
 }
 
-/// `FROM left, right`: every pair of a left and a right row, as one row with the columns of
-/// both. A join is a filter on these.
-pub open spec fn product(left: Rows, right: Rows) -> Rows
-    decreases left.len(),
-{
-    if left.len() == 0 {
-        Multiset::empty()
-    } else {
-        let row = left.choose();
-        product(left.remove(row), right).add(pair_with_each(row, right))
-    }
-}
-
-pub open spec fn pair_with_each(row: Row, others: Rows) -> Rows
-    decreases others.len(),
-{
-    if others.len() == 0 {
-        Multiset::empty()
-    } else {
-        let other = others.choose();
-        pair_with_each(row, others.remove(other)).insert(row + other)
-    }
-}
-
 /// The rows that `create` returns for each row, all together.
 pub open spec fn for_each_row(input: Rows, create: spec_fn(Row) -> Rows) -> Rows
     decreases input.len(),

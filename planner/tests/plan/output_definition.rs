@@ -394,18 +394,58 @@ fn defines_operators_that_put_rows_together(mut testing_planner: TestingPlanner)
 }
 
 #[rstest]
+#[case("l.a, r.b FROM l LEFT JOIN r ON l.a = r.a", "left_join(")]
+#[case("l.a, r.b FROM l RIGHT JOIN r ON l.a = r.a", "left_join(")]
+#[case("l.a FROM l SEMI JOIN r ON l.a = r.a", "semi_join(")]
+#[case("l.a FROM l ANTI JOIN r ON l.a = r.a", "anti_join(")]
+#[case("l.a, l.a IN (SELECT a FROM r) FROM l", "mark_join(")]
+#[case("l.a, r.a FROM l JOIN r ON l.a < r.a", "CompareType::Less")]
+fn defines_each_kind_of_join(
+    mut testing_planner: TestingPlanner,
+    #[case] query: &str,
+    #[case] join: &str,
+) {
+    let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let columns = [
+        ("a", Type::Int64, numbers.clone()),
+        ("b", Type::Int64, numbers),
+    ];
+    testing_planner.add_table("l", &columns);
+    testing_planner.add_table("r", &columns);
+
+    let plan = testing_planner.plan(&format!("SELECT {query}")).unwrap();
+    let definition = plan.define_output().unwrap();
+
+    assert!(definition.module.contains(join), "{}", definition.module);
+}
+
+#[rstest]
+fn numbers_the_columns_of_conditions_on_both_sides(mut testing_planner: TestingPlanner) {
+    let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let columns = ["a", "b", "c"].map(|name| (name, Type::Int64, numbers.clone()));
+    testing_planner.add_table("l", &columns);
+    testing_planner.add_table("r", &columns);
+    let sql = "SELECT l.a, r.c FROM l JOIN r ON l.a = r.a AND (l.b < r.b OR l.b > r.c)";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    // The columns of `r` come first, and then `a` and `b` of `l`.
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains(
+        "left:Box::new(Expression::Column(4)),compare_type:CompareType::Less,\
+        right:Box::new(Expression::Column(1)),"
+    ));
+    assert!(output.contains(
+        "left:Box::new(Expression::Column(4)),compare_type:CompareType::Greater,\
+        right:Box::new(Expression::Column(2)),"
+    ));
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
-    let left_join =
-        define("SELECT l.b, r.b FROM example_table l LEFT JOIN example_table r ON l.a = r.a");
-    let join_on_two_sides = define(
-        "SELECT l.b, r.b FROM example_table l JOIN example_table r ON l.a = r.a AND l.b < r.b",
-    );
+    let window = define("SELECT row_number() OVER (ORDER BY a) FROM example_table");
 
-    assert!(matches!(left_join, Err(Error::UndefinedOperator(_))));
-    assert!(matches!(
-        join_on_two_sides,
-        Err(Error::UndefinedOperator(_))
-    ));
+    assert!(matches!(window, Err(Error::UndefinedOperator(_))));
 }
