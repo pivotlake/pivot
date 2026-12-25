@@ -1,8 +1,8 @@
 //! What one worker's fetcher reads a table scan's deleted positions with
-//! ([`DeleteReadState`]): the objects of a claimed file it has still to ask
-//! for, the reads of positions on their way, and where a read that has come
-//! back goes. The fetcher decides when each is asked for and handed on (see
-//! [Deleted positions](super::fetcher#deleted-positions)).
+//! ([`DeleteReadState`]): the Parquet files of positions of a claimed file it
+//! has still to ask for, the reads of positions on their way, and where a
+//! read that has come back goes. The fetcher decides when each is asked for
+//! and handed on (see [Deleted positions](super::fetcher#deleted-positions)).
 
 use crate::reading::deleted_positions::{
     CachedDeletedRows, DeletedRowsKey, FetchedPositions, FileDeletesInProgress, PendingFileRelease,
@@ -52,7 +52,7 @@ pub(super) struct DeleteReadState {
     fetched_sender: SharedWorkQueueSender<FetchedPositions>,
     /// The Parquet files of positions, of a file this fetcher claimed, that
     /// wait for a turn with a read left, each with the deletes of that file.
-    pending_delete_objects: VecDeque<(DeletedPositionsFile, Arc<FileDeletesInProgress>)>,
+    queued_positions_files: VecDeque<(DeletedPositionsFile, Arc<FileDeletesInProgress>)>,
     /// The reads of positions on their way.
     in_flight: HashMap<ReadRequestId, InFlightPositionsRead>,
 }
@@ -74,7 +74,7 @@ impl DeleteReadStateFactory {
         DeleteReadState {
             delete_queues: self.delete_queues.build(),
             fetched_sender: self.fetched_positions.build_sender(),
-            pending_delete_objects: VecDeque::new(),
+            queued_positions_files: VecDeque::new(),
             in_flight: HashMap::new(),
         }
     }
@@ -83,8 +83,8 @@ impl DeleteReadStateFactory {
 impl DeleteReadState {
     /// Whether a Parquet file of positions, of a file this fetcher claimed,
     /// waits for a turn with a read left.
-    pub(super) fn has_pending_delete_objects(&self) -> bool {
-        !self.pending_delete_objects.is_empty()
+    pub(super) fn has_queued_positions_files(&self) -> bool {
+        !self.queued_positions_files.is_empty()
     }
 
     /// Queue the row groups of `file` with the deleted rows the cache of
@@ -162,8 +162,8 @@ impl DeleteReadState {
                 self.read_positions_file(first_file, shared_deleted_positions.clone(), io)?;
                 let waiting_files = files_to_read
                     .map(|positions_file| (positions_file, shared_deleted_positions.clone()));
-                self.pending_delete_objects.extend(waiting_files);
-                self.read_pending_delete_objects(io)?;
+                self.queued_positions_files.extend(waiting_files);
+                self.read_queued_positions_files(io)?;
                 Ok(())
             }
         }
@@ -175,17 +175,17 @@ impl DeleteReadState {
     /// No room is asked of the read-ahead budget: their data file's charge
     /// already counts their bytes, and is given back only once the
     /// positions of every one of them are gathered.
-    pub(super) fn read_pending_delete_objects(
+    pub(super) fn read_queued_positions_files(
         &mut self,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         let mut status = WorkStatus::Pending;
-        while let Some((positions_file, _)) = self.pending_delete_objects.front() {
+        while let Some((positions_file, _)) = self.queued_positions_files.front() {
             let needs_read = positions_file.get_byte_range().len > 0;
             if needs_read && !io.try_count_read_this_turn() {
                 break;
             }
-            let waiting = self.pending_delete_objects.pop_front();
+            let waiting = self.queued_positions_files.pop_front();
             let (positions_file, shared_deleted_positions) =
                 waiting.expect("the file at the front was just seen");
             self.read_positions_file(positions_file, shared_deleted_positions, io)?;
@@ -304,7 +304,7 @@ impl DeleteReadState {
     /// one is.
     pub(super) fn has_unfinished_reads(&self) -> bool {
         !self.in_flight.is_empty()
-            || !self.pending_delete_objects.is_empty()
+            || !self.queued_positions_files.is_empty()
             || self.delete_queues.has_fetched_positions_to_hand_on()
     }
 
@@ -313,7 +313,7 @@ impl DeleteReadState {
     /// does a row group that still waits for its file's deleted rows,
     /// whichever workers are reading, handing on and decoding the positions.
     pub(super) fn has_pending_work(&self) -> bool {
-        !self.pending_delete_objects.is_empty()
+        !self.queued_positions_files.is_empty()
             || self.delete_queues.has_row_groups_awaiting_deletes()
     }
 }

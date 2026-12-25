@@ -249,9 +249,9 @@ impl<R> RowGroupFetcher<R> {
         R: Receiver<I>,
     {
         if let Some(delete_reads) = &mut self.delete_reads
-            && delete_reads.has_pending_delete_objects()
+            && delete_reads.has_queued_positions_files()
         {
-            return delete_reads.read_pending_delete_objects(io);
+            return delete_reads.read_queued_positions_files(io);
         }
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
