@@ -35,22 +35,23 @@
 //!   deleted position is one item. The row groups of a data file whose
 //!   deleted positions are still to be read wait together as one item, in
 //!   the place and at the node of the first of them in the scan's order.
-//! - The released queue takes the row groups of such a data file once its
-//!   deleted rows are at hand, each holding them: found in the cache of
-//!   deleted rows by the fetcher that took the data file, or gathered from a
-//!   read (see
+//! - The queue of row groups with pinned deletes takes the row groups of
+//!   such a data file once its deleted rows are at hand, each holding them,
+//!   pinned while it waits: found in the cache of deleted rows by the
+//!   fetcher that took the data file, or gathered from a read (see
 //!   [`ScanDeleteQueues`] and [`crate::reading::deleted_positions`]).
-//!   Each goes to the released queue of 1 when the decompressed cache holds
-//!   pages of it, of 3 otherwise, at its own node whichever worker queued
-//!   it. A data file taken from 1 has the first of its row groups with
+//!   Each goes to that queue of 1 when the decompressed cache holds pages
+//!   of it, of 3 otherwise, at its own node whichever worker queued it. A
+//!   data file taken from 1 has the first of its row groups with
 //!   cached pages handed straight to the worker that took it. The positions
 //!   are held by row groups alone, so a scan holds the positions of the data
 //!   files it is reading and of no other.
 //!
 //! An injector's `try_recv` makes one attempt at its worker's node: at the
-//! released queue when it is not empty, at the planned queue otherwise. Its
-//! `steal` goes through the released queues of every node, then the planned
-//! queues of every node, its own node's first each time. A Top-N scan
+//! queue of row groups with pinned deletes when it is not empty, at the
+//! planned queue otherwise. Its `steal` goes through those queues of every
+//! node, then the planned queues of every node, its own node's first each
+//! time. A Top-N scan
 //! claims nothing of 3 while 1 has anything left at any node; 2 is not held
 //! back.
 //!
@@ -415,9 +416,9 @@ enum ClaimKind {
         queues: Arc<LazyScanQueues>,
         index: usize,
     },
-    /// A row group of a released file, which holds its file's deleted rows.
-    /// Its metadata was built with the file's.
-    Released(QueryRowGroupMetadata),
+    /// A row group of a released data file, which holds its data file's
+    /// deleted rows. Its metadata was built with the data file's.
+    RowGroupWithPinnedDeletes(QueryRowGroupMetadata),
     /// A data file whose deleted positions its row groups wait for.
     DataFileAwaitingDeletes(ClaimedDataFile),
 }
@@ -463,18 +464,22 @@ impl ScanClaim {
         Some(Self(claimed))
     }
 
-    /// Claim a row group of a released file for a worker of `node` (see
-    /// [`ScanQueues::admit_released_unless_pruned`]).
-    fn admit_released(
+    /// Claim a row group with pinned deletes for a worker of `node` (see
+    /// [`ScanQueues::admit_row_group_with_pinned_deletes_unless_pruned`]).
+    fn admit_row_group_with_pinned_deletes(
         queues: &ScanQueues,
         row_group: QueryRowGroupMetadata,
         ticket: SpeculationTicket<'_>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<Self> {
-        let row_group =
-            queues.admit_released_unless_pruned(row_group, ticket, node, custom_stat_sender)?;
-        Some(Self(ClaimKind::Released(row_group)))
+        let row_group = queues.admit_row_group_with_pinned_deletes_unless_pruned(
+            row_group,
+            ticket,
+            node,
+            custom_stat_sender,
+        )?;
+        Some(Self(ClaimKind::RowGroupWithPinnedDeletes(row_group)))
     }
 }
 
@@ -505,7 +510,7 @@ impl From<ScanClaim> for FetcherInput {
                     queues.expect("a row group is claimed from the queues once they are filled");
                 Self::RowGroup(queues.build_claimed_row_group(index))
             }
-            ClaimKind::Released(row_group) => Self::RowGroup(row_group),
+            ClaimKind::RowGroupWithPinnedDeletes(row_group) => Self::RowGroup(row_group),
             ClaimKind::DataFileAwaitingDeletes(data_file) => {
                 Self::DataFileAwaitingDeletes(data_file.build())
             }
@@ -581,33 +586,33 @@ impl<T: Copy> ClaimQueue<T> for FilledQueue<T> {
     }
 }
 
-/// How many parts a [`ReleasedQueue`] is in.
-const RELEASED_QUEUE_PARTS: usize = 16;
+/// How many parts a [`PinnedDeletesQueue`] is in.
+const PINNED_DELETES_QUEUE_PARTS: usize = 16;
 
 /// A queue that a scan's workers push to as well as claim from: the row
-/// groups that waited for a read of their file's deleted positions, which
-/// the scan has read.
+/// groups of data files whose deletes are at hand, each holding its data
+/// file's deleted rows.
 ///
-/// Many workers release files at the same moment, each pushing a file's row
-/// groups one after the other, and pushes to one [`Injector`] retry against
-/// one another until most of a push is retries. So the queue is in parts: a
-/// worker pushes to the part its index falls on, and a claim looks through
-/// the parts starting at the claiming worker's own.
+/// Many workers release data files at the same moment, each pushing a data
+/// file's row groups one after the other, and pushes to one [`Injector`]
+/// retry against one another until most of a push is retries. So the queue
+/// is in parts: a worker pushes to the part its index falls on, and a claim
+/// looks through the parts starting at the claiming worker's own.
 ///
-/// A scan with no file whose deleted positions are still to be read releases
-/// none: its queues have no part and stay empty.
-struct ReleasedQueue<T> {
+/// A scan with no data file whose deleted positions are still to be read
+/// releases none: its queues have no part and stay empty.
+struct PinnedDeletesQueue<T> {
     parts: Box<[Injector<T>]>,
     queued: QueuedCount,
 }
 
-/// How many items are in the parts of a [`ReleasedQueue`] or about to be
+/// How many items are in the parts of a [`PinnedDeletesQueue`] or about to be
 /// pushed to one, for a claim to find the queue empty by one load. Every
 /// worker at the queue writes it, so it has cache lines to itself.
 #[repr(align(128))]
 struct QueuedCount(AtomicUsize);
 
-impl<T> ReleasedQueue<T> {
+impl<T> PinnedDeletesQueue<T> {
     fn new(part_count: usize) -> Self {
         Self {
             parts: (0..part_count).map(|_| Injector::new()).collect(),
@@ -623,7 +628,7 @@ impl<T> ReleasedQueue<T> {
     fn push(&self, item: T) {
         assert!(
             !self.parts.is_empty(),
-            "a scan pushes the row groups of a file it released to a queue in parts"
+            "a scan pushes the row groups of a data file it released to a queue in parts"
         );
         // Counted before it is pushed, so the count is never below what the
         // parts hold: a claim may look for an item that is not there yet,
@@ -633,7 +638,7 @@ impl<T> ReleasedQueue<T> {
     }
 }
 
-impl<T> ClaimQueue<T> for ReleasedQueue<T> {
+impl<T> ClaimQueue<T> for PinnedDeletesQueue<T> {
     fn is_empty(&self) -> bool {
         self.queued.0.load(Ordering::Acquire) == 0
     }
@@ -670,23 +675,23 @@ impl<T> ClaimQueue<T> for ReleasedQueue<T> {
 /// expected to be in memory, or what is expected to need a read. It has two
 /// queues for each NUMA node.
 struct SourceQueues {
-    /// What the scan planned for each node, in the order the scan claims it:
-    /// a row group that waits for no deleted position, or a file standing
-    /// where the first of its row groups does.
+    /// What the scan queued for each node when it started, in the order the
+    /// scan claims it: row groups with no deletes, and data files awaiting
+    /// deletes, a data file standing where the first of its row groups does.
     planned: NodeQueues<PlannedItem>,
-    /// The row groups of the source whose file's deleted rows were taken
-    /// from the caches or read since the scan started, by node. They are
-    /// claimed before what is planned: they hold their file's deleted rows
-    /// from the moment the file is released.
-    released: Vec<ReleasedQueue<QueryRowGroupMetadata>>,
+    /// Row groups of a data file whose deletes are at hand, each holding
+    /// its data file's deleted rows, pinned while it waits. Claimed before
+    /// what is planned, so the pin is short.
+    row_groups_with_pinned_deletes: Vec<PinnedDeletesQueue<QueryRowGroupMetadata>>,
 }
 
 impl SourceQueues {
-    /// Claim from the queues of `node` for a worker of it: a released row
-    /// group when the node has one, the next planned item otherwise. One
-    /// attempt at one queue (see [`claim_one`]), so a released queue that is
-    /// not empty is the only one tried, whatever comes of it. `queues` are
-    /// the queues of `scan` this source is one of.
+    /// Claim from the queues of `node` for a worker of it: a row group with
+    /// pinned deletes when the node has one, the next planned item
+    /// otherwise. One attempt at one queue (see [`claim_one`]), so a queue
+    /// of row groups with pinned deletes that is not empty is the only one
+    /// tried, whatever comes of it. `queues` are the queues of `scan` this
+    /// source is one of.
     fn claim_from_own_node(
         &self,
         scan: &Arc<LazyScanQueues>,
@@ -694,10 +699,16 @@ impl SourceQueues {
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<ScanClaim> {
-        let released = &self.released[node];
-        if !released.is_empty() {
-            return claim_one(queues, released, |row_group, ticket| {
-                ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
+        let pinned_deletes_queue = &self.row_groups_with_pinned_deletes[node];
+        if !pinned_deletes_queue.is_empty() {
+            return claim_one(queues, pinned_deletes_queue, |row_group, ticket| {
+                ScanClaim::admit_row_group_with_pinned_deletes(
+                    queues,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                )
             });
         }
         claim_one(queues, &self.planned[node], |next, ticket| {
@@ -705,10 +716,11 @@ impl SourceQueues {
         })
     }
 
-    /// Claim for a worker of `node` from the queues of every node: a
-    /// released row group of any node before a planned item of any, and
-    /// within each the queue of `node` first (see [`claim_from_any_node`]).
-    /// `queues` are the queues of `scan` this source is one of.
+    /// Claim for a worker of `node` from the queues of every node: a row
+    /// group with pinned deletes of any node before a planned item of any,
+    /// and within each the queue of `node` first (see
+    /// [`claim_from_any_node`]). `queues` are the queues of `scan` this
+    /// source is one of.
     fn claim_from_every_node(
         &self,
         scan: &Arc<LazyScanQueues>,
@@ -716,9 +728,20 @@ impl SourceQueues {
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<ScanClaim> {
-        claim_from_any_node(queues, &self.released, node, |row_group, ticket| {
-            ScanClaim::admit_released(queues, row_group, ticket, node, custom_stat_sender)
-        })
+        claim_from_any_node(
+            queues,
+            &self.row_groups_with_pinned_deletes,
+            node,
+            |row_group, ticket| {
+                ScanClaim::admit_row_group_with_pinned_deletes(
+                    queues,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                )
+            },
+        )
         .or_else(|| {
             claim_from_any_node(queues, &self.planned, node, |next, ticket| {
                 ScanClaim::admit_planned(scan, queues, next, ticket, node, custom_stat_sender)
@@ -731,14 +754,17 @@ impl SourceQueues {
         self.planned.iter().all(|queue| queue.is_empty())
     }
 
-    /// Whether no node has a released row group to claim for now.
-    fn is_released_empty(&self) -> bool {
-        self.released.iter().all(|queue| queue.is_empty())
+    /// Whether no node has a row group with pinned deletes to claim for now.
+    fn is_pinned_deletes_queue_empty(&self) -> bool {
+        self.row_groups_with_pinned_deletes
+            .iter()
+            .all(|queue| queue.is_empty())
     }
 
-    /// Whether `node` has nothing to claim for now, planned or released.
+    /// Whether `node` has nothing to claim for now, planned or with pinned
+    /// deletes.
     fn is_empty_at(&self, node: usize) -> bool {
-        self.planned[node].is_empty() && self.released[node].is_empty()
+        self.planned[node].is_empty() && self.row_groups_with_pinned_deletes[node].is_empty()
     }
 }
 
@@ -1010,12 +1036,13 @@ impl ScanQueues {
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
     /// `deleted`, every position deleted from it, is at hand: each holds the
-    /// positions from here on, and goes to its node's released queue of what
-    /// is expected to be in memory when the decompressed cache holds pages
-    /// of it, of the expected reads otherwise. One worker is woken near each
+    /// positions from here on, and goes to its node's
+    /// `row_groups_with_pinned_deletes` of what is expected to be in memory
+    /// when the decompressed cache holds pages of it, of the expected reads
+    /// otherwise. One worker is woken near each
     /// node that is handed a row group, and a worker that claims one wakes
     /// the next while more wait (see
-    /// [`Self::admit_released_unless_pruned`]).
+    /// [`Self::admit_row_group_with_pinned_deletes_unless_pruned`]).
     fn release(
         &self,
         data_file_awaiting_deletes: DataFileAwaitingDeletes,
@@ -1027,15 +1054,16 @@ impl ScanQueues {
             ..
         } = data_file_awaiting_deletes;
         let row_group_count = row_groups.len();
-        let mut nodes_to_notify = vec![false; self.expected_reads.released.len()];
+        let mut nodes_to_notify =
+            vec![false; self.expected_reads.row_groups_with_pinned_deletes.len()];
         for mut row_group in row_groups {
             row_group.hold_deleted_rows(deleted);
             let metadata = row_group.get_metadata();
             let node = self.affinity_nodes[row_group.index()];
             if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
-                self.expected_in_memory.released[node].push(row_group);
+                self.expected_in_memory.row_groups_with_pinned_deletes[node].push(row_group);
             } else {
-                self.expected_reads.released[node].push(row_group);
+                self.expected_reads.row_groups_with_pinned_deletes[node].push(row_group);
             }
             nodes_to_notify[node] = true;
         }
@@ -1051,12 +1079,12 @@ impl ScanQueues {
         }
     }
 
-    /// Claim a row group of a released file, one that holds its file's
-    /// deleted rows: `None` (and the ticket released) when the row-group
-    /// filter [prunes](Self::prune) it. While more released row groups wait
-    /// at `node`, the claiming worker's, one more worker is woken for them: a
+    /// Claim a row group with pinned deletes, one that holds its data
+    /// file's deleted rows: `None` (and the ticket released) when the
+    /// row-group filter [prunes](Self::prune) it. While more of them wait at
+    /// `node`, the claiming worker's, one more worker is woken for them: a
     /// release wakes one worker however many row groups it queues.
-    fn admit_released_unless_pruned(
+    fn admit_row_group_with_pinned_deletes_unless_pruned(
         &self,
         row_group: QueryRowGroupMetadata,
         ticket: SpeculationTicket<'_>,
@@ -1069,7 +1097,9 @@ impl ScanQueues {
         }
         self.admit_claim(ticket, node);
         let (in_memory, reads) = (&self.expected_in_memory, &self.expected_reads);
-        if !(in_memory.released[node].is_empty() && reads.released[node].is_empty()) {
+        if !(in_memory.row_groups_with_pinned_deletes[node].is_empty()
+            && reads.row_groups_with_pinned_deletes[node].is_empty())
+        {
             dispatch::waker::waker_set().notify_one_near(node);
         }
         Some(row_group)
@@ -1202,7 +1232,8 @@ impl ScanQueues {
     /// left to claim for now: a row group that waits for a read of its
     /// file's deleted positions is in no queue yet.
     fn are_in_memory_queues_empty(&self) -> bool {
-        self.expected_in_memory.is_planned_empty() && self.expected_in_memory.is_released_empty()
+        self.expected_in_memory.is_planned_empty()
+            && self.expected_in_memory.is_pinned_deletes_queue_empty()
     }
 
     /// Whether a worker of `node` should take an in-memory row group before
@@ -1646,13 +1677,13 @@ fn fill_scan_queues(
     }
 
     // A row group that awaits deleted rows is queued once they are at hand.
-    let released_queue_parts = if row_groups_awaiting_deletes == 0 {
+    let pinned_deletes_queue_parts = if row_groups_awaiting_deletes == 0 {
         0
     } else {
-        RELEASED_QUEUE_PARTS
+        PINNED_DELETES_QUEUE_PARTS
     };
-    let build_released_queues = || {
-        let queues = (0..node_count).map(|_| ReleasedQueue::new(released_queue_parts));
+    let build_pinned_deletes_queues = || {
+        let queues = (0..node_count).map(|_| PinnedDeletesQueue::new(pinned_deletes_queue_parts));
         queues.collect()
     };
     // A read of deleted positions comes back only to a scan with a row
@@ -1669,11 +1700,11 @@ fn fill_scan_queues(
         counted_live_rows,
         expected_in_memory: SourceQueues {
             planned: in_memory.into_iter().map(FilledQueue::new).collect(),
-            released: build_released_queues(),
+            row_groups_with_pinned_deletes: build_pinned_deletes_queues(),
         },
         expected_reads: SourceQueues {
             planned: reads.into_iter().map(FilledQueue::new).collect(),
-            released: build_released_queues(),
+            row_groups_with_pinned_deletes: build_pinned_deletes_queues(),
         },
         planned_data_files,
         deleted_rows_cache_misses: Injector::new(),
@@ -1890,7 +1921,8 @@ impl Receiver<ScanClaim> for ReadInjector {
     /// reads for is on its way into them.
     fn is_empty(&self) -> bool {
         self.queues.get().is_some_and(|queues| {
-            queues.expected_reads.is_released_empty() && queues.expected_reads.is_planned_empty()
+            queues.expected_reads.is_pinned_deletes_queue_empty()
+                && queues.expected_reads.is_planned_empty()
         })
     }
 
@@ -2935,8 +2967,8 @@ mod tests {
     }
 
     #[test]
-    fn a_released_queue_hands_out_once_each_item_that_workers_push_at_the_same_time() {
-        let queue = ReleasedQueue::new(RELEASED_QUEUE_PARTS);
+    fn a_pinned_deletes_queue_hands_out_once_each_item_that_workers_push_at_the_same_time() {
+        let queue = PinnedDeletesQueue::new(PINNED_DELETES_QUEUE_PARTS);
 
         std::thread::scope(|scope| {
             for worker in 0..4 {
