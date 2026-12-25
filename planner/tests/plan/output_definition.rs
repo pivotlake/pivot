@@ -80,6 +80,36 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn defines_conditions_by_what_they_are_short_for(mut testing_planner: TestingPlanner) {
+    let mut define_output = |condition: &str| {
+        let sql = format!("SELECT a FROM example_table WHERE {condition}");
+        let definition = testing_planner.plan(&sql).unwrap().define_output().unwrap();
+        let (_, output) = definition.module.split_once("fn plan_output").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let between = define_output("a IS NULL OR a BETWEEN 1 AND 5");
+    let in_list = define_output("a IN (1, 20, 300)");
+    let is_not_null = define_output("a IS NOT NULL");
+
+    let column = "Expression::Column(0)";
+    let compare_with = |compare_type: &str, constant: usize| {
+        format!(
+            "Expression::Compare{{left:Box::new({column}),\
+             compare_type:CompareType::{compare_type},\
+             right:Box::new(Expression::Constant(constants[{constant}])),}},"
+        )
+    };
+    let is_null = format!("Expression::IsNull(Box::new({column}))");
+    let bounds = compare_with("GreaterEqual", 0) + &compare_with("LessEqual", 1);
+    let either = format!("Expression::Or(seq![{is_null},Expression::And(seq![{bounds}]),])");
+    assert!(between.contains(&either));
+    let matches: String = (0..3).map(|i| compare_with("Equal", i)).collect();
+    assert!(in_list.contains(&format!("Expression::Or(seq![{matches}])")));
+    assert!(is_not_null.contains(&format!("Expression::Not(Box::new({is_null}))")));
+}
+
+#[rstest]
 fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output().unwrap();
 

@@ -215,6 +215,11 @@ impl Expression {
                 Ok(format!("Expression::Constant({name})"))
             }
             Expression::Compare(compare) => compare.define_value(parameters),
+            Expression::Between(between) => between.define_value(parameters),
+            Expression::InList(in_list) => in_list.define_value(parameters),
+            Expression::Conjunction(conjunction) => conjunction.define_value(parameters),
+            Expression::Not(not) => not.define_value(parameters),
+            Expression::IsNull(is_null) => is_null.define_value(parameters),
             other => Err(output_definition::Error::UndefinedExpression(other.clone())),
         }
     }

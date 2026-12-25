@@ -13,6 +13,8 @@ pub enum Value {
     Integer(int),
     /// Text, as its UTF-8 bytes.
     Text(Seq<u8>),
+    /// A point in time, in nanoseconds since the start of 1970 in UTC.
+    Timestamp(int),
 }
 
 /// The values of a row, by column index.

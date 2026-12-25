@@ -1,9 +1,10 @@
 //! Reads values of every type out of an Arrow batch.
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, StringViewArray, UInt64Array,
+    ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, StringViewArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt64Array,
 };
-use sql_semantics::batch::Batch;
+use sql_semantics::batch::{Batch, Microseconds, Nanoseconds};
 use std::sync::Arc;
 
 #[test]
@@ -40,4 +41,27 @@ fn reads_each_type_and_null() {
     let text = [Some("é".as_bytes()), Some(b"b".as_slice())];
     assert_eq!(first_row, (Some(true), [Some(-5), Some(1 << 40)], text));
     assert_eq!(second_row, (None, [None, None], [None, None]));
+}
+
+#[test]
+fn reads_timestamps_with_and_without_a_time_zone() {
+    let microseconds = TimestampMicrosecondArray::from(vec![Some(7), None]);
+    let nanoseconds = TimestampNanosecondArray::from(vec![Some(-7), None]);
+    let batch = RecordBatch::try_from_iter([
+        ("microseconds", Arc::new(microseconds.clone()) as ArrayRef),
+        ("in_utc", Arc::new(microseconds.with_timezone_utc())),
+        ("nanoseconds", Arc::new(nanoseconds)),
+    ])
+    .unwrap();
+
+    let read_row = |row| {
+        (
+            [0, 1].map(|column| batch.read::<Microseconds>(column, row)),
+            batch.read::<Nanoseconds>(2, row),
+        )
+    };
+
+    let seven = Some(Microseconds(7));
+    assert_eq!(read_row(0), ([seven, seven], Some(Nanoseconds(-7))));
+    assert_eq!(read_row(1), ([None, None], None));
 }

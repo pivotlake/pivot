@@ -1,7 +1,9 @@
 //! [`InList`] — an `input IN (v0, v1, …)` membership test.
 
 use super::Expression;
+use super::compare::CompareType;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, write_sequence};
 use arrow::compute::kernels::boolean::or_kleene;
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_ord::cmp::eq;
@@ -54,6 +56,22 @@ impl InList {
                 ExprResult::Array(Arc::new(mask) as ArrayRef)
             }) as ExprEvalFn
         }))
+    }
+
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let input = self.input.define_value(parameters)?;
+        let comparisons = self
+            .values
+            .iter()
+            .map(|value| {
+                let value = value.define_value(parameters)?;
+                Ok(CompareType::Equal.define_comparison(&input, &value))
+            })
+            .collect::<Result<Vec<_>, output_definition::Error>>()?;
+        Ok(format!("Expression::Or({})", write_sequence(&comparisons)))
     }
 }
 

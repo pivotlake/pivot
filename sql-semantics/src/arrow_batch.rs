@@ -2,8 +2,9 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::batch::{Batch, ColumnValue};
+use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds};
 use arrow_array::cast::AsArray;
+use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, UInt32Array, downcast_integer_array};
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, Schema};
@@ -70,4 +71,12 @@ pub(crate) fn read_text(values: &dyn Array, row: usize) -> &[u8] {
         other => panic!("a column of {other} has no text"),
     };
     text.as_bytes()
+}
+
+pub(crate) fn read_microseconds(values: &dyn Array, row: usize) -> Microseconds {
+    Microseconds(values.as_primitive::<TimestampMicrosecondType>().value(row))
+}
+
+pub(crate) fn read_nanoseconds(values: &dyn Array, row: usize) -> Nanoseconds {
+    Nanoseconds(values.as_primitive::<TimestampNanosecondType>().value(row))
 }

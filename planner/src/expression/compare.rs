@@ -103,7 +103,16 @@ impl Compare {
         &self,
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
-        let compare_type = match self.compare_type {
+        let left = self.left.define_value(parameters)?;
+        let right = self.right.define_value(parameters)?;
+        Ok(self.compare_type.define_comparison(&left, &right))
+    }
+}
+
+impl CompareType {
+    /// Writes down the comparison of two values, given what was written down for each.
+    pub(super) fn define_comparison(&self, left: &str, right: &str) -> String {
+        let compare_type = match self {
             CompareType::Equal => "Equal",
             CompareType::NotEqual => "NotEqual",
             CompareType::Less => "Less",
@@ -112,11 +121,9 @@ impl Compare {
             CompareType::GreaterEqual => "GreaterEqual",
         };
         let fields = format!(
-            "left: Box::new({}),\ncompare_type: CompareType::{compare_type},\nright: Box::new({}),",
-            self.left.define_value(parameters)?,
-            self.right.define_value(parameters)?,
+            "left: Box::new({left}),\ncompare_type: CompareType::{compare_type},\nright: Box::new({right}),"
         );
-        Ok(format!("Expression::Compare {{\n{}\n}}", indent(&fields)))
+        format!("Expression::Compare {{\n{}\n}}", indent(&fields))
     }
 }
 

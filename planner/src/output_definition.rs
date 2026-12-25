@@ -92,10 +92,10 @@ impl Plan {
             "\
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
-use sql_semantics::batch::is_null_or;
-use sql_semantics::expression::{{CompareType, Expression}};
-use sql_semantics::operator::{{filter, project}};
-use sql_semantics::value::{{Row, Rows, Value}};
+use sql_semantics::batch::*;
+use sql_semantics::expression::*;
+use sql_semantics::operator::*;
+use sql_semantics::value::*;
 use vstd::prelude::*;
 
 verus! {{
@@ -163,6 +163,8 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Result
         | Type::UInt16
         | Type::UInt32 => "i64",
         Type::Utf8 => "&[u8]",
+        Type::Timestamp | Type::TimestampTz => "Microseconds",
+        Type::TimestampNs | Type::TimestampTzNs => "Nanoseconds",
         other => return Err(Error::UndefinedType(other.clone())),
     };
     Ok(format!("is_null_or::<{read_as}>({row}, {column})"))
@@ -174,9 +176,17 @@ pub(crate) fn define_expressions(
 ) -> Result<String, Error> {
     let expressions = expressions
         .iter()
-        .map(|expression| Ok(expression.define_value(parameters)? + ","))
+        .map(|expression| expression.define_value(parameters))
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(format!("seq![\n{}\n]", indent(&expressions.join("\n"))))
+    Ok(write_sequence(&expressions))
+}
+
+pub(crate) fn write_sequence(items: &[String]) -> String {
+    if items.is_empty() {
+        return "seq![]".to_string();
+    }
+    let items: Vec<String> = items.iter().map(|item| format!("{item},")).collect();
+    format!("seq![\n{}\n]", indent(&items.join("\n")))
 }
 
 fn join_facts(facts: &[String]) -> String {

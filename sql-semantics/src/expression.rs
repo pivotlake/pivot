@@ -19,6 +19,12 @@ pub enum Expression {
     Column(int),
     Constant(Value),
     Compare { left: Box<Expression>, compare_type: CompareType, right: Box<Expression> },
+    /// Whether all of these are true.
+    And(Seq<Expression>),
+    /// Whether one of these is true.
+    Or(Seq<Expression>),
+    Not(Box<Expression>),
+    IsNull(Box<Expression>),
 }
 
 /// The value of `expression` on `row`.
@@ -33,7 +39,68 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
             compare_type,
             evaluate(*right, row),
         ),
+        Expression::And(conditions) => and(evaluate_conditions(conditions, row)),
+        Expression::Or(conditions) => or(evaluate_conditions(conditions, row)),
+        Expression::Not(condition) => not(evaluate(*condition, row)),
+        Expression::IsNull(input) => Value::Boolean(evaluate(*input, row) == Value::Null),
     }
+}
+
+pub open spec fn evaluate_conditions(conditions: Seq<Expression>, row: Row) -> Seq<Value>
+    decreases conditions,
+{
+    Seq::new(
+        conditions.len(),
+        |i: int|
+            if 0 <= i < conditions.len() {
+                evaluate(conditions[i], row)
+            } else {
+                arbitrary()
+            },
+    )
+}
+
+/// NULL stands for a condition that may be true or false. So one false condition makes the
+/// result false, whether or not another is NULL.
+///
+/// Every value has to be a boolean or NULL. Otherwise nothing can be proved about the
+/// result, which goes for `or` and `not` as well.
+pub open spec fn and(values: Seq<Value>) -> Value {
+    if !are_conditions(values) {
+        arbitrary()
+    } else if values.contains(Value::Boolean(false)) {
+        Value::Boolean(false)
+    } else if values.contains(Value::Null) {
+        Value::Null
+    } else {
+        Value::Boolean(true)
+    }
+}
+
+/// One true condition makes the result true, whether or not another is NULL.
+pub open spec fn or(values: Seq<Value>) -> Value {
+    if !are_conditions(values) {
+        arbitrary()
+    } else if values.contains(Value::Boolean(true)) {
+        Value::Boolean(true)
+    } else if values.contains(Value::Null) {
+        Value::Null
+    } else {
+        Value::Boolean(false)
+    }
+}
+
+pub open spec fn not(value: Value) -> Value {
+    match value {
+        Value::Boolean(value) => Value::Boolean(!value),
+        Value::Null => Value::Null,
+        _ => arbitrary(),
+    }
+}
+
+pub open spec fn are_conditions(values: Seq<Value>) -> bool {
+    forall|i: int|
+        0 <= i < values.len() ==> #[trigger] values[i] is Boolean || values[i] == Value::Null
 }
 
 /// Comparing with NULL gives NULL, not false. That includes `NULL = NULL`.
@@ -48,6 +115,9 @@ pub open spec fn compare(left: Value, compare_type: CompareType, right: Value) -
         ),
         (Value::Text(left), Value::Text(right)) => Value::Boolean(
             is_comparison_true(compare_type, is_text_before(left, right), left == right),
+        ),
+        (Value::Timestamp(left), Value::Timestamp(right)) => Value::Boolean(
+            is_comparison_true(compare_type, left < right, left == right),
         ),
         _ => arbitrary(),
     }

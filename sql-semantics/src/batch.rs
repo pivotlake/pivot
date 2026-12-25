@@ -1,7 +1,9 @@
 //! A batch of rows, as an operator sees it.
 
 #[cfg(not(verus_only))]
-use crate::arrow_batch::{read_boolean, read_integer, read_text};
+use crate::arrow_batch::{
+    read_boolean, read_integer, read_microseconds, read_nanoseconds, read_text,
+};
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
 #[cfg(not(verus_only))]
@@ -119,6 +121,38 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     #[cfg(not(verus_only))]
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_text(values, row)
+    }
+}
+
+/// A point in time, as a column of type `TIMESTAMP` holds it: in microseconds since the
+/// start of 1970 in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Microseconds(pub i64);
+
+impl<'a> ColumnValue<'a> for Microseconds {
+    open spec fn sql_value(self) -> Value {
+        Value::Timestamp(self.0 * 1000)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_microseconds(values, row)
+    }
+}
+
+/// A point in time, as a column of type `TIMESTAMP_NS` holds it: in nanoseconds since the
+/// start of 1970 in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nanoseconds(pub i64);
+
+impl<'a> ColumnValue<'a> for Nanoseconds {
+    open spec fn sql_value(self) -> Value {
+        Value::Timestamp(self.0 as int)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_nanoseconds(values, row)
     }
 }
 

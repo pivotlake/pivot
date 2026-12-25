@@ -2,6 +2,7 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, define_expressions};
 use arrow::compute::kernels::boolean::{and_kleene, or_kleene};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::ArrowError;
@@ -66,6 +67,18 @@ impl Conjunction {
                 ExprResult::Array(Arc::new(mask) as ArrayRef)
             }) as ExprEvalFn
         }))
+    }
+
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let conditions = define_expressions(&self.children, parameters)?;
+        let name = match self.op {
+            ConjunctionOp::And => "And",
+            ConjunctionOp::Or => "Or",
+        };
+        Ok(format!("Expression::{name}({conditions})"))
     }
 }
 

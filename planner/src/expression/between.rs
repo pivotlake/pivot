@@ -1,8 +1,9 @@
 //! [`Between`] — a `BETWEEN` range test.
 
 use super::Expression;
-use super::compare::CmpKernel;
+use super::compare::{CmpKernel, CompareType};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, write_sequence};
 use arrow::compute::kernels::boolean::and;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ord::cmp::{gt, gt_eq, lt, lt_eq};
@@ -55,6 +56,28 @@ impl Between {
                 ExprResult::Array(Arc::new(and(&ge, &le).unwrap()) as ArrayRef)
             }) as ExprEvalFn
         }))
+    }
+
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let input = self.input.define_value(parameters)?;
+        let lower = self.lower.define_value(parameters)?;
+        let upper = self.upper.define_value(parameters)?;
+        let is_above = match self.lower_inclusive {
+            true => CompareType::GreaterEqual,
+            false => CompareType::Greater,
+        };
+        let is_below = match self.upper_inclusive {
+            true => CompareType::LessEqual,
+            false => CompareType::Less,
+        };
+        let conditions = [
+            is_above.define_comparison(&input, &lower),
+            is_below.define_comparison(&input, &upper),
+        ];
+        Ok(format!("Expression::And({})", write_sequence(&conditions)))
     }
 }
 

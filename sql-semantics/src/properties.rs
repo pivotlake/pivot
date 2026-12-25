@@ -1,6 +1,6 @@
 //! Facts that must hold if the definitions are right, proved for every input.
 
-use crate::expression::{CompareType, Expression, compare, evaluate};
+use crate::expression::{CompareType, Expression, and, are_conditions, compare, evaluate, not, or};
 use crate::operator::{
     AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_each,
     evaluate_group_key, filter, passes_all, project, select_group,
@@ -47,6 +47,74 @@ proof fn a_comparison_with_null_drops_the_row(
     let conditions = seq![Expression::Compare { left, compare_type, right }];
     assert(evaluate(*left, row) == Value::Null);
     assert(evaluate(conditions[0], row) == Value::Null);
+}
+
+/// `value IN (first, second)`, which is `value = first OR value = second`, is true for a
+/// match beside a NULL, and NULL if there is only the NULL.
+proof fn a_null_in_a_list_hides_only_a_miss(value: int, other: int)
+    requires
+        value != other,
+    ensures
+        ({
+            let equals = |listed: Value| compare(Value::Integer(value), CompareType::Equal, listed);
+            let match_and_null = seq![equals(Value::Integer(value)), equals(Value::Null)];
+            let miss_and_null = seq![equals(Value::Integer(other)), equals(Value::Null)];
+            or(match_and_null) == Value::Boolean(true) && or(miss_and_null) == Value::Null
+        }),
+{
+    assert(seq![Value::Boolean(true), Value::Null][0] == Value::Boolean(true));
+    assert(seq![Value::Boolean(false), Value::Null][1] == Value::Null);
+}
+
+/// `value BETWEEN NULL AND bound` is false for a value above the bound, whatever the NULL
+/// stands for.
+proof fn a_value_outside_one_bound_is_not_between(value: int, bound: int)
+    requires
+        bound < value,
+    ensures
+        and(
+            seq![
+                compare(Value::Integer(value), CompareType::GreaterEqual, Value::Null),
+                compare(Value::Integer(value), CompareType::LessEqual, Value::Integer(bound)),
+            ],
+        ) == Value::Boolean(false),
+{
+    assert(seq![Value::Null, Value::Boolean(false)][1] == Value::Boolean(false));
+}
+
+/// Of no conditions, all are true and none is.
+proof fn conditions_can_be_empty()
+    ensures
+        and(seq![]) == Value::Boolean(true),
+        or(seq![]) == Value::Boolean(false),
+{
+}
+
+/// `NOT (first AND second)` is `NOT first OR NOT second`, for any number of conditions.
+proof fn negation_swaps_and_with_or(values: Seq<Value>)
+    requires
+        are_conditions(values),
+    ensures
+        not(and(values)) == or(values.map_values(|value: Value| not(value))),
+{
+    let negated = values.map_values(|value: Value| not(value));
+    assert forall|i: int| 0 <= i < negated.len() implies #[trigger] negated[i] is Boolean
+        || negated[i] == Value::Null by {
+        assert(values[i] is Boolean || values[i] == Value::Null);
+    }
+    assert forall|value: Value| #[trigger]
+        values.contains(value) && (value is Boolean || value == Value::Null) implies negated.contains(
+        not(value),
+    ) by {
+        assert(negated[values.index_of(value)] == not(value));
+    }
+    assert forall|value: Value| #[trigger] negated.contains(value) implies values.contains(
+        not(value),
+    ) by {
+        let i = negated.index_of(value);
+        assert(values[i] is Boolean || values[i] == Value::Null);
+        assert(not(value) == values[i]);
+    }
 }
 
 /// A row that passes is kept as many times as the input holds it.

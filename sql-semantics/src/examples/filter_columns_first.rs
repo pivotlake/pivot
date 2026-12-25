@@ -23,7 +23,7 @@ use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::batch::{has_columns, pick_columns};
 #[cfg(verus_only)]
-use crate::operator::passes_all;
+use crate::operator::{filter, passes_all};
 #[cfg(verus_only)]
 use crate::query::{QueryDefinition, accepts_table};
 use crate::request_injector::RequestSender;
@@ -1659,6 +1659,9 @@ impl<B: Batch> FilterColumnsFirst<B> {
             exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
                 final(self).went_on_from(*old(self), old(self).now@, request),
     {
+        hide(passes_all);
+        hide(filter);
+
         let ghost query = self.query;
         let ghost now = self.now@;
         let ghost table_rows = now.table[row_group as int];
