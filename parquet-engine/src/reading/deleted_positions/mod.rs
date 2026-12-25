@@ -49,7 +49,7 @@
 //! them. The worker that adds the last writes them as a roaring bitmap into
 //! the cache of deleted rows and releases the file. A released file has its
 //! row groups queued for any worker's fetcher to claim (see
-//! [`FilesAwaitingDeletes::release`]). The row groups read the bitmap where
+//! [`ScanDeleteQueues::release`]). The row groups read the bitmap where
 //! the cache keeps it, or in working memory with the cache off: never from
 //! the bytes of a read. [`cache`] says what the cache holds of a file, how
 //! it is laid out there and how a later scan uses it.
@@ -69,9 +69,7 @@ pub(crate) use parquet_files::{
     DecodingRowGroups, DeletedPositionsCollectorFactory, count_positions_file_columns,
 };
 
-use crate::reading::fetching::{
-    FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
-};
+use crate::reading::fetching::{FileAwaitingDeletes, ScanDeleteQueues, ScanDeleteQueuesFactory};
 use crate::types::deletes::{
     DeleteError, DeletedPositionsBlob, DeletedPositionsFile, UnreadableDeletesError,
 };
@@ -163,7 +161,7 @@ impl PendingFileRelease {
     /// table's metadata counts.
     fn release_with_blob(
         self,
-        files: &FilesAwaitingDeletes,
+        delete_queues: &ScanDeleteQueues,
         blob: &DeletedPositionsBlob,
         bytes: Vec<Bytes>,
     ) -> Result<(), DeleteError> {
@@ -171,24 +169,24 @@ impl PendingFileRelease {
         let deleted = self
             .key
             .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
-        self.release(files, deleted);
+        self.release(delete_queues, deleted);
         Ok(())
     }
 
     /// Release the data file with `encoding`, every position gathered of
     /// it: they are written into the cache of deleted rows in place of what
     /// it kept of the file, where the file's row groups read them.
-    fn release_with_gathered(self, files: &FilesAwaitingDeletes, encoding: &RoaringEncoding) {
+    fn release_with_gathered(self, delete_queues: &ScanDeleteQueues, encoding: &RoaringEncoding) {
         let deleted = self
             .key
             .cache_deleted_rows(memory_ctx().deleted_rows_cache(), encoding);
-        self.release(files, deleted);
+        self.release(delete_queues, deleted);
     }
 
     /// Queue the file's row groups, each holding `deleted`, the file's
     /// deleted rows.
-    fn release(self, files: &FilesAwaitingDeletes, deleted: DeletionBitmap) {
-        files.release(self.file, &Arc::new(deleted));
+    fn release(self, delete_queues: &ScanDeleteQueues, deleted: DeletionBitmap) {
+        delete_queues.release(self.file, &Arc::new(deleted));
         // The file counts against the budget until its row groups are queued.
         drop(self.read_ahead_charge);
     }
@@ -270,7 +268,7 @@ impl FileDeletesInProgress {
     /// part's positions before the release.
     fn finish_part(
         &self,
-        files: &FilesAwaitingDeletes,
+        delete_queues: &ScanDeleteQueues,
         allocator: &mut Option<SlabAllocator>,
     ) -> Result<(), DeleteError> {
         if self.parts_left.fetch_sub(1, Ordering::AcqRel) > 1 {
@@ -281,7 +279,7 @@ impl FileDeletesInProgress {
         let encoding = self.get_or_create_bitmap_builder(allocator)?.encode();
         let pending_release = self.pending_release.lock().unwrap().take();
         let pending_release = pending_release.expect("a file is released once");
-        pending_release.release_with_gathered(files, &encoding);
+        pending_release.release_with_gathered(delete_queues, &encoding);
         Ok(())
     }
 }
@@ -306,7 +304,7 @@ pub(crate) struct PositionsFileDecoding {
 
 /// Builds each worker's [`DeletedPositionsOpener`].
 pub(crate) struct DeletedPositionsOpenerFactory {
-    pub(crate) files: FilesAwaitingDeletesFactory,
+    pub(crate) delete_queues: ScanDeleteQueuesFactory,
     /// `None` for a scan none of whose files has its positions in Parquet
     /// files.
     pub(crate) file_decoding: Option<PositionsFileDecoding>,
@@ -317,7 +315,7 @@ impl UnaryFactory<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpenerFa
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         dispatch::Built::new(DeletedPositionsOpener {
-            files: self.files.build(),
+            delete_queues: self.delete_queues.build(),
             file_decoding: self.file_decoding,
             allocator: None,
         })
@@ -328,7 +326,7 @@ impl UnaryFactory<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpenerFa
 /// positions of its data file, which is released with them. A Parquet file
 /// is cut into its row groups, which are sent on to be decoded.
 pub(crate) struct DeletedPositionsOpener {
-    files: FilesAwaitingDeletes,
+    delete_queues: ScanDeleteQueues,
     file_decoding: Option<PositionsFileDecoding>,
     /// Carves the ring memory each file's deleted positions are gathered
     /// in.
@@ -348,7 +346,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 bytes,
                 pending_release,
             } => pending_release
-                .release_with_blob(&self.files, &blob, bytes)
+                .release_with_blob(&self.delete_queues, &blob, bytes)
                 .map_err(dispatch::UnaryError::Operator),
             FetchedPositions::ParquetFile {
                 positions_file,
@@ -372,7 +370,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 // counts as cut into them.
                 shared_deleted_positions.add_pending_row_groups(row_groups.len());
                 shared_deleted_positions
-                    .finish_part(&self.files, &mut self.allocator)
+                    .finish_part(&self.delete_queues, &mut self.allocator)
                     .map_err(dispatch::UnaryError::Operator)?;
                 for row_group in row_groups {
                     sender.send(row_group)?;
@@ -386,6 +384,6 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
     /// worker's opener from finishing: a read of the file's positions may
     /// still be handed on, to any of them.
     fn has_pending_work(&self) -> bool {
-        self.files.has_row_groups_awaiting_deletes()
+        self.delete_queues.has_row_groups_awaiting_deletes()
     }
 }

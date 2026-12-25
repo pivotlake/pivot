@@ -22,7 +22,7 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    FilesAwaitingDeletesFactory, create_scan_source, has_files_awaiting_deletes,
+    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -389,15 +389,19 @@ fn fetch_row_groups(
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
     // for early is judged against a boundary that has not tightened yet.
     let reads_ahead_of_cpu_work = scan_order.is_none();
-    let (in_memory_injector, read_injector, files_awaiting_deletes, outstanding_row_groups) =
-        create_scan_source(
-            table,
-            projection,
-            filter,
-            scan_order,
-            node_count,
-            counted_live_rows,
-        );
+    let ScanSource {
+        in_memory_injector,
+        read_injector,
+        delete_queues,
+        outstanding_row_groups,
+    } = create_scan_source(
+        table,
+        projection,
+        filter,
+        scan_order,
+        node_count,
+        counted_live_rows,
+    );
     // A scan with files whose deleted positions are still to be read has,
     // for each worker, its end of the one queue the fetchers hand their
     // reads on through, for any worker to decode, and the last of the
@@ -408,7 +412,7 @@ fn fetch_row_groups(
             let gatherers = gather_deleted_positions(
                 dispatcher,
                 table,
-                &files_awaiting_deletes,
+                &delete_queues,
                 fetched_positions.clone(),
             );
             fetched_positions.into_iter().zip(gatherers)
@@ -431,7 +435,7 @@ fn fetch_row_groups(
             );
             if let Some(fetched_positions) = fetched_positions {
                 fetcher = fetcher
-                    .read_deleted_positions(files_awaiting_deletes.clone(), fetched_positions);
+                    .enable_deleted_positions_reads(delete_queues.clone(), fetched_positions);
             }
             let fetcher = RootUnaryOperatorFactory::new(
                 fetcher,
@@ -446,14 +450,15 @@ fn fetch_row_groups(
 }
 
 /// The stages that gather the deleted positions the fetchers of a scan of
-/// `table` read of `files`, as each worker's last of them: every worker
-/// decodes what any worker's fetcher hands on through `fetched_positions`
+/// `table` read, as each worker's last of them: every worker decodes what
+/// any worker's fetcher hands on through `fetched_positions`, and queues a
+/// file's row groups through `delete_queues` once its positions are gathered
 /// (see [`crate::reading::deleted_positions`]). A scan none of whose files
 /// has its positions in Parquet files has the one stage that takes blobs.
 fn gather_deleted_positions(
     dispatcher: &DataFlowDispatcher,
     table: &ParquetTable,
-    files: &FilesAwaitingDeletesFactory,
+    delete_queues: &ScanDeleteQueuesFactory,
     fetched_positions: Vec<SharedWorkQueueChannelFactory<FetchedPositions>>,
 ) -> Vec<Box<dyn OperatorFactory<RowGroupBuffer>>> {
     let n = dispatcher.worker_count();
@@ -463,7 +468,7 @@ fn gather_deleted_positions(
     let openers = fetched_positions.into_iter().map(|fetched_positions| {
         RootUnaryOperatorFactory::new(
             DeletedPositionsOpenerFactory {
-                files: files.clone(),
+                delete_queues: delete_queues.clone(),
                 file_decoding: file_column_count.map(|column_count| PositionsFileDecoding {
                     file_projection: Arc::new(Projection::all(column_count)),
                     row_groups: decoding_row_groups.clone(),
@@ -514,7 +519,7 @@ fn gather_deleted_positions(
         stealable::<RecordBatch>(topology).into_iter().collect(),
         (0..n)
             .map(|_| DeletedPositionsCollectorFactory {
-                files: files.clone(),
+                delete_queues: delete_queues.clone(),
                 decoding_row_groups: decoding_row_groups.clone(),
             })
             .collect(),

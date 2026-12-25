@@ -37,7 +37,7 @@
 //! - The released queue takes the row groups of such a file once its deleted
 //!   rows are at hand, each holding them: found in the cache of deleted rows
 //!   by the fetcher that took the file, or gathered from a read (see
-//!   [`FilesAwaitingDeletes`] and [`crate::reading::deleted_positions`]).
+//!   [`ScanDeleteQueues`] and [`crate::reading::deleted_positions`]).
 //!   Each goes to the released queue of 1 when the decompressed cache holds
 //!   pages of it, of 3 otherwise, at its own node whichever worker queued
 //!   it. A file taken from 1 has the first of its row groups with cached
@@ -78,7 +78,7 @@
 //! A read of a file's deleted positions that has come back waits here as
 //! well, by the node of the worker that asked for it, until a fetcher hands
 //! it on to the stages that gather the positions (see
-//! [`FilesAwaitingDeletes::take_fetched_positions_to_hand_on`]).
+//! [`ScanDeleteQueues::take_fetched_positions_to_hand_on`]).
 
 use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
 use crate::types::deletes::FileDeletes;
@@ -773,7 +773,7 @@ struct ScanQueues {
     /// those, which wakes nobody. So no read is left to the workers of its
     /// node alone: whichever worker takes that row group comes to the read
     /// itself, on the turn it finds nothing else to do (see
-    /// [`FilesAwaitingDeletes::take_fetched_positions_to_hand_on`]).
+    /// [`ScanDeleteQueues::take_fetched_positions_to_hand_on`]).
     fetched_positions_by_node: Vec<Injector<FetchedPositions>>,
     /// The row groups that still wait for their file's deleted rows: the
     /// count when the queues were filled, less each one that has taken them
@@ -1156,10 +1156,12 @@ impl ScanQueues {
     }
 }
 
-/// The files of a table scan whose deleted positions are still to be read,
-/// as each worker's fetcher takes and gives them back, with the reads of
-/// their positions that have come back and wait to be handed on.
-pub struct FilesAwaitingDeletes {
+/// One worker's handle onto a table scan's queues, for what reading deleted
+/// positions needs of them: taking a file whose deleted rows the cache did
+/// not keep whole, queueing a file's row groups once its deleted rows are at
+/// hand, and keeping the reads of positions that have come back until they
+/// are handed on.
+pub struct ScanDeleteQueues {
     queues: Arc<LazyScanQueues>,
     /// Index of this worker's node's queues.
     numa_node_idx: usize,
@@ -1195,7 +1197,7 @@ impl ScanQueues {
     }
 }
 
-impl FilesAwaitingDeletes {
+impl ScanDeleteQueues {
     /// Take a file claimed from what is expected to be in memory whose
     /// deleted rows the cache of deleted rows did not keep whole when a
     /// fetcher came to take them, to read its deleted positions for the row
@@ -1310,21 +1312,20 @@ pub struct ReadInjectorFactory {
     queues: Arc<LazyScanQueues>,
 }
 
-/// Factory of each worker's [`FilesAwaitingDeletes`] over the files of a
-/// scan whose deleted positions are still to be read (see
-/// [`create_scan_source`]).
+/// Factory of each worker's [`ScanDeleteQueues`], its handle onto a scan's
+/// queues for reading deleted positions (see [`create_scan_source`]).
 #[derive(Clone)]
-pub struct FilesAwaitingDeletesFactory {
+pub struct ScanDeleteQueuesFactory {
     queues: Arc<LazyScanQueues>,
 }
 
-impl FilesAwaitingDeletesFactory {
+impl ScanDeleteQueuesFactory {
     /// Runs on the worker thread, so the handle can snapshot which node's
     /// queues are local to it, and the scan's queues are filled by the
     /// first worker to build a handle on them.
-    pub(crate) fn build(&self) -> FilesAwaitingDeletes {
+    pub(crate) fn build(&self) -> ScanDeleteQueues {
         self.queues.try_fill_once();
-        FilesAwaitingDeletes {
+        ScanDeleteQueues {
             queues: self.queues.clone(),
             numa_node_idx: dispatch::worker::current_node(),
         }
@@ -1374,6 +1375,22 @@ impl LazyScanQueues {
     }
 }
 
+/// The source of a table scan's work (see [`create_scan_source`]): the
+/// factories of each worker's handles onto the scan's one set of queues.
+pub struct ScanSource {
+    /// What is expected to be in memory: the input of each worker's fetcher.
+    pub in_memory_injector: InMemoryInjectorFactory,
+    /// What is expected to need a read: what each worker's fetcher takes
+    /// when it asks for a read.
+    pub read_injector: ReadInjectorFactory,
+    /// What reading deleted positions needs of the queues.
+    pub delete_queues: ScanDeleteQueuesFactory,
+    /// The row groups a Top-N scan has claimed and not yet cut into decode
+    /// ranges, which its claims are throttled against (see
+    /// [`SpeculationGate`]). `None` for any other scan.
+    pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
+}
+
 /// Whether a scan of `table` has a file whose deleted positions it is still
 /// to read: one with deleted positions and a row group whose
 /// live rows `counted_live_rows` does not count (see
@@ -1404,10 +1421,10 @@ fn find_awaited_deletes<'a>(
 }
 
 /// What a scan of `table` claims, as the factories of three handles on the
-/// same queues: what is expected to be in memory, what is expected to need a
-/// read, and the files whose deleted positions are still to be read.
-/// The queues are filled once, by the first worker to build a handle, and no
-/// other worker waits for that (see [`LazyScanQueues`]).
+/// same queues (see [`ScanSource`]): what is expected to be in memory, what
+/// is expected to need a read, and what reading deleted positions needs of
+/// the queues. The queues are filled once, by the first worker to build a
+/// handle, and no other worker waits for that (see [`LazyScanQueues`]).
 ///
 /// Each row group that waits for no deleted position has its index pushed
 /// into its affinity node's planned queue of one of the two sources
@@ -1454,12 +1471,7 @@ pub fn create_scan_source(
     scan_order: Option<ScanOrder>,
     node_count: usize,
     counted_live_rows: &[Option<usize>],
-) -> (
-    InMemoryInjectorFactory,
-    ReadInjectorFactory,
-    FilesAwaitingDeletesFactory,
-    Option<Arc<AtomicUsize>>,
-) {
+) -> ScanSource {
     let table = table.clone();
     let counted_live_rows = counted_live_rows.to_vec();
     let outstanding_row_groups = scan_order.is_some().then(|| Arc::new(AtomicUsize::new(0)));
@@ -1479,16 +1491,16 @@ pub fn create_scan_source(
         fill: Mutex::new(Some(fill)),
         filled: OnceLock::new(),
     });
-    (
-        InMemoryInjectorFactory {
+    ScanSource {
+        in_memory_injector: InMemoryInjectorFactory {
             queues: queues.clone(),
         },
-        ReadInjectorFactory {
+        read_injector: ReadInjectorFactory {
             queues: queues.clone(),
         },
-        FilesAwaitingDeletesFactory { queues },
+        delete_queues: ScanDeleteQueuesFactory { queues },
         outstanding_row_groups,
-    )
+    }
 }
 
 /// The queues of a scan of `table` (see [`create_scan_source`]), filled as
@@ -2495,12 +2507,15 @@ mod tests {
         assert_eq!(nodes, hashed_nodes);
     }
 
-    /// The handle on the files of a scan as a worker of the first node
-    /// builds it, the scan's queues filled if no handle was built before.
-    fn build_files_of_first_node(files: &FilesAwaitingDeletesFactory) -> FilesAwaitingDeletes {
-        files.queues.try_fill_once();
-        FilesAwaitingDeletes {
-            queues: files.queues.clone(),
+    /// A scan's handle for reading deleted positions as a worker of the
+    /// first node builds it, the scan's queues filled if no handle was built
+    /// before.
+    fn build_delete_queues_of_first_node(
+        delete_queues: &ScanDeleteQueuesFactory,
+    ) -> ScanDeleteQueues {
+        delete_queues.queues.try_fill_once();
+        ScanDeleteQueues {
+            queues: delete_queues.queues.clone(),
             numa_node_idx: 0,
         }
     }
@@ -2514,9 +2529,13 @@ mod tests {
         filter: Option<RowGroupFilter>,
     ) -> [Vec<QueryRowGroupMetadata>; 2] {
         dispatch::memory::init_test_free_pool(0);
-        let (in_memory, reads, files, _) =
-            create_scan_source(table, Projection::columns([0]), filter, None, 1, &[]);
-        let _files = build_files_of_first_node(&files);
+        let ScanSource {
+            in_memory_injector: in_memory,
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(table, Projection::columns([0]), filter, None, 1, &[]);
+        let _delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
             queues: in_memory.queues,
             numa_node_idx: 0,
@@ -2628,10 +2647,13 @@ mod tests {
     fn build_scan_source_with_current_caches(
         table: &Arc<ParquetTable>,
         scan_order: Option<ScanOrder>,
-    ) -> (InMemoryInjector, ReadInjector, FilesAwaitingDeletes) {
-        let (_, reads, files, _) =
-            create_scan_source(table, Projection::columns([]), None, scan_order, 1, &[]);
-        let files = build_files_of_first_node(&files);
+    ) -> (InMemoryInjector, ReadInjector, ScanDeleteQueues) {
+        let ScanSource {
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(table, Projection::columns([]), None, scan_order, 1, &[]);
+        let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
             queues: reads.queues.clone(),
             numa_node_idx: 0,
@@ -2642,7 +2664,7 @@ mod tests {
             numa_node_idx: 0,
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
-        (in_memory, reads, files)
+        (in_memory, reads, delete_queues)
     }
 
     /// The source of a scan of `table` as one worker of a one-node pool
@@ -2651,17 +2673,20 @@ mod tests {
         table: &Arc<ParquetTable>,
         filter: Option<RowGroupFilter>,
         scan_order: Option<ScanOrder>,
-    ) -> (ReadInjector, FilesAwaitingDeletes) {
+    ) -> (ReadInjector, ScanDeleteQueues) {
         dispatch::memory::init_test_free_pool(0);
-        let (_, reads, files, _) =
-            create_scan_source(table, Projection::columns([]), filter, scan_order, 1, &[]);
-        let files = build_files_of_first_node(&files);
+        let ScanSource {
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(table, Projection::columns([]), filter, scan_order, 1, &[]);
+        let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
             custom_stat_sender: dispatch::CustomStatSender::default(),
         };
-        (reads, files)
+        (reads, delete_queues)
     }
 
     /// What a worker's fetcher is left to send on of what `in_memory` hands
@@ -2670,13 +2695,15 @@ mod tests {
     /// deleted rows are taken from the cache.
     fn drain_in_memory_row_groups(
         in_memory: &InMemoryInjector,
-        files: &FilesAwaitingDeletes,
+        delete_queues: &ScanDeleteQueues,
     ) -> Vec<QueryRowGroupMetadata> {
         let claimed = std::iter::from_fn(|| take_fetcher_input(in_memory));
         claimed
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
-                FetcherInput::File(file) => files.try_take_row_group_with_cached_deletes(file),
+                FetcherInput::File(file) => {
+                    delete_queues.try_take_row_group_with_cached_deletes(file)
+                }
             })
             .collect()
     }
@@ -2700,7 +2727,7 @@ mod tests {
     fn a_plain_scan_claims_a_file_awaiting_deletes_where_its_first_row_group_stands() {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[None, Some(&deletes), None, Some(&deletes)]);
-        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, None);
+        let (reads, _delete_queues) = build_scan_source_with_fresh_caches(&table, None, None);
 
         let claimed = drain_reads(&reads);
 
@@ -2715,7 +2742,8 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
+        let (reads, _delete_queues) =
+            build_scan_source_with_fresh_caches(&table, None, Some(order));
 
         let claimed = drain_reads(&reads);
 
@@ -2730,16 +2758,16 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
+        let (reads, delete_queues) = build_scan_source_with_fresh_caches(&table, None, Some(order));
         let Some(FetcherInput::File(file)) = take_fetcher_input(&reads) else {
             panic!("the file stands first in the key's order");
         };
 
-        files.release(file, &Arc::new(build_empty_bitmap()));
+        delete_queues.release(file, &Arc::new(build_empty_bitmap()));
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![0], vec![1], vec![2]]);
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2751,7 +2779,7 @@ mod tests {
                 .live_decompressed_pages
                 .store(1, Ordering::Relaxed);
         }
-        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, None);
+        let (reads, delete_queues) = build_scan_source_with_fresh_caches(&table, None, None);
         let in_memory = InMemoryInjector {
             queues: reads.queues.clone(),
             numa_node_idx: 0,
@@ -2761,8 +2789,8 @@ mod tests {
             panic!("the file stands first among the reads");
         };
 
-        files.release(file, &Arc::new(build_empty_bitmap()));
-        let claimed_in_memory: Vec<usize> = drain_in_memory_row_groups(&in_memory, &files)
+        delete_queues.release(file, &Arc::new(build_empty_bitmap()));
+        let claimed_in_memory: Vec<usize> = drain_in_memory_row_groups(&in_memory, &delete_queues)
             .iter()
             .map(QueryRowGroupMetadata::index)
             .collect();
@@ -2776,7 +2804,7 @@ mod tests {
     #[test]
     fn a_row_groups_metadata_is_built_when_a_fetcher_takes_its_claim_and_not_before() {
         let table = table_of(1);
-        let (reads, _files) = build_scan_source_with_fresh_caches(&table, None, None);
+        let (reads, _delete_queues) = build_scan_source_with_fresh_caches(&table, None, None);
         let holders_before_the_claim = Arc::strong_count(&table.row_groups[0]);
 
         let claim = reads.steal().unwrap();
@@ -2790,7 +2818,7 @@ mod tests {
 
     #[test]
     fn claiming_the_last_row_group_of_a_scan_wakes_the_pool() {
-        let (reads, _files) = build_scan_source_with_fresh_caches(&table_of(2), None, None);
+        let (reads, _delete_queues) = build_scan_source_with_fresh_caches(&table_of(2), None, None);
         let waker = dispatch::waker::worker_waker();
         let wakes_with_two_left = waker.wake_count();
 
@@ -2807,8 +2835,11 @@ mod tests {
     fn a_handle_on_queues_still_to_be_filled_claims_nothing_until_another_worker_fills_them() {
         dispatch::memory::init_test_free_pool(0);
         let table = table_of(2);
-        let (_, reads, files, _) =
-            create_scan_source(&table, Projection::columns([]), None, None, 1, &[]);
+        let ScanSource {
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(&table, Projection::columns([]), None, None, 1, &[]);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
@@ -2817,12 +2848,12 @@ mod tests {
 
         let claimed_before = drain_reads(&reads);
         let was_empty_before = Receiver::is_empty(&reads);
-        let files = build_files_of_first_node(&files);
+        let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let claimed_after = drain_reads(&reads);
 
         assert!(claimed_before.is_empty() && !was_empty_before);
         assert_eq!(claimed_after, vec![vec![0], vec![1]]);
-        assert!(Receiver::is_empty(&reads) && !files.has_row_groups_awaiting_deletes());
+        assert!(Receiver::is_empty(&reads) && !delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2861,13 +2892,13 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
         let prune_files_with_deletes: RowGroupFilter =
             Arc::new(|row_group| row_group.deletes.is_none());
-        let (reads, files) =
+        let (reads, delete_queues) =
             build_scan_source_with_fresh_caches(&table, Some(prune_files_with_deletes), None);
 
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![2]]);
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -2876,7 +2907,7 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), Some(&deletes)]);
         let prune_the_second: RowGroupFilter =
             Arc::new(|row_group| row_group.file_row_group_idx != 1);
-        let (reads, _files) =
+        let (reads, _delete_queues) =
             build_scan_source_with_fresh_caches(&table, Some(prune_the_second), None);
 
         let claimed = take_fetcher_input(&reads);
@@ -2904,7 +2935,11 @@ mod tests {
         dispatch::memory::init_test_free_pool(0);
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
-        let (_, reads, files, _) = create_scan_source(
+        let ScanSource {
+            read_injector: reads,
+            delete_queues,
+            ..
+        } = create_scan_source(
             &table,
             Projection::columns([]),
             None,
@@ -2912,7 +2947,7 @@ mod tests {
             1,
             &[None, Some(3)],
         );
-        let _files = build_files_of_first_node(&files);
+        let _delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
@@ -3009,7 +3044,8 @@ mod tests {
                 cache_deleted_rows(&deletes);
             }
 
-            let (in_memory, reads, _files) = build_scan_source_with_current_caches(&table, None);
+            let (in_memory, reads, _delete_queues) =
+                build_scan_source_with_current_caches(&table, None);
 
             let waits_in_memory = !Receiver::is_empty(&in_memory);
             assert_eq!(
@@ -3028,9 +3064,9 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), None, Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 3]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
+        let (in_memory, reads, delete_queues) = build_scan_source_with_current_caches(&table, None);
 
-        let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &files);
+        let claimed_in_memory = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let claimed_reads: Vec<FetcherInput> =
             std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
 
@@ -3047,7 +3083,7 @@ mod tests {
             .collect();
         assert_eq!(in_memory, vec![(0, false), (3, false)]);
         assert_eq!(reads, vec![(2, false), (1, false)]);
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -3058,7 +3094,7 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0, 1]);
         cache_deleted_rows(&deletes_before);
-        let (_, reads, _files) = build_scan_source_with_current_caches(&table, None);
+        let (_, reads, _delete_queues) = build_scan_source_with_current_caches(&table, None);
 
         let claimed = take_fetcher_input(&reads);
 
@@ -3075,25 +3111,25 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
+        let (in_memory, reads, delete_queues) = build_scan_source_with_current_caches(&table, None);
         memory_ctx().deleted_rows_cache().clear();
 
         let Some(FetcherInput::File(claimed)) = take_fetcher_input(&in_memory) else {
             panic!("the file waits among the row groups expected to be in memory");
         };
-        let handed_back = files.try_take_row_group_with_cached_deletes(claimed);
-        let is_scan_drained = !files.has_row_groups_awaiting_deletes();
-        let file = files.take_file_cache_miss().unwrap();
+        let handed_back = delete_queues.try_take_row_group_with_cached_deletes(claimed);
+        let is_scan_drained = !delete_queues.has_row_groups_awaiting_deletes();
+        let file = delete_queues.take_file_cache_miss().unwrap();
         let row_groups_left_to_the_fetcher = file.row_groups().len();
-        files.release(file, &Arc::new(build_empty_bitmap()));
-        let claimed_once_released = drain_in_memory_row_groups(&in_memory, &files);
+        delete_queues.release(file, &Arc::new(build_empty_bitmap()));
+        let claimed_once_released = drain_in_memory_row_groups(&in_memory, &delete_queues);
 
         assert!(handed_back.is_none() && !is_scan_drained);
         assert_eq!(row_groups_left_to_the_fetcher, 2);
         assert_eq!(claimed_once_released.len(), 1);
         assert_eq!(claimed_once_released[0].index(), 0);
         assert_eq!(drain_reads(&reads), vec![vec![1]]);
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -3104,7 +3140,11 @@ mod tests {
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
         let prune_every_row_group: RowGroupFilter = Arc::new(|_| false);
-        let (in_memory, _, files, _) = create_scan_source(
+        let ScanSource {
+            in_memory_injector: in_memory,
+            delete_queues,
+            ..
+        } = create_scan_source(
             &table,
             Projection::columns([]),
             Some(prune_every_row_group),
@@ -3112,7 +3152,7 @@ mod tests {
             1,
             &[],
         );
-        let files = build_files_of_first_node(&files);
+        let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
             queues: in_memory.queues,
             numa_node_idx: 0,
@@ -3122,8 +3162,8 @@ mod tests {
         let claimed = in_memory.steal();
 
         assert!(claimed.is_none());
-        assert!(files.take_file_cache_miss().is_none());
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(delete_queues.take_file_cache_miss().is_none());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
 
     #[test]
@@ -3141,12 +3181,13 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (in_memory, _reads, files) = build_scan_source_with_current_caches(&table, Some(order));
+        let (in_memory, _reads, delete_queues) =
+            build_scan_source_with_current_caches(&table, Some(order));
         memory_ctx().deleted_rows_cache().clear();
 
-        let handed_back = drain_in_memory_row_groups(&in_memory, &files);
+        let handed_back = drain_in_memory_row_groups(&in_memory, &delete_queues);
         let left_to_the_fetchers: Vec<FileAwaitingDeletes> =
-            std::iter::from_fn(|| files.take_file_cache_miss()).collect();
+            std::iter::from_fn(|| delete_queues.take_file_cache_miss()).collect();
 
         assert!(handed_back.is_empty());
         assert_eq!(left_to_the_fetchers.len(), SPECULATION_ALLOWANCE_FLOOR);
@@ -3159,15 +3200,15 @@ mod tests {
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes)]);
         mark_in_memory(&table, &[0]);
         cache_deleted_rows(&deletes);
-        let (in_memory, reads, files) = build_scan_source_with_current_caches(&table, None);
+        let (in_memory, reads, delete_queues) = build_scan_source_with_current_caches(&table, None);
         // A claim that asked the cache for the file's deleted rows would
         // find none and leave the file to a fetcher.
         memory_ctx().deleted_rows_cache().clear();
 
         drop(in_memory.steal().unwrap());
 
-        assert!(files.take_file_cache_miss().is_none());
-        assert!(!files.has_row_groups_awaiting_deletes());
+        assert!(delete_queues.take_file_cache_miss().is_none());
+        assert!(!delete_queues.has_row_groups_awaiting_deletes());
         assert!(Receiver::is_empty(&in_memory) && Receiver::is_empty(&reads));
     }
 
@@ -3186,7 +3227,7 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (in_memory, _reads, _files) =
+        let (in_memory, _reads, _delete_queues) =
             build_scan_source_with_current_caches(&table, Some(order));
 
         let claimed_and_dropped = std::iter::from_fn(|| in_memory.steal()).count();
@@ -3205,14 +3246,14 @@ mod tests {
             column_idx: 0,
             descending: false,
         };
-        let (reads, files) = build_scan_source_with_fresh_caches(&table, None, Some(order));
+        let (reads, delete_queues) = build_scan_source_with_fresh_caches(&table, None, Some(order));
 
         let mut claimed: Vec<FetcherInput> =
             std::iter::from_fn(|| take_fetcher_input(&reads)).collect();
         let Some(FetcherInput::File(file)) = claimed.pop() else {
             panic!("every file's deleted positions are still to be read");
         };
-        files.release(file, &Arc::new(build_empty_bitmap()));
+        delete_queues.release(file, &Arc::new(build_empty_bitmap()));
         let claimed_once_released = drain_reads(&reads);
 
         assert_eq!(claimed.len(), SPECULATION_ALLOWANCE_FLOOR - 1);

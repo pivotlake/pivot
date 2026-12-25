@@ -9,7 +9,7 @@
 
 use super::{FileDeletesInProgress, PositionsFileDecoding, wrap_read_error};
 use crate::metadata::footer_len_from_tail;
-use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
+use crate::reading::fetching::{ScanDeleteQueues, ScanDeleteQueuesFactory};
 use crate::reading::record_batch_metadata::global_row_group;
 use crate::types::deletes::{
     CollectDeletedPositions, DeleteError, DeletedPositionsFile, FileDeletes,
@@ -212,7 +212,7 @@ fn build_row_group_buffer(
 
 /// Builds one worker's [`DeletedPositionsCollector`].
 pub(crate) struct DeletedPositionsCollectorFactory {
-    pub(crate) files: FilesAwaitingDeletesFactory,
+    pub(crate) delete_queues: ScanDeleteQueuesFactory,
     pub(crate) decoding_row_groups: Arc<DecodingRowGroups>,
 }
 
@@ -222,7 +222,7 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(DeletedPositionsCollector {
             latest_row_group: None,
-            files: self.files.build(),
+            delete_queues: self.delete_queues.build(),
             decoding_row_groups: self.decoding_row_groups,
             allocator: None,
         })
@@ -241,7 +241,7 @@ pub(crate) struct DeletedPositionsCollector {
     /// takes one row group's batches one after another. `None` before the
     /// first batch and once the row group's last row is collected.
     latest_row_group: Option<(usize, Arc<DecodingRowGroup>)>,
-    files: FilesAwaitingDeletes,
+    delete_queues: ScanDeleteQueues,
     decoding_row_groups: Arc<DecodingRowGroups>,
     /// Carves the ring memory each file's deleted positions are held in.
     allocator: Option<SlabAllocator>,
@@ -286,7 +286,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             self.decoding_row_groups.remove(row_group_index);
             row_group
                 .shared_deleted_positions
-                .finish_part(&self.files, &mut self.allocator)
+                .finish_part(&self.delete_queues, &mut self.allocator)
                 .map_err(dispatch::UnaryError::Operator)?;
         }
         Ok(())

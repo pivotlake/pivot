@@ -34,9 +34,10 @@
 /// [`table_source::ReadInjectorFactory`], or the queue a late
 /// materialization's materializer or a compaction sends row groups to), the
 /// queue of row-group cache misses every worker's fetcher pushes to and
-/// takes from, and, for a table scan with files whose
-/// deleted positions are still to be read, those files with the queue the
-/// fetcher hands a read of positions on through.
+/// takes from, and, for a table scan with files whose deleted positions are
+/// still to be read, the factory of its handle onto the scan's queues for
+/// reading them with the queue the fetcher hands a read of positions on
+/// through.
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
@@ -48,7 +49,7 @@ pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     /// moved to this queue.
     row_group_cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
     deletes: Option<(
-        FilesAwaitingDeletesFactory,
+        ScanDeleteQueuesFactory,
         dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
     )>,
 }
@@ -71,15 +72,16 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         }
     }
 
-    /// Have the fetcher read the deleted positions of `files`, a table
-    /// scan's, and hand each read that has come back on through
-    /// `fetched_positions`, for any worker to decode.
-    pub(crate) fn read_deleted_positions(
+    /// Have the fetcher read the deleted positions of a table scan's files,
+    /// which it takes and releases through `delete_queues`, and hand each
+    /// read that has come back on through `fetched_positions`, for any
+    /// worker to decode.
+    pub(crate) fn enable_deleted_positions_reads(
         mut self,
-        files: FilesAwaitingDeletesFactory,
+        delete_queues: ScanDeleteQueuesFactory,
         fetched_positions: dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
     ) -> Self {
-        self.deletes = Some((files, fetched_positions));
+        self.deletes = Some((delete_queues, fetched_positions));
         self
     }
 
@@ -112,7 +114,7 @@ where
 
     /// Runs on the worker thread, where the receivers are built: a table
     /// scan's snapshots which node's queue is local to the worker, as does
-    /// its handle on the files whose deleted positions are still to be read.
+    /// its handle onto the scan's queues for reading deleted positions.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RowGroupFetcher::new(
             self.read_medium,
@@ -124,27 +126,27 @@ where
             self.row_group_cache_misses
                 .map(dispatch::ChannelFactory::build),
             self.release_order,
-            self.deletes
-                .map(|(files, fetched_positions)| DeleteReadHandles {
-                    files: files.build(),
-                    fetched_sender: fetched_positions.build_sender(),
-                }),
+            self.deletes.map(|(delete_queues, fetched_positions)| {
+                DeleteReadState::new(delete_queues.build(), fetched_positions.build_sender())
+            }),
             context.create_custom_stat_sender(),
         ))
     }
 }
+mod delete_reads;
 mod fetcher;
 mod release_order;
 pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::deleted_positions::FetchedPositions;
-use crate::reading::fetching::fetcher::{DeleteReadHandles, RowGroupFetcher};
+use crate::reading::fetching::delete_reads::DeleteReadState;
+use crate::reading::fetching::fetcher::RowGroupFetcher;
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub use table_source::{
-    FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes, FilesAwaitingDeletesFactory,
-    InMemoryInjectorFactory, create_scan_source,
+    FetcherInput, FileAwaitingDeletes, InMemoryInjectorFactory, ScanDeleteQueues,
+    ScanDeleteQueuesFactory, ScanSource, create_scan_source,
 };
 pub(crate) use table_source::{has_files_awaiting_deletes, plain_scan_order};
