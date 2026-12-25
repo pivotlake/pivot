@@ -122,7 +122,7 @@ pub(crate) enum FetchedPositions {
 /// A data file whose row groups wait for its deleted positions to be read,
 /// with what releasing it takes.
 pub(crate) struct PendingDataFileRelease {
-    data_file: DataFileAwaitingDeletes,
+    data_file_awaiting_deletes: DataFileAwaitingDeletes,
     /// What the data file counts against the read-ahead budget of the worker
     /// that claimed it, until its row groups are queued.
     read_ahead_charge: ReadAheadCharge,
@@ -133,12 +133,12 @@ pub(crate) struct PendingDataFileRelease {
 
 impl PendingDataFileRelease {
     pub(crate) fn new(
-        data_file: DataFileAwaitingDeletes,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
         read_ahead_charge: ReadAheadCharge,
         key: DeletedRowsKey,
     ) -> Self {
         Self {
-            data_file,
+            data_file_awaiting_deletes,
             read_ahead_charge,
             key,
         }
@@ -158,7 +158,8 @@ impl PendingDataFileRelease {
         blob: &DeletedPositionsBlob,
         bytes: Vec<Bytes>,
     ) -> Result<(), DeleteError> {
-        let checked = blob.check_positions(&bytes, self.data_file.get_file_row_count())?;
+        let checked =
+            blob.check_positions(&bytes, self.data_file_awaiting_deletes.get_file_row_count())?;
         let deleted = self
             .key
             .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
@@ -179,7 +180,7 @@ impl PendingDataFileRelease {
     /// Queue the data file's row groups, each holding `deleted`, the data
     /// file's deleted rows.
     fn release(self, delete_queues: &ScanDeleteQueues, deleted: DeletionBitmap) {
-        delete_queues.release(self.data_file, &Arc::new(deleted));
+        delete_queues.release(self.data_file_awaiting_deletes, &Arc::new(deleted));
         // The data file counts against the budget until its row groups are
         // queued.
         drop(self.read_ahead_charge);
@@ -223,7 +224,9 @@ impl DataFileDeletesInProgress {
             bitmap_builder: OnceLock::new(),
             parts_left: AtomicUsize::new(delete_file_count),
             cached_rows,
-            file_row_count: pending_release.data_file.get_file_row_count(),
+            file_row_count: pending_release
+                .data_file_awaiting_deletes
+                .get_file_row_count(),
             pending_release: Mutex::new(Some(pending_release)),
         }
     }
