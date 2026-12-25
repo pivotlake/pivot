@@ -2,8 +2,8 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
-use crate::verified_operator::OperatorError;
+use crate::pipeline::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
+use crate::pipeline::verified_operator::OperatorError;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal128Type, TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{

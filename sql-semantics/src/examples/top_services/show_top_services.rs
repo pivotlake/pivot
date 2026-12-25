@@ -10,26 +10,26 @@ use super::sort_counts::sort_positions;
 #[cfg(verus_only)]
 use super::sort_counts::{largest_count_first, positions_between, sorted_counts_give_sorted_rows};
 #[cfg(verus_only)]
-use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
-use crate::batch::{Batch, NewColumn};
+use crate::facts::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, value_or_null};
+use crate::facts::group_bags::no_rows_have_no_groups;
 #[cfg(verus_only)]
-use crate::group_bags::no_rows_have_no_groups;
+use crate::facts::row_bags::{rows_of_items, values_of_the_same_items};
+use crate::pipeline::batch::{Batch, NewColumn};
 #[cfg(verus_only)]
-use crate::operator::{Answers, aggregate, limit, sort, take_rows};
-#[cfg(verus_only)]
-use crate::row_bags::{rows_of_items, values_of_the_same_items};
-use crate::value::Rows;
-#[cfg(verus_only)]
-use crate::value::{Row, Value};
-use crate::verified_operator::{
+use crate::pipeline::batch::{ColumnValue, value_or_null};
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
 };
+#[cfg(verus_only)]
+use crate::sql::operator::{Answers, aggregate, limit, sort, take_rows};
+use crate::sql::value::Rows;
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

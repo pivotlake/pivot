@@ -1,17 +1,17 @@
 //! An operator that works on one batch over several turns, as the page decoder does.
 
-use crate::batch::Batch;
 #[cfg(verus_only)]
-use crate::row_bags::rows_at;
+use crate::facts::row_bags::rows_at;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::value::Row;
-#[cfg(verus_only)]
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     OperatorDefinition, all_rows, continue_history, nothing_was_sent, sent_between,
 };
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
 };
+#[cfg(verus_only)]
+use crate::sql::value::Row;
 use vstd::prelude::*;
 
 verus! {

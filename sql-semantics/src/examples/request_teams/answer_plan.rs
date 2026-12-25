@@ -22,38 +22,38 @@ use super::split_on_all_workers::split_on_all_workers;
 #[cfg(verus_only)]
 use super::split_on_all_workers::{has_rows_to_join, scanned_rows_are_readable};
 #[cfg(verus_only)]
-use crate::arrivals::{
+use crate::facts::arrivals::{
     a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
     received_items_are_for_the_worker, rows_of_workers_are_rows_of_items,
 };
 #[cfg(verus_only)]
-use crate::batch::{Batch, ColumnValue, has_columns, is_null_or, pick_columns};
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::projected_rows::read_columns;
 #[cfg(verus_only)]
-use crate::chain::{
+use crate::facts::row_bags::{
+    fewer_items_have_fewer_rows, find_item_with_row, rows_of_both, rows_of_items, rows_of_lists,
+    same_rows_of_each,
+};
+#[cfg(verus_only)]
+use crate::pipeline::batch::{Batch, ColumnValue, has_columns, is_null_or, pick_columns};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+#[cfg(verus_only)]
+use crate::pipeline::chain::{
     ReturnsToWorker, are_items_of_both, arrives_at_its_worker, operator_can_send,
     operators_can_send,
 };
 #[cfg(verus_only)]
-use crate::expression::Expression;
-#[cfg(not(verus_only))]
-use crate::parquet_scan::ParquetScan;
-#[cfg(verus_only)]
-use crate::projected_rows::read_columns;
+use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{have_same_workers, rows_of_tables, rows_of_workers, table_rows};
+#[cfg(not(verus_only))]
+use crate::scan::parquet_scan::ParquetScan;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::row_bags::{
-    fewer_items_have_fewer_rows, find_item_with_row, rows_of_both, rows_of_items, rows_of_lists,
-    same_rows_of_each,
-};
-use crate::scan_operators::Table;
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
-#[cfg(verus_only)]
-use crate::verified_operator::{OperatorDefinition, all_rows};
+use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

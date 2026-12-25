@@ -1,23 +1,12 @@
 //! What the operators of a query plan mean, and operators proved to do just that,
 //! written for the Verus verifier.
 //!
-//! The trusted modules have to be right, because every proof builds on them:
+//! These have to be right, because every proof builds on them:
 //!
-//! - `value`, `expression` and `operator` define which rows each operator of a plan
-//!   returns. They never run and are as simple as possible, so that a person can
-//!   check them by reading. Verus cannot tell whether they match SQL.
+//! - `sql` defines which rows each operator of a plan returns.
 //! - `query` says what it means that a query returns the right rows.
-//! - `batch` says what the functions on a batch do. `arrow_batch` is the code behind
-//!   it, for Arrow batches.
-//! - `verified_operator` is the interface of an operator of a pipeline.
-//! - `chain` says what pivot promises about running a chain of operators on several
-//!   workers: which worker runs which operator, and where the items in the channels
-//!   between two operators go. `run_on_dispatch` is the code behind it.
-//! - `table_reads` says what a request for rows of a table asks for, and
-//!   `request_injector` where an operator sends one.
-//! - `scan_operators` says what pivot promises about a scan, from the requests to the
-//!   batches. `parquet_scan` is the code behind it, for a Parquet table.
-//!
+//! - `pipeline` has what a chain of operators is built with, and `scan` has how a chain
+//!   reads the rows of a table. Next to each interface is the code behind it.
 //! - Each `pivot_plan` says which rows a plan returns. Pivot writes such a module
 //!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
 //!   writes the module that the chain is proved for. The chain is proved for any row
@@ -28,9 +17,7 @@
 //! `proved_plan`, nor the parts of the other modules that are marked
 //! `#[cfg(not(verus_only))]`.
 //!
-//! The rest is not trusted. `properties` proves facts that must hold if the
-//! definitions are right. `row_bags`, `group_bags`, `aggregated_values`, `projected_rows`,
-//! `joined_rows` and `arrivals` have facts that other proofs share. `examples` has whole
+//! The rest is not trusted. `facts` has what several proofs share. `examples` has whole
 //! queries written against the interfaces: `answer_plan` returns the rows that pass some
 //! conditions, `log_counts` counts rows in groups, `latency_over_time` sums up a column for
 //! each bucket of time, `top_services` returns the largest groups in order, and
@@ -80,49 +67,13 @@ macro_rules! trusted_body {
     };
 }
 
+pub mod examples;
 #[cfg(verus_only)]
-pub mod aggregated_values;
-#[cfg(verus_only)]
-pub mod arrivals;
-#[cfg(not(verus_only))]
-mod arrow_batch;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod batch;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod chain;
-#[cfg(verus_only)]
-#[verus::trusted]
-pub mod expression;
-#[cfg(verus_only)]
-#[verus::trusted]
-pub mod operator;
-#[cfg(not(verus_only))]
-pub mod parquet_scan;
+pub mod facts;
+pub mod pipeline;
 #[cfg(not(verus_only))]
 pub mod proved_plan;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod query;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod request_injector;
-#[cfg(not(verus_only))]
-pub mod run_on_dispatch;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod scan_operators;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod table_reads;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod value;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod verified_operator;
-
-pub mod examples;
-#[cfg(verus_only)]
-pub mod group_bags;
-#[cfg(verus_only)]
-pub mod joined_rows;
-#[cfg(verus_only)]
-pub mod projected_rows;
-#[cfg(verus_only)]
-mod properties;
-#[cfg(verus_only)]
-pub mod row_bags;
+pub mod scan;
+pub mod sql;

@@ -19,30 +19,32 @@ use super::show_top_services::{
     ShowTopServicesDefinition, no_rows_have_no_top_services, top_services,
 };
 #[cfg(verus_only)]
-use crate::arrivals::each_item_is_in_a_list;
-use crate::batch::{Batch, Microseconds};
+use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or};
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::group_bags::no_rows_have_no_groups;
 #[cfg(verus_only)]
-use crate::chain::{ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send};
+use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
+use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::group_bags::no_rows_have_no_groups;
+use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::operator::{Answers, aggregate, take_rows};
-#[cfg(not(verus_only))]
-use crate::parquet_scan::ParquetScan;
+use crate::pipeline::chain::{
+    ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
+};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{arrive_in_order, rows_of_tables};
+#[cfg(not(verus_only))]
+use crate::scan::parquet_scan::ParquetScan;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
-use crate::scan_operators::Table;
+use crate::sql::operator::{Answers, aggregate, take_rows};
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
-#[cfg(verus_only)]
-use crate::verified_operator::{OperatorDefinition, all_rows};
+use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

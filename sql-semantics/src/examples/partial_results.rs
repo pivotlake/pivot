@@ -3,22 +3,22 @@
 
 use super::locate_rows::LocatedBatch;
 use super::scan_table::rows_in;
-use crate::arrivals::{
+use crate::facts::arrivals::{
     a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
     received_items_are_for_the_worker, rows_of_workers_are_rows_of_items,
 };
-use crate::batch::Batch;
-use crate::chain::{ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker};
-use crate::expression::Expression;
-use crate::group_bags::groups_of_workers_add_up;
-use crate::operator::{AggregateFunction, aggregate, evaluate_group_key};
-use crate::query::rows_of_workers;
-use crate::row_bags::{
+use crate::facts::group_bags::groups_of_workers_add_up;
+use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, find_item_with_row,
     rows_of_items, rows_of_lists, rows_of_one_item_are_among_all, same_rows_of_each,
 };
-use crate::value::{Row, Rows};
-use crate::verified_operator::all_rows;
+use crate::pipeline::batch::Batch;
+use crate::pipeline::chain::{ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker};
+use crate::pipeline::verified_operator::all_rows;
+use crate::query::rows_of_workers;
+use crate::sql::expression::Expression;
+use crate::sql::operator::{AggregateFunction, aggregate, evaluate_group_key};
+use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 
 verus! {

@@ -2,15 +2,15 @@
 
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
-use crate::batch::ColumnValue;
-use crate::batch::Microseconds;
+use crate::pipeline::batch::ColumnValue;
+use crate::pipeline::batch::Microseconds;
 #[cfg(verus_only)]
-use crate::expression::{Expression, evaluate};
+use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
-use crate::operator::evaluate_group_key;
-use crate::value::Row;
+use crate::sql::operator::evaluate_group_key;
+use crate::sql::value::Row;
 #[cfg(verus_only)]
-use crate::value::Value;
+use crate::sql::value::Value;
 #[cfg(verus_only)]
 use vstd::arithmetic::div_mod::{
     lemma_div_is_ordered, lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,

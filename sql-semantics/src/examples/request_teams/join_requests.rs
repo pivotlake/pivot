@@ -16,19 +16,21 @@ use super::match_rows::{RowsByKey, swap_pairs};
 #[cfg(verus_only)]
 use super::match_rows::{are_all_matches, swapped_matches_are_matches};
 #[cfg(verus_only)]
-use crate::arrivals::{rows_of_two_lists, taking_in_and_sending_goes_on};
+use crate::facts::arrivals::{rows_of_two_lists, taking_in_and_sending_goes_on};
 #[cfg(verus_only)]
-use crate::batch::value_or_null;
-use crate::batch::{Batch, NewColumn};
+use crate::facts::row_bags::rows_of_items;
 #[cfg(verus_only)]
-use crate::row_bags::rows_of_items;
-#[cfg(verus_only)]
-use crate::value::Row;
-use crate::verified_operator::{
+use crate::pipeline::batch::value_or_null;
+use crate::pipeline::batch::{Batch, NewColumn};
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{all_rows, items_sent, items_taken, nothing_was_sent, sent_between};
+use crate::pipeline::verified_operator::{
+    all_rows, items_sent, items_taken, nothing_was_sent, sent_between,
+};
+#[cfg(verus_only)]
+use crate::sql::value::Row;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

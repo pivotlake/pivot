@@ -9,35 +9,35 @@ use super::super::locate_rows::LocatedBatch;
 use super::super::partial_results::passing_rows_in;
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
-use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
-use crate::batch::{Batch, Microseconds, NewColumn};
+use crate::facts::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or, value_or_null};
-use crate::chain::ReturnsToWorker;
-#[cfg(verus_only)]
-use crate::expression::{Expression, evaluate};
-#[cfg(verus_only)]
-use crate::group_bags::{
+use crate::facts::group_bags::{
     a_row_for_each_key_is_the_aggregate, add_group, add_to_group, aggregate_each, are_group_keys,
     have_key, no_rows_have_no_groups,
 };
 #[cfg(verus_only)]
-use crate::operator::{
-    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
-    select_group,
-};
+use crate::facts::row_bags::{one_item_gets_more, rows_of_items};
+use crate::pipeline::batch::{Batch, Microseconds, NewColumn};
 #[cfg(verus_only)]
-use crate::row_bags::{one_item_gets_more, rows_of_items};
-use crate::value::Rows;
-#[cfg(verus_only)]
-use crate::value::{Row, Value};
-use crate::verified_operator::{
+use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
+use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
 };
+#[cfg(verus_only)]
+use crate::sql::expression::{Expression, evaluate};
+#[cfg(verus_only)]
+use crate::sql::operator::{
+    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
+    select_group,
+};
+use crate::sql::value::Rows;
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

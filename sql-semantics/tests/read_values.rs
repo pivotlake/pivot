@@ -4,7 +4,7 @@ use arrow_array::{
     ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, StringViewArray,
     TimestampMicrosecondArray, TimestampNanosecondArray, UInt64Array,
 };
-use sql_semantics::batch::{Batch, Microseconds, Nanoseconds, NewColumn};
+use sql_semantics::pipeline::batch::{Batch, Microseconds, Nanoseconds, NewColumn};
 use std::sync::Arc;
 
 #[test]

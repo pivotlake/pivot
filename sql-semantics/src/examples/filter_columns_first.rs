@@ -21,34 +21,36 @@ use super::pending_reads::TableReads;
 use super::pending_reads::{PendingRead, count_missing};
 #[cfg(verus_only)]
 use super::query_definition::{QueryDefinition, accepts_table};
-use crate::batch::Batch;
 #[cfg(verus_only)]
-use crate::batch::{has_columns, pick_columns};
-#[cfg(verus_only)]
-use crate::operator::{filter, passes_all};
-use crate::request_injector::RequestSender;
-#[cfg(verus_only)]
-use crate::request_injector::{RequestPlan, select_initial_requests};
-#[cfg(verus_only)]
-use crate::row_bags::{
+use crate::facts::row_bags::{
     add_all, are_passing_positions, filter_keeps_all, is_ascending, missing_all_rows,
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
 };
-use crate::table_reads::{ReadRequest, Request, RowSelection};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::table_reads::{RequestedRow, arrive_once, can_be_read, is_from_table, number_rows};
-use crate::value::Row;
-#[cfg(verus_only)]
-use crate::value::Rows;
-use crate::verified_operator::{
+use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     all_rows, continue_history, is_continued, items_sent, items_taken, nothing_was_sent,
     sent_between,
 };
+use crate::scan::request_injector::RequestSender;
+#[cfg(verus_only)]
+use crate::scan::request_injector::{RequestPlan, select_initial_requests};
+use crate::scan::table_reads::{ReadRequest, Request, RowSelection};
+#[cfg(verus_only)]
+use crate::scan::table_reads::{
+    RequestedRow, arrive_once, can_be_read, is_from_table, number_rows,
+};
+#[cfg(verus_only)]
+use crate::sql::operator::{filter, passes_all};
+use crate::sql::value::Row;
+#[cfg(verus_only)]
+use crate::sql::value::Rows;
 use std::collections::HashMap;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;

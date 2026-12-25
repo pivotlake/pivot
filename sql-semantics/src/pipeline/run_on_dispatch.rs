@@ -2,8 +2,8 @@
 //!
 //! Verus does not read this file. It has to do what `chain` and `verified_operator` say.
 
-use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
-use crate::verified_operator::{
+use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, VerifiedOperator,
 };
 use dispatch::{

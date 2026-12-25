@@ -6,25 +6,25 @@ use super::integer_equals::IntegerEquals;
 use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
 #[cfg(verus_only)]
 use super::query_definition::{QueryDefinition, accepts_table};
-use crate::batch::Batch;
 #[cfg(verus_only)]
-use crate::batch::is_null_or;
-use crate::chain::Chain;
+use crate::facts::properties::project_adds_a_row;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::expression::{CompareType, Expression, evaluate};
-#[cfg(verus_only)]
-use crate::operator::{evaluate_each, filter, passes_all, project};
-#[cfg(not(verus_only))]
-use crate::parquet_scan::ParquetScan;
-#[cfg(verus_only)]
-use crate::properties::project_adds_a_row;
+use crate::pipeline::batch::is_null_or;
+use crate::pipeline::chain::Chain;
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
-use crate::scan_operators::Table;
+#[cfg(not(verus_only))]
+use crate::scan::parquet_scan::ParquetScan;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
+use crate::sql::expression::{CompareType, Expression, evaluate};
+#[cfg(verus_only)]
+use crate::sql::operator::{evaluate_each, filter, passes_all, project};
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

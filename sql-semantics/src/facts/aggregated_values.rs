@@ -1,8 +1,8 @@
 //! Facts about the values that aggregate functions have for a group.
 
-use crate::expression::{CompareType, Expression, compare, evaluate};
-use crate::operator::{find_extreme, has_values, integer_or_zero, is_extreme, sum};
-use crate::value::{Row, Rows, Value};
+use crate::sql::expression::{CompareType, Expression, compare, evaluate};
+use crate::sql::operator::{find_extreme, has_values, integer_or_zero, is_extreme, sum};
+use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

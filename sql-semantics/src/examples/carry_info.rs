@@ -1,10 +1,12 @@
 //! A wrapper that puts the same info on everything an operator sends, for any operator.
 
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, VerifiedOperator,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{Taken, continue_history, is_continued, items_taken, sent_between};
+use crate::pipeline::verified_operator::{
+    Taken, continue_history, is_continued, items_taken, sent_between,
+};
 use vstd::prelude::*;
 
 verus! {

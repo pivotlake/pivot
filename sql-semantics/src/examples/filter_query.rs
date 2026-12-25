@@ -21,30 +21,30 @@ use super::query_definition::{QueryDefinition, accepts_table};
 use super::return_rows::rows_are_at_their_reader;
 use super::return_rows::turn_pages_into_rows;
 #[cfg(verus_only)]
-use crate::batch::Batch;
+use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
 #[cfg(verus_only)]
-use crate::batch::has_columns;
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
+use crate::pipeline::batch::has_columns;
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+#[cfg(verus_only)]
+use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{
+    OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
+};
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
-use crate::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::scan_operators::Table;
+use crate::scan::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
-use crate::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
-use crate::scan_operators::Table;
-use crate::table_reads::{ReadRequest, RowSelection};
-#[cfg(verus_only)]
-use crate::table_reads::{
+use crate::scan::table_reads::{
     Request, RequestedRow, arrive_once, can_be_read, is_from_table, view_requests,
 };
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
-#[cfg(verus_only)]
-use crate::verified_operator::{
-    OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
-};
+use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

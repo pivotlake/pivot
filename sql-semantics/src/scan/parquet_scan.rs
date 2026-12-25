@@ -2,12 +2,12 @@
 //!
 //! Verus does not read this file. It has to do what `scan_operators` says.
 
-use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
-use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
-use crate::run_on_dispatch::TrustedOperator;
-use crate::scan_operators::{CutRequestsDefinition, DecodeRange, Page, Table};
-use crate::table_reads::{ReadRequest, Request, RowSelection};
-use crate::verified_operator::SendsRows;
+use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
+use crate::pipeline::run_on_dispatch::TrustedOperator;
+use crate::pipeline::verified_operator::SendsRows;
+use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
+use crate::scan::scan_operators::{CutRequestsDefinition, DecodeRange, Page, Table};
+use crate::scan::table_reads::{ReadRequest, Request, RowSelection};
 use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorSpec, Projection, RECORD_BATCH_SIZE, RootUnaryOperatorFactory,

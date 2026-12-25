@@ -13,22 +13,22 @@ use super::split_by_key::SplitByKey;
 #[cfg(verus_only)]
 use super::split_by_key::{SplitByKeyDefinition, are_split_rows, has_key, rows_with_key};
 #[cfg(verus_only)]
-use crate::arrivals::each_item_is_in_a_list;
+use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::batch::{Batch, has_columns, pick_columns};
-use crate::chain::{Chain, VerifiedOperatorFactory};
-#[cfg(verus_only)]
-use crate::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
-#[cfg(verus_only)]
-use crate::row_bags::{
+use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,
     same_rows_of_each,
 };
-use crate::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::value::Row;
+use crate::pipeline::batch::{Batch, has_columns, pick_columns};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::verified_operator::OperatorDefinition;
+use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::OperatorDefinition;
+use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::sql::value::Row;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 #[cfg(verus_only)]

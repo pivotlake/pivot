@@ -1,6 +1,6 @@
 //! Facts about bags of rows that operator proofs need.
 
-use crate::value::{Row, Rows};
+use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

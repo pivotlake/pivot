@@ -8,8 +8,8 @@
 //! The proof is about what is sent, not about getting there: an operator could wait
 //! forever or fail, but not send anything wrong.
 
-use crate::batch::Batch;
-use crate::value::Row;
+use crate::pipeline::batch::Batch;
+use crate::sql::value::Row;
 #[cfg(not(verus_only))]
 pub use dispatch::{OperatorIO, UnaryError as OperatorError};
 #[cfg(verus_only)]

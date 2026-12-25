@@ -1,7 +1,7 @@
 //! What a query over one table returns, for proofs that hold for any such query.
 
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
+use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 
 verus! {

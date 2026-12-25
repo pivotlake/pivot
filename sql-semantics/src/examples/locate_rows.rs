@@ -6,25 +6,25 @@
 use super::carry_info::WithInfo;
 use super::return_rows::Reader;
 #[cfg(verus_only)]
-use crate::arrivals::rows_of_two_lists;
-use crate::batch::Batch;
-use crate::chain::ReturnsToWorker;
-use crate::request_injector::AnsweredRequest;
-use crate::scan_operators::DecodeRange;
-#[cfg(verus_only)]
-use crate::scan_operators::{decodes_ranges, rows_of_range};
-#[cfg(verus_only)]
-use crate::table_reads::{RequestedRow, number_rows};
-#[cfg(verus_only)]
-use crate::value::Row;
-use crate::verified_operator::{
+use crate::facts::arrivals::rows_of_two_lists;
+use crate::pipeline::batch::Batch;
+use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
     create_error,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{
+use crate::pipeline::verified_operator::{
     all_rows, continue_history, is_continued, items_taken, sent_between,
 };
+use crate::scan::request_injector::AnsweredRequest;
+use crate::scan::scan_operators::DecodeRange;
+#[cfg(verus_only)]
+use crate::scan::scan_operators::{decodes_ranges, rows_of_range};
+#[cfg(verus_only)]
+use crate::scan::table_reads::{RequestedRow, number_rows};
+#[cfg(verus_only)]
+use crate::sql::value::Row;
 use vstd::prelude::*;
 
 verus! {

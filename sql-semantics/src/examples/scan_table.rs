@@ -9,32 +9,32 @@ use super::return_rows::turn_pages_into_rows;
 #[cfg(verus_only)]
 use super::return_rows::{names_a_worker, rows_are_at_their_reader};
 #[cfg(verus_only)]
-use crate::arrivals::{all_items_arrive, each_item_is_in_a_list};
+use crate::facts::arrivals::{all_items_arrive, each_item_is_in_a_list};
 #[cfg(verus_only)]
-use crate::batch::{Batch, has_columns, pick_columns};
-use crate::chain::Chain;
+use crate::facts::projected_rows::{project_both, project_each, read_columns};
 #[cfg(verus_only)]
-use crate::chain::{ReturnsToWorker, arrives_at_its_worker};
+use crate::facts::row_bags::{
+    fewer_items_have_fewer_rows, item_is_only_in_its_list, rows_of_items, rows_of_lists,
+};
 #[cfg(verus_only)]
-use crate::operator::{evaluate_each, project};
+use crate::pipeline::batch::{Batch, has_columns, pick_columns};
+use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
-use crate::projected_rows::{project_both, project_each, read_columns};
+use crate::pipeline::chain::{ReturnsToWorker, arrives_at_its_worker};
 #[cfg(verus_only)]
 use crate::query::table_rows;
 #[cfg(verus_only)]
-use crate::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::scan_operators::Table;
+use crate::scan::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
-use crate::row_bags::{
-    fewer_items_have_fewer_rows, item_is_only_in_its_list, rows_of_items, rows_of_lists,
-};
-use crate::scan_operators::Table;
-use crate::table_reads::{ReadRequest, RowSelection};
-#[cfg(verus_only)]
-use crate::table_reads::{
+use crate::scan::table_reads::{
     Request, RequestedRow, arrive_once, can_be_read, is_from_table, number_rows, view_requests,
 };
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
+use crate::sql::operator::{evaluate_each, project};
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -270,7 +270,7 @@ proof fn rows_of_batches_are_the_rows<B: Batch>(batches: Seq<LocatedBatch<B>>)
         assert(batches =~= earlier + seq![last]);
         rows_of_two_located_lists(earlier, seq![last]);
         rows_of_one_batch(last);
-        crate::row_bags::rows_of_both(rows_of_batches(earlier), rows_of_batch(last), only_row());
+        crate::facts::row_bags::rows_of_both(rows_of_batches(earlier), rows_of_batch(last), only_row());
         numbered_rows_are_the_rows(
             last.location.request@,
             last.location.first_row as int,
@@ -296,7 +296,7 @@ proof fn rows_of_table_are_the_rows(table: Seq<Seq<Row>>, columns: Seq<usize>)
             pick_from_each(table[row_group], columns),
         );
     }
-    crate::row_bags::same_rows_of_each(
+    crate::facts::row_bags::same_rows_of_each(
         lists,
         |rows: Seq<RequestedRow>| rows_of_items(rows, only_row()),
         table,
@@ -321,7 +321,7 @@ proof fn batches_can_return<B: Batch>(sent: Seq<Seq<LocatedBatch<B>>>, is_finish
     )[w]).to_multiset() == sent.flatten_alt().to_multiset().filter(
         |located: LocatedBatch<B>| located.worker() == w,
     ) by {
-        crate::row_bags::filtering_a_list_filters_its_bag(
+        crate::facts::row_bags::filtering_a_list_filters_its_bag(
             sent.flatten_alt(),
             |located: LocatedBatch<B>| located.worker() == w,
         );
@@ -379,7 +379,7 @@ proof fn all_rows_arrive<B: Batch>(
     ) == rows_of_items(received[w], rows_in::<B>()) by {
         rows_of_batches_are_the_rows(received[w]);
     }
-    crate::row_bags::same_rows_of_each(
+    crate::facts::row_bags::same_rows_of_each(
         lists,
         |rows: Seq<RequestedRow>| rows_of_items(rows, only_row()),
         received,
@@ -474,7 +474,7 @@ pub proof fn scanned_rows_are_from_the_table(
             ),
 {
     let rows_of = |rows: Seq<Row>| pick_from_each(rows, columns).to_multiset();
-    let row_group = crate::row_bags::find_item_with_row(table, rows_of, row);
+    let row_group = crate::facts::row_bags::find_item_with_row(table, rows_of, row);
     let picked = pick_from_each(table[row_group], columns);
     assert(picked.contains(row));
     assert(row == pick_columns(table[row_group][picked.index_of(row)], columns));

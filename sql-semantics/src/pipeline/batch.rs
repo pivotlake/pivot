@@ -1,13 +1,13 @@
 //! A batch of rows, as an operator sees it.
 
 #[cfg(not(verus_only))]
-use crate::arrow_batch::{
+use crate::pipeline::arrow_batch::{
     create_large_integers, create_texts, read_boolean, read_integer, read_large_integer,
     read_microseconds, read_nanoseconds, read_text,
 };
+use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]
-use crate::value::{Row, Value};
-use crate::verified_operator::OperatorError;
+use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, TimestampMicrosecondArray, TimestampNanosecondArray,

@@ -3,10 +3,10 @@
 #[cfg(verus_only)]
 use super::carry_info::WithInfo;
 #[cfg(verus_only)]
-use crate::batch::{has_columns, pick_columns};
+use crate::pipeline::batch::{has_columns, pick_columns};
 #[cfg(verus_only)]
-use crate::table_reads::{ReadRequest, Request};
-use crate::value::Row;
+use crate::scan::table_reads::{ReadRequest, Request};
+use crate::sql::value::Row;
 use vstd::prelude::*;
 
 verus! {

@@ -1,13 +1,13 @@
 //! Facts about the groups of `GROUP BY` that several proofs share.
 
-use crate::batch::Batch;
-use crate::expression::Expression;
-use crate::operator::{
+use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::batch::Batch;
+use crate::pipeline::verified_operator::all_rows;
+use crate::sql::expression::Expression;
+use crate::sql::operator::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
-use crate::row_bags::rows_of_items;
-use crate::value::{Row, Rows};
-use crate::verified_operator::all_rows;
+use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

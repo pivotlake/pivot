@@ -3,13 +3,13 @@
 //! The answer is what all workers send, in any order.
 
 #[cfg(verus_only)]
-use crate::batch::Batch;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::scan_operators::Table;
+use crate::pipeline::verified_operator::all_rows;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::verified_operator::all_rows;
+use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

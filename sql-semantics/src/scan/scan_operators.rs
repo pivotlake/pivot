@@ -4,19 +4,21 @@
 //! The scan has to leave out all it does to skip rows: it has no predicate that
 //! prunes a row group by its dictionary, and the table has no deleted rows.
 
-use crate::batch::Batch;
-use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
-use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
+use crate::pipeline::batch::Batch;
+use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
+use crate::pipeline::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
 #[cfg(verus_only)]
-use crate::request_injector::{RequestPlan, are_handed_out};
-use crate::table_reads::{ReadRequest, Request};
+use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
+use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 #[cfg(verus_only)]
-use crate::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows, view_requests};
+use crate::scan::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::table_reads::{ReadRequest, Request};
 #[cfg(verus_only)]
-use crate::value::Row;
-use crate::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
+use crate::scan::table_reads::{
+    RequestedRow, arrive_once, can_be_read, number_rows, view_requests,
+};
 #[cfg(verus_only)]
-use crate::verified_operator::{Taken, items_sent, items_taken};
+use crate::sql::value::Row;
 use vstd::prelude::*;
 
 verus! {

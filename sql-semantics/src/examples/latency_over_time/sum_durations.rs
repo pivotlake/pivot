@@ -6,39 +6,39 @@ use super::super::locate_rows::LocatedBatch;
 use super::super::partial_results::passing_rows_in;
 use super::buckets::{Buckets, Panel};
 #[cfg(verus_only)]
-use crate::aggregated_values::{
+use crate::facts::aggregated_values::{
     extreme_is_found, extreme_of_both, extreme_without_values, has_only_integers, sum_adds_a_row,
     sums_add_up,
 };
 #[cfg(verus_only)]
-use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
-use crate::batch::{Batch, Microseconds, NewColumn};
+use crate::facts::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or};
-use crate::chain::ReturnsToWorker;
-#[cfg(verus_only)]
-use crate::expression::{CompareType, Expression, evaluate};
-#[cfg(verus_only)]
-use crate::group_bags::{
+use crate::facts::group_bags::{
     a_row_for_each_key_is_the_aggregate, aggregate_each, are_group_keys, no_rows_have_no_groups,
 };
 #[cfg(verus_only)]
-use crate::operator::{
+use crate::facts::row_bags::{rows_of_items, rows_of_one_item};
+use crate::pipeline::batch::{Batch, Microseconds, NewColumn};
+#[cfg(verus_only)]
+use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
+};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{
+    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+};
+#[cfg(verus_only)]
+use crate::sql::expression::{CompareType, Expression, evaluate};
+#[cfg(verus_only)]
+use crate::sql::operator::{
     AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
     has_values, is_extreme, select_group, sum,
 };
 #[cfg(verus_only)]
-use crate::row_bags::{rows_of_items, rows_of_one_item};
-#[cfg(verus_only)]
-use crate::value::Value;
-use crate::value::{Row, Rows};
-use crate::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
-};
-#[cfg(verus_only)]
-use crate::verified_operator::{
-    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
-};
+use crate::sql::value::Value;
+use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

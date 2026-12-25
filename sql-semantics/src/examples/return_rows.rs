@@ -15,32 +15,32 @@ use super::locate_rows::{
     rows_of_two_located_lists,
 };
 #[cfg(verus_only)]
-use crate::arrivals::{
+use crate::facts::arrivals::{
     a_list_is_part_of_all, each_item_is_in_a_list, received_items_are_for_the_worker,
 };
-use crate::batch::Batch;
-use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{
-    arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
-};
-#[cfg(verus_only)]
-use crate::row_bags::{
+use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, items_without_rows_do_not_matter, rows_of_both, rows_of_items,
     rows_of_lists,
 };
-use crate::scan_operators::{CutRequestsDefinition, DecodeRange, Page};
+use crate::pipeline::batch::Batch;
+use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::scan_operators::{
+use crate::pipeline::chain::{
+    arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
+};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{OperatorDefinition, Taken, items_sent, items_taken};
+use crate::pipeline::verified_operator::{SendsRows, VerifiedOperator};
+use crate::scan::scan_operators::{CutRequestsDefinition, DecodeRange, Page};
+#[cfg(verus_only)]
+use crate::scan::scan_operators::{
     are_pages_of, are_same_page, decodes_ranges, has_page, have_all_pages, requests_of_pages,
     rows_of_range, rows_of_ranges,
 };
-use crate::table_reads::Request;
+use crate::scan::table_reads::Request;
 #[cfg(verus_only)]
-use crate::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
-#[cfg(verus_only)]
-use crate::verified_operator::{OperatorDefinition, Taken, items_sent, items_taken};
-use crate::verified_operator::{SendsRows, VerifiedOperator};
+use crate::scan::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

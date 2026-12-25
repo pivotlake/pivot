@@ -7,17 +7,17 @@ use super::keyed_rows::{RowToJoin, RowsForWorker};
 #[cfg(verus_only)]
 use super::keyed_rows::{are_rows_for, is_row_for, view_rows};
 #[cfg(verus_only)]
-use crate::arrivals::taking_in_and_sending_goes_on;
-use crate::batch::Batch;
+use crate::facts::arrivals::taking_in_and_sending_goes_on;
 #[cfg(verus_only)]
-use crate::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
-#[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
-use crate::verified_operator::{
+use crate::facts::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
+use crate::pipeline::batch::Batch;
+use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
 };
 #[cfg(verus_only)]
-use crate::verified_operator::{items_sent, items_taken, nothing_was_sent, sent_between};
+use crate::pipeline::verified_operator::{items_sent, items_taken, nothing_was_sent, sent_between};
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Rows, Value};
 use std::marker::PhantomData;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;

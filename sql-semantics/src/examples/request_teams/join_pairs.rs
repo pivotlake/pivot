@@ -4,15 +4,15 @@
 use super::keyed_rows::{KeyedRow, Request, Service, are_rows_for, view_rows};
 use super::match_rows::{are_all_matches, are_matches};
 use super::split_by_key::has_key;
-use crate::expression::{CompareType, Expression, evaluate};
-use crate::joined_rows::{
+use crate::facts::joined_rows::{
     have_a_match, join, join_both_left, join_both_right, join_two_rows, joins_of_parts_add_up,
     nothing_matches, projections_of_parts_add_up,
 };
-use crate::operator::{evaluate_each, passes_all, project};
-use crate::projected_rows::{project_both, project_each};
-use crate::row_bags::{rows_of_items, same_rows_of_each, values_of_the_same_items};
-use crate::value::{Row, Rows, Value};
+use crate::facts::projected_rows::{project_both, project_each};
+use crate::facts::row_bags::{rows_of_items, same_rows_of_each, values_of_the_same_items};
+use crate::sql::expression::{CompareType, Expression, evaluate};
+use crate::sql::operator::{evaluate_each, passes_all, project};
+use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

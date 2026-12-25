@@ -25,35 +25,35 @@ use super::sum_durations::{
     rows_summed, rows_to_sum, summary_functions,
 };
 #[cfg(verus_only)]
-use crate::arrivals::each_item_is_in_a_list;
-use crate::batch::{Batch, Microseconds};
+use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, pick_columns};
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
 #[cfg(verus_only)]
-use crate::chain::{
+use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::batch::{Batch, Microseconds};
+#[cfg(verus_only)]
+use crate::pipeline::batch::{ColumnValue, pick_columns};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+#[cfg(verus_only)]
+use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, operator_can_send,
     operators_can_send,
 };
 #[cfg(verus_only)]
-use crate::expression::Expression;
-#[cfg(verus_only)]
-use crate::operator::{aggregate, evaluate_each, filter, passes_all};
-#[cfg(not(verus_only))]
-use crate::parquet_scan::ParquetScan;
-#[cfg(verus_only)]
-use crate::projected_rows::{all_columns_are_the_row, read_columns};
+use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
+#[cfg(not(verus_only))]
+use crate::scan::parquet_scan::ParquetScan;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::row_bags::rows_of_items;
-use crate::scan_operators::Table;
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
+use crate::sql::operator::{aggregate, evaluate_each, filter, passes_all};
 #[cfg(verus_only)]
-use crate::verified_operator::{OperatorDefinition, all_rows};
+use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]

@@ -2,12 +2,12 @@
 
 #[cfg(verus_only)]
 use super::super::log_counts::count_services::text_value;
-use crate::batch::Batch;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or, value_or_null};
-use crate::chain::ReturnsToWorker;
+use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
+use crate::pipeline::chain::ReturnsToWorker;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
+use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

@@ -4,11 +4,11 @@ use super::super::log_counts::count_services::ServiceCount;
 #[cfg(verus_only)]
 use super::super::log_counts::count_services::{row_of_count, text_value};
 #[cfg(verus_only)]
-use crate::expression::{Expression, evaluate};
+use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
-use crate::operator::{SortKey, comes_before};
+use crate::sql::operator::{SortKey, comes_before};
 #[cfg(verus_only)]
-use crate::value::{Row, Value, is_text_before};
+use crate::sql::value::{Row, Value, is_text_before};
 use vstd::prelude::*;
 
 verus! {

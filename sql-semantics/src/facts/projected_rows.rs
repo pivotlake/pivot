@@ -1,9 +1,9 @@
 //! Facts about projections that several proofs share.
 
-use crate::expression::Expression;
-use crate::operator::{evaluate_each, project};
-use crate::properties::project_adds_a_row;
-use crate::value::{Row, Rows};
+use crate::facts::properties::project_adds_a_row;
+use crate::sql::expression::Expression;
+use crate::sql::operator::{evaluate_each, project};
+use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

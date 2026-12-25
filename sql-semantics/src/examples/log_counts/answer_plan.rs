@@ -16,27 +16,29 @@ use super::count_services::{
 };
 #[cfg(verus_only)]
 use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
-use crate::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or};
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::chain::{ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send};
+use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::operator::aggregate;
-#[cfg(not(verus_only))]
-use crate::parquet_scan::ParquetScan;
+use crate::pipeline::chain::{
+    ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
+};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers};
+#[cfg(not(verus_only))]
+use crate::scan::parquet_scan::ParquetScan;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::row_bags::rows_of_items;
-use crate::scan_operators::Table;
+use crate::sql::operator::aggregate;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
-#[cfg(verus_only)]
-use crate::verified_operator::{OperatorDefinition, all_rows};
+use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]

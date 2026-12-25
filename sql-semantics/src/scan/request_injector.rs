@@ -5,11 +5,11 @@
 //! code.
 
 #[cfg(not(verus_only))]
-use crate::parquet_scan::{count_rows, create_read};
+use crate::scan::parquet_scan::{count_rows, create_read};
 #[cfg(verus_only)]
-use crate::table_reads::can_be_read;
-use crate::table_reads::{ReadRequest, Request};
-use crate::value::Row;
+use crate::scan::table_reads::can_be_read;
+use crate::scan::table_reads::{ReadRequest, Request};
+use crate::sql::value::Row;
 #[cfg(not(verus_only))]
 use crossbeam_queue::SegQueue;
 #[cfg(not(verus_only))]

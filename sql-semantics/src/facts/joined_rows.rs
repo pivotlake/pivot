@@ -1,10 +1,10 @@
 //! Facts about joins that several proofs share.
 
-use crate::expression::Expression;
-use crate::operator::{evaluate_each, filter, pair_with_each, passes_all, product, project};
-use crate::projected_rows::project_both;
-use crate::row_bags::{find_item_with_row, rows_of_items};
-use crate::value::{Row, Rows};
+use crate::facts::projected_rows::project_both;
+use crate::facts::row_bags::{find_item_with_row, rows_of_items};
+use crate::sql::expression::Expression;
+use crate::sql::operator::{evaluate_each, filter, pair_with_each, passes_all, product, project};
+use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

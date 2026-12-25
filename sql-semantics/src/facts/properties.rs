@@ -1,17 +1,17 @@
 //! Facts that must hold if the definitions are right, proved for every input.
 
-use crate::aggregated_values::{extreme_is_found, sum_adds_a_row};
-use crate::expression::{
+use crate::facts::aggregated_values::{extreme_is_found, sum_adds_a_row};
+use crate::facts::joined_rows::join_two_rows;
+use crate::sql::expression::{
     CompareType, Expression, and, are_conditions, compare, evaluate, find_time_bucket, is_infinite,
     not, or,
 };
-use crate::joined_rows::join_two_rows;
-use crate::operator::{
+use crate::sql::operator::{
     AggregateFunction, SortKey, aggregate, comes_before, evaluate_aggregate, evaluate_aggregates,
     evaluate_each, evaluate_group_key, filter, limit, pair_with_each, passes_all, product, project,
     select_group, smaller_of, sort, take_rows,
 };
-use crate::value::{Row, Rows, Value};
+use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

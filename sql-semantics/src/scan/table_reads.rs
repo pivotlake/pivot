@@ -4,8 +4,8 @@
 //! in batches, in any order, and a batch can have the rows of only a part of it.
 
 #[cfg(verus_only)]
-use crate::batch::{has_columns, pick_columns};
-use crate::value::Row;
+use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::sql::value::Row;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

@@ -1,14 +1,14 @@
 //! The range of time that a panel shows.
 
-use crate::batch::Microseconds;
+use crate::pipeline::batch::Microseconds;
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or};
+use crate::pipeline::batch::{ColumnValue, is_null_or};
 #[cfg(verus_only)]
-use crate::expression::{CompareType, Expression, evaluate};
+use crate::sql::expression::{CompareType, Expression, evaluate};
 #[cfg(verus_only)]
-use crate::operator::passes_all;
+use crate::sql::operator::passes_all;
 #[cfg(verus_only)]
-use crate::value::{Row, Value};
+use crate::sql::value::{Row, Value};
 use vstd::prelude::*;
 
 verus! {

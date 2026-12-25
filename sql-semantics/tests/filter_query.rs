@@ -5,10 +5,10 @@ mod common;
 use common::{ROWS_PER_ROW_GROUP, create_rows, sort_rows, write_table};
 use dispatch::{Dispatch, Projection, RecordBatchOperatorSpec};
 use parquet_engine::table_input;
-use sql_semantics::batch::Batch;
 use sql_semantics::examples::filter_query::answer_query;
 use sql_semantics::examples::integer_equals::IntegerEquals;
-use sql_semantics::parquet_scan::{ParquetScan, UnsupportedScan};
+use sql_semantics::pipeline::batch::Batch;
+use sql_semantics::scan::parquet_scan::{ParquetScan, UnsupportedScan};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 

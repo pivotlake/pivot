@@ -132,10 +132,10 @@ pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
             "\
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
-use sql_semantics::batch::*;
-use sql_semantics::expression::*;
-use sql_semantics::operator::*;
-use sql_semantics::value::*;
+use sql_semantics::pipeline::batch::*;
+use sql_semantics::sql::expression::*;
+use sql_semantics::sql::operator::*;
+use sql_semantics::sql::value::*;
 use vstd::prelude::*;
 
 verus! {{

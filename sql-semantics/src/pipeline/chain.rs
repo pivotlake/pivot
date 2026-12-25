@@ -10,10 +10,10 @@
 //! does. If an operator fails, so does the query, and nothing it sent counts.
 
 #[cfg(not(verus_only))]
-use crate::run_on_dispatch::{CreateOperator, ReturningChannel, RunOperatorFactory};
-use crate::verified_operator::{OperatorDefinition, VerifiedOperator};
+use crate::pipeline::run_on_dispatch::{CreateOperator, ReturningChannel, RunOperatorFactory};
+use crate::pipeline::verified_operator::{OperatorDefinition, VerifiedOperator};
 #[cfg(verus_only)]
-use crate::verified_operator::{Taken, items_sent, items_taken};
+use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
 #[cfg(not(verus_only))]
 use dispatch::{
     Built, ChannelFactory, OperatorFactory, OperatorSpec, StealableChannelFactory, stealable_fifo,

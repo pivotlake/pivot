@@ -2,13 +2,13 @@
 
 use super::query_definition::QueryDefinition;
 #[cfg(verus_only)]
-use crate::batch::is_null_or;
+use crate::pipeline::batch::is_null_or;
 #[cfg(verus_only)]
-use crate::expression::{CompareType, Expression};
+use crate::sql::expression::{CompareType, Expression};
 #[cfg(verus_only)]
-use crate::operator::filter;
+use crate::sql::operator::filter;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
+use crate::sql::value::{Row, Rows, Value};
 use vstd::prelude::*;
 
 verus! {

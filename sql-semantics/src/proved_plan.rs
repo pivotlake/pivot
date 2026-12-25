@@ -2,8 +2,8 @@
 //!
 //! Verus does not read this file.
 
-use crate::chain::Chain;
-use crate::parquet_scan::{ParquetScan, UnsupportedScan};
+use crate::pipeline::chain::Chain;
+use crate::scan::parquet_scan::{ParquetScan, UnsupportedScan};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field, Schema};

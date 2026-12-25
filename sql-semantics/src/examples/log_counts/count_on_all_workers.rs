@@ -18,29 +18,29 @@ use super::count_services::{
     CountServicesDefinition, by_service, count_star, is_log_row, rows_counted, rows_to_count,
 };
 #[cfg(verus_only)]
-use crate::arrivals::each_item_is_in_a_list;
+use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::batch::{Batch, ColumnValue, Microseconds, is_null_or, pick_columns};
-use crate::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
 #[cfg(verus_only)]
-use crate::chain::{
+use crate::facts::row_bags::rows_of_items;
+#[cfg(verus_only)]
+use crate::pipeline::batch::{Batch, ColumnValue, Microseconds, is_null_or, pick_columns};
+use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+#[cfg(verus_only)]
+use crate::pipeline::chain::{
     arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
 #[cfg(verus_only)]
-use crate::expression::Expression;
-#[cfg(verus_only)]
-use crate::operator::{aggregate, evaluate_each, filter, passes_all, project};
-#[cfg(verus_only)]
-use crate::projected_rows::{all_columns_are_the_row, read_columns};
+use crate::pipeline::verified_operator::OperatorDefinition;
 #[cfg(verus_only)]
 use crate::query::table_rows;
+use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::row_bags::rows_of_items;
-use crate::scan_operators::Table;
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::value::{Row, Rows};
+use crate::sql::operator::{aggregate, evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
-use crate::verified_operator::OperatorDefinition;
+use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 
 verus! {

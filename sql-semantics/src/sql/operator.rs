@@ -1,7 +1,7 @@
 //! Which rows each step of a plan returns.
 
-use crate::expression::{CompareType, Expression, compare, evaluate};
-use crate::value::{Row, Rows, Value};
+use crate::sql::expression::{CompareType, Expression, compare, evaluate};
+use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

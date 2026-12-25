@@ -1,6 +1,6 @@
 //! What an expression evaluates to on one row.
 
-use crate::value::{Row, Value, is_text_before};
+use crate::sql::value::{Row, Value, is_text_before};
 use vstd::prelude::*;
 
 verus! {
