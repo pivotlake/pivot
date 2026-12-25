@@ -14,6 +14,10 @@ use super::locate_rows::{
     LocatesRows, are_located_for, rows_of_batch, rows_of_batches, rows_of_one_batch,
     rows_of_two_located_lists,
 };
+#[cfg(verus_only)]
+use crate::arrivals::{
+    a_list_is_part_of_all, each_item_is_in_a_list, received_items_are_for_the_worker,
+};
 use crate::batch::Batch;
 use crate::chain::{Chain, ReturnsToWorker, StepFactory};
 #[cfg(verus_only)]
@@ -114,49 +118,6 @@ spec fn batch_rows_for<B: Batch>(w: int) -> spec_fn(LocatedBatch<B>) -> Multiset
         } else {
             Multiset::empty()
         }
-}
-
-proof fn each_item_is_in_a_list<T>(lists: Seq<Seq<T>>, i: int)
-    requires
-        0 <= i < lists.flatten_alt().len(),
-    ensures
-        exists|l: int, j: int|
-            0 <= l < lists.len() && 0 <= j < lists[l].len() && #[trigger] lists[l][j]
-                == lists.flatten_alt()[i],
-    decreases lists.len(),
-{
-    if lists.len() > 0 {
-        let earlier = lists.drop_last();
-        let earlier_count = earlier.flatten_alt().len();
-        if i < earlier_count {
-            each_item_is_in_a_list(earlier, i);
-            let (l, j) = choose|l: int, j: int|
-                0 <= l < earlier.len() && 0 <= j < earlier[l].len() && #[trigger] earlier[l][j]
-                    == earlier.flatten_alt()[i];
-            assert(lists[l][j] == lists.flatten_alt()[i]);
-        } else {
-            assert(lists[lists.len() - 1][i - earlier_count] == lists.flatten_alt()[i]);
-        }
-    }
-}
-
-proof fn a_list_is_part_of_all<T>(lists: Seq<Seq<T>>, l: int, j: int)
-    requires
-        0 <= l < lists.len(),
-        0 <= j < lists[l].len(),
-    ensures
-        lists.flatten_alt().contains(lists[l][j]),
-    decreases lists.len(),
-{
-    let earlier = lists.drop_last();
-    let earlier_items = earlier.flatten_alt();
-    if l < lists.len() - 1 {
-        a_list_is_part_of_all(earlier, l, j);
-        let i = earlier_items.index_of(lists[l][j]);
-        assert(lists.flatten_alt()[i] == lists[l][j]);
-    } else {
-        assert(lists.flatten_alt()[earlier_items.len() + j] == lists[l][j]);
-    }
 }
 
 proof fn hiding_info_of_sent_items<I, T>(history: Seq<Taken<I, WithInfo<Reader, T>>>)
@@ -626,26 +587,6 @@ proof fn decoders_keep_the_reader<R: DecodeRange, B: Batch>(
     }
 }
 
-proof fn received_items_are_for_the_worker<T: ReturnsToWorker>(
-    sent: Seq<Seq<T>>,
-    received: Seq<Seq<T>>,
-    w: int,
-    is_finished: bool,
-)
-    requires
-        arrives_at_its_worker(sent, received, is_finished),
-        0 <= w < received.len(),
-    ensures
-        forall|i: int| 0 <= i < received[w].len() ==> (#[trigger] received[w][i]).worker() == w,
-{
-    let sent_to_it = sent.flatten_alt().to_multiset().filter(|item: T| item.worker() == w);
-    assert forall|i: int| 0 <= i < received[w].len() implies (
-    #[trigger] received[w][i]).worker() == w by {
-        assert(received[w].to_multiset().contains(received[w][i]));
-        assert(sent_to_it.contains(received[w][i]));
-    }
-}
-
 /// The rows of a request end up at the worker that read them.
 proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
     sent: Seq<Seq<P>>,
@@ -701,8 +642,8 @@ proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
 
 /// Whether all that `chain` sends names one of the workers.
 pub open spec fn names_a_worker<T: ReturnsToWorker + Send + 'static>(chain: Chain<T>) -> bool {
-    forall|sent: Seq<Seq<T>>, w: int, i: int|
-        chain.can_send(sent, false) && 0 <= w < sent.len() && 0 <= i < sent[w].len() ==> 0 <= (
+    forall|sent: Seq<Seq<T>>, is_finished: bool, w: int, i: int|
+        #[trigger] chain.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i < sent[w].len() ==> 0 <= (
         #[trigger] sent[w][i]).worker() < chain.worker_count()
 }
 
@@ -899,8 +840,8 @@ pub fn turn_pages_into_rows<
     let range_channels = ranges.stealable_fifo();
     let rows = ranges.chain(range_channels, wrapped_decoders, Ghost(keeping_decoders));
     proof {
-        assert forall|batches: Seq<Seq<LocatedBatch<B>>>, w: int, i: int|
-            rows.can_send(batches, false) && 0 <= w < batches.len() && 0 <= i
+        assert forall|batches: Seq<Seq<LocatedBatch<B>>>, is_finished: bool, w: int, i: int|
+            #[trigger] rows.can_send(batches, is_finished) && 0 <= w < batches.len() && 0 <= i
                 < batches[w].len() implies 0 <= (#[trigger] batches[w][i]).worker()
             < rows.worker_count() by {
             let (cut, stolen) = choose|
@@ -909,13 +850,13 @@ pub fn turn_pages_into_rows<
             |
                 {
                     &&& cut.len() == worker_count
-                    &&& #[trigger] ranges.can_send(cut, false)
-                    &&& #[trigger] arrives_at_any_worker(cut, stolen, false)
-                    &&& steps_can_send(keeping_decoders, stolen, batches, false)
+                    &&& #[trigger] ranges.can_send(cut, is_finished)
+                    &&& #[trigger] arrives_at_any_worker(cut, stolen, is_finished)
+                    &&& steps_can_send(keeping_decoders, stolen, batches, is_finished)
                 };
             let read = choose|read: Seq<Seq<P>>| #[trigger]
-                steps_can_send(cutters, read, cut, false);
-            batches_have_a_reader(read, cut, stolen, batches, w, i, false);
+                steps_can_send(cutters, read, cut, is_finished);
+            batches_have_a_reader(read, cut, stolen, batches, w, i, is_finished);
         }
         assert forall|
             batches: Seq<Seq<LocatedBatch<B>>>,

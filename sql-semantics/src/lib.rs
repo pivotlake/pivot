@@ -18,7 +18,7 @@
 //! - `scan_steps` says what pivot promises about a scan, from the requests to the
 //!   batches. `parquet_scan` is the code behind it, for a Parquet table.
 //!
-//! - `examples::pivot_plan` says which rows a plan returns. Pivot writes such a module
+//! - Each `pivot_plan` says which rows a plan returns. Pivot writes such a module
 //!   for a plan, and `proved_plan` runs a chain in place of a plan only if pivot
 //!   writes the module that the chain is proved for. The chain is proved for any row
 //!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
@@ -29,9 +29,11 @@
 //! `#[cfg(not(verus_only))]`.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
-//! definitions are right, `row_bags` has facts that other proofs share, and `examples`
-//! has a whole query written against the interfaces: `answer_plan` builds the chain for
-//! it, and ensures that the chain returns the rows of the plan.
+//! definitions are right. `row_bags`, `group_bags`, `projected_rows` and `arrivals` have
+//! facts that other proofs share. `examples` has two whole queries written against the
+//! interfaces: `answer_plan` returns the rows that pass some conditions, and `log_counts`
+//! counts them in groups. An `answer_plan` builds the chain for a query, and ensures that
+//! the chain returns the rows of the plan.
 //!
 //! Check everything with:
 //!
@@ -44,7 +46,8 @@
 
 // Without the proofs, the parameters, variables and fields only they use are left
 // over, and Verus writes `Pair { left }` out as `Pair { left: left }`.
-// It cannot read `if let .. && ..` yet, so those are nested.
+// It cannot read `if let .. && ..` yet, so those are nested. What a loop has done so far is
+// said by its index, and Verus knows more about a `Vec` than about a slice.
 #![cfg_attr(
     not(verus_only),
     allow(
@@ -52,6 +55,8 @@
         dead_code,
         non_shorthand_field_patterns,
         clippy::collapsible_if,
+        clippy::needless_range_loop,
+        clippy::ptr_arg,
         clippy::too_many_arguments
     )
 )]
@@ -73,6 +78,8 @@ macro_rules! trusted_body {
     };
 }
 
+#[cfg(verus_only)]
+pub mod arrivals;
 #[cfg(not(verus_only))]
 mod arrow_batch;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -105,6 +112,10 @@ pub mod table_reads;
 pub mod value;
 
 pub mod examples;
+#[cfg(verus_only)]
+pub mod group_bags;
+#[cfg(verus_only)]
+pub mod projected_rows;
 #[cfg(verus_only)]
 mod properties;
 #[cfg(verus_only)]

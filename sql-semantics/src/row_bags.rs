@@ -450,4 +450,161 @@ pub proof fn items_without_rows_do_not_matter<T, V>(
     }
 }
 
+/// Items that have the same rows, one by one, have the same rows together.
+pub proof fn same_rows_of_each<T, U, V>(
+    first: Seq<T>,
+    rows_of_first: spec_fn(T) -> Multiset<V>,
+    second: Seq<U>,
+    rows_of_second: spec_fn(U) -> Multiset<V>,
+)
+    requires
+        first.len() == second.len(),
+        forall|i: int|
+            0 <= i < first.len() ==> rows_of_first(#[trigger] first[i]) == rows_of_second(
+                second[i],
+            ),
+    ensures
+        rows_of_items(first, rows_of_first) == rows_of_items(second, rows_of_second),
+    decreases first.len(),
+{
+    if first.len() > 0 {
+        let (others, other) = (first.drop_last(), second.drop_last());
+        assert forall|i: int| 0 <= i < others.len() implies rows_of_first(#[trigger] others[i])
+            == rows_of_second(other[i]) by {
+            assert(others[i] == first[i]);
+        }
+        same_rows_of_each(others, rows_of_first, other, rows_of_second);
+        assert(rows_of_first(first[first.len() - 1]) == rows_of_second(second.last()));
+    }
+}
+
+/// If only `lists[l]` can hold `item`, then all lists together hold it as often as that one,
+/// or never if there is no such list.
+pub proof fn item_is_only_in_its_list<T>(lists: Seq<Seq<T>>, l: int, item: T)
+    requires
+        forall|other: int|
+            0 <= other < lists.len() && other != l ==> !(#[trigger] lists[other]).contains(item),
+    ensures
+        lists.flatten_alt().to_multiset().count(item) == if 0 <= l < lists.len() {
+            lists[l].to_multiset().count(item)
+        } else {
+            0
+        },
+    decreases lists.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    if lists.len() > 0 {
+        let earlier = lists.drop_last();
+        assert forall|other: int| 0 <= other < earlier.len() && other != l implies !(
+        #[trigger] earlier[other]).contains(item) by {
+            assert(earlier[other] == lists[other]);
+        }
+        item_is_only_in_its_list(earlier, l, item);
+        vstd::seq_lib::lemma_multiset_commutative(earlier.flatten_alt(), lists.last());
+        assert(lists[lists.len() - 1] == lists.last());
+        if l != lists.len() - 1 {
+            assert(!lists.last().to_multiset().contains(item));
+        }
+    } else {
+        assert(lists.flatten_alt() =~= Seq::empty());
+        assert(!lists.flatten_alt().contains(item));
+    }
+}
+
+pub proof fn filtering_a_list_filters_its_bag<T>(items: Seq<T>, is_included: spec_fn(T) -> bool)
+    ensures
+        items.filter(is_included).to_multiset() == items.to_multiset().filter(is_included),
+    decreases items.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    reveal(Seq::filter);
+    if items.len() == 0 {
+        assert(items.filter(is_included).to_multiset() =~= items.to_multiset().filter(
+            is_included,
+        ));
+    } else {
+        filtering_a_list_filters_its_bag(items.drop_last(), is_included);
+        assert(items =~= items.drop_last().push(items.last()));
+        assert(items.filter(is_included).to_multiset() =~= items.to_multiset().filter(
+            is_included,
+        ));
+    }
+}
+
+/// If one item gets more rows, all together get as many more.
+pub proof fn one_item_gets_more<T, V>(
+    before: Seq<T>,
+    after: Seq<T>,
+    i: int,
+    rows_of: spec_fn(T) -> Multiset<V>,
+    more: Multiset<V>,
+)
+    requires
+        0 <= i < before.len(),
+        after == before.update(i, after[i]),
+        rows_of(after[i]) == rows_of(before[i]).add(more),
+    ensures
+        rows_of_items(after, rows_of) == rows_of_items(before, rows_of).add(more),
+{
+    take_item_out(before, i, rows_of);
+    take_item_out(after, i, rows_of);
+    assert(after.remove(i) =~= before.remove(i));
+    assert(rows_of_items(after, rows_of) =~= rows_of_items(before, rows_of).add(more));
+}
+
+/// Which of `items` has `row`.
+pub proof fn find_item_with_row<T, V>(
+    items: Seq<T>,
+    rows_of: spec_fn(T) -> Multiset<V>,
+    row: V,
+) -> (i: int)
+    requires
+        rows_of_items(items, rows_of).count(row) > 0,
+    ensures
+        0 <= i < items.len(),
+        rows_of(items[i]).count(row) > 0,
+    decreases items.len(),
+{
+    if rows_of(items.last()).count(row) > 0 {
+        items.len() - 1
+    } else {
+        find_item_with_row(items.drop_last(), rows_of, row)
+    }
+}
+
+pub proof fn rows_of_one_item_are_among_all<T, V>(
+    items: Seq<T>,
+    i: int,
+    rows_of: spec_fn(T) -> Multiset<V>,
+)
+    requires
+        0 <= i < items.len(),
+    ensures
+        rows_of(items[i]).subset_of(rows_of_items(items, rows_of)),
+{
+    take_item_out(items, i, rows_of);
+}
+
+/// It does not matter whether rows are left out of each item or of all items together.
+pub proof fn filtering_each_item_filters_all<T, V>(
+    items: Seq<T>,
+    rows_of: spec_fn(T) -> Multiset<V>,
+    is_included: spec_fn(V) -> bool,
+)
+    ensures
+        rows_of_items(items, |item: T| rows_of(item).filter(is_included)) == rows_of_items(
+            items,
+            rows_of,
+        ).filter(is_included),
+    decreases items.len(),
+{
+    let filtered = |item: T| rows_of(item).filter(is_included);
+    if items.len() > 0 {
+        filtering_each_item_filters_all(items.drop_last(), rows_of, is_included);
+    }
+    assert(rows_of_items(items, filtered) =~= rows_of_items(items, rows_of).filter(is_included));
+}
+
 } // verus!

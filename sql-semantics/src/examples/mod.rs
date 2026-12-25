@@ -6,12 +6,15 @@ pub mod answer_plan;
 pub mod carry_info;
 pub mod filter_columns_first;
 pub mod filter_query;
+pub mod hash_index;
 pub mod integer_equals;
 pub mod locate_rows;
+pub mod log_counts;
 pub mod passing_rows;
 pub mod pending_reads;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod pivot_plan;
 pub mod return_rows;
+pub mod scan_table;
 pub mod split_rows;

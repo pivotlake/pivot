@@ -35,6 +35,10 @@ pub fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<Pa
 
 /// Rows that count up in the first column. The second holds NULL, or the hundreds of the
 /// row, so that no row group but the first has a value below 2000.
+#[allow(
+    dead_code,
+    reason = "each test file is compiled on its own, and not all use it"
+)]
 pub fn create_rows(row_count: usize) -> RecordBatch {
     let rows = 0..row_count as i64;
     let hundreds = rows.clone().map(|row| (row % 3 != 0).then_some(row / 100));
