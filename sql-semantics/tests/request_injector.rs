@@ -5,23 +5,24 @@ mod common;
 use arrow_array::RecordBatch;
 use common::{ROWS_PER_ROW_GROUP, create_rows, sort_rows, write_table};
 use dispatch::{Dispatch, copy_out};
+use parquet_engine::ParquetTable;
 use sql_semantics::examples::return_rows::turn_pages_into_rows;
 use sql_semantics::parquet_scan::ParquetScan;
 use sql_semantics::scan_steps::Table;
 use sql_semantics::table_reads::{ReadRequest, RowSelection};
 use std::ops::Range;
+use std::sync::Arc;
 use vstd::prelude::Ghost;
 
 /// Runs a scan for the `first` requests, and for those `sent` by one worker before it
 /// closes. Returns each batch with the columns its request asked for.
 fn scan(
-    rows: &RecordBatch,
+    dispatch: &Dispatch,
+    table: &Arc<ParquetTable>,
     first: Vec<ReadRequest>,
     sent: Vec<ReadRequest>,
 ) -> Vec<(Vec<usize>, RecordBatch)> {
-    let dispatch = Dispatch::spin_up(4, 256, None);
-    let (_directory, table) = write_table(&dispatch, rows);
-    let scan = ParquetScan::new(dispatch.dispatcher(), table).unwrap();
+    let scan = ParquetScan::new(dispatch.dispatcher(), table.clone()).unwrap();
     let (injector, mut senders) = scan.create_injector(first, Ghost::assume_new());
     for request in sent {
         senders[0].send(request);
@@ -34,16 +35,12 @@ fn scan(
         scan.create_range_cutters(),
         scan.create_decoders(),
         Ghost::assume_new(),
-    )
-    .into_spec()
-    .map_each(|located| {
+    );
+    let batches = batches.into_spec().map_each(|located| {
         let columns = located.location.request.columns().to_vec();
         Ok((columns, copy_out(&located.batch)?))
-    })
-    .collect()
-    .unwrap();
-    dispatch.exit();
-    batches
+    });
+    batches.collect().unwrap()
 }
 
 fn request_row_groups(row_groups: Range<usize>) -> Vec<ReadRequest> {
@@ -57,9 +54,12 @@ fn request_row_groups(row_groups: Range<usize>) -> Vec<ReadRequest> {
 
 #[test]
 fn reads_the_first_requests_after_closing() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(3 * ROWS_PER_ROW_GROUP);
+    let (_directory, table) = write_table(&dispatch, &rows);
 
-    let batches = scan(&rows, request_row_groups(0..3), vec![]);
+    let batches = scan(&dispatch, &table, request_row_groups(0..3), vec![]);
+    dispatch.exit();
 
     let batches: Vec<_> = batches.into_iter().map(|(_, batch)| batch).collect();
     assert_eq!(sort_rows(&batches), rows);
@@ -67,9 +67,12 @@ fn reads_the_first_requests_after_closing() {
 
 #[test]
 fn reads_what_a_worker_sent_before_closing() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(12 * ROWS_PER_ROW_GROUP);
+    let (_directory, table) = write_table(&dispatch, &rows);
 
-    let batches = scan(&rows, vec![], request_row_groups(0..12));
+    let batches = scan(&dispatch, &table, vec![], request_row_groups(0..12));
+    dispatch.exit();
 
     let batches: Vec<_> = batches.into_iter().map(|(_, batch)| batch).collect();
     assert_eq!(sort_rows(&batches), rows);
@@ -77,14 +80,17 @@ fn reads_what_a_worker_sent_before_closing() {
 
 #[test]
 fn a_batch_has_its_request_when_two_begin_with_the_same_column() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(20_000);
+    let (_directory, table) = write_table(&dispatch, &rows);
     let requests = [vec![0, 1], vec![0, 2]].map(|columns| ReadRequest {
         row_group: 0,
         columns,
         selection: RowSelection::All,
     });
 
-    let batches = scan(&rows, requests.into(), vec![]);
+    let batches = scan(&dispatch, &table, requests.into(), vec![]);
+    dispatch.exit();
 
     for columns in [vec![0, 1], vec![0, 2]] {
         let of_request = batches

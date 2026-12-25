@@ -13,9 +13,11 @@ use crate::value::Row;
 #[cfg(not(verus_only))]
 use crossbeam_queue::SegQueue;
 #[cfg(not(verus_only))]
+use dispatch::waker::waker_set;
+#[cfg(not(verus_only))]
 use dispatch::{OperatorBuildContext, Receiver, RootChannelFactory};
 #[cfg(not(verus_only))]
-use parquet_engine::{ParquetTable, QueryRowGroupMetadata};
+use parquet_engine::{ParquetTable, QueryRowGroupMetadata, RowGroupInjectorFactory};
 #[cfg(not(verus_only))]
 use std::sync::Arc;
 #[cfg(not(verus_only))]
@@ -25,9 +27,19 @@ use vstd::prelude::*;
 #[cfg(not(verus_only))]
 struct SharedRequests {
     table: Arc<ParquetTable>,
-    /// Sent before the query runs. Any worker takes them.
-    first_requests: SegQueue<QueryRowGroupMetadata>,
+    /// Those sent before the query runs that are expected to be in memory. Any worker
+    /// takes them.
+    first_in_memory: RowGroupInjectorFactory,
+    /// The others that were sent before the query runs.
+    first_to_read: RowGroupInjectorFactory,
     by_worker: Vec<WorkerRequests>,
+}
+
+#[cfg(not(verus_only))]
+impl SharedRequests {
+    fn are_all_first_taken(&self) -> bool {
+        self.first_in_memory.is_empty() && self.first_to_read.is_empty()
+    }
 }
 
 /// What only one worker uses.
@@ -173,8 +185,8 @@ impl RequestSender {
             ).len(),
     {
         trusted_body!({
-            let is_all_taken = self.shared.first_requests.is_empty();
-            is_all_taken.then(|| self.worker_requests().taken.load(Ordering::Relaxed))
+            let are_all_taken = self.shared.are_all_first_taken();
+            are_all_taken.then(|| self.worker_requests().taken.load(Ordering::Relaxed))
         })
     }
 }
@@ -238,19 +250,20 @@ impl RequestInjector {
         table: Arc<ParquetTable>,
         first_requests: Vec<ReadRequest>,
         worker_count: usize,
+        node_count: usize,
     ) -> (Self, Vec<RequestSender>) {
         let first_requests = first_requests
             .into_iter()
             .map(|request| create_read(&table, request))
-            .collect::<Vec<_>>();
+            .collect();
+        let (first_in_memory, first_to_read) =
+            RowGroupInjectorFactory::from_reads(first_requests, node_count);
         let shared = Arc::new(SharedRequests {
             table,
-            first_requests: SegQueue::new(),
+            first_in_memory,
+            first_to_read,
             by_worker: (0..worker_count).map(|_| Default::default()).collect(),
         });
-        for read in first_requests {
-            shared.first_requests.push(read);
-        }
         let senders = (0..worker_count).map(|worker| RequestSender {
             shared: shared.clone(),
             worker,
@@ -263,12 +276,23 @@ impl RequestInjector {
         &self.shared.table
     }
 
-    /// What the fetcher of `worker` takes its reads from.
-    pub(crate) fn create_receiver(&self, worker: usize) -> RequestReceiver {
-        RequestReceiver {
+    /// What the fetcher of `worker` takes when it has nothing else to do: requests that
+    /// are expected to be in memory.
+    pub(crate) fn create_in_memory_receiver(&self, worker: usize) -> FirstRequestsFactory {
+        FirstRequestsFactory {
+            injector: self.shared.first_in_memory.clone(),
             shared: self.shared.clone(),
             worker,
         }
+    }
+
+    /// What the fetcher of `worker` takes its reads from.
+    pub(crate) fn create_receiver(&self, worker: usize) -> RequestReceiverFactory {
+        RequestReceiverFactory(FirstRequestsFactory {
+            injector: self.shared.first_to_read.clone(),
+            shared: self.shared.clone(),
+            worker,
+        })
     }
 }
 
@@ -280,17 +304,85 @@ impl RequestSender {
 }
 
 #[cfg(not(verus_only))]
-pub(crate) struct RequestReceiver {
+pub(crate) struct FirstRequestsFactory {
+    injector: RowGroupInjectorFactory,
     shared: Arc<SharedRequests>,
     worker: usize,
 }
 
 #[cfg(not(verus_only))]
-impl RootChannelFactory<QueryRowGroupMetadata> for RequestReceiver {
-    type Receiver = Self;
+impl RootChannelFactory<QueryRowGroupMetadata> for FirstRequestsFactory {
+    type Receiver = FirstRequests;
 
-    fn build(self, _context: &OperatorBuildContext) -> Self {
-        self
+    fn build(self, context: &OperatorBuildContext) -> FirstRequests {
+        FirstRequests {
+            injector: self.injector.build(context),
+            shared: self.shared,
+            worker: self.worker,
+        }
+    }
+}
+
+/// Hands one worker requests that were sent before the query runs, and counts them.
+#[cfg(not(verus_only))]
+pub(crate) struct FirstRequests {
+    injector: <RowGroupInjectorFactory as RootChannelFactory<QueryRowGroupMetadata>>::Receiver,
+    shared: Arc<SharedRequests>,
+    worker: usize,
+}
+
+#[cfg(not(verus_only))]
+impl FirstRequests {
+    fn note_taken(&self) {
+        let WorkerRequests { taken, .. } = &self.shared.by_worker[self.worker];
+        taken.fetch_add(1, Ordering::Relaxed);
+        // The steps of another worker may have seen one left and wait for more. Now they
+        // can tell that none comes, but nothing else wakes a worker that sleeps.
+        if self.shared.are_all_first_taken() {
+            waker_set().notify_all();
+        }
+    }
+}
+
+#[cfg(not(verus_only))]
+impl Receiver<QueryRowGroupMetadata> for FirstRequests {
+    fn is_empty(&self) -> bool {
+        self.injector.is_empty()
+    }
+
+    fn try_recv(&self) -> Option<QueryRowGroupMetadata> {
+        self.injector.try_recv().inspect(|_| self.note_taken())
+    }
+
+    fn steal(&self) -> Option<QueryRowGroupMetadata> {
+        self.injector.steal().inspect(|_| self.note_taken())
+    }
+}
+
+#[cfg(not(verus_only))]
+pub(crate) struct RequestReceiverFactory(FirstRequestsFactory);
+
+#[cfg(not(verus_only))]
+impl RootChannelFactory<QueryRowGroupMetadata> for RequestReceiverFactory {
+    type Receiver = RequestReceiver;
+
+    fn build(self, context: &OperatorBuildContext) -> RequestReceiver {
+        RequestReceiver {
+            first_requests: self.0.build(context),
+        }
+    }
+}
+
+/// Hands one worker the requests it sent, and those sent before the query runs.
+#[cfg(not(verus_only))]
+pub(crate) struct RequestReceiver {
+    first_requests: FirstRequests,
+}
+
+#[cfg(not(verus_only))]
+impl RequestReceiver {
+    fn worker_requests(&self) -> &WorkerRequests {
+        &self.first_requests.shared.by_worker[self.first_requests.worker]
     }
 }
 
@@ -303,26 +395,18 @@ impl Receiver<QueryRowGroupMetadata> for RequestReceiver {
             requests,
             is_closed,
             ..
-        } = &self.shared.by_worker[self.worker];
-        is_closed.load(Ordering::Relaxed)
-            && requests.is_empty()
-            && self.shared.first_requests.is_empty()
+        } = self.worker_requests();
+        is_closed.load(Ordering::Relaxed) && requests.is_empty() && self.first_requests.is_empty()
     }
 
     /// The worker's own requests come first, so that it gets done with the row groups
     /// it has begun.
     fn try_recv(&self) -> Option<QueryRowGroupMetadata> {
-        let WorkerRequests {
-            requests, taken, ..
-        } = &self.shared.by_worker[self.worker];
-        requests.pop().or_else(|| {
-            let read = self.shared.first_requests.pop()?;
-            taken.fetch_add(1, Ordering::Relaxed);
-            Some(read)
-        })
+        let own_request = self.worker_requests().requests.pop();
+        own_request.or_else(|| self.first_requests.try_recv())
     }
 
     fn steal(&self) -> Option<QueryRowGroupMetadata> {
-        None
+        self.first_requests.steal()
     }
 }

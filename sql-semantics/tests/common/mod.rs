@@ -6,6 +6,7 @@ use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use dispatch::Dispatch;
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use parquet_engine::ParquetTable;
 use std::fs::File;
@@ -20,6 +21,7 @@ pub fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<Pa
         .set_max_row_group_row_count(Some(ROWS_PER_ROW_GROUP))
         .set_data_page_row_count_limit(7_000)
         .set_write_batch_size(1_000)
+        .set_compression(Compression::SNAPPY)
         .build();
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("data.parquet");

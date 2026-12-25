@@ -212,6 +212,28 @@ impl SpeculationGate {
     }
 }
 
+/// Push each row group into its affinity node's queue, in the given order:
+/// one of the first queues when the decompressed cache holds pages of it, so
+/// that it is expected to be in memory, and one of the second otherwise.
+fn split_by_expected_need(
+    row_groups: Vec<QueryRowGroupMetadata>,
+    node_count: usize,
+) -> (RowGroupQueues, RowGroupQueues) {
+    let create_queues = || (0..node_count).map(|_| Injector::new()).collect::<Vec<_>>();
+    let (in_memory_queues, io_row_group_queues) = (create_queues(), create_queues());
+    for row_group in row_groups {
+        let metadata = row_group.get_metadata();
+        let node = affinity_node(metadata, node_count);
+        let is_expected_in_memory = metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0;
+        if is_expected_in_memory {
+            in_memory_queues[node].push(row_group);
+        } else {
+            io_row_group_queues[node].push(row_group);
+        }
+    }
+    (Arc::new(in_memory_queues), Arc::new(io_row_group_queues))
+}
+
 impl RowGroupInjectorFactory {
     /// Creates the two factories of a scan of `table`: the first over the
     /// row groups expected to be in memory, the second over those expected to
@@ -233,10 +255,6 @@ impl RowGroupInjectorFactory {
         scan_order: Option<ScanOrder>,
         node_count: usize,
     ) -> (Self, Self, Option<Arc<AtomicUsize>>) {
-        let in_memory_queues: RowGroupQueues =
-            Arc::new((0..node_count).map(|_| Injector::new()).collect());
-        let io_row_group_queues: RowGroupQueues =
-            Arc::new((0..node_count).map(|_| Injector::new()).collect());
         let order = match &scan_order {
             Some(order) => steal_order(table, order),
             None => plain_scan_order(table, &projection),
@@ -255,17 +273,8 @@ impl RowGroupInjectorFactory {
                 remaining: AtomicUsize::new(row_groups.len()),
             })
         });
-        for row_group in row_groups {
-            let metadata = row_group.get_metadata();
-            let node = affinity_node(metadata, node_count);
-            let is_expected_in_memory =
-                metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0;
-            if is_expected_in_memory {
-                in_memory_queues[node].push(row_group);
-            } else {
-                io_row_group_queues[node].push(row_group);
-            }
-        }
+        let (in_memory_queues, io_row_group_queues) =
+            split_by_expected_need(row_groups, node_count);
         // In a Top-N scan no row group expected to need a read is claimed
         // while one expected to be in memory is left. The in-memory ones are
         // the cheap way to tighten the boundary, and a row group claimed
@@ -285,6 +294,33 @@ impl RowGroupInjectorFactory {
             speculation,
         };
         (in_memory_row_groups, io_row_groups, outstanding)
+    }
+
+    /// Creates the two factories for a given list of reads, which may read
+    /// different columns: the first over the reads expected to be in memory,
+    /// the second over those expected to need one. They are handed out in the
+    /// order of a plain scan (see [`plain_scan_order`]).
+    pub fn from_reads(mut reads: Vec<QueryRowGroupMetadata>, node_count: usize) -> (Self, Self) {
+        reads.sort_by_cached_key(|read| {
+            let cached_pages = &read.get_metadata().live_decompressed_pages;
+            Reverse((
+                cached_pages.load(Ordering::Relaxed),
+                read.compute_projected_bytes(),
+            ))
+        });
+        let (in_memory_queues, io_row_group_queues) = split_by_expected_need(reads, node_count);
+        let create = |row_group_queues| Self {
+            row_group_queues,
+            queues_claimed_first: None,
+            filter: None,
+            speculation: None,
+        };
+        (create(in_memory_queues), create(io_row_group_queues))
+    }
+
+    /// Whether every row group was claimed.
+    pub fn is_empty(&self) -> bool {
+        self.row_group_queues.iter().all(|queue| queue.is_empty())
     }
 }
 
@@ -512,6 +548,7 @@ impl RowGroupInjector {
 mod tests {
     use super::*;
     use crate::test_utils::dummy_row_group;
+    use arrow_schema::{DataType, Field, Schema};
 
     fn table_of(count: usize) -> Arc<ParquetTable> {
         Arc::new(ParquetTable::new(
@@ -547,7 +584,7 @@ mod tests {
         let dummy = dummy_row_group();
         Arc::new(RowGroupMetadata {
             open_file: dummy.open_file.clone(),
-            schema: dummy.schema.clone(),
+            schema: Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)])),
             columns: vec![crate::types::metadata::ColumnChunkMeta {
                 codec: crate::thrift::general::CompressionCodec::SNAPPY,
                 dictionary_page_offset: None,
@@ -569,6 +606,31 @@ mod tests {
             page_locations: Arc::from([]),
             live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    #[test]
+    fn given_reads_are_split_by_expected_need() {
+        let table = ParquetTable::new(vec![
+            sized_row_group(10),
+            sized_row_group(30),
+            sized_row_group(20),
+        ]);
+        table.row_groups[2]
+            .live_decompressed_pages
+            .store(1, Ordering::Relaxed);
+        let projection = Arc::new(Projection::columns([0]));
+        let reads = (0..3).map(|idx| {
+            QueryRowGroupMetadata::new(&table, idx, RowSelection::All, projection.clone())
+        });
+
+        let (in_memory, needs_read) = RowGroupInjectorFactory::from_reads(reads.collect(), 1);
+
+        let claim_all = |factory: RowGroupInjectorFactory| {
+            let claims = std::iter::from_fn(|| factory.row_group_queues[0].steal().success());
+            claims.map(|read| read.index()).collect::<Vec<_>>()
+        };
+        assert_eq!(claim_all(in_memory), vec![2]);
+        assert_eq!(claim_all(needs_read), vec![1, 0]);
     }
 
     #[test]

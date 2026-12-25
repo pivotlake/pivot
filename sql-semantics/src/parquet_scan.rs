@@ -138,30 +138,34 @@ impl Table for ParquetScan {
         first_requests: Vec<ReadRequest>,
         _can_follow: Ghost<FnSpec<(Request,), bool>>,
     ) -> (RequestInjector, Vec<RequestSender>) {
-        RequestInjector::create(self.table.clone(), first_requests, self.count_workers())
+        RequestInjector::create(
+            self.table.clone(),
+            first_requests,
+            self.count_workers(),
+            self.dispatcher.topology().node_count,
+        )
     }
 
     fn read_pages(&self, injector: RequestInjector) -> Chain<DecompressedPage> {
         let worker_count = self.count_workers();
         let topology = self.dispatcher.topology();
         let workers_left = Arc::new(AtomicUsize::new(worker_count));
-        let fetchers = shared_work_queue(worker_count).into_iter().enumerate().map(
-            |(worker, cache_misses)| {
-                RootUnaryOperatorFactory::new(
-                    RowGroupFetcherFactory::new(
-                        injector.table().get_read_medium(),
-                        true, // reads_ahead_of_cpu_work
-                        injector.create_receiver(worker),
-                        // Stays empty: only what comes in over the channel below can go
-                        // there, and with it to another worker.
-                        cache_misses,
-                    ),
-                    (),
-                    workers_left.clone(),
-                    self.dispatcher.plan_node_id(),
-                )
-            },
-        );
+        let fetchers = (0..worker_count).map(|worker| {
+            // What was expected to be in memory but is not has to stay with this worker,
+            // whose steps wait for it. So no other worker shares the queue for those.
+            let mut cache_misses = shared_work_queue(1).into_iter();
+            RootUnaryOperatorFactory::new(
+                RowGroupFetcherFactory::new(
+                    injector.table().get_read_medium(),
+                    true, // reads_ahead_of_cpu_work
+                    injector.create_receiver(worker),
+                    cache_misses.next().unwrap(),
+                ),
+                injector.create_in_memory_receiver(worker),
+                workers_left.clone(),
+                self.dispatcher.plan_node_id(),
+            )
+        });
         let decompressors = (0..worker_count).map(|_| DecompressorFactory {
             use_page_cache: true,
         });
