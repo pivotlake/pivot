@@ -3,9 +3,9 @@
 use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
 use super::super::scan_table::rows_in;
-use super::keyed_rows::{RowToJoin, RowsForWorker};
+use super::keyed_rows::{KeyedRow, RowsForWorker};
 #[cfg(verus_only)]
-use super::keyed_rows::{are_rows_for, is_row_for, view_rows};
+use super::keyed_rows::{are_rows_for, is_row_for, rows_in_item, view_rows};
 #[cfg(verus_only)]
 use crate::facts::arrivals::taking_in_and_sending_goes_on;
 #[cfg(verus_only)]
@@ -43,7 +43,7 @@ pub ghost struct SplitByKeyDefinition<R> {
     pub table: PhantomData<R>,
 }
 
-impl<B: Batch, R: RowToJoin> OperatorDefinition<LocatedBatch<B>, RowsForWorker> for SplitByKeyDefinition<R> {
+impl<B: Batch, R: KeyedRow> OperatorDefinition<LocatedBatch<B>, RowsForWorker<R>> for SplitByKeyDefinition<R> {
     open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
         forall|i: int|
             0 <= i < item.batch.rows().len() ==> R::is_readable(#[trigger] item.batch.rows()[i])
@@ -51,7 +51,7 @@ impl<B: Batch, R: RowToJoin> OperatorDefinition<LocatedBatch<B>, RowsForWorker> 
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<LocatedBatch<B>, RowsForWorker>>,
+        history: Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>>,
         is_finished: bool,
     ) -> bool {
         are_split_rows::<R>(
@@ -62,29 +62,28 @@ impl<B: Batch, R: RowToJoin> OperatorDefinition<LocatedBatch<B>, RowsForWorker> 
     }
 }
 
-/// Whether `items` have the rows `rows` of one table and none of the other.
-pub open spec fn are_split_rows<R: RowToJoin>(
-    items: Seq<RowsForWorker>,
+/// Whether `items` have the rows `rows`, each in an item for the worker of its key.
+pub open spec fn are_split_rows<R: KeyedRow>(
+    items: Seq<RowsForWorker<R>>,
     rows: Rows,
     worker_count: int,
 ) -> bool {
     &&& forall|i: int| 0 <= i < items.len() ==> (#[trigger] items[i]).is_right(worker_count)
-    &&& rows_of_items(items, R::rows_in()) == rows
-    &&& rows_of_items(items, R::other_rows_in()) == Multiset::<Row>::empty()
+    &&& rows_of_items(items, rows_in_item()) == rows
 }
 
-pub struct SplitByKey<B: Batch, R: RowToJoin> {
+pub struct SplitByKey<B: Batch, R: KeyedRow> {
     worker_count: usize,
     table: PhantomData<R>,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, RowsForWorker>>>,
+    history: Ghost<Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>>>,
 }
 
-spec fn rows_in_part<R: RowToJoin>() -> spec_fn(Vec<R>) -> Rows {
+spec fn rows_in_part<R: KeyedRow>() -> spec_fn(Vec<R>) -> Rows {
     |part: Vec<R>| view_rows(part@).to_multiset()
 }
 
 /// Whether part `w` has only rows for worker `w`.
-spec fn are_parts<R: RowToJoin>(parts: Seq<Vec<R>>, worker_count: int) -> bool {
+spec fn are_parts<R: KeyedRow>(parts: Seq<Vec<R>>, worker_count: int) -> bool {
     forall|w: int|
         0 <= w < parts.len() ==> are_rows_for(
             rows_in_part::<R>()(#[trigger] parts[w]),
@@ -94,7 +93,7 @@ spec fn are_parts<R: RowToJoin>(parts: Seq<Vec<R>>, worker_count: int) -> bool {
 }
 
 /// Splits the rows of a batch into a part for each worker.
-fn split_rows<B: Batch, R: RowToJoin>(batch: &B, worker_count: usize) -> (parts: Vec<Vec<R>>)
+fn split_rows<B: Batch, R: KeyedRow>(batch: &B, worker_count: usize) -> (parts: Vec<Vec<R>>)
     requires
         worker_count > 0,
         forall|i: int| 0 <= i < batch.rows().len() ==> R::is_readable(#[trigger] batch.rows()[i]),
@@ -171,7 +170,7 @@ fn split_rows<B: Batch, R: RowToJoin>(batch: &B, worker_count: usize) -> (parts:
     parts
 }
 
-impl<B: Batch, R: RowToJoin> SplitByKey<B, R> {
+impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
     pub fn create(worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
@@ -181,7 +180,7 @@ impl<B: Batch, R: RowToJoin> SplitByKey<B, R> {
                 worker_count: worker_count as int,
                 table: PhantomData,
             }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, RowsForWorker>>::empty(),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, RowsForWorker<R>>>::empty(),
     {
         let operator = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
         proof {
@@ -192,7 +191,7 @@ impl<B: Batch, R: RowToJoin> SplitByKey<B, R> {
     }
 }
 
-impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, SplitByKeyDefinition<R>> for SplitByKey<
+impl<B: Batch, R: KeyedRow> VerifiedOperator<LocatedBatch<B>, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<
     B,
     R,
 > {
@@ -202,14 +201,14 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
 
     closed spec fn invariant(&self) -> bool {
         &&& self.worker_count > 0
-        &&& OperatorDefinition::<LocatedBatch<B>, RowsForWorker>::allows(
+        &&& OperatorDefinition::<LocatedBatch<B>, RowsForWorker<R>>::allows(
             &self.definition(),
             self.history@,
             true,
         )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, RowsForWorker>> {
+    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>> {
         self.history@
     }
 
@@ -224,7 +223,7 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
         true
     }
 
-    fn consume<S: Sender<RowsForWorker>>(
+    fn consume<S: Sender<RowsForWorker<R>>>(
         &mut self,
         located: LocatedBatch<B>,
         sender: &mut S,
@@ -235,8 +234,8 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
         let ghost worker_count = self.worker_count as int;
         let ghost rows = rows_with_key::<B>()(located);
         let mut parts = split_rows::<B, R>(&located.batch, self.worker_count);
-        let ghost mut sent = Seq::<RowsForWorker>::empty();
-        assert(rows_of_items(sent, R::rows_in()).add(
+        let ghost mut sent = Seq::<RowsForWorker<R>>::empty();
+        assert(rows_of_items(sent, rows_in_item()).add(
             rows_of_items(parts@, rows_in_part::<R>()),
         ) =~= rows);
         while let Some(part) = parts.pop()
@@ -247,8 +246,8 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
                 are_parts(parts@, worker_count),
                 sender.identity() == old(sender).identity(),
                 sender.sent() == sent_before + sent,
-                are_split_rows::<R>(sent, rows_of_items(sent, R::rows_in()), worker_count),
-                rows_of_items(sent, R::rows_in()).add(rows_of_items(parts@, rows_in_part::<R>()))
+                are_split_rows::<R>(sent, rows_of_items(sent, rows_in_item()), worker_count),
+                rows_of_items(sent, rows_in_item()).add(rows_of_items(parts@, rows_in_part::<R>()))
                     == rows,
             ensures
                 parts.len() == 0,
@@ -271,21 +270,19 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
             if part.is_empty() {
                 assert(view_rows(part@) =~= Seq::empty());
                 assert(part_rows =~= Multiset::empty());
-                assert(rows_of_items(sent, R::rows_in()).add(
+                assert(rows_of_items(sent, rows_in_item()).add(
                     rows_of_items(parts@, rows_in_part::<R>()),
                 ) =~= rows);
                 continue;
             }
-            let item = R::send_to(parts.len(), part);
+            let item = RowsForWorker { worker: parts.len(), rows: part };
             sender.send(item)?;
             proof {
-                R::one_table_and_the_other(item, worker_count);
                 let sent_earlier = sent;
                 sent = sent.push(item);
                 assert(sent.drop_last() =~= sent_earlier);
                 assert(sender.sent() =~= sent_before + sent);
-                assert(rows_of_items(sent, R::other_rows_in()) =~= Multiset::empty());
-                assert(rows_of_items(sent, R::rows_in()).add(
+                assert(rows_of_items(sent, rows_in_item()).add(
                     rows_of_items(parts@, rows_in_part::<R>()),
                 ) =~= rows);
             }
@@ -293,15 +290,13 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
         self.history = Ghost(before.history@.push(Taken { item: located, sent }));
         proof {
             assert(rows_of_items(parts@, rows_in_part::<R>()) == Multiset::<Row>::empty());
-            assert(rows_of_items(sent, R::rows_in()) =~= rows);
+            assert(rows_of_items(sent, rows_in_item()) =~= rows);
             assert(sent_between(old(sender).sent(), sender.sent()) =~= sent);
             taking_in_and_sending_goes_on(before.history@, located, sent);
             let (taken, sent_earlier) = (items_taken(before.history@), items_sent(before.history@));
-            rows_of_both(sent_earlier, sent, R::rows_in());
-            rows_of_both(sent_earlier, sent, R::other_rows_in());
+            rows_of_both(sent_earlier, sent, rows_in_item());
             assert(taken.push(located).drop_last() =~= taken);
-            assert(rows_of_items(sent_earlier + sent, R::other_rows_in()) =~= Multiset::empty());
-            assert(rows_of_items(sent_earlier + sent, R::rows_in()) =~= rows_of_items(
+            assert(rows_of_items(sent_earlier + sent, rows_in_item()) =~= rows_of_items(
                 taken.push(located),
                 rows_with_key::<B>(),
             ));
@@ -309,7 +304,7 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
         Ok(())
     }
 
-    fn run<S: Sender<RowsForWorker>>(
+    fn run<S: Sender<RowsForWorker<R>>>(
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
@@ -320,7 +315,7 @@ impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, Sp
         Ok(false)
     }
 
-    fn finish<S: Sender<RowsForWorker>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RowsForWorker<R>>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

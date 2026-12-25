@@ -1,20 +1,19 @@
-//! The operator that joins the rows of one worker.
-//!
-//! The rows of the two tables come in any order. Each row is matched with the rows of the
-//! other table that came before it, and then kept for those that come after it.
+//! The operator that looks up the services of requests, and returns their teams.
 
 use super::super::log_counts::count_services::as_slice;
+use super::collect_services::ServiceTable;
+#[cfg(verus_only)]
+use super::collect_services::{are_tables_of, rows_in_table};
 #[cfg(verus_only)]
 use super::join_pairs::{
     all_matches_are_the_join, more_requests, more_services, no_match_returns_nothing,
-    requests_with_teams, row_of_pair,
+    requests_with_teams, row_of_pair, rows_for_other_workers_do_not_match,
 };
 #[cfg(verus_only)]
-use super::keyed_rows::{KeyedRow, requests_in, services_in, view_rows};
+use super::keyed_rows::{KeyedRow, rows_in_item, view_rows};
 use super::keyed_rows::{Request, RowsForWorker, Service};
-use super::match_rows::{RowsByKey, swap_pairs};
 #[cfg(verus_only)]
-use super::match_rows::{are_all_matches, swapped_matches_are_matches};
+use super::match_rows::are_all_matches;
 #[cfg(verus_only)]
 use crate::facts::arrivals::{rows_of_two_lists, taking_in_and_sending_goes_on};
 #[cfg(verus_only)]
@@ -22,6 +21,7 @@ use crate::facts::row_bags::rows_of_items;
 #[cfg(verus_only)]
 use crate::pipeline::batch::value_or_null;
 use crate::pipeline::batch::{Batch, NewColumn};
+use crate::pipeline::chain_after::AllSent;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
 };
@@ -31,6 +31,7 @@ use crate::pipeline::verified_operator::{
 };
 #[cfg(verus_only)]
 use crate::sql::value::Row;
+use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -42,26 +43,38 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 /// How many rows a batch has at most.
 const ROWS_PER_BATCH: usize = 8192;
 
-/// Returns the id and the team for each request and service with the same key.
-pub ghost struct JoinRequestsDefinition {}
+/// Returns the id and the team for each request and each of `services` with the same key.
+pub ghost struct FindTeamsDefinition {
+    pub services: Rows,
+    pub worker_count: int,
+}
 
-impl<B: Batch> OperatorDefinition<RowsForWorker, B> for JoinRequestsDefinition {
-    open spec fn accepts(&self, earlier: Seq<RowsForWorker>, item: RowsForWorker) -> bool {
-        true
+impl<B: Batch> OperatorDefinition<RowsForWorker<Request>, B> for FindTeamsDefinition {
+    open spec fn accepts(
+        &self,
+        earlier: Seq<RowsForWorker<Request>>,
+        item: RowsForWorker<Request>,
+    ) -> bool {
+        item.is_right(self.worker_count)
     }
 
-    open spec fn allows(&self, history: Seq<Taken<RowsForWorker, B>>, is_finished: bool) -> bool {
+    open spec fn allows(
+        &self,
+        history: Seq<Taken<RowsForWorker<Request>, B>>,
+        is_finished: bool,
+    ) -> bool {
         all_rows(items_sent(history)).to_multiset() == requests_with_teams(
-            rows_of_items(items_taken(history), requests_in()),
-            rows_of_items(items_taken(history), services_in()),
+            rows_of_items(items_taken(history), rows_in_item()),
+            self.services,
         )
     }
 }
 
-pub struct JoinRequests<B: Batch> {
-    requests: RowsByKey<Request>,
-    services: RowsByKey<Service>,
-    history: Ghost<Seq<Taken<RowsForWorker, B>>>,
+/// Keeps no requests. It only looks each one up in the tables.
+pub struct FindTeams<B: Batch> {
+    tables: AllSent<ServiceTable>,
+    definition: Ghost<FindTeamsDefinition>,
+    history: Ghost<Seq<Taken<RowsForWorker<Request>, B>>>,
 }
 
 /// Creates a batch with the rows of some of the pairs.
@@ -184,45 +197,45 @@ fn send_pairs<B: Batch, S: Sender<B>>(
     Ok(())
 }
 
-impl<B: Batch> JoinRequests<B> {
-    pub fn create() -> (operator: Self)
+impl<B: Batch> FindTeams<B> {
+    pub fn create(
+        tables: AllSent<ServiceTable>,
+        definition: Ghost<FindTeamsDefinition>,
+    ) -> (operator: Self)
+        requires
+            are_tables_of(tables@, definition@.services, definition@.worker_count),
         ensures
             operator.invariant(),
-            operator.definition() == (JoinRequestsDefinition {  }),
-            operator.history() == Seq::<Taken<RowsForWorker, B>>::empty(),
+            operator.definition() == definition@,
+            operator.history() == Seq::<Taken<RowsForWorker<Request>, B>>::empty(),
     {
-        let operator = JoinRequests {
-            requests: RowsByKey::create(),
-            services: RowsByKey::create(),
-            history: Ghost(Seq::empty()),
-        };
+        let operator = FindTeams { tables, definition, history: Ghost(Seq::empty()) };
         proof {
             assert(items_sent(operator.history@) =~= Seq::empty());
             assert(items_taken(operator.history@) =~= Seq::empty());
-            assert(view_rows(operator.requests.rows@).to_multiset() =~= Multiset::empty());
-            assert(view_rows(operator.services.rows@).to_multiset() =~= Multiset::empty());
-            no_match_returns_nothing(Multiset::empty(), Multiset::empty());
+            no_match_returns_nothing(Multiset::empty(), definition@.services);
             assert(all_rows(items_sent(operator.history@)).to_multiset() =~= Multiset::empty());
         }
         operator
     }
 }
 
-impl<B: Batch> VerifiedOperator<RowsForWorker, B, JoinRequestsDefinition> for JoinRequests<B> {
-    closed spec fn definition(&self) -> JoinRequestsDefinition {
-        JoinRequestsDefinition {  }
+impl<B: Batch> VerifiedOperator<RowsForWorker<Request>, B, FindTeamsDefinition> for FindTeams<B> {
+    closed spec fn definition(&self) -> FindTeamsDefinition {
+        self.definition@
     }
 
     closed spec fn invariant(&self) -> bool {
-        let taken = items_taken(self.history@);
-        &&& self.requests.is_right()
-        &&& self.services.is_right()
-        &&& view_rows(self.requests.rows@).to_multiset() == rows_of_items(taken, requests_in())
-        &&& view_rows(self.services.rows@).to_multiset() == rows_of_items(taken, services_in())
-        &&& OperatorDefinition::<RowsForWorker, B>::allows(&self.definition(), self.history@, true)
+        let definition = self.definition@;
+        &&& are_tables_of(self.tables@, definition.services, definition.worker_count)
+        &&& OperatorDefinition::<RowsForWorker<Request>, B>::allows(
+            &definition,
+            self.history@,
+            true,
+        )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<RowsForWorker, B>> {
+    closed spec fn history(&self) -> Seq<Taken<RowsForWorker<Request>, B>> {
         self.history@
     }
 
@@ -239,53 +252,85 @@ impl<B: Batch> VerifiedOperator<RowsForWorker, B, JoinRequestsDefinition> for Jo
 
     fn consume<S: Sender<B>>(
         &mut self,
-        item: RowsForWorker,
+        item: RowsForWorker<Request>,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
-        let ghost before = *self;
-        let ghost taken = item;
+        let ghost before = self.history@;
         let ghost sent_before = sender.sent();
-        let RowsForWorker { requests, services, .. } = item;
-
-        let pairs = self.services.find_matches(&requests);
-        send_pairs(&requests, &self.services.rows, &pairs, sender)?;
-        let ghost sent_between_both = sender.sent();
-        self.requests.add_all(requests);
-
-        let pairs = self.requests.find_matches(&services);
-        let swapped = swap_pairs(&pairs);
+        let ghost definition = self.definition@;
+        let ghost requests = rows_in_item()(item);
+        let ghost mut sent = Seq::<B>::empty();
+        let tables = self.tables.as_slice();
         proof {
-            swapped_matches_are_matches(pairs@, services@, self.requests.rows@);
+            no_match_returns_nothing(requests, Multiset::empty());
+            assert(all_rows(sent).to_multiset() =~= Multiset::empty());
+            assert(sender.sent() =~= sent_before + sent);
         }
-        send_pairs(&self.requests.rows, &services, &swapped, sender)?;
-        self.services.add_all(services);
-
+        for t in 0..tables.len()
+            invariant
+                tables@ == self.tables@,
+                self.definition@ == definition,
+                self.history@ == before,
+                are_tables_of(tables@, definition.services, definition.worker_count),
+                item.is_right(definition.worker_count),
+                requests == rows_in_item()(item),
+                sender.identity() == old(sender).identity(),
+                sender.sent() == sent_before + sent,
+                all_rows(sent).to_multiset() == requests_with_teams(
+                    requests,
+                    rows_of_items(tables@.take(t as int), rows_in_table()),
+                ),
+        {
+            let table = &tables[t];
+            let ghost sent_earlier = sent;
+            let ghost services = rows_in_table()(*table);
+            proof {
+                assert(tables@.take(t + 1).drop_last() =~= tables@.take(t as int));
+                more_services(
+                    requests,
+                    rows_of_items(tables@.take(t as int), rows_in_table()),
+                    services,
+                );
+            }
+            if table.worker == item.worker {
+                let pairs = table.services.find_matches(&item.rows);
+                let ghost sent_until_now = sender.sent();
+                send_pairs(&item.rows, &table.services.rows, &pairs, sender)?;
+                proof {
+                    let new = sent_between(sent_until_now, sender.sent());
+                    sent = sent_earlier + new;
+                    assert(sender.sent() =~= sent_until_now + new);
+                    assert(sender.sent() =~= sent_before + sent);
+                    rows_of_two_lists(sent_earlier, new);
+                    add_bags(all_rows(sent_earlier), all_rows(new));
+                }
+            } else {
+                proof {
+                    rows_for_other_workers_do_not_match(
+                        requests,
+                        services,
+                        item.worker as int,
+                        table.worker as int,
+                        definition.worker_count,
+                    );
+                    assert(all_rows(sent).to_multiset() =~= requests_with_teams(
+                        requests,
+                        rows_of_items(tables@.take(t + 1), rows_in_table()),
+                    ));
+                }
+            }
+        }
         proof {
-            let sent = sent_between(sent_before, sender.sent());
-            let first = sent_between(sent_before, sent_between_both);
-            let second = sent_between(sent_between_both, sender.sent());
-            assert(sent =~= first + second);
-            self.history = Ghost(before.history@.push(Taken { item: taken, sent }));
-            taking_in_and_sending_goes_on(before.history@, taken, sent);
-            let items = items_taken(before.history@);
-            assert(items.push(taken).drop_last() =~= items);
-            joined_what_is_new(before.requests.rows@, before.services.rows@, taken);
-            assert(view_rows(self.requests.rows@) =~= view_rows(before.requests.rows@)
-                + view_rows(taken.requests@));
-            assert(view_rows(self.services.rows@) =~= view_rows(before.services.rows@)
-                + view_rows(taken.services@));
-            add_bags(view_rows(before.requests.rows@), view_rows(taken.requests@));
-            add_bags(view_rows(before.services.rows@), view_rows(taken.services@));
-            let sent_earlier = items_sent(before.history@);
-            rows_of_two_lists(sent_earlier, first + second);
-            rows_of_two_lists(first, second);
-            add_bags(all_rows(sent_earlier), all_rows(first + second));
-            add_bags(all_rows(first), all_rows(second));
-            assert(all_rows(items_sent(self.history@)).to_multiset() =~= requests_with_teams(
-                rows_of_items(items.push(taken), requests_in()),
-                rows_of_items(items.push(taken), services_in()),
-            ));
+            assert(tables@.take(tables.len() as int) =~= tables@);
+            assert(sent_between(sent_before, sender.sent()) =~= sent);
+            self.history = Ghost(before.push(Taken { item, sent }));
+            taking_in_and_sending_goes_on(before, item, sent);
+            let items = items_taken(before);
+            assert(items.push(item).drop_last() =~= items);
+            more_requests(rows_of_items(items, rows_in_item()), requests, definition.services);
+            rows_of_two_lists(items_sent(before), sent);
+            add_bags(all_rows(items_sent(before)), all_rows(sent));
         }
         Ok(())
     }
@@ -314,32 +359,6 @@ proof fn add_bags(first: Seq<Row>, second: Seq<Row>)
         (first + second).to_multiset() == first.to_multiset().add(second.to_multiset()),
 {
     vstd::seq_lib::lemma_multiset_commutative(first, second);
-}
-
-/// The new requests with the earlier services, and then all requests with the new services,
-/// are all that is missing.
-proof fn joined_what_is_new(requests: Seq<Request>, services: Seq<Service>, new: RowsForWorker)
-    ensures
-        ({
-            let (earlier_requests, earlier_services) = (
-                view_rows(requests).to_multiset(),
-                view_rows(services).to_multiset(),
-            );
-            let (new_requests, new_services) = (requests_in()(new), services_in()(new));
-            let all_requests = earlier_requests.add(new_requests);
-            requests_with_teams(all_requests, earlier_services.add(new_services))
-                == requests_with_teams(earlier_requests, earlier_services).add(
-                requests_with_teams(new_requests, earlier_services),
-            ).add(requests_with_teams(all_requests, new_services))
-        }),
-{
-    let (earlier_requests, earlier_services) = (
-        view_rows(requests).to_multiset(),
-        view_rows(services).to_multiset(),
-    );
-    let (new_requests, new_services) = (requests_in()(new), services_in()(new));
-    more_services(earlier_requests.add(new_requests), earlier_services, new_services);
-    more_requests(earlier_requests, new_requests, earlier_services);
 }
 
 } // verus!

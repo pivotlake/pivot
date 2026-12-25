@@ -369,56 +369,51 @@ pub proof fn all_matches_are_the_join(
     values_of_the_same_items(pairs, in_order, row_of_pair(requests, services));
 }
 
-/// If each worker joins the rows for it, then together they join all rows.
-pub proof fn joins_of_workers_add_up<T>(
-    parts: Seq<T>,
-    requests_of: spec_fn(T) -> Rows,
-    services_of: spec_fn(T) -> Rows,
+/// Rows with keys of different workers do not match.
+pub proof fn rows_for_other_workers_do_not_match(
+    requests: Rows,
+    services: Rows,
+    worker: int,
+    other_worker: int,
+    worker_count: int,
 )
     requires
-        forall|w: int|
-            0 <= w < parts.len() ==> {
-                &&& are_rows_for(requests_of(#[trigger] parts[w]), w, parts.len() as int)
-                &&& are_rows_for(services_of(parts[w]), w, parts.len() as int)
-            },
+        are_rows_for(requests, worker, worker_count),
+        are_rows_for(services, other_worker, worker_count),
+        worker != other_worker,
     ensures
-        rows_of_items(parts, |part: T| requests_with_teams(requests_of(part), services_of(part)))
-            == requests_with_teams(
-            rows_of_items(parts, requests_of),
-            rows_of_items(parts, services_of),
-        ),
+        requests_with_teams(requests, services) == Multiset::<Row>::empty(),
 {
-    let conditions = have_same_key();
-    let joined = |part: T| join(requests_of(part), services_of(part), conditions);
-    let selected = |part: T| project(joined(part), id_and_team());
-    assert forall|i: int, j: int|
-        0 <= i < parts.len() && 0 <= j < parts.len() && i
-            != j implies !#[trigger] have_a_match(
-        requests_of(parts[i]),
-        services_of(parts[j]),
-        conditions,
+    assert forall|row: Row, other: Row|
+        #![trigger requests.count(row), services.count(other)]
+        requests.count(row) > 0 && services.count(other) > 0 implies !passes_all(
+        have_same_key(),
+        row + other,
     ) by {
-        let (left, right) = (requests_of(parts[i]), services_of(parts[j]));
-        assert forall|row: Row, other: Row|
-            #![trigger left.count(row), right.count(other)]
-            left.count(row) > 0 && right.count(other) > 0 implies !passes_all(
-            conditions,
-            row + other,
-        ) by {
-            assert(are_rows_for(left, i, parts.len() as int));
-            assert(are_rows_for(right, j, parts.len() as int));
-            a_pair_passes(row, other);
-        }
+        a_pair_passes(row, other);
     }
-    joins_of_parts_add_up(parts, requests_of, services_of, conditions);
-    projections_of_parts_add_up(parts, joined, id_and_team());
-    projections_of_parts_add_up(parts, selected, both_columns());
-    same_rows_of_each(
-        parts,
-        |part: T| requests_with_teams(requests_of(part), services_of(part)),
-        parts,
-        |part: T| project(selected(part), both_columns()),
-    );
+    no_match_returns_nothing(requests, services);
+}
+
+/// Looking up some of the requests at a time finds all teams.
+pub proof fn parts_of_requests_add_up<T>(
+    parts: Seq<T>,
+    requests_of: spec_fn(T) -> Rows,
+    services: Rows,
+)
+    ensures
+        rows_of_items(parts, |part: T| requests_with_teams(requests_of(part), services))
+            == requests_with_teams(rows_of_items(parts, requests_of), services),
+    decreases parts.len(),
+{
+    if parts.len() == 0 {
+        assert(!have_a_match(Multiset::empty(), services, have_same_key()));
+        no_match_returns_nothing(Multiset::empty(), services);
+    } else {
+        let earlier = parts.drop_last();
+        parts_of_requests_add_up(earlier, requests_of, services);
+        more_requests(rows_of_items(earlier, requests_of), requests_of(parts.last()), services);
+    }
 }
 
 /// Rows without a key can be left out.

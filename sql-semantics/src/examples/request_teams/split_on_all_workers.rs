@@ -1,5 +1,5 @@
-//! The first half of the chain: every worker reads row groups of a table and sends each row
-//! to the worker that joins it.
+//! The first half of both chains: every worker reads row groups of a table and splits the rows
+//! by the worker of their key.
 
 #[cfg(verus_only)]
 use super::super::locate_rows::LocatedBatch;
@@ -8,7 +8,9 @@ use super::super::partial_results::received_rows_were_scanned;
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{rows_in, rows_with_columns, scanned_rows_are_from_the_table};
-use super::keyed_rows::{RowToJoin, RowsForWorker};
+#[cfg(verus_only)]
+use super::keyed_rows::rows_in_item;
+use super::keyed_rows::{KeyedRow, RowsForWorker};
 use super::split_by_key::SplitByKey;
 #[cfg(verus_only)]
 use super::split_by_key::{SplitByKeyDefinition, are_split_rows, has_key, rows_with_key};
@@ -31,8 +33,6 @@ use crate::scan::scan_operators::Table;
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
-#[cfg(verus_only)]
-use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -40,7 +40,7 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// Whether every row of the table can be read once only `columns` are left.
-pub open spec fn has_rows_to_join<R: RowToJoin>(table: Seq<Seq<Row>>, columns: Seq<usize>) -> bool {
+pub open spec fn has_rows_to_join<R: KeyedRow>(table: Seq<Seq<Row>>, columns: Seq<usize>) -> bool {
     forall|row_group: int, i: int|
         0 <= row_group < table.len() && 0 <= i < table[row_group].len() ==> {
             let row = #[trigger] table[row_group][i];
@@ -49,7 +49,7 @@ pub open spec fn has_rows_to_join<R: RowToJoin>(table: Seq<Seq<Row>>, columns: S
         }
 }
 
-pub proof fn scanned_rows_are_readable<R: RowToJoin>(table: Seq<Seq<Row>>, columns: Seq<usize>)
+pub proof fn scanned_rows_are_readable<R: KeyedRow>(table: Seq<Seq<Row>>, columns: Seq<usize>)
     requires
         has_rows_to_join::<R>(table, columns),
     ensures
@@ -70,10 +70,10 @@ spec fn splitting<R>(worker_count: nat) -> Seq<SplitByKeyDefinition<R>> {
     )
 }
 
-proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
+proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
     batches: Seq<Seq<LocatedBatch<B>>>,
     received: Seq<Seq<LocatedBatch<B>>>,
-    items: Seq<Seq<RowsForWorker>>,
+    items: Seq<Seq<RowsForWorker<R>>>,
     is_finished: bool,
 )
     requires
@@ -84,8 +84,7 @@ proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
             0 <= i < items.flatten_alt().len() ==> (#[trigger] items.flatten_alt()[i]).is_right(
                 received.len() as int,
             ),
-        rows_of_items(items.flatten_alt(), R::other_rows_in()) == Multiset::<Row>::empty(),
-        is_finished ==> rows_of_items(items.flatten_alt(), R::rows_in()) == rows_of_items(
+        is_finished ==> rows_of_items(items.flatten_alt(), rows_in_item()) == rows_of_items(
             batches.flatten_alt(),
             rows_in::<B>(),
         ).filter(has_key()),
@@ -104,16 +103,14 @@ proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
     #[trigger] items.flatten_alt()[i]).is_right(worker_count) by {
         each_item_is_in_a_list(items, i);
     }
-    rows_of_lists(items, R::other_rows_in());
-    no_rows_in_any(items, |list: Seq<RowsForWorker>| rows_of_items(list, R::other_rows_in()));
     if is_finished {
         same_rows_of_each(
             items,
-            |list: Seq<RowsForWorker>| rows_of_items(list, R::rows_in()),
+            |list: Seq<RowsForWorker<R>>| rows_of_items(list, rows_in_item()),
             received,
             |list: Seq<LocatedBatch<B>>| rows_of_items(list, with_key),
         );
-        rows_of_lists(items, R::rows_in());
+        rows_of_lists(items, rows_in_item());
         rows_of_lists(received, with_key);
         let (all, all_received) = (batches.flatten_alt(), received.flatten_alt());
         fewer_items_have_fewer_rows(all, all_received, with_key);
@@ -123,38 +120,22 @@ proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
     }
 }
 
-proof fn no_rows_in_any<T>(items: Seq<T>, rows_of: spec_fn(T) -> Multiset<Row>)
-    requires
-        forall|i: int|
-            0 <= i < items.len() ==> rows_of(#[trigger] items[i]) == Multiset::<Row>::empty(),
-    ensures
-        rows_of_items(items, rows_of) == Multiset::<Row>::empty(),
-    decreases items.len(),
-{
-    if items.len() > 0 {
-        no_rows_in_any(items.drop_last(), rows_of);
-        assert(rows_of(items[items.len() - 1]) == Multiset::<Row>::empty());
-        assert(rows_of_items(items, rows_of) =~= Multiset::empty());
-    }
-}
-
-/// Sends the rows of `table` that have a key to the workers that join them.
-pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usize>) -> (items:
-    Chain<RowsForWorker>)
+/// Returns the rows of `table` that have a key, split by the worker of it.
+pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize>) -> (items:
+    Chain<RowsForWorker<R>>)
     requires
         columns.len() > 0,
         has_rows_to_join::<R>(table.row_groups(), columns@),
     ensures
         items.worker_count() == table.worker_count(),
-        forall|sent: Seq<Seq<RowsForWorker>>, is_finished: bool|
+        forall|sent: Seq<Seq<RowsForWorker<R>>>, is_finished: bool|
             sent.len() == items.worker_count() && #[trigger] items.can_send(sent, is_finished) ==> {
                 let all = sent.flatten_alt();
                 &&& forall|i: int|
                     0 <= i < all.len() ==> (#[trigger] all[i]).is_right(
                         table.worker_count() as int,
                     )
-                &&& rows_of_items(all, R::other_rows_in()) == Multiset::<Row>::empty()
-                &&& is_finished ==> rows_of_items(all, R::rows_in()) == rows_with_columns(
+                &&& is_finished ==> rows_of_items(all, rows_in_item()) == rows_with_columns(
                     table.row_groups(),
                     columns@,
                 ).filter(has_key())
@@ -197,7 +178,7 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             LocatedBatch<T::Batch>,
-            RowsForWorker,
+            RowsForWorker<R>,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
             received_rows_were_scanned(sent, received, scanned, w, i);
@@ -206,13 +187,12 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
     }
     let items = batches.chain(channels, splitters, Ghost(definitions));
     proof {
-        assert forall|sent: Seq<Seq<RowsForWorker>>, is_finished: bool|
+        assert forall|sent: Seq<Seq<RowsForWorker<R>>>, is_finished: bool|
             sent.len() == worker_count && #[trigger] items.can_send(sent, is_finished) implies {
             let all = sent.flatten_alt();
             &&& forall|i: int|
                 0 <= i < all.len() ==> (#[trigger] all[i]).is_right(worker_count as int)
-            &&& rows_of_items(all, R::other_rows_in()) == Multiset::<Row>::empty()
-            &&& is_finished ==> rows_of_items(all, R::rows_in()) == scanned.filter(has_key())
+            &&& is_finished ==> rows_of_items(all, rows_in_item()) == scanned.filter(has_key())
         } by {
             let (batches_sent, received) = choose|
                 batches_sent: Seq<Seq<LocatedBatch<T::Batch>>>,

@@ -28,14 +28,13 @@ pub struct Service {
     pub team: Option<Vec<u8>>,
 }
 
-/// Rows for the worker that joins them.
-pub struct RowsForWorker {
+/// Rows of one table that all have a key of the same worker.
+pub struct RowsForWorker<R> {
     pub worker: usize,
-    pub requests: Vec<Request>,
-    pub services: Vec<Service>,
+    pub rows: Vec<R>,
 }
 
-impl ReturnsToWorker for RowsForWorker {
+impl<R> ReturnsToWorker for RowsForWorker<R> {
     open spec fn worker(&self) -> int {
         self.worker as int
     }
@@ -78,45 +77,15 @@ pub trait KeyedRow: Sized + Send + 'static {
     ;
 }
 
-/// A row that is sent to the worker that joins it.
-pub trait RowToJoin: KeyedRow {
-    /// The rows of this table.
-    spec fn rows_in() -> spec_fn(RowsForWorker) -> Rows;
-
-    /// The rows of the other table.
-    spec fn other_rows_in() -> spec_fn(RowsForWorker) -> Rows;
-
-    /// An item is right if its rows of both tables are.
-    proof fn one_table_and_the_other(item: RowsForWorker, worker_count: int)
-        requires
-            0 <= item.worker < worker_count,
-            are_rows_for(Self::rows_in()(item), item.worker as int, worker_count),
-            are_rows_for(Self::other_rows_in()(item), item.worker as int, worker_count),
-        ensures
-            item.is_right(worker_count),
-    ;
-
-    fn send_to(worker: usize, rows: Vec<Self>) -> (item: RowsForWorker)
-        ensures
-            item.worker == worker,
-            Self::rows_in()(item) == view_rows(rows@).to_multiset(),
-            Self::other_rows_in()(item) == Multiset::<Row>::empty(),
-    ;
-}
-
 pub open spec fn view_rows<R: KeyedRow>(rows: Seq<R>) -> Seq<Row> {
     rows.map_values(|row: R| row.row())
 }
 
-pub open spec fn requests_in() -> spec_fn(RowsForWorker) -> Rows {
-    |item: RowsForWorker| view_rows(item.requests@).to_multiset()
+pub open spec fn rows_in_item<R: KeyedRow>() -> spec_fn(RowsForWorker<R>) -> Rows {
+    |item: RowsForWorker<R>| view_rows(item.rows@).to_multiset()
 }
 
-pub open spec fn services_in() -> spec_fn(RowsForWorker) -> Rows {
-    |item: RowsForWorker| view_rows(item.services@).to_multiset()
-}
-
-/// Whether `row` has a key, and `worker` is the one that joins it.
+/// Whether `row` has a key, and it is one of `worker`.
 pub open spec fn is_row_for(row: Row, worker: int, worker_count: int) -> bool {
     &&& row.len() == 2
     &&& row[0] is Integer
@@ -131,12 +100,11 @@ pub open spec fn worker_of_key(key: i64, worker_count: int) -> int {
     (key as u64) as int % worker_count
 }
 
-impl RowsForWorker {
-    /// Whether all rows are for one of the workers.
+impl<R: KeyedRow> RowsForWorker<R> {
+    /// Whether the item names one of the workers, and all rows have a key of it.
     pub open spec fn is_right(&self, worker_count: int) -> bool {
         &&& 0 <= self.worker < worker_count
-        &&& are_rows_for(requests_in()(*self), self.worker as int, worker_count)
-        &&& are_rows_for(services_in()(*self), self.worker as int, worker_count)
+        &&& are_rows_for(rows_in_item()(*self), self.worker as int, worker_count)
     }
 }
 
@@ -167,25 +135,6 @@ impl KeyedRow for Request {
         let request = Request { service, id: batch.read::<i64>(1, i) };
         assert(request.row() =~= batch.rows()[i as int]);
         Some(request)
-    }
-}
-
-impl RowToJoin for Request {
-    open spec fn rows_in() -> spec_fn(RowsForWorker) -> Rows {
-        requests_in()
-    }
-
-    open spec fn other_rows_in() -> spec_fn(RowsForWorker) -> Rows {
-        services_in()
-    }
-
-    proof fn one_table_and_the_other(item: RowsForWorker, worker_count: int) {
-    }
-
-    fn send_to(worker: usize, rows: Vec<Self>) -> RowsForWorker {
-        let item = RowsForWorker { worker, requests: rows, services: Vec::new() };
-        assert(view_rows(item.services@) =~= Seq::empty());
-        item
     }
 }
 
@@ -220,25 +169,6 @@ impl KeyedRow for Service {
         let service = Service { id, team };
         assert(service.row() =~= batch.rows()[i as int]);
         Some(service)
-    }
-}
-
-impl RowToJoin for Service {
-    open spec fn rows_in() -> spec_fn(RowsForWorker) -> Rows {
-        services_in()
-    }
-
-    open spec fn other_rows_in() -> spec_fn(RowsForWorker) -> Rows {
-        requests_in()
-    }
-
-    proof fn one_table_and_the_other(item: RowsForWorker, worker_count: int) {
-    }
-
-    fn send_to(worker: usize, rows: Vec<Self>) -> RowsForWorker {
-        let item = RowsForWorker { worker, requests: Vec::new(), services: rows };
-        assert(view_rows(item.requests@) =~= Seq::empty());
-        item
     }
 }
 
