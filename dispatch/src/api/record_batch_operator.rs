@@ -220,6 +220,14 @@ impl RecordBatchOperatorSpec {
         }
     }
 
+    /// Say that the batches are in an order that matters, as they are after
+    /// [`order_by`](Self::order_by). The stages after this one then keep it. One
+    /// worker has to emit all batches.
+    pub fn keep_order(mut self) -> Self {
+        self.stream_ordered = true;
+        self
+    }
+
     /// Decompose into the dispatcher and per-worker factories, so out-of-crate
     /// code (e.g. late materialization in `catalog`) can chain further stages.
     pub fn into_parts(

@@ -18,8 +18,10 @@ use arrow_schema::{DataType, Field, Schema};
 
 use common::*;
 use dispatch::{
-    AggregationKind, AggregationSlot, Compiled, Contains, CountSlot, Dynamic, IntKeyExtractor,
-    OrderBy, RowKeyExtractor, RowKeySchema, StringKeyExtractor, values_input,
+    AggregationKind, AggregationSlot, Built, BuiltNullary, Compiled, Contains, CountSlot, Dynamic,
+    IntKeyExtractor, Nullary, NullaryFactory, NullaryResult, OperatorIO, OrderBy,
+    RecordBatchOperatorSpec, RowKeyExtractor, RowKeySchema, Sender, StringKeyExtractor, WorkStatus,
+    values_input,
 };
 
 #[test]
@@ -227,6 +229,49 @@ fn order_by_without_limit_sorts_the_whole_stream() {
         collect_strings(&results, 0),
         vec!["one", "two", "four", "five", "eight", "nine"]
     );
+}
+
+/// Emits a batch for each number on the first worker, and nothing on the others.
+struct CountUp(std::ops::Range<i64>);
+
+impl NullaryFactory<RecordBatch> for CountUp {
+    type Nullary = Self;
+
+    fn build_nullary(self) -> BuiltNullary<Self> {
+        Built::new(self)
+    }
+}
+
+impl Nullary<RecordBatch> for CountUp {
+    fn run(
+        &mut self,
+        sender: &mut dyn Sender<RecordBatch>,
+        _io: &mut OperatorIO,
+    ) -> NullaryResult<WorkStatus> {
+        let Some(number) = self.0.next() else {
+            return Ok(WorkStatus::Pending);
+        };
+        sender.send(strings_and_ints(&["row"], &[number]))?;
+        Ok(WorkStatus::Ran)
+    }
+
+    fn finish(&mut self, _sender: &mut dyn Sender<RecordBatch>) -> NullaryResult<bool> {
+        Ok(self.0.is_empty())
+    }
+}
+
+#[test]
+fn keep_order_keeps_the_batches_of_one_worker_in_order() {
+    let dispatch = dispatch(4);
+    let sources = [CountUp(0..500), CountUp(0..0), CountUp(0..0), CountUp(0..0)];
+
+    let results = RecordBatchOperatorSpec::from_nullary(&dispatch, sources)
+        .keep_order()
+        .project(|| Ok)
+        .collect()
+        .unwrap();
+
+    assert_eq!(collect_i64s(&results, 1), Vec::from_iter(0..500));
 }
 
 #[test]
