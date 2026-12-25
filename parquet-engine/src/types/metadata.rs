@@ -9,7 +9,7 @@
 //! decompressor to locate pages on disk.
 
 use crate::thrift::general::CompressionCodec;
-use crate::types::deletes::FileDeletes;
+use crate::types::deletes::DataFileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::leaves::{plan_leaves, resolve_output_reads};
 use crate::types::page_locations::{LeafPages, PageLocation};
@@ -264,7 +264,7 @@ pub struct RowGroupMetadata {
     /// reads their positions when it reaches the file, decodes the rows and
     /// drops them before a batch leaves the decoder, and a bound read from
     /// the footer is no bound of a row group that may hold any.
-    pub deletes: Option<Arc<FileDeletes>>,
+    pub deletes: Option<Arc<DataFileDeletes>>,
     /// Index of this row group within its Parquet file. Note that this should
     /// not be conflated with the row group's *global* index, which is simply
     /// its position in the table's flat `row_groups` list.

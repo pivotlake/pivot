@@ -28,8 +28,8 @@ use iceberg::spec::{
 };
 use object_storage::FileSlice;
 use parquet_engine::{
-    CheckDeletedPositions, CollectDeletedPositions, DeleteError, DeletedPositionsBlob,
-    DeletedPositionsFile, FileDeletes, TableColumns, measure_allocation, measure_shared_allocation,
+    CheckDeletedPositions, CollectDeletedPositions, DataFileDeletes, DeleteError, DeleteFile,
+    DeletedPositionsBlob, TableColumns, measure_allocation, measure_shared_allocation,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -294,27 +294,27 @@ pub(crate) type DeletesByPartition = HashMap<Arc<Partition>, Vec<Arc<CachedParti
 /// as `partitions` counts each one's, and `deletes` holds the delete files
 /// of those partitions. Nothing is read: a file's deletes come back as where
 /// the scan reads them.
-pub(crate) fn locate_file_deletes(
+pub(crate) fn locate_data_file_deletes(
     partitions: &[(Arc<Partition>, usize)],
     files: &[SelectedDataFile],
     deletes: &DeletesByPartition,
     location: &TableLocation,
-) -> Result<Vec<Option<FileDeletes>>> {
+) -> Result<Vec<Option<DataFileDeletes>>> {
     let mut files_left = files;
-    let mut file_deletes = Vec::with_capacity(files.len());
+    let mut data_file_deletes = Vec::with_capacity(files.len());
     for (partition, file_count) in partitions {
         let (files_of_partition, files_after) = files_left.split_at(*file_count);
         files_left = files_after;
         let deletes_of_partition = deletes.get(partition).map_or(&[][..], Vec::as_slice);
         for file in files_of_partition {
-            file_deletes.push(locate_deletes_of_file(
+            data_file_deletes.push(locate_deletes_of_file(
                 file,
                 deletes_of_partition,
                 location,
             )?);
         }
     }
-    Ok(file_deletes)
+    Ok(data_file_deletes)
 }
 
 /// What deletes from `file`, a data file of a partition whose live delete
@@ -326,29 +326,34 @@ fn locate_deletes_of_file(
     file: &SelectedDataFile,
     deletes: &[Arc<CachedPartitionDeletes>],
     location: &TableLocation,
-) -> Result<Option<FileDeletes>> {
+) -> Result<Option<DataFileDeletes>> {
     // The format allows one deletion vector per data file in a snapshot.
     let mut parts = deletes.iter();
     let deletion_vector = parts.find_map(|part| part.find_deletion_vector(file.scan_uri()));
     if let Some(deletion_vector) = deletion_vector {
         let blob = locate_deletion_vector(deletion_vector, location)?;
-        return Ok(Some(FileDeletes::Blob(blob)));
+        return Ok(Some(DataFileDeletes::Blob(blob)));
     }
-    let delete_files = deletes.iter();
-    let delete_files = delete_files.flat_map(|part| part.list_position_delete_files(file));
-    let position_files = delete_files
-        .map(|delete_file| {
-            Ok(DeletedPositionsFile {
-                file: location.locate_file_at_uri(&delete_file.path, delete_file.size)?,
+    let position_delete_files = deletes.iter();
+    let position_delete_files =
+        position_delete_files.flat_map(|part| part.list_position_delete_files(file));
+    let delete_files = position_delete_files
+        .map(|position_delete_file| {
+            Ok(DeleteFile {
+                file: location
+                    .locate_file_at_uri(&position_delete_file.path, position_delete_file.size)?,
                 columns: build_position_delete_columns(),
-                collect: collect_positions_deleted_from(file.file_uri(), &delete_file.path),
+                collect: collect_positions_deleted_from(
+                    file.file_uri(),
+                    &position_delete_file.path,
+                ),
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if position_files.is_empty() {
+    if delete_files.is_empty() {
         return Ok(None);
     }
-    Ok(Some(FileDeletes::ParquetFiles(position_files)))
+    Ok(Some(DataFileDeletes::DeleteFiles(delete_files)))
 }
 
 /// Where the blob of `deletion_vector` is stored, with how its bytes are

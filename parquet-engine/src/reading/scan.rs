@@ -15,14 +15,14 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::deleted_positions::{
-    DecodingRowGroups, DeletedPositionsCollectorFactory, DeletedPositionsOpenerFactory,
-    FetchedPositions, PositionsFileDecoding, count_positions_file_columns,
+    DecodingRowGroups, DeleteFileDecoding, DeletedPositionsCollectorFactory,
+    DeletedPositionsOpenerFactory, FetchedPositions, count_delete_file_columns,
 };
 use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_files_awaiting_deletes,
+    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_data_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -406,7 +406,7 @@ fn fetch_row_groups(
     // for each worker, its end of the one queue the fetchers hand their
     // reads on through, for any worker to decode, and the last of the
     // stages that gather them.
-    let mut deleted_positions_by_worker = has_files_awaiting_deletes(table, counted_live_rows)
+    let mut deleted_positions_by_worker = has_data_files_awaiting_deletes(table, counted_live_rows)
         .then(|| {
             let fetched_positions: Vec<_> = shared_work_queue(n).into_iter().collect();
             let gatherers = gather_deleted_positions(
@@ -452,9 +452,10 @@ fn fetch_row_groups(
 /// The stages that gather the deleted positions the fetchers of a scan of
 /// `table` read, as each worker's last of them: every worker decodes what
 /// any worker's fetcher hands on through `fetched_positions`, and queues a
-/// file's row groups through `delete_queues` once its positions are gathered
-/// (see [`crate::reading::deleted_positions`]). A scan none of whose files
-/// has its positions in Parquet files has the one stage that takes blobs.
+/// data file's row groups through `delete_queues` once its positions are
+/// gathered (see [`crate::reading::deleted_positions`]). A scan none of
+/// whose data files has its positions in delete files has the one stage that
+/// takes blobs.
 fn gather_deleted_positions(
     dispatcher: &DataFlowDispatcher,
     table: &ParquetTable,
@@ -462,16 +463,18 @@ fn gather_deleted_positions(
     fetched_positions: Vec<SharedWorkQueueChannelFactory<FetchedPositions>>,
 ) -> Vec<Box<dyn OperatorFactory<RowGroupBuffer>>> {
     let n = dispatcher.worker_count();
-    let file_column_count = count_positions_file_columns(table);
+    let delete_file_column_count = count_delete_file_columns(table);
     let decoding_row_groups = Arc::new(DecodingRowGroups::default());
     let siblings = Arc::new(AtomicUsize::new(n));
     let openers = fetched_positions.into_iter().map(|fetched_positions| {
         RootUnaryOperatorFactory::new(
             DeletedPositionsOpenerFactory {
                 delete_queues: delete_queues.clone(),
-                file_decoding: file_column_count.map(|column_count| PositionsFileDecoding {
-                    file_projection: Arc::new(Projection::all(column_count)),
-                    row_groups: decoding_row_groups.clone(),
+                delete_file_decoding: delete_file_column_count.map(|column_count| {
+                    DeleteFileDecoding {
+                        file_projection: Arc::new(Projection::all(column_count)),
+                        row_groups: decoding_row_groups.clone(),
+                    }
                 }),
             },
             fetched_positions,
@@ -480,7 +483,7 @@ fn gather_deleted_positions(
         )
     });
     let opened = OperatorSpec::new(dispatcher.clone(), openers);
-    if file_column_count.is_none() {
+    if delete_file_column_count.is_none() {
         let openers = opened.factories().into_iter();
         return openers
             .map(|opener| Box::new(opener) as Box<dyn OperatorFactory<RowGroupBuffer>>)

@@ -27,7 +27,7 @@ mod footer_heap_bytes;
 mod writer;
 
 use crate::types::columns::TableColumns;
-use crate::types::deletes::FileDeletes;
+use crate::types::deletes::DataFileDeletes;
 use crate::types::metadata::RowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
@@ -61,7 +61,7 @@ impl FileRowGroups {
     /// drops the rows. A row group something else holds too, a cache of
     /// footers or another plan, is left as it is: the deletes go on a copy
     /// of it, which takes its place here.
-    pub fn mark_deletes(&mut self, deletes: FileDeletes) {
+    pub fn mark_deletes(&mut self, deletes: DataFileDeletes) {
         let deletes = Arc::new(deletes);
         for row_group in &mut self.row_groups {
             Arc::make_mut(row_group).deletes = Some(deletes.clone());

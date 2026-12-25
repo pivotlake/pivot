@@ -12,11 +12,11 @@
 //!   [`ParquetTable`](crate::ParquetTable) into queues the workers claim
 //!   from, so they can pull row groups on demand: one set for what is
 //!   expected to be in memory, one for what is expected to need a read. The
-//!   row groups of a file whose deleted positions are still to be read wait
-//!   together in one of the two, and are enqueued one by one once the rows
-//!   the positions delete are at hand: taken from the cache of deleted rows
-//!   by the fetcher of the worker that claims the file, or read by a fetcher
-//!   and all gathered (see [`crate::reading::deleted_positions`]).
+//!   row groups of a data file whose deleted positions are still to be read
+//!   wait together in one of the two, and are enqueued one by one once the
+//!   rows the positions delete are at hand: taken from the cache of deleted
+//!   rows by the fetcher of the worker that claims the data file, or read by
+//!   a fetcher and all gathered (see [`crate::reading::deleted_positions`]).
 //! - [`RowGroupFetcherFactory`] / [`fetcher::RowGroupFetcher`] — the unary
 //!   operator that receives a claimed row group, builds its metadata where
 //!   the claim comes without (a table scan's), plans its read against the
@@ -34,8 +34,8 @@
 /// [`table_source::ReadInjectorFactory`], or the queue a late
 /// materialization's materializer or a compaction sends row groups to), the
 /// queue of row-group cache misses every worker's fetcher pushes to and
-/// takes from, and, for a table scan with files whose deleted positions are
-/// still to be read, the factory of what the fetcher reads them with (see
+/// takes from, and, for a table scan with data files whose deleted positions
+/// are still to be read, the factory of what the fetcher reads them with (see
 /// [`DeleteReadStateFactory`]).
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
@@ -68,9 +68,9 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         }
     }
 
-    /// Have the fetcher read the deleted positions of a table scan's files,
-    /// which it takes and releases through `delete_queues`, and hand each
-    /// read that has come back on through `fetched_positions`, for any
+    /// Have the fetcher read the deleted positions of a table scan's data
+    /// files, which it takes and releases through `delete_queues`, and hand
+    /// each read that has come back on through `fetched_positions`, for any
     /// worker to decode.
     pub(crate) fn enable_deleted_positions_reads(
         mut self,
@@ -143,7 +143,7 @@ use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
 pub use table_source::{
-    FetcherInput, FileAwaitingDeletes, InMemoryInjectorFactory, ScanDeleteQueues,
+    DataFileAwaitingDeletes, FetcherInput, InMemoryInjectorFactory, ScanDeleteQueues,
     ScanDeleteQueuesFactory, ScanSource, create_scan_source,
 };
-pub(crate) use table_source::{has_files_awaiting_deletes, plain_scan_order};
+pub(crate) use table_source::{has_data_files_awaiting_deletes, plain_scan_order};

@@ -13,26 +13,28 @@
 //! stored and which of its bytes hold the file's positions. No object is
 //! opened to ask for the rows.
 //!
-//! A scan compares the objects the bitmap kept for a file covers with those
-//! the table names for the file now (see [`CachedDeletedRows`]):
+//! A scan compares the objects the bitmap kept for a data file covers with
+//! those the table names for the data file now (see [`CachedDeletedRows`]):
 //!
-//! - The same objects: the bitmap is the file's deleted rows, and the scan
-//!   reads nothing.
+//! - The same objects: the bitmap is the data file's deleted rows, and the
+//!   scan reads nothing.
 //! - Some of them and no other: the scan reads only the objects the bitmap
 //!   does not cover, adds their positions to those it holds, and keeps the
 //!   bitmap of them all in its place. So a table that stores each delete of
-//!   a file's rows in one more object has only the new object read.
+//!   a data file's rows in one more delete file has only the new delete file
+//!   read.
 //! - Otherwise, the bitmap holding the rows of an object the table no
-//!   longer names for the file, or none being kept: the scan reads every
-//!   object, and keeps what it gathers in place of what was kept.
+//!   longer names for the data file, or none being kept: the scan reads
+//!   every object, and keeps what it gathers in place of what was kept.
 //!
 //! One bitmap is kept per data file, so scans of two versions of a table
-//! that name other objects for a file each replace what the other kept.
+//! that name other objects for a data file each replace what the other kept.
 //!
-//! A blob holds every deleted position of its file as the bitmap a scan
+//! A blob holds every deleted position of its data file as the bitmap a scan
 //! reads, so nothing is gathered from it: the first scan to read the blob
-//! copies its bitmap into the cache, where it is the file's one object. The
-//! bitmap is always read from that copy, never from the bytes of the blob.
+//! copies its bitmap into the cache, where it is the data file's one object.
+//! The bitmap is always read from that copy, never from the bytes of the
+//! blob.
 //!
 //! A read answers from the positions, words or runs of one container at a
 //! time, so an entry is laid out for each container's to lie in one slab
@@ -41,13 +43,13 @@
 //! laid out the same way in working memory, which nothing keeps past the
 //! scan.
 //!
-//! A scan asks twice whether the cache holds a file's deleted rows whole:
-//! when it fills its queues, a forecast that pins nothing (see
+//! A scan asks twice whether the cache holds a data file's deleted rows
+//! whole: when it fills its queues, a forecast that pins nothing (see
 //! [`DeletedRowsKey::peek_is_cached_whole`]), and when a fetcher is handed a
-//! file they seemed to be held for, when the rows are taken where the cache
-//! holds them (see [`DeletedRowsKey::find_whole`]).
+//! data file they seemed to be held for, when the rows are taken where the
+//! cache holds them (see [`DeletedRowsKey::find_whole`]).
 
-use crate::types::deletes::{DeletedPositionsFile, FileDeletes};
+use crate::types::deletes::{DataFileDeletes, DeleteFile};
 use crate::types::deletion_bitmap::{CheckedRoaringBitmap, DeletionBitmap};
 use crate::types::deletion_bitmap_builder::RoaringEncoding;
 use bytes::Bytes;
@@ -66,7 +68,7 @@ use std::sync::Arc;
 /// The rows are pinned in the cache for as long as a bitmap of them is
 /// held, which its last holder has to drop on a worker.
 pub(crate) enum CachedDeletedRows {
-    /// The rows of exactly those objects: the file's deleted rows.
+    /// The rows of exactly those objects: the data file's deleted rows.
     Whole(DeletionBitmap),
     /// The rows of some of those objects and of no other.
     Partial(PartialDeletedRows),
@@ -81,46 +83,49 @@ pub(crate) struct PartialDeletedRows {
 }
 
 impl PartialDeletedRows {
-    /// Whether the rows hold those `file` deletes.
-    pub(crate) fn covers(&self, file: &DeletedPositionsFile) -> bool {
+    /// Whether the rows hold those `delete_file` deletes.
+    pub(crate) fn covers(&self, delete_file: &DeleteFile) -> bool {
         let object = ObjectSlice {
-            location: file.file.source.identify(),
-            range: file.get_byte_range(),
+            location: delete_file.file.source.identify(),
+            range: delete_file.get_byte_range(),
         };
         self.covered_objects.contains(&object)
     }
 }
 
 /// What the deleted rows of one data file are looked up and kept by in the
-/// cache: the file and the objects its positions are stored in.
+/// cache: the data file and the objects its positions are stored in.
 pub(crate) struct DeletedRowsKey {
     /// The data file. The rows are derived from no byte of it, so they are
     /// kept at no offset of it and span none.
     cache_key: CacheKey,
-    /// The objects the table stores the file's positions in, however it
-    /// lists them: each by where it is and the bytes of it a scan reads, a
-    /// blob's slice of its file or a Parquet file whole. That tells it from
-    /// every other with nothing of it opened.
+    /// The objects the table stores the data file's positions in, however
+    /// it lists them: each by where it is and the bytes of it a scan reads,
+    /// a blob's slice of the file it is stored in or a delete file whole.
+    /// That tells it from every other with nothing of it opened.
     objects: Arc<HashSet<ObjectSlice>>,
 }
 
 impl DeletedRowsKey {
     /// The key of the rows the positions `deletes` stores delete from
     /// `data_file`.
-    pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Self {
+    pub(crate) fn new(data_file: &OpenFile, deletes: &DataFileDeletes) -> Self {
         let objects = match deletes {
-            FileDeletes::Blob(blob) => {
+            DataFileDeletes::Blob(blob) => {
                 let object = ObjectSlice {
                     location: blob.slice.file.source.identify(),
                     range: blob.slice.range,
                 };
                 HashSet::from([object])
             }
-            FileDeletes::ParquetFiles(files) => {
-                assert!(!files.is_empty(), "deleted positions are stored somewhere");
-                let objects = files.iter().map(|file| ObjectSlice {
-                    location: file.file.source.identify(),
-                    range: file.get_byte_range(),
+            DataFileDeletes::DeleteFiles(delete_files) => {
+                assert!(
+                    !delete_files.is_empty(),
+                    "deleted positions are stored somewhere"
+                );
+                let objects = delete_files.iter().map(|delete_file| ObjectSlice {
+                    location: delete_file.file.source.identify(),
+                    range: delete_file.get_byte_range(),
                 });
                 objects.collect()
             }

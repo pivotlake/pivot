@@ -22,8 +22,8 @@ use parquet_engine::writing::ROW_GROUP_ROWS;
 mod upload;
 use parquet_engine::writing::compactions::{MultipartError, SortKeyOrderError};
 use parquet_engine::{
-    CheckedRoaringBitmap, DeletedPositionsBlob, FileDeletes, ParquetTable, QueryRowGroupMetadata,
-    RowSelection, TableColumns, load_file_row_groups,
+    CheckedRoaringBitmap, DataFileDeletes, DeletedPositionsBlob, ParquetTable,
+    QueryRowGroupMetadata, RowSelection, TableColumns, load_file_row_groups,
 };
 use tempfile::TempDir;
 use upload::compact;
@@ -577,7 +577,7 @@ fn rejects_deleted_rows() {
     let mut files =
         load_file_row_groups(test_dispatcher(), &[file], TableColumns::by_name([])).unwrap();
     let mut input = files.pop().unwrap();
-    let deleted_positions = FileDeletes::Blob(DeletedPositionsBlob {
+    let deleted_positions = DataFileDeletes::Blob(DeletedPositionsBlob {
         slice: object_storage::FileSlice {
             file: DataFile::local(directory.path().join("deleted.bin"), 8),
             range: FileRange::new(0, 8),

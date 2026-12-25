@@ -86,8 +86,8 @@ pub use types::arrow_map::{
 };
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
-    CheckDeletedPositions, CollectDeletedPositions, DeleteError, DeletedPositionsBlob,
-    DeletedPositionsFile, FileDeletes,
+    CheckDeletedPositions, CollectDeletedPositions, DataFileDeletes, DeleteError, DeleteFile,
+    DeletedPositionsBlob,
 };
 pub use types::deletion_bitmap::{
     CheckedRoaringBitmap, DeletionBitmap, DeletionBitmapError, PositionOutsideFile,
@@ -118,7 +118,7 @@ pub use values::{
 
 #[cfg(test)]
 pub(crate) mod test_utils {
-    use crate::types::deletes::{DeletedPositionsBlob, FileDeletes};
+    use crate::types::deletes::{DataFileDeletes, DeletedPositionsBlob};
     use crate::types::deletion_bitmap::{CheckedRoaringBitmap, DeletionBitmap};
     use crate::types::deletion_bitmap_builder::RoaringEncoding;
     use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
@@ -186,7 +186,7 @@ pub(crate) mod test_utils {
 
     /// The deletes of a file whose deleted positions are stored in a blob
     /// that opens as no position.
-    pub fn build_unread_deletes() -> Arc<FileDeletes> {
+    pub fn build_unread_deletes() -> Arc<DataFileDeletes> {
         let blob = DeletedPositionsBlob {
             slice: FileSlice {
                 file: DataFile::local("deleted.bin".into(), 8),
@@ -204,7 +204,7 @@ pub(crate) mod test_utils {
             }),
             deleted_row_count: None,
         };
-        Arc::new(FileDeletes::Blob(blob))
+        Arc::new(DataFileDeletes::Blob(blob))
     }
 
     pub fn dummy_metadata(selection: RowSelection) -> QueryRowGroupMetadata {

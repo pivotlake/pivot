@@ -1,14 +1,15 @@
 //! Where the rows a table format's row-level deletes removed from a data
 //! file are stored, as the engine carries it from planning into a scan.
 //!
-//! Planning says where a file's deleted positions are stored
-//! ([`FileDeletes`]) and reads none of them: a scan reads them when it
-//! reaches the file, and holds them only while it reads the file's row
-//! groups. A blob stores every deleted position of its file as a roaring
-//! bitmap, which is the file's deleted rows as it is. Positions stored in
-//! Parquet files are gathered. Either way the cache of deleted rows keeps
-//! the rows of a file once a scan has them, and a scan that finds them
-//! there reads none of the file's positions.
+//! Planning says where a data file's deleted positions are stored
+//! ([`DataFileDeletes`]) and reads none of them: a scan reads them when it
+//! reaches the data file, and holds them only while it reads the data file's
+//! row groups. A blob stores every deleted position of its data file as a
+//! roaring bitmap, which is the data file's deleted rows as it is. Positions
+//! stored in delete files ([`DeleteFile`]) are gathered. Either way the
+//! cache of deleted rows keeps the rows of a data file once a scan has them,
+//! and a scan that finds them there reads none of the data file's
+//! positions.
 
 use crate::types::columns::TableColumns;
 use crate::types::deletion_bitmap::CheckedRoaringBitmap;
@@ -20,7 +21,7 @@ use object_storage::{DataFile, FileSlice};
 use std::error::Error;
 use std::sync::Arc;
 
-/// What reading a file's deleted positions may fail with, as the table
+/// What reading a data file's deleted positions may fail with, as the table
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
@@ -32,9 +33,9 @@ pub type DeleteError = Box<dyn Error + Send + Sync>;
 pub type CheckDeletedPositions =
     Arc<dyn Fn(&[Bytes], u64) -> Result<CheckedRoaringBitmap, DeleteError> + Send + Sync>;
 
-/// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
-/// delete to those collected so far, on any number of workers at once. The
-/// batch holds the columns the file is read by first, in their order.
+/// Adds the positions the rows of one batch of a [`DeleteFile`] delete to
+/// those collected so far, on any number of workers at once. The batch holds
+/// the columns the delete file is read by first, in their order.
 pub type CollectDeletedPositions =
     Arc<dyn Fn(&RecordBatch, &DeletionBitmapBuilder) -> Result<(), DeleteError> + Send + Sync>;
 
@@ -94,42 +95,42 @@ impl DeletedPositionsBlob {
     }
 }
 
-/// A Parquet file whose rows each name a deleted position. Its bytes are read
-/// whole, its row groups are decoded by `columns` as a table's are, and
-/// `collect` takes the positions out of each batch of them.
+/// A delete file: a Parquet file whose rows each name a deleted position.
+/// Its bytes are read whole, its row groups are decoded by `columns` as a
+/// table's are, and `collect` takes the positions out of each batch of them.
 #[derive(Clone)]
-pub struct DeletedPositionsFile {
+pub struct DeleteFile {
     pub file: DataFile,
     pub columns: TableColumns,
     pub collect: CollectDeletedPositions,
 }
 
-impl DeletedPositionsFile {
-    /// The bytes of the file a scan reads: all of them.
+impl DeleteFile {
+    /// The bytes of the delete file a scan reads: all of them.
     pub(crate) fn get_byte_range(&self) -> FileRange {
         FileRange::new(0, self.file.file.size as usize)
     }
 }
 
 /// Where the rows deleted from one data file are stored: in one blob, or in
-/// Parquet files, never in both. Shared by the row groups of the file: a
-/// scan reads the positions when it reaches the file, or takes the rows they
-/// delete from the cache of deleted rows.
-pub enum FileDeletes {
+/// delete files, never in both. Shared by the row groups of the data file: a
+/// scan reads the positions when it reaches the data file, or takes the rows
+/// they delete from the cache of deleted rows.
+pub enum DataFileDeletes {
     Blob(DeletedPositionsBlob),
-    /// At least one file. Every such file of a table is read by as many
-    /// columns as the others.
-    ParquetFiles(Vec<DeletedPositionsFile>),
+    /// At least one delete file. Every delete file of a table is read by as
+    /// many columns as the others.
+    DeleteFiles(Vec<DeleteFile>),
 }
 
-impl FileDeletes {
-    /// How many of the file's rows are deleted, when the table's metadata
-    /// counts them exactly: a blob's count. Nothing counts the rows Parquet
-    /// files delete, which may hold a position more than once.
+impl DataFileDeletes {
+    /// How many of the data file's rows are deleted, when the table's
+    /// metadata counts them exactly: a blob's count. Nothing counts the rows
+    /// delete files delete, which may hold a position more than once.
     pub fn count_deleted_rows(&self) -> Option<u64> {
         match self {
             Self::Blob(blob) => blob.deleted_row_count,
-            Self::ParquetFiles(_) => None,
+            Self::DeleteFiles(_) => None,
         }
     }
 }

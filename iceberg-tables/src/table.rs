@@ -89,7 +89,7 @@ use dispatch::DataFlowDispatcher;
 use iceberg::spec::{FormatVersion, Manifest, ManifestFile, TableMetadataRef};
 use object_storage::{DataFile, FileRef, ObjectPath, load_objects};
 use parquet_engine::{
-    FileDeletes, FileRowGroups, ParquetTable, ScanSelection, TableColumns, load_file_row_groups,
+    DataFileDeletes, FileRowGroups, ParquetTable, ScanSelection, TableColumns, load_file_row_groups,
 };
 use planner::catalog::{Column, SchemaQualifiedTableName, TableRevision};
 use planner::expression::Expression;
@@ -97,7 +97,7 @@ use planner::types::physical_arrow_type;
 use uuid::Uuid;
 
 use crate::files::deletes::{
-    DeletesByPartition, SelectedDataFile, count_deleted_rows, locate_file_deletes,
+    DeletesByPartition, SelectedDataFile, count_deleted_rows, locate_data_file_deletes,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -342,7 +342,7 @@ impl Table {
             nullability,
             nan_free,
         } = self.select_scan_files(&selector)?;
-        let file_deletes =
+        let data_file_deletes =
             self.locate_selected_files_deletes(&selector, &partitions, &files, &mut read_parts)?;
         let located = files.iter().map(|selected| &selected.located);
         let mut footers = self.open_footers(located, true, &read_parts)?;
@@ -351,7 +351,7 @@ impl Table {
             self.format_version(),
             &read_parts,
         );
-        for (footer, deletes) in footers.iter_mut().zip(file_deletes) {
+        for (footer, deletes) in footers.iter_mut().zip(data_file_deletes) {
             if let Some(deletes) = deletes {
                 footer.mark_deletes(deletes);
             }
@@ -388,7 +388,7 @@ impl Table {
         partitions: &[(Arc<Partition>, usize)],
         files: &[SelectedDataFile],
         read_parts: &mut Vec<CachedPartKey>,
-    ) -> Result<Vec<Option<FileDeletes>>> {
+    ) -> Result<Vec<Option<DataFileDeletes>>> {
         let delete_manifests =
             selector.select_manifests(self.manifest_list.list_delete_manifests());
         if files.is_empty() || delete_manifests.is_empty() {
@@ -396,7 +396,7 @@ impl Table {
         }
         let deletes =
             self.load_partition_deletes(&delete_manifests, Some(partitions), read_parts)?;
-        locate_file_deletes(partitions, files, &deletes, &self.location)
+        locate_data_file_deletes(partitions, files, &deletes, &self.location)
     }
 
     /// The row groups of each of `files`, distinct files of the table each

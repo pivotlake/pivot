@@ -51,7 +51,7 @@ use crate::RowGroupFilter;
 use crate::reading::deleted_positions::DeletedRowsKey;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
-use crate::types::deletes::FileDeletes;
+use crate::types::deletes::DataFileDeletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
@@ -75,7 +75,7 @@ fn count_live_rows_per_row_group(table: &ParquetTable) -> Vec<Option<usize>> {
         /// how many the file has.
         deleted_rows_left: Option<u64>,
     }
-    let mut files: HashMap<*const FileDeletes, CountedFile> = HashMap::new();
+    let mut files: HashMap<*const DataFileDeletes, CountedFile> = HashMap::new();
     for row_group in &table.row_groups {
         let Some(deletes) = &row_group.deletes else {
             continue;

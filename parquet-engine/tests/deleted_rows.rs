@@ -21,7 +21,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    CheckedRoaringBitmap, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, FileRowGroups,
+    CheckedRoaringBitmap, DataFileDeletes, DeleteFile, DeletedPositionsBlob, FileRowGroups,
     ParquetTable, RowGroupFilter, ScanOrder, TableColumns, table_input, table_input_with_filter,
     table_input_with_filter_and_eq_predicates,
 };
@@ -206,8 +206,8 @@ fn missing_blob_of_positions(dir: &TempDir) -> DeletedPositionsBlob {
 /// The object at `path`, of `size` bytes, as deleted positions stored as a
 /// Parquet file of a `file_path` and a `pos` column: the position of every
 /// row counts, whichever data file the row names.
-fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsFile {
-    DeletedPositionsFile {
+fn parquet_file_of_positions_at(path: PathBuf, size: u64) -> DeleteFile {
+    DeleteFile {
         file: DataFile::local(path, size),
         columns: TableColumns::by_name(vec![
             Column {
@@ -238,7 +238,7 @@ fn write_parquet_file_of_positions(
     name: &str,
     data_file: &str,
     row_groups: &[&[i64]],
-) -> DeletedPositionsFile {
+) -> DeleteFile {
     let path = dir.path().join(name);
     let schema = Arc::new(Schema::new(vec![
         Field::new("file_path", DataType::Utf8, false),
@@ -259,7 +259,7 @@ fn write_parquet_file_of_positions(
 
 /// The table of `files`, each with the deletes paired with it marked on its
 /// row groups.
-fn table_of(files: Vec<(FileRowGroups, Option<FileDeletes>)>) -> Arc<ParquetTable> {
+fn table_of(files: Vec<(FileRowGroups, Option<DataFileDeletes>)>) -> Arc<ParquetTable> {
     let row_groups = files
         .into_iter()
         .flat_map(|(mut file, deletes)| {
@@ -274,14 +274,17 @@ fn table_of(files: Vec<(FileRowGroups, Option<FileDeletes>)>) -> Arc<ParquetTabl
 
 /// The deletes of a file whose deleted positions are all in `blob`, which a
 /// scan is left to read.
-fn deletes_in_a_blob(blob: DeletedPositionsBlob) -> Option<FileDeletes> {
-    Some(FileDeletes::Blob(blob))
+fn deletes_in_a_blob(blob: DeletedPositionsBlob) -> Option<DataFileDeletes> {
+    Some(DataFileDeletes::Blob(blob))
 }
 
 /// The deletes of a file whose deleted positions are all in `blob`, which
 /// the table's metadata counts as `deleted_row_count` rows.
-fn counted_deletes_in_a_blob(blob: DeletedPositionsBlob, deleted_row_count: u64) -> FileDeletes {
-    FileDeletes::Blob(DeletedPositionsBlob {
+fn counted_deletes_in_a_blob(
+    blob: DeletedPositionsBlob,
+    deleted_row_count: u64,
+) -> DataFileDeletes {
+    DataFileDeletes::Blob(DeletedPositionsBlob {
         deleted_row_count: Some(deleted_row_count),
         ..blob
     })
@@ -289,8 +292,8 @@ fn counted_deletes_in_a_blob(blob: DeletedPositionsBlob, deleted_row_count: u64)
 
 /// The deletes of a file whose deleted positions are all in `files`, Parquet
 /// files a scan is left to read.
-fn deletes_in_parquet_files(files: Vec<DeletedPositionsFile>) -> Option<FileDeletes> {
-    Some(FileDeletes::ParquetFiles(files))
+fn deletes_in_parquet_files(files: Vec<DeleteFile>) -> Option<DataFileDeletes> {
+    Some(DataFileDeletes::DeleteFiles(files))
 }
 
 /// Have the cache of deleted rows of `dispatcher`'s pool let go of all it
@@ -540,7 +543,7 @@ fn write_parquet_file_of_each_position(
     dir: &TempDir,
     data_file: &str,
     positions: Range<i64>,
-) -> Vec<DeletedPositionsFile> {
+) -> Vec<DeleteFile> {
     positions
         .map(|position| {
             let name = format!("position-{position}.parquet");
@@ -1419,14 +1422,14 @@ fn collect_through_a_slow_stage(scan: RecordBatchOperatorSpec, events: &ScanEven
 /// Writes under a directory the deletes of the data file named, the file of
 /// the table at the index given: its first row, stored one of the ways a
 /// scan is left to read, and noted in the events when it is decoded.
-type WriteDeletes = fn(&TempDir, &str, usize, &ScanEvents) -> Option<FileDeletes>;
+type WriteDeletes = fn(&TempDir, &str, usize, &ScanEvents) -> Option<DataFileDeletes>;
 
 fn write_deletes_in_a_blob(
     dir: &TempDir,
     name: &str,
     file: usize,
     events: &ScanEvents,
-) -> Option<FileDeletes> {
+) -> Option<DataFileDeletes> {
     let mut blob = write_blob_of_positions(dir, &format!("{name}.bin"), &[0]);
     let (check, events) = (blob.check.clone(), events.clone());
     blob.check = Arc::new(move |bytes, row_count| {
@@ -1442,7 +1445,7 @@ fn write_deletes_in_a_parquet_file(
     name: &str,
     file: usize,
     events: &ScanEvents,
-) -> Option<FileDeletes> {
+) -> Option<DataFileDeletes> {
     let positions = format!("{name}.positions.parquet");
     let mut positions = write_parquet_file_of_positions(dir, &positions, name, &[&[0]]);
     let (collect, events) = (positions.collect.clone(), events.clone());
