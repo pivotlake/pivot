@@ -6,7 +6,7 @@ use super::super::log_counts::count_services::{row_of_count, text_value};
 #[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
-use crate::sql::operator::{SortKey, comes_before};
+use crate::sql::order::{SortKey, comes_before};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value, is_text_before};
 use vstd::prelude::*;

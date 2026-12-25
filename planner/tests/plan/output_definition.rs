@@ -51,6 +51,7 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         &&& functions.len() == 0
     }
 
+    /// The rows that the plan returns, in any order.
     pub open spec fn plan_output(
         tables: Seq<Rows>,
         constants: Row,
@@ -189,9 +190,9 @@ fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: Te
     assert!(output.contains(&call(0, "Expression::Column(1)")));
     assert!(output.contains(&call(2, &extracted)));
     assert!(output.contains(&call(3, "Expression::Column(1)")));
-    let text = |function: usize| format!("&&&returns::<&[u8]>(functions[{function}])");
+    let text = |function: usize| format!("&&&only_returns::<&[u8]>(functions[{function}])");
     assert!(output.contains(&format!(
-        "functions.len()==4{}{}&&&returns::<i64>(functions[3])",
+        "functions.len()==4{}{}&&&only_returns::<i64>(functions[3])",
         text(1),
         text(2)
     )));
@@ -282,6 +283,7 @@ fn defines_an_order_and_any_page_of_it(mut testing_planner: TestingPlanner) {
 
     let all_rows = define("");
     let first_page = define("LIMIT 10");
+    let all_but_two = define("OFFSET 2");
     let third_page = define("LIMIT 20 OFFSET 40");
 
     let output: String = all_rows.module.split_whitespace().collect();
@@ -293,6 +295,7 @@ fn defines_an_order_and_any_page_of_it(mut testing_planner: TestingPlanner) {
     assert!(output.contains(&format!("seq![{by_count},{by_b},]")));
     assert!(all_rows.is_ordered && first_page.is_ordered);
     assert_ne!(first_page.module, all_rows.module);
+    assert!(all_but_two.module.contains("skip("));
     assert_eq!(first_page.module, third_page.module);
     let page = third_page.constants.iter().map(|constant| {
         let constant = constant.clone().into_inner();
@@ -335,23 +338,48 @@ fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlan
 }
 
 #[rstest]
+fn goes_on_with_one_of_several_right_outputs(mut testing_planner: TestingPlanner) {
+    let ratios: ArrayRef = Arc::new(Float64Array::from(vec![0.5]));
+    let columns = [
+        ("ratio", Type::Float64, ratios.clone()),
+        ("x", Type::Float64, ratios),
+    ];
+    testing_planner.add_table("ratios", &columns);
+    let mut define_output = |sql: &str| {
+        let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+        let (_, output) = definition.module.split_once("fn plan_").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let average = define_output("SELECT avg(ratio) FROM ratios");
+    let ordered =
+        define_output("SELECT x, sum(ratio) AS s FROM ratios GROUP BY x % 2, x ORDER BY s");
+    let limit = "SELECT a FROM example_table ORDER BY b LIMIT 2";
+    let limit_in_subquery = define_output(&format!("SELECT count(*) FROM ({limit}) GROUP BY a"));
+
+    assert!(average.starts_with("outputs("));
+    assert!(
+        average.contains("PossibleRows{|output:Rows|holds_for_one_of(aggregate_to_any(project(")
+    );
+    assert!(average.contains("AggregateFunction::SumOfFloats("));
+    assert!(average.contains(",),|rows_0:Rows|output==project("));
+    assert!(ordered.starts_with("answers("));
+    assert!(ordered.contains("->Answers{|output:Seq<Row>|holds_for_one_of("));
+    assert!(ordered.contains("sort("));
+    assert!(limit_in_subquery.contains(",),|rows_0:Seq<Row>|output=="));
+    assert!(limit_in_subquery.contains("rows_0.to_multiset()"));
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
-    let offset = define("SELECT a FROM example_table OFFSET 2");
-    let limit_in_subquery =
-        define("SELECT count(*) FROM (SELECT a FROM example_table ORDER BY b LIMIT 2) GROUP BY a");
     let left_join =
         define("SELECT l.b, r.b FROM example_table l LEFT JOIN example_table r ON l.a = r.a");
     let join_on_two_sides = define(
         "SELECT l.b, r.b FROM example_table l JOIN example_table r ON l.a = r.a AND l.b < r.b",
     );
 
-    assert!(matches!(offset, Err(Error::UndefinedOperator(_))));
-    assert!(matches!(
-        limit_in_subquery,
-        Err(Error::UndefinedOperator(_))
-    ));
     assert!(matches!(left_join, Err(Error::UndefinedOperator(_))));
     assert!(matches!(
         join_on_two_sides,

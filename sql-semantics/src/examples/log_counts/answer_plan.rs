@@ -37,9 +37,9 @@ use crate::query::{rows_of_tables, rows_of_workers};
 #[cfg(not(verus_only))]
 use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
-use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
-use crate::sql::operator::aggregate;
+use crate::sql::aggregate::aggregate;
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;

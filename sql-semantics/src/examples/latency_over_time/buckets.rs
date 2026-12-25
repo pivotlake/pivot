@@ -5,9 +5,9 @@ use super::super::time_range::TimeRange;
 use crate::pipeline::batch::ColumnValue;
 use crate::pipeline::batch::Microseconds;
 #[cfg(verus_only)]
-use crate::sql::expression::{Expression, evaluate};
+use crate::sql::aggregate::evaluate_group_key;
 #[cfg(verus_only)]
-use crate::sql::operator::evaluate_group_key;
+use crate::sql::expression::{Expression, evaluate};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Value;

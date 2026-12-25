@@ -90,7 +90,7 @@ pub use time_bucket::{BucketGrid, TimeBucket};
 pub use variant_get::{JsonPath, VariantGet};
 
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
-use crate::output_definition::{self, DefinitionParameters, define_expressions, indent};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, write_fields};
 use crate::types::{self, Type};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_array::{ArrayRef, Datum, RecordBatch, Scalar};
@@ -276,10 +276,8 @@ impl Expression {
             .collect::<Result<_, _>>()?;
         let arguments = define_expressions(&arguments, parameters)?;
         let function = parameters.add_function(call, argument_types)?;
-        Ok(format!(
-            "Expression::Call {{\n    function: {function},\n{},\n}}",
-            indent(&format!("arguments: {arguments}"))
-        ))
+        let fields = [("function", function), ("arguments", arguments)];
+        Ok(write_fields("Expression::Call", &fields))
     }
 
     /// Collect the column indices this expression reads into `out`. Exact

@@ -2,7 +2,7 @@
 
 use crate::compile::{Error, ExprEvalFn, ExprFn};
 use crate::expression::{Expression, Ref};
-use crate::output_definition::{self, DefinitionParameters, define_expressions, indent};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, write_call};
 use crate::types::Type;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, Field, Schema};
@@ -53,11 +53,7 @@ impl Projection {
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
         let projections = define_expressions(&self.projections, parameters)?;
-        Ok(format!(
-            "project(\n{},\n{},\n)",
-            indent(&input),
-            indent(&projections)
-        ))
+        Ok(write_call("project", &[input, projections]))
     }
 
     /// The same as [`Self::define_output`] for an input whose rows are in an order.
@@ -67,11 +63,7 @@ impl Projection {
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
         let projections = define_expressions(&self.projections, parameters)?;
-        Ok(format!(
-            "project_in_order(\n{},\n{},\n)",
-            indent(&input),
-            indent(&projections)
-        ))
+        Ok(write_call("project_in_order", &[input, projections]))
     }
 
     pub fn compile(

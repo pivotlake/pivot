@@ -344,12 +344,12 @@ pub open spec fn is_null_or<'a, T: ColumnValue<'a>>(row: Row, column: int) -> bo
 }
 
 /// Whether `function` only returns NULL and values of type `T`.
-pub open spec fn returns<'a, T: ColumnValue<'a>>(function: PivotFunction) -> bool {
+pub open spec fn only_returns<'a, T: ColumnValue<'a>>(function: PivotFunction) -> bool {
     forall|arguments: Row| is_null_or::<T>(seq![#[trigger] function.call(arguments)], 0)
 }
 
 /// Whether `function` does not return a decimal with another scale.
-pub open spec fn returns_scale(function: PivotFunction, scale: int) -> bool {
+pub open spec fn only_returns_scale(function: PivotFunction, scale: int) -> bool {
     forall|arguments: Row| has_scale(seq![#[trigger] function.call(arguments)], 0, scale)
 }
 

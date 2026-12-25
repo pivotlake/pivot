@@ -6,7 +6,7 @@ use crate::dynamic_filter::{DynamicFilter, JoinFilterScanInfo, KeyBitsetFilter};
 use crate::expression::{Expression, Function, Ref, VariantGet};
 use crate::operator::Projection;
 use crate::output_definition::{
-    self, DefinitionParameters, define_expressions, define_type, indent,
+    self, DefinitionParameters, define_expressions, define_type, write_call,
 };
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, new_null_array};
@@ -139,7 +139,7 @@ impl Input {
         }
         let table = parameters.add_table(self.table.clone_box(), &row_facts);
         let columns = define_expressions(&columns, parameters)?;
-        Ok(format!("project(\n    {table},\n{},\n)", indent(&columns)))
+        Ok(write_call("project", &[table, columns]))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

@@ -29,12 +29,12 @@ use crate::pipeline::verified_operator::{
     all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
 };
 #[cfg(verus_only)]
-use crate::sql::expression::{Expression, evaluate};
-#[cfg(verus_only)]
-use crate::sql::operator::{
+use crate::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
     select_group,
 };
+#[cfg(verus_only)]
+use crate::sql::expression::{Expression, evaluate};
 use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};

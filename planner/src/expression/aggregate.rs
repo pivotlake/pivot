@@ -4,6 +4,7 @@
 //! operator (see [`crate::compile`]).
 
 use super::{Expression, Ref};
+use crate::compile;
 use crate::output_definition::{self, DefinitionParameters, write_fields};
 use crate::types::Type;
 use std::fmt::{self, Display};
@@ -57,10 +58,7 @@ impl NumericAggregate {
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
         match self.argument.result_type()? {
-            Type::Float32 | Type::Float64 => {
-                let sum = Expression::AggregateFunc(AggregateFunc::Sum(self.clone()));
-                Err(output_definition::Error::UndefinedExpression(sum))
-            }
+            Type::Float32 | Type::Float64 => self.define_value("SumOfFloats", parameters),
             Type::Decimal { scale, .. } => {
                 let argument = self.argument.define_value(parameters)?;
                 let fields = [("argument", argument), ("scale", scale.to_string())];
@@ -141,10 +139,28 @@ impl AggregateFunc {
             AggregateFunc::Sum(sum) => sum.define_sum(parameters),
             AggregateFunc::Min(min) => min.define_value("Min", parameters),
             AggregateFunc::Max(max) => max.define_value("Max", parameters),
-            other => Err(output_definition::Error::UndefinedExpression(
-                Expression::AggregateFunc(other.clone()),
+            AggregateFunc::CountDistinct(count) => count.define_value("CountDistinct", parameters),
+            AggregateFunc::First(first) => first.define_value("First", parameters),
+            AggregateFunc::AnyValue(value) => value.define_value("AnyValue", parameters),
+            AggregateFunc::Avg(_) => Err(output_definition::Error::UndefinedExpression(
+                Expression::AggregateFunc(self.clone()),
             )),
         }
+    }
+
+    /// Whether the call can return one of several values for the same rows.
+    pub(crate) fn has_several_answers(&self) -> Result<bool, compile::Error> {
+        Ok(match self {
+            AggregateFunc::Sum(sum) | AggregateFunc::Avg(sum) => {
+                matches!(sum.argument.result_type()?, Type::Float32 | Type::Float64)
+            }
+            AggregateFunc::First(_) | AggregateFunc::AnyValue(_) => true,
+            AggregateFunc::CountStar(_)
+            | AggregateFunc::Count(_)
+            | AggregateFunc::CountDistinct(_)
+            | AggregateFunc::Min(_)
+            | AggregateFunc::Max(_) => false,
+        })
     }
 
     /// Mutable view of [`arguments`](Self::arguments), for rewriting each argument

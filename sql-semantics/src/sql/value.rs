@@ -38,6 +38,9 @@ pub type Row = Seq<Value>;
 /// once, and the rows are in no order.
 pub type Rows = Multiset<Row>;
 
+/// Which rows are right, where there can be several right outputs.
+pub type PossibleRows = spec_fn(Rows) -> bool;
+
 /// Whether `left` sorts before `right`, comparing byte by byte. A text sorts
 /// before every longer text that starts with it.
 pub open spec fn is_text_before(left: Seq<u8>, right: Seq<u8>) -> bool

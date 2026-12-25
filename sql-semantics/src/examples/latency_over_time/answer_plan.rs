@@ -51,10 +51,12 @@ use crate::query::{rows_of_tables, rows_of_workers, table_rows};
 use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
+use crate::sql::aggregate::aggregate;
+#[cfg(verus_only)]
 use crate::sql::expression::Expression;
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
-use crate::sql::operator::{aggregate, evaluate_each, filter, passes_all};
+use crate::sql::operator::{evaluate_each, filter, passes_all};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;

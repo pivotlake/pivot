@@ -43,9 +43,11 @@ use crate::query::{arrive_in_order, rows_of_tables};
 #[cfg(not(verus_only))]
 use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::sql::aggregate::aggregate;
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
-use crate::sql::operator::{Answers, aggregate, take_rows};
+use crate::sql::order::{Answers, take_rows};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]

@@ -70,6 +70,16 @@ pub(crate) struct DefinitionParameters {
     constants: Vec<Scalar<ArrayRef>>,
     function_facts: Vec<String>,
     functions: Vec<DefinedFunction>,
+    /// The outputs of operators that can return one of several.
+    choices: Vec<Choice>,
+}
+
+/// The output that an operator returned, out of several right ones. All operators above it take
+/// in this one.
+struct Choice {
+    rows_type: &'static str,
+    /// Which outputs are right.
+    answers: String,
 }
 
 impl DefinitionParameters {
@@ -116,17 +126,43 @@ impl DefinitionParameters {
         let result_type = expression.result_type()?;
         if let Some(read_as) = find_defined_type(&result_type) {
             self.function_facts
-                .push(format!("returns::<{read_as}>({name})"));
+                .push(format!("only_returns::<{read_as}>({name})"));
         }
         if let Type::Decimal { scale, .. } = result_type {
             self.function_facts
-                .push(format!("returns_scale({name}, {scale})"));
+                .push(format!("only_returns_scale({name}, {scale})"));
         }
         self.functions.push(DefinedFunction {
             expression,
             argument_types,
         });
         Ok(name)
+    }
+
+    /// Lets the definition go on with one of the outputs that are right by `answers`. Returns
+    /// how it names the rows.
+    pub(crate) fn add_choice_of_rows(&mut self, answers: String) -> String {
+        self.add_choice("Rows", answers)
+    }
+
+    /// The same for outputs whose rows are in an order.
+    fn add_choice_of_ordered_rows(&mut self, answers: String) -> String {
+        let name = self.add_choice("Seq<Row>", answers);
+        format!("{name}.to_multiset()")
+    }
+
+    fn add_choice(&mut self, rows_type: &'static str, answers: String) -> String {
+        self.choices.push(Choice { rows_type, answers });
+        format!("rows_{}", self.choices.len() - 1)
+    }
+
+    /// Writes down that there is a right output for each choice, so that `condition` holds.
+    fn write_choices(&self, condition: String) -> String {
+        let choices = self.choices.iter().enumerate().rev();
+        choices.fold(condition, |condition, (i, choice)| {
+            let goes_on = format!("|rows_{i}: {}|\n{}", choice.rows_type, indent(&condition));
+            write_call("holds_for_one_of", &[choice.answers.clone(), goes_on])
+        })
     }
 
     /// Adds something that is known about constants the definition already has.
@@ -141,31 +177,36 @@ impl Plan {
         let is_ordered = self.root.has_ordered_output();
         let output = if is_ordered {
             let answers = self.root.define_answers(&mut parameters)?;
-            format!(
-                "\
-/// Which lists of rows the plan may return.
-pub open spec fn plan_answers(
-    tables: Seq<Rows>,
-    constants: Row,
-    functions: Seq<PivotFunction>,
-) -> Answers {{
-{}
-}}",
-                indent(&answers)
+            let answers = if parameters.choices.is_empty() {
+                answers
+            } else {
+                let is_answer = parameters.write_choices(format!("{answers}(output)"));
+                format!("|output: Seq<Row>|\n{}", indent(&is_answer))
+            };
+            write_plan_function(
+                "/// Which lists of rows the plan may return.",
+                "plan_answers",
+                "Answers",
+                &answers,
             )
         } else {
             let output = self.root.define_output(&mut parameters)?;
-            format!(
-                "\
-pub open spec fn plan_output(
-    tables: Seq<Rows>,
-    constants: Row,
-    functions: Seq<PivotFunction>,
-) -> Rows {{
-{}
-}}",
-                indent(&output)
-            )
+            if parameters.choices.is_empty() {
+                write_plan_function(
+                    "/// The rows that the plan returns, in any order.",
+                    "plan_output",
+                    "Rows",
+                    &output,
+                )
+            } else {
+                let is_right = parameters.write_choices(format!("output == {output}"));
+                write_plan_function(
+                    "/// Which rows the plan may return. They can be in any order.",
+                    "plan_outputs",
+                    "PossibleRows",
+                    &format!("|output: Rows|\n{}", indent(&is_right)),
+                )
+            }
         };
         let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
         constant_facts.append(&mut parameters.constant_facts);
@@ -176,10 +217,12 @@ pub open spec fn plan_output(
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use sql_semantics::pipeline::batch::*;
+use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
 use sql_semantics::sql::number::*;
 use sql_semantics::sql::operator::*;
+use sql_semantics::sql::order::*;
 use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
@@ -225,6 +268,21 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
     }
 }
 
+fn write_plan_function(comment: &str, name: &str, output_type: &str, output: &str) -> String {
+    format!(
+        "\
+{comment}
+pub open spec fn {name}(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
+) -> {output_type} {{
+{}
+}}",
+        indent(output)
+    )
+}
+
 impl PlanNode {
     /// Whether the rows come out in an order that matters, or are the ones that happened to
     /// come first.
@@ -236,9 +294,7 @@ impl PlanNode {
         }
     }
 
-    /// Defines which lists of rows are right. Only for the operators at the top of a plan:
-    /// one that takes in rows in no order, like an aggregate, has no definition for an input
-    /// that can be one of several.
+    /// Defines which lists of rows are right.
     fn define_answers(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
         let [input] = self.inputs.as_slice() else {
             return Err(Error::UndefinedOperator(self.operator.to_string()));
@@ -257,21 +313,34 @@ impl PlanNode {
                 let sorted = define_sort(rows, &top_n.order_bys, parameters)?;
                 define_limit(sorted, top_n.limit, top_n.offset, parameters)
             }
-            Operator::Limit(Limit {
-                limit: Some(limit),
-                offset,
-            }) => {
-                let rows = input.define_output(parameters)?;
-                let in_any_order = define_sort(rows, &[], parameters)?;
-                define_limit(in_any_order, *limit, *offset, parameters)
+            Operator::Limit(Limit { limit, offset }) => {
+                let answers = if input.has_ordered_output() {
+                    input.define_answers(parameters)?
+                } else {
+                    let rows = input.define_output(parameters)?;
+                    define_sort(rows, &[], parameters)?
+                };
+                match limit {
+                    Some(limit) => define_limit(answers, *limit, *offset, parameters),
+                    None => {
+                        let skipped = parameters.add_count(*offset)?;
+                        Ok(write_call("skip", &[answers, skipped]))
+                    }
+                }
             }
             other => Err(Error::UndefinedOperator(other.to_string())),
         }
     }
 
+    /// Defines the output as rows in no order.
     fn define_output(&self, parameters: &mut DefinitionParameters) -> Result<String, Error> {
         match &self.operator {
             Operator::Input(input) => input.define_output(parameters),
+            Operator::OrderBy(_) => self.inputs[0].define_output(parameters),
+            Operator::TopN(_) | Operator::Limit(_) => {
+                let answers = self.define_answers(parameters)?;
+                Ok(parameters.add_choice_of_ordered_rows(answers))
+            }
             Operator::Filter(filter) => {
                 let input = self.inputs[0].define_output(parameters)?;
                 filter.define_output(input, parameters)
@@ -316,8 +385,7 @@ fn define_sort(
             Ok(write_fields("SortKey", &fields))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let keys = indent(&write_sequence(&keys));
-    Ok(format!("sort(\n{},\n{keys},\n)", indent(&input)))
+    Ok(write_call("sort", &[input, write_sequence(&keys)]))
 }
 
 /// Both numbers are constants, so that one definition is for any page of a result.
@@ -329,10 +397,7 @@ fn define_limit(
 ) -> Result<String, Error> {
     let row_count = parameters.add_count(row_count)?;
     let skipped = parameters.add_count(skipped)?;
-    Ok(format!(
-        "limit(\n{},\n    {row_count},\n    {skipped},\n)",
-        indent(&input)
-    ))
+    Ok(write_call("limit", &[input, row_count, skipped]))
 }
 
 /// The type that Verus knows the values of a column of `value_type` as, which can be NULL as
@@ -425,6 +490,13 @@ pub(crate) fn write_fields(name: &str, fields: &[(&str, String)]) -> String {
         .map(|(field, value)| indent(&format!("{field}: {value},")));
     let fields: Vec<String> = fields.collect();
     format!("{name} {{\n{}\n}}", fields.join("\n"))
+}
+
+/// Writes down the call of a definition, with each argument on a line of its own.
+pub(crate) fn write_call(name: &str, arguments: &[String]) -> String {
+    let arguments = arguments.iter().map(|argument| format!("{argument},"));
+    let arguments: Vec<String> = arguments.collect();
+    format!("{name}(\n{}\n)", indent(&arguments.join("\n")))
 }
 
 /// Writes down an expression that is part of another one.

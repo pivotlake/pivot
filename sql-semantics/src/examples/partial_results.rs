@@ -16,8 +16,8 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::{ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker};
 use crate::pipeline::verified_operator::all_rows;
 use crate::query::rows_of_workers;
+use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
-use crate::sql::operator::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 

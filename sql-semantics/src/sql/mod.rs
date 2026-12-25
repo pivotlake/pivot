@@ -6,6 +6,9 @@
 
 #[cfg(verus_only)]
 #[verus::trusted]
+pub mod aggregate;
+#[cfg(verus_only)]
+#[verus::trusted]
 pub mod expression;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod float;
@@ -17,6 +20,9 @@ pub mod number;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod operator;
+#[cfg(verus_only)]
+#[verus::trusted]
+pub mod order;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod text;

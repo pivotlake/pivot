@@ -1,10 +1,12 @@
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use sql_semantics::pipeline::batch::*;
+use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
 use sql_semantics::sql::number::*;
 use sql_semantics::sql::operator::*;
+use sql_semantics::sql::order::*;
 use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
@@ -39,6 +41,7 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {
     &&& functions.len() == 0
 }
 
+/// The rows that the plan returns, in any order.
 pub open spec fn plan_output(
     tables: Seq<Rows>,
     constants: Row,

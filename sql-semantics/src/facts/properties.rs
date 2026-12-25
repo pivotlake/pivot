@@ -1,16 +1,21 @@
 //! Facts that must hold if the definitions are right, proved for every input.
 
-use crate::facts::aggregated_values::{extreme_is_found, sum_adds_a_row};
+use crate::facts::aggregated_values::{
+    extreme_is_found, floats_have_the_value_of_each_row, sum_adds_a_row,
+};
 use crate::facts::joined_rows::join_two_rows;
+use crate::sql::aggregate::{
+    Additions, AggregateFunction, aggregate, aggregate_to_any, are_right_results, can_return,
+    evaluate_aggregate, evaluate_aggregates, evaluate_group_key, find_floats, find_group_keys,
+    select_group,
+};
 use crate::sql::expression::{
     CompareType, Expression, and, are_conditions, choose_case, compare, evaluate, not, or,
 };
+use crate::sql::float::float_sum;
 use crate::sql::number::{ArithmeticOperator, calculate_exactly, wrap_around};
-use crate::sql::operator::{
-    AggregateFunction, SortKey, aggregate, comes_before, evaluate_aggregate, evaluate_aggregates,
-    evaluate_each, evaluate_group_key, filter, limit, pair_with_each, passes_all, product, project,
-    select_group, smaller_of, sort, take_rows,
-};
+use crate::sql::operator::{evaluate_each, filter, pair_with_each, passes_all, product, project};
+use crate::sql::order::{SortKey, comes_before, limit, smaller_of, sort, take_rows};
 use crate::sql::text::matches;
 use crate::sql::time::{find_time_bucket, is_infinite};
 use crate::sql::value::{Row, Rows, Value, find_place_of_float};
@@ -353,6 +358,107 @@ proof fn aggregates_of_only_nulls_are_null(argument: Expression, group: Rows)
         evaluate_aggregate(AggregateFunction::Min(argument), group) == Value::Null,
         evaluate_aggregate(AggregateFunction::Max(argument), group) == Value::Null,
 {
+}
+
+/// Where each function has one right value, [`aggregate_to_any`] allows just the output of
+/// [`aggregate`].
+proof fn one_right_value_makes_one_right_output(
+    input: Rows,
+    groups: Seq<Expression>,
+    functions: Seq<AggregateFunction>,
+    output: Rows,
+)
+    requires
+        forall|i: int|
+            0 <= i < functions.len() ==> !((#[trigger] functions[i]) is SumOfFloats
+                || functions[i] is First || functions[i] is AnyValue),
+    ensures
+        aggregate_to_any(input, groups, functions)(output) <==> output == aggregate(
+            input,
+            groups,
+            functions,
+        ),
+{
+    let keys = find_group_keys(input, groups);
+    let exact = |key: Row| evaluate_aggregates(functions, select_group(input, groups, key));
+    assert(are_right_results(exact, input, groups, functions));
+    let rows_of = |results: spec_fn(Row) -> Row|
+        Multiset::from_set(keys.map(|key: Row| key + results(key)));
+    assert forall|results: spec_fn(Row) -> Row| #[trigger]
+        are_right_results(results, input, groups, functions) implies rows_of(results) == rows_of(
+        exact,
+    ) by {
+        assert forall|key: Row| #[trigger] keys.contains(key) implies results(key) == exact(
+            key,
+        ) by {
+            assert(results(key) =~= exact(key));
+        }
+        assert(keys.map(|key: Row| key + results(key)) =~= keys.map(|key: Row| key + exact(key)));
+    }
+    if groups.len() == 0 {
+        let no_key = Seq::<Value>::empty();
+        assert(select_group(input, groups, no_key) =~= input) by {
+            assert forall|row: Row| evaluate_group_key(groups, row) == no_key by {
+                assert(evaluate_group_key(groups, row) =~= no_key);
+            }
+        }
+        assert(no_key + exact(no_key) =~= exact(no_key));
+        let rows = keys.map(|key: Row| key + exact(key));
+        assert(keys.contains(no_key));
+        assert(rows.contains(no_key + exact(no_key)));
+        assert(rows =~= set![exact(no_key)]);
+        assert(rows_of(exact) =~= Multiset::singleton(exact(no_key)));
+    } else {
+        assert(keys.map(|key: Row| key + exact(key)) =~= keys.map(
+            |key: Row| key + evaluate_aggregates(functions, select_group(input, groups, key)),
+        ));
+    }
+    assert(aggregate(input, groups, functions) == rows_of(exact));
+}
+
+/// Two floats can be added up either way around, with or without a zero to start with.
+proof fn a_sum_of_floats_can_be_in_any_order(first: f64, second: f64, group: Rows)
+    requires
+        group == Multiset::empty().insert(seq![Value::Float(first)]).insert(
+            seq![Value::Float(second)],
+        ),
+    ensures
+        ({
+            let sum = AggregateFunction::SumOfFloats(Expression::Column(0));
+            &&& can_return(sum, group, Value::Float(float_sum(first, second)))
+            &&& can_return(sum, group, Value::Float(float_sum(second, first)))
+            &&& can_return(
+                sum,
+                group,
+                Value::Float(float_sum(float_sum(0.0f64, first), second)),
+            )
+        }),
+{
+    let column = Expression::Column(0);
+    let (row, other) = (seq![Value::Float(first)], seq![Value::Float(second)]);
+    let nothing = Multiset::<Row>::empty();
+    floats_have_the_value_of_each_row(column, nothing, row);
+    floats_have_the_value_of_each_row(column, nothing.insert(row), other);
+    assert(group.count(row) > 0);
+    let (left, right) = (Additions::Float(first), Additions::Float(second));
+    let ways = [
+        Additions::Add(Box::new(left), Box::new(right)),
+        Additions::Add(Box::new(right), Box::new(left)),
+        Additions::Add(
+            Box::new(Additions::Add(Box::new(Additions::Zero), Box::new(left))),
+            Box::new(right),
+        ),
+    ];
+    reveal_with_fuel(Additions::floats, 4);
+    reveal_with_fuel(Additions::result, 4);
+    assert forall|i: int| 0 <= i < 3 implies (#[trigger] ways[i]).floats() == find_floats(
+        column,
+        group,
+    ) by {
+        assert(ways[i].floats() =~= find_floats(column, group));
+    }
+    assert(ways[0].result() == float_sum(first, second));
+    assert(ways[1].result() == float_sum(second, first));
 }
 
 /// A row that is there twice is added twice, and NULL is left out.

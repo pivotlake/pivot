@@ -27,7 +27,7 @@ use self::reinterpret::{reinterpret_output, temporal_to_int};
 use crate::compile::Error;
 use crate::expression::{AggregateFunc, Expression};
 use crate::output_definition::{
-    self, DefinitionParameters, define_expressions, indent, write_sequence,
+    self, DefinitionParameters, define_expressions, write_call, write_sequence,
 };
 use crate::types::Type;
 use arrow_schema::DataType;
@@ -75,20 +75,23 @@ impl Aggregate {
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
         let groups = define_expressions(&self.groups, parameters)?;
-        let functions = self
-            .expressions
-            .iter()
-            .map(|expression| match expression {
-                Expression::AggregateFunc(function) => function.define_value(parameters),
-                other => Err(output_definition::Error::UndefinedExpression(other.clone())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(format!(
-            "aggregate(\n{},\n{},\n{},\n)",
-            indent(&input),
-            indent(&groups),
-            indent(&write_sequence(&functions)),
-        ))
+        let mut has_several_answers = false;
+        let mut functions = Vec::with_capacity(self.expressions.len());
+        for expression in &self.expressions {
+            let Expression::AggregateFunc(function) = expression else {
+                let expression = expression.clone();
+                return Err(output_definition::Error::UndefinedExpression(expression));
+            };
+            has_several_answers |= function.has_several_answers()?;
+            functions.push(function.define_value(parameters)?);
+        }
+        let inputs = [input, groups, write_sequence(&functions)];
+        if has_several_answers {
+            let outputs = write_call("aggregate_to_any", &inputs);
+            Ok(parameters.add_choice_of_rows(outputs))
+        } else {
+            Ok(write_call("aggregate", &inputs))
+        }
     }
 
     pub fn compile(

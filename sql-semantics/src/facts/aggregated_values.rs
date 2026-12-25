@@ -1,7 +1,7 @@
 //! Facts about the values that aggregate functions have for a group.
 
+use crate::sql::aggregate::{find_extreme, find_floats, find_summand, has_values, is_extreme, sum};
 use crate::sql::expression::{CompareType, Expression, compare, evaluate};
-use crate::sql::operator::{find_extreme, find_summand, has_values, is_extreme, sum};
 use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -31,6 +31,36 @@ pub proof fn sum_adds_a_row(argument: Expression, group: Rows, row: Row)
         assert(others.insert(first) =~= group);
         sum_adds_a_row(argument, others, row);
         sum_adds_a_row(argument, others, first);
+    }
+}
+
+/// The same for the floats that a sum adds up.
+pub proof fn floats_have_the_value_of_each_row(argument: Expression, group: Rows, row: Row)
+    ensures
+        evaluate(argument, row) == Value::Null ==> find_floats(argument, group.insert(row))
+            == find_floats(argument, group),
+        evaluate(argument, row) != Value::Null ==> find_floats(argument, group.insert(row))
+            == find_floats(argument, group).insert(evaluate(argument, row)),
+    decreases group.len(),
+{
+    let all = group.insert(row);
+    let first = all.choose();
+    assert(all.count(row) > 0);
+    assert(all.len() > 0);
+    if first == row {
+        assert(all.remove(row) =~= group);
+    } else {
+        let others = group.remove(first);
+        assert(all.count(first) > 0);
+        assert(all.remove(first) =~= others.insert(row));
+        assert(others.insert(first) =~= group);
+        floats_have_the_value_of_each_row(argument, others, row);
+        floats_have_the_value_of_each_row(argument, others, first);
+        let (value, first_value) = (evaluate(argument, row), evaluate(argument, first));
+        let floats = find_floats(argument, others);
+        assert(floats.insert(value).insert(first_value) =~= floats.insert(first_value).insert(
+            value,
+        ));
     }
 }
 

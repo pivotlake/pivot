@@ -21,7 +21,7 @@ use crate::compile::{Error, ExprEvalFn, RuntimeFilterSlots};
 use crate::dynamic_filter::JoinProducedFilter;
 use crate::expression::{CompareType, Expression};
 use crate::operator::Projection;
-use crate::output_definition::{self, DefinitionParameters, indent, write_sequence};
+use crate::output_definition::{self, DefinitionParameters, write_call, write_sequence};
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::Field;
@@ -179,7 +179,7 @@ impl Join {
                 self.to_string(),
             ));
         }
-        let pairs = format!("product(\n{},\n{},\n)", indent(&probe), indent(&build));
+        let pairs = write_call("product", &[probe, build]);
         let conditions: Vec<String> = self
             .probe_keys
             .iter()
@@ -191,11 +191,7 @@ impl Join {
                 )
             })
             .collect();
-        let matches = format!(
-            "filter(\n{},\n{},\n)",
-            indent(&pairs),
-            indent(&write_sequence(&conditions))
-        );
+        let matches = write_call("filter", &[pairs, write_sequence(&conditions)]);
         let types = self
             .probe_column_types
             .iter()

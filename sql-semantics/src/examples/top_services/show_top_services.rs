@@ -26,7 +26,9 @@ use crate::pipeline::verified_operator::{
     all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
 };
 #[cfg(verus_only)]
-use crate::sql::operator::{Answers, aggregate, limit, sort, take_rows};
+use crate::sql::aggregate::aggregate;
+#[cfg(verus_only)]
+use crate::sql::order::{Answers, limit, sort, take_rows};
 use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};

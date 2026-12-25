@@ -3,10 +3,10 @@
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
 use crate::pipeline::verified_operator::all_rows;
-use crate::sql::expression::Expression;
-use crate::sql::operator::{
+use crate::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
+use crate::sql::expression::Expression;
 use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;

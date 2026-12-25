@@ -36,9 +36,11 @@ use crate::pipeline::verified_operator::OperatorDefinition;
 use crate::query::table_rows;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
+use crate::sql::aggregate::aggregate;
+#[cfg(verus_only)]
 use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::sql::operator::{aggregate, evaluate_each, filter, passes_all, project};
+use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
