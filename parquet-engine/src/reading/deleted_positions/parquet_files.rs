@@ -4,10 +4,10 @@
 //!
 //! A data file may have several Parquet files of positions, each of several
 //! row groups, decoded on different workers. Every row group counts as one
-//! part of the data file's [`GatheredPositions`], gathered once its last row
-//! is collected.
+//! part of the data file's [`FileDeletesInProgress`], gathered once its last
+//! row is collected.
 
-use super::{GatheredPositions, PositionsFileDecoding, wrap_read_error};
+use super::{FileDeletesInProgress, PositionsFileDecoding, wrap_read_error};
 use crate::metadata::footer_len_from_tail;
 use crate::reading::fetching::{FilesAwaitingDeletes, FilesAwaitingDeletesFactory};
 use crate::reading::record_batch_metadata::global_row_group;
@@ -36,8 +36,8 @@ struct DecodingRowGroup {
     /// The rows whose positions are not collected yet.
     rows_left: AtomicUsize,
     collect: CollectDeletedPositions,
-    /// The positions of the data file the row group's are deleted from.
-    gathered: Arc<GatheredPositions>,
+    /// The deletes of the data file the row group's positions belong to.
+    data_file_deletes: Arc<FileDeletesInProgress>,
 }
 
 /// How many parts the row groups of a [`DecodingRowGroups`] are kept in.
@@ -117,8 +117,8 @@ pub(crate) fn count_positions_file_columns(table: &ParquetTable) -> Option<usize
 /// The row groups with any row of `file`, the Parquet file whose whole
 /// content is `bytes`, read from `open_file`: each as a fetcher sends a row
 /// group on, built from the bytes in hand, and taken in by `decoding` as one
-/// whose positions go to `gathered`. A row group with no row has no page for
-/// a stage to see and no position to gather.
+/// whose positions go to `data_file_deletes`. A row group with no row has no
+/// page for a stage to see and no position to gather.
 ///
 /// Each row group skips the decompressed cache: what is kept of the file is
 /// the positions gathered from it, in the cache of deleted rows (see
@@ -129,7 +129,7 @@ pub(super) fn cut_into_row_groups(
     open_file: OpenFile,
     bytes: Vec<u8>,
     decoding: &PositionsFileDecoding,
-    gathered: &Arc<GatheredPositions>,
+    data_file_deletes: &Arc<FileDeletesInProgress>,
 ) -> Result<Vec<RowGroupBuffer>, DeleteError> {
     let wrap_table_error = |error: TableError| wrap_read_error(&file.file, error);
     let bytes = Bytes::from(bytes);
@@ -148,7 +148,7 @@ pub(super) fn cut_into_row_groups(
             row_group.row_group_index = decoding.row_groups.insert(DecodingRowGroup {
                 rows_left: AtomicUsize::new(row_group.num_rows() as usize),
                 collect: file.collect.clone(),
-                gathered: gathered.clone(),
+                data_file_deletes: data_file_deletes.clone(),
             });
             build_row_group_buffer(row_group, &bytes)
         })
@@ -272,7 +272,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             .value(0) as usize;
         let row_group = self.find_row_group(row_group_index);
         let bitmap_builder = row_group
-            .gathered
+            .data_file_deletes
             .get_or_create_bitmap_builder(&mut self.allocator)
             .map_err(dispatch::UnaryError::Operator)?;
         (row_group.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
@@ -283,7 +283,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             self.latest_row_group = None;
             self.decoding_row_groups.remove(row_group_index);
             row_group
-                .gathered
+                .data_file_deletes
                 .finish_part(&self.files, &mut self.allocator)
                 .map_err(dispatch::UnaryError::Operator)?;
         }

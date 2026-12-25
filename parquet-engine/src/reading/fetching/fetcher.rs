@@ -92,24 +92,31 @@
 //!
 //! # Deleted positions
 //!
-//! The fetcher reads the objects that store a file's deleted positions.
-//! It decodes none of them. It hands each finished read to the stages in
-//! [`crate::reading::deleted_positions`]. The file's read counts against
-//! the read-ahead budget until those stages queue the waiting row groups.
+//! The fetcher reads the objects that store a file's deleted positions: one
+//! blob, or Parquet files. It decodes none of them. It hands each finished
+//! read to the stages in [`crate::reading::deleted_positions`]. The file's
+//! read counts against the read-ahead budget until those stages queue the
+//! waiting row groups.
 //!
 //! If all deleted rows are cached, the fetcher releases the row groups
-//! without a read or a budget charge. If cached rows cover only some objects,
-//! it reads the rest. The stages add their positions to the cached rows.
+//! without a read or a budget charge. If cached rows cover only some of a
+//! file's Parquet files, it reads the rest. The stages add their positions
+//! to the cached rows.
+//!
+//! A blob is one read, which carries what its file is released with. The
+//! reads of a file's Parquet files share what their positions are gathered
+//! in.
 //!
 //! Each object is opened as its read is asked for, and each read counts
-//! against the reads a turn may ask for. The objects of a file that a turn
-//! has no read left for wait in the fetcher that claimed the file. It asks
-//! for them on its next turns whatever room the budget has: the file's
+//! against the reads a turn may ask for. The Parquet files of a file that a
+//! turn has no read left for wait in the fetcher that claimed the file. It
+//! asks for them on its next turns whatever room the budget has: the file's
 //! charge already counts their bytes.
 //!
 //! The fetcher chooses the next read in this order.
 //!
-//! 1. An object of a file it claimed that waits for a turn with a read left.
+//! 1. A Parquet file of positions, of a file it claimed, that waits for a
+//!    turn with a read left.
 //! 2. A file cache miss (2a).
 //! 3. A row-group cache miss (2b).
 //! 4. The next row group or whole file of the expected reads (3).
@@ -123,18 +130,20 @@
 //! 2. Hand on one finished read of deleted positions, this node's first,
 //!    then another node's. A plain scan hands none on while this node has an
 //!    in-memory row group to take, and none of a node that has one.
-//! 3. Request the next read: a waiting object of deleted positions, or another
+//! 3. Request the next read: a waiting Parquet file of positions, or another
 //!    read if the budget allows. Also send a ready row group.
 //! 4. If idle, try what is expected in memory (1) at any node.
 
 use super::ReleaseOrder;
 use crate::reading::deleted_positions::{
-    CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, PositionsObject,
+    CachedDeletedRows, DeletedRowsKey, FetchedPositions, FileDeletesInProgress, PendingFileRelease,
+    open_positions_object,
 };
 use crate::reading::fetching::table_source::{
     FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes,
 };
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
+use crate::types::deletes::{DeletedPositionsBlob, DeletedPositionsFile, FileDeletes};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
 use crate::types::segmented_bytes::SegmentedBytes;
@@ -161,12 +170,18 @@ enum InFlightRead {
     /// A row group's projected column chunks, with what the read counts
     /// against the worker's read-ahead budget.
     RowGroup(RowGroupRequest, ReadAheadCharge),
-    /// One object of a file's deleted positions, read from `open_file`,
-    /// whose positions are gathered in `gathered`.
-    DeletedPositions {
-        object: PositionsObject,
+    /// The blob that holds every deleted position of a file, with what the
+    /// file is released with.
+    PositionsBlob {
+        blob: DeletedPositionsBlob,
+        pending_release: PendingFileRelease,
+    },
+    /// One of the Parquet files that delete positions from a file, read
+    /// whole from `open_file`, with the deletes of that file.
+    PositionsFile {
+        file: DeletedPositionsFile,
         open_file: OpenFile,
-        gathered: Arc<GatheredPositions>,
+        data_file_deletes: Arc<FileDeletesInProgress>,
     },
 }
 
@@ -208,9 +223,9 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// late materialization, whose rows already passed a scan, and for a
     /// compaction.
     deletes: Option<DeleteReadHandles>,
-    /// The objects of a file this fetcher claimed that wait for a turn with
-    /// a read left, each with what its positions are gathered in.
-    pending_delete_objects: VecDeque<(PositionsObject, Arc<GatheredPositions>)>,
+    /// The Parquet files of positions, of a file this fetcher claimed, that
+    /// wait for a turn with a read left, each with the deletes of that file.
+    pending_delete_objects: VecDeque<(DeletedPositionsFile, Arc<FileDeletesInProgress>)>,
     /// The reads on their way.
     in_flight: HashMap<ReadRequestId, InFlightRead>,
     /// Shared across workers of one ordered scan. Other scans send in completion order.
@@ -262,9 +277,10 @@ impl<R> RowGroupFetcher<R> {
         self.fetched_row_groups.remove(index)
     }
 
-    /// Ask for the next read. The objects of a claimed file that wait for a
-    /// turn with a read left come first, whatever room the read-ahead budget
-    /// has. Anything else is asked for while the budget has room, in the
+    /// Ask for the next read. The Parquet files of positions of a claimed
+    /// file that wait for a turn with a read left come first, whatever room
+    /// the read-ahead budget has. Anything else is asked for while the budget
+    /// has room, in the
     /// order of [`take_next_to_read`](Self::take_next_to_read).
     fn issue_next_read<I>(&mut self, io: &mut OperatorIO) -> dispatch::UnaryResult<WorkStatus>
     where
@@ -368,10 +384,11 @@ impl<R> RowGroupFetcher<R> {
     /// Queue the row groups of `file` with the deleted rows the cache of
     /// deleted rows keeps for it, when it keeps those of every object the
     /// file's positions are stored in. Otherwise ask for the objects whose
-    /// rows it does not keep, every one of them when it keeps nothing the
-    /// scan can start from: the row groups are queued once the positions of
-    /// the last one are gathered, and the file counts against the read-ahead
-    /// budget, and holds its place in a Top-N scan's allowance, until then.
+    /// rows it does not keep: a blob, or the Parquet files, every one of
+    /// them when it keeps nothing the scan can start from. The row groups
+    /// are queued once the positions of the last one are at hand, and the
+    /// file counts against the read-ahead budget, and holds its place in a
+    /// Top-N scan's allowance, until then.
     ///
     /// The objects are asked for as the reads a turn may ask for allow: the
     /// first with the file's charge, which counts one read, and the others
@@ -391,17 +408,8 @@ impl<R> RowGroupFetcher<R> {
             CachedDeletedRows::Partial(partial) => Some(partial),
             CachedDeletedRows::Unusable => None,
         };
-        let mut objects = PositionsObject::list(file.deletes());
-        if let Some(partial) = &partial {
-            objects.retain(|object| !partial.covers(object));
-        }
-        // Only what is read counts against the budget.
-        let position_bytes: usize = objects
-            .iter()
-            .map(|object| object.get_file_and_range().1.len)
-            .sum();
         // The row groups the decompressed cache holds no page of are asked
-        // for as soon as the positions are gathered, so their bytes count
+        // for as soon as the positions are at hand, so their bytes count
         // from here.
         let row_groups_to_read = file.row_groups().iter().filter(|row_group| {
             let cached_pages = &row_group.get_metadata().live_decompressed_pages;
@@ -410,31 +418,55 @@ impl<R> RowGroupFetcher<R> {
         let row_group_bytes: usize = row_groups_to_read
             .map(QueryRowGroupMetadata::compute_projected_bytes)
             .sum();
-        let read_ahead_charge =
-            io.charge_read_ahead(self.read_medium, position_bytes + row_group_bytes);
-        let gathered = Arc::new(GatheredPositions::new(
-            file,
-            read_ahead_charge,
-            objects.len(),
-            key,
-            partial.map(|partial| partial.deleted),
-        ));
-        let mut objects = objects.into_iter();
-        let first_object = objects
-            .next()
-            .expect("a file whose deleted rows are not all cached has an object to read");
-        // The file's charge counted this read against the turn.
-        self.read_positions_object(first_object, gathered.clone(), io)?;
-        let waiting_objects = objects.map(|object| (object, gathered.clone()));
-        self.pending_delete_objects.extend(waiting_objects);
-        self.read_pending_delete_objects(io)?;
-        Ok(())
+        let file_deletes = file.deletes().clone();
+        match file_deletes.as_ref() {
+            // A blob is its file's one object, so the cache keeps its rows
+            // whole or keeps none of them.
+            FileDeletes::Blob(blob) => {
+                let read_ahead_charge =
+                    io.charge_read_ahead(self.read_medium, blob.slice.range.len + row_group_bytes);
+                let pending_release = PendingFileRelease::new(file, read_ahead_charge, key);
+                // The file's charge counted this read against the turn.
+                self.read_positions_blob(blob.clone(), pending_release, io)
+            }
+            FileDeletes::ParquetFiles(positions_files) => {
+                let uncovered_files = positions_files.iter().filter(|positions_file| {
+                    let partial = partial.as_ref();
+                    partial.is_none_or(|partial| !partial.covers(positions_file))
+                });
+                let files_to_read: Vec<DeletedPositionsFile> = uncovered_files.cloned().collect();
+                // Only what is read counts against the budget.
+                let position_bytes: usize = files_to_read
+                    .iter()
+                    .map(|positions_file| positions_file.get_byte_range().len)
+                    .sum();
+                let read_ahead_charge =
+                    io.charge_read_ahead(self.read_medium, position_bytes + row_group_bytes);
+                let pending_release = PendingFileRelease::new(file, read_ahead_charge, key);
+                let data_file_deletes = Arc::new(FileDeletesInProgress::new(
+                    pending_release,
+                    files_to_read.len(),
+                    partial.map(|partial| partial.deleted),
+                ));
+                let mut files_to_read = files_to_read.into_iter();
+                let first_file = files_to_read.next().expect(
+                    "a file whose deleted rows are not all cached has a file of positions to read",
+                );
+                // The file's charge counted this read against the turn.
+                self.read_positions_file(first_file, data_file_deletes.clone(), io)?;
+                let waiting_files =
+                    files_to_read.map(|positions_file| (positions_file, data_file_deletes.clone()));
+                self.pending_delete_objects.extend(waiting_files);
+                self.read_pending_delete_objects(io)?;
+                Ok(())
+            }
+        }
     }
 
-    /// Ask for the objects of deleted positions that wait for a turn with a
+    /// Ask for the Parquet files of positions that wait for a turn with a
     /// read left, as many as this turn has reads left for, each counting
-    /// one. An object with no bytes is kept without a read and counts none.
-    /// No room is asked of the read-ahead budget: their file's charge
+    /// one. A file with no bytes is kept without a read and counts none.
+    /// No room is asked of the read-ahead budget: their data file's charge
     /// already counts their bytes, and is given back only once the
     /// positions of every one of them are gathered.
     fn read_pending_delete_objects(
@@ -442,55 +474,84 @@ impl<R> RowGroupFetcher<R> {
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         let mut status = WorkStatus::Pending;
-        while let Some((object, _)) = self.pending_delete_objects.front() {
-            let needs_read = object.get_file_and_range().1.len > 0;
+        while let Some((positions_file, _)) = self.pending_delete_objects.front() {
+            let needs_read = positions_file.get_byte_range().len > 0;
             if needs_read && !io.try_count_read_this_turn() {
                 break;
             }
             let waiting = self.pending_delete_objects.pop_front();
-            let (object, gathered) = waiting.expect("the object at the front was just seen");
-            self.read_positions_object(object, gathered, io)?;
+            let (positions_file, data_file_deletes) =
+                waiting.expect("the file at the front was just seen");
+            self.read_positions_file(positions_file, data_file_deletes, io)?;
             status = WorkStatus::Ran;
         }
         Ok(status)
     }
 
-    /// Open `object` and ask for the bytes a scan reads of it, for its
-    /// positions to be gathered in `gathered`. One with no bytes is kept as
-    /// read at once.
-    fn read_positions_object(
+    /// Open the file of `blob` and ask for the blob's bytes, the read
+    /// carrying `pending_release`, what the blob's data file is released
+    /// with. A blob with no bytes is kept as read at once.
+    fn read_positions_blob(
         &mut self,
-        object: PositionsObject,
-        gathered: Arc<GatheredPositions>,
+        blob: DeletedPositionsBlob,
+        pending_release: PendingFileRelease,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let open_file = object.open().map_err(dispatch::UnaryError::Operator)?;
-        let slice = object.to_file_slice();
-        if slice.range.len == 0 {
+        let open_file =
+            open_positions_object(&blob.slice.file).map_err(dispatch::UnaryError::Operator)?;
+        if blob.slice.range.len == 0 {
             // The ring is never asked for an empty range.
-            let fetched = FetchedPositions {
-                object,
-                open_file,
+            let fetched = FetchedPositions::Blob {
+                blob,
                 bytes: SegmentedBytes::default(),
-                gathered,
+                pending_release,
             };
             let deletes = self.expect_deletes();
             deletes.files.keep_fetched_positions(fetched);
             return Ok(());
         }
-        let id = io.read(
-            &memory_ctx().page_caches().compressed,
-            open_file.clone(),
-            [slice.range],
-        )?;
-        self.in_flight.insert(
-            id,
-            InFlightRead::DeletedPositions {
-                object,
+        let cache = &memory_ctx().page_caches().compressed;
+        let id = io.read(cache, open_file, [blob.slice.range])?;
+        let read = InFlightRead::PositionsBlob {
+            blob,
+            pending_release,
+        };
+        self.in_flight.insert(id, read);
+        Ok(())
+    }
+
+    /// Open `positions_file` and ask for all its bytes, for its positions to
+    /// be gathered in `data_file_deletes`. A file with no bytes is kept as
+    /// read at once.
+    fn read_positions_file(
+        &mut self,
+        positions_file: DeletedPositionsFile,
+        data_file_deletes: Arc<FileDeletesInProgress>,
+        io: &mut OperatorIO,
+    ) -> dispatch::UnaryResult<()> {
+        let open_file =
+            open_positions_object(&positions_file.file).map_err(dispatch::UnaryError::Operator)?;
+        let range = positions_file.get_byte_range();
+        if range.len == 0 {
+            // The ring is never asked for an empty range.
+            let fetched = FetchedPositions::ParquetFile {
+                file: positions_file,
                 open_file,
-                gathered,
-            },
-        );
+                bytes: SegmentedBytes::default(),
+                data_file_deletes,
+            };
+            let deletes = self.expect_deletes();
+            deletes.files.keep_fetched_positions(fetched);
+            return Ok(());
+        }
+        let cache = &memory_ctx().page_caches().compressed;
+        let id = io.read(cache, open_file.clone(), [range])?;
+        let read = InFlightRead::PositionsFile {
+            file: positions_file,
+            open_file,
+            data_file_deletes,
+        };
+        self.in_flight.insert(id, read);
         Ok(())
     }
 
@@ -590,16 +651,28 @@ where
                     request.into_row_group_buffer(Some(response), Some(read_ahead_charge)),
                 );
             }
-            InFlightRead::DeletedPositions {
-                object,
-                open_file,
-                gathered,
+            InFlightRead::PositionsBlob {
+                blob,
+                pending_release,
             } => {
-                let fetched = FetchedPositions {
-                    object,
+                let fetched = FetchedPositions::Blob {
+                    blob,
+                    bytes: SegmentedBytes::new(response.into_segments()),
+                    pending_release,
+                };
+                let deletes = self.expect_deletes();
+                deletes.files.keep_fetched_positions(fetched);
+            }
+            InFlightRead::PositionsFile {
+                file,
+                open_file,
+                data_file_deletes,
+            } => {
+                let fetched = FetchedPositions::ParquetFile {
+                    file,
                     open_file,
                     bytes: SegmentedBytes::new(response.into_segments()),
-                    gathered,
+                    data_file_deletes,
                 };
                 let deletes = self.expect_deletes();
                 deletes.files.keep_fetched_positions(fetched);
@@ -656,8 +729,8 @@ where
     /// finishing. The row groups in the shared queues do so on every worker:
     /// any of them may be the one to take the next. So does a row group that
     /// still waits for its file's deleted rows, whichever workers are
-    /// reading, handing on and decoding the positions, and an object of
-    /// positions this fetcher has still to ask for.
+    /// reading, handing on and decoding the positions, and a Parquet file
+    /// of positions this fetcher has still to ask for.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
             || !self.pending_delete_objects.is_empty()

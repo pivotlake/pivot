@@ -39,8 +39,8 @@
 //! file they seemed to be held for, when the rows are taken where the cache
 //! holds them (see [`DeletedRowsKey::find_whole`]).
 
-use crate::reading::deleted_positions::PositionsObject;
-use crate::types::deletes::FileDeletes;
+use crate::reading::deleted_positions::identify_positions_object;
+use crate::types::deletes::{DeletedPositionsFile, FileDeletes};
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::RoaringEncoding;
 use crate::types::segmented_bytes::SegmentedBytes;
@@ -71,9 +71,10 @@ pub(crate) struct PartialDeletedRows {
 }
 
 impl PartialDeletedRows {
-    /// Whether the rows hold those `object` deletes.
-    pub(crate) fn covers(&self, object: &PositionsObject) -> bool {
-        self.covered_objects.contains(&object.identify())
+    /// Whether the rows hold those `file` deletes.
+    pub(crate) fn covers(&self, file: &DeletedPositionsFile) -> bool {
+        let object = identify_positions_object(&file.file, file.get_byte_range());
+        self.covered_objects.contains(&object)
     }
 }
 
@@ -92,11 +93,22 @@ impl DeletedRowsKey {
     /// The key of the rows the positions `deletes` stores delete from
     /// `data_file`.
     pub(crate) fn new(data_file: &OpenFile, deletes: &FileDeletes) -> Self {
-        let objects = PositionsObject::list(deletes);
-        let objects = objects.iter().map(PositionsObject::identify);
+        let objects = match deletes {
+            FileDeletes::Blob(blob) => {
+                let object = identify_positions_object(&blob.slice.file, blob.slice.range);
+                HashSet::from([object])
+            }
+            FileDeletes::ParquetFiles(files) => {
+                assert!(!files.is_empty(), "deleted positions are stored somewhere");
+                let objects = files
+                    .iter()
+                    .map(|file| identify_positions_object(&file.file, file.get_byte_range()));
+                objects.collect()
+            }
+        };
         Self {
             cache_key: CacheKey::new(data_file.clone(), 0, 0),
-            objects: Arc::new(objects.collect()),
+            objects: Arc::new(objects),
         }
     }
 

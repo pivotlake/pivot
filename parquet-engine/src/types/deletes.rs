@@ -15,6 +15,7 @@ use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::segmented_bytes::SegmentedBytes;
 use arrow_array::RecordBatch;
+use dispatch::io::FileRange;
 use object_storage::{DataFile, FileSlice};
 use std::error::Error;
 use std::sync::Arc;
@@ -99,6 +100,13 @@ pub struct DeletedPositionsFile {
     pub file: DataFile,
     pub columns: TableColumns,
     pub collect: CollectDeletedPositions,
+}
+
+impl DeletedPositionsFile {
+    /// The bytes of the file a scan reads: all of them.
+    pub(crate) fn get_byte_range(&self) -> FileRange {
+        FileRange::new(0, self.file.file.size as usize)
+    }
 }
 
 /// Where the rows deleted from one data file are stored: in one blob, or in
