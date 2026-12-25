@@ -1712,6 +1712,54 @@ impl<B: Batch> FilterColumnsFirst<B> {
             }
             return Some(kept);
         }
+        self.keep_values_and_request(row_group, positions, kept, sent);
+        None
+    }
+
+    /// Requests the other columns of the rows at `positions`, and keeps their values in the
+    /// filtered column until those arrive.
+    fn keep_values_and_request(
+        &mut self,
+        row_group: usize,
+        positions: Vec<u32>,
+        kept: B,
+        sent: Ghost<Seq<B>>,
+    )
+        requires
+            old(self).knows_all(old(self).now@),
+            old(self).counts_row_groups(),
+            !old(self).requests.closed(),
+            old(self).can_request_other_columns(row_group),
+            old(self).query.column < old(self).query.column_count,
+            old(self).query.column_count > 1,
+            row_group < old(self).now@.table.len(),
+            !old(self).now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
+            !old(self).now@.pending.contains_key(ReadFor::OtherColumns { row_group }),
+            positions.len() > 0,
+            ({
+                let query = old(self).query;
+                let now = old(self).now@;
+                let rows = now.table[row_group as int];
+                let passing = rows_at(rows, positions@);
+                &&& rows.len() <= u32::MAX
+                &&& are_passing_positions(positions@, rows, passes(query), rows.len() as int)
+                &&& are_filtered_values(query, kept.rows(), passing)
+                &&& query.expected_output(passing.to_multiset()) == passing.to_multiset()
+                &&& all_rows(sent@).to_multiset().add(
+                    passing.to_multiset().add(add_all(owed(query, now))),
+                ) == add_all(owed(query, old(self).start@))
+            }),
+        ensures
+            final(self).is_consistent_with(sent@),
+            exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+                final(self).went_on_from(*old(self), old(self).now@, request),
+    {
+        hide(passes_all);
+        hide(filter);
+
+        let ghost query = self.query;
+        let ghost now = self.now@;
+        let ghost passing = rows_at(now.table[row_group as int], positions@);
         let columns = list_other_columns(&self.query);
         let _ = kept.count_rows();
         let rows_left = positions.len() as u32;
@@ -1750,7 +1798,6 @@ impl<B: Batch> FilterColumnsFirst<B> {
             }
             assert(self.went_on_from(*old(self), now, Some(request_with_info)));
         }
-        None
     }
 
     /// Puts the kept values next to the columns that arrived.
@@ -2113,43 +2160,129 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 )
             },
     {
+        if located.batch.count_rows() == 0 {
+            let ghost before = *self;
+            self.history = Ghost(before.history@.push(Taken { item: located, sent: Seq::empty() }));
+            proof {
+                Self::empty_batch_changes_nothing(before, *self, located);
+            }
+            return Ok(None);
+        }
+        self.handle_rows(located)
+    }
+
+    /// Handles a batch that has rows.
+    fn handle_rows(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, StepError>)
+        requires
+            old(self).invariant(),
+            located.batch.rows().len() > 0,
+            StepDefinition::<LocatedBatch<B>, B>::accepts(
+                &old(self).definition(),
+                items_taken(old(self).history()),
+                located,
+            ),
+        ensures
+            result is Ok ==> {
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(self).history() == old(self).history().push(
+                    Taken { item: located, sent: to_seq(result->Ok_0) },
+                )
+            },
+    {
+        let columns = located.location.request.columns();
+        if columns.len() == 1 && columns[0] == self.query.column {
+            assert(columns@ =~= seq![self.query.column]);
+            return Ok(self.handle_filtered_column(located));
+        }
+        let row_group = located.location.request.row_group();
+        if !self.kept.contains_key(&row_group) {
+            return Err(create_error("rows came back that were not asked for"));
+        }
+        Ok(Some(self.handle_other_columns(located)))
+    }
+
+    fn handle_filtered_column(&mut self, located: LocatedBatch<B>) -> (passed: Option<B>)
+        requires
+            old(self).invariant(),
+            located.batch.rows().len() > 0,
+            StepDefinition::<LocatedBatch<B>, B>::accepts(
+                &old(self).definition(),
+                items_taken(old(self).history()),
+                located,
+            ),
+            located.location.request@.columns == seq![old(self).query.column],
+        ensures
+            ({
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(self).history() == old(self).history().push(
+                    Taken { item: located, sent: to_seq(passed) },
+                )
+            }),
+    {
         let ghost taken_in = located;
         let ghost before = *self;
         let ghost sent = items_sent(self.history@);
         let LocatedBatch { location, batch } = located;
         let Location { request, first_row, .. } = location;
         let row_group = request.row_group();
-        let columns = request.columns();
-        if batch.count_rows() == 0 {
-            self.history = Ghost(before.history@.push(Taken { item: taken_in, sent: Seq::empty() }));
-            proof {
-                Self::empty_batch_changes_nothing(before, *self, taken_in);
-            }
-            return Ok(None);
+        let requested_count = request.count_rows();
+        proof {
+            self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
+            self.nothing_was_requested_for(row_group);
         }
-        let ghost info = info_of_batch(self.query, taken_in);
-        let passed = if columns.len() == 1 && columns[0] == self.query.column {
-            let requested_count = request.count_rows();
-            proof {
-                assert(columns@ =~= seq![self.query.column]);
-                self.accepted_rows_can_arrive(taken_in, info);
-                self.nothing_was_requested_for(row_group);
-            }
-            self.consume_filtered_column(row_group, first_row, requested_count, batch, Ghost(sent))
-        } else if self.kept.contains_key(&row_group) {
-            proof {
-                self.accepted_rows_can_arrive(taken_in, info);
-            }
-            Some(self.consume_other_columns(row_group, first_row, batch, Ghost(sent)))
-        } else {
-            return Err(create_error("rows came back that were not asked for"));
-        };
+        let passed = self.consume_filtered_column(
+            row_group,
+            first_row,
+            requested_count,
+            batch,
+            Ghost(sent),
+        );
         let ghost waiting = *self;
         self.history = Ghost(before.history@.push(Taken { item: taken_in, sent: to_seq(passed) }));
         proof {
             Self::is_right_after_batch(before, waiting, *self, taken_in, passed);
         }
-        Ok(passed)
+        passed
+    }
+
+    fn handle_other_columns(&mut self, located: LocatedBatch<B>) -> (joined: B)
+        requires
+            old(self).invariant(),
+            located.batch.rows().len() > 0,
+            StepDefinition::<LocatedBatch<B>, B>::accepts(
+                &old(self).definition(),
+                items_taken(old(self).history()),
+                located,
+            ),
+            located.location.request@.columns != seq![old(self).query.column],
+            old(self).kept@.contains_key(located.location.request@.row_group as usize),
+        ensures
+            ({
+                &&& final(self).invariant()
+                &&& final(self).definition() == old(self).definition()
+                &&& final(self).history() == old(self).history().push(
+                    Taken { item: located, sent: seq![joined] },
+                )
+            }),
+    {
+        let ghost taken_in = located;
+        let ghost before = *self;
+        let ghost sent = items_sent(self.history@);
+        let LocatedBatch { location, batch } = located;
+        let Location { request, first_row, .. } = location;
+        let row_group = request.row_group();
+        proof {
+            self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
+        }
+        let joined = self.consume_other_columns(row_group, first_row, batch, Ghost(sent));
+        let ghost waiting = *self;
+        self.history = Ghost(before.history@.push(Taken { item: taken_in, sent: to_seq(Some(joined)) }));
+        proof {
+            Self::is_right_after_batch(before, waiting, *self, taken_in, Some(joined));
+        }
+        joined
     }
 
     /// While the filtered column of a row group is pending, no request was sent for its
