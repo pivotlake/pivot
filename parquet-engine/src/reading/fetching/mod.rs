@@ -35,9 +35,8 @@
 /// materialization's materializer or a compaction sends row groups to), the
 /// queue of row-group cache misses every worker's fetcher pushes to and
 /// takes from, and, for a table scan with files whose deleted positions are
-/// still to be read, the factory of its handle onto the scan's queues for
-/// reading them with the queue the fetcher hands a read of positions on
-/// through.
+/// still to be read, the factory of what the fetcher reads them with (see
+/// [`DeleteReadStateFactory`]).
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
@@ -48,10 +47,7 @@ pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     /// A row group expected to be in memory that needs a read after all is
     /// moved to this queue.
     row_group_cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
-    deletes: Option<(
-        ScanDeleteQueuesFactory,
-        dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
-    )>,
+    delete_reads: Option<DeleteReadStateFactory>,
 }
 
 impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
@@ -68,7 +64,7 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
             release_order: None,
             populate_cache: true,
             row_group_cache_misses: Some(row_group_cache_misses),
-            deletes: None,
+            delete_reads: None,
         }
     }
 
@@ -81,7 +77,10 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         delete_queues: ScanDeleteQueuesFactory,
         fetched_positions: dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
     ) -> Self {
-        self.deletes = Some((delete_queues, fetched_positions));
+        self.delete_reads = Some(DeleteReadStateFactory {
+            delete_queues,
+            fetched_positions,
+        });
         self
     }
 
@@ -99,7 +98,7 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
             release_order,
             populate_cache: false,
             row_group_cache_misses: None,
-            deletes: None,
+            delete_reads: None,
         }
     }
 }
@@ -126,9 +125,7 @@ where
             self.row_group_cache_misses
                 .map(dispatch::ChannelFactory::build),
             self.release_order,
-            self.deletes.map(|(delete_queues, fetched_positions)| {
-                DeleteReadState::new(delete_queues.build(), fetched_positions.build_sender())
-            }),
+            self.delete_reads.map(DeleteReadStateFactory::build),
             context.create_custom_stat_sender(),
         ))
     }
@@ -140,7 +137,7 @@ pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
 use crate::reading::deleted_positions::FetchedPositions;
-use crate::reading::fetching::delete_reads::DeleteReadState;
+use crate::reading::fetching::delete_reads::DeleteReadStateFactory;
 use crate::reading::fetching::fetcher::RowGroupFetcher;
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;

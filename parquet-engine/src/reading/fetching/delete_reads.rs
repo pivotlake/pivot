@@ -8,7 +8,9 @@ use crate::reading::deleted_positions::{
     CachedDeletedRows, DeletedRowsKey, FetchedPositions, FileDeletesInProgress, PendingFileRelease,
     open_positions_object,
 };
-use crate::reading::fetching::table_source::{FileAwaitingDeletes, ScanDeleteQueues};
+use crate::reading::fetching::table_source::{
+    FileAwaitingDeletes, ScanDeleteQueues, ScanDeleteQueuesFactory,
+};
 use crate::types::deletes::{DeletedPositionsBlob, DeletedPositionsFile, FileDeletes};
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::Sender;
@@ -55,19 +57,30 @@ pub(super) struct DeleteReadState {
     in_flight: HashMap<ReadRequestId, InFlightPositionsRead>,
 }
 
-impl DeleteReadState {
-    pub(super) fn new(
-        delete_queues: ScanDeleteQueues,
-        fetched_sender: SharedWorkQueueSender<FetchedPositions>,
-    ) -> Self {
-        Self {
-            delete_queues,
-            fetched_sender,
+/// Builds one worker's [`DeleteReadState`].
+pub(super) struct DeleteReadStateFactory {
+    /// The factory of the worker's handle onto the scan's queues.
+    pub(super) delete_queues: ScanDeleteQueuesFactory,
+    /// The factory of the worker's end of the queue the reads of positions
+    /// that have come back are handed on through.
+    pub(super) fetched_positions: dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
+}
+
+impl DeleteReadStateFactory {
+    /// Runs on the worker thread, where the fetcher is built: the handle
+    /// onto the scan's queues snapshots which node's queues are local to
+    /// the worker.
+    pub(super) fn build(self) -> DeleteReadState {
+        DeleteReadState {
+            delete_queues: self.delete_queues.build(),
+            fetched_sender: self.fetched_positions.build_sender(),
             pending_delete_objects: VecDeque::new(),
             in_flight: HashMap::new(),
         }
     }
+}
 
+impl DeleteReadState {
     /// Whether a Parquet file of positions, of a file this fetcher claimed,
     /// waits for a turn with a read left.
     pub(super) fn has_pending_delete_objects(&self) -> bool {

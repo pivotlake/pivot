@@ -184,7 +184,7 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// `None` for a scan none of whose files has any still to be read, for a
     /// late materialization, whose rows already passed a scan, and for a
     /// compaction.
-    deletes: Option<DeleteReadState>,
+    delete_reads: Option<DeleteReadState>,
     /// The reads of row groups on their way, each with what it counts
     /// against the worker's read-ahead budget.
     in_flight: HashMap<ReadRequestId, (RowGroupRequest, ReadAheadCharge)>,
@@ -206,7 +206,7 @@ impl<R> RowGroupFetcher<R> {
         populate_cache: bool,
         row_group_cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
-        deletes: Option<DeleteReadState>,
+        delete_reads: Option<DeleteReadState>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
@@ -216,7 +216,7 @@ impl<R> RowGroupFetcher<R> {
             expected_reads,
             populate_cache,
             row_group_cache_misses,
-            deletes,
+            delete_reads,
             in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
@@ -246,10 +246,10 @@ impl<R> RowGroupFetcher<R> {
         I: Into<FetcherInput>,
         R: Receiver<I>,
     {
-        if let Some(deletes) = &mut self.deletes
-            && deletes.has_pending_delete_objects()
+        if let Some(delete_reads) = &mut self.delete_reads
+            && delete_reads.has_pending_delete_objects()
         {
-            return deletes.read_pending_delete_objects(io);
+            return delete_reads.read_pending_delete_objects(io);
         }
         if !io.has_read_ahead_room(self.read_medium) {
             return Ok(WorkStatus::Pending);
@@ -259,8 +259,8 @@ impl<R> RowGroupFetcher<R> {
             Some(FetcherInput::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
             Some(FetcherInput::File(file)) => {
                 let read_medium = self.read_medium;
-                let deletes = self.expect_deletes();
-                deletes.read_file_deletes(file, read_medium, io)?;
+                let delete_reads = self.expect_delete_reads();
+                delete_reads.read_file_deletes(file, read_medium, io)?;
             }
         }
         Ok(WorkStatus::Ran)
@@ -282,8 +282,8 @@ impl<R> RowGroupFetcher<R> {
         I: Into<FetcherInput>,
         R: Receiver<I>,
     {
-        if let Some(deletes) = &self.deletes
-            && let Some(file) = deletes.delete_queues.take_file_cache_miss()
+        if let Some(delete_reads) = &self.delete_reads
+            && let Some(file) = delete_reads.delete_queues.take_file_cache_miss()
         {
             return Some(FetcherInput::File(file));
         }
@@ -348,9 +348,9 @@ impl<R> RowGroupFetcher<R> {
     /// What this fetcher reads deleted positions with: a file, and a read of
     /// a file's positions, reach only the fetcher of a scan that has some to
     /// read.
-    fn expect_deletes(&mut self) -> &mut DeleteReadState {
-        let deletes = self.deletes.as_mut();
-        deletes.expect("a file is claimed by a scan with deleted positions to read")
+    fn expect_delete_reads(&mut self) -> &mut DeleteReadState {
+        let delete_reads = self.delete_reads.as_mut();
+        delete_reads.expect("a file is claimed by a scan with deleted positions to read")
     }
 }
 
@@ -381,7 +381,7 @@ where
         let row_group = match claimed.into() {
             FetcherInput::RowGroup(row_group) => row_group,
             FetcherInput::File(file) => {
-                let delete_queues = &self.expect_deletes().delete_queues;
+                let delete_queues = &self.expect_delete_reads().delete_queues;
                 match delete_queues.try_take_row_group_with_cached_deletes(file) {
                     Some(holding_deleted_rows) => holding_deleted_rows,
                     None => return Ok(()),
@@ -432,9 +432,9 @@ where
         response: ReadResponse,
     ) -> dispatch::UnaryResult<()> {
         let Some((request, read_ahead_charge)) = self.in_flight.remove(&response.id()) else {
-            let deletes = self.deletes.as_mut();
-            let deletes = deletes.expect("response for an unknown read");
-            deletes.keep_positions_read(response);
+            let delete_reads = self.delete_reads.as_mut();
+            let delete_reads = delete_reads.expect("response for an unknown read");
+            delete_reads.keep_positions_read(response);
             return Ok(());
         };
         self.fetched_row_groups
@@ -452,14 +452,17 @@ where
         sender: &mut dyn Sender<RowGroupBuffer>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
-        if let Some(deletes) = &mut self.deletes
-            && deletes.try_hand_on_fetched_positions()?
+        if let Some(delete_reads) = &mut self.delete_reads
+            && delete_reads.try_hand_on_fetched_positions()?
         {
             return Ok(WorkStatus::Ran);
         }
         let read_status = self.issue_next_read(io)?;
-        let deletes = self.deletes.as_ref();
-        if deletes.is_some_and(|deletes| deletes.delete_queues.should_prioritize_in_memory_work()) {
+        if let Some(delete_reads) = &self.delete_reads
+            && delete_reads
+                .delete_queues
+                .should_prioritize_in_memory_work()
+        {
             return Ok(read_status);
         }
         match self.next_ready_read() {
@@ -476,10 +479,10 @@ where
     }
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
-        let deletes = self.deletes.as_ref();
+        let delete_reads = self.delete_reads.as_ref();
         Ok(self.in_flight.is_empty()
             && self.fetched_row_groups.is_empty()
-            && deletes.is_none_or(|deletes| !deletes.has_unfinished_reads()))
+            && delete_reads.is_none_or(|delete_reads| !delete_reads.has_unfinished_reads()))
     }
 
     /// The row groups still to be asked for or sent on keep the fetcher from
@@ -496,7 +499,7 @@ where
                 .as_ref()
                 .is_some_and(|(_, receiver)| !receiver.is_empty())
             || self
-                .deletes
+                .delete_reads
                 .as_ref()
                 .is_some_and(DeleteReadState::has_pending_work)
     }
