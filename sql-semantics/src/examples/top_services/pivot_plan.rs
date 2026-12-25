@@ -2,6 +2,7 @@
 
 use sql_semantics::pipeline::batch::*;
 use sql_semantics::sql::expression::*;
+use sql_semantics::sql::function::*;
 use sql_semantics::sql::operator::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
@@ -37,8 +38,17 @@ pub open spec fn accepts_constants(constants: Row) -> bool {
     &&& constants[3]->Integer_0 >= 0
 }
 
+/// What pivot knows about the functions that the query calls.
+pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {
+    &&& functions.len() == 0
+}
+
 /// Which lists of rows the plan may return.
-pub open spec fn plan_answers(tables: Seq<Rows>, constants: Row) -> Answers {
+pub open spec fn plan_answers(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
+) -> Answers {
     limit(
         sort(
             project(

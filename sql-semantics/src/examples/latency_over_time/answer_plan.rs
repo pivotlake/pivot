@@ -17,7 +17,9 @@ use super::super::time_range::TimeRange;
 use super::super::time_range::comparisons_select_the_range;
 use super::buckets::Panel;
 #[cfg(verus_only)]
-use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
+use super::pivot_plan::{
+    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+};
 use super::sum_durations::{MergeSummaries, SumDurations};
 #[cfg(verus_only)]
 use super::sum_durations::{
@@ -50,6 +52,7 @@ use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::operator::{aggregate, evaluate_each, filter, passes_all};
 #[cfg(verus_only)]
@@ -107,6 +110,7 @@ proof fn plan_sums_up_the_panel(
     table: Seq<Seq<Row>>,
     tables: Seq<Rows>,
     constants: Row,
+    functions: Seq<PivotFunction>,
     panel: Panel,
 )
     requires
@@ -123,7 +127,7 @@ proof fn plan_sums_up_the_panel(
             ),
             panel.by_bucket(),
             summary_functions(),
-        ) == plan_output(tables, constants),
+        ) == plan_output(tables, constants, functions),
 {
     let scanned = rows_with_columns(table, scanned_columns());
     let conditions = panel.range.conditions();
@@ -250,10 +254,15 @@ proof fn merged_summaries_are_the_answer<B: Batch>(
 }
 
 /// Returns the rows that the plan returns.
-pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Chain<T::Batch>)
+pub fn answer_plan<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (answer: Chain<T::Batch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
             0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
@@ -266,6 +275,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
+                functions@,
             ),
 {
     let table = &tables[0];
@@ -283,6 +293,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             row_groups,
             rows_of_tables(tables@),
             constants.rows()[0],
+            functions@,
             panel,
         );
     }
@@ -363,6 +374,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             answer.can_send(sent, true) implies rows_of_workers(sent) == plan_output(
             rows_of_tables(tables@),
             constants.rows()[0],
+            functions@,
         ) by {
             let (summed, merged) = choose|
                 summed: Seq<Seq<PartialSummaries>>,

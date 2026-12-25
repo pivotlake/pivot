@@ -3,7 +3,9 @@
 use super::filter_query::answer_query;
 use super::integer_equals::IntegerEquals;
 #[cfg(verus_only)]
-use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
+use super::pivot_plan::{
+    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+};
 #[cfg(verus_only)]
 use super::query_definition::{QueryDefinition, accepts_table};
 #[cfg(verus_only)]
@@ -21,6 +23,7 @@ use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression, evaluate};
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
@@ -136,6 +139,7 @@ proof fn query_returns_the_rows_of_the_plan(
     table: Seq<Seq<Row>>,
     tables: Seq<Rows>,
     constants: Row,
+    functions: Seq<PivotFunction>,
 )
     requires
         tables[0] == table_rows(table),
@@ -149,7 +153,7 @@ proof fn query_returns_the_rows_of_the_plan(
                 #[trigger] table[row_group][i],
             ),
     ensures
-        query.expected_output(table_rows(table)) == plan_output(tables, constants),
+        query.expected_output(table_rows(table)) == plan_output(tables, constants, functions),
 {
     let rows = table_rows(table);
     assert forall|row: Row| #[trigger] rows.count(row) > 0 implies row.len() == 3 by {
@@ -176,10 +180,15 @@ proof fn query_returns_the_rows_of_the_plan(
 }
 
 /// Returns the rows that the plan returns.
-pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Chain<T::Batch>)
+pub fn answer_plan<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (answer: Chain<T::Batch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
             0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
@@ -192,6 +201,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
+                functions@,
             ),
 {
     let table = &tables[0];
@@ -204,6 +214,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             table.row_groups(),
             rows_of_tables(tables@),
             constants.rows()[0],
+            functions@,
         );
     }
     answer_query(query, table)

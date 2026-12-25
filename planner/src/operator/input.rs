@@ -9,7 +9,7 @@ use crate::output_definition::{
     self, DefinitionParameters, define_expressions, define_type, indent,
 };
 use crate::types::{Type, physical_arrow_type};
-use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
+use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, new_null_array};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
 use dispatch::{
     DataFlowDispatcher, Projection as DispatchProjection, RECORD_BATCH_SIZE,
@@ -125,18 +125,20 @@ impl Input {
         }
         let table_columns = self.table.columns();
         let mut row_facts = vec![format!("row.len() == {}", table_columns.len())];
-        for column in &self.columns {
+        let mut columns = self.columns.clone();
+        for column in &mut columns {
             match column {
-                Expression::Ref(column) if column.column_idx < table_columns.len() => {
+                Expression::Ref(placeholder) if placeholder.column_idx == usize::MAX => {
+                    let value = new_null_array(&physical_arrow_type(&placeholder.return_type), 1);
+                    *column = Expression::Constant(Scalar::new(value));
+                }
+                column => column.visit_column_refs_mut(&mut |column| {
                     row_facts.extend(define_type("row", column.column_idx, &column.return_type));
-                }
-                other => {
-                    return Err(output_definition::Error::UndefinedExpression(other.clone()));
-                }
+                }),
             }
         }
         let table = parameters.add_table(self.table.clone_box(), &row_facts);
-        let columns = define_expressions(&self.columns, parameters)?;
+        let columns = define_expressions(&columns, parameters)?;
         Ok(format!("project(\n    {table},\n{},\n)", indent(&columns)))
     }
 

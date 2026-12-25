@@ -6,6 +6,7 @@ use crate::pipeline::batch::{
     Batch, ColumnValue, Days, Decimal, Microseconds, Nanoseconds, NewColumn,
 };
 use crate::pipeline::verified_operator::OperatorError;
+use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, TimestampMicrosecondType,
@@ -16,7 +17,8 @@ use arrow_array::{
     UInt32Array, downcast_integer_array,
 };
 use arrow_buffer::ArrowNativeType;
-use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Schema};
+use arrow_cast::{CastOptions, cast_with_options};
+use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use std::sync::Arc;
@@ -54,6 +56,38 @@ impl Batch for RecordBatch {
         let options = RecordBatchOptions::new().with_row_count(Some(self.num_rows()));
         RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)
             .expect("both batches have as many rows")
+    }
+
+    fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<NewColumn, OperatorError> {
+        assert_eq!(self.num_columns(), evaluator.argument_types.len());
+        // The same value can be held in several ways: an integer with more bits than the
+        // function takes, for one.
+        let options = CastOptions {
+            safe: false,
+            ..CastOptions::default()
+        };
+        let arguments = self
+            .columns()
+            .iter()
+            .zip(evaluator.argument_types.iter())
+            .map(|(column, argument_type)| match argument_type {
+                Some(argument_type) => cast_with_options(column, argument_type, &options),
+                None => Ok(column.clone()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| OperatorError::Operator(error.into()))?;
+        let fields = arguments.iter().enumerate();
+        let fields: Vec<_> = fields
+            .map(|(i, argument)| Field::new(i.to_string(), argument.data_type().clone(), true))
+            .collect();
+        let row_count = RecordBatchOptions::new().with_row_count(Some(self.num_rows()));
+        let schema = Arc::new(Schema::new(fields));
+        let arguments = RecordBatch::try_new_with_options(schema, arguments, &row_count)
+            .expect("every argument has a value for each row");
+        let results = (evaluator.evaluate)(&arguments);
+        Ok(NewColumn {
+            array: results.into_array(self.num_rows()),
+        })
     }
 
     fn create(columns: Vec<NewColumn>) -> Self {

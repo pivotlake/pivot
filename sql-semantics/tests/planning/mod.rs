@@ -61,6 +61,7 @@ pub fn plan(
 }
 
 /// Runs `sql` over `tables` with the plan of pivot, and with the proved chain in its place.
+#[allow(dead_code, reason = "not every test file uses it")]
 pub fn run_both_ways(
     proved_plan: &ProvedPlan,
     tables: &[(&str, &RecordBatch)],

@@ -6,6 +6,9 @@ use crate::pipeline::arrow_batch::{
     read_float, read_integer, read_large_integer, read_microseconds, read_nanoseconds, read_text,
 };
 use crate::pipeline::verified_operator::OperatorError;
+use crate::sql::function::FunctionEvaluator;
+#[cfg(verus_only)]
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
@@ -73,6 +76,19 @@ pub trait Batch: Sized {
             joined.rows() == Seq::new(
                 self.rows().len(),
                 |i: int| self.rows()[i] + other.rows()[i],
+            ),
+    ;
+
+    /// What the function of `evaluator` returns for each row, whose columns are the arguments.
+    /// Fails if the function does.
+    fn call_function(&self, evaluator: &mut FunctionEvaluator) -> (results: Result<
+        NewColumn,
+        OperatorError,
+    >)
+        ensures
+            final(evaluator).function() == old(evaluator).function(),
+            results matches Ok(results) ==> results.values() == self.rows().map_values(
+                |arguments: Row| old(evaluator).function().call(arguments),
             ),
     ;
 
@@ -325,6 +341,16 @@ impl<'a> ColumnValue<'a> for f64 {
 pub open spec fn is_null_or<'a, T: ColumnValue<'a>>(row: Row, column: int) -> bool {
     0 <= column < row.len() && (row[column] == Value::Null || exists|value: T| #[trigger]
         value.sql_value() == row[column])
+}
+
+/// Whether `function` only returns NULL and values of type `T`.
+pub open spec fn returns<'a, T: ColumnValue<'a>>(function: PivotFunction) -> bool {
+    forall|arguments: Row| is_null_or::<T>(seq![#[trigger] function.call(arguments)], 0)
+}
+
+/// Whether `function` does not return a decimal with another scale.
+pub open spec fn returns_scale(function: PivotFunction, scale: int) -> bool {
+    forall|arguments: Row| has_scale(seq![#[trigger] function.call(arguments)], 0, scale)
 }
 
 /// Whether `column` of `row` is not a decimal with another scale.

@@ -90,7 +90,7 @@ pub use time_bucket::{BucketGrid, TimeBucket};
 pub use variant_get::{JsonPath, VariantGet};
 
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
-use crate::output_definition::{self, DefinitionParameters};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, indent};
 use crate::types::{self, Type};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_array::{ArrayRef, Datum, RecordBatch, Scalar};
@@ -221,8 +221,60 @@ impl Expression {
             Expression::Not(not) => not.define_value(parameters),
             Expression::IsNull(is_null) => is_null.define_value(parameters),
             Expression::Function(Function::TimeBucket(bucket)) => bucket.define_value(parameters),
-            other => Err(output_definition::Error::UndefinedExpression(other.clone())),
+            Expression::Function(Function::DropCache)
+            | Expression::AggregateFunc(_)
+            | Expression::Case(_)
+            | Expression::MaybeError(_) => {
+                Err(output_definition::Error::UndefinedExpression(self.clone()))
+            }
+            Expression::Function(_) | Expression::Cast(_) => self.define_call(parameters),
         }
+    }
+
+    /// Defines the value of a function as what the code of the function returns, for one whose
+    /// result is not spelled out. Its arguments still are, except for constants: some functions
+    /// only take a constant, like the pattern of a regular expression.
+    fn define_call(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let mut call = self.clone();
+        let mut arguments = Vec::new();
+        let mut take_argument = |argument: &mut Expression| {
+            if matches!(argument, Expression::Constant(_)) {
+                return Ok(());
+            }
+            let column = Expression::Ref(Ref {
+                column_idx: arguments.len(),
+                return_type: argument.result_type()?,
+                name: None,
+            });
+            arguments.push(std::mem::replace(argument, column));
+            Ok::<_, compile::Error>(())
+        };
+        match &mut call {
+            Expression::Function(function) => {
+                let mut taken = Ok(());
+                function.for_each_argument_mut(&mut |argument| {
+                    if taken.is_ok() {
+                        taken = take_argument(argument);
+                    }
+                });
+                taken?;
+            }
+            Expression::Cast(cast) => take_argument(&mut cast.source)?,
+            other => unreachable!("{other} is not a function"),
+        }
+        let argument_types = arguments
+            .iter()
+            .map(Expression::result_type)
+            .collect::<Result<_, _>>()?;
+        let arguments = define_expressions(&arguments, parameters)?;
+        let function = parameters.add_function(call, argument_types)?;
+        Ok(format!(
+            "Expression::Call {{\n    function: {function},\n{},\n}}",
+            indent(&format!("arguments: {arguments}"))
+        ))
     }
 
     /// Collect the column indices this expression reads into `out`. Exact

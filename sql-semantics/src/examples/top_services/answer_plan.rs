@@ -12,7 +12,9 @@ use super::super::log_counts::count_services::{
 };
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
-use super::pivot_plan::{accepts_constants, accepts_row, plan_answers, table_count};
+use super::pivot_plan::{
+    accepts_constants, accepts_functions, accepts_row, plan_answers, table_count,
+};
 use super::show_top_services::{Page, ShowTopServices};
 #[cfg(verus_only)]
 use super::show_top_services::{
@@ -41,6 +43,7 @@ use crate::query::{arrive_in_order, rows_of_tables};
 #[cfg(not(verus_only))]
 use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::operator::{Answers, aggregate, take_rows};
 #[cfg(verus_only)]
@@ -114,10 +117,15 @@ proof fn the_first_worker_sends_the_answer<B: Batch>(
 }
 
 /// Returns rows that the plan may return, in an order that it may return them in.
-pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Chain<T::Batch>)
+pub fn answer_plan<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (answer: Chain<T::Batch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
             0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
@@ -129,7 +137,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
             answer.can_send(sent, true) ==> is_an_answer(
                 sent,
-                plan_answers(rows_of_tables(tables@), constants.rows()[0]),
+                plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
             ),
 {
     let table = &tables[0];
@@ -190,7 +198,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
             answer.can_send(sent, true) implies is_an_answer(
             sent,
-            plan_answers(rows_of_tables(tables@), constants.rows()[0]),
+            plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
         ) by {
             let (counted, received) = choose|
                 counted: Seq<Seq<PartialCounts>>,

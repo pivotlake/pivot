@@ -1,5 +1,6 @@
 //! What an expression evaluates to on one row.
 
+use crate::sql::function::PivotFunction;
 use crate::sql::value::{Row, Value, find_place_of_float, is_text_before};
 use vstd::prelude::*;
 
@@ -29,6 +30,8 @@ pub enum Expression {
     /// at every multiple of `width` before and after it. Both are in microseconds, and
     /// `origin` counts from the start of 1970.
     TimeBucket { width: Box<Expression>, origin: Box<Expression>, time: Box<Expression> },
+    /// What a function of pivot returns.
+    Call { function: PivotFunction, arguments: Seq<Expression> },
 }
 
 /// The value of `expression` on `row`.
@@ -43,8 +46,8 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
             compare_type,
             evaluate(*right, row),
         ),
-        Expression::And(conditions) => and(evaluate_conditions(conditions, row)),
-        Expression::Or(conditions) => or(evaluate_conditions(conditions, row)),
+        Expression::And(conditions) => and(evaluate_operands(conditions, row)),
+        Expression::Or(conditions) => or(evaluate_operands(conditions, row)),
         Expression::Not(condition) => not(evaluate(*condition, row)),
         Expression::IsNull(input) => Value::Boolean(evaluate(*input, row) == Value::Null),
         Expression::TimeBucket { width, origin, time } => find_time_bucket(
@@ -52,17 +55,20 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
             evaluate(*origin, row),
             evaluate(*time, row),
         ),
+        Expression::Call { function, arguments } => function.call(
+            evaluate_operands(arguments, row),
+        ),
     }
 }
 
-pub open spec fn evaluate_conditions(conditions: Seq<Expression>, row: Row) -> Seq<Value>
-    decreases conditions,
+pub open spec fn evaluate_operands(operands: Seq<Expression>, row: Row) -> Seq<Value>
+    decreases operands,
 {
     Seq::new(
-        conditions.len(),
+        operands.len(),
         |i: int|
-            if 0 <= i < conditions.len() {
-                evaluate(conditions[i], row)
+            if 0 <= i < operands.len() {
+                evaluate(operands[i], row)
             } else {
                 arbitrary()
             },

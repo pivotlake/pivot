@@ -44,8 +44,20 @@ pub struct OutputDefinition {
     /// The constants of the plan. The definition takes them as an argument, so it does
     /// not depend on them.
     pub constants: Vec<Scalar<ArrayRef>>,
+    /// The functions of pivot that the definition takes as an argument, because it does not
+    /// spell out what they return.
+    pub functions: Vec<DefinedFunction>,
     /// Whether the rows have to arrive in the order in which the plan returns them.
     pub is_ordered: bool,
+}
+
+/// A function of pivot that a plan calls, with everything about the call that does not change
+/// from row to row.
+#[derive(Debug)]
+pub struct DefinedFunction {
+    /// The call. Its columns are the arguments of the function.
+    pub expression: Expression,
+    pub argument_types: Vec<Type>,
 }
 
 /// What the walk over a plan finds out about its tables and constants.
@@ -56,6 +68,8 @@ pub(crate) struct DefinitionParameters {
     row_facts: Vec<String>,
     constant_facts: Vec<String>,
     constants: Vec<Scalar<ArrayRef>>,
+    function_facts: Vec<String>,
+    functions: Vec<DefinedFunction>,
 }
 
 impl DefinitionParameters {
@@ -91,6 +105,30 @@ impl DefinitionParameters {
         Ok(name)
     }
 
+    /// Makes the function that `expression` calls an argument of the definition. Its columns are
+    /// numbered by the arguments of the call. Returns how the definition names it.
+    pub(crate) fn add_function(
+        &mut self,
+        expression: Expression,
+        argument_types: Vec<Type>,
+    ) -> Result<String, Error> {
+        let name = format!("functions[{}]", self.functions.len());
+        let result_type = expression.result_type()?;
+        if let Some(read_as) = find_defined_type(&result_type) {
+            self.function_facts
+                .push(format!("returns::<{read_as}>({name})"));
+        }
+        if let Type::Decimal { scale, .. } = result_type {
+            self.function_facts
+                .push(format!("returns_scale({name}, {scale})"));
+        }
+        self.functions.push(DefinedFunction {
+            expression,
+            argument_types,
+        });
+        Ok(name)
+    }
+
     /// Adds something that is known about constants the definition already has.
     pub(crate) fn add_constant_fact(&mut self, fact: String) {
         self.constant_facts.push(fact);
@@ -106,7 +144,11 @@ impl Plan {
             format!(
                 "\
 /// Which lists of rows the plan may return.
-pub open spec fn plan_answers(tables: Seq<Rows>, constants: Row) -> Answers {{
+pub open spec fn plan_answers(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
+) -> Answers {{
 {}
 }}",
                 indent(&answers)
@@ -115,7 +157,11 @@ pub open spec fn plan_answers(tables: Seq<Rows>, constants: Row) -> Answers {{
             let output = self.root.define_output(&mut parameters)?;
             format!(
                 "\
-pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
+pub open spec fn plan_output(
+    tables: Seq<Rows>,
+    constants: Row,
+    functions: Seq<PivotFunction>,
+) -> Rows {{
 {}
 }}",
                 indent(&output)
@@ -123,12 +169,15 @@ pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {{
         };
         let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
         constant_facts.append(&mut parameters.constant_facts);
+        let mut function_facts = vec![format!("functions.len() == {}", parameters.functions.len())];
+        function_facts.append(&mut parameters.function_facts);
         let module = format!(
             "\
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use sql_semantics::pipeline::batch::*;
 use sql_semantics::sql::expression::*;
+use sql_semantics::sql::function::*;
 use sql_semantics::sql::operator::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
@@ -150,6 +199,11 @@ pub open spec fn accepts_constants(constants: Row) -> bool {{
 {}
 }}
 
+/// What pivot knows about the functions that the query calls.
+pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
+{}
+}}
+
 {output}
 
 }} // verus!
@@ -157,11 +211,13 @@ pub open spec fn accepts_constants(constants: Row) -> bool {{
             parameters.tables.len(),
             indent(&join_facts(&parameters.row_facts)),
             indent(&join_facts(&constant_facts)),
+            indent(&join_facts(&function_facts)),
         );
         Ok(OutputDefinition {
             module,
             tables: parameters.tables,
             constants: parameters.constants,
+            functions: parameters.functions,
             is_ordered,
         })
     }
@@ -276,10 +332,10 @@ fn define_limit(
     ))
 }
 
-/// What is known about column `column` of the row called `row`, which holds values of
-/// `value_type` and NULL.
-pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<String> {
-    let read_as = match value_type {
+/// The type that Verus knows the values of a column of `value_type` as, which can be NULL as
+/// well. `None` if it knows nothing about them.
+fn find_defined_type(value_type: &Type) -> Option<&'static str> {
+    Some(match value_type {
         Type::Boolean => "bool",
         Type::Int8
         | Type::Int16
@@ -290,12 +346,7 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<St
         | Type::UInt32 => "i64",
         Type::UInt64 | Type::Int128 => "i128",
         Type::Float32 | Type::Float64 => "f64",
-        Type::Decimal { scale, .. } => {
-            return vec![
-                format!("is_null_or::<Decimal>({row}, {column})"),
-                format!("has_scale({row}, {column}, {scale})"),
-            ];
-        }
+        Type::Decimal { .. } => "Decimal",
         Type::Utf8 => "&[u8]",
         Type::Date => "Days",
         Type::Timestamp | Type::TimestampTz => "Microseconds",
@@ -307,9 +358,22 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<St
         | Type::Time
         | Type::Uuid
         | Type::List(_)
-        | Type::Map { .. } => return Vec::new(),
-    };
-    vec![format!("is_null_or::<{read_as}>({row}, {column})")]
+        | Type::Map { .. } => return None,
+    })
+}
+
+/// What is known about column `column` of the row called `row`, which holds values of
+/// `value_type` and NULL.
+pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<String> {
+    let read_as = find_defined_type(value_type);
+    let mut facts: Vec<String> = read_as
+        .map(|read_as| format!("is_null_or::<{read_as}>({row}, {column})"))
+        .into_iter()
+        .collect();
+    if let Type::Decimal { scale, .. } = value_type {
+        facts.push(format!("has_scale({row}, {column}, {scale})"));
+    }
+    facts
 }
 
 pub(crate) fn define_expressions(

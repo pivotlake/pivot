@@ -15,7 +15,9 @@ use super::keyed_rows::{
 };
 use super::keyed_rows::{Request, Service};
 #[cfg(verus_only)]
-use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
+use super::pivot_plan::{
+    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+};
 #[cfg(verus_only)]
 use super::split_by_key::has_key;
 use super::split_on_all_workers::split_on_all_workers;
@@ -52,6 +54,7 @@ use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
+use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
@@ -276,10 +279,15 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
 }
 
 /// Returns the rows that the plan returns.
-pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Chain<T::Batch>)
+pub fn answer_plan<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (answer: Chain<T::Batch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
         tables.len() == table_count(),
         have_same_workers(tables@),
         forall|table: int, row_group: int, row: int|
@@ -293,6 +301,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
+                functions@,
             ),
 {
     let ghost all_requests = rows_with_columns(tables[0].row_groups(), request_columns());
@@ -359,6 +368,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             answer.can_send(sent, true) implies rows_of_workers(sent) == plan_output(
             rows_of_tables(tables@),
             constants.rows()[0],
+            functions@,
         ) by {
             let (split, received) = choose|
                 split: Seq<Seq<RowsForWorker>>,

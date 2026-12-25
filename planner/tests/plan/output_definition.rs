@@ -3,8 +3,11 @@
 use super::common::*;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{ArrayRef, Date32Array, Decimal64Array, Float64Array, Int64Array};
+use arrow_array::{
+    ArrayRef, Date32Array, Decimal64Array, Float64Array, Int64Array, StringArray, StringViewArray,
+};
 use insta::assert_snapshot;
+use parquet_variant_compute::json_to_variant;
 use planner::output_definition::Error;
 use planner::types::Type;
 use rstest::rstest;
@@ -43,7 +46,16 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         &&& constants[1] != Value::Null
     }
 
-    pub open spec fn plan_output(tables: Seq<Rows>, constants: Row) -> Rows {
+    /// What pivot knows about the functions that the query calls.
+    pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {
+        &&& functions.len() == 0
+    }
+
+    pub open spec fn plan_output(
+        tables: Seq<Rows>,
+        constants: Row,
+        functions: Seq<PivotFunction>,
+    ) -> Rows {
         project(
             filter(
                 project(
@@ -156,6 +168,66 @@ fn defines_values_of_every_type(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: TestingPlanner) {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![r#"{"port": 80}"#]));
+    let documents: ArrayRef = Arc::new(json_to_variant(&documents).unwrap().into_inner());
+    let hosts: ArrayRef = Arc::new(StringViewArray::from(vec!["a.com"]));
+    let columns = [
+        ("host", Type::Utf8, hosts),
+        ("document", Type::Variant, documents),
+    ];
+    testing_planner.add_table("logs", &columns);
+    let sql = "SELECT upper(regexp_extract(host, '[a-z]+')), (document->'port')::INTEGER FROM logs";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    let call = |function: usize, argument: &str| {
+        format!("Expression::Call{{function:functions[{function}],arguments:seq![{argument},],}}")
+    };
+    let extracted = call(1, "Expression::Column(0)");
+    assert!(output.contains(&call(0, "Expression::Column(1)")));
+    assert!(output.contains(&call(2, &extracted)));
+    assert!(output.contains(&call(3, "Expression::Column(1)")));
+    let text = |function: usize| format!("&&&returns::<&[u8]>(functions[{function}])");
+    assert!(output.contains(&format!(
+        "functions.len()==4{}{}&&&returns::<i64>(functions[3])",
+        text(1),
+        text(2)
+    )));
+    let functions = definition.functions.iter();
+    let types: Vec<_> = functions
+        .map(|function| function.argument_types.clone())
+        .collect();
+    let (text, variant) = ([Type::Utf8], [Type::Variant]);
+    assert_eq!(types, [&variant, &text, &text, &variant]);
+}
+
+#[rstest]
+fn defines_an_average_as_a_division(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT avg(a) FROM example_table";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains(
+        "seq![AggregateFunction::Sum(Expression::Column(0)),\
+         AggregateFunction::Count(Expression::Column(0)),]"
+    ));
+    assert!(output.contains("seq![Expression::Call{"));
+}
+
+#[rstest]
+fn defines_a_scan_that_reads_no_column(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT count(*) FROM example_table";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains("project(tables[0],seq![Expression::Constant(Value::Null),],)"));
+}
+
+#[rstest]
 fn takes_the_width_of_a_time_bucket_as_a_constant(mut testing_planner: TestingPlanner) {
     let time = Arc::new(Int64Array::from(vec![0]));
     testing_planner.add_table("events", &[("time", Type::Timestamp, time)]);
@@ -166,12 +238,10 @@ fn takes_the_width_of_a_time_bucket_as_a_constant(mut testing_planner: TestingPl
 
     let minutes = define("5 minutes").unwrap();
     let hours = define("3 hours").unwrap();
-    let months = define("2 months");
 
     let width = hours.constants[0].clone().into_inner();
     assert_eq!(minutes.module, hours.module);
     assert_eq!(width.as_primitive::<Int64Type>().value(0), 10_800_000_000);
-    assert!(matches!(months, Err(Error::UndefinedExpression(_))));
 }
 
 #[rstest]
@@ -242,7 +312,6 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
     let offset = define("SELECT a FROM example_table OFFSET 2");
-    let arithmetic = define("SELECT a + 1 FROM example_table");
     let limit_in_subquery =
         define("SELECT count(*) FROM (SELECT a FROM example_table ORDER BY b LIMIT 2) GROUP BY a");
     let left_join =
@@ -250,10 +319,8 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let join_on_two_sides = define(
         "SELECT l.b, r.b FROM example_table l JOIN example_table r ON l.a = r.a AND l.b < r.b",
     );
-    let average = define("SELECT avg(a) FROM example_table GROUP BY b");
 
     assert!(matches!(offset, Err(Error::UndefinedOperator(_))));
-    assert!(matches!(arithmetic, Err(Error::UndefinedExpression(_))));
     assert!(matches!(
         limit_in_subquery,
         Err(Error::UndefinedOperator(_))
@@ -263,5 +330,4 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
         join_on_two_sides,
         Err(Error::UndefinedOperator(_))
     ));
-    assert!(average.is_err());
 }
