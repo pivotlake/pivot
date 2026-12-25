@@ -28,13 +28,13 @@ use iceberg::spec::{
 };
 use object_storage::FileSlice;
 use parquet_engine::{
-    CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
-    OpenDeletedPositions, TableColumns, measure_allocation, measure_shared_allocation,
+    CheckDeletedPositions, CollectDeletedPositions, DeleteError, DeletedPositionsBlob,
+    DeletedPositionsFile, FileDeletes, TableColumns, measure_allocation, measure_shared_allocation,
 };
 use planner::catalog::Column;
 use planner::types::Type;
 
-use crate::files::deletion_vector::open_deletion_vector;
+use crate::files::deletion_vector::check_deletion_vector;
 use crate::files::manifest_parts::{PartitionEntries, read_sequence_number};
 use crate::files::partition::Partition;
 use crate::metadata::layout::TableLocation;
@@ -351,8 +351,8 @@ fn locate_deletes_of_file(
     Ok(Some(FileDeletes::ParquetFiles(position_files)))
 }
 
-/// Where the blob of `deletion_vector` is stored, with how it is read as
-/// the positions it deletes and how many rows its entry counts.
+/// Where the blob of `deletion_vector` is stored, with how its bytes are
+/// checked as the positions it deletes and how many rows its entry counts.
 fn locate_deletion_vector(
     deletion_vector: &DeletionVector,
     location: &TableLocation,
@@ -368,12 +368,12 @@ fn locate_deletion_vector(
         });
     }
     let data_file = deletion_vector.data_file.clone();
-    let open: OpenDeletedPositions = Arc::new(move |blob, row_count| {
+    let check: CheckDeletedPositions = Arc::new(move |blob, row_count| {
         let invalid = |message: String| Error::DeletionVector {
             file: data_file.clone(),
             message,
         };
-        Ok(open_deletion_vector(blob, row_count).map_err(invalid)?)
+        Ok(check_deletion_vector(blob, row_count).map_err(invalid)?)
     });
     Ok(DeletedPositionsBlob {
         slice: FileSlice {
@@ -384,7 +384,7 @@ fn locate_deletion_vector(
                 deletion_vector.length as usize,
             ),
         },
-        open,
+        check,
         deleted_row_count: Some(deletion_vector.deleted_row_count),
     })
 }

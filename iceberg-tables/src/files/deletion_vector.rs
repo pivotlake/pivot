@@ -1,4 +1,4 @@
-//! Reading a deletion vector blob as a scan's deleted positions.
+//! Checking a deletion vector blob as a scan's deleted positions.
 //!
 //! The blob is `[length: u32 BE][magic: D1 D3 39 64][vector][crc: u32 BE]`,
 //! where `length` counts the magic and the vector and the CRC-32 covers them
@@ -6,42 +6,51 @@
 //! is the form a scan reads deleted positions in (see
 //! [`parquet_engine::DeletionBitmap`]).
 //!
-//! So a scan reads the vector where the blob's bytes are
-//! ([`open_deletion_vector`]) and nothing is decoded. The frame and the CRC
-//! are checked every time the blob is opened.
+//! So nothing is decoded: the frame and the CRC are checked where a read
+//! left the blob's bytes ([`check_deletion_vector`]), front to back, and
+//! the scan copies the vector it frames to where it reads it. They are
+//! checked every time the blob is read.
 
-use parquet_engine::{DeletionBitmap, SegmentedBytes};
+use bytes::Bytes;
+use dispatch::memory::{MultiBufferReader, ReaderPosition};
+use parquet_engine::CheckedRoaringBitmap;
 
 const MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
 /// How many bytes frame the vector: the length, the magic and the CRC.
 const LENGTH_BYTES: usize = 4;
 const CRC_BYTES: usize = 4;
 
-/// The positions the deletion vector `blob` deletes from a data file of
-/// `row_count` rows, read where the blob's bytes are.
-pub(crate) fn open_deletion_vector(
-    blob: SegmentedBytes,
+/// Check `blob`, the bytes of a deletion vector blob in the pieces a read
+/// handed them back as, to frame the positions deleted from a data file of
+/// `row_count` rows.
+pub(crate) fn check_deletion_vector(
+    blob: &[Bytes],
     row_count: u64,
-) -> Result<DeletionBitmap, String> {
+) -> Result<CheckedRoaringBitmap, String> {
+    let blob_len: usize = blob.iter().map(Bytes::len).sum();
     let ends_short = |short: usize| format!("it ends {short} bytes short");
-    if blob.len() < LENGTH_BYTES {
-        return Err(ends_short(LENGTH_BYTES - blob.len()));
+    if blob_len < LENGTH_BYTES {
+        return Err(ends_short(LENGTH_BYTES - blob_len));
     }
-    let length = read_u32(&blob, 0) as usize;
+    let mut position = ReaderPosition::default();
+    let mut reader = MultiBufferReader::new(blob, &mut position);
+    let length = u32::from_be_bytes(reader.read_fixed_slice()) as usize;
     let framed_len = LENGTH_BYTES + length + CRC_BYTES;
-    if blob.len() < framed_len {
-        return Err(ends_short(framed_len - blob.len()));
+    if blob_len < framed_len {
+        return Err(ends_short(framed_len - blob_len));
     }
-    if blob.len() > framed_len {
+    if blob_len > framed_len {
         return Err(format!(
             "{} bytes follow the CRC of a {length}-byte vector",
-            blob.len() - framed_len
+            blob_len - framed_len
         ));
     }
-    let body = LENGTH_BYTES..LENGTH_BYTES + length;
-    let stored_crc = read_u32(&blob, body.end);
+    let body = reader.copy_out_buffers(length);
+    let stored_crc = u32::from_be_bytes(reader.read_fixed_slice());
     let mut crc = crc32fast::Hasher::new();
-    blob.visit_slices(body.clone(), |bytes| crc.update(bytes));
+    for piece in &body {
+        crc.update(piece);
+    }
     let computed_crc = crc.finalize();
     if computed_crc != stored_crc {
         return Err(format!(
@@ -51,17 +60,13 @@ pub(crate) fn open_deletion_vector(
     if length < MAGIC.len() {
         return Err(ends_short(MAGIC.len() - length));
     }
-    let vector = body.start + MAGIC.len()..body.end;
-    if *blob.read_range(body.start..vector.start) != MAGIC {
+    let mut position = ReaderPosition::default();
+    let magic: [u8; 4] = MultiBufferReader::new(&body, &mut position).read_fixed_slice();
+    if magic != MAGIC {
         return Err("the magic bytes are wrong".to_string());
     }
-    DeletionBitmap::from_roaring(blob, vector, Some(row_count)).map_err(|error| error.to_string())
-}
-
-/// The big-endian number at `offset` of `blob`, which holds its four bytes.
-fn read_u32(blob: &SegmentedBytes, offset: usize) -> u32 {
-    let bytes = blob.read_range(offset..offset + 4);
-    u32::from_be_bytes(bytes.as_ref().try_into().expect("four bytes"))
+    CheckedRoaringBitmap::check(&body, MAGIC.len()..length, row_count)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -86,16 +91,18 @@ mod tests {
     }
 
     /// The positions `blob` deletes, as a read hands it back when it crosses
-    /// pieces of `segment_len` bytes of the cache.
-    fn open(blob: &[u8], segment_len: usize, row_count: u64) -> Result<Vec<u64>, String> {
-        let segments = blob.chunks(segment_len).map(bytes::Bytes::copy_from_slice);
-        let blob = SegmentedBytes::new(segments.collect());
-        let deleted = open_deletion_vector(blob, row_count)?;
-        Ok(deleted.list_deleted_in(0..row_count))
+    /// pieces of `piece_len` bytes of the cache: those of the vector the
+    /// check found in it.
+    fn open(blob: &[u8], piece_len: usize, row_count: u64) -> Result<Vec<u64>, String> {
+        let pieces: Vec<Bytes> = blob.chunks(piece_len).map(Bytes::copy_from_slice).collect();
+        let checked = check_deletion_vector(&pieces, row_count)?;
+        let vector = checked.get_pieces().concat();
+        let positions = RoaringTreemap::deserialize_from(&vector[..]).unwrap();
+        Ok(positions.iter().collect())
     }
 
     #[test]
-    fn opens_array_bitmap_and_run_containers_where_the_blob_is() {
+    fn finds_array_bitmap_and_run_containers_in_a_blob_held_whole_or_in_pieces() {
         let mut positions: RoaringTreemap = (0..70_000u64).filter(|p| p % 3 == 0).collect();
         positions.extend([200_000, 200_017, (1 << 32) + 9]);
         positions.insert_range(300_000..300_500);

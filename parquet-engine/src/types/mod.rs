@@ -10,5 +10,4 @@ pub mod page;
 pub mod page_locations;
 pub mod projection;
 pub mod requests;
-pub mod segmented_bytes;
 pub mod table;

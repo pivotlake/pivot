@@ -146,7 +146,6 @@ use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::deletes::{DeletedPositionsBlob, DeletedPositionsFile, FileDeletes};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
-use crate::types::segmented_bytes::SegmentedBytes;
 use dispatch::Receiver;
 use dispatch::Sender;
 use dispatch::Unary;
@@ -503,7 +502,7 @@ impl<R> RowGroupFetcher<R> {
             // The ring is never asked for an empty range.
             let fetched = FetchedPositions::Blob {
                 blob,
-                bytes: SegmentedBytes::default(),
+                bytes: Vec::new(),
                 pending_release,
             };
             let deletes = self.expect_deletes();
@@ -537,7 +536,7 @@ impl<R> RowGroupFetcher<R> {
             let fetched = FetchedPositions::ParquetFile {
                 file: positions_file,
                 open_file,
-                bytes: SegmentedBytes::default(),
+                bytes: Vec::new(),
                 data_file_deletes,
             };
             let deletes = self.expect_deletes();
@@ -657,7 +656,7 @@ where
             } => {
                 let fetched = FetchedPositions::Blob {
                     blob,
-                    bytes: SegmentedBytes::new(response.into_segments()),
+                    bytes: response.into_segments(),
                     pending_release,
                 };
                 let deletes = self.expect_deletes();
@@ -671,7 +670,7 @@ where
                 let fetched = FetchedPositions::ParquetFile {
                     file,
                     open_file,
-                    bytes: SegmentedBytes::new(response.into_segments()),
+                    bytes: response.into_segments(),
                     data_file_deletes,
                 };
                 let deletes = self.expect_deletes();

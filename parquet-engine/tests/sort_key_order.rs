@@ -22,7 +22,7 @@ use parquet_engine::writing::ROW_GROUP_ROWS;
 mod upload;
 use parquet_engine::writing::compactions::{MultipartError, SortKeyOrderError};
 use parquet_engine::{
-    DeletedPositionsBlob, DeletionBitmap, FileDeletes, ParquetTable, QueryRowGroupMetadata,
+    CheckedRoaringBitmap, DeletedPositionsBlob, FileDeletes, ParquetTable, QueryRowGroupMetadata,
     RowSelection, TableColumns, load_file_row_groups,
 };
 use tempfile::TempDir;
@@ -582,13 +582,9 @@ fn rejects_deleted_rows() {
             file: DataFile::local(directory.path().join("deleted.bin"), 8),
             range: FileRange::new(0, 8),
         },
-        open: Arc::new(|bytes, row_count| {
-            let len = bytes.len();
-            Ok(DeletionBitmap::from_roaring(
-                bytes,
-                0..len,
-                Some(row_count),
-            )?)
+        check: Arc::new(|bytes: &[bytes::Bytes], row_count| {
+            let len = bytes.iter().map(bytes::Bytes::len).sum();
+            Ok(CheckedRoaringBitmap::check(bytes, 0..len, row_count)?)
         }),
         deleted_row_count: None,
     });

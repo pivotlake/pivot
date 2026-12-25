@@ -31,7 +31,15 @@
 //!
 //! A blob holds every deleted position of its file as the bitmap a scan
 //! reads, so nothing is gathered from it: the first scan to read the blob
-//! copies its bitmap into the cache, where it is the file's one object.
+//! copies its bitmap into the cache, where it is the file's one object. The
+//! bitmap is always read from that copy, never from the bytes of the blob.
+//!
+//! A read answers from the positions, words or runs of one container at a
+//! time, so an entry is laid out for each container's to lie in one slab
+//! (see [`carve_slabs_around`]): where one would cross from a slot into the
+//! next it starts the next slot. Under the cache's kill switch the bitmap is
+//! laid out the same way in working memory, which nothing keeps past the
+//! scan.
 //!
 //! A scan asks twice whether the cache holds a file's deleted rows whole:
 //! when it fills its queues, a forecast that pins nothing (see
@@ -41,14 +49,17 @@
 
 use crate::reading::deleted_positions::identify_positions_object;
 use crate::types::deletes::{DeletedPositionsFile, FileDeletes};
-use crate::types::deletion_bitmap::DeletionBitmap;
+use crate::types::deletion_bitmap::{CheckedRoaringBitmap, DeletionBitmap};
 use crate::types::deletion_bitmap_builder::RoaringEncoding;
-use crate::types::segmented_bytes::SegmentedBytes;
 use bytes::Bytes;
 use dispatch::io::OpenFile;
-use dispatch::memory::{Cache, CacheKey, DeletedRows, DeletedRowsMeta, FrozenSlab, ObjectSlice};
+use dispatch::memory::{
+    BUFFER_SIZE, Cache, CacheFill, CacheKey, DeletedRows, DeletedRowsMeta, FrozenSlab, ObjectSlice,
+    Slab,
+};
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What the cache of deleted rows keeps of one data file, for a scan whose
@@ -158,50 +169,48 @@ impl DeletedRowsKey {
     /// gathered them, into the cache in place of what it keeps of the file,
     /// and hand back the bitmap that reads them there, pinned for as long as
     /// it is held.
-    ///
-    /// The bitmap reads bytes on the heap when the cache keeps nothing.
     pub(crate) fn cache_deleted_rows(
         &self,
         cache: &Cache<DeletedRows>,
         encoding: &RoaringEncoding,
     ) -> DeletionBitmap {
-        if !cache.is_enabled() {
-            return encoding.to_bitmap();
-        }
-        self.cache_roaring_bytes(cache, encoding.count_bytes(), |write| encoding.write(write))
+        let containers = encoding.list_container_bytes();
+        self.cache_roaring_bytes(cache, encoding.count_bytes(), &containers, |write| {
+            encoding.write(write)
+        })
     }
 
-    /// Copy `deleted`, the rows of this key's one object as a scan opened
-    /// them where the object's bytes are, into the cache in place of what it
-    /// keeps of the file, and hand back the bitmap that reads them there,
-    /// pinned for as long as it is held.
-    ///
-    /// `deleted` itself is handed back when the cache keeps nothing.
-    pub(crate) fn cache_opened_rows(
+    /// Copy `checked`, the rows of this key's one object as a read handed
+    /// its bytes back, into the cache in place of what it keeps of the file,
+    /// and hand back the bitmap that reads them there, pinned for as long as
+    /// it is held.
+    pub(crate) fn cache_checked_rows(
         &self,
         cache: &Cache<DeletedRows>,
-        deleted: DeletionBitmap,
+        checked: &CheckedRoaringBitmap,
     ) -> DeletionBitmap {
-        if !cache.is_enabled() {
-            return deleted;
-        }
-        self.cache_roaring_bytes(cache, deleted.count_roaring_bytes(), |write| {
-            deleted.write_roaring_bytes(write)
+        let containers = checked.list_container_values();
+        self.cache_roaring_bytes(cache, checked.count_bytes(), containers, |write| {
+            for piece in checked.get_pieces() {
+                write(piece);
+            }
         })
     }
 
     /// Write the `byte_count` bytes of a roaring bitmap, which `write_bitmap`
     /// hands over a piece at a time, into the cache in place of what it
     /// keeps of the file, as the rows of every object of this key, and hand
-    /// back the bitmap that reads them there.
+    /// back the bitmap that reads them there. `containers` are the bytes of
+    /// each of its containers, ascending, which are written into one slab.
     fn cache_roaring_bytes(
         &self,
         cache: &Cache<DeletedRows>,
         byte_count: usize,
+        containers: &[Range<usize>],
         write_bitmap: impl FnOnce(&mut dyn FnMut(&[u8])),
     ) -> DeletionBitmap {
         let cached = cache.insert(self.cache_key.clone(), |fill| {
-            let mut slabs = fill.get_bytes(byte_count).into_iter();
+            let mut slabs = carve_slabs_around(fill, byte_count, containers).into_iter();
             let mut slab = slabs.next().expect("a bitmap takes at least its count");
             let mut written = 0;
             write_bitmap(&mut |mut piece| {
@@ -225,58 +234,161 @@ impl DeletedRowsKey {
     }
 }
 
+/// Carve `byte_count` bytes from `fill` as slabs, in order, that cut none of
+/// `unsplit`, ranges of those bytes in ascending order, each of which fits a
+/// slot. A slab ends before a range the slot it is carved from has no room
+/// left for, and the range starts the next slot.
+fn carve_slabs_around(
+    fill: &mut CacheFill,
+    byte_count: usize,
+    mut unsplit: &[Range<usize>],
+) -> Vec<Slab> {
+    let mut slabs = Vec::with_capacity(1);
+    let mut carved = 0;
+    while carved < byte_count {
+        let in_this_slot = carved + fill.count_bytes_left_in_slot();
+        let mut end = find_cut_before(&mut unsplit, in_this_slot.min(byte_count));
+        if end == carved {
+            // Nothing fits in what the slot has left.
+            let in_next_slot = carved + BUFFER_SIZE;
+            end = find_cut_before(&mut unsplit, in_next_slot.min(byte_count));
+        }
+        assert!(end > carved, "a container fits a slot");
+        slabs.push(fill.get_unsplit_bytes(end - carved));
+        carved = end;
+    }
+    slabs
+}
+
+/// The last byte at or before `limit` that bytes can be cut at with none of
+/// `unsplit`, ranges of them in ascending order, cut: `limit`, or the start
+/// of the range it falls inside. The ranges that end by `limit` are dropped
+/// from `unsplit`.
+fn find_cut_before(unsplit: &mut &[Range<usize>], limit: usize) -> usize {
+    while let Some(range) = unsplit.first() {
+        if range.end > limit {
+            return limit.min(range.start);
+        }
+        *unsplit = &unsplit[1..];
+    }
+    limit
+}
+
 /// The bitmap that reads the roaring bitmap `slabs` hold between them, as a
-/// [`DeletedRowsKey`] wrote it.
+/// [`DeletedRowsKey`] laid it out.
 fn read_cached_rows(slabs: Vec<FrozenSlab>) -> DeletionBitmap {
-    let segments = slabs.into_iter().map(Bytes::from_owner).collect();
-    let bytes = SegmentedBytes::new(segments);
-    let len = bytes.len();
-    DeletionBitmap::from_roaring(bytes, 0..len, None)
-        .expect("the cache of deleted rows holds the bitmaps this wrote")
+    let pieces = slabs.into_iter().map(Bytes::from_owner).collect();
+    DeletionBitmap::from_laid_out_pieces(pieces)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{build_unread_deletes, read_encoding};
     use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
     use dispatch::io::LocalFile;
-    use dispatch::memory::{BUFFER_SIZE, SlabAllocator, init_test_free_pool, memory_ctx};
+    use dispatch::memory::{SlabAllocator, init_test_free_pool, memory_ctx};
+    use roaring::RoaringTreemap;
     use std::path::Path;
+
+    /// How many rows the file of [`gather_rows_across_slots`] has.
+    const ROW_COUNT: u64 = BUFFER_SIZE as u64 * 8 * 2;
+
+    /// The key of the deleted rows of a data file of its own.
+    fn build_key() -> DeletedRowsKey {
+        let data_file = LocalFile::new(tempfile::tempfile().unwrap(), Path::new("data file"));
+        let data_file = OpenFile::Local(data_file.unwrap());
+        DeletedRowsKey::new(&data_file, &build_unread_deletes())
+    }
+
+    /// Every third position of each 64 of a file of [`ROW_COUNT`] rows, and
+    /// its last hundred: containers of a bit per position, more bytes
+    /// between them than one slot holds.
+    fn gather_rows_across_slots(allocator: &mut SlabAllocator) -> DeletionBitmapBuilder {
+        let every_third_of_a_word = (0x9249_2492_4924_9249u64).to_le_bytes();
+        let gathered = DeletionBitmapBuilder::new(ROW_COUNT, allocator);
+        gathered
+            .add_words(0, &every_third_of_a_word.repeat(ROW_COUNT as usize / 64))
+            .unwrap();
+        gathered.add_range(ROW_COUNT - 100..ROW_COUNT).unwrap();
+        gathered
+    }
+
+    /// Check that `deleted` holds the rows of [`gather_rows_across_slots`],
+    /// `gathered_count` of them.
+    fn assert_holds_rows_across_slots(deleted: &DeletionBitmap, gathered_count: u64) {
+        let middle = ROW_COUNT / 2;
+        assert_eq!(deleted.count_deleted_in(0..ROW_COUNT), gathered_count);
+        assert_eq!(
+            deleted.list_deleted_in(middle - 4..middle + 4),
+            [middle - 4, middle - 1, middle, middle + 3]
+        );
+        assert_eq!(deleted.count_deleted_in(ROW_COUNT - 100..ROW_COUNT), 100);
+    }
 
     #[test]
     fn deleted_rows_kept_across_slots_of_the_cache_are_found_as_gathered() {
         init_test_free_pool(8);
         let cache = memory_ctx().deleted_rows_cache();
-        let row_count = BUFFER_SIZE as u64 * 8 * 2;
-        // Every third position of each 64: containers of a bit per position,
-        // more bytes between them than one slot holds.
-        let every_third_of_a_word = (0x9249_2492_4924_9249u64).to_le_bytes();
         let mut allocator = SlabAllocator::new(true);
-        let gathered = DeletionBitmapBuilder::new(row_count, &mut allocator);
-        gathered
-            .add_words(0, &every_third_of_a_word.repeat(row_count as usize / 64))
-            .unwrap();
-        gathered.add_range(row_count - 100..row_count).unwrap();
+        let gathered = gather_rows_across_slots(&mut allocator);
         let encoding = gathered.encode();
-        let data_file = LocalFile::new(tempfile::tempfile().unwrap(), Path::new("data file"));
-        let data_file = OpenFile::Local(data_file.unwrap());
-        let key = DeletedRowsKey::new(&data_file, &crate::test_utils::build_unread_deletes());
+        let key = build_key();
 
         let cached = key.cache_deleted_rows(cache, &encoding);
         let CachedDeletedRows::Whole(found) = key.find_deleted_rows(cache) else {
             panic!("the rows are kept for the objects they were gathered from");
         };
 
-        let gathered_count = encoding.to_bitmap().count_deleted_in(0..row_count);
+        let gathered_count = read_encoding(&encoding).count_deleted_in(0..ROW_COUNT);
         assert!(encoding.count_bytes() > BUFFER_SIZE);
-        for deleted in [cached, found] {
-            let middle = row_count / 2;
-            assert_eq!(deleted.count_deleted_in(0..row_count), gathered_count);
-            assert_eq!(
-                deleted.list_deleted_in(middle - 4..middle + 4),
-                [middle - 4, middle - 1, middle, middle + 3]
-            );
-            assert_eq!(deleted.count_deleted_in(row_count - 100..row_count), 100);
-        }
+        assert_holds_rows_across_slots(&cached, gathered_count);
+        assert_holds_rows_across_slots(&found, gathered_count);
+    }
+
+    #[test]
+    fn a_checked_bitmap_is_copied_across_slots_of_the_cache_with_no_container_cut() {
+        init_test_free_pool(8);
+        let cache = memory_ctx().deleted_rows_cache();
+        let mut allocator = SlabAllocator::new(true);
+        let gathered = gather_rows_across_slots(&mut allocator);
+        let encoding = gathered.encode();
+        let mut bytes = Vec::new();
+        encoding.write(|piece| bytes.extend_from_slice(piece));
+        // Pieces that end inside containers, as a read's do.
+        let pieces: Vec<Bytes> = bytes.chunks(100_000).map(Bytes::copy_from_slice).collect();
+        let checked = CheckedRoaringBitmap::check(&pieces, 0..bytes.len(), ROW_COUNT).unwrap();
+
+        let copied = build_key().cache_checked_rows(cache, &checked);
+
+        assert!(checked.count_bytes() > BUFFER_SIZE);
+        assert_holds_rows_across_slots(&copied, checked.count_deleted());
+    }
+
+    #[test]
+    fn a_bitmap_checked_in_pieces_cut_at_any_length_is_copied_as_one_held_whole() {
+        init_test_free_pool(4);
+        let cache = memory_ctx().deleted_rows_cache();
+        // An array container, a bitmap container and a run container.
+        let mut positions: RoaringTreemap = (0..70_000u64).filter(|p| p % 3 == 0).collect();
+        positions.extend([200_000, 200_017, (1 << 32) + 5]);
+        positions.insert_range(300_000..300_500);
+        positions.optimize();
+        let mut bytes = Vec::new();
+        positions.serialize_into(&mut bytes).unwrap();
+        let key = build_key();
+
+        let copied = [1, 2, 3, 7, 1000, 8191, 8193].map(|piece_len| {
+            let pieces: Vec<Bytes> = bytes
+                .chunks(piece_len)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let checked = CheckedRoaringBitmap::check(&pieces, 0..bytes.len(), u64::MAX).unwrap();
+            let copied = key.cache_checked_rows(cache, &checked);
+            copied.list_deleted_in(0..u64::MAX)
+        });
+
+        let expected: Vec<u64> = positions.iter().collect();
+        assert!(copied.iter().all(|listed| *listed == expected));
     }
 }

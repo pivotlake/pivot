@@ -13,6 +13,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt32Type};
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, RunArray, StringArray, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
 use dispatch::memory::{RingCache, Segment};
 use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
 use object_storage::{DataFile, FileRef, FileSlice, ObjectPath};
@@ -20,9 +21,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
-    DeletedPositionsBlob, DeletedPositionsFile, DeletionBitmap, FileDeletes, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, SegmentedBytes, TableColumns, table_input,
-    table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    CheckedRoaringBitmap, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes, FileRowGroups,
+    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, table_input, table_input_with_filter,
+    table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -125,13 +126,9 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
             file: DataFile::local(path, size),
             range: dispatch::io::FileRange::new(0, size as usize),
         },
-        open: Arc::new(|bytes: SegmentedBytes, row_count| {
-            let len = bytes.len();
-            Ok(DeletionBitmap::from_roaring(
-                bytes,
-                0..len,
-                Some(row_count),
-            )?)
+        check: Arc::new(|bytes: &[Bytes], row_count| {
+            let len = bytes.iter().map(Bytes::len).sum();
+            Ok(CheckedRoaringBitmap::check(bytes, 0..len, row_count)?)
         }),
         deleted_row_count: None,
     }
@@ -152,17 +149,13 @@ fn write_summed_blob_of_positions(
     std::fs::write(&path, &bytes).unwrap();
     blob.slice.file = DataFile::local(path, bytes.len() as u64);
     blob.slice.range = dispatch::io::FileRange::new(0, bytes.len());
-    blob.open = Arc::new(|bytes: SegmentedBytes, row_count| {
-        let bitmap = 0..bytes.len() - 1;
-        let stored_sum = bytes.read_range(bitmap.end..bytes.len())[0];
-        if sum_bytes(&bytes.read_range(bitmap.clone())) != stored_sum {
+    blob.check = Arc::new(|bytes: &[Bytes], row_count| {
+        let read = bytes.concat();
+        let bitmap = 0..read.len() - 1;
+        if sum_bytes(&read[bitmap.clone()]) != read[bitmap.end] {
             return Err("the sum of the bytes is not the one stored".into());
         }
-        Ok(DeletionBitmap::from_roaring(
-            bytes,
-            bitmap,
-            Some(row_count),
-        )?)
+        Ok(CheckedRoaringBitmap::check(bytes, bitmap, row_count)?)
     });
     blob
 }
@@ -1435,11 +1428,11 @@ fn write_deletes_in_a_blob(
     events: &ScanEvents,
 ) -> Option<FileDeletes> {
     let mut blob = write_blob_of_positions(dir, &format!("{name}.bin"), &[0]);
-    let (open, events) = (blob.open.clone(), events.clone());
-    blob.open = Arc::new(move |bytes, row_count| {
+    let (check, events) = (blob.check.clone(), events.clone());
+    blob.check = Arc::new(move |bytes, row_count| {
         let decoded = ScanEvent::PositionsDecoded(file);
         events.lock().unwrap().push(decoded);
-        open(bytes, row_count)
+        check(bytes, row_count)
     });
     deletes_in_a_blob(blob)
 }

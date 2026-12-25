@@ -14,7 +14,7 @@
 //!                 │ FetchedPositions: the bytes of one object,
 //!                 │ for any worker to take
 //!                 ▼
-//!   ┌───────────────────────────┐  a blob: checked, the file's bitmap as is
+//!   ┌───────────────────────────┐  a blob: checked, its bitmap the file's
 //!   │   DeletedPositionsOpener  │─────────────────────────────────┐
 //!   └───────────────────────────┘                                 │
 //!                 │ a Parquet file of positions: its row groups   │
@@ -42,16 +42,17 @@
 //!
 //! A blob holds every deleted position of its data file, so its read
 //! gathers nothing: it carries what the file is released with (a
-//! [`PendingFileRelease`]), and the opener releases the file with the
-//! blob's bitmap. The positions Parquet files delete from one data file are
-//! added to one [`FileDeletesInProgress`] by whichever workers decode them.
-//! The worker that adds the last writes them as a roaring bitmap into the
-//! cache of deleted rows and releases the file. A released file has its row
-//! groups queued for any worker's fetcher to claim (see
+//! [`PendingFileRelease`]), and the opener checks the blob's bitmap where
+//! the read left its bytes, copies it into the cache of deleted rows and
+//! releases the file. The positions Parquet files delete from one data file
+//! are added to one [`FileDeletesInProgress`] by whichever workers decode
+//! them. The worker that adds the last writes them as a roaring bitmap into
+//! the cache of deleted rows and releases the file. A released file has its
+//! row groups queued for any worker's fetcher to claim (see
 //! [`FilesAwaitingDeletes::release`]). The row groups read the bitmap where
-//! the cache keeps it; with the cache off, one on the heap, or a blob's
-//! bytes as the read handed them back. [`cache`] says what the cache holds
-//! of a file and how a later scan uses it.
+//! the cache keeps it, or in working memory with the cache off: never from
+//! the bytes of a read. [`cache`] says what the cache holds of a file, how
+//! it is laid out there and how a later scan uses it.
 //!
 //! No row group of the table passes through these operators: the fetcher
 //! sends each one straight to the operator that takes a scan's row groups.
@@ -78,7 +79,7 @@ use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::{DeletionBitmapBuilder, RoaringEncoding};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
-use crate::types::segmented_bytes::SegmentedBytes;
+use bytes::Bytes;
 use dispatch::io::{FileRange, OpenFile, OperatorIO, ReadAheadCharge};
 use dispatch::memory::{ObjectSlice, SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
@@ -105,15 +106,15 @@ pub(crate) fn open_positions_object(file: &DataFile) -> Result<OpenFile, DeleteE
 }
 
 /// One read of a data file's deleted positions that has come back. The
-/// bytes are as the read handed them back: holding them holds the slots of
-/// the compressed cache they are in.
+/// bytes are as the read handed them back, in order, a piece per extent of
+/// the compressed cache they cross: holding them holds its slots.
 pub(crate) enum FetchedPositions {
     /// The bytes of `blob`, which holds every position of its data file:
     /// nothing is gathered, and the read carries what the file is released
     /// with.
     Blob {
         blob: DeletedPositionsBlob,
-        bytes: SegmentedBytes,
+        bytes: Vec<Bytes>,
         pending_release: PendingFileRelease,
     },
     /// The whole of `file`, one of the Parquet files that delete positions
@@ -121,7 +122,7 @@ pub(crate) enum FetchedPositions {
     ParquetFile {
         file: DeletedPositionsFile,
         open_file: OpenFile,
-        bytes: SegmentedBytes,
+        bytes: Vec<Bytes>,
         /// The deletes of the data file the file's positions belong to.
         data_file_deletes: Arc<FileDeletesInProgress>,
     },
@@ -153,29 +154,29 @@ impl PendingFileRelease {
     }
 
     /// Release the data file with the positions `bytes` hold, the bytes of
-    /// `blob` as a read handed them back: the blob's bitmap is copied into
-    /// the cache of deleted rows in place of what it kept of the file,
-    /// where the file's row groups read it. Refused when the bytes are not
-    /// the blob the table format framed, and when the positions are not as
-    /// many as the table's metadata counts.
+    /// `blob` as a read handed them back: the blob's bitmap is checked
+    /// where they are, then copied into the cache of deleted rows in place
+    /// of what it kept of the file, where the file's row groups read it.
+    /// Refused, with nothing copied, when the bytes are not the blob the
+    /// table format framed, and when the positions are not as many as the
+    /// table's metadata counts.
     fn release_with_blob(
         self,
         files: &FilesAwaitingDeletes,
         blob: &DeletedPositionsBlob,
-        bytes: SegmentedBytes,
+        bytes: Vec<Bytes>,
     ) -> Result<(), DeleteError> {
-        let deleted = blob.open_positions(bytes, self.file.get_file_row_count())?;
+        let checked = blob.check_positions(&bytes, self.file.get_file_row_count())?;
         let deleted = self
             .key
-            .cache_opened_rows(memory_ctx().deleted_rows_cache(), deleted);
+            .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
         self.release(files, deleted);
         Ok(())
     }
 
     /// Release the data file with `encoding`, every position gathered of
     /// it: they are written into the cache of deleted rows in place of what
-    /// it kept of the file. The file's row groups read the bitmap the cache
-    /// keeps, or one on the heap where it keeps none.
+    /// it kept of the file, where the file's row groups read them.
     fn release_with_gathered(self, files: &FilesAwaitingDeletes, encoding: &RoaringEncoding) {
         let deleted = self
             .key
@@ -361,7 +362,7 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 let row_groups = parquet_files::cut_into_row_groups(
                     &file,
                     open_file,
-                    bytes.copy_to_vec(),
+                    bytes.concat(),
                     decoding,
                     &data_file_deletes,
                 )

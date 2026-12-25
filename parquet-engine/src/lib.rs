@@ -86,10 +86,12 @@ pub use types::arrow_map::{
 };
 pub use types::columns::{ColumnResolution, TableColumns};
 pub use types::deletes::{
-    CollectDeletedPositions, DeleteError, DeletedPositionsBlob, DeletedPositionsFile, FileDeletes,
-    OpenDeletedPositions,
+    CheckDeletedPositions, CollectDeletedPositions, DeleteError, DeletedPositionsBlob,
+    DeletedPositionsFile, FileDeletes,
 };
-pub use types::deletion_bitmap::{DeletionBitmap, DeletionBitmapError, PositionOutsideFile};
+pub use types::deletion_bitmap::{
+    CheckedRoaringBitmap, DeletionBitmap, DeletionBitmapError, PositionOutsideFile,
+};
 pub use types::deletion_bitmap_builder::DeletionBitmapBuilder;
 pub use types::leaves::{
     ShreddedScalarPath, first_leaf, leaf_count, leaf_fields, variant_shredded_leaves,
@@ -101,7 +103,6 @@ pub use types::metadata::{
 pub use types::page::{CompressedPage, DecompressedPage};
 pub use types::page_locations::LeafPages;
 pub use types::requests::RowGroupBuffer;
-pub use types::segmented_bytes::SegmentedBytes;
 pub use types::table::{
     Error as ParquetTableError, ParquetTable, is_variant_field, variant_extension_metadata,
 };
@@ -118,10 +119,12 @@ pub use values::{
 #[cfg(test)]
 pub(crate) mod test_utils {
     use crate::types::deletes::{DeletedPositionsBlob, FileDeletes};
-    use crate::types::deletion_bitmap::DeletionBitmap;
+    use crate::types::deletion_bitmap::{CheckedRoaringBitmap, DeletionBitmap};
+    use crate::types::deletion_bitmap_builder::RoaringEncoding;
     use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
     use crate::types::table::ParquetTable;
     use arrow_schema::Schema;
+    use bytes::Bytes;
     use dispatch::io::{FileRange, LocalFile, OpenFile};
     use object_storage::{DataFile, FileSlice};
     use roaring::RoaringTreemap;
@@ -149,11 +152,23 @@ pub(crate) mod test_utils {
         })
     }
 
+    /// The bitmap that reads `bytes`, a roaring bitmap held in one piece.
+    pub fn read_bitmap_bytes(bytes: Vec<u8>) -> DeletionBitmap {
+        DeletionBitmap::from_laid_out_pieces(vec![Bytes::from(bytes)])
+    }
+
     /// The bitmap of `positions`, read from the bytes they serialize to.
     pub fn read_bitmap_of(positions: &RoaringTreemap) -> DeletionBitmap {
         let mut bytes = Vec::new();
         positions.serialize_into(&mut bytes).unwrap();
-        DeletionBitmap::from_heap_bytes(bytes)
+        read_bitmap_bytes(bytes)
+    }
+
+    /// The bitmap `encoding` writes, read from its bytes held in one piece.
+    pub fn read_encoding(encoding: &RoaringEncoding) -> DeletionBitmap {
+        let mut bytes = Vec::with_capacity(encoding.count_bytes());
+        encoding.write(|piece| bytes.extend_from_slice(piece));
+        read_bitmap_bytes(bytes)
     }
 
     /// `row_group` holding `deleted`, rows by their position in it, as the
@@ -177,7 +192,16 @@ pub(crate) mod test_utils {
                 file: DataFile::local("deleted.bin".into(), 8),
                 range: FileRange::new(0, 8),
             },
-            open: Arc::new(|_, _| Ok(read_bitmap_of(&RoaringTreemap::new()))),
+            check: Arc::new(|_, row_count| {
+                let mut bytes = Vec::new();
+                RoaringTreemap::new().serialize_into(&mut bytes).unwrap();
+                let vector = 0..bytes.len();
+                Ok(CheckedRoaringBitmap::check(
+                    &[Bytes::from(bytes)],
+                    vector,
+                    row_count,
+                )?)
+            }),
             deleted_row_count: None,
         };
         Arc::new(FileDeletes::Blob(blob))

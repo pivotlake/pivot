@@ -11,10 +11,10 @@
 //! there reads none of the file's positions.
 
 use crate::types::columns::TableColumns;
-use crate::types::deletion_bitmap::DeletionBitmap;
+use crate::types::deletion_bitmap::CheckedRoaringBitmap;
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
-use crate::types::segmented_bytes::SegmentedBytes;
 use arrow_array::RecordBatch;
+use bytes::Bytes;
 use dispatch::io::FileRange;
 use object_storage::{DataFile, FileSlice};
 use std::error::Error;
@@ -24,12 +24,13 @@ use std::sync::Arc;
 /// format words it.
 pub type DeleteError = Box<dyn Error + Send + Sync>;
 
-/// Reads the bytes of a [`DeletedPositionsBlob`], where they are, as the
-/// positions they delete from a data file of that many rows (see
-/// [`DeletionBitmap::from_roaring`]), refusing bytes that fail the blob's
-/// checksum.
-pub type OpenDeletedPositions =
-    Arc<dyn Fn(SegmentedBytes, u64) -> Result<DeletionBitmap, DeleteError> + Send + Sync>;
+/// Checks the bytes of a [`DeletedPositionsBlob`], in the pieces a read
+/// handed them back as, to be the positions the blob deletes from a data
+/// file of that many rows: the blob's frame and checksum, read front to
+/// back, then the roaring bitmap it frames (see
+/// [`CheckedRoaringBitmap::check`]).
+pub type CheckDeletedPositions =
+    Arc<dyn Fn(&[Bytes], u64) -> Result<CheckedRoaringBitmap, DeleteError> + Send + Sync>;
 
 /// Adds the positions the rows of one batch of a [`DeletedPositionsFile`]
 /// delete to those collected so far, on any number of workers at once. The
@@ -60,34 +61,35 @@ pub struct MiscountedDeletesError {
 }
 
 /// A slice of an object holding every deleted position of a data file as a
-/// roaring bitmap, in a frame `open` reads.
+/// roaring bitmap, in a frame `check` reads.
 #[derive(Clone)]
 pub struct DeletedPositionsBlob {
     pub slice: FileSlice,
-    pub open: OpenDeletedPositions,
+    pub check: CheckDeletedPositions,
     /// How many rows the blob deletes, when the table's metadata counts
     /// them exactly.
     pub deleted_row_count: Option<u64>,
 }
 
 impl DeletedPositionsBlob {
-    /// The positions `bytes`, the blob's bytes, delete from its data file,
-    /// a file of `file_row_count` rows, read where the bytes are. Refused
-    /// when they are not as many as the table's metadata counts.
-    pub(crate) fn open_positions(
+    /// Check `bytes`, the blob's bytes in the pieces a read handed them back
+    /// as, to be the positions the blob deletes from its data file, a file
+    /// of `file_row_count` rows. Refused too when the positions are not as
+    /// many as the table's metadata counts.
+    pub(crate) fn check_positions(
         &self,
-        bytes: SegmentedBytes,
+        bytes: &[Bytes],
         file_row_count: u64,
-    ) -> Result<DeletionBitmap, DeleteError> {
-        let deleted = (self.open)(bytes, file_row_count)?;
-        let opened = deleted.count_deleted_in(0..u64::MAX);
+    ) -> Result<CheckedRoaringBitmap, DeleteError> {
+        let checked = (self.check)(bytes, file_row_count)?;
+        let opened = checked.count_deleted();
         match self.deleted_row_count {
             Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {
                 blob: self.slice.file.file.path.to_string(),
                 counted,
                 opened,
             })),
-            _ => Ok(deleted),
+            _ => Ok(checked),
         }
     }
 }

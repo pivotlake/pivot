@@ -6,25 +6,30 @@
 //! live, as a bit per row for the decoder.
 //!
 //! The positions are a 64-bit roaring bitmap in the portable format, read
-//! from the bytes it is stored in: nothing is decoded into another form.
-//! Those are the bytes a table format stores the positions as, held as a
-//! read through the compressed cache handed them back, or the bytes the
-//! cache of deleted rows keeps of the positions a scan gathered (see
-//! [`crate::reading::deleted_positions`]). So a file's deleted rows cost what
-//! its deleted positions take in that form, not a bit per row.
+//! from the bytes it is stored in: nothing is decoded into another form. So
+//! a file's deleted rows cost what its deleted positions take in that form,
+//! not a bit per row.
 //!
 //! The format is the number of 32-bit bitmaps, then each one after the high
 //! 32 bits of its positions, ascending. A 32-bit bitmap is a list of
 //! containers of the positions sharing their high 16 bits: an array of
 //! positions, a bitmap of 65536 bits, or a list of runs.
 //!
-//! Reading a bitmap lists where each container's bytes are, an entry per
-//! 65536 positions that hold a deleted one, and keeps the list on the heap.
-//! A question about a range of positions is answered from the containers the
-//! range reaches: one wholly inside it by its count alone, the others by
-//! their bytes where they are. A container that crosses from one piece of
-//! the bytes to the next (see [`SegmentedBytes`]) is copied for the question
-//! that reaches it.
+//! The bytes a bitmap is read from are held in pieces, the slabs the cache
+//! of deleted rows keeps them in (see [`crate::reading::deleted_positions`]),
+//! and whoever writes them there lays them out so that the positions, words
+//! or runs of a container lie in one piece. Reading a bitmap walks the bytes
+//! once, front to back, and lists where each container's are, an entry per
+//! 65536 positions that hold a deleted one, kept on the heap. A question
+//! about a range of positions is answered from the containers the range
+//! reaches: one wholly inside it by its count alone, the others by their
+//! bytes where they are.
+//!
+//! A bitmap a table format stores, as a read hands its bytes back, is cut
+//! wherever the read's pieces end. It is checked where it is
+//! ([`CheckedRoaringBitmap`]), read front to back, and no position is read
+//! from it there: a scan copies it into the cache of deleted rows, laid out
+//! as above, and reads the copy.
 //!
 //! What is checked of the bytes is their framing: that the bitmaps and the
 //! containers ascend and end where the bytes do. The positions within a
@@ -32,9 +37,9 @@
 //! says, as the format has its writer store them.
 
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
-use crate::types::segmented_bytes::SegmentedBytes;
 use arrow_buffer::{BooleanBuffer, Buffer};
 use bytes::Bytes;
+use dispatch::memory::{MultiBufferReader, ReaderPosition};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -96,8 +101,24 @@ struct Container {
     first_position: u64,
     kind: ContainerKind,
     cardinality: u32,
-    /// Where its positions, words or runs are among the bytes.
-    values: Range<usize>,
+    /// The piece of the bitmap's bytes its positions, words or runs are in,
+    /// all of them.
+    piece: u32,
+    /// Where they are in that piece.
+    values: Range<u32>,
+}
+
+/// A container as reading a bitmap's bytes front to back finds it.
+struct FoundContainer {
+    first_position: u64,
+    kind: ContainerKind,
+    cardinality: u32,
+    /// Where its positions, words or runs start: the piece and the byte of
+    /// it.
+    values_start: ReaderPosition,
+    /// Where they start among the bitmap's bytes.
+    values_offset: usize,
+    values_len: usize,
 }
 
 /// A range of one container's positions, as offsets from its first.
@@ -412,81 +433,68 @@ fn clear_bits_of_word(live: &mut [u64], word: u64, bit: i64) {
     }
 }
 
-/// The positions deleted from a data file: a 64-bit roaring bitmap, read
-/// where its bytes are. A position past the last one held is not deleted.
+/// The highest position a container of `kind` holds in `values`, as an
+/// offset from its first: `None` for a container that holds none.
+fn find_last_value(kind: ContainerKind, values: &[u8]) -> Option<u64> {
+    match kind {
+        ContainerKind::Array => values
+            .as_chunks::<2>()
+            .0
+            .last()
+            .map(|value| u16::from_le_bytes(*value) as u64),
+        ContainerKind::Runs => list_runs(values).next_back().map(|run| run.end as u64 - 1),
+        ContainerKind::Bitmap => (0..WORDS_PER_CONTAINER as usize)
+            .rev()
+            .map(|index| (index, load_container_word(values, index)))
+            .find(|(_, word)| *word != 0)
+            .map(|(index, word)| {
+                index as u64 * WORD_BITS + (WORD_BITS - 1 - word.leading_zeros() as u64)
+            }),
+    }
+}
+
+/// A 64-bit roaring bitmap of a data file's deleted positions, in the bytes a
+/// table format stores it as, held as a read handed them back and checked to
+/// be one. No position is read from it: a scan copies it into the cache of
+/// deleted rows, where a [`DeletionBitmap`] reads it.
 ///
-/// It holds the bytes until it is dropped: its last holder has to drop it on
-/// a worker when they are a cache's.
-pub struct DeletionBitmap {
-    bytes: SegmentedBytes,
-    /// Where in `bytes` the roaring bitmap is.
-    vector: Range<usize>,
-    /// Ascending by their positions.
-    containers: Vec<Container>,
+/// Holding it holds the bytes: the slots of the cache the read went through.
+pub struct CheckedRoaringBitmap {
+    /// The bitmap's bytes, in order, cut wherever the read's pieces end.
+    pieces: Vec<Bytes>,
+    /// Where the positions, words or runs of each container are among the
+    /// bytes, ascending.
+    container_values: Vec<Range<usize>>,
+    deleted_count: u64,
 }
 
-impl std::fmt::Debug for DeletionBitmap {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DeletionBitmap")
-            .field("bytes", &self.bytes.len())
-            .field("containers", &self.containers.len())
-            .finish()
-    }
-}
-
-impl DeletionBitmap {
-    /// The bitmap `bytes` hold whole, as this engine wrote it.
-    pub(crate) fn from_heap_bytes(bytes: Vec<u8>) -> Self {
-        let len = bytes.len();
-        let bytes = SegmentedBytes::new(vec![Bytes::from(bytes)]);
-        Self::from_roaring(bytes, 0..len, None).expect("a bitmap this engine wrote")
-    }
-
-    /// The bitmap `vector` of `bytes` stores as a 64-bit roaring bitmap in
-    /// the portable format, read where the bytes are. With `row_count`, a
-    /// bitmap holding a position no row of a file of that many rows has is
-    /// refused.
-    pub fn from_roaring(
-        bytes: SegmentedBytes,
+impl CheckedRoaringBitmap {
+    /// Check that `vector` of `pieces`, the bytes of a read in order, stores
+    /// a 64-bit roaring bitmap in the portable format that holds no position
+    /// past the rows of a file of `row_count`. The bytes are read front to
+    /// back.
+    pub fn check(
+        pieces: &[Bytes],
         vector: Range<usize>,
-        row_count: Option<u64>,
+        row_count: u64,
     ) -> Result<Self, DeletionBitmapError> {
-        if vector.start > vector.end || vector.end > bytes.len() {
+        let byte_count: usize = pieces.iter().map(Bytes::len).sum();
+        if vector.start > vector.end || vector.end > byte_count {
             return refuse_malformed(format!(
-                "a bitmap at bytes {vector:?} of the {} bytes read",
-                bytes.len()
+                "a bitmap at bytes {vector:?} of the {byte_count} bytes read"
             ));
         }
-        let mut reader = Reader {
-            bytes: &bytes,
-            at: vector.start,
-            end: vector.end,
-        };
-        let bitmap_count = u64::from_le_bytes(reader.take_array()?);
-        let mut containers = Vec::new();
-        let mut last_key = None;
-        for _ in 0..bitmap_count {
-            let key = u32::from_le_bytes(reader.take_array()?);
-            if last_key.is_some_and(|last| key <= last) {
-                return refuse_malformed(format!("bitmap key {key} does not ascend"));
-            }
-            last_key = Some(key);
-            read_bitmap(&mut reader, (key as u64) << 32, &mut containers)?;
-        }
-        if reader.at != reader.end {
-            return refuse_malformed(format!(
-                "{} bytes follow the last bitmap",
-                reader.end - reader.at
-            ));
-        }
-        let deleted = Self {
-            bytes,
-            vector,
-            containers,
-        };
-        if let Some(row_count) = row_count
-            && let Some(last) = deleted.find_last_position()
+        let mut position = ReaderPosition::default();
+        let mut reader = MultiBufferReader::new(pieces, &mut position);
+        reader.skip(vector.start);
+        let pieces = reader.copy_out_buffers(vector.len());
+        let containers = find_containers(&pieces)?;
+        let last = containers.iter().rev().find_map(|container| {
+            let values = read_values_of(&pieces, container);
+            let offset = find_last_value(container.kind, &values)?;
+            Some(container.first_position + offset)
+        });
+        if let Some(last) = last
             && last >= row_count
         {
             return Err(PositionOutsideFile {
@@ -495,46 +503,115 @@ impl DeletionBitmap {
             }
             .into());
         }
-        Ok(deleted)
+        let deleted_count = containers
+            .iter()
+            .map(|container| container.cardinality as u64);
+        let container_values = containers.iter().map(|container| {
+            container.values_offset..container.values_offset + container.values_len
+        });
+        Ok(Self {
+            deleted_count: deleted_count.sum(),
+            container_values: container_values.collect(),
+            pieces,
+        })
     }
 
-    /// How many bytes the roaring bitmap takes.
-    pub(crate) fn count_roaring_bytes(&self) -> usize {
-        self.vector.len()
+    /// The bitmap's bytes, in order: bytes a [`DeletionBitmap`] reads as
+    /// this bitmap once no container's are cut.
+    pub fn get_pieces(&self) -> &[Bytes] {
+        &self.pieces
     }
 
-    /// Hand `write` the bytes of the roaring bitmap in order, a piece at a
-    /// time: bytes [`from_roaring`](Self::from_roaring) reads as this bitmap.
-    pub(crate) fn write_roaring_bytes(&self, write: impl FnMut(&[u8])) {
-        self.bytes.visit_slices(self.vector.clone(), write);
+    /// How many bytes the bitmap takes.
+    pub(crate) fn count_bytes(&self) -> usize {
+        self.pieces.iter().map(Bytes::len).sum()
+    }
+
+    /// Where the positions, words or runs of each container are among the
+    /// bitmap's bytes, ascending.
+    pub(crate) fn list_container_values(&self) -> &[Range<usize>] {
+        &self.container_values
+    }
+
+    /// How many positions the bitmap deletes, as its containers count them.
+    pub(crate) fn count_deleted(&self) -> u64 {
+        self.deleted_count
+    }
+}
+
+/// The positions, words or runs of `container`, which reading `pieces` found:
+/// where they are when one piece holds them all, and copied when they cross
+/// pieces.
+fn read_values_of<'a>(pieces: &'a [Bytes], container: &FoundContainer) -> Cow<'a, [u8]> {
+    let start = container.values_start;
+    let values = start.offset..start.offset + container.values_len;
+    match pieces.get(start.buffer_index) {
+        Some(piece) if values.end <= piece.len() => Cow::Borrowed(&piece[values]),
+        _ => {
+            let mut position = start;
+            let mut reader = MultiBufferReader::new(pieces, &mut position);
+            Cow::Owned(reader.read_bytes(container.values_len))
+        }
+    }
+}
+
+/// The positions deleted from a data file: a 64-bit roaring bitmap, read
+/// where its bytes are. A position past the last one held is not deleted.
+///
+/// It holds the bytes until it is dropped: its last holder has to drop it on
+/// a worker when they are a cache's.
+pub struct DeletionBitmap {
+    /// The bitmap's bytes, in order, as this engine laid them out: the
+    /// positions, words or runs of a container lie in one piece.
+    pieces: Vec<Bytes>,
+    /// Ascending by their positions.
+    containers: Vec<Container>,
+}
+
+impl std::fmt::Debug for DeletionBitmap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let byte_count: usize = self.pieces.iter().map(Bytes::len).sum();
+        formatter
+            .debug_struct("DeletionBitmap")
+            .field("bytes", &byte_count)
+            .field("containers", &self.containers.len())
+            .finish()
+    }
+}
+
+impl DeletionBitmap {
+    /// The bitmap `pieces` hold between them, in order: a 64-bit roaring
+    /// bitmap in the portable format as this engine laid its bytes out, with
+    /// the positions, words or runs of each container in one piece.
+    pub(crate) fn from_laid_out_pieces(pieces: Vec<Bytes>) -> Self {
+        let found = find_containers(&pieces).expect("a bitmap this engine laid out");
+        let containers = found.into_iter().map(|found| {
+            let start = found.values_start;
+            let values = start.offset..start.offset + found.values_len;
+            assert!(
+                values.end <= pieces[start.buffer_index].len(),
+                "a container of a bitmap this engine laid out lies in one piece"
+            );
+            assert!(
+                values.end <= u32::MAX as usize,
+                "a piece of a bitmap is shorter than 4 GiB"
+            );
+            Container {
+                first_position: found.first_position,
+                kind: found.kind,
+                cardinality: found.cardinality,
+                piece: start.buffer_index as u32,
+                values: values.start as u32..values.end as u32,
+            }
+        });
+        let containers = containers.collect();
+        Self { pieces, containers }
     }
 
     /// The bytes of `container`'s values.
-    fn view_values_of(&self, container: &Container) -> Cow<'_, [u8]> {
-        self.bytes.read_range(container.values.clone())
-    }
-
-    /// The highest deleted position.
-    fn find_last_position(&self) -> Option<u64> {
-        self.containers.iter().rev().find_map(|container| {
-            let values = self.view_values_of(container);
-            let offset = match container.kind {
-                ContainerKind::Array => values
-                    .as_chunks::<2>()
-                    .0
-                    .last()
-                    .map(|value| u16::from_le_bytes(*value) as u64),
-                ContainerKind::Runs => list_runs(&values).next_back().map(|run| run.end as u64 - 1),
-                ContainerKind::Bitmap => (0..WORDS_PER_CONTAINER as usize)
-                    .rev()
-                    .map(|index| (index, load_container_word(&values, index)))
-                    .find(|(_, word)| *word != 0)
-                    .map(|(index, word)| {
-                        index as u64 * WORD_BITS + (WORD_BITS - 1 - word.leading_zeros() as u64)
-                    }),
-            };
-            offset.map(|offset| container.first_position + offset)
-        })
+    fn view_values_of(&self, container: &Container) -> &[u8] {
+        let values = container.values.start as usize..container.values.end as usize;
+        &self.pieces[container.piece as usize][values]
     }
 
     /// The containers holding positions of `positions`.
@@ -566,9 +643,9 @@ impl DeletionBitmap {
         }
         let values = self.view_values_of(container);
         match container.kind {
-            ContainerKind::Array => holds_value_in(&values, reach),
-            ContainerKind::Bitmap => holds_bit_in(&values, reach),
-            ContainerKind::Runs => holds_run_in(&values, reach),
+            ContainerKind::Array => holds_value_in(values, reach),
+            ContainerKind::Bitmap => holds_bit_in(values, reach),
+            ContainerKind::Runs => holds_run_in(values, reach),
         }
     }
 
@@ -589,9 +666,9 @@ impl DeletionBitmap {
         }
         let values = self.view_values_of(container);
         match container.kind {
-            ContainerKind::Array => view_reached_values(&values, reach).len() as u64,
-            ContainerKind::Bitmap => count_bits_of_words(&values, reach),
-            ContainerKind::Runs => list_reached_runs(&values, reach)
+            ContainerKind::Array => view_reached_values(values, reach).len() as u64,
+            ContainerKind::Bitmap => count_bits_of_words(values, reach),
+            ContainerKind::Runs => list_reached_runs(values, reach)
                 .map(|run| run.len() as u64)
                 .sum(),
         }
@@ -605,11 +682,10 @@ impl DeletionBitmap {
             let first = container.first_position;
             let values = self.view_values_of(container);
             match container.kind {
-                ContainerKind::Array => deleted.extend(
-                    list_reached_values(&values, reach).map(|offset| first + offset as u64),
-                ),
+                ContainerKind::Array => deleted
+                    .extend(list_reached_values(values, reach).map(|offset| first + offset as u64)),
                 ContainerKind::Bitmap => {
-                    for (index, mut word) in list_reached_words(&values, reach) {
+                    for (index, mut word) in list_reached_words(values, reach) {
                         while word != 0 {
                             let bit = word.trailing_zeros() as u64;
                             word &= word - 1;
@@ -618,7 +694,7 @@ impl DeletionBitmap {
                     }
                 }
                 ContainerKind::Runs => {
-                    for run in list_reached_runs(&values, reach) {
+                    for run in list_reached_runs(values, reach) {
                         deleted.extend(run.map(|offset| first + offset as u64));
                     }
                 }
@@ -650,14 +726,14 @@ impl DeletionBitmap {
             let first_bit = container.first_position.wrapping_sub(positions.start) as i64;
             match container.kind {
                 ContainerKind::Array => {
-                    for offset in list_reached_values(&values, reach) {
+                    for offset in list_reached_values(values, reach) {
                         let bit = (offset as i64 + first_bit) as usize;
                         live[bit / WORD_BITS as usize] &= !(1 << (bit % WORD_BITS as usize));
                     }
                 }
-                ContainerKind::Bitmap => clear_bits_of_words(&mut live, &values, reach, first_bit),
+                ContainerKind::Bitmap => clear_bits_of_words(&mut live, values, reach, first_bit),
                 ContainerKind::Runs => {
-                    for run in list_reached_runs(&values, reach) {
+                    for run in list_reached_runs(values, reach) {
                         let bits = (run.start as i64 + first_bit) as usize
                             ..(run.end as i64 + first_bit) as usize;
                         clear_bit_range(&mut live, bits);
@@ -686,10 +762,10 @@ impl DeletionBitmap {
                     gathered.add_ascending_positions(positions)?;
                 }
                 ContainerKind::Bitmap => {
-                    gathered.add_words((first / WORD_BITS) as usize, &values)?;
+                    gathered.add_words((first / WORD_BITS) as usize, values)?;
                 }
                 ContainerKind::Runs => {
-                    for run in list_runs(&values) {
+                    for run in list_runs(values) {
                         gathered.add_range(first + run.start as u64..first + run.end as u64)?;
                     }
                 }
@@ -699,12 +775,37 @@ impl DeletionBitmap {
     }
 }
 
+/// List the containers of the 64-bit roaring bitmap `pieces` hold between
+/// them, in order, reading the bytes front to back. Refused unless the bytes
+/// are such a bitmap from their first to their last.
+fn find_containers(pieces: &[Bytes]) -> Result<Vec<FoundContainer>, DeletionBitmapError> {
+    let mut reader = Reader::new(pieces);
+    let bitmap_count = u64::from_le_bytes(reader.take_array()?);
+    let mut containers = Vec::new();
+    let mut last_key = None;
+    for _ in 0..bitmap_count {
+        let key = u32::from_le_bytes(reader.take_array()?);
+        if last_key.is_some_and(|last| key <= last) {
+            return refuse_malformed(format!("bitmap key {key} does not ascend"));
+        }
+        last_key = Some(key);
+        read_bitmap(&mut reader, (key as u64) << 32, &mut containers)?;
+    }
+    if reader.at != reader.end {
+        return refuse_malformed(format!(
+            "{} bytes follow the last bitmap",
+            reader.end - reader.at
+        ));
+    }
+    Ok(containers)
+}
+
 /// Read one 32-bit bitmap of positions `high` on, listing its containers in
 /// `containers`.
 fn read_bitmap(
     reader: &mut Reader,
     high: u64,
-    containers: &mut Vec<Container>,
+    containers: &mut Vec<FoundContainer>,
 ) -> Result<(), DeletionBitmapError> {
     let cookie = u32::from_le_bytes(reader.take_array()?);
     let (container_count, run_flags) = if cookie & 0xFFFF == COOKIE_WITH_RUNS {
@@ -743,27 +844,45 @@ fn read_bitmap(
         } else {
             (ContainerKind::Bitmap, BITMAP_CONTAINER_BYTES)
         };
-        let start = reader.at;
+        let values_start = reader.locate_next_byte();
+        let values_offset = reader.at;
         reader.skip(len)?;
-        containers.push(Container {
+        containers.push(FoundContainer {
             first_position: high | (key as u64) << 16,
             kind,
             cardinality: cardinality as u32,
-            values: start..start + len,
+            values_start,
+            values_offset,
+            values_len: len,
         });
     }
     Ok(())
 }
 
-/// The bytes of a bitmap still to be read.
+/// The bytes of a bitmap as they are read front to back, in the pieces that
+/// hold them. A read past their end is refused before it is made.
 struct Reader<'a> {
-    bytes: &'a SegmentedBytes,
+    pieces: &'a [Bytes],
+    /// Where the next byte is, or the end of the piece before its own.
+    position: ReaderPosition,
+    /// How many bytes are read.
     at: usize,
+    /// How many bytes there are.
     end: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn skip(&mut self, len: usize) -> Result<(), DeletionBitmapError> {
+    fn new(pieces: &'a [Bytes]) -> Self {
+        Self {
+            pieces,
+            position: ReaderPosition::default(),
+            at: 0,
+            end: pieces.iter().map(Bytes::len).sum(),
+        }
+    }
+
+    /// Count `len` more bytes as read, refusing more than are left.
+    fn count_read(&mut self, len: usize) -> Result<(), DeletionBitmapError> {
         let left = self.end - self.at;
         if len > left {
             return refuse_malformed(format!("it ends {} bytes short", len - left));
@@ -772,14 +891,51 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn skip(&mut self, len: usize) -> Result<(), DeletionBitmapError> {
+        self.count_read(len)?;
+        MultiBufferReader::new(self.pieces, &mut self.position).skip(len);
+        Ok(())
+    }
+
+    /// The next `len` bytes: where they are when one piece holds them all,
+    /// and copied when they cross pieces.
     fn take(&mut self, len: usize) -> Result<Cow<'a, [u8]>, DeletionBitmapError> {
-        let start = self.at;
-        self.skip(len)?;
-        Ok(self.bytes.read_range(start..start + len))
+        let start = self.locate_next_byte();
+        self.count_read(len)?;
+        let pieces = self.pieces;
+        match pieces.get(start.buffer_index) {
+            Some(piece) if start.offset + len <= piece.len() => {
+                self.position = ReaderPosition {
+                    buffer_index: start.buffer_index,
+                    offset: start.offset + len,
+                };
+                Ok(Cow::Borrowed(&piece[start.offset..start.offset + len]))
+            }
+            _ => {
+                let mut reader = MultiBufferReader::new(pieces, &mut self.position);
+                Ok(Cow::Owned(reader.read_bytes(len)))
+            }
+        }
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], DeletionBitmapError> {
-        Ok(self.take(N)?.as_ref().try_into().expect("N bytes"))
+        self.count_read(N)?;
+        Ok(MultiBufferReader::new(self.pieces, &mut self.position).read_fixed_slice())
+    }
+
+    /// Where the next byte is: its piece and its place in it, past every
+    /// piece read to its end. The end of the last piece once all are read.
+    fn locate_next_byte(&self) -> ReaderPosition {
+        let mut next = self.position;
+        while next.buffer_index + 1 < self.pieces.len()
+            && next.offset == self.pieces[next.buffer_index].len()
+        {
+            next = ReaderPosition {
+                buffer_index: next.buffer_index + 1,
+                offset: 0,
+            };
+        }
+        next
     }
 }
 
@@ -795,10 +951,23 @@ mod tests {
         bytes
     }
 
-    /// `bytes` cut into segments of `segment_len` bytes.
-    fn cut(bytes: &[u8], segment_len: usize) -> SegmentedBytes {
-        let segments = bytes.chunks(segment_len).map(Bytes::copy_from_slice);
-        SegmentedBytes::new(segments.collect())
+    /// `bytes` cut into pieces of `piece_len` bytes, as a read hands bytes
+    /// back.
+    fn cut(bytes: &[u8], piece_len: usize) -> Vec<Bytes> {
+        let pieces = bytes.chunks(piece_len).map(Bytes::copy_from_slice);
+        pieces.collect()
+    }
+
+    /// Check all of `bytes`, held in pieces of `piece_len` bytes, as the
+    /// bitmap of a file of any number of rows.
+    fn check_cut(bytes: &[u8], piece_len: usize) -> Result<CheckedRoaringBitmap, String> {
+        let checked = CheckedRoaringBitmap::check(&cut(bytes, piece_len), 0..bytes.len(), u64::MAX);
+        checked.map_err(|refused| refused.to_string())
+    }
+
+    /// The bitmap that reads `bytes`, held in one piece.
+    fn read_bytes(bytes: &[u8]) -> DeletionBitmap {
+        DeletionBitmap::from_laid_out_pieces(vec![Bytes::copy_from_slice(bytes)])
     }
 
     /// Positions in an array container, a bitmap container and a run
@@ -1060,41 +1229,35 @@ mod tests {
     }
 
     #[test]
-    fn a_bitmap_whose_bytes_are_cut_at_any_length_is_read_as_one_held_whole() {
+    fn bytes_cut_at_any_length_are_checked_as_the_bitmap_they_hold_whole() {
         let positions = build_positions_of_every_container_kind();
         let bytes = serialize(&positions);
-        let expected: Vec<u64> = positions.iter().collect();
+        let whole = check_cut(&bytes, bytes.len()).unwrap();
 
-        for segment_len in [1, 2, 3, 7, 1000, 8191, 8193] {
-            let bitmap =
-                DeletionBitmap::from_roaring(cut(&bytes, segment_len), 0..bytes.len(), None);
-            let bitmap = bitmap.unwrap();
+        for piece_len in [1, 2, 3, 7, 1000, 8191, 8193] {
+            let checked = check_cut(&bytes, piece_len).unwrap();
 
+            assert_eq!(checked.count_deleted(), positions.len(), "{piece_len}");
+            assert_eq!(checked.get_pieces().concat(), bytes, "{piece_len}");
             assert_eq!(
-                bitmap.list_deleted_in(0..u64::MAX),
-                expected,
-                "{segment_len}"
-            );
-            assert_eq!(
-                list_rows_not_live(&bitmap, 60_000..70_000),
-                (60_000..70_000u64)
-                    .filter(|position| positions.contains(*position))
-                    .collect::<Vec<_>>(),
-                "{segment_len}"
+                checked.list_container_values(),
+                whole.list_container_values(),
+                "{piece_len}"
             );
         }
     }
 
     #[test]
-    fn a_bitmap_that_starts_inside_the_bytes_is_read_from_there() {
+    fn a_bitmap_that_starts_inside_the_bytes_is_checked_from_there() {
         let positions: RoaringTreemap = [3u64, 70_000].into_iter().collect();
         let mut bytes = vec![0xAB; 5];
         bytes.extend(serialize(&positions));
         let end = bytes.len();
         bytes.extend([0xCD; 4]);
 
-        let bitmap = DeletionBitmap::from_roaring(cut(&bytes, 4), 5..end, Some(70_001)).unwrap();
+        let checked = CheckedRoaringBitmap::check(&cut(&bytes, 4), 5..end, 70_001).unwrap();
 
+        let bitmap = read_bytes(&checked.get_pieces().concat());
         assert_eq!(bitmap.list_deleted_in(0..100_000), [3, 70_000]);
     }
 
@@ -1109,9 +1272,11 @@ mod tests {
         let outside = [(array, 12), (bitmap, 9_999), (runs, 9_999)].map(|(positions, last)| {
             let bytes = serialize(&positions);
             let len = bytes.len();
-            let refused = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, Some(last));
-            let admitted = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, Some(last + 1));
-            (refused.unwrap_err().to_string(), admitted.is_ok(), last)
+            // The last container's bytes cross pieces.
+            let pieces = cut(&bytes, len - 1);
+            let refused = CheckedRoaringBitmap::check(&pieces, 0..len, last);
+            let admitted = CheckedRoaringBitmap::check(&pieces, 0..len, last + 1);
+            (refused.err().unwrap().to_string(), admitted.is_ok(), last)
         });
 
         for (refused, admitted, last) in outside {
@@ -1127,31 +1292,36 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
 
-        let short = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len - 1, None);
-        let long = DeletionBitmap::from_roaring(cut(&longer, len), 0..len + 1, None);
-        let past_the_bytes = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len + 1, None);
-        let empty = DeletionBitmap::from_roaring(SegmentedBytes::default(), 0..0, None);
+        let short = CheckedRoaringBitmap::check(&cut(&bytes, len), 0..len - 1, u64::MAX);
+        let long = check_cut(&longer, len);
+        let past_the_bytes = CheckedRoaringBitmap::check(&cut(&bytes, len), 0..len + 1, u64::MAX);
+        let empty = check_cut(&[], 1);
 
-        assert!(short.unwrap_err().to_string().contains("short"));
-        assert!(long.unwrap_err().to_string().contains("follow"));
+        assert!(short.err().unwrap().to_string().contains("short"));
+        assert!(long.err().unwrap().contains("follow"));
         assert!(
             past_the_bytes
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string()
                 .contains("bytes read")
         );
-        assert!(empty.unwrap_err().to_string().contains("8 bytes short"));
+        assert!(empty.err().unwrap().contains("8 bytes short"));
     }
 
     #[test]
-    fn bytes_cut_short_at_every_length_are_refused() {
+    fn bytes_cut_short_at_every_length_are_refused_however_they_are_held() {
         let bytes = serialize(&build_positions_of_every_container_kind());
 
-        let refused = (0..bytes.len())
-            .filter(|len| DeletionBitmap::from_roaring(cut(&bytes, 4096), 0..*len, None).is_err())
-            .count();
+        let refused = [61, 4096].map(|piece_len| {
+            let pieces = cut(&bytes, piece_len);
+            let lens = 0..bytes.len();
+            let refused =
+                lens.filter(|len| CheckedRoaringBitmap::check(&pieces, 0..*len, u64::MAX).is_err());
+            refused.count()
+        });
 
-        assert_eq!(refused, bytes.len());
+        assert_eq!(refused, [bytes.len(); 2]);
     }
 
     #[test]
@@ -1168,11 +1338,9 @@ mod tests {
         let mut bitmaps_descend = bytes.clone();
         bitmaps_descend[8..12].copy_from_slice(&7u32.to_le_bytes());
 
-        let errors = [unknown_cookie, containers_descend, bitmaps_descend].map(|bytes| {
-            let len = bytes.len();
-            let refused = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, None);
-            refused.unwrap_err().to_string()
-        });
+        // Held in pieces that cut every number read.
+        let errors = [unknown_cookie, containers_descend, bitmaps_descend]
+            .map(|bytes| check_cut(&bytes, 3).err().unwrap());
 
         assert!(errors[0].contains("unknown bitmap cookie"), "{}", errors[0]);
         assert!(errors[1].contains("container key 2"), "{}", errors[1]);
@@ -1186,8 +1354,7 @@ mod tests {
         let values = bytes.len() - 6;
         let descending = [60_000u16, 20, 10].map(u16::to_le_bytes);
         bytes[values..].copy_from_slice(descending.as_flattened());
-        let len = bytes.len();
-        let bitmap = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, None).unwrap();
+        let bitmap = read_bytes(&bytes);
         let ranges = (0..40u64).flat_map(|start| (1..40).map(move |len| start..start + len));
 
         let ranges_read_outside = ranges
@@ -1214,8 +1381,7 @@ mod tests {
         let runs = bytes.len() - 12;
         let descending = [60_000u16, 4, 30, 4, 10, 4].map(u16::to_le_bytes);
         bytes[runs..].copy_from_slice(descending.as_flattened());
-        let len = bytes.len();
-        let bitmap = DeletionBitmap::from_roaring(cut(&bytes, len), 0..len, None).unwrap();
+        let bitmap = read_bytes(&bytes);
         let ranges = (0..40u64).flat_map(|start| (1..40).map(move |len| start..start + len));
 
         let ranges_read_outside = ranges
@@ -1243,8 +1409,8 @@ mod tests {
                 let at = (next_random(&mut state) % 200.min(changed.len() as u64)) as usize;
                 changed[at] = next_random(&mut state) as u8;
             }
-            let len = changed.len();
-            if let Ok(bitmap) = DeletionBitmap::from_roaring(cut(&changed, len), 0..len, None) {
+            if let Ok(checked) = check_cut(&changed, 4096) {
+                let bitmap = read_bytes(&checked.get_pieces().concat());
                 bitmap.count_deleted_in(10..(1 << 33));
                 bitmap.live_rows_in(60_000..140_000);
                 bitmap.list_deleted_in(65_000..66_000);

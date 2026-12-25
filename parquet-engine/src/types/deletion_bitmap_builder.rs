@@ -195,12 +195,21 @@ impl RoaringEncoding<'_> {
         write_encoding(&self.plan, slice_container, write);
     }
 
-    /// The bitmap, read from bytes written on the heap: for positions no
-    /// cache keeps.
-    pub(crate) fn to_bitmap(&self) -> DeletionBitmap {
-        let mut bytes = Vec::with_capacity(self.count_bytes());
-        self.write(|piece| bytes.extend_from_slice(piece));
-        DeletionBitmap::from_heap_bytes(bytes)
+    /// Where each container's bytes are among the bitmap's, in order: the
+    /// bytes whoever keeps the bitmap for a scan to read lays out in one
+    /// piece (see [`DeletionBitmap`]).
+    pub(crate) fn list_container_bytes(&self) -> Vec<Range<usize>> {
+        let mut containers = Vec::with_capacity(self.plan.containers.len());
+        let mut offset = 8;
+        for bitmap in split_into_bitmaps(&self.plan.containers) {
+            offset += 4 + count_header_bytes(bitmap);
+            for container in bitmap {
+                let end = offset + container.count_bytes();
+                containers.push(offset..end);
+                offset = end;
+            }
+        }
+        containers
     }
 }
 
@@ -437,7 +446,7 @@ fn write_container(container: &PlannedContainer, words: &[AtomicU64], values: &m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::read_bitmap_of;
+    use crate::test_utils::{read_bitmap_bytes, read_bitmap_of, read_encoding};
     use dispatch::memory::{BUFFER_SIZE, init_test_free_pool, memory_ctx};
     use roaring::RoaringTreemap;
 
@@ -451,7 +460,7 @@ mod tests {
 
     /// The positions `builder` gathered, as the bitmap it writes reads them.
     fn list_gathered(builder: &DeletionBitmapBuilder) -> Vec<u64> {
-        builder.encode().to_bitmap().list_deleted_in(0..u64::MAX)
+        read_encoding(&builder.encode()).list_deleted_in(0..u64::MAX)
     }
 
     /// The words of one bit per position below `row_count`, set for
@@ -653,7 +662,7 @@ mod tests {
         init_test_free_pool(4);
         let mut allocator = SlabAllocator::new(true);
         let builder = DeletionBitmapBuilder::new(POSITIONS_PER_BUFFER + 300, &mut allocator);
-        let bitmap = builder.encode().to_bitmap();
+        let bitmap = read_encoding(&builder.encode());
         drop(allocator);
         let free_while_the_builder_is_held = take_free_buffers();
         for &buffer in &free_while_the_builder_is_held {
@@ -677,7 +686,7 @@ mod tests {
         let (plan, bytes) = encode_words(&words);
 
         let kinds: Vec<ContainerKind> = plan.containers.iter().map(|c| c.kind).collect();
-        let read = DeletionBitmap::from_heap_bytes(bytes.clone());
+        let read = read_bitmap_bytes(bytes.clone());
         assert_eq!(
             read.list_deleted_in(0..400_000),
             positions.iter().collect::<Vec<_>>()
@@ -705,7 +714,7 @@ mod tests {
         let (_, bytes) = encode(word_count, load);
 
         let expected = [3, (1 << 32) + 5, (1 << 32) + 2_000 * 64 - 1];
-        let read = DeletionBitmap::from_heap_bytes(bytes.clone());
+        let read = read_bitmap_bytes(bytes.clone());
         let by_the_crate = RoaringTreemap::deserialize_from(&bytes[..]).unwrap();
         assert_eq!(read.list_deleted_in(0..u64::MAX), expected);
         assert_eq!(by_the_crate.iter().collect::<Vec<_>>(), expected);
@@ -723,7 +732,7 @@ mod tests {
 
         let (plan, bytes) = encode_words(&words);
 
-        let read = DeletionBitmap::from_heap_bytes(bytes);
+        let read = read_bitmap_bytes(bytes);
         assert_eq!(
             read.list_deleted_in(0..131_072),
             positions.iter().collect::<Vec<_>>()
@@ -739,7 +748,7 @@ mod tests {
     fn no_position_is_encoded_as_a_bitmap_of_no_container() {
         let (plan, bytes) = encode_words(&[0u64; 2000]);
 
-        let read = DeletionBitmap::from_heap_bytes(bytes.clone());
+        let read = read_bitmap_bytes(bytes.clone());
 
         assert_eq!(bytes.len(), 8);
         assert!(plan.containers.is_empty());
@@ -790,7 +799,7 @@ mod tests {
                 })
                 .collect();
             let by_the_crate = RoaringTreemap::deserialize_from(&bytes[..]).unwrap();
-            let read = DeletionBitmap::from_heap_bytes(bytes);
+            let read = read_bitmap_bytes(bytes);
             assert_eq!(by_the_crate.iter().collect::<Vec<_>>(), expected);
             assert_eq!(read.list_deleted_in(0..u64::MAX), expected);
         }

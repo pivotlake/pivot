@@ -277,6 +277,25 @@ fn a_straddling_page_reads_back_its_bytes() {
 }
 
 #[test]
+fn bytes_asked_for_unsplit_start_the_next_slot_where_the_tail_is_too_short() {
+    init_test_free_pool(4);
+    insert_page(decompressed(), key(0), BUFFER_SIZE - 7, 0x11); // leave a 7-byte tail
+    let mut bytes_left = Vec::new();
+
+    let built = decompressed().insert(key(1000), |fill| {
+        bytes_left.push(fill.count_bytes_left_in_slot());
+        fill.get_unsplit_bytes(100).as_mut_slice().fill(0x22);
+        bytes_left.push(fill.count_bytes_left_in_slot());
+        Ok::<_, Infallible>(DecompressedPageMeta::new(header(0x22), counter()))
+    });
+
+    let built = built.unwrap();
+    assert_eq!(bytes_left, [7, BUFFER_SIZE - 100]);
+    assert_eq!(built.data.len(), 1, "one slab, in the next slot");
+    assert!(all_bytes_are(&built, 0x22));
+}
+
+#[test]
 fn a_hit_is_ring_backed_and_copy_free() {
     init_test_free_pool(2);
     let built = insert_page(decompressed(), key(0), 8, 0);
@@ -505,6 +524,23 @@ fn a_disabled_cache_builds_into_working_memory_and_never_hits() {
 
     assert!(all_bytes_are(&built, 7));
     assert!(cache.get(&key(0)).is_none());
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn a_disabled_cache_hands_out_unsplit_bytes_of_working_memory() {
+    init_test_free_pool(2);
+    let cache: Cache<DecompressedPage> = Cache::with_enabled(CacheId::new(0), 128, false);
+    let mut bytes_left = None;
+
+    let built = cache.insert(key(0), |fill| {
+        bytes_left = Some(fill.count_bytes_left_in_slot());
+        fill.get_unsplit_bytes(8).as_mut_slice().fill(7);
+        Ok::<_, Infallible>(DecompressedPageMeta::new(header(7), counter()))
+    });
+
+    assert_eq!(bytes_left, Some(0));
+    assert!(all_bytes_are(&built.unwrap(), 7));
     assert!(cache.is_empty());
 }
 
