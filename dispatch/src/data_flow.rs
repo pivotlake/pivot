@@ -1168,9 +1168,7 @@ mod tests {
         );
         let mut requester = IORequester::default();
         requester.force_read_ahead_budget(crate::io::ReadMedium::Network, 30);
-        while requester.has_reads_left_this_turn() {
-            requester.count_read_this_turn();
-        }
+        while requester.try_count_read_this_turn() {}
 
         flow.saturate_available_io(&RefCell::new(requester));
 

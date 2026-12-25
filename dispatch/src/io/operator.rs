@@ -370,17 +370,12 @@ impl<'a> OperatorIO<'a> {
         self.requester.borrow().has_read_ahead_room(medium)
     }
 
-    /// Whether this worker's turn has a read left to ask for, whatever room
-    /// its read-ahead budgets have. For a read whose bytes an earlier charge
-    /// already counts.
-    pub fn has_reads_left_this_turn(&self) -> bool {
-        self.requester.borrow().has_reads_left_this_turn()
-    }
-
     /// Count one more read against the reads this worker's turn may ask
-    /// for. For a read whose bytes an earlier charge already counts.
-    pub fn count_read_this_turn(&self) {
-        self.requester.borrow().count_read_this_turn();
+    /// for, whatever room its read-ahead budgets have. `false`, with nothing
+    /// counted, when the turn has no read left. For a read whose bytes an
+    /// earlier charge already counts.
+    pub fn try_count_read_this_turn(&self) -> bool {
+        self.requester.borrow().try_count_read_this_turn()
     }
 
     /// Write `data` to a local file or remote object. Returns the id the

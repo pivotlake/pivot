@@ -358,7 +358,8 @@ impl<R> RowGroupFetcher<R> {
 
     /// Ask for the objects of deleted positions that wait for a turn with a
     /// read left, as many as this turn has reads left for, each counting
-    /// one. No room is asked of the read-ahead budget: their file's charge
+    /// one. An object with no bytes is kept without a read and counts none.
+    /// No room is asked of the read-ahead budget: their file's charge
     /// already counts their bytes, and is given back only once the
     /// positions of every one of them are gathered.
     fn read_waiting_positions_objects(
@@ -366,13 +367,13 @@ impl<R> RowGroupFetcher<R> {
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         let mut status = WorkStatus::Pending;
-        while io.has_reads_left_this_turn()
-            && let Some((object, gathered)) = self.positions_objects_to_read.pop_front()
-        {
-            // An object with no bytes is kept without a read.
-            if object.get_file_and_range().1.len > 0 {
-                io.count_read_this_turn();
+        while let Some((object, _)) = self.positions_objects_to_read.front() {
+            let needs_read = object.get_file_and_range().1.len > 0;
+            if needs_read && !io.try_count_read_this_turn() {
+                break;
             }
+            let waiting = self.positions_objects_to_read.pop_front();
+            let (object, gathered) = waiting.expect("the object at the front was just seen");
             self.read_positions_object(object, gathered, io)?;
             status = WorkStatus::Ran;
         }

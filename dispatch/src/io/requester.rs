@@ -1045,13 +1045,19 @@ impl IORequester {
 
     /// Whether this turn has a read left to ask for, whatever room the
     /// read-ahead budgets have.
-    pub fn has_reads_left_this_turn(&self) -> bool {
+    fn has_reads_left_this_turn(&self) -> bool {
         IO_READS_THIS_TURN.get() < MAX_IO_READS_PER_TURN
     }
 
-    /// Count one more read against the reads this turn may ask for.
-    pub fn count_read_this_turn(&self) {
+    /// Count one more read against the reads this turn may ask for, whatever
+    /// room the read-ahead budgets have. `false`, with nothing counted, when
+    /// the turn has no read left.
+    pub fn try_count_read_this_turn(&self) -> bool {
+        if !self.has_reads_left_this_turn() {
+            return false;
+        }
         IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
+        true
     }
 
     /// Count `bytes` against this worker's read-ahead budget for `medium`
@@ -1062,7 +1068,7 @@ impl IORequester {
         medium: crate::io::ReadMedium,
         bytes: usize,
     ) -> crate::io::ReadAheadCharge {
-        self.count_read_this_turn();
+        IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
         self.read_ahead_budget(medium).charge(bytes)
     }
 
