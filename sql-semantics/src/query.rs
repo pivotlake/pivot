@@ -60,4 +60,15 @@ pub open spec fn rows_of_workers<B: Batch>(sent: Seq<Seq<B>>) -> Rows
     }
 }
 
+/// Whether the client gets the rows of `output`, in this order. Only the batches of one
+/// worker stay in the order in which they were sent, so that worker has to send all rows.
+pub open spec fn arrive_in_order<B: Batch>(sent: Seq<Seq<B>>, output: Seq<Row>) -> bool {
+    exists|worker: int|
+        0 <= worker < sent.len() && output == all_rows(#[trigger] sent[worker]) && forall|
+            other: int,
+        |
+            0 <= other < sent.len() && other != worker ==> all_rows(#[trigger] sent[other]).len()
+                == 0
+}
+
 } // verus!

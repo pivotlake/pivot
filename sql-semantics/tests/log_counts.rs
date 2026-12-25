@@ -3,40 +3,11 @@
 mod common;
 mod planning;
 
-use arrow_array::{ArrayRef, RecordBatch, StringViewArray, TimestampMicrosecondArray};
-use common::sort_rows;
+use arrow_array::RecordBatch;
+use common::{create_log_rows, sort_rows};
 use planning::run_both_ways;
 use sql_semantics::examples::log_counts::answer_plan::PROVED_PLAN;
 use sql_semantics::proved_plan::Error;
-use std::sync::Arc;
-
-/// Log rows with one second between each. Every eleventh has no service, and every
-/// thirteenth no time.
-fn create_log_rows(row_count: usize) -> RecordBatch {
-    let rows = 0..row_count as i64;
-    let times = rows
-        .clone()
-        .map(|row| (row % 13 != 0).then_some(row * 1_000_000));
-    let services = rows.clone().map(|row| {
-        (row % 11 != 0).then(|| match row % 4 {
-            0 => format!("instance {}", row % 5_000),
-            other => format!("service {other}"),
-        })
-    });
-    let messages = rows.map(|row| format!("message {row}"));
-    RecordBatch::try_from_iter([
-        (
-            "message",
-            Arc::new(StringViewArray::from_iter_values(messages)) as ArrayRef,
-        ),
-        ("service", Arc::new(StringViewArray::from_iter(services))),
-        (
-            "time",
-            Arc::new(TimestampMicrosecondArray::from_iter(times)),
-        ),
-    ])
-    .unwrap()
-}
 
 fn count_by_service(start: &str, end: &str) -> String {
     format!(

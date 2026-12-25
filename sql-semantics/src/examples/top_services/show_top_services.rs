@@ -1,0 +1,291 @@
+//! The operator that adds up the counts of all workers and returns the first services.
+
+use super::super::log_counts::count_services::{CountTable, PartialCounts, ServiceCount, as_slice};
+#[cfg(verus_only)]
+use super::super::log_counts::count_services::{
+    are_counts_of, by_service, count_star, counts_are_the_aggregate, row_of_count, rows_counted,
+    text_value,
+};
+use super::sort_counts::sort_positions;
+#[cfg(verus_only)]
+use super::sort_counts::{largest_count_first, positions_between, sorted_counts_give_sorted_rows};
+#[cfg(verus_only)]
+use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
+use crate::batch::{Batch, NewColumn};
+#[cfg(verus_only)]
+use crate::batch::{ColumnValue, value_or_null};
+#[cfg(verus_only)]
+use crate::group_bags::no_rows_have_no_groups;
+#[cfg(verus_only)]
+use crate::operator::{Answers, aggregate, limit, sort, take_rows};
+#[cfg(verus_only)]
+use crate::row_bags::{rows_of_items, values_of_the_same_items};
+use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken, create_error};
+#[cfg(verus_only)]
+use crate::step::{
+    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+};
+use crate::value::Rows;
+#[cfg(verus_only)]
+use crate::value::{Row, Value};
+#[cfg(verus_only)]
+use vstd::multiset::Multiset;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// `LIMIT row_count OFFSET skipped`
+#[derive(Clone, Copy)]
+pub struct Page {
+    pub row_count: u64,
+    pub skipped: u64,
+}
+
+/// The services on the page, for the log rows `rows`.
+pub open spec fn top_services(rows: Rows, page: Page) -> Answers {
+    limit(
+        sort(aggregate(rows, by_service(), count_star()), largest_count_first()),
+        Value::Integer(page.row_count as int),
+        Value::Integer(page.skipped as int),
+    )
+}
+
+/// Returns the services on the page, for all rows that were counted.
+pub ghost struct ShowsTopServices {
+    pub page: Page,
+}
+
+impl<B: Batch> StepDefinition<PartialCounts, B> for ShowsTopServices {
+    /// All counts have to be for the first worker.
+    open spec fn accepts(&self, earlier: Seq<PartialCounts>, item: PartialCounts) -> bool {
+        item.is_right(1)
+    }
+
+    open spec fn allows(
+        &self,
+        history: Seq<Taken<PartialCounts, B>>,
+        is_finished: bool,
+    ) -> bool {
+        is_finished ==> top_services(
+            rows_of_items(items_taken(history), rows_counted()),
+            self.page,
+        )(all_rows(items_sent(history)))
+    }
+}
+
+pub struct ShowTopServices<B: Batch> {
+    page: Page,
+    /// `None` until the first counts, and after the answer was sent.
+    table: Option<CountTable>,
+    is_sent: bool,
+    history: Ghost<Seq<Taken<PartialCounts, B>>>,
+}
+
+impl<B: Batch> ShowTopServices<B> {
+    pub fn create(page: Page) -> (step: Self)
+        ensures
+            step.invariant(),
+            step.definition() == (ShowsTopServices { page }),
+            step.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+    {
+        ShowTopServices { page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
+    }
+}
+
+pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
+    ensures
+        top_services(Multiset::empty(), page)(all_rows(Seq::<B>::empty())),
+{
+    let nothing = Seq::<Row>::empty();
+    no_rows_have_no_groups::<B>(by_service(), count_star());
+    assert(all_rows(Seq::<B>::empty()) =~= nothing);
+    let sorted = sort(
+        aggregate(Multiset::empty(), by_service(), count_star()),
+        largest_count_first(),
+    );
+    assert(sorted(nothing));
+    assert(nothing =~= take_rows(nothing, page.row_count as int, page.skipped as int));
+}
+
+/// Creates a batch with the counts on the page.
+fn create_answer<B: Batch>(counts: Vec<ServiceCount>, page: Page, rows: Ghost<Rows>) -> (answer:
+    Result<B, StepError>)
+    requires
+        are_counts_of(counts@, rows@),
+    ensures
+        answer matches Ok(answer) ==> top_services(rows@, page)(answer.rows()),
+{
+    let positions = sort_positions(&counts, 0, counts.len());
+    let ghost all = positions@.map_values(|position: usize| row_of_count()(counts[position as int]));
+    proof {
+        vstd::seq_lib::to_multiset_len(positions@);
+        vstd::seq_lib::to_multiset_len(positions_between(0, counts.len() as int));
+        let value_of = |position: usize| row_of_count()(counts[position as int]);
+        let in_order = positions_between(0, counts.len() as int);
+        values_of_the_same_items(positions@, in_order, value_of);
+        assert(in_order.map_values(value_of) =~= counts@.map_values(row_of_count()));
+        counts_are_the_aggregate(counts@, rows@);
+        sorted_counts_give_sorted_rows(counts@, positions@);
+        assert(sort(aggregate(rows@, by_service(), count_star()), largest_count_first())(all));
+    }
+    let from = if page.skipped <= positions.len() as u64 {
+        page.skipped as usize
+    } else {
+        positions.len()
+    };
+    let shown = if page.row_count <= (positions.len() - from) as u64 {
+        page.row_count as usize
+    } else {
+        positions.len() - from
+    };
+    if shown > u32::MAX as usize {
+        return Err(create_error("more services than a batch has rows"));
+    }
+    let mut services: Vec<Option<&[u8]>> = Vec::with_capacity(shown);
+    let mut numbers: Vec<Option<i64>> = Vec::with_capacity(shown);
+    for i in 0..shown
+        invariant
+            from + shown <= positions.len(),
+            forall|j: int| 0 <= j < positions.len() ==> #[trigger] positions[j] < counts.len(),
+            services.len() == i,
+            numbers.len() == i,
+            forall|j: int|
+                0 <= j < i ==> value_or_null(#[trigger] services[j]) == text_value(
+                    counts[positions[from + j] as int].service,
+                ),
+            forall|j: int|
+                0 <= j < i ==> #[trigger] numbers[j] == Some(
+                    counts[positions[from + j] as int].count,
+                ),
+    {
+        let count = &counts[positions[from + i]];
+        services.push(as_slice(&count.service));
+        numbers.push(Some(count.count));
+    }
+    let columns = vec![NewColumn::create(services)?, NewColumn::create(numbers)?];
+    let ghost created = columns@;
+    let answer = B::create(columns);
+    proof {
+        let page_rows = take_rows(all, page.row_count as int, page.skipped as int);
+        assert forall|i: int| 0 <= i < shown implies #[trigger] answer.rows()[i] == page_rows[i] by {
+            assert(answer.rows()[i] =~= seq![created[0].values()[i], created[1].values()[i]]);
+            assert(page_rows[i] == all[from + i]);
+        }
+        assert(answer.rows() =~= page_rows);
+    }
+    Ok(answer)
+}
+
+impl<B: Batch> Step<PartialCounts, B, ShowsTopServices> for ShowTopServices<B> {
+    closed spec fn definition(&self) -> ShowsTopServices {
+        ShowsTopServices { page: self.page }
+    }
+
+    closed spec fn invariant(&self) -> bool {
+        match self.table {
+            Some(table) => {
+                &&& self.history@.len() > 0
+                &&& !self.is_sent
+                &&& table.is_right()
+                &&& table.rows() == rows_of_items(items_taken(self.history@), rows_counted())
+                &&& items_sent(self.history@) == Seq::<B>::empty()
+            },
+            None => {
+                &&& self.is_sent == (self.history@.len() > 0)
+                &&& self.is_sent ==> StepDefinition::<PartialCounts, B>::allows(
+                    &self.definition(),
+                    self.history@,
+                    true,
+                )
+            },
+        }
+    }
+
+    closed spec fn history(&self) -> Seq<Taken<PartialCounts, B>> {
+        self.history@
+    }
+
+    closed spec fn is_ready(&self) -> bool {
+        !self.is_sent
+    }
+
+    proof fn sends_what_is_defined(&self) {
+        if self.history@.len() == 0 {
+            assert(items_sent(self.history@) =~= Seq::empty());
+            assert(items_taken(self.history@) =~= Seq::empty());
+            no_rows_have_no_top_services::<B>(self.page);
+        }
+    }
+
+    fn ready_for_more_work(&mut self) -> bool {
+        !self.is_sent
+    }
+
+    fn consume<S: Sender<B>>(
+        &mut self,
+        partial: PartialCounts,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
+        let ghost before = *self;
+        let ghost taken = items_taken(before.history@);
+        proof {
+            taking_in_goes_on(before.history@, partial);
+            assert(taken.push(partial).drop_last() =~= taken);
+            if self.history@.len() == 0 {
+                assert(taken =~= Seq::empty());
+                assert(items_sent(self.history@) =~= Seq::empty());
+            }
+        }
+        let mut table = match self.table.take() {
+            Some(table) => table,
+            None => CountTable::create(),
+        };
+        assert(table.rows() =~= rows_of_items(taken, rows_counted()));
+        table.add_all(&partial)?;
+        assert(table.rows() == rows_of_items(taken.push(partial), rows_counted()));
+        self.table = Some(table);
+        self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
+        assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
+        Ok(())
+    }
+
+    fn run<S: Sender<B>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+        }
+        Ok(false)
+    }
+
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+        let ghost before = *self;
+        let ghost sent_before = sender.sent();
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+            self.sends_what_is_defined();
+        }
+        let Some(table) = self.table.take() else {
+            return Ok(true);
+        };
+        let ghost rows = table.rows();
+        let answer = create_answer::<B>(table.into_counts(), self.page, Ghost(rows))?;
+        sender.send(answer)?;
+        self.is_sent = true;
+        self.history = Ghost(continue_history(before.history@, seq![answer]));
+        proof {
+            assert(sent_between(sent_before, sender.sent()) =~= seq![answer]);
+            sending_goes_on(before.history@, seq![answer]);
+            assert(Seq::<B>::empty() + seq![answer] =~= seq![answer]);
+            rows_of_one(answer);
+        }
+        Ok(true)
+    }
+}
+
+} // verus!

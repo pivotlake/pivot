@@ -617,4 +617,40 @@ pub proof fn rows_of_one_item<T, V>(item: T, rows_of: spec_fn(T) -> Multiset<V>)
     assert(rows_of_items(seq![item], rows_of) =~= rows_of(item));
 }
 
+/// The same items in another order give the same values in another order.
+pub proof fn values_of_the_same_items<T, V>(first: Seq<T>, second: Seq<T>, value_of: spec_fn(T) -> V)
+    requires
+        first.to_multiset() == second.to_multiset(),
+    ensures
+        first.map_values(value_of).to_multiset() == second.map_values(value_of).to_multiset(),
+{
+    let single = |item: T| Multiset::singleton(value_of(item));
+    values_are_rows_of_items(first, value_of);
+    values_are_rows_of_items(second, value_of);
+    fewer_items_have_fewer_rows(first, second, single);
+    fewer_items_have_fewer_rows(second, first, single);
+    assert(rows_of_items(first, single) =~= rows_of_items(second, single));
+}
+
+proof fn values_are_rows_of_items<T, V>(items: Seq<T>, value_of: spec_fn(T) -> V)
+    ensures
+        items.map_values(value_of).to_multiset() == rows_of_items(
+            items,
+            |item: T| Multiset::singleton(value_of(item)),
+        ),
+    decreases items.len(),
+{
+    let single = |item: T| Multiset::singleton(value_of(item));
+    if items.len() == 0 {
+        assert(items.map_values(value_of).to_multiset() =~= rows_of_items(items, single));
+    } else {
+        let earlier = items.drop_last();
+        values_are_rows_of_items(earlier, value_of);
+        assert(items.map_values(value_of) =~= earlier.map_values(value_of).push(
+            value_of(items.last()),
+        ));
+        assert(items.map_values(value_of).to_multiset() =~= rows_of_items(items, single));
+    }
+}
+
 } // verus!

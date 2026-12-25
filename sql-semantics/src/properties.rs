@@ -6,8 +6,9 @@ use crate::expression::{
     not, or,
 };
 use crate::operator::{
-    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_each,
-    evaluate_group_key, filter, passes_all, project, select_group,
+    AggregateFunction, SortKey, aggregate, comes_before, evaluate_aggregate, evaluate_aggregates,
+    evaluate_each, evaluate_group_key, filter, limit, passes_all, project, select_group,
+    smaller_of, sort, take_rows,
 };
 use crate::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
@@ -293,6 +294,72 @@ proof fn sum_takes_every_row(one: Row, two: Row, null: Row)
     sum_adds_a_row(column, nothing.insert(one).insert(two).insert(two), null);
     assert(group.count(two) > 0);
     extreme_is_found(2, column, CompareType::GreaterEqual, group);
+}
+
+/// Sorting one column: of two rows in the wrong order, only the other order is right. NULL
+/// stays at the end in both directions.
+proof fn sort_puts_the_smaller_value_first(smaller: Row, larger: Row, null: Row)
+    requires
+        smaller == seq![Value::Integer(1)],
+        larger == seq![Value::Integer(2)],
+        null == seq![Value::Null],
+    ensures
+        ({
+            let ascending = seq![
+                SortKey {
+                    expression: Expression::Column(0),
+                    is_descending: false,
+                    has_nulls_first: false,
+                },
+            ];
+            let descending = seq![SortKey { is_descending: true, ..ascending[0] }];
+            let input = Multiset::empty().insert(smaller).insert(larger).insert(null);
+            &&& sort(input, ascending)(seq![smaller, larger, null])
+            &&& !sort(input, ascending)(seq![larger, smaller, null])
+            &&& sort(input, descending)(seq![larger, smaller, null])
+            &&& !sort(input, descending)(seq![null, larger, smaller])
+        }),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    reveal_with_fuel(comes_before, 2);
+    let input = Multiset::empty().insert(smaller).insert(larger).insert(null);
+    let nothing = Seq::<Row>::empty();
+    let ascending = seq![smaller, larger, null];
+    let descending = seq![larger, smaller, null];
+    assert(ascending =~= nothing.push(smaller).push(larger).push(null));
+    assert(descending =~= nothing.push(larger).push(smaller).push(null));
+    assert(ascending.to_multiset() =~= input);
+    assert(descending.to_multiset() =~= input);
+    assert(descending[0] == larger && descending[1] == smaller);
+    let nulls_first = seq![null, larger, smaller];
+    assert(nulls_first[0] == null && nulls_first[1] == larger);
+}
+
+/// Without `ORDER BY`, a `LIMIT` can return any of the rows, but not another one.
+proof fn limit_returns_rows_of_the_input(
+    input: Rows,
+    row_count: int,
+    skipped: int,
+    output: Seq<Row>,
+    row: Row,
+)
+    requires
+        0 <= row_count,
+        0 <= skipped,
+        limit(sort(input, seq![]), Value::Integer(row_count), Value::Integer(skipped))(output),
+        output.contains(row),
+    ensures
+        input.count(row) > 0,
+        output.len() <= row_count,
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let rows = choose|rows: Seq<Row>| #[trigger]
+        sort(input, seq![])(rows) && output == take_rows(rows, row_count, skipped);
+    let i = output.index_of(row);
+    assert(rows[smaller_of(skipped, rows.len() as int) + i] == row);
+    assert(rows.contains(row));
 }
 
 /// Projecting one more row adds the values on that row, whichever row the definition of

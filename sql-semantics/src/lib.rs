@@ -32,8 +32,8 @@
 //! definitions are right. `row_bags`, `group_bags`, `aggregated_values`, `projected_rows`
 //! and `arrivals` have facts that other proofs share. `examples` has whole queries written
 //! against the interfaces: `answer_plan` returns the rows that pass some conditions,
-//! `log_counts` counts rows in groups, and `latency_over_time` sums up a column for each
-//! bucket of time. An `answer_plan` builds the chain for a query, and ensures that the chain
+//! `log_counts` counts rows in groups, `latency_over_time` sums up a column for each bucket
+//! of time, and `top_services` returns the largest groups in order. An `answer_plan` builds the chain for a query, and ensures that the chain
 //! returns the rows of the plan.
 //!
 //! Check everything with:

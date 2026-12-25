@@ -1,6 +1,6 @@
 //! A table that the tests write to a Parquet file.
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray};
 use arrow_ord::sort::sort_to_indices;
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
@@ -35,10 +35,7 @@ pub fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<Pa
 
 /// Rows that count up in the first column. The second holds NULL, or the hundreds of the
 /// row, so that no row group but the first has a value below 2000.
-#[allow(
-    dead_code,
-    reason = "each test file is compiled on its own, and not all use it"
-)]
+#[allow(dead_code, reason = "not every test file uses it")]
 pub fn create_rows(row_count: usize) -> RecordBatch {
     let rows = 0..row_count as i64;
     let hundreds = rows.clone().map(|row| (row % 3 != 0).then_some(row / 100));
@@ -54,9 +51,43 @@ pub fn create_rows(row_count: usize) -> RecordBatch {
     .unwrap()
 }
 
+pub fn join_batches(batches: &[RecordBatch]) -> RecordBatch {
+    concat_batches(&batches[0].schema(), batches).unwrap()
+}
+
 /// The rows of all `batches`, in the order of their first column.
+#[allow(dead_code, reason = "not every test file uses it")]
 pub fn sort_rows(batches: &[RecordBatch]) -> RecordBatch {
-    let rows = concat_batches(&batches[0].schema(), batches).unwrap();
+    let rows = join_batches(batches);
     let order = sort_to_indices(rows.column(0), None, None).unwrap();
     take_record_batch(&rows, &order).unwrap()
+}
+
+/// Log rows with one second between each. Every eleventh has no service, and every
+/// thirteenth no time.
+#[allow(dead_code, reason = "not every test file uses it")]
+pub fn create_log_rows(row_count: usize) -> RecordBatch {
+    let rows = 0..row_count as i64;
+    let times = rows
+        .clone()
+        .map(|row| (row % 13 != 0).then_some(row * 1_000_000));
+    let services = rows.clone().map(|row| {
+        (row % 11 != 0).then(|| match row % 4 {
+            0 => format!("instance {}", row % 5_000),
+            other => format!("service {other}"),
+        })
+    });
+    let messages = rows.map(|row| format!("message {row}"));
+    RecordBatch::try_from_iter([
+        (
+            "message",
+            Arc::new(StringViewArray::from_iter_values(messages)) as ArrayRef,
+        ),
+        ("service", Arc::new(StringViewArray::from_iter(services))),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from_iter(times)),
+        ),
+    ])
+    .unwrap()
 }
