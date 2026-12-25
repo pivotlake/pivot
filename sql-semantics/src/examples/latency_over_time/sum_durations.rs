@@ -1,0 +1,1110 @@
+//! The two operators that sum up durations: every worker has a summary for each bucket and
+//! adds the rows it gets, and then one worker merges the summaries of all workers.
+
+use super::super::locate_rows::LocatedBatch;
+#[cfg(verus_only)]
+use super::super::partial_results::passing_rows_in;
+use super::buckets::{Buckets, Panel};
+#[cfg(verus_only)]
+use crate::aggregated_values::{
+    extreme_is_found, extreme_of_both, extreme_without_values, has_only_integers, sum_adds_a_row,
+    sums_add_up,
+};
+#[cfg(verus_only)]
+use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
+use crate::batch::{Batch, Microseconds, NewColumn};
+#[cfg(verus_only)]
+use crate::batch::{ColumnValue, is_null_or};
+use crate::chain::ReturnsToWorker;
+#[cfg(verus_only)]
+use crate::expression::{CompareType, Expression, evaluate};
+#[cfg(verus_only)]
+use crate::group_bags::{
+    a_row_for_each_key_is_the_aggregate, aggregate_each, are_group_keys, no_rows_have_no_groups,
+};
+#[cfg(verus_only)]
+use crate::operator::{
+    AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_group_key,
+    has_values, is_extreme, select_group, sum,
+};
+#[cfg(verus_only)]
+use crate::row_bags::{rows_of_items, rows_of_one_item};
+use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken, create_error};
+#[cfg(verus_only)]
+use crate::step::{
+    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+};
+#[cfg(verus_only)]
+use crate::value::Value;
+use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use vstd::multiset::Multiset;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// Whether the row has a time and a duration, either of which can be NULL.
+pub open spec fn is_request_row(row: Row) -> bool {
+    &&& row.len() == 2
+    &&& is_null_or::<Microseconds>(row, 0)
+    &&& is_null_or::<i64>(row, 1)
+}
+
+pub open spec fn are_request_rows(rows: Rows) -> bool {
+    forall|row: Row| #[trigger] rows.count(row) > 0 ==> is_request_row(row)
+}
+
+pub open spec fn duration() -> Expression {
+    Expression::Column(1)
+}
+
+pub open spec fn summary_functions() -> Seq<AggregateFunction> {
+    seq![
+        AggregateFunction::Sum(duration()),
+        AggregateFunction::Min(duration()),
+        AggregateFunction::Max(duration()),
+    ]
+}
+
+#[derive(Clone, Copy)]
+pub struct Durations {
+    pub sum: i128,
+    pub min: i64,
+    pub max: i64,
+}
+
+/// What is known about the rows of one bucket.
+#[derive(Clone, Copy)]
+pub struct Summary {
+    pub has_rows: bool,
+    /// `None` if no row has a duration.
+    pub durations: Option<Durations>,
+}
+
+impl Summary {
+    pub open spec fn is_right(&self, rows: Rows) -> bool {
+        &&& self.has_rows == (rows.len() > 0)
+        &&& match self.durations {
+            Some(durations) => {
+                &&& has_values(duration(), rows)
+                &&& durations.sum == sum(duration(), rows)
+                &&& is_extreme(
+                    Value::Integer(durations.min as int),
+                    duration(),
+                    CompareType::LessEqual,
+                    rows,
+                )
+                &&& is_extreme(
+                    Value::Integer(durations.max as int),
+                    duration(),
+                    CompareType::GreaterEqual,
+                    rows,
+                )
+            },
+            None => !has_values(duration(), rows) && sum(duration(), rows) == 0,
+        }
+    }
+
+    fn create_for_none() -> (summary: Self)
+        ensures
+            summary.is_right(Multiset::empty()),
+    {
+        Summary { has_rows: false, durations: None }
+    }
+
+    fn create_for_row(duration: Option<i64>, row: Ghost<Row>) -> (summary: Self)
+        requires
+            is_request_row(row@),
+            row@[1] == match duration {
+                Some(duration) => duration.sql_value(),
+                None => Value::Null,
+            },
+        ensures
+            summary.is_right(Multiset::singleton(row@)),
+    {
+        proof {
+            let rows = Multiset::singleton(row@);
+            sum_adds_a_row(Expression::Column(1), Multiset::empty(), row@);
+            assert(Multiset::empty().insert(row@) =~= rows);
+            assert(rows.count(row@) > 0);
+            assert(rows.len() == 1);
+        }
+        match duration {
+            Some(duration) => {
+                let durations = Durations { sum: duration as i128, min: duration, max: duration };
+                Summary { has_rows: true, durations: Some(durations) }
+            },
+            None => Summary { has_rows: true, durations: None },
+        }
+    }
+
+    /// The summary of the rows of both.
+    fn merge(self, other: Self, rows: Ghost<Rows>, other_rows: Ghost<Rows>) -> (merged: Result<
+        Self,
+        StepError,
+    >)
+        requires
+            self.is_right(rows@),
+            other.is_right(other_rows@),
+            are_request_rows(rows@),
+            are_request_rows(other_rows@),
+        ensures
+            merged matches Ok(merged) ==> merged.is_right(rows@.add(other_rows@)),
+    {
+        let ghost both = rows@.add(other_rows@);
+        proof {
+            sums_add_up(duration(), rows@, other_rows@);
+            assert(rows@.add(other_rows@) =~= other_rows@.add(rows@));
+            assert(has_values(duration(), both) == (has_values(duration(), rows@) || has_values(
+                duration(),
+                other_rows@,
+            ))) by {
+                if has_values(duration(), rows@) {
+                    let row = choose|row: Row| #[trigger]
+                        rows@.count(row) > 0 && evaluate(duration(), row) != Value::Null;
+                    assert(both.count(row) > 0);
+                }
+                if has_values(duration(), other_rows@) {
+                    let row = choose|row: Row| #[trigger]
+                        other_rows@.count(row) > 0 && evaluate(duration(), row) != Value::Null;
+                    assert(both.count(row) > 0);
+                }
+            }
+        }
+        let durations = match (self.durations, other.durations) {
+            (Some(one), Some(two)) => {
+                let Some(sum) = one.sum.checked_add(two.sum) else {
+                    return Err(create_error("a sum does not fit into 128 bits"));
+                };
+                proof {
+                    let groups = (rows@, other_rows@);
+                    let (mins, maxs) = (
+                        (one.min as int, two.min as int),
+                        (one.max as int, two.max as int),
+                    );
+                    extreme_of_both(mins, duration(), CompareType::LessEqual, groups);
+                    extreme_of_both(maxs, duration(), CompareType::GreaterEqual, groups);
+                }
+                let min = if one.min <= two.min {
+                    one.min
+                } else {
+                    two.min
+                };
+                let max = if one.max >= two.max {
+                    one.max
+                } else {
+                    two.max
+                };
+                Some(Durations { sum, min, max })
+            },
+            (Some(one), None) => {
+                proof {
+                    one.stay_right(rows@, other_rows@);
+                }
+                Some(one)
+            },
+            (None, Some(two)) => {
+                proof {
+                    two.stay_right(other_rows@, rows@);
+                }
+                Some(two)
+            },
+            (None, None) => None,
+        };
+        Ok(Summary { has_rows: self.has_rows || other.has_rows, durations })
+    }
+}
+
+impl Durations {
+    proof fn stay_right(self, rows: Rows, others: Rows)
+        requires
+            (Summary { has_rows: rows.len() > 0, durations: Some(self) }).is_right(rows),
+            !has_values(duration(), others),
+        ensures
+            is_extreme(
+                Value::Integer(self.min as int),
+                duration(),
+                CompareType::LessEqual,
+                rows.add(others),
+            ),
+            is_extreme(
+                Value::Integer(self.max as int),
+                duration(),
+                CompareType::GreaterEqual,
+                rows.add(others),
+            ),
+    {
+        extreme_without_values(
+            Value::Integer(self.min as int),
+            duration(),
+            CompareType::LessEqual,
+            rows,
+            others,
+        );
+        extreme_without_values(
+            Value::Integer(self.max as int),
+            duration(),
+            CompareType::GreaterEqual,
+            rows,
+            others,
+        );
+    }
+}
+
+impl Panel {
+    /// The rows of bucket `i`.
+    pub open spec fn rows_of(&self, rows: Rows, i: int) -> Rows {
+        select_group(rows, self.by_bucket(), self.key_of(i))
+    }
+
+    pub open spec fn is_in_a_bucket(&self, row: Row) -> bool {
+        exists|i: int|
+            0 <= i < self.bucket_count() && evaluate_group_key(self.by_bucket(), row)
+                == #[trigger] self.key_of(i)
+    }
+
+    /// Whether there is a summary for every bucket, and they are of `rows`.
+    pub open spec fn are_summaries_of(&self, summaries: Seq<Summary>, rows: Rows) -> bool {
+        &&& summaries.len() == self.bucket_count()
+        &&& forall|i: int|
+            0 <= i < summaries.len() ==> (#[trigger] summaries[i]).is_right(self.rows_of(rows, i))
+        &&& forall|row: Row| #[trigger]
+            rows.count(row) > 0 ==> is_request_row(row) && self.is_in_a_bucket(row)
+    }
+
+    proof fn rows_of_both(&self, first: Rows, second: Rows, i: int)
+        ensures
+            self.rows_of(first.add(second), i) == self.rows_of(first, i).add(
+                self.rows_of(second, i),
+            ),
+    {
+        assert(self.rows_of(first.add(second), i) =~= self.rows_of(first, i).add(
+            self.rows_of(second, i),
+        ));
+    }
+}
+
+/// The summaries of the rows that one worker took in. The first worker merges them.
+pub struct PartialSummaries {
+    /// By bucket.
+    pub summaries: Vec<Summary>,
+    pub rows: Ghost<Rows>,
+}
+
+impl PartialSummaries {
+    pub open spec fn is_right(&self, panel: Panel) -> bool {
+        panel.are_summaries_of(self.summaries@, self.rows@)
+    }
+
+    fn create(buckets: &Buckets) -> (created: Self)
+        requires
+            buckets.is_right(),
+        ensures
+            created.is_right(buckets.panel()),
+            created.rows@ == Multiset::<Row>::empty(),
+    {
+        let ghost panel = buckets.panel();
+        let ghost none = Multiset::<Row>::empty();
+        let count = buckets.count();
+        let mut summaries: Vec<Summary> = Vec::with_capacity(count);
+        for i in 0..count
+            invariant
+                summaries.len() == i,
+                none == Multiset::<Row>::empty(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] summaries[j]).is_right(none),
+        {
+            let ghost earlier = summaries@;
+            summaries.push(Summary::create_for_none());
+            assert forall|j: int| 0 <= j < i + 1 implies (#[trigger] summaries[j]).is_right(none) by {
+                if j < i {
+                    assert(summaries[j] == earlier[j]);
+                }
+            }
+        }
+        assert forall|i: int| 0 <= i < summaries.len() implies (#[trigger] summaries[i]).is_right(
+            panel.rows_of(none, i),
+        ) by {
+            assert(panel.rows_of(none, i) =~= none);
+        }
+        PartialSummaries { summaries, rows: Ghost(none) }
+    }
+
+    fn add_row(&mut self, buckets: &Buckets, time: Microseconds, duration: Option<i64>, row: Ghost<
+        Row,
+    >) -> (result: Result<(), StepError>)
+        requires
+            old(self).is_right(buckets.panel()),
+            buckets.is_right(),
+            is_request_row(row@),
+            buckets.panel().range.start.0 <= time.0 < buckets.panel().range.end.0,
+            row@[0] == time.sql_value(),
+            row@[1] == match duration {
+                Some(duration) => duration.sql_value(),
+                None => Value::Null,
+            },
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_right(buckets.panel())
+                &&& final(self).rows@ == old(self).rows@.insert(row@)
+            },
+    {
+        let ghost panel = buckets.panel();
+        let ghost rows = self.rows@;
+        let ghost before = self.summaries@;
+        let ghost more = Multiset::singleton(row@);
+        let bucket = buckets.find(time, row);
+        let summary = Summary::create_for_row(duration, row);
+        let ghost rows_before = panel.rows_of(rows, bucket as int);
+        self.summaries[bucket] = self.summaries[bucket].merge(
+            summary,
+            Ghost(rows_before),
+            Ghost(more),
+        )?;
+        self.rows = Ghost(rows.insert(row@));
+        proof {
+            assert(rows.insert(row@) =~= rows.add(more));
+            assert forall|i: int| 0 <= i < self.summaries.len() implies (
+            #[trigger] self.summaries[i]).is_right(panel.rows_of(self.rows@, i)) by {
+                panel.rows_of_both(rows, more, i);
+                if i == bucket {
+                    assert(panel.rows_of(more, i) =~= more);
+                } else {
+                    assert(self.summaries[i] == before[i]);
+                    if panel.key_of(i) == panel.key_of(bucket as int) {
+                        panel.buckets_have_their_own_keys(i, bucket as int);
+                    }
+                    assert(panel.rows_of(more, i) =~= Multiset::empty());
+                    assert(panel.rows_of(rows, i).add(Multiset::empty()) =~= panel.rows_of(
+                        rows,
+                        i,
+                    ));
+                }
+            }
+            assert(panel.is_in_a_bucket(row@));
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: &Self, panel: Ghost<Panel>) -> (result: Result<(), StepError>)
+        requires
+            old(self).is_right(panel@),
+            other.is_right(panel@),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_right(panel@)
+                &&& final(self).rows@ == old(self).rows@.add(other.rows@)
+            },
+    {
+        let ghost rows = self.rows@;
+        let ghost before = self.summaries@;
+        let ghost all = rows.add(other.rows@);
+        let count = self.summaries.len();
+        for i in 0..count
+            invariant
+                count == before.len(),
+                self.summaries.len() == before.len(),
+                before.len() == other.summaries.len(),
+                self.rows@ == rows,
+                all == rows.add(other.rows@),
+                other.is_right(panel@),
+                panel@.are_summaries_of(before, rows),
+                forall|j: int|
+                    0 <= j < i ==> (#[trigger] self.summaries[j]).is_right(panel@.rows_of(all, j)),
+                forall|j: int| i <= j < before.len() ==> #[trigger] self.summaries[j] == before[j],
+        {
+            assert(self.summaries[i as int] == before[i as int]);
+            self.summaries[i] = self.summaries[i].merge(
+                other.summaries[i],
+                Ghost(panel@.rows_of(rows, i as int)),
+                Ghost(panel@.rows_of(other.rows@, i as int)),
+            )?;
+            proof {
+                panel@.rows_of_both(rows, other.rows@, i as int);
+            }
+        }
+        self.rows = Ghost(all);
+        assert forall|row: Row| #[trigger] all.count(row) > 0 implies is_request_row(row)
+            && panel@.is_in_a_bucket(row) by {
+            assert(rows.count(row) > 0 || other.rows@.count(row) > 0);
+        }
+        Ok(())
+    }
+}
+
+impl ReturnsToWorker for PartialSummaries {
+    open spec fn worker(&self) -> int {
+        0
+    }
+
+    fn worker_id(&self) -> usize {
+        0
+    }
+}
+
+pub open spec fn rows_summed() -> spec_fn(PartialSummaries) -> Rows {
+    |partial: PartialSummaries| partial.rows@
+}
+
+pub open spec fn rows_to_sum<B: Batch>(panel: Panel) -> spec_fn(LocatedBatch<B>) -> Rows {
+    passing_rows_in::<B>(|row: Row| panel.range.contains_row(row))
+}
+
+/// Sends summaries of the rows it took in, with each row in one of them.
+pub ghost struct SumsDurations {
+    pub panel: Panel,
+}
+
+impl<B: Batch> StepDefinition<LocatedBatch<B>, PartialSummaries> for SumsDurations {
+    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
+        forall|i: int|
+            0 <= i < item.batch.rows().len() ==> is_request_row(#[trigger] item.batch.rows()[i])
+    }
+
+    open spec fn allows(
+        &self,
+        history: Seq<Taken<LocatedBatch<B>, PartialSummaries>>,
+        is_finished: bool,
+    ) -> bool {
+        let sent = items_sent(history);
+        &&& forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).is_right(self.panel)
+        &&& is_finished ==> rows_of_items(sent, rows_summed()) == rows_of_items(
+            items_taken(history),
+            rows_to_sum::<B>(self.panel),
+        )
+    }
+}
+
+pub struct SumDurations<B: Batch> {
+    panel: Panel,
+    /// `None` until the first batch, and after the summaries were sent.
+    summaries: Option<(Buckets, PartialSummaries)>,
+    is_sent: bool,
+    history: Ghost<Seq<Taken<LocatedBatch<B>, PartialSummaries>>>,
+}
+
+fn create_buckets(panel: Panel) -> (buckets: Result<Buckets, StepError>)
+    requires
+        panel.width > 0,
+    ensures
+        buckets matches Ok(buckets) ==> buckets.is_right() && buckets.panel() == panel,
+{
+    match Buckets::create(panel) {
+        Some(buckets) => Ok(buckets),
+        None => Err(create_error("the range has too many buckets for a panel")),
+    }
+}
+
+impl<B: Batch> SumDurations<B> {
+    pub fn create(panel: Panel) -> (step: Self)
+        requires
+            panel.width > 0,
+        ensures
+            step.invariant(),
+            step.definition() == (SumsDurations { panel }),
+            step.history() == Seq::<Taken<LocatedBatch<B>, PartialSummaries>>::empty(),
+    {
+        SumDurations { panel, summaries: None, is_sent: false, history: Ghost(Seq::empty()) }
+    }
+}
+
+/// Adds the rows of a batch that are in the range.
+fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: &B) -> (result:
+    Result<(), StepError>)
+    requires
+        old(partial).is_right(buckets.panel()),
+        buckets.is_right(),
+        forall|i: int| 0 <= i < batch.rows().len() ==> is_request_row(#[trigger] batch.rows()[i]),
+    ensures
+        result is Ok ==> {
+            &&& final(partial).is_right(buckets.panel())
+            &&& final(partial).rows@ == old(partial).rows@.add(
+                batch.rows().to_multiset().filter(
+                    |row: Row| buckets.panel().range.contains_row(row),
+                ),
+            )
+        },
+{
+    let ghost rows = batch.rows();
+    let ghost before = partial.rows@;
+    let ghost passes = |row: Row| buckets.panel().range.contains_row(row);
+    let range = buckets.get_range();
+    proof {
+        assert(rows.take(0) =~= Seq::empty());
+        assert(before.add(rows.take(0).to_multiset().filter(passes)) =~= before);
+    }
+    let row_count = batch.count_rows();
+    for i in 0..row_count
+        invariant
+            row_count == rows.len(),
+            rows == batch.rows(),
+            forall|i: int| 0 <= i < rows.len() ==> is_request_row(#[trigger] rows[i]),
+            buckets.is_right(),
+            range == buckets.panel().range,
+            passes == (|row: Row| buckets.panel().range.contains_row(row)),
+            partial.is_right(buckets.panel()),
+            partial.rows@ == before.add(rows.take(i as int).to_multiset().filter(passes)),
+    {
+        let ghost row = rows[i as int];
+        let ghost rows_before = partial.rows@;
+        assert(is_request_row(row));
+        let time = batch.read::<Microseconds>(0, i);
+        if let Some(time) = time {
+            if range.contains(Some(time)) {
+                let duration = batch.read::<i64>(1, i);
+                partial.add_row(buckets, time, duration, Ghost(row))?;
+            }
+        }
+        proof {
+            assert(rows.take(i + 1) =~= rows.take(i as int).push(row));
+            assert(partial.rows@ =~= before.add(rows.take(i + 1).to_multiset().filter(passes)));
+        }
+    }
+    assert(rows.take(rows.len() as int) =~= rows);
+    Ok(())
+}
+
+impl<B: Batch> Step<LocatedBatch<B>, PartialSummaries, SumsDurations> for SumDurations<B> {
+    closed spec fn definition(&self) -> SumsDurations {
+        SumsDurations { panel: self.panel }
+    }
+
+    closed spec fn invariant(&self) -> bool {
+        let taken = rows_of_items(items_taken(self.history@), rows_to_sum::<B>(self.panel));
+        &&& self.panel.width > 0
+        &&& match self.summaries {
+            Some((buckets, partial)) => {
+                &&& self.history@.len() > 0
+                &&& !self.is_sent
+                &&& buckets.is_right()
+                &&& buckets.panel() == self.panel
+                &&& partial.is_right(self.panel)
+                &&& partial.rows@ == taken
+                &&& items_sent(self.history@) == Seq::<PartialSummaries>::empty()
+            },
+            None => {
+                &&& self.is_sent == (self.history@.len() > 0)
+                &&& self.is_sent ==> StepDefinition::<LocatedBatch<B>, PartialSummaries>::allows(
+                    &self.definition(),
+                    self.history@,
+                    true,
+                )
+            },
+        }
+    }
+
+    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, PartialSummaries>> {
+        self.history@
+    }
+
+    closed spec fn is_ready(&self) -> bool {
+        !self.is_sent
+    }
+
+    proof fn sends_what_is_defined(&self) {
+        if self.history@.len() == 0 {
+            assert(items_sent(self.history@) =~= Seq::empty());
+            assert(items_taken(self.history@) =~= Seq::empty());
+        }
+    }
+
+    fn ready_for_more_work(&mut self) -> bool {
+        !self.is_sent
+    }
+
+    fn consume<S: Sender<PartialSummaries>>(
+        &mut self,
+        located: LocatedBatch<B>,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
+        let ghost before = *self;
+        let ghost taken = items_taken(before.history@);
+        proof {
+            taking_in_goes_on(before.history@, located);
+            assert(taken.push(located).drop_last() =~= taken);
+            if self.history@.len() == 0 {
+                assert(taken =~= Seq::empty());
+                assert(items_sent(self.history@) =~= Seq::empty());
+            }
+        }
+        let (buckets, mut partial) = match self.summaries.take() {
+            Some(summaries) => summaries,
+            None => {
+                let buckets = create_buckets(self.panel)?;
+                (buckets, PartialSummaries::create(&buckets))
+            },
+        };
+        assert(partial.rows@ == rows_of_items(taken, rows_to_sum::<B>(self.panel)));
+        add_rows(&mut partial, &buckets, &located.batch)?;
+        self.summaries = Some((buckets, partial));
+        self.history = Ghost(before.history@.push(Taken { item: located, sent: Seq::empty() }));
+        proof {
+            assert(partial.rows@ == rows_of_items(
+                taken.push(located),
+                rows_to_sum::<B>(self.panel),
+            ));
+            assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
+        }
+        Ok(())
+    }
+
+    fn run<S: Sender<PartialSummaries>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+        }
+        Ok(false)
+    }
+
+    fn finish<S: Sender<PartialSummaries>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+        let ghost before = *self;
+        let ghost sent_before = sender.sent();
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+            self.sends_what_is_defined();
+        }
+        let Some((_, partial)) = self.summaries.take() else {
+            return Ok(true);
+        };
+        sender.send(partial)?;
+        self.is_sent = true;
+        self.history = Ghost(continue_history(before.history@, seq![partial]));
+        proof {
+            assert(sent_between(sent_before, sender.sent()) =~= seq![partial]);
+            sending_goes_on(before.history@, seq![partial]);
+            assert(Seq::<PartialSummaries>::empty() + seq![partial] =~= seq![partial]);
+            rows_of_one_item(partial, rows_summed());
+        }
+        Ok(true)
+    }
+}
+
+/// Returns a row for each bucket with a row, with the summary of all its rows.
+pub ghost struct MergesSummaries {
+    pub panel: Panel,
+}
+
+impl<B: Batch> StepDefinition<PartialSummaries, B> for MergesSummaries {
+    open spec fn accepts(&self, earlier: Seq<PartialSummaries>, item: PartialSummaries) -> bool {
+        item.is_right(self.panel)
+    }
+
+    open spec fn allows(
+        &self,
+        history: Seq<Taken<PartialSummaries, B>>,
+        is_finished: bool,
+    ) -> bool {
+        is_finished ==> all_rows(items_sent(history)).to_multiset() == aggregate(
+            rows_of_items(items_taken(history), rows_summed()),
+            self.panel.by_bucket(),
+            summary_functions(),
+        )
+    }
+}
+
+pub struct MergeSummaries<B: Batch> {
+    panel: Panel,
+    /// `None` until the first summaries, and after the answer was sent.
+    merged: Option<PartialSummaries>,
+    is_sent: bool,
+    history: Ghost<Seq<Taken<PartialSummaries, B>>>,
+}
+
+impl<B: Batch> MergeSummaries<B> {
+    pub fn create(panel: Panel) -> (step: Self)
+        requires
+            panel.width > 0,
+        ensures
+            step.invariant(),
+            step.definition() == (MergesSummaries { panel }),
+            step.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
+    {
+        MergeSummaries { panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
+    }
+}
+
+/// The row that a panel shows for a bucket.
+spec fn answer_row(panel: Panel, bucket: int, summary: Summary) -> Row {
+    match summary.durations {
+        Some(durations) => seq![
+            Value::Timestamp(panel.start_of(bucket) * 1000),
+            Value::Integer(durations.sum as int),
+            Value::Integer(durations.min as int),
+            Value::Integer(durations.max as int),
+        ],
+        None => seq![
+            Value::Timestamp(panel.start_of(bucket) * 1000),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ],
+    }
+}
+
+/// The row has the values of the functions for the rows of the bucket.
+proof fn answer_row_is_right(panel: Panel, bucket: int, summary: Summary, rows: Rows)
+    requires
+        summary.is_right(panel.rows_of(rows, bucket)),
+        are_request_rows(rows),
+    ensures
+        answer_row(panel, bucket, summary) == panel.key_of(bucket) + evaluate_aggregates(
+            summary_functions(),
+            panel.rows_of(rows, bucket),
+        ),
+{
+    let group = panel.rows_of(rows, bucket);
+    let functions = summary_functions();
+    assert(has_only_integers(duration(), group)) by {
+        assert forall|row: Row| #[trigger] group.count(row) > 0 implies evaluate(duration(), row)
+            == Value::Null || evaluate(duration(), row) is Integer by {
+            assert(rows.count(row) > 0);
+            assert(is_request_row(row));
+        }
+    }
+    if let Some(durations) = summary.durations {
+        extreme_is_found(durations.min as int, duration(), CompareType::LessEqual, group);
+        extreme_is_found(durations.max as int, duration(), CompareType::GreaterEqual, group);
+    }
+    let values = evaluate_aggregates(functions, group);
+    assert(values[0] == evaluate_aggregate(functions[0], group));
+    assert(values[1] == evaluate_aggregate(functions[1], group));
+    assert(values[2] == evaluate_aggregate(functions[2], group));
+    assert(answer_row(panel, bucket, summary) =~= panel.key_of(bucket) + values);
+}
+
+/// Whether `shown` are the buckets before `end` with a row, each once.
+spec fn are_buckets_with_rows(shown: Seq<int>, summaries: Seq<Summary>, end: int) -> bool {
+    &&& forall|k: int|
+        0 <= k < shown.len() ==> 0 <= #[trigger] shown[k] < end && summaries[shown[k]].has_rows
+    &&& forall|k: int, l: int| 0 <= k < l < shown.len() ==> shown[k] < shown[l]
+    &&& forall|i: int|
+        0 <= i < end && (#[trigger] summaries[i]).has_rows ==> shown.contains(i)
+}
+
+proof fn shown_buckets_are_the_groups(
+    panel: Panel,
+    shown: Seq<int>,
+    partial: PartialSummaries,
+)
+    requires
+        panel.width > 0,
+        partial.is_right(panel),
+        are_buckets_with_rows(shown, partial.summaries@, partial.summaries.len() as int),
+    ensures
+        are_group_keys(
+            shown.map_values(|i: int| panel.key_of(i)),
+            partial.rows@,
+            panel.by_bucket(),
+        ),
+{
+    let keys = shown.map_values(|i: int| panel.key_of(i));
+    let rows = partial.rows@;
+    assert forall|k: int, l: int| 0 <= k < keys.len() && 0 <= l < keys.len() && k != l implies keys[k]
+        != keys[l] by {
+        if keys[k] == keys[l] {
+            panel.buckets_have_their_own_keys(shown[k], shown[l]);
+        }
+    }
+    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies keys.contains(
+        evaluate_group_key(panel.by_bucket(), row),
+    ) by {
+        assert(panel.is_in_a_bucket(row));
+        let i = choose|i: int|
+            0 <= i < panel.bucket_count() && evaluate_group_key(panel.by_bucket(), row)
+                == #[trigger] panel.key_of(i);
+        assert(panel.rows_of(rows, i).count(row) > 0);
+        assert(partial.summaries[i].has_rows);
+        assert(keys[shown.index_of(i)] == panel.key_of(i));
+    }
+    assert forall|k: int| 0 <= k < keys.len() implies select_group(
+        rows,
+        panel.by_bucket(),
+        #[trigger] keys[k],
+    ).len() > 0 by {
+        let i = shown[k];
+        assert(partial.summaries[i].is_right(panel.rows_of(rows, i)));
+    }
+}
+
+/// The columns of the answer, by row.
+struct AnswerColumns {
+    starts: Vec<Option<Microseconds>>,
+    sums: Vec<Option<i128>>,
+    mins: Vec<Option<i64>>,
+    maxs: Vec<Option<i64>>,
+}
+
+impl AnswerColumns {
+    spec fn len(&self) -> nat {
+        self.starts@.len()
+    }
+
+    spec fn has_row(&self, k: int, start: int, durations: Option<Durations>) -> bool {
+        &&& self.starts[k] matches Some(found) && found.0 == start
+        &&& match durations {
+            Some(durations) => {
+                &&& self.sums[k] == Some(durations.sum)
+                &&& self.mins[k] == Some(durations.min)
+                &&& self.maxs[k] == Some(durations.max)
+            },
+            None => self.sums[k] is None && self.mins[k] is None && self.maxs[k] is None,
+        }
+    }
+
+    spec fn have_same_length(&self) -> bool {
+        &&& self.sums.len() == self.len()
+        &&& self.mins.len() == self.len()
+        &&& self.maxs.len() == self.len()
+    }
+
+    fn add_row(&mut self, start: Microseconds, durations: Option<Durations>)
+        requires
+            old(self).have_same_length(),
+        ensures
+            final(self).have_same_length(),
+            final(self).len() == old(self).len() + 1,
+            final(self).has_row(old(self).len() as int, start.0 as int, durations),
+            forall|k: int, start: int, durations: Option<Durations>|
+                0 <= k < old(self).len() && old(self).has_row(k, start, durations)
+                    ==> #[trigger] final(self).has_row(k, start, durations),
+    {
+        self.starts.push(Some(start));
+        match durations {
+            Some(Durations { sum, min, max }) => {
+                self.sums.push(Some(sum));
+                self.mins.push(Some(min));
+                self.maxs.push(Some(max));
+            },
+            None => {
+                self.sums.push(None);
+                self.mins.push(None);
+                self.maxs.push(None);
+            },
+        }
+    }
+}
+
+/// Creates a batch with a row for each bucket that has one.
+fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (answer: Result<
+    B,
+    StepError,
+>)
+    requires
+        buckets.is_right(),
+        partial.is_right(buckets.panel()),
+    ensures
+        answer matches Ok(answer) ==> answer.rows().to_multiset() == aggregate(
+            partial.rows@,
+            buckets.panel().by_bucket(),
+            summary_functions(),
+        ),
+{
+    let ghost panel = buckets.panel();
+    let ghost summaries = partial.summaries@;
+    let ghost mut shown = Seq::<int>::empty();
+    let mut columns = AnswerColumns {
+        starts: Vec::new(),
+        sums: Vec::new(),
+        mins: Vec::new(),
+        maxs: Vec::new(),
+    };
+    let count = buckets.count();
+    for i in 0..count
+        invariant
+            buckets.is_right(),
+            panel == buckets.panel(),
+            summaries == partial.summaries@,
+            count == summaries.len(),
+            count == panel.bucket_count(),
+            columns.have_same_length(),
+            columns.len() == shown.len(),
+            shown.len() <= i,
+            are_buckets_with_rows(shown, summaries, i as int),
+            forall|k: int|
+                0 <= k < shown.len() ==> columns.has_row(
+                    k,
+                    panel.start_of(#[trigger] shown[k]),
+                    summaries[shown[k]].durations,
+                ),
+    {
+        let summary = partial.summaries[i];
+        if summary.has_rows {
+            let ghost earlier = shown;
+            columns.add_row(buckets.find_start(i), summary.durations);
+            proof {
+                shown = earlier.push(i as int);
+                assert(shown[earlier.len() as int] == i);
+                assert forall|other: int|
+                    0 <= other < i + 1 && (
+                    #[trigger] summaries[other]).has_rows implies shown.contains(other) by {
+                    if other < i {
+                        assert(shown[earlier.index_of(other)] == other);
+                    }
+                }
+                assert forall|k: int| 0 <= k < shown.len() implies columns.has_row(
+                    k,
+                    panel.start_of(#[trigger] shown[k]),
+                    summaries[shown[k]].durations,
+                ) by {
+                    if k < earlier.len() {
+                        assert(shown[k] == earlier[k]);
+                    }
+                }
+            }
+        }
+    }
+    let AnswerColumns { starts, sums, mins, maxs } = columns;
+    let new_columns = vec![
+        NewColumn::Microseconds(starts),
+        NewColumn::LargeIntegers(sums),
+        NewColumn::Integers(mins),
+        NewColumn::Integers(maxs),
+    ];
+    let ghost created = new_columns@;
+    let answer = B::create(new_columns)?;
+    proof {
+        let keys = shown.map_values(|i: int| panel.key_of(i));
+        let expected = aggregate_each(keys, partial.rows@, panel.by_bucket(), summary_functions());
+        assert forall|k: int| 0 <= k < shown.len() implies answer.rows()[k] == #[trigger]
+            expected[k] by {
+            let bucket = shown[k];
+            assert(columns.has_row(k, panel.start_of(bucket), summaries[bucket].durations));
+            assert(answer.rows()[k] =~= seq![
+                created[0].values()[k],
+                created[1].values()[k],
+                created[2].values()[k],
+                created[3].values()[k],
+            ]);
+            assert(answer.rows()[k] =~= answer_row(panel, bucket, summaries[bucket]));
+            answer_row_is_right(panel, bucket, summaries[bucket], partial.rows@);
+        }
+        assert(answer.rows() =~= expected);
+        shown_buckets_are_the_groups(panel, shown, partial);
+        a_row_for_each_key_is_the_aggregate(
+            keys,
+            partial.rows@,
+            panel.by_bucket(),
+            summary_functions(),
+        );
+    }
+    Ok(answer)
+}
+
+impl<B: Batch> Step<PartialSummaries, B, MergesSummaries> for MergeSummaries<B> {
+    closed spec fn definition(&self) -> MergesSummaries {
+        MergesSummaries { panel: self.panel }
+    }
+
+    closed spec fn invariant(&self) -> bool {
+        &&& self.panel.width > 0
+        &&& match self.merged {
+            Some(merged) => {
+                &&& self.history@.len() > 0
+                &&& !self.is_sent
+                &&& merged.is_right(self.panel)
+                &&& merged.rows@ == rows_of_items(items_taken(self.history@), rows_summed())
+                &&& items_sent(self.history@) == Seq::<B>::empty()
+            },
+            None => {
+                &&& self.is_sent == (self.history@.len() > 0)
+                &&& self.is_sent ==> StepDefinition::<PartialSummaries, B>::allows(
+                    &self.definition(),
+                    self.history@,
+                    true,
+                )
+            },
+        }
+    }
+
+    closed spec fn history(&self) -> Seq<Taken<PartialSummaries, B>> {
+        self.history@
+    }
+
+    closed spec fn is_ready(&self) -> bool {
+        !self.is_sent
+    }
+
+    proof fn sends_what_is_defined(&self) {
+        if self.history@.len() == 0 {
+            assert(items_sent(self.history@) =~= Seq::empty());
+            assert(items_taken(self.history@) =~= Seq::empty());
+            no_rows_have_no_groups::<B>(self.panel.by_bucket(), summary_functions());
+        }
+    }
+
+    fn ready_for_more_work(&mut self) -> bool {
+        !self.is_sent
+    }
+
+    fn consume<S: Sender<B>>(
+        &mut self,
+        partial: PartialSummaries,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<(), StepError> {
+        let ghost before = *self;
+        let ghost taken = items_taken(before.history@);
+        proof {
+            taking_in_goes_on(before.history@, partial);
+            assert(taken.push(partial).drop_last() =~= taken);
+            if self.history@.len() == 0 {
+                assert(taken =~= Seq::empty());
+                assert(items_sent(self.history@) =~= Seq::empty());
+                assert(taken.push(partial) =~= seq![partial]);
+                rows_of_one_item(partial, rows_summed());
+            }
+        }
+        self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
+        let merged = match self.merged.take() {
+            Some(mut merged) => {
+                merged.merge(&partial, Ghost(self.panel))?;
+                merged
+            },
+            None => partial,
+        };
+        self.merged = Some(merged);
+        assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
+        Ok(())
+    }
+
+    fn run<S: Sender<B>>(
+        &mut self,
+        sender: &mut S,
+        io: &mut OperatorIO,
+    ) -> Result<bool, StepError> {
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+        }
+        Ok(false)
+    }
+
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+        let ghost before = *self;
+        let ghost sent_before = sender.sent();
+        proof {
+            nothing_was_sent(self.history@, sender.sent());
+            self.sends_what_is_defined();
+        }
+        let Some(merged) = self.merged.take() else {
+            return Ok(true);
+        };
+        let answer = create_answer::<B>(merged, &create_buckets(self.panel)?)?;
+        sender.send(answer)?;
+        self.is_sent = true;
+        self.history = Ghost(continue_history(before.history@, seq![answer]));
+        proof {
+            assert(sent_between(sent_before, sender.sent()) =~= seq![answer]);
+            sending_goes_on(before.history@, seq![answer]);
+            assert(Seq::<B>::empty() + seq![answer] =~= seq![answer]);
+            rows_of_one(answer);
+        }
+        Ok(true)
+    }
+}
+
+} // verus!

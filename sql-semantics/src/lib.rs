@@ -29,11 +29,12 @@
 //! `#[cfg(not(verus_only))]`.
 //!
 //! The rest is not trusted. `properties` proves facts that must hold if the
-//! definitions are right. `row_bags`, `group_bags`, `projected_rows` and `arrivals` have
-//! facts that other proofs share. `examples` has two whole queries written against the
-//! interfaces: `answer_plan` returns the rows that pass some conditions, and `log_counts`
-//! counts them in groups. An `answer_plan` builds the chain for a query, and ensures that
-//! the chain returns the rows of the plan.
+//! definitions are right. `row_bags`, `group_bags`, `aggregated_values`, `projected_rows`
+//! and `arrivals` have facts that other proofs share. `examples` has whole queries written
+//! against the interfaces: `answer_plan` returns the rows that pass some conditions,
+//! `log_counts` counts rows in groups, and `latency_over_time` sums up a column for each
+//! bucket of time. An `answer_plan` builds the chain for a query, and ensures that the chain
+//! returns the rows of the plan.
 //!
 //! Check everything with:
 //!
@@ -78,6 +79,8 @@ macro_rules! trusted_body {
     };
 }
 
+#[cfg(verus_only)]
+pub mod aggregated_values;
 #[cfg(verus_only)]
 pub mod arrivals;
 #[cfg(not(verus_only))]

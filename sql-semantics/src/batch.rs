@@ -70,7 +70,8 @@ pub trait Batch: Sized {
             ),
     ;
 
-    /// A batch with new values. Fails if a text is not UTF-8.
+    /// A batch with new values. Fails if a text is not UTF-8, or an integer has more
+    /// than 38 digits.
     fn create(columns: Vec<NewColumn>) -> (created: Result<Self, StepError>)
         requires
             columns.len() > 0,
@@ -98,6 +99,9 @@ pub trait Batch: Sized {
 /// The values of a column to create, where `None` is NULL.
 pub enum NewColumn {
     Integers(Vec<Option<i64>>),
+    /// Of up to 38 digits.
+    LargeIntegers(Vec<Option<i128>>),
+    Microseconds(Vec<Option<Microseconds>>),
     /// Each text as its UTF-8 bytes.
     Texts(Vec<Option<Vec<u8>>>),
 }
@@ -107,6 +111,20 @@ impl NewColumn {
         match self {
             NewColumn::Integers(values) => values@.map_values(
                 |value: Option<i64>|
+                    match value {
+                        Some(value) => value.sql_value(),
+                        None => Value::Null,
+                    },
+            ),
+            NewColumn::LargeIntegers(values) => values@.map_values(
+                |value: Option<i128>|
+                    match value {
+                        Some(value) => Value::Integer(value as int),
+                        None => Value::Null,
+                    },
+            ),
+            NewColumn::Microseconds(values) => values@.map_values(
+                |value: Option<Microseconds>|
                     match value {
                         Some(value) => value.sql_value(),
                         None => Value::Null,

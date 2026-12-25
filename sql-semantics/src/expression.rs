@@ -25,6 +25,10 @@ pub enum Expression {
     Or(Seq<Expression>),
     Not(Box<Expression>),
     IsNull(Box<Expression>),
+    /// The start of the bucket that a point in time is in. A bucket starts at `origin` and
+    /// at every multiple of `width` before and after it. Both are in microseconds, and
+    /// `origin` counts from the start of 1970.
+    TimeBucket { width: Box<Expression>, origin: Box<Expression>, time: Box<Expression> },
 }
 
 /// The value of `expression` on `row`.
@@ -43,6 +47,11 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
         Expression::Or(conditions) => or(evaluate_conditions(conditions, row)),
         Expression::Not(condition) => not(evaluate(*condition, row)),
         Expression::IsNull(input) => Value::Boolean(evaluate(*input, row) == Value::Null),
+        Expression::TimeBucket { width, origin, time } => find_time_bucket(
+            evaluate(*width, row),
+            evaluate(*origin, row),
+            evaluate(*time, row),
+        ),
     }
 }
 
@@ -96,6 +105,29 @@ pub open spec fn not(value: Value) -> Value {
         Value::Null => Value::Null,
         _ => arbitrary(),
     }
+}
+
+/// `%` is never negative here, so this rounds down before 1970 as well.
+pub open spec fn find_time_bucket(width: Value, origin: Value, time: Value) -> Value {
+    match (width, origin, time) {
+        (Value::Integer(width), Value::Integer(origin), Value::Timestamp(time)) => {
+            if width <= 0 {
+                arbitrary()
+            } else if is_infinite(time) {
+                Value::Timestamp(time)
+            } else {
+                Value::Timestamp(time - (time - origin * 1000) % (width * 1000))
+            }
+        },
+        (Value::Integer(_), Value::Integer(_), Value::Null) => Value::Null,
+        _ => arbitrary(),
+    }
+}
+
+/// The largest number of microseconds and its negative stand for `infinity` and
+/// `-infinity`, which are in no bucket.
+pub open spec fn is_infinite(time: int) -> bool {
+    time == i64::MAX * 1000 || time == -(i64::MAX * 1000)
 }
 
 pub open spec fn are_conditions(values: Seq<Value>) -> bool {

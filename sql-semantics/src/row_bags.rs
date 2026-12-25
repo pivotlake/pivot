@@ -607,4 +607,14 @@ pub proof fn filtering_each_item_filters_all<T, V>(
     assert(rows_of_items(items, filtered) =~= rows_of_items(items, rows_of).filter(is_included));
 }
 
+pub proof fn rows_of_one_item<T, V>(item: T, rows_of: spec_fn(T) -> Multiset<V>)
+    ensures
+        rows_of_items(seq![item], rows_of) == rows_of(item),
+{
+    let nothing = rows_of_items(seq![item].drop_last(), rows_of);
+    assert(seq![item].drop_last().len() == 0);
+    assert(nothing =~= Multiset::empty());
+    assert(rows_of_items(seq![item], rows_of) =~= rows_of(item));
+}
+
 } // verus!

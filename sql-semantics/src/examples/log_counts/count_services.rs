@@ -6,7 +6,8 @@ use super::super::hash_index::hash_of_bytes;
 use super::super::hash_index::{HashIndex, are_same_bytes, hash_bytes};
 use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
-use super::super::scan_table::rows_in;
+use super::super::partial_results::passing_rows_in;
+use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
 use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 use crate::batch::{Batch, Microseconds, NewColumn};
@@ -18,7 +19,7 @@ use crate::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::group_bags::{
     a_row_for_each_key_is_the_aggregate, add_group, add_to_group, aggregate_each, are_group_keys,
-    have_key,
+    have_key, no_rows_have_no_groups,
 };
 #[cfg(verus_only)]
 use crate::operator::{
@@ -42,35 +43,6 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
-
-/// The rows to count: those with `start <= time < end`.
-#[derive(Clone, Copy)]
-pub struct TimeRange {
-    pub start: Microseconds,
-    pub end: Microseconds,
-}
-
-impl TimeRange {
-    /// Whether to count a row, whose columns are the time and the service.
-    pub open spec fn contains_row(&self, row: Row) -> bool {
-        match row[0] {
-            Value::Timestamp(time) => {
-                self.start.sql_value()->Timestamp_0 <= time < self.end.sql_value()->Timestamp_0
-            },
-            _ => false,
-        }
-    }
-
-    fn contains(&self, time: Option<Microseconds>) -> (is_contained: bool)
-        ensures
-            is_contained == (time matches Some(time) && self.start.0 <= time.0 < self.end.0),
-    {
-        match time {
-            Some(time) => self.start.0 <= time.0 && time.0 < self.end.0,
-            None => false,
-        }
-    }
-}
 
 /// Whether the row has a time and a service, either of which can be NULL.
 pub open spec fn is_log_row(row: Row) -> bool {
@@ -347,7 +319,7 @@ pub open spec fn rows_counted() -> spec_fn(PartialCounts) -> Rows {
 }
 
 pub open spec fn rows_to_count<B: Batch>(range: TimeRange) -> spec_fn(LocatedBatch<B>) -> Rows {
-    |batch: LocatedBatch<B>| rows_in::<B>()(batch).filter(|row: Row| range.contains_row(row))
+    passing_rows_in::<B>(|row: Row| range.contains_row(row))
 }
 
 /// Sends counts of the rows it took in, each row counted once.
@@ -819,7 +791,7 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
         if self.history@.len() == 0 {
             assert(items_sent(self.history@) =~= Seq::empty());
             assert(items_taken(self.history@) =~= Seq::empty());
-            no_rows_have_no_services::<B>();
+            no_rows_have_no_groups::<B>(by_service(), count_star());
         }
     }
 
@@ -905,7 +877,7 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
                         assert(self.table.rows@.count(row) > 0);
                     }
                 }
-                no_rows_have_no_services::<B>();
+                no_rows_have_no_groups::<B>(by_service(), count_star());
             }
             return Ok(true);
         }
@@ -933,21 +905,6 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
         }
         Ok(true)
     }
-}
-
-proof fn no_rows_have_no_services<B: Batch>()
-    ensures
-        all_rows(Seq::<B>::empty()).to_multiset() == aggregate(
-            Multiset::empty(),
-            by_service(),
-            count_star(),
-        ),
-{
-    let nothing = Multiset::<Row>::empty();
-    let keys = Seq::<Row>::empty();
-    assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
-    assert(aggregate_each(keys, nothing, by_service(), count_star()) =~= Seq::empty());
-    a_row_for_each_key_is_the_aggregate(keys, nothing, by_service(), count_star());
 }
 
 } // verus!

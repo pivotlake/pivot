@@ -1,10 +1,12 @@
 //! Facts about the groups of `GROUP BY` that several proofs share.
 
+use crate::batch::Batch;
 use crate::expression::Expression;
 use crate::operator::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
 use crate::row_bags::rows_of_items;
+use crate::step::all_rows;
 use crate::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -362,6 +364,27 @@ pub proof fn groups_of_workers_add_up<T>(
             functions,
         );
     }
+}
+
+/// With `GROUP BY`, no rows give no rows.
+pub proof fn no_rows_have_no_groups<B: Batch>(
+    groups: Seq<Expression>,
+    functions: Seq<AggregateFunction>,
+)
+    requires
+        groups.len() > 0,
+    ensures
+        all_rows(Seq::<B>::empty()).to_multiset() == aggregate(
+            Multiset::empty(),
+            groups,
+            functions,
+        ),
+{
+    let nothing = Multiset::<Row>::empty();
+    let keys = Seq::<Row>::empty();
+    assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
+    assert(aggregate_each(keys, nothing, groups, functions) =~= Seq::empty());
+    a_row_for_each_key_is_the_aggregate(keys, nothing, groups, functions);
 }
 
 } // verus!

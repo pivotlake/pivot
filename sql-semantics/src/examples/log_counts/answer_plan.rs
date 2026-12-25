@@ -2,36 +2,41 @@
 
 #[cfg(verus_only)]
 use super::super::locate_rows::LocatedBatch;
+#[cfg(verus_only)]
+use super::super::partial_results::{
+    all_passing_rows_are_used, is_for_its_worker, merged_results_are_the_groups,
+    received_rows_were_scanned,
+};
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{
     a_scan_is_a_projection, rows_in, rows_with_columns, scanned_rows_are_from_the_table,
 };
-use super::count_services::{CountServices, MergeCounts, TimeRange};
+use super::super::time_range::TimeRange;
+#[cfg(verus_only)]
+use super::super::time_range::comparisons_select_the_range;
+use super::count_services::{CountServices, MergeCounts};
 #[cfg(verus_only)]
 use super::count_services::{
-    CountsServices, MergesCounts, PartialCounts, are_rows_for, by_service, count_star, is_log_row,
-    rows_counted, rows_to_count, worker_of_group,
+    CountsServices, MergesCounts, PartialCounts, by_service, count_star, is_log_row, rows_counted,
+    rows_to_count, worker_of_group,
 };
 #[cfg(verus_only)]
 use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
 #[cfg(verus_only)]
-use crate::arrivals::{
-    a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
-    received_items_are_for_the_worker, rows_of_workers_are_rows_of_items,
-};
+use crate::arrivals::each_item_is_in_a_list;
 use crate::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, has_columns, is_null_or, pick_columns};
+use crate::batch::{ColumnValue, pick_columns};
 use crate::chain::{Chain, StepFactory};
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{
+    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send,
+};
 #[cfg(verus_only)]
-use crate::expression::{CompareType, Expression, evaluate};
+use crate::expression::Expression;
 #[cfg(verus_only)]
-use crate::group_bags::groups_of_workers_add_up;
-#[cfg(verus_only)]
-use crate::operator::{aggregate, evaluate_each, evaluate_group_key, filter, passes_all, project};
+use crate::operator::{aggregate, evaluate_each, filter, passes_all};
 #[cfg(not(verus_only))]
 use crate::parquet_scan::ParquetScan;
 #[cfg(verus_only)]
@@ -41,15 +46,12 @@ use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
 #[cfg(verus_only)]
-use crate::row_bags::{
-    fewer_items_have_fewer_rows, filtering_each_item_filters_all, find_item_with_row,
-    rows_of_items, rows_of_lists, rows_of_one_item_are_among_all, same_rows_of_each,
-};
+use crate::row_bags::rows_of_items;
 use crate::scan_steps::Table;
 #[cfg(verus_only)]
-use crate::step::{Step, StepDefinition, Taken, all_rows, items_sent, items_taken};
+use crate::step::{StepDefinition, all_rows};
 #[cfg(verus_only)]
-use crate::value::{Row, Rows, Value};
+use crate::value::{Row, Rows};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -120,16 +122,7 @@ proof fn plan_counts_the_rows_in_range(
         ) == plan_output(tables, constants),
 {
     let scanned = rows_with_columns(table, scanned_columns());
-    let compare_time = |compare_type: CompareType, constant: Value|
-        Expression::Compare {
-            left: Box::new(Expression::Column(0)),
-            compare_type,
-            right: Box::new(Expression::Constant(constant)),
-        };
-    let conditions = seq![
-        compare_time(CompareType::GreaterEqual, constants[0]),
-        compare_time(CompareType::Less, constants[1]),
-    ];
+    let conditions = range.conditions();
     a_scan_is_a_projection(table, scanned_columns());
     assert(read_columns(scanned_columns()) =~= seq![Expression::Column(2), Expression::Column(1)]);
     scanned_rows_are_log_rows(table);
@@ -137,10 +130,7 @@ proof fn plan_counts_the_rows_in_range(
     assert forall|row: Row| #[trigger] scanned.count(row) > 0 implies passes_all(conditions, row)
         == range.contains_row(row) by {
         assert(is_log_row(row));
-        reveal_with_fuel(evaluate, 2);
-        assert(row[0] == Value::Null || row[0] is Timestamp);
-        let _ = evaluate(conditions[0], row);
-        let _ = evaluate(conditions[1], row);
+        comparisons_select_the_range(range, row);
     }
     assert(counted =~= filter(scanned, conditions));
     let groups = by_service();
@@ -186,149 +176,70 @@ proof fn sent_counts_are_right<B: Batch>(
     }
 }
 
-/// Together, the counts are of all rows in the range.
-proof fn all_rows_are_counted<B: Batch>(
+/// The merged counts are those of all rows in the range.
+proof fn merged_counts_are_the_answer<B: Batch>(
     range: TimeRange,
     batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    received_batches: Seq<Seq<LocatedBatch<B>>>,
     counts: Seq<Seq<PartialCounts>>,
-)
-    requires
-        arrives_at_any_worker(batches, received, true),
-        steps_can_send(counting(range, received.len()), received, counts, true),
-    ensures
-        rows_of_items(counts.flatten_alt(), rows_counted()) == rows_of_items(
-            batches.flatten_alt(),
-            rows_in::<B>(),
-        ).filter(|row: Row| range.contains_row(row)),
-{
-    let to_count = rows_to_count::<B>(range);
-    assert forall|w: int| 0 <= w < counts.len() implies rows_of_items(
-        #[trigger] counts[w],
-        rows_counted(),
-    ) == rows_of_items(received[w], to_count) by {
-        let definition = counting(range, received.len())[w];
-        assert(step_can_send(definition, received[w], counts[w], true));
-    }
-    same_rows_of_each(
-        counts,
-        |items: Seq<PartialCounts>| rows_of_items(items, rows_counted()),
-        received,
-        |items: Seq<LocatedBatch<B>>| rows_of_items(items, to_count),
-    );
-    rows_of_lists(counts, rows_counted());
-    rows_of_lists(received, to_count);
-    let (all, all_received) = (batches.flatten_alt(), received.flatten_alt());
-    fewer_items_have_fewer_rows(all, all_received, to_count);
-    fewer_items_have_fewer_rows(all_received, all, to_count);
-    assert(rows_of_items(all, to_count) =~= rows_of_items(all_received, to_count));
-    let passes = |row: Row| range.contains_row(row);
-    filtering_each_item_filters_all(all, rows_in::<B>(), passes);
-    assert(to_count =~= |batch: LocatedBatch<B>| rows_in::<B>()(batch).filter(passes));
-}
-
-/// The counts of all workers, merged on the worker each is for, are the answer.
-proof fn merged_counts_are_the_answer<B: Batch>(
-    counts: Seq<Seq<PartialCounts>>,
-    received: Seq<Seq<PartialCounts>>,
+    received_counts: Seq<Seq<PartialCounts>>,
     answer: Seq<Seq<B>>,
 )
     requires
-        forall|w: int, i: int|
-            0 <= w < counts.len() && 0 <= i < counts[w].len() ==> (
-            #[trigger] counts[w][i]).is_right(counts.len() as int),
-        arrives_at_its_worker(counts, received, true),
-        steps_can_send(merging(counts.len()), received, answer, true),
+        arrives_at_any_worker(batches, received_batches, true),
+        steps_can_send(counting(range, received_batches.len()), received_batches, counts, true),
+        arrives_at_its_worker(counts, received_counts, true),
+        steps_can_send(merging(counts.len()), received_counts, answer, true),
     ensures
         rows_of_workers(answer) == aggregate(
-            rows_of_items(counts.flatten_alt(), rows_counted()),
+            rows_of_items(batches.flatten_alt(), rows_in::<B>()).filter(
+                |row: Row| range.contains_row(row),
+            ),
             by_service(),
             count_star(),
         ),
 {
-    let worker_count = counts.len() as int;
-    let all = counts.flatten_alt();
-    assert forall|i: int| 0 <= i < all.len() implies (#[trigger] all[i]).is_right(
-        worker_count,
-    ) by {
-        each_item_is_in_a_list(counts, i);
-    }
-    all_items_arrive(counts, received);
-    fewer_items_have_fewer_rows(all, received.flatten_alt(), rows_counted());
-    fewer_items_have_fewer_rows(received.flatten_alt(), all, rows_counted());
-    assert(rows_of_items(all, rows_counted()) =~= rows_of_items(
-        received.flatten_alt(),
+    assert forall|w: int| 0 <= w < counts.len() implies rows_of_items(
+        #[trigger] counts[w],
         rows_counted(),
-    ));
-    rows_of_lists(received, rows_counted());
-    let rows_of_list = |items: Seq<PartialCounts>| rows_of_items(items, rows_counted());
-    assert forall|w: int, row: Row|
-        0 <= w < received.len() && #[trigger] rows_of_list(received[w]).count(
-            row,
-        ) > 0 implies worker_of_group(worker_count)(evaluate_group_key(by_service(), row)) == w by {
-        let i = find_item_with_row(received[w], rows_counted(), row);
-        let partial = received[w][i];
-        received_items_are_for_the_worker(counts, received, w, true);
-        a_list_is_part_of_all(received, w, i);
-        assert(all.to_multiset().contains(partial));
-        assert(all[all.index_of(partial)] == partial);
-        assert(are_rows_for(partial.rows@, w, worker_count));
+    ) == rows_of_items(received_batches[w], rows_to_count::<B>(range)) by {
+        let definition = counting(range, received_batches.len())[w];
+        assert(step_can_send(definition, received_batches[w], counts[w], true));
     }
-    groups_of_workers_add_up(
-        received,
-        rows_of_list,
+    let passes = |row: Row| range.contains_row(row);
+    all_passing_rows_are_used(batches, received_batches, counts, rows_counted(), passes);
+    sent_counts_are_right(range, received_batches, counts, true);
+    let worker_count = counts.len() as int;
+    assert forall|w: int, i: int| 0 <= w < counts.len() && 0 <= i < counts[w].len() implies {
+        &&& 0 <= (#[trigger] counts[w][i]).worker() < worker_count
+        &&& is_for_its_worker(
+            counts[w][i],
+            rows_counted(),
+            worker_of_group(worker_count),
+            by_service(),
+        )
+    } by {
+        assert(counts[w][i].is_right(worker_count));
+    }
+    assert forall|w: int| 0 <= w < answer.len() implies all_rows(
+        #[trigger] answer[w],
+    ).to_multiset() == aggregate(
+        rows_of_items(received_counts[w], rows_counted()),
+        by_service(),
+        count_star(),
+    ) by {
+        let definition = merging(counts.len())[w];
+        assert(step_can_send(definition, received_counts[w], answer[w], true));
+    }
+    merged_results_are_the_groups(
+        counts,
+        received_counts,
+        answer,
+        rows_counted(),
         worker_of_group(worker_count),
         by_service(),
         count_star(),
     );
-    rows_of_workers_are_rows_of_items(answer);
-    assert forall|w: int| 0 <= w < answer.len() implies all_rows(
-        #[trigger] answer[w],
-    ).to_multiset() == aggregate(rows_of_list(received[w]), by_service(), count_star()) by {
-        let definition = merging(counts.len())[w];
-        assert(step_can_send(definition, received[w], answer[w], true));
-    }
-    same_rows_of_each(
-        answer,
-        |batches: Seq<B>| all_rows(batches).to_multiset(),
-        received,
-        |items: Seq<PartialCounts>| aggregate(rows_of_list(items), by_service(), count_star()),
-    );
-}
-
-/// Every batch that arrives has only log rows.
-proof fn received_batches_are_accepted<B: Batch>(
-    table: Seq<Seq<Row>>,
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
-    w: int,
-    i: int,
-)
-    requires
-        accepts_all(table),
-        arrives_at_any_worker(batches, received, false),
-        rows_of_items(batches.flatten_alt(), rows_in::<B>()).subset_of(
-            rows_with_columns(table, scanned_columns()),
-        ),
-        0 <= w < received.len(),
-        0 <= i < received[w].len(),
-    ensures
-        forall|j: int|
-            0 <= j < received[w][i].batch.rows().len() ==> is_log_row(
-                #[trigger] received[w][i].batch.rows()[j],
-            ),
-{
-    let located = received[w][i];
-    let all = batches.flatten_alt();
-    a_list_is_part_of_all(received, w, i);
-    assert(all.to_multiset().contains(located));
-    rows_of_one_item_are_among_all(all, all.index_of(located), rows_in::<B>());
-    scanned_rows_are_log_rows(table);
-    let rows = located.batch.rows();
-    assert forall|j: int| 0 <= j < rows.len() implies is_log_row(#[trigger] rows[j]) by {
-        assert(rows.to_multiset().count(rows[j]) > 0);
-        assert(rows_with_columns(table, scanned_columns()).count(rows[j]) > 0);
-    }
 }
 
 /// Returns the rows that the plan returns.
@@ -401,7 +312,9 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             PartialCounts,
         >::accepts(&count_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
-            received_batches_are_accepted(row_groups, sent, received, w, i);
+            let scanned = rows_with_columns(row_groups, scanned_columns());
+            received_rows_were_scanned(sent, received, scanned, w, i);
+            scanned_rows_are_log_rows(row_groups);
         }
     }
     let counts = batches.chain(batch_channels, counters, Ghost(count_definitions));
@@ -463,8 +376,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                 };
             assert(arrives_at_its_worker(counted, merged, true));
             assert(arrives_at_any_worker(scanned, received, true));
-            all_rows_are_counted(range, scanned, received, counted);
-            merged_counts_are_the_answer(counted, merged, sent);
+            merged_counts_are_the_answer(range, scanned, received, counted, merged, sent);
         }
     }
     answer

@@ -11,6 +11,7 @@ parquet-engine = { workspace = true }
 planner = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
+arrow-cast = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 crossbeam-queue = { workspace = true }

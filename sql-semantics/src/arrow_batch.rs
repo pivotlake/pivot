@@ -7,11 +7,11 @@ use crate::step::StepError;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{
-    Array, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray, UInt32Array,
-    downcast_integer_array,
+    Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
+    TimestampMicrosecondArray, UInt32Array, downcast_integer_array,
 };
 use arrow_buffer::ArrowNativeType;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use std::sync::Arc;
@@ -72,6 +72,19 @@ impl Batch for RecordBatch {
 fn create_column(column: NewColumn) -> Result<ArrayRef, StepError> {
     match column {
         NewColumn::Integers(values) => Ok(Arc::new(Int64Array::from(values))),
+        NewColumn::LargeIntegers(values) => {
+            let digits = DECIMAL128_MAX_PRECISION;
+            let integers = Decimal128Array::from(values).with_precision_and_scale(digits, 0);
+            let integers = integers.map_err(|error| StepError::Operator(error.into()))?;
+            integers
+                .validate_decimal_precision(digits)
+                .map_err(|error| StepError::Operator(error.into()))?;
+            Ok(Arc::new(integers))
+        }
+        NewColumn::Microseconds(values) => {
+            let times = values.into_iter().map(|time| time.map(|time| time.0));
+            Ok(Arc::new(TimestampMicrosecondArray::from_iter(times)))
+        }
         NewColumn::Texts(values) => {
             let texts = values
                 .iter()

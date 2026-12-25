@@ -1,6 +1,6 @@
 //! Which rows each step of a plan returns.
 
-use crate::expression::{Expression, evaluate};
+use crate::expression::{CompareType, Expression, compare, evaluate};
 use crate::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -42,6 +42,10 @@ pub enum AggregateFunction {
     CountStar,
     /// `count(expression)`
     Count(Expression),
+    /// `sum(expression)` of integers
+    Sum(Expression),
+    Min(Expression),
+    Max(Expression),
 }
 
 /// The value of `function` over the rows of one group.
@@ -51,7 +55,73 @@ pub open spec fn evaluate_aggregate(function: AggregateFunction, group: Rows) ->
         AggregateFunction::Count(argument) => Value::Integer(
             group.filter(|row: Row| evaluate(argument, row) != Value::Null).len() as int,
         ),
+        AggregateFunction::Sum(argument) => if has_values(argument, group) {
+            Value::Integer(sum(argument, group))
+        } else {
+            Value::Null
+        },
+        AggregateFunction::Min(argument) => find_extreme(argument, CompareType::LessEqual, group),
+        AggregateFunction::Max(argument) => find_extreme(
+            argument,
+            CompareType::GreaterEqual,
+            group,
+        ),
     }
+}
+
+/// Whether `argument` has a value other than NULL on a row of `group`.
+pub open spec fn has_values(argument: Expression, group: Rows) -> bool {
+    exists|row: Row| #[trigger] group.count(row) > 0 && evaluate(argument, row) != Value::Null
+}
+
+/// All values of `argument` added up, where NULL adds nothing.
+pub open spec fn sum(argument: Expression, group: Rows) -> int
+    decreases group.len(),
+{
+    if group.len() == 0 {
+        0
+    } else {
+        let row = group.choose();
+        integer_or_zero(evaluate(argument, row)) + sum(argument, group.remove(row))
+    }
+}
+
+pub open spec fn integer_or_zero(value: Value) -> int {
+    match value {
+        Value::Null => 0,
+        Value::Integer(value) => value,
+        _ => arbitrary(),
+    }
+}
+
+/// The value of `argument` that compares as `compare_type` to all others, or NULL if there
+/// is no value.
+pub open spec fn find_extreme(
+    argument: Expression,
+    compare_type: CompareType,
+    group: Rows,
+) -> Value {
+    if has_values(argument, group) {
+        choose|value: Value| is_extreme(value, argument, compare_type, group)
+    } else {
+        Value::Null
+    }
+}
+
+pub open spec fn is_extreme(
+    value: Value,
+    argument: Expression,
+    compare_type: CompareType,
+    group: Rows,
+) -> bool {
+    &&& value != Value::Null
+    &&& exists|row: Row| #[trigger] group.count(row) > 0 && evaluate(argument, row) == value
+    &&& forall|row: Row| #[trigger]
+        group.count(row) > 0 && evaluate(argument, row) != Value::Null ==> compare(
+            value,
+            compare_type,
+            evaluate(argument, row),
+        ) == Value::Boolean(true)
 }
 
 /// `SELECT groups, functions GROUP BY groups`: one row per distinct group key,

@@ -5,13 +5,15 @@
 use crate::chain::Chain;
 use crate::parquet_scan::{ParquetScan, UnsupportedScan};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{ArrowError, Field, Schema};
+use arrow_cast::{CastOptions, cast_with_options};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use parquet_engine::load_scanned_row_groups;
 use planner::Plan;
 use planner::catalog::{self, TableReference};
 use planner::compile::stamp_output_names;
 use planner::output_definition::{self, OutputDefinition};
+use planner::types::{Type, physical_arrow_type};
 use std::sync::Arc;
 
 /// Why a proved chain cannot run in place of a plan.
@@ -67,9 +69,43 @@ impl ProvedPlan {
         let constants = constants.into_iter().map(|constant| constant.into_inner());
         let constants = create_row(constants.collect())?;
         let chain = (self.create_chain)(&constants, &scans).into_spec();
-        let batches = RecordBatchOperatorSpec::from_spec(chain);
+        let types = plan
+            .root
+            .output_types()
+            .map_err(output_definition::Error::from)?;
+        let batches = cast_columns(RecordBatchOperatorSpec::from_spec(chain), &types);
         Ok(stamp_output_names(batches, &plan.output_names))
     }
+}
+
+/// Gives the columns of all batches the types that the plan returns them as. Verus knows
+/// which values a column has, but not how it stores them: a sum can be one of 64 bits
+/// where the plan has one of 128. Fails if a value does not fit.
+fn cast_columns(batches: RecordBatchOperatorSpec, types: &[Type]) -> RecordBatchOperatorSpec {
+    let types: Arc<[DataType]> = types.iter().map(physical_arrow_type).collect();
+    batches.project(move || {
+        let types = types.clone();
+        move |batch: RecordBatch| {
+            let options = CastOptions {
+                safe: false,
+                ..CastOptions::default()
+            };
+            let (schema, columns, row_count) = batch.into_parts();
+            let columns = columns
+                .iter()
+                .zip(types.iter())
+                .map(|(column, data_type)| cast_with_options(column, data_type, &options))
+                .collect::<Result<Vec<_>, _>>()?;
+            let fields = schema.fields().iter().zip(types.iter());
+            let fields = fields
+                .map(|(field, data_type)| field.as_ref().clone().with_data_type(data_type.clone()));
+            let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+            let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+            Ok(RecordBatch::try_new_with_options(
+                schema, columns, &options,
+            )?)
+        }
+    })
 }
 
 /// A batch with one row, which has the only value of each of `columns`.

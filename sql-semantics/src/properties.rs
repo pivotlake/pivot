@@ -1,6 +1,10 @@
 //! Facts that must hold if the definitions are right, proved for every input.
 
-use crate::expression::{CompareType, Expression, and, are_conditions, compare, evaluate, not, or};
+use crate::aggregated_values::{extreme_is_found, sum_adds_a_row};
+use crate::expression::{
+    CompareType, Expression, and, are_conditions, compare, evaluate, find_time_bucket, is_infinite,
+    not, or,
+};
 use crate::operator::{
     AggregateFunction, aggregate, evaluate_aggregate, evaluate_aggregates, evaluate_each,
     evaluate_group_key, filter, passes_all, project, select_group,
@@ -230,6 +234,65 @@ proof fn count_of_no_rows(groups: Seq<Expression>)
     if groups.len() > 0 {
         assert(aggregate(Multiset::empty(), groups, functions) =~= Multiset::<Row>::empty());
     }
+}
+
+/// A bucket starts no later than any time in it, and ends after it. This goes for times
+/// before 1970 as well.
+proof fn a_time_is_in_its_bucket(width: int, origin: int, time: int)
+    requires
+        width > 0,
+        !is_infinite(time),
+    ensures
+        find_time_bucket(Value::Integer(width), Value::Integer(origin), Value::Timestamp(time))
+            matches Value::Timestamp(start) && {
+            &&& start <= time < start + width * 1000
+            &&& (start - origin * 1000) % (width * 1000) == 0
+        },
+{
+    let (width, origin) = (width * 1000, origin * 1000);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(time - origin, width);
+    let buckets = (time - origin) / width;
+    assert(width * buckets == buckets * width) by (nonlinear_arith);
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(buckets, width);
+}
+
+/// Without a value other than NULL there is nothing to add up or to compare. A `sum` is
+/// NULL then, and not 0.
+proof fn aggregates_of_only_nulls_are_null(argument: Expression, group: Rows)
+    requires
+        forall|row: Row| #[trigger] group.count(row) > 0 ==> evaluate(argument, row) == Value::Null,
+    ensures
+        evaluate_aggregate(AggregateFunction::Sum(argument), group) == Value::Null,
+        evaluate_aggregate(AggregateFunction::Min(argument), group) == Value::Null,
+        evaluate_aggregate(AggregateFunction::Max(argument), group) == Value::Null,
+{
+}
+
+/// A row that is there twice is added twice, and NULL is left out.
+proof fn sum_takes_every_row(one: Row, two: Row, null: Row)
+    requires
+        one == seq![Value::Integer(1)],
+        two == seq![Value::Integer(2)],
+        null == seq![Value::Null],
+    ensures
+        evaluate_aggregate(
+            AggregateFunction::Sum(Expression::Column(0)),
+            Multiset::empty().insert(one).insert(two).insert(two).insert(null),
+        ) == Value::Integer(5),
+        evaluate_aggregate(
+            AggregateFunction::Max(Expression::Column(0)),
+            Multiset::empty().insert(one).insert(two).insert(two).insert(null),
+        ) == Value::Integer(2),
+{
+    let column = Expression::Column(0);
+    let nothing = Multiset::<Row>::empty();
+    let group = nothing.insert(one).insert(two).insert(two).insert(null);
+    sum_adds_a_row(column, nothing, one);
+    sum_adds_a_row(column, nothing.insert(one), two);
+    sum_adds_a_row(column, nothing.insert(one).insert(two), two);
+    sum_adds_a_row(column, nothing.insert(one).insert(two).insert(two), null);
+    assert(group.count(two) > 0);
+    extreme_is_found(2, column, CompareType::GreaterEqual, group);
 }
 
 /// Projecting one more row adds the values on that row, whichever row the definition of
