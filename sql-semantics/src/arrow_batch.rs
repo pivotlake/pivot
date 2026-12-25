@@ -5,10 +5,10 @@
 use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
 use crate::step::StepError;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
+use arrow_array::types::{Decimal128Type, TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    TimestampMicrosecondArray, UInt32Array, downcast_integer_array,
+    Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions, StringViewArray,
+    UInt32Array, downcast_integer_array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, Schema};
@@ -51,17 +51,12 @@ impl Batch for RecordBatch {
             .expect("both batches have as many rows")
     }
 
-    fn create(columns: Vec<NewColumn>) -> Result<Self, StepError> {
-        let columns = columns
-            .into_iter()
-            .map(create_column)
-            .collect::<Result<Vec<_>, StepError>>()?;
+    fn create(columns: Vec<NewColumn>) -> Self {
         let columns = columns
             .into_iter()
             .enumerate()
-            .map(|(i, column)| (i.to_string(), column, true));
-        Ok(RecordBatch::try_from_iter_with_nullable(columns)
-            .expect("the columns have as many values"))
+            .map(|(i, column)| (i.to_string(), column.array, true));
+        RecordBatch::try_from_iter_with_nullable(columns).expect("the columns have as many values")
     }
 
     fn concat(batches: Vec<Self>) -> Self {
@@ -69,31 +64,22 @@ impl Batch for RecordBatch {
     }
 }
 
-fn create_column(column: NewColumn) -> Result<ArrayRef, StepError> {
-    match column {
-        NewColumn::Integers(values) => Ok(Arc::new(Int64Array::from(values))),
-        NewColumn::LargeIntegers(values) => {
-            let digits = DECIMAL128_MAX_PRECISION;
-            let integers = Decimal128Array::from(values).with_precision_and_scale(digits, 0);
-            let integers = integers.map_err(|error| StepError::Operator(error.into()))?;
-            integers
-                .validate_decimal_precision(digits)
-                .map_err(|error| StepError::Operator(error.into()))?;
-            Ok(Arc::new(integers))
-        }
-        NewColumn::Microseconds(values) => {
-            let times = values.into_iter().map(|time| time.map(|time| time.0));
-            Ok(Arc::new(TimestampMicrosecondArray::from_iter(times)))
-        }
-        NewColumn::Texts(values) => {
-            let texts = values
-                .iter()
-                .map(|text| text.as_deref().map(str::from_utf8).transpose())
-                .collect::<Result<StringViewArray, _>>();
-            let texts = texts.map_err(|error| StepError::Operator(error.into()))?;
-            Ok(Arc::new(texts))
-        }
-    }
+pub(crate) fn create_large_integers(values: Vec<Option<i128>>) -> Result<ArrayRef, StepError> {
+    let digits = DECIMAL128_MAX_PRECISION;
+    let integers = Decimal128Array::from(values).with_data_type(DataType::Decimal128(digits, 0));
+    integers
+        .validate_decimal_precision(digits)
+        .map_err(|error| StepError::Operator(error.into()))?;
+    Ok(Arc::new(integers))
+}
+
+pub(crate) fn create_texts(texts: Vec<Option<&[u8]>>) -> Result<ArrayRef, StepError> {
+    let texts = texts
+        .into_iter()
+        .map(|text| text.map(str::from_utf8).transpose())
+        .collect::<Result<StringViewArray, _>>()
+        .map_err(|error| StepError::Operator(error.into()))?;
+    Ok(Arc::new(texts))
 }
 
 pub(crate) fn read_boolean(values: &dyn Array, row: usize) -> bool {
@@ -105,6 +91,13 @@ pub(crate) fn read_integer(values: &dyn Array, row: usize) -> i64 {
         values => values.value(row).to_i64().expect("the integer has at most 64 bits"),
         other => panic!("a column of {other} has no integers")
     )
+}
+
+pub(crate) fn read_large_integer(values: &dyn Array, row: usize) -> i128 {
+    match values.data_type() {
+        DataType::Decimal128(_, 0) => values.as_primitive::<Decimal128Type>().value(row),
+        _ => i128::from(read_integer(values, row)),
+    }
 }
 
 pub(crate) fn read_text(values: &dyn Array, row: usize) -> &[u8] {

@@ -130,7 +130,9 @@ impl Table for ParquetScan {
     }
 
     fn count_workers(&self) -> usize {
-        self.dispatcher.worker_count()
+        let count = self.dispatcher.worker_count();
+        assert!(count > 0, "a query needs a worker to run on");
+        count
     }
 
     fn create_injector(

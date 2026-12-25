@@ -4,7 +4,7 @@ use arrow_array::{
     ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, StringViewArray,
     TimestampMicrosecondArray, TimestampNanosecondArray, UInt64Array,
 };
-use sql_semantics::batch::{Batch, Microseconds, Nanoseconds};
+use sql_semantics::batch::{Batch, Microseconds, Nanoseconds, NewColumn};
 use std::sync::Arc;
 
 #[test]
@@ -64,4 +64,36 @@ fn reads_timestamps_with_and_without_a_time_zone() {
     let seven = Some(Microseconds(7));
     assert_eq!(read_row(0), ([seven, seven], Some(Nanoseconds(-7))));
     assert_eq!(read_row(1), ([None, None], None));
+}
+
+#[test]
+fn reads_what_it_created_for_each_type() {
+    let huge = i128::from(i64::MAX) * 1_000;
+    let columns = vec![
+        NewColumn::create(vec![Some(true), None]),
+        NewColumn::create(vec![Some(-5_i64), None]),
+        NewColumn::create(vec![Some(huge), None]),
+        NewColumn::create(vec![Some("é".as_bytes()), None]),
+        NewColumn::create(vec![Some(Microseconds(7)), None]),
+        NewColumn::create(vec![Some(Nanoseconds(-7)), None]),
+    ];
+
+    let batch: RecordBatch = Batch::create(columns.into_iter().map(Result::unwrap).collect());
+
+    assert_eq!(batch.read(0, 0), Some(true));
+    assert_eq!(batch.read(1, 0), Some(-5_i64));
+    assert_eq!([batch.read(1, 0), batch.read(2, 0)], [Some(-5), Some(huge)]);
+    assert_eq!(batch.read(3, 0), Some("é".as_bytes()));
+    assert_eq!(batch.read(4, 0), Some(Microseconds(7)));
+    assert_eq!(batch.read(5, 0), Some(Nanoseconds(-7)));
+    assert!(batch.columns().iter().all(|column| column.is_null(1)));
+}
+
+#[test]
+fn does_not_create_what_arrow_cannot_hold() {
+    let broken_text = NewColumn::create(vec![Some(b"\xff".as_slice())]);
+    let too_many_digits = NewColumn::create(vec![Some(i128::MAX)]);
+
+    assert!(broken_text.is_err());
+    assert!(too_many_digits.is_err());
 }

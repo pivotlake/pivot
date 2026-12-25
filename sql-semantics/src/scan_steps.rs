@@ -185,6 +185,7 @@ pub trait Table: Sized {
     fn count_workers(&self) -> (count: usize)
         ensures
             count == self.worker_count(),
+            count > 0,
     ;
 
     /// The injector for a scan that begins with `first_requests`, and what each worker

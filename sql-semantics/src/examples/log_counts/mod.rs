@@ -5,6 +5,7 @@
 //! ```
 
 pub mod answer_plan;
+pub mod count_on_all_workers;
 pub mod count_services;
 #[cfg(verus_only)]
 #[verus::trusted]

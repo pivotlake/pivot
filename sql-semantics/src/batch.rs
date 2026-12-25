@@ -2,13 +2,18 @@
 
 #[cfg(not(verus_only))]
 use crate::arrow_batch::{
-    read_boolean, read_integer, read_microseconds, read_nanoseconds, read_text,
+    create_large_integers, create_texts, read_boolean, read_integer, read_large_integer,
+    read_microseconds, read_nanoseconds, read_text,
 };
 use crate::step::StepError;
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
 #[cfg(not(verus_only))]
-use arrow_array::Array;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, TimestampMicrosecondArray, TimestampNanosecondArray,
+};
+#[cfg(not(verus_only))]
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -70,9 +75,8 @@ pub trait Batch: Sized {
             ),
     ;
 
-    /// A batch with new values. Fails if a text is not UTF-8, or an integer has more
-    /// than 38 digits.
-    fn create(columns: Vec<NewColumn>) -> (created: Result<Self, StepError>)
+    /// A batch with new values.
+    fn create(columns: Vec<NewColumn>) -> (created: Self)
         requires
             columns.len() > 0,
             columns[0].values().len() <= u32::MAX,
@@ -80,7 +84,7 @@ pub trait Batch: Sized {
                 0 <= i < columns.len() ==> (#[trigger] columns[i]).values().len()
                     == columns[0].values().len(),
         ensures
-            created matches Ok(created) ==> created.rows() == Seq::new(
+            created.rows() == Seq::new(
                 columns[0].values().len(),
                 |row: int| columns@.map_values(|column: NewColumn| column.values()[row]),
             ),
@@ -96,53 +100,40 @@ pub trait Batch: Sized {
     ;
 }
 
-/// The values of a column to create, where `None` is NULL.
-pub enum NewColumn {
-    Integers(Vec<Option<i64>>),
-    /// Of up to 38 digits.
-    LargeIntegers(Vec<Option<i128>>),
-    Microseconds(Vec<Option<Microseconds>>),
-    /// Each text as its UTF-8 bytes.
-    Texts(Vec<Option<Vec<u8>>>),
+/// A column for [`Batch::create`].
+#[verifier::external_body]
+pub struct NewColumn {
+    #[cfg(not(verus_only))]
+    pub(crate) array: ArrayRef,
 }
 
 impl NewColumn {
-    pub open spec fn values(&self) -> Seq<Value> {
-        match self {
-            NewColumn::Integers(values) => values@.map_values(
-                |value: Option<i64>|
-                    match value {
-                        Some(value) => value.sql_value(),
-                        None => Value::Null,
-                    },
+    pub uninterp spec fn values(&self) -> Seq<Value>;
+
+    /// A column with `values`, where `None` is NULL. Fails if Arrow cannot hold one of them,
+    /// like a text that is not UTF-8.
+    #[verifier::external_body]
+    pub fn create<'a, T: ColumnValue<'a>>(values: Vec<Option<T>>) -> (created: Result<
+        Self,
+        StepError,
+    >)
+        ensures
+            created matches Ok(created) ==> created.values() == values@.map_values(
+                |value: Option<T>| value_or_null(value),
             ),
-            NewColumn::LargeIntegers(values) => values@.map_values(
-                |value: Option<i128>|
-                    match value {
-                        Some(value) => Value::Integer(value as int),
-                        None => Value::Null,
-                    },
-            ),
-            NewColumn::Microseconds(values) => values@.map_values(
-                |value: Option<Microseconds>|
-                    match value {
-                        Some(value) => value.sql_value(),
-                        None => Value::Null,
-                    },
-            ),
-            NewColumn::Texts(values) => values@.map_values(|text: Option<Vec<u8>>| text_value(text)),
-        }
+    {
+        trusted_body!(Ok(NewColumn { array: T::create_array(values)? }))
     }
 }
 
-pub open spec fn text_value(text: Option<Vec<u8>>) -> Value {
-    match text {
-        Some(text) => Value::Text(text@),
+pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {
+    match value {
+        Some(value) => value.sql_value(),
         None => Value::Null,
     }
 }
 
-/// A type to read the values of a column as.
+/// A type of the values of a column, to read them from one and to create one.
 pub trait ColumnValue<'a>: Sized {
     /// The SQL value this is.
     spec fn sql_value(self) -> Value;
@@ -150,6 +141,9 @@ pub trait ColumnValue<'a>: Sized {
     /// Reads row `row` of `values`, which is not NULL.
     #[cfg(not(verus_only))]
     fn read_from(values: &'a dyn Array, row: usize) -> Self;
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError>;
 }
 
 impl<'a> ColumnValue<'a> for bool {
@@ -160,6 +154,11 @@ impl<'a> ColumnValue<'a> for bool {
     #[cfg(not(verus_only))]
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_boolean(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        Ok(Arc::new(BooleanArray::from(values)))
     }
 }
 
@@ -173,9 +172,32 @@ impl<'a> ColumnValue<'a> for i64 {
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_integer(values, row)
     }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        Ok(Arc::new(Int64Array::from(values)))
+    }
 }
 
-/// Reads text, as its UTF-8 bytes.
+/// Reads an integer column of any width, which includes `HUGEINT`. Arrow holds it with up to 38
+/// digits.
+impl<'a> ColumnValue<'a> for i128 {
+    open spec fn sql_value(self) -> Value {
+        Value::Integer(self as int)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_large_integer(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        create_large_integers(values)
+    }
+}
+
+/// Text, as its UTF-8 bytes.
 impl<'a> ColumnValue<'a> for &'a [u8] {
     open spec fn sql_value(self) -> Value {
         Value::Text(self@)
@@ -184,6 +206,11 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     #[cfg(not(verus_only))]
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_text(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        create_texts(values)
     }
 }
 
@@ -201,6 +228,12 @@ impl<'a> ColumnValue<'a> for Microseconds {
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_microseconds(values, row)
     }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        let values = values.into_iter().map(|time| time.map(|time| time.0));
+        Ok(Arc::new(TimestampMicrosecondArray::from_iter(values)))
+    }
 }
 
 /// A point in time, as a column of type `TIMESTAMP_NS` holds it: in nanoseconds since the
@@ -216,6 +249,12 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
     #[cfg(not(verus_only))]
     fn read_from(values: &'a dyn Array, row: usize) -> Self {
         read_nanoseconds(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+        let values = values.into_iter().map(|time| time.map(|time| time.0));
+        Ok(Arc::new(TimestampNanosecondArray::from_iter(values)))
     }
 }
 

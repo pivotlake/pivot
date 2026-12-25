@@ -960,13 +960,13 @@ fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (ans
     }
     let AnswerColumns { starts, sums, mins, maxs } = columns;
     let new_columns = vec![
-        NewColumn::Microseconds(starts),
-        NewColumn::LargeIntegers(sums),
-        NewColumn::Integers(mins),
-        NewColumn::Integers(maxs),
+        NewColumn::create(starts)?,
+        NewColumn::create(sums)?,
+        NewColumn::create(mins)?,
+        NewColumn::create(maxs)?,
     ];
     let ghost created = new_columns@;
-    let answer = B::create(new_columns)?;
+    let answer = B::create(new_columns);
     proof {
         let keys = shown.map_values(|i: int| panel.key_of(i));
         let expected = aggregate_each(keys, partial.rows@, panel.by_bucket(), summary_functions());

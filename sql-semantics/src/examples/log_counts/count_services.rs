@@ -12,7 +12,7 @@ use super::super::time_range::TimeRange;
 use crate::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 use crate::batch::{Batch, Microseconds, NewColumn};
 #[cfg(verus_only)]
-use crate::batch::{ColumnValue, is_null_or, text_value};
+use crate::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::chain::ReturnsToWorker;
 #[cfg(verus_only)]
 use crate::expression::{Expression, evaluate};
@@ -68,6 +68,13 @@ proof fn key_is_the_service(row: Row)
     assert(evaluate_group_key(by_service(), row) =~= seq![row[1]]);
 }
 
+pub open spec fn text_value(text: Option<Vec<u8>>) -> Value {
+    match text {
+        Some(text) => Value::Text(text@),
+        None => Value::Null,
+    }
+}
+
 pub struct ServiceCount {
     /// The name in UTF-8. `None` is NULL.
     pub service: Option<Vec<u8>>,
@@ -98,7 +105,7 @@ pub open spec fn hash_of_service(service: Value) -> u64 {
 
 fn hash_service(service: Option<&[u8]>) -> (hash: u64)
     ensures
-        hash == hash_of_service(service_value(service)),
+        hash == hash_of_service(value_or_null(service)),
 {
     match service {
         Some(service) => hash_bytes(service),
@@ -106,16 +113,9 @@ fn hash_service(service: Option<&[u8]>) -> (hash: u64)
     }
 }
 
-spec fn service_value(service: Option<&[u8]>) -> Value {
-    match service {
-        Some(service) => service.sql_value(),
-        None => Value::Null,
-    }
-}
-
-fn as_slice(service: &Option<Vec<u8>>) -> (slice: Option<&[u8]>)
+pub fn as_slice(service: &Option<Vec<u8>>) -> (slice: Option<&[u8]>)
     ensures
-        service_value(slice) == text_value(*service),
+        value_or_null(slice) == text_value(*service),
 {
     match service {
         Some(service) => Some(service.as_slice()),
@@ -125,7 +125,7 @@ fn as_slice(service: &Option<Vec<u8>>) -> (slice: Option<&[u8]>)
 
 fn is_same_service(left: Option<&[u8]>, right: Option<&[u8]>) -> (is_same: bool)
     ensures
-        is_same == (service_value(left) == service_value(right)),
+        is_same == (value_or_null(left) == value_or_null(right)),
 {
     match (left, right) {
         (Some(left), Some(right)) => are_same_bytes(left, right),
@@ -153,14 +153,14 @@ pub open spec fn are_rows_for(rows: Rows, worker: int, worker_count: int) -> boo
 }
 
 /// The counts of the services of some rows.
-struct CountTable {
+pub struct CountTable {
     counts: Vec<ServiceCount>,
     index: HashIndex,
     rows: Ghost<Rows>,
 }
 
 impl CountTable {
-    spec fn is_right(&self) -> bool {
+    pub closed spec fn is_right(&self) -> bool {
         &&& are_counts_of(self.counts@, self.rows@)
         &&& self.index.is_consistent()
         &&& self.index.hashes().len() == self.counts.len()
@@ -170,10 +170,14 @@ impl CountTable {
             )
     }
 
-    fn create() -> (table: Self)
+    pub closed spec fn rows(&self) -> Rows {
+        self.rows@
+    }
+
+    pub fn create() -> (table: Self)
         ensures
             table.is_right(),
-            table.rows@ == Multiset::<Row>::empty(),
+            table.rows() == Multiset::<Row>::empty(),
     {
         let table = CountTable {
             counts: Vec::new(),
@@ -188,14 +192,14 @@ impl CountTable {
     fn find(&self, service: Option<&[u8]>, hash: u64) -> (found: Option<usize>)
         requires
             self.is_right(),
-            hash == hash_of_service(service_value(service)),
+            hash == hash_of_service(value_or_null(service)),
         ensures
             match found {
                 Some(found) => {
                     &&& found < self.counts.len()
-                    &&& text_value(self.counts[found as int].service) == service_value(service)
+                    &&& text_value(self.counts[found as int].service) == value_or_null(service)
                 },
-                None => !keys_of(self.counts@).contains(seq![service_value(service)]),
+                None => !keys_of(self.counts@).contains(seq![value_or_null(service)]),
             },
     {
         let candidates = self.index.list_candidates(hash);
@@ -208,7 +212,7 @@ impl CountTable {
                 forall|j: int|
                     0 <= j < i ==> text_value(
                         self.counts[(#[trigger] candidates[j]) as int].service,
-                    ) != service_value(service),
+                    ) != value_or_null(service),
         {
             let candidate = candidates[i];
             if is_same_service(as_slice(&self.counts[candidate].service), service) {
@@ -216,7 +220,7 @@ impl CountTable {
             }
         }
         proof {
-            let key = seq![service_value(service)];
+            let key = seq![value_or_null(service)];
             if keys_of(self.counts@).contains(key) {
                 let item = keys_of(self.counts@).index_of(key);
                 assert(keys_of(self.counts@)[item][0] == key[0]);
@@ -234,10 +238,10 @@ impl CountTable {
         Result<(), StepError>)
         requires
             old(self).is_right(),
-            hash == hash_of_service(service_value(service)),
+            hash == hash_of_service(value_or_null(service)),
             count == more@.len(),
             count > 0,
-            have_key(more@, by_service(), seq![service_value(service)]),
+            have_key(more@, by_service(), seq![value_or_null(service)]),
         ensures
             result is Ok ==> {
                 &&& final(self).is_right()
@@ -246,7 +250,7 @@ impl CountTable {
     {
         let ghost rows = self.rows@;
         let ghost before = self.counts@;
-        let ghost key = seq![service_value(service)];
+        let ghost key = seq![value_or_null(service)];
         match self.find(service, hash) {
             Some(found) => {
                 let Some(count) = self.counts[found].count.checked_add(count) else {
@@ -708,6 +712,89 @@ proof fn add_rows_of_key(rows: Rows, keys: Seq<Row>, i: int)
     ));
 }
 
+impl CountTable {
+    /// Adds the counts of another worker.
+    pub fn add_all(&mut self, partial: &PartialCounts) -> (result: Result<(), StepError>)
+        requires
+            old(self).is_right(),
+            are_counts_of(partial.counts@, partial.rows@),
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_right()
+                &&& final(self).rows() == old(self).rows().add(partial.rows@)
+            },
+    {
+        let ghost before = self.rows@;
+        let ghost keys = keys_of(partial.counts@);
+        let ghost rows = partial.rows@;
+        proof {
+            assert(rows_with_keys(rows, keys.take(0)) =~= Multiset::empty());
+            assert(before.add(rows_with_keys(rows, keys.take(0))) =~= before);
+        }
+        for i in 0..partial.counts.len()
+            invariant
+                self.is_right(),
+                are_counts_of(partial.counts@, rows),
+                keys == keys_of(partial.counts@),
+                self.rows@ == before.add(rows_with_keys(rows, keys.take(i as int))),
+        {
+            let ServiceCount { service, count } = &partial.counts[i];
+            let ghost group = select_group(rows, by_service(), keys[i as int]);
+            let service = as_slice(service);
+            let hash = hash_service(service);
+            assert(keys[i as int] =~= seq![value_or_null(service)]);
+            self.add(service, hash, *count, Ghost(group))?;
+            proof {
+                add_rows_of_key(rows, keys, i as int);
+                assert(self.rows@ =~= before.add(rows_with_keys(rows, keys.take(i + 1))));
+            }
+        }
+        proof {
+            assert(keys.take(keys.len() as int) =~= keys);
+            assert(rows_with_keys(rows, keys) =~= rows);
+        }
+        Ok(())
+    }
+
+    pub fn into_counts(self) -> (counts: Vec<ServiceCount>)
+        requires
+            self.is_right(),
+        ensures
+            are_counts_of(counts@, self.rows()),
+    {
+        self.counts
+    }
+}
+
+/// The row to return for a count.
+pub open spec fn row_of_count() -> spec_fn(ServiceCount) -> Row {
+    |count: ServiceCount| seq![text_value(count.service), Value::Integer(count.count as int)]
+}
+
+pub proof fn counts_are_the_aggregate(counts: Seq<ServiceCount>, rows: Rows)
+    requires
+        are_counts_of(counts, rows),
+    ensures
+        counts.map_values(row_of_count()).to_multiset() == aggregate(
+            rows,
+            by_service(),
+            count_star(),
+        ),
+{
+    let keys = keys_of(counts);
+    let returned = counts.map_values(row_of_count());
+    let expected = aggregate_each(keys, rows, by_service(), count_star());
+    assert forall|i: int| 0 <= i < counts.len() implies returned[i] == #[trigger] expected[i] by {
+        let group = select_group(rows, by_service(), keys[i]);
+        assert(counts[i].count == group.len());
+        let count = evaluate_aggregates(count_star(), group);
+        assert(count =~= seq![Value::Integer(counts[i].count as int)]);
+        assert(returned[i] =~= keys[i] + count);
+    }
+    assert(returned =~= expected);
+    a_row_for_each_key_is_the_aggregate(keys, rows, by_service(), count_star());
+}
+
 /// Creates a batch with a row for each count.
 fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (answer: Result<
     B,
@@ -726,37 +813,30 @@ fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (ans
         return Err(create_error("more services than a batch has rows"));
     }
     let ghost all = counts@;
-    let mut services: Vec<Option<Vec<u8>>> = Vec::with_capacity(counts.len());
+    let mut services: Vec<Option<&[u8]>> = Vec::with_capacity(counts.len());
     let mut numbers: Vec<Option<i64>> = Vec::with_capacity(counts.len());
-    for count in iter: counts
+    for i in 0..counts.len()
         invariant
-            iter.seq() == all,
-            services.len() == iter.index(),
-            numbers.len() == iter.index(),
-            forall|i: int| 0 <= i < services.len() ==> #[trigger] services[i] == all[i].service,
-            forall|i: int| 0 <= i < numbers.len() ==> #[trigger] numbers[i] == Some(all[i].count),
+            all == counts@,
+            services.len() == i,
+            numbers.len() == i,
+            forall|j: int|
+                0 <= j < i ==> value_or_null(#[trigger] services[j]) == text_value(all[j].service),
+            forall|j: int| 0 <= j < i ==> #[trigger] numbers[j] == Some(all[j].count),
     {
-        services.push(count.service);
-        numbers.push(Some(count.count));
+        services.push(as_slice(&counts[i].service));
+        numbers.push(Some(counts[i].count));
     }
-    let columns = vec![NewColumn::Texts(services), NewColumn::Integers(numbers)];
+    let columns = vec![NewColumn::create(services)?, NewColumn::create(numbers)?];
     let ghost created = columns@;
-    let answer = B::create(columns)?;
+    let answer = B::create(columns);
     proof {
-        let keys = keys_of(all);
         assert forall|i: int| 0 <= i < all.len() implies answer.rows()[i] == #[trigger]
-            aggregate_each(keys, rows@, by_service(), count_star())[i] by {
+            all.map_values(row_of_count())[i] by {
             assert(answer.rows()[i] =~= seq![created[0].values()[i], created[1].values()[i]]);
-            assert(all[i].count == select_group(rows@, by_service(), keys[i]).len());
-            let count = evaluate_aggregates(
-                count_star(),
-                select_group(rows@, by_service(), keys[i]),
-            );
-            assert(count =~= seq![Value::Integer(all[i].count as int)]);
-            assert(answer.rows()[i] =~= keys[i] + count);
         }
-        assert(answer.rows() =~= aggregate_each(keys, rows@, by_service(), count_star()));
-        a_row_for_each_key_is_the_aggregate(keys, rows@, by_service(), count_star());
+        assert(answer.rows() =~= all.map_values(row_of_count()));
+        counts_are_the_aggregate(all, rows@);
     }
     Ok(answer)
 }
@@ -806,40 +886,9 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
         io: &mut OperatorIO,
     ) -> Result<(), StepError> {
         let ghost before = *self;
-        let ghost keys = keys_of(partial.counts@);
-        let ghost rows = partial.rows@;
-        proof {
-            assert(rows_with_keys(rows, keys.take(0)) =~= Multiset::empty());
-            assert(before.table.rows@.add(rows_with_keys(rows, keys.take(0)))
-                =~= before.table.rows@);
-        }
-        for i in 0..partial.counts.len()
-            invariant
-                self.table.is_right(),
-                are_counts_of(partial.counts@, rows),
-                keys == keys_of(partial.counts@),
-                self.table.rows@ == before.table.rows@.add(rows_with_keys(rows, keys.take(i as int))),
-                self.worker_count == before.worker_count,
-                self.is_sent == before.is_sent,
-                self.history == before.history,
-        {
-            let ServiceCount { service, count } = &partial.counts[i];
-            let ghost group = select_group(rows, by_service(), keys[i as int]);
-            let service = as_slice(service);
-            let hash = hash_service(service);
-            assert(keys[i as int] =~= seq![service_value(service)]);
-            self.table.add(service, hash, *count, Ghost(group))?;
-            proof {
-                add_rows_of_key(rows, keys, i as int);
-                assert(self.table.rows@ =~= before.table.rows@.add(
-                    rows_with_keys(rows, keys.take(i + 1)),
-                ));
-            }
-        }
+        self.table.add_all(&partial)?;
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
         proof {
-            assert(keys.take(keys.len() as int) =~= keys);
-            assert(rows_with_keys(rows, keys) =~= rows);
             taking_in_goes_on(before.history@, partial);
             let taken = items_taken(before.history@);
             assert(taken.push(partial).drop_last() =~= taken);
