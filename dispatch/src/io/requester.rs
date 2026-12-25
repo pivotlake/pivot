@@ -1069,6 +1069,17 @@ impl IORequester {
         bytes: usize,
     ) -> crate::io::ReadAheadCharge {
         IO_READS_THIS_TURN.set(IO_READS_THIS_TURN.get() + 1);
+        self.charge_read_ahead_bytes(medium, bytes)
+    }
+
+    /// Count `bytes` against this worker's read-ahead budget for `medium`
+    /// until the returned charge is dropped, and no read against the reads
+    /// this turn may ask for.
+    pub fn charge_read_ahead_bytes(
+        &self,
+        medium: crate::io::ReadMedium,
+        bytes: usize,
+    ) -> crate::io::ReadAheadCharge {
         self.read_ahead_budget(medium).charge(bytes)
     }
 
@@ -4265,5 +4276,18 @@ mod tests {
             locations[1].bytes.concat(),
             (0..20).map(pattern).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn bytes_charged_without_a_read_fill_the_budget_and_leave_the_turn_its_reads() {
+        let mut requester = IORequester::default();
+        requester.force_read_ahead_budget(crate::io::ReadMedium::Network, 30);
+
+        let _charge = requester.charge_read_ahead_bytes(crate::io::ReadMedium::Network, 30);
+        let has_room = requester.has_read_ahead_room(crate::io::ReadMedium::Network);
+        let reads_left = std::iter::from_fn(|| requester.try_count_read_this_turn().then_some(()));
+
+        assert!(!has_room);
+        assert_eq!(reads_left.count(), MAX_IO_READS_PER_TURN);
     }
 }

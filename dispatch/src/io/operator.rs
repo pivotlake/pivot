@@ -364,6 +364,21 @@ impl<'a> OperatorIO<'a> {
         self.requester.borrow().charge_read_ahead(medium, bytes)
     }
 
+    /// Count `bytes` against this worker's read-ahead budget for `medium`
+    /// until the returned charge is dropped, and no read against the reads
+    /// its turn may ask for. For an item with several reads, each counted as
+    /// it is asked for (see
+    /// [`try_count_read_this_turn`](Self::try_count_read_this_turn)).
+    pub fn charge_read_ahead_bytes(
+        &self,
+        medium: crate::io::ReadMedium,
+        bytes: usize,
+    ) -> crate::io::ReadAheadCharge {
+        self.requester
+            .borrow()
+            .charge_read_ahead_bytes(medium, bytes)
+    }
+
     /// Whether this worker has asked for less than its read-ahead budget for
     /// `medium`.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {

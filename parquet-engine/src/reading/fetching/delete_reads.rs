@@ -50,8 +50,12 @@ pub(super) struct DeleteReadState {
     /// Where a read of positions that has come back is handed on, for any
     /// worker to decode.
     fetched_sender: SharedWorkQueueSender<FetchedPositions>,
-    /// The Parquet files of positions, of a file this fetcher claimed, that
-    /// wait for a turn with a read left, each with the deletes of that file.
+    /// The Parquet files of positions, of a file this fetcher claimed, still
+    /// to be asked for, each with the deletes of that file. They are not all
+    /// asked for at once because a worker's turn may ask for only so many
+    /// reads (see [`OperatorIO::try_count_read_this_turn`]), so that many
+    /// small reads do not keep it from its CPU work; a data file can have
+    /// more files of positions than that.
     queued_positions_files: VecDeque<(DeletedPositionsFile, Arc<FileDeletesInProgress>)>,
     /// The reads of positions on their way.
     in_flight: HashMap<ReadRequestId, InFlightPositionsRead>,
@@ -82,7 +86,7 @@ impl DeleteReadStateFactory {
 
 impl DeleteReadState {
     /// Whether a Parquet file of positions, of a file this fetcher claimed,
-    /// waits for a turn with a read left.
+    /// is still to be asked for.
     pub(super) fn has_queued_positions_files(&self) -> bool {
         !self.queued_positions_files.is_empty()
     }
@@ -96,9 +100,9 @@ impl DeleteReadState {
     /// file counts against the read-ahead budget of `read_medium`, and holds
     /// its place in a Top-N scan's allowance, until then.
     ///
-    /// The objects are asked for as the reads a turn may ask for allow: the
-    /// first with the file's charge, which counts one read, and the others
-    /// one read each, those the turn has none left for on the turns after.
+    /// The objects are asked for as the reads a turn may ask for allow, each
+    /// counting one read: a blob at once, and the Parquet files in their
+    /// order, those the turn has no read left for on the turns after.
     pub(super) fn read_file_deletes(
         &mut self,
         file: FileAwaitingDeletes,
@@ -146,31 +150,31 @@ impl DeleteReadState {
                     .iter()
                     .map(|positions_file| positions_file.get_byte_range().len)
                     .sum();
+                assert!(
+                    !files_to_read.is_empty(),
+                    "a file whose deleted rows are not all cached has a file of positions to read"
+                );
+                // Each read is counted against the turn as it is asked for.
                 let read_ahead_charge =
-                    io.charge_read_ahead(read_medium, position_bytes + row_group_bytes);
+                    io.charge_read_ahead_bytes(read_medium, position_bytes + row_group_bytes);
                 let pending_release = PendingFileRelease::new(file, read_ahead_charge, key);
                 let shared_deleted_positions = Arc::new(FileDeletesInProgress::new(
                     pending_release,
                     files_to_read.len(),
                     partial.map(|partial| partial.deleted),
                 ));
-                let mut files_to_read = files_to_read.into_iter();
-                let first_file = files_to_read.next().expect(
-                    "a file whose deleted rows are not all cached has a file of positions to read",
-                );
-                // The file's charge counted this read against the turn.
-                self.read_positions_file(first_file, shared_deleted_positions.clone(), io)?;
-                let waiting_files = files_to_read
+                let queued_files = files_to_read
+                    .into_iter()
                     .map(|positions_file| (positions_file, shared_deleted_positions.clone()));
-                self.queued_positions_files.extend(waiting_files);
+                self.queued_positions_files.extend(queued_files);
                 self.read_queued_positions_files(io)?;
                 Ok(())
             }
         }
     }
 
-    /// Ask for the Parquet files of positions that wait for a turn with a
-    /// read left, as many as this turn has reads left for, each counting
+    /// Ask for the Parquet files of positions still to be asked for, in
+    /// their order, as many as this turn has reads left for, each counting
     /// one. A file with no bytes is kept without a read and counts none.
     /// No room is asked of the read-ahead budget: their data file's charge
     /// already counts their bytes, and is given back only once the
