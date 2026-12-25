@@ -103,7 +103,7 @@ impl DeleteReadState {
     /// The objects are asked for as the reads a turn may ask for allow, each
     /// counting one read: a blob at once, and the delete files in their
     /// order, those the turn has no read left for on the turns after.
-    pub(super) fn read_data_file_deletes(
+    pub(super) fn read_deletes_of_data_file(
         &mut self,
         data_file: DataFileAwaitingDeletes,
         read_medium: ReadMedium,

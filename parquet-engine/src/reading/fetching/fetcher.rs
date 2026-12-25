@@ -114,7 +114,7 @@
 //!    cache does not keep the rows whole, the data file goes to the
 //!    deleted-rows cache misses (2a). When the fetcher asks for a read
 //!    (`issue_next_read`), it takes the data file from 2a or 3.
-//! 3. [`DeleteReadState::read_data_file_deletes`] asks the cache once more,
+//! 3. [`DeleteReadState::read_deletes_of_data_file`] asks the cache once more,
 //!    and releases the data file with no read and no charge if its rows are
 //!    whole there. Otherwise it counts the data file against the read-ahead
 //!    budget once: the objects it is to read, and the row groups that will
@@ -289,7 +289,7 @@ impl<R> RowGroupFetcher<R> {
             Some(FetcherInput::DataFileAwaitingDeletes(data_file)) => {
                 let read_medium = self.read_medium;
                 let delete_reads = self.expect_delete_reads();
-                delete_reads.read_data_file_deletes(data_file, read_medium, io)?;
+                delete_reads.read_deletes_of_data_file(data_file, read_medium, io)?;
             }
         }
         Ok(WorkStatus::Ran)
