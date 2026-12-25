@@ -53,19 +53,21 @@ impl NumericAggregate {
         Ok(format!("AggregateFunction::{function}({argument})"))
     }
 
-    fn define_sum(
-        &self,
+    /// Writes down the sum of `argument`.
+    pub(crate) fn define_sum_of(
+        argument: &Expression,
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
-        match self.argument.result_type()? {
-            Type::Float32 | Type::Float64 => self.define_value("SumOfFloats", parameters),
+        let argument_type = argument.result_type()?;
+        let argument = argument.define_value(parameters)?;
+        Ok(match argument_type {
+            Type::Float32 | Type::Float64 => format!("AggregateFunction::SumOfFloats({argument})"),
             Type::Decimal { scale, .. } => {
-                let argument = self.argument.define_value(parameters)?;
                 let fields = [("argument", argument), ("scale", scale.to_string())];
-                Ok(write_fields("AggregateFunction::SumOfDecimals", &fields))
+                write_fields("AggregateFunction::SumOfDecimals", &fields)
             }
-            _ => self.define_value("Sum", parameters),
-        }
+            _ => format!("AggregateFunction::Sum({argument})"),
+        })
     }
 }
 
@@ -136,7 +138,7 @@ impl AggregateFunc {
         match self {
             AggregateFunc::CountStar(_) => Ok("AggregateFunction::CountStar".to_string()),
             AggregateFunc::Count(count) => count.define_value("Count", parameters),
-            AggregateFunc::Sum(sum) => sum.define_sum(parameters),
+            AggregateFunc::Sum(sum) => NumericAggregate::define_sum_of(&sum.argument, parameters),
             AggregateFunc::Min(min) => min.define_value("Min", parameters),
             AggregateFunc::Max(max) => max.define_value("Max", parameters),
             AggregateFunc::CountDistinct(count) => count.define_value("CountDistinct", parameters),

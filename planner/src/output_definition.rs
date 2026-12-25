@@ -114,7 +114,7 @@ impl DefinitionParameters {
     }
 
     /// Makes a number of rows an argument of the definition.
-    fn add_count(&mut self, count: usize) -> Result<String, Error> {
+    pub(crate) fn add_count(&mut self, count: usize) -> Result<String, Error> {
         let count = i64::try_from(count).map_err(|_| Error::TooManyRows(count))?;
         let value: ArrayRef = Arc::new(Int64Array::from(vec![count]));
         let name = self.add_constant(&Scalar::new(value), &Type::Int64);
@@ -260,6 +260,7 @@ use sql_semantics::sql::operator::*;
 use sql_semantics::sql::order::*;
 use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
+use sql_semantics::sql::window::*;
 use vstd::prelude::*;
 
 verus! {{
@@ -412,6 +413,11 @@ impl PlanNode {
                 let input = self.inputs[0].define_output(parameters)?;
                 distinct.define_output(input, parameters)
             }
+            Operator::Window(window) => {
+                let input_types = self.inputs[0].output_types()?;
+                let input = self.inputs[0].define_output(parameters)?;
+                window.define_output(input, &input_types, parameters)
+            }
             Operator::Unnest(unnest) => {
                 let input = self.inputs[0].define_output(parameters)?;
                 unnest.define_output(input, parameters)
@@ -439,15 +445,27 @@ fn define_sort(
         .map(|order_by| {
             let expression = order_by.expression.define_value(parameters)?;
             let is_descending = matches!(order_by.direction, OrderByDirection::Desc);
-            let fields = [
-                ("expression", expression),
-                ("is_descending", is_descending.to_string()),
-                ("has_nulls_first", order_by.nulls_first.to_string()),
-            ];
-            Ok(write_fields("SortKey", &fields))
+            Ok(write_sort_key(
+                expression,
+                is_descending,
+                order_by.nulls_first,
+            ))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(write_call("sort", &[input, write_sequence(&keys)]))
+}
+
+pub(crate) fn write_sort_key(
+    expression: String,
+    is_descending: bool,
+    has_nulls_first: bool,
+) -> String {
+    let fields = [
+        ("expression", expression),
+        ("is_descending", is_descending.to_string()),
+        ("has_nulls_first", has_nulls_first.to_string()),
+    ];
+    write_fields("SortKey", &fields)
 }
 
 /// Both numbers are constants, so that one definition is for any page of a result.

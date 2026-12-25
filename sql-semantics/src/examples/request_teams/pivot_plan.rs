@@ -10,6 +10,7 @@ use sql_semantics::sql::operator::*;
 use sql_semantics::sql::order::*;
 use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
+use sql_semantics::sql::window::*;
 use vstd::prelude::*;
 
 verus! {

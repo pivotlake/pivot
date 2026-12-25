@@ -1,8 +1,8 @@
 //! Facts that the proofs of several operators share. Verus checks all of them, so none
 //! has to be trusted.
 //!
-//! Most of `properties` and `join_properties` is there to check the definitions in `sql`: they
-//! have facts that must hold if they are right.
+//! Most of `properties`, `join_properties` and `window_properties` is there to check the
+//! definitions in `sql`: they have facts that must hold if those are right.
 
 pub mod aggregated_values;
 pub mod arrivals;
@@ -12,3 +12,4 @@ pub mod joined_rows;
 pub mod projected_rows;
 pub mod properties;
 pub mod row_bags;
+pub mod window_properties;

@@ -4,7 +4,10 @@
 //! input's columns followed by one column per function.
 
 use crate::compile::Error;
-use crate::expression::{CompareType, Expression};
+use crate::expression::{CompareType, Expression, NumericAggregate, Ref};
+use crate::output_definition::{
+    self, DefinitionParameters, write_call, write_fields, write_sequence, write_sort_key,
+};
 use crate::types::Type;
 use arrow::compute::cast;
 use arrow_array::cast::AsArray;
@@ -171,6 +174,93 @@ impl Window {
         };
         let limit = u64::try_from(limit).ok().filter(|&limit| limit >= 1)?;
         Some((column.column_idx, limit))
+    }
+
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        input_types: &[Type],
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let partition_by = self.partition_by.iter();
+        let partition_by: Vec<String> = partition_by
+            .map(|column| format!("Expression::Column({column})"))
+            .collect();
+        let order_by = self.order_by.iter();
+        let order_by: Vec<String> = order_by
+            .map(|key| {
+                let expression = format!("Expression::Column({})", key.column_idx());
+                write_sort_key(expression, key.descending(), key.nulls_first())
+            })
+            .collect();
+        let functions = self
+            .functions
+            .iter()
+            .map(|function| Self::define_function(function, input_types, parameters))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = write_call(
+            "window",
+            &[
+                input,
+                write_sequence(&partition_by),
+                write_sequence(&order_by),
+                write_sequence(&functions),
+            ],
+        );
+        let rows = parameters.add_choice_of_rows(outputs);
+
+        let Some(row_limit) = &self.row_limit else {
+            return Ok(rows);
+        };
+        let limit = usize::try_from(row_limit.limit).expect("a usize has 64 bits");
+        let is_within_limit = CompareType::LessEqual.define_comparison(
+            &format!(
+                "Expression::Column({})",
+                input_types.len() + row_limit.function_index
+            ),
+            &format!("Expression::Constant({})", parameters.add_count(limit)?),
+        );
+        Ok(write_call(
+            "filter",
+            &[rows, write_sequence(&[is_within_limit])],
+        ))
+    }
+
+    fn define_function(
+        function: &WindowFunction,
+        input_types: &[Type],
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let (name, column, offset) = match *function {
+            WindowFunction::RowNumber => return Ok("WindowFunction::RowNumber".to_string()),
+            WindowFunction::Rank => return Ok("WindowFunction::Rank".to_string()),
+            WindowFunction::DenseRank => return Ok("WindowFunction::DenseRank".to_string()),
+            WindowFunction::PercentRank => return Ok("WindowFunction::PercentRank".to_string()),
+            WindowFunction::Lag { column, offset } => ("WindowFunction::Lag", column, offset),
+            WindowFunction::Lead { column, offset } => ("WindowFunction::Lead", column, offset),
+            WindowFunction::RunningSum {
+                column,
+                through_tie_group,
+            } => {
+                let argument = Expression::Ref(Ref {
+                    column_idx: column,
+                    return_type: input_types[column].clone(),
+                    name: None,
+                });
+                let sum = NumericAggregate::define_sum_of(&argument, parameters)?;
+                let fields = [
+                    ("function", sum),
+                    ("includes_ties", through_tie_group.to_string()),
+                ];
+                return Ok(write_fields("WindowFunction::Running", &fields));
+            }
+        };
+        let offset = usize::try_from(offset).expect("a usize has 64 bits");
+        let fields = [
+            ("argument", format!("Expression::Column({column})")),
+            ("offset", parameters.add_count(offset)?),
+        ];
+        Ok(write_fields(name, &fields))
     }
 
     pub(crate) fn compile(

@@ -442,10 +442,28 @@ fn numbers_the_columns_of_conditions_on_both_sides(mut testing_planner: TestingP
 }
 
 #[rstest]
+fn defines_window_functions(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT a, lag(b, 2) OVER latest, sum(a) OVER latest FROM example_table
+        WINDOW latest AS (PARTITION BY b ORDER BY a DESC NULLS LAST)
+        QUALIFY row_number() OVER latest <= 3";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains("PossibleRows{|output:Rows|holds_for_one_of(window(project("));
+    assert!(output.contains("is_descending:true,has_nulls_first:false,"));
+    assert!(output.contains("WindowFunction::RowNumber,"));
+    assert!(output.contains("WindowFunction::Lag{argument:Expression::Column("));
+    assert!(output.contains("WindowFunction::Running{function:AggregateFunction::Sum("));
+    assert!(output.contains("includes_ties:true,"));
+    assert!(output.contains("filter(rows_0,seq![Expression::Compare{"));
+}
+
+#[rstest]
 fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output();
 
-    let window = define("SELECT row_number() OVER (ORDER BY a) FROM example_table");
+    let values = define("SELECT * FROM (VALUES (1), (2))");
 
-    assert!(matches!(window, Err(Error::UndefinedOperator(_))));
+    assert!(matches!(values, Err(Error::UndefinedOperator(_))));
 }
