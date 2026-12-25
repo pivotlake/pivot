@@ -96,6 +96,20 @@ pub struct FilePageLocations {
 }
 
 impl FilePageLocations {
+    /// The page locations of a file none of whose offset indexes is read: no
+    /// chunk of `footer` lists a page, so each is read whole.
+    pub(crate) fn without_offset_indexes(footer: &FileMetaData) -> Self {
+        let chunk_count = footer
+            .row_groups
+            .iter()
+            .map(|group| group.columns.len())
+            .sum();
+        Self {
+            pages: Vec::new(),
+            chunk_ends: vec![0; chunk_count],
+        }
+    }
+
     /// Merge adjacent indexes, even if the file stores them in a different
     /// order from its chunks. Never request row data between distant indexes.
     pub(crate) fn offset_index_ranges(footer: &FileMetaData) -> Vec<FileRange> {

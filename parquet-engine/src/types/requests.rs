@@ -3,8 +3,8 @@ use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
 use bytes::Bytes;
-use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadResponse};
-use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
+use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadData, ReadResponse};
+use dispatch::memory::{DecompressedPage, MultiBufferReader, ReaderPosition, Segment, memory_ctx};
 
 /// A row group's read as the fetcher issues it: for each projected leaf, the
 /// pages the decompressed cache already held when the read was planned and the
@@ -63,9 +63,28 @@ pub enum CachedColumnChunk {
     },
 }
 
+/// The segments of `range` when no page of it is taken from the decompressed
+/// cache: all of it is left to read.
+fn list_uncached_range(range: FileRange) -> Vec<Segment<DecompressedPage>> {
+    if range.len == 0 {
+        return Vec::new();
+    }
+    vec![Segment::Gap {
+        offset: range.offset,
+        len: range.len,
+    }]
+}
+
 impl RowGroupRequest {
-    /// Reuse resident decompressed pages and ask dispatch for the remaining bytes.
+    /// Reuse resident decompressed pages and ask dispatch for the remaining
+    /// bytes. A row group that
+    /// [skips the decompressed cache](QueryRowGroupMetadata::skip_decompressed_cache)
+    /// takes no page from it and asks for every byte.
     pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
+        assert!(
+            !metadata_handle.awaits_deleted_rows(),
+            "a row group is read once the positions deleted from its file are"
+        );
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf
@@ -81,8 +100,13 @@ impl RowGroupRequest {
                 }
                 let mut parts = Vec::new();
                 let mut request_range = |range: FileRange| {
-                    let cache = &memory_ctx().page_caches().decompressed;
-                    for segment in cache.get_range(&open_file, range.offset, range.len) {
+                    let segments = if metadata_handle.uses_decompressed_cache() {
+                        let cache = &memory_ctx().page_caches().decompressed;
+                        cache.get_range(&open_file, range.offset, range.len)
+                    } else {
+                        list_uncached_range(range)
+                    };
+                    for segment in segments {
                         parts.push(match segment {
                             Segment::Cached {
                                 offset,
@@ -183,10 +207,21 @@ impl RowGroupRequest {
         response: Option<ReadResponse>,
         read_ahead_charge: Option<ReadAheadCharge>,
     ) -> RowGroupBuffer {
-        let mut resolved = response
+        let resolved = response
             .map(|response| response.into_locations())
-            .unwrap_or_default()
-            .into_iter();
+            .unwrap_or_default();
+        self.into_row_group_buffer_of(resolved, read_ahead_charge)
+    }
+
+    /// [`into_row_group_buffer`](Self::into_row_group_buffer) with the
+    /// requested ranges as `resolved` holds them: one entry per
+    /// [range left to read](Self::file_ranges), in the same order.
+    pub(crate) fn into_row_group_buffer_of(
+        self,
+        resolved: Vec<ReadData>,
+        read_ahead_charge: Option<ReadAheadCharge>,
+    ) -> RowGroupBuffer {
+        let mut resolved = resolved.into_iter();
         let columns = self
             .columns
             .into_iter()

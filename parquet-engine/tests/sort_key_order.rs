@@ -22,7 +22,8 @@ use parquet_engine::writing::ROW_GROUP_ROWS;
 mod upload;
 use parquet_engine::writing::compactions::{MultipartError, SortKeyOrderError};
 use parquet_engine::{
-    ParquetTable, QueryRowGroupMetadata, RowSelection, TableColumns, load_file_row_groups,
+    DeletedPositionsBlob, DeletionBitmap, FileDeletes, ParquetTable, QueryRowGroupMetadata,
+    RowSelection, TableColumns, load_file_row_groups,
 };
 use tempfile::TempDir;
 use upload::compact;
@@ -576,7 +577,22 @@ fn rejects_deleted_rows() {
     let mut files =
         load_file_row_groups(test_dispatcher(), &[file], TableColumns::by_name([])).unwrap();
     let mut input = files.pop().unwrap();
-    input.mark_deleted_rows([1].into_iter().collect());
+    let deleted_positions = FileDeletes::Blob(DeletedPositionsBlob {
+        slice: object_storage::FileSlice {
+            file: DataFile::local(directory.path().join("deleted.bin"), 8),
+            range: FileRange::new(0, 8),
+        },
+        open: Arc::new(|bytes, row_count| {
+            let len = bytes.len();
+            Ok(DeletionBitmap::from_roaring(
+                bytes,
+                0..len,
+                Some(row_count),
+            )?)
+        }),
+        deleted_row_count: None,
+    });
+    input.mark_deletes(deleted_positions);
     let table = Arc::new(ParquetTable::new(input.row_groups));
 
     let outcomes = [vec![], vec!["key".into()]].map(|keys| compact(&table, &keys, None));
