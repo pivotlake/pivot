@@ -30,7 +30,7 @@
 /// is read from (see
 /// [`ParquetTable::get_read_medium`](crate::ParquetTable::get_read_medium)),
 /// whether it asks for reads ahead of its worker's CPU work, the factory of
-/// the receiver of the expected reads (a table scan's
+/// the receiver of what it is to read (a table scan's
 /// [`table_source::ReadInjectorFactory`], or the queue a late
 /// materialization's materializer or a compaction sends row groups to), the
 /// queue of row-group cache misses every worker's fetcher pushes to and
@@ -40,7 +40,7 @@
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
-    expected_reads_factory: ReadsReceiverFactory,
+    reads_receiver_factory: ReadsReceiverFactory,
     /// Shared by the workers that release non-key reads in request order.
     release_order: Option<std::sync::Arc<ReleaseOrder>>,
     populate_cache: bool,
@@ -54,13 +54,13 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
     pub fn new(
         read_medium: dispatch::io::ReadMedium,
         reads_ahead_of_cpu_work: bool,
-        expected_reads_factory: ReadsReceiverFactory,
+        reads_receiver_factory: ReadsReceiverFactory,
         row_group_cache_misses: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
     ) -> Self {
         Self {
             read_medium,
             reads_ahead_of_cpu_work,
-            expected_reads_factory,
+            reads_receiver_factory,
             release_order: None,
             populate_cache: true,
             row_group_cache_misses: Some(row_group_cache_misses),
@@ -94,7 +94,7 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         Self {
             read_medium,
             reads_ahead_of_cpu_work: true,
-            expected_reads_factory: requests,
+            reads_receiver_factory: requests,
             release_order,
             populate_cache: false,
             row_group_cache_misses: None,
@@ -120,7 +120,7 @@ where
             self.reads_ahead_of_cpu_work,
             // Built for the same operator, so what it skips is reported as
             // the fetcher's.
-            dispatch::RootChannelFactory::build(self.expected_reads_factory, context),
+            dispatch::RootChannelFactory::build(self.reads_receiver_factory, context),
             self.populate_cache,
             self.row_group_cache_misses
                 .map(dispatch::ChannelFactory::build),

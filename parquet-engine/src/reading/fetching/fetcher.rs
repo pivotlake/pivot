@@ -157,12 +157,12 @@ type CacheMissQueue = (
     SharedWorkQueueReceiver<QueryRowGroupMetadata>,
 );
 
-/// `ReadsReceiver` is the source of the expected reads: a table scan's read
-/// injector, or the queue a late materialization or a compaction
-/// sends row groups to as the dataflow runs. It hands out what the fetcher's
-/// input channel does: a table scan's claims, which the fetcher builds the
-/// metadata of as it takes them, or the metadata whoever sent a row group
-/// built (see [`FetcherInput`]).
+/// `ReadsReceiver` is where the fetcher takes what it is to read: a table
+/// scan's read injector, or the queue a late materialization or a
+/// compaction sends row groups to as the dataflow runs. It hands out what
+/// the fetcher's input channel does: a table scan's claims, which the
+/// fetcher builds the metadata of as it takes them, or the metadata whoever
+/// sent a row group built (see [`FetcherInput`]).
 pub struct RowGroupFetcher<ReadsReceiver> {
     /// The medium the table is read from, whose read-ahead budget the
     /// fetcher's reads count against.
@@ -172,8 +172,10 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     reads_ahead_of_cpu_work: bool,
     /// Created on the first direct read so idle workers reserve no ring buffers.
     read_allocator: Option<SlabAllocator>,
-    /// The expected reads: what is expected to need a read.
-    expected_reads: ReadsReceiver,
+    /// Where the fetcher takes what it is to read: a table scan's read
+    /// injector, which hands out what the scan expected to need a read, or
+    /// the queue a late materialization or a compaction sends row groups to.
+    reads_receiver: ReadsReceiver,
     populate_cache: bool,
     /// The row-group cache misses: the row groups expected to be in memory
     /// that need a read after all, shared by the workers' fetchers. `None`
@@ -202,7 +204,7 @@ impl<R> RowGroupFetcher<R> {
     pub(super) fn new(
         read_medium: ReadMedium,
         reads_ahead_of_cpu_work: bool,
-        expected_reads: R,
+        reads_receiver: R,
         populate_cache: bool,
         row_group_cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
@@ -213,7 +215,7 @@ impl<R> RowGroupFetcher<R> {
             read_medium,
             reads_ahead_of_cpu_work,
             read_allocator: None,
-            expected_reads,
+            reads_receiver,
             populate_cache,
             row_group_cache_misses,
             delete_reads,
@@ -292,10 +294,10 @@ impl<R> RowGroupFetcher<R> {
         {
             return Some(FetcherInput::RowGroup(row_group));
         }
-        let expected_reads = &self.expected_reads;
-        let claimed = expected_reads
+        let reads_receiver = &self.reads_receiver;
+        let claimed = reads_receiver
             .try_recv()
-            .or_else(|| expected_reads.steal())?;
+            .or_else(|| reads_receiver.steal())?;
         Some(claimed.into())
     }
 
@@ -493,7 +495,7 @@ where
     /// of positions this fetcher has still to ask for.
     fn has_pending_work(&self) -> bool {
         !self.fetched_row_groups.is_empty()
-            || !self.expected_reads.is_empty()
+            || !self.reads_receiver.is_empty()
             || self
                 .row_group_cache_misses
                 .as_ref()
