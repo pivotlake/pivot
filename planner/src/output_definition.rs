@@ -231,6 +231,15 @@ impl PlanNode {
                 let input = self.inputs[0].define_output(parameters)?;
                 aggregate.define_output(input, parameters)
             }
+            Operator::Join(join) => {
+                let [probe, build] = self.inputs.as_slice() else {
+                    unreachable!("a join has two inputs")
+                };
+                let probe_column_count = probe.output_types()?.len();
+                let probe = probe.define_output(parameters)?;
+                let build = build.define_output(parameters)?;
+                join.define_output(probe, build, probe_column_count, parameters)
+            }
             other => Err(Error::UndefinedOperator(other.to_string())),
         }
     }

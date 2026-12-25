@@ -114,13 +114,13 @@ impl Input {
 
     /// Defines the scan as reading every row of the table. It may skip rows that the
     /// filters pushed into it rule out, but the plan still has those filters above the
-    /// scan, so it returns the same rows either way. The same goes for a dynamic filter:
-    /// it rules out rows that the operator which publishes it would drop.
+    /// scan, so it returns the same rows either way. The same goes for a dynamic or a
+    /// key-bitset filter: it rules out rows that the operator which publishes it would drop.
     pub(crate) fn define_output(
         &self,
         parameters: &mut DefinitionParameters,
     ) -> Result<String, output_definition::Error> {
-        if !self.key_bitset_filters.is_empty() || self.emit_row_group_metadata {
+        if self.emit_row_group_metadata {
             return Err(output_definition::Error::DependentScan(self.to_string()));
         }
         let table_columns = self.table.columns();

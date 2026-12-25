@@ -19,7 +19,9 @@
 
 use crate::compile::{Error, ExprEvalFn, RuntimeFilterSlots};
 use crate::dynamic_filter::JoinProducedFilter;
-use crate::expression::Expression;
+use crate::expression::{CompareType, Expression};
+use crate::operator::Projection;
+use crate::output_definition::{self, DefinitionParameters, indent, write_sequence};
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::Field;
@@ -163,6 +165,47 @@ impl fmt::Display for Join {
 }
 
 impl Join {
+    /// Writes down the pairs of a probe and a build row that have the same keys. In a pair, the
+    /// `probe_column_count` columns of the probe row come first.
+    pub(crate) fn define_output(
+        &self,
+        probe: String,
+        build: String,
+        probe_column_count: usize,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        if !matches!(self.kind, JoinKind::Inner) || !self.residual_filters.is_empty() {
+            return Err(output_definition::Error::UndefinedOperator(
+                self.to_string(),
+            ));
+        }
+        let pairs = format!("product(\n{},\n{},\n)", indent(&probe), indent(&build));
+        let conditions: Vec<String> = self
+            .probe_keys
+            .iter()
+            .zip(&self.build_keys)
+            .map(|(probe_key, build_key)| {
+                CompareType::Equal.define_comparison(
+                    &format!("Expression::Column({probe_key})"),
+                    &format!("Expression::Column({})", probe_column_count + build_key),
+                )
+            })
+            .collect();
+        let matches = format!(
+            "filter(\n{},\n{},\n)",
+            indent(&pairs),
+            indent(&write_sequence(&conditions))
+        );
+        let types = self
+            .probe_column_types
+            .iter()
+            .chain(&self.build_column_types);
+        let build_output = self.build_output.iter().map(|i| probe_column_count + i);
+        let columns = self.probe_output.iter().copied().chain(build_output);
+        let columns = columns.zip(types.map(|(column_type, _)| column_type.clone()));
+        Projection::of_columns(columns).define_output(matches, parameters)
+    }
+
     pub(crate) fn compile(
         &self,
         probe: RecordBatchOperatorSpec,

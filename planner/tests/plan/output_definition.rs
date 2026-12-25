@@ -176,6 +176,25 @@ fn defines_an_order_and_any_page_of_it(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn defines_a_join_as_the_pairs_that_pass_its_conditions(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT l.b, r.name FROM example_table l
+        JOIN example_table r ON l.a = r.a AND l.b = r.b WHERE r.a > 1";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    let compare = |left: usize, right: usize| {
+        format!(
+            "Expression::Compare{{left:Box::new(Expression::Column({left})),\
+             compare_type:CompareType::Equal,right:Box::new(Expression::Column({right})),}}"
+        )
+    };
+    assert!(output.contains("project(filter(product("));
+    assert!(output.contains(&format!("seq![{},{},]", compare(0, 3), compare(1, 4))));
+    assert_eq!(definition.tables.len(), 2);
+}
+
+#[rstest]
 fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output().unwrap();
 
@@ -197,8 +216,12 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
     let arithmetic = define("SELECT a + 1 FROM example_table");
     let limit_in_subquery =
         define("SELECT count(*) FROM (SELECT a FROM example_table ORDER BY b LIMIT 2) GROUP BY a");
+    let left_join =
+        define("SELECT l.b, r.b FROM example_table l LEFT JOIN example_table r ON l.a = r.a");
+    let join_on_two_sides = define(
+        "SELECT l.b, r.b FROM example_table l JOIN example_table r ON l.a = r.a AND l.b < r.b",
+    );
     let average = define("SELECT avg(a) FROM example_table GROUP BY b");
-    let join = define("SELECT one.a FROM example_table one JOIN example_table two USING (b)");
 
     assert!(matches!(offset, Err(Error::UndefinedOperator(_))));
     assert!(matches!(arithmetic, Err(Error::UndefinedExpression(_))));
@@ -206,6 +229,10 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
         limit_in_subquery,
         Err(Error::UndefinedOperator(_))
     ));
+    assert!(matches!(left_join, Err(Error::UndefinedOperator(_))));
+    assert!(matches!(
+        join_on_two_sides,
+        Err(Error::UndefinedOperator(_))
+    ));
     assert!(average.is_err());
-    assert!(join.is_err());
 }

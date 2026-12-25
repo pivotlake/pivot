@@ -111,7 +111,7 @@ impl Compare {
 
 impl CompareType {
     /// Writes down the comparison of two values, given what was written down for each.
-    pub(super) fn define_comparison(&self, left: &str, right: &str) -> String {
+    pub(crate) fn define_comparison(&self, left: &str, right: &str) -> String {
         let compare_type = match self {
             CompareType::Equal => "Equal",
             CompareType::NotEqual => "NotEqual",
