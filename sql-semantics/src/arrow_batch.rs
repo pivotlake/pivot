@@ -2,10 +2,14 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds};
+use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
+use crate::step::StepError;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
-use arrow_array::{Array, RecordBatch, RecordBatchOptions, UInt32Array, downcast_integer_array};
+use arrow_array::{
+    Array, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray, UInt32Array,
+    downcast_integer_array,
+};
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, Schema};
 use arrow_select::concat::concat_batches;
@@ -47,8 +51,35 @@ impl Batch for RecordBatch {
             .expect("both batches have as many rows")
     }
 
+    fn create(columns: Vec<NewColumn>) -> Result<Self, StepError> {
+        let columns = columns
+            .into_iter()
+            .map(create_column)
+            .collect::<Result<Vec<_>, StepError>>()?;
+        let columns = columns
+            .into_iter()
+            .enumerate()
+            .map(|(i, column)| (i.to_string(), column, true));
+        Ok(RecordBatch::try_from_iter_with_nullable(columns)
+            .expect("the columns have as many values"))
+    }
+
     fn concat(batches: Vec<Self>) -> Self {
         concat_batches(&batches[0].schema(), &batches).expect("the batches have the same columns")
+    }
+}
+
+fn create_column(column: NewColumn) -> Result<ArrayRef, StepError> {
+    match column {
+        NewColumn::Integers(values) => Ok(Arc::new(Int64Array::from(values))),
+        NewColumn::Texts(values) => {
+            let texts = values
+                .iter()
+                .map(|text| text.as_deref().map(str::from_utf8).transpose())
+                .collect::<Result<StringViewArray, _>>();
+            let texts = texts.map_err(|error| StepError::Operator(error.into()))?;
+            Ok(Arc::new(texts))
+        }
     }
 }
 

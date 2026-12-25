@@ -4,6 +4,7 @@
 use crate::arrow_batch::{
     read_boolean, read_integer, read_microseconds, read_nanoseconds, read_text,
 };
+use crate::step::StepError;
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
 #[cfg(not(verus_only))]
@@ -69,6 +70,21 @@ pub trait Batch: Sized {
             ),
     ;
 
+    /// A batch with new values. Fails if a text is not UTF-8.
+    fn create(columns: Vec<NewColumn>) -> (created: Result<Self, StepError>)
+        requires
+            columns.len() > 0,
+            columns[0].values().len() <= u32::MAX,
+            forall|i: int|
+                0 <= i < columns.len() ==> (#[trigger] columns[i]).values().len()
+                    == columns[0].values().len(),
+        ensures
+            created matches Ok(created) ==> created.rows() == Seq::new(
+                columns[0].values().len(),
+                |row: int| columns@.map_values(|column: NewColumn| column.values()[row]),
+            ),
+    ;
+
     /// The rows of all `batches`, one batch after the other.
     fn concat(batches: Vec<Self>) -> (all: Self)
         requires
@@ -77,6 +93,35 @@ pub trait Batch: Sized {
         ensures
             all.rows() == batches@.map_values(|batch: Self| batch.rows()).flatten_alt(),
     ;
+}
+
+/// The values of a column to create, where `None` is NULL.
+pub enum NewColumn {
+    Integers(Vec<Option<i64>>),
+    /// Each text as its UTF-8 bytes.
+    Texts(Vec<Option<Vec<u8>>>),
+}
+
+impl NewColumn {
+    pub open spec fn values(&self) -> Seq<Value> {
+        match self {
+            NewColumn::Integers(values) => values@.map_values(
+                |value: Option<i64>|
+                    match value {
+                        Some(value) => value.sql_value(),
+                        None => Value::Null,
+                    },
+            ),
+            NewColumn::Texts(values) => values@.map_values(|text: Option<Vec<u8>>| text_value(text)),
+        }
+    }
+}
+
+pub open spec fn text_value(text: Option<Vec<u8>>) -> Value {
+    match text {
+        Some(text) => Value::Text(text@),
+        None => Value::Null,
+    }
 }
 
 /// A type to read the values of a column as.
