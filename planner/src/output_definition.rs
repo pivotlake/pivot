@@ -72,9 +72,9 @@ pub(crate) struct DefinitionParameters {
     steps: Vec<Step>,
     /// How the definition names the rows of each common table expression, by its index.
     shared_rows: HashMap<usize, String>,
-    /// The columns that a [`Materialize`](crate::operator::Materialize) above the scan which is being defined reads later. The
-    /// scan is defined as reading them itself, after its own columns, and the operators in
-    /// between as keeping them.
+    /// The columns that a [`Materialize`](crate::operator::Materialize) above the scan which is
+    /// being defined reads later. The scan is defined as reading them itself, after its own
+    /// columns, and the operators in between as keeping them.
     late_columns: Vec<Expression>,
 }
 

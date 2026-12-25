@@ -124,6 +124,15 @@ pub struct RunOperator<U, D> {
     definition: PhantomData<D>,
 }
 
+impl<U, D> RunOperator<U, D> {
+    pub(crate) fn new(operator: U) -> Self {
+        Self {
+            operator,
+            definition: PhantomData,
+        }
+    }
+}
+
 impl<I, O, D: OperatorDefinition<I, O>, U: VerifiedOperator<I, O, D>> Unary<I, O>
     for RunOperator<U, D>
 {
@@ -184,12 +193,8 @@ where
 
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         let Built { inner, evictor } = (self.factory.create)(context);
-        let operator = RunOperator {
-            operator: inner,
-            definition: PhantomData,
-        };
         Built {
-            inner: operator,
+            inner: RunOperator::new(inner),
             evictor,
         }
     }

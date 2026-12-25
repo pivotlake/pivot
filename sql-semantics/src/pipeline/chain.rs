@@ -109,7 +109,7 @@ pub struct Channels<T, Kind: ChannelKind<T>> {
     #[cfg(verus_only)]
     phantom: PhantomData<(T, Kind)>,
     #[cfg(not(verus_only))]
-    by_worker: Vec<Kind::Factory>,
+    pub(crate) by_worker: Vec<Kind::Factory>,
 }
 
 impl<T, Kind: ChannelKind<T>> Channels<T, Kind> {
