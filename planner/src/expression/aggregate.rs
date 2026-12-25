@@ -4,6 +4,7 @@
 //! operator (see [`crate::compile`]).
 
 use super::{Expression, Ref};
+use crate::output_definition::{self, DefinitionParameters};
 use crate::types::Type;
 use std::fmt::{self, Display};
 
@@ -100,6 +101,23 @@ impl AggregateFunc {
             | AggregateFunc::AnyValue(a) => Some(a.argument.as_ref()),
         }
         .into_iter()
+    }
+
+    /// Writes down what the call returns for a group (see [`output_definition`]).
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        match self {
+            AggregateFunc::CountStar(_) => Ok("AggregateFunction::CountStar".to_string()),
+            AggregateFunc::Count(count) => {
+                let argument = count.argument.define_value(parameters)?;
+                Ok(format!("AggregateFunction::Count({argument})"))
+            }
+            other => Err(output_definition::Error::UndefinedExpression(
+                Expression::AggregateFunc(other.clone()),
+            )),
+        }
     }
 
     /// Mutable view of [`arguments`](Self::arguments), for rewriting each argument

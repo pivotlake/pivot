@@ -110,6 +110,20 @@ fn defines_conditions_by_what_they_are_short_for(mut testing_planner: TestingPla
 }
 
 #[rstest]
+fn defines_groups_and_their_counts(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT b, count(*), count(a) FROM example_table GROUP BY b";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    let groups = "seq![Expression::Column(0),]";
+    let functions = "seq![AggregateFunction::CountStar,\
+         AggregateFunction::Count(Expression::Column(1)),]";
+    assert!(output.contains("aggregate(project(tables[0],"));
+    assert!(output.contains(&format!("{groups},{functions},)")));
+}
+
+#[rstest]
 fn only_the_constants_differ_between_two_values(mut testing_planner: TestingPlanner) {
     let mut define = |sql: &str| testing_planner.plan(sql).unwrap().define_output().unwrap();
 
@@ -129,9 +143,11 @@ fn refuses_what_has_no_definition(mut testing_planner: TestingPlanner) {
 
     let limit = define("SELECT a FROM example_table LIMIT 2");
     let arithmetic = define("SELECT a + 1 FROM example_table");
+    let average = define("SELECT avg(a) FROM example_table GROUP BY b");
     let join = define("SELECT one.a FROM example_table one JOIN example_table two USING (b)");
 
     assert!(matches!(limit, Err(Error::UndefinedOperator(_))));
     assert!(matches!(arithmetic, Err(Error::UndefinedExpression(_))));
+    assert!(average.is_err());
     assert!(join.is_err());
 }

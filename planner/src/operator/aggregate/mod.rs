@@ -26,6 +26,9 @@ pub(super) mod reinterpret;
 use self::reinterpret::{reinterpret_output, temporal_to_int};
 use crate::compile::Error;
 use crate::expression::{AggregateFunc, Expression};
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, indent, write_sequence,
+};
 use crate::types::Type;
 use arrow_schema::DataType;
 use dispatch::{
@@ -64,6 +67,30 @@ fn render(exprs: &[Expression]) -> String {
 }
 
 impl Aggregate {
+    /// Defines the output without [`Self::output_limit`]: it only leaves out groups that the
+    /// operator above, which has a definition of its own, would drop.
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let groups = define_expressions(&self.groups, parameters)?;
+        let functions = self
+            .expressions
+            .iter()
+            .map(|expression| match expression {
+                Expression::AggregateFunc(function) => function.define_value(parameters),
+                other => Err(output_definition::Error::UndefinedExpression(other.clone())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!(
+            "aggregate(\n{},\n{},\n{},\n)",
+            indent(&input),
+            indent(&groups),
+            indent(&write_sequence(&functions)),
+        ))
+    }
+
     pub fn compile(
         &self,
         input: RecordBatchOperatorSpec,

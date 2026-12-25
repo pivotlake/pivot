@@ -146,6 +146,10 @@ impl PlanNode {
                 let input = self.inputs[0].define_output(parameters)?;
                 projection.define_output(input, parameters)
             }
+            Operator::Aggregate(aggregate) => {
+                let input = self.inputs[0].define_output(parameters)?;
+                aggregate.define_output(input, parameters)
+            }
             other => Err(Error::UndefinedOperator(other.to_string())),
         }
     }
