@@ -128,8 +128,7 @@ impl Input {
         for column in &self.columns {
             match column {
                 Expression::Ref(column) if column.column_idx < table_columns.len() => {
-                    let fact = define_type("row", column.column_idx, &column.return_type)?;
-                    row_facts.push(fact);
+                    row_facts.extend(define_type("row", column.column_idx, &column.return_type));
                 }
                 other => {
                     return Err(output_definition::Error::UndefinedExpression(other.clone()));

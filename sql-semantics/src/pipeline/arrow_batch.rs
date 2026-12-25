@@ -2,16 +2,21 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::pipeline::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
+use crate::pipeline::batch::{
+    Batch, ColumnValue, Days, Decimal, Microseconds, Nanoseconds, NewColumn,
+};
 use crate::pipeline::verified_operator::OperatorError;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Decimal128Type, TimestampMicrosecondType, TimestampNanosecondType};
+use arrow_array::types::{
+    Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, TimestampMicrosecondType,
+    TimestampNanosecondType, UInt64Type,
+};
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions, StringViewArray,
     UInt32Array, downcast_integer_array,
 };
 use arrow_buffer::ArrowNativeType;
-use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, Schema};
+use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use std::sync::Arc;
@@ -65,12 +70,37 @@ impl Batch for RecordBatch {
 }
 
 pub(crate) fn create_large_integers(values: Vec<Option<i128>>) -> Result<ArrayRef, OperatorError> {
-    let digits = DECIMAL128_MAX_PRECISION;
-    let integers = Decimal128Array::from(values).with_data_type(DataType::Decimal128(digits, 0));
-    integers
-        .validate_decimal_precision(digits)
+    create_decimals_with_scale(values, 0)
+}
+
+pub(crate) fn create_decimals(values: Vec<Option<Decimal>>) -> Result<ArrayRef, OperatorError> {
+    let scale = values
+        .iter()
+        .flatten()
+        .next()
+        .map_or(0, |value| value.scale);
+    if values.iter().flatten().any(|value| value.scale != scale) {
+        let message = "the decimals of a column have different scales".to_string();
+        let error = ArrowError::InvalidArgumentError(message);
+        return Err(OperatorError::Operator(error.into()));
+    }
+    let digits = values.iter().map(|value| value.map(|value| value.digits));
+    create_decimals_with_scale(digits.collect(), scale)
+}
+
+fn create_decimals_with_scale(
+    digits: Vec<Option<i128>>,
+    scale: i8,
+) -> Result<ArrayRef, OperatorError> {
+    let precision = DECIMAL128_MAX_PRECISION;
+    let decimals = Decimal128Array::from(digits)
+        .with_precision_and_scale(precision, scale)
+        .and_then(|decimals| {
+            decimals.validate_decimal_precision(precision)?;
+            Ok(decimals)
+        })
         .map_err(|error| OperatorError::Operator(error.into()))?;
-    Ok(Arc::new(integers))
+    Ok(Arc::new(decimals))
 }
 
 pub(crate) fn create_texts(texts: Vec<Option<&[u8]>>) -> Result<ArrayRef, OperatorError> {
@@ -96,6 +126,7 @@ pub(crate) fn read_integer(values: &dyn Array, row: usize) -> i64 {
 pub(crate) fn read_large_integer(values: &dyn Array, row: usize) -> i128 {
     match values.data_type() {
         DataType::Decimal128(_, 0) => values.as_primitive::<Decimal128Type>().value(row),
+        DataType::UInt64 => i128::from(values.as_primitive::<UInt64Type>().value(row)),
         _ => i128::from(read_integer(values, row)),
     }
 }
@@ -116,4 +147,30 @@ pub(crate) fn read_microseconds(values: &dyn Array, row: usize) -> Microseconds 
 
 pub(crate) fn read_nanoseconds(values: &dyn Array, row: usize) -> Nanoseconds {
     Nanoseconds(values.as_primitive::<TimestampNanosecondType>().value(row))
+}
+
+pub(crate) fn read_date(values: &dyn Array, row: usize) -> Days {
+    Days(values.as_primitive::<Date32Type>().value(row))
+}
+
+pub(crate) fn read_decimal(values: &dyn Array, row: usize) -> Decimal {
+    let (digits, scale) = match values.data_type() {
+        DataType::Decimal64(_, scale) => {
+            let digits = values.as_primitive::<Decimal64Type>().value(row);
+            (i128::from(digits), *scale)
+        }
+        DataType::Decimal128(_, scale) => {
+            (values.as_primitive::<Decimal128Type>().value(row), *scale)
+        }
+        other => panic!("a column of {other} has no decimals"),
+    };
+    Decimal { digits, scale }
+}
+
+pub(crate) fn read_float(values: &dyn Array, row: usize) -> f64 {
+    match values.data_type() {
+        DataType::Float32 => f64::from(values.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => values.as_primitive::<Float64Type>().value(row),
+        other => panic!("a column of {other} has no floats"),
+    }
 }

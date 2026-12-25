@@ -1,5 +1,7 @@
 //! The values, rows and tables a query works on.
 
+#[cfg(verus_only)]
+use vstd::float::FloatBitsProperties;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -15,7 +17,19 @@ pub enum Value {
     Text(Seq<u8>),
     /// A point in time, in nanoseconds since the start of 1970 in UTC.
     Timestamp(int),
+    /// A day, counted from the first of 1970.
+    Date(int),
+    /// `digits` divided by ten to the power of `scale`. All values of a column have one scale.
+    Decimal { digits: int, scale: int },
+    /// A float of either width. One of 32 bits is held as the one of 64 bits that is the same
+    /// number.
+    Float(f64),
+    /// A value of any other type, like a variant. Nothing is known about it.
+    Other(OtherValue),
 }
+
+#[verifier::external_body]
+pub struct OtherValue {}
 
 /// The values of a row, by column index.
 pub type Row = Seq<Value>;
@@ -35,6 +49,18 @@ pub open spec fn is_text_before(left: Seq<u8>, right: Seq<u8>) -> bool
         left[0] < right[0]
     } else {
         is_text_before(left.drop_first(), right.drop_first())
+    }
+}
+
+/// Where a float is in the order pivot compares floats in, which is that of `f64::total_cmp`.
+/// Every float has its own place: `-0.0` is before `0.0`, and NaN is after all numbers, or
+/// before them if its sign is negative.
+pub open spec fn find_place_of_float(value: f64) -> int {
+    let magnitude = value.to_bits_abs_spec() as int;
+    if value.is_sign_negative_spec() {
+        -1 - magnitude
+    } else {
+        magnitude
     }
 }
 

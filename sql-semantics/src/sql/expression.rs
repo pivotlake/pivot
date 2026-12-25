@@ -1,6 +1,6 @@
 //! What an expression evaluates to on one row.
 
-use crate::sql::value::{Row, Value, is_text_before};
+use crate::sql::value::{Row, Value, find_place_of_float, is_text_before};
 use vstd::prelude::*;
 
 verus! {
@@ -151,6 +151,19 @@ pub open spec fn compare(left: Value, compare_type: CompareType, right: Value) -
         (Value::Timestamp(left), Value::Timestamp(right)) => Value::Boolean(
             is_comparison_true(compare_type, left < right, left == right),
         ),
+        (Value::Date(left), Value::Date(right)) => Value::Boolean(
+            is_comparison_true(compare_type, left < right, left == right),
+        ),
+        (
+            Value::Decimal { digits: left, scale },
+            Value::Decimal { digits: right, scale: right_scale },
+        ) if scale == right_scale => Value::Boolean(
+            is_comparison_true(compare_type, left < right, left == right),
+        ),
+        (Value::Float(left), Value::Float(right)) => {
+            let (left, right) = (find_place_of_float(left), find_place_of_float(right));
+            Value::Boolean(is_comparison_true(compare_type, left < right, left == right))
+        },
         _ => arbitrary(),
     }
 }

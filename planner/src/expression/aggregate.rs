@@ -4,7 +4,7 @@
 //! operator (see [`crate::compile`]).
 
 use super::{Expression, Ref};
-use crate::output_definition::{self, DefinitionParameters};
+use crate::output_definition::{self, DefinitionParameters, indent};
 use crate::types::Type;
 use std::fmt::{self, Display};
 
@@ -50,6 +50,26 @@ impl NumericAggregate {
     ) -> Result<String, output_definition::Error> {
         let argument = self.argument.define_value(parameters)?;
         Ok(format!("AggregateFunction::{function}({argument})"))
+    }
+
+    fn define_sum(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        match self.argument.result_type()? {
+            Type::Float32 | Type::Float64 => {
+                let sum = Expression::AggregateFunc(AggregateFunc::Sum(self.clone()));
+                Err(output_definition::Error::UndefinedExpression(sum))
+            }
+            Type::Decimal { scale, .. } => {
+                let argument = self.argument.define_value(parameters)?;
+                Ok(format!(
+                    "AggregateFunction::SumOfDecimals {{\n{},\n    scale: {scale},\n}}",
+                    indent(&format!("argument: {argument}"))
+                ))
+            }
+            _ => self.define_value("Sum", parameters),
+        }
     }
 }
 
@@ -120,7 +140,7 @@ impl AggregateFunc {
         match self {
             AggregateFunc::CountStar(_) => Ok("AggregateFunction::CountStar".to_string()),
             AggregateFunc::Count(count) => count.define_value("Count", parameters),
-            AggregateFunc::Sum(sum) => sum.define_value("Sum", parameters),
+            AggregateFunc::Sum(sum) => sum.define_sum(parameters),
             AggregateFunc::Min(min) => min.define_value("Min", parameters),
             AggregateFunc::Max(max) => max.define_value("Max", parameters),
             other => Err(output_definition::Error::UndefinedExpression(

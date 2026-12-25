@@ -11,7 +11,8 @@ use crate::sql::operator::{
     evaluate_each, evaluate_group_key, filter, limit, pair_with_each, passes_all, product, project,
     select_group, smaller_of, sort, take_rows,
 };
-use crate::sql::value::{Row, Rows, Value};
+use crate::sql::value::{Row, Rows, Value, find_place_of_float};
+use vstd::float::FloatBitsProperties;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -86,6 +87,28 @@ proof fn a_value_outside_one_bound_is_not_between(value: int, bound: int)
         ) == Value::Boolean(false),
 {
     assert(seq![Value::Null, Value::Boolean(false)][1] == Value::Boolean(false));
+}
+
+/// Two floats are only equal if they are the same float, so that `value = value` is true for
+/// NaN as well.
+proof fn every_float_has_its_own_place(value: f64, other: f64)
+    ensures
+        find_place_of_float(value) == find_place_of_float(other) ==> value == other,
+        compare(Value::Float(value), CompareType::Equal, Value::Float(value)) == Value::Boolean(
+            true,
+        ),
+{
+}
+
+/// All numbers are before NaN, and negative ones before the others.
+proof fn floats_are_in_the_order_of_their_numbers(negative: f64, number: f64, nan: f64)
+    requires
+        negative.is_sign_negative_spec() && !number.is_sign_negative_spec()
+            && !nan.is_sign_negative_spec(),
+        number.is_finite_spec() && nan.is_nan_spec(),
+    ensures
+        find_place_of_float(negative) < find_place_of_float(number) < find_place_of_float(nan),
+{
 }
 
 /// Of no conditions, all are true and none is.

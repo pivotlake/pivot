@@ -5,7 +5,8 @@
 //! expression writes its own definition, next to its `compile`. What the names in the
 //! definition mean is said in the `sql-semantics` crate.
 //!
-//! An operator, expression or type without a definition is an error.
+//! An operator or expression without a definition is an error. Of a value of a type like
+//! `VARIANT`, the definition only says where it goes.
 
 use crate::catalog::BoundTable;
 use crate::compile;
@@ -23,8 +24,6 @@ pub enum Error {
     UndefinedOperator(String),
     #[error("no definition for the expression {0}")]
     UndefinedExpression(Expression),
-    #[error("no definition for values of type {0}")]
-    UndefinedType(Type),
     #[error("the rows of the scan {0} depend on another part of the plan")]
     DependentScan(String),
     #[error("a limit of {0} rows does not fit into 64 bits with a sign")]
@@ -73,25 +72,21 @@ impl DefinitionParameters {
 
     /// Makes `value`, which is not NULL, an argument of the definition. Returns how the
     /// definition names it.
-    pub(crate) fn add_constant(
-        &mut self,
-        value: &Scalar<ArrayRef>,
-        value_type: &Type,
-    ) -> Result<String, Error> {
+    pub(crate) fn add_constant(&mut self, value: &Scalar<ArrayRef>, value_type: &Type) -> String {
         let index = self.constants.len();
         let name = format!("constants[{index}]");
         self.constant_facts
-            .push(define_type("constants", index, value_type)?);
+            .extend(define_type("constants", index, value_type));
         self.constant_facts.push(format!("{name} != Value::Null"));
         self.constants.push(value.clone());
-        Ok(name)
+        name
     }
 
     /// Makes a number of rows an argument of the definition.
     fn add_count(&mut self, count: usize) -> Result<String, Error> {
         let count = i64::try_from(count).map_err(|_| Error::TooManyRows(count))?;
         let value: ArrayRef = Arc::new(Int64Array::from(vec![count]));
-        let name = self.add_constant(&Scalar::new(value), &Type::Int64)?;
+        let name = self.add_constant(&Scalar::new(value), &Type::Int64);
         self.add_constant_fact(format!("{name}->Integer_0 >= 0"));
         Ok(name)
     }
@@ -281,8 +276,9 @@ fn define_limit(
     ))
 }
 
-/// That column `column` of the row called `row` is NULL or a value of `value_type`.
-pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Result<String, Error> {
+/// What is known about column `column` of the row called `row`, which holds values of
+/// `value_type` and NULL.
+pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<String> {
     let read_as = match value_type {
         Type::Boolean => "bool",
         Type::Int8
@@ -292,12 +288,28 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Result
         | Type::UInt8
         | Type::UInt16
         | Type::UInt32 => "i64",
+        Type::UInt64 | Type::Int128 => "i128",
+        Type::Float32 | Type::Float64 => "f64",
+        Type::Decimal { scale, .. } => {
+            return vec![
+                format!("is_null_or::<Decimal>({row}, {column})"),
+                format!("has_scale({row}, {column}, {scale})"),
+            ];
+        }
         Type::Utf8 => "&[u8]",
+        Type::Date => "Days",
         Type::Timestamp | Type::TimestampTz => "Microseconds",
         Type::TimestampNs | Type::TimestampTzNs => "Nanoseconds",
-        other => return Err(Error::UndefinedType(other.clone())),
+        Type::Interval
+        | Type::Variant
+        | Type::Struct(_)
+        | Type::Binary
+        | Type::Time
+        | Type::Uuid
+        | Type::List(_)
+        | Type::Map { .. } => return Vec::new(),
     };
-    Ok(format!("is_null_or::<{read_as}>({row}, {column})"))
+    vec![format!("is_null_or::<{read_as}>({row}, {column})")]
 }
 
 pub(crate) fn define_expressions(

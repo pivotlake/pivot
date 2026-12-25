@@ -1,9 +1,9 @@
 //! What a plan writes down about the rows it returns.
 
 use super::common::*;
-use arrow_array::Int64Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
+use arrow_array::{ArrayRef, Date32Array, Decimal64Array, Float64Array, Int64Array};
 use insta::assert_snapshot;
 use planner::output_definition::Error;
 use planner::types::Type;
@@ -124,6 +124,35 @@ fn defines_groups_and_their_counts(mut testing_planner: TestingPlanner) {
          AggregateFunction::Count(Expression::Column(1)),]";
     assert!(output.contains("aggregate(project(tables[0],"));
     assert!(output.contains(&format!("{groups},{functions},)")));
+}
+
+#[rstest]
+fn defines_values_of_every_type(mut testing_planner: TestingPlanner) {
+    let floats: ArrayRef = Arc::new(Float64Array::from(vec![0.5]));
+    let decimals = Decimal64Array::from(vec![150]).with_precision_and_scale(10, 2);
+    let decimals: ArrayRef = Arc::new(decimals.unwrap());
+    let dates: ArrayRef = Arc::new(Date32Array::from(vec![1]));
+    let decimal = Type::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let columns = [
+        ("ratio", Type::Float64, floats),
+        ("price", decimal, decimals),
+        ("day", Type::Date, dates),
+    ];
+    testing_planner.add_table("orders", &columns);
+    let sql = "SELECT day, max(ratio), sum(price) FROM orders WHERE price > 1.25 GROUP BY day";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains("is_null_or::<f64>(row,0)"));
+    assert!(output.contains("is_null_or::<Decimal>(row,1)&&&has_scale(row,1,2)"));
+    assert!(output.contains("is_null_or::<Days>(row,2)"));
+    assert!(output.contains("has_scale(constants,0,2)&&&constants[0]!=Value::Null"));
+    assert!(output.contains("AggregateFunction::SumOfDecimals{argument:Expression::Column("));
+    assert!(output.contains("),scale:2,},]"));
 }
 
 #[rstest]

@@ -211,7 +211,7 @@ impl Expression {
                 Ok("Expression::Constant(Value::Null)".to_string())
             }
             Expression::Constant(value) => {
-                let name = parameters.add_constant(value, &self.result_type()?)?;
+                let name = parameters.add_constant(value, &self.result_type()?);
                 Ok(format!("Expression::Constant({name})"))
             }
             Expression::Compare(compare) => compare.define_value(parameters),

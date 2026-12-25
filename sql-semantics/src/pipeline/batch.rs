@@ -2,15 +2,16 @@
 
 #[cfg(not(verus_only))]
 use crate::pipeline::arrow_batch::{
-    create_large_integers, create_texts, read_boolean, read_integer, read_large_integer,
-    read_microseconds, read_nanoseconds, read_text,
+    create_decimals, create_large_integers, create_texts, read_boolean, read_date, read_decimal,
+    read_float, read_integer, read_large_integer, read_microseconds, read_nanoseconds, read_text,
 };
 use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, TimestampMicrosecondArray, TimestampNanosecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int64Array,
+    TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 #[cfg(not(verus_only))]
 use std::sync::Arc;
@@ -258,10 +259,77 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
     }
 }
 
+/// A day, counted from the first of 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Days(pub i32);
+
+impl<'a> ColumnValue<'a> for Days {
+    open spec fn sql_value(self) -> Value {
+        Value::Date(self.0 as int)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_date(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
+        let values = values.into_iter().map(|date| date.map(|date| date.0));
+        Ok(Arc::new(Date32Array::from_iter(values)))
+    }
+}
+
+/// `digits` divided by ten to the power of `scale`. A column can only be created from decimals
+/// with the same scale, and up to 38 digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decimal {
+    pub digits: i128,
+    pub scale: i8,
+}
+
+impl<'a> ColumnValue<'a> for Decimal {
+    open spec fn sql_value(self) -> Value {
+        Value::Decimal { digits: self.digits as int, scale: self.scale as int }
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_decimal(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
+        create_decimals(values)
+    }
+}
+
+/// Reads a column of floats of either width.
+impl<'a> ColumnValue<'a> for f64 {
+    open spec fn sql_value(self) -> Value {
+        Value::Float(self)
+    }
+
+    #[cfg(not(verus_only))]
+    fn read_from(values: &'a dyn Array, row: usize) -> Self {
+        read_float(values, row)
+    }
+
+    #[cfg(not(verus_only))]
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
+        Ok(Arc::new(Float64Array::from(values)))
+    }
+}
+
 /// Whether `column` of `row` is NULL or a value of type `T`.
 pub open spec fn is_null_or<'a, T: ColumnValue<'a>>(row: Row, column: int) -> bool {
     0 <= column < row.len() && (row[column] == Value::Null || exists|value: T| #[trigger]
         value.sql_value() == row[column])
+}
+
+/// Whether `column` of `row` is not a decimal with another scale.
+pub open spec fn has_scale(row: Row, column: int, scale: int) -> bool {
+    row[column] matches Value::Decimal { scale: other, .. } ==> other == scale
 }
 
 pub open spec fn has_columns(row: Row, columns: Seq<usize>) -> bool {

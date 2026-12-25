@@ -209,7 +209,7 @@ impl TimeBucket {
             let micros: ArrayRef = Arc::new(Int64Array::from(vec![micros]));
             parameters.add_constant(&Scalar::new(micros), &Type::Int64)
         };
-        let (width, origin) = (define_micros(width)?, define_micros(origin)?);
+        let (width, origin) = (define_micros(width), define_micros(origin));
         parameters.add_constant_fact(format!("{width}->Integer_0 > 0"));
         let time = self.source.define_value(parameters)?;
         Ok(format!(

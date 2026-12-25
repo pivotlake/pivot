@@ -68,6 +68,8 @@ pub enum AggregateFunction {
     Count(Expression),
     /// `sum(expression)` of integers
     Sum(Expression),
+    /// `sum(argument)` of decimals with `scale`
+    SumOfDecimals { argument: Expression, scale: int },
     Min(Expression),
     Max(Expression),
 }
@@ -81,6 +83,11 @@ pub open spec fn evaluate_aggregate(function: AggregateFunction, group: Rows) ->
         ),
         AggregateFunction::Sum(argument) => if has_values(argument, group) {
             Value::Integer(sum(argument, group))
+        } else {
+            Value::Null
+        },
+        AggregateFunction::SumOfDecimals { argument, scale } => if has_values(argument, group) {
+            Value::Decimal { digits: sum(argument, group), scale }
         } else {
             Value::Null
         },
@@ -98,7 +105,7 @@ pub open spec fn has_values(argument: Expression, group: Rows) -> bool {
     exists|row: Row| #[trigger] group.count(row) > 0 && evaluate(argument, row) != Value::Null
 }
 
-/// All values of `argument` added up, where NULL adds nothing.
+/// All values of `argument` added up, where NULL adds nothing. For decimals, these are the digits.
 pub open spec fn sum(argument: Expression, group: Rows) -> int
     decreases group.len(),
 {
@@ -106,14 +113,15 @@ pub open spec fn sum(argument: Expression, group: Rows) -> int
         0
     } else {
         let row = group.choose();
-        integer_or_zero(evaluate(argument, row)) + sum(argument, group.remove(row))
+        find_summand(evaluate(argument, row)) + sum(argument, group.remove(row))
     }
 }
 
-pub open spec fn integer_or_zero(value: Value) -> int {
+pub open spec fn find_summand(value: Value) -> int {
     match value {
         Value::Null => 0,
         Value::Integer(value) => value,
+        Value::Decimal { digits, .. } => digits,
         _ => arbitrary(),
     }
 }

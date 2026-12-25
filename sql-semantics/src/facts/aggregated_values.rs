@@ -1,7 +1,7 @@
 //! Facts about the values that aggregate functions have for a group.
 
 use crate::sql::expression::{CompareType, Expression, compare, evaluate};
-use crate::sql::operator::{find_extreme, has_values, integer_or_zero, is_extreme, sum};
+use crate::sql::operator::{find_extreme, find_summand, has_values, is_extreme, sum};
 use crate::sql::value::{Row, Rows, Value};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -13,7 +13,7 @@ broadcast use vstd::multiset::group_multiset_axioms;
 /// One more row adds its value, whichever row the definition of `sum` starts with.
 pub proof fn sum_adds_a_row(argument: Expression, group: Rows, row: Row)
     ensures
-        sum(argument, group.insert(row)) == sum(argument, group) + integer_or_zero(
+        sum(argument, group.insert(row)) == sum(argument, group) + find_summand(
             evaluate(argument, row),
         ),
     decreases group.len(),
