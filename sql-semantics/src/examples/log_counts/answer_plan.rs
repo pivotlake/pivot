@@ -12,16 +12,16 @@ use super::count_on_all_workers::{
 use super::count_services::MergeCounts;
 #[cfg(verus_only)]
 use super::count_services::{
-    MergesCounts, PartialCounts, by_service, count_star, rows_counted, worker_of_group,
+    MergeCountsDefinition, PartialCounts, by_service, count_star, rows_counted, worker_of_group,
 };
 #[cfg(verus_only)]
 use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
 use crate::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::batch::{ColumnValue, is_null_or};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{ReturnsToWorker, arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send};
 #[cfg(verus_only)]
 use crate::operator::aggregate;
 #[cfg(not(verus_only))]
@@ -32,11 +32,11 @@ use crate::proved_plan::ProvedPlan;
 use crate::query::{rows_of_tables, rows_of_workers};
 #[cfg(verus_only)]
 use crate::row_bags::rows_of_items;
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows};
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use crate::verified_operator::{OperatorDefinition, all_rows};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -48,8 +48,8 @@ pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
 verus! {
 
 /// What the merging operator of each worker does.
-spec fn merging(worker_count: nat) -> Seq<MergesCounts> {
-    Seq::new(worker_count, |w: int| MergesCounts { worker_count: worker_count as int })
+spec fn merging(worker_count: nat) -> Seq<MergeCountsDefinition> {
+    Seq::new(worker_count, |w: int| MergeCountsDefinition { worker_count: worker_count as int })
 }
 
 /// The merged counts are those of all rows.
@@ -62,7 +62,7 @@ proof fn merged_counts_are_the_answer<B: Batch>(
     requires
         are_partial_counts_of(counts, rows, counts.len() as int, true),
         arrives_at_its_worker(counts, received, true),
-        steps_can_send(merging(counts.len()), received, answer, true),
+        operators_can_send(merging(counts.len()), received, answer, true),
     ensures
         rows_of_workers(answer) == aggregate(rows, by_service(), count_star()),
 {
@@ -86,7 +86,7 @@ proof fn merged_counts_are_the_answer<B: Batch>(
         count_star(),
     ) by {
         let definition = merging(counts.len())[w];
-        assert(step_can_send(definition, received[w], answer[w], true));
+        assert(operator_can_send(definition, received[w], answer[w], true));
     }
     merged_results_are_the_groups(
         counts,
@@ -138,7 +138,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
     let worker_count = table.count_workers();
     let counts = count_on_all_workers(table, range, worker_count);
     let ghost definitions = merging(worker_count as nat);
-    let mut mergers: Vec<StepFactory<MergeCounts<T::Batch>>> = Vec::new();
+    let mut mergers: Vec<VerifiedOperatorFactory<MergeCounts<T::Batch>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             mergers.len() == worker,
@@ -146,7 +146,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             forall|w: int|
                 0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(definitions[w]),
     {
-        mergers.push(StepFactory::from_step(MergeCounts::create(Ghost(worker_count as int))));
+        mergers.push(VerifiedOperatorFactory::from_operator(MergeCounts::create(Ghost(worker_count as int))));
     }
     let channels = counts.return_to_worker();
     proof {
@@ -158,7 +158,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         |
             sent.len() == worker_count && counts.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             PartialCounts,
             T::Batch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -181,7 +181,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                     &&& counted.len() == worker_count
                     &&& #[trigger] counts.can_send(counted, true)
                     &&& #[trigger] channels.can_deliver(counted, received, true)
-                    &&& steps_can_send(definitions, received, sent, true)
+                    &&& operators_can_send(definitions, received, sent, true)
                 };
             assert(arrives_at_its_worker(counted, received, true));
             merged_counts_are_the_answer(rows, counted, received, sent);

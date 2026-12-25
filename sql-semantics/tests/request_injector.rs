@@ -8,7 +8,7 @@ use dispatch::{Dispatch, copy_out};
 use parquet_engine::ParquetTable;
 use sql_semantics::examples::return_rows::turn_pages_into_rows;
 use sql_semantics::parquet_scan::ParquetScan;
-use sql_semantics::scan_steps::Table;
+use sql_semantics::scan_operators::Table;
 use sql_semantics::table_reads::{ReadRequest, RowSelection};
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ fn request_row_groups(row_groups: Range<usize>) -> Vec<ReadRequest> {
 }
 
 #[test]
-fn reads_the_first_requests_after_closing() {
+fn reads_the_initial_requests_after_closing() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(3 * ROWS_PER_ROW_GROUP);
     let (_directory, table) = write_table(&dispatch, &rows);

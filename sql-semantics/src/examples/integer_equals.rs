@@ -1,12 +1,12 @@
 //! The definition the example operator is proved against.
 
+use super::query_definition::QueryDefinition;
 #[cfg(verus_only)]
 use crate::batch::is_null_or;
 #[cfg(verus_only)]
 use crate::expression::{CompareType, Expression};
 #[cfg(verus_only)]
 use crate::operator::filter;
-use crate::query::QueryDefinition;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
 use vstd::prelude::*;

@@ -11,11 +11,13 @@ use crate::arrivals::taking_in_and_sending_goes_on;
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken};
-#[cfg(verus_only)]
-use crate::step::{items_sent, items_taken, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{items_sent, items_taken, nothing_was_sent, sent_between};
 use std::marker::PhantomData;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -36,12 +38,12 @@ pub open spec fn rows_with_key<B: Batch>() -> spec_fn(LocatedBatch<B>) -> Rows {
 }
 
 /// Sends every row that has a key once.
-pub ghost struct SplitsByKey<R> {
+pub ghost struct SplitByKeyDefinition<R> {
     pub worker_count: int,
     pub table: PhantomData<R>,
 }
 
-impl<B: Batch, R: RowToJoin> StepDefinition<LocatedBatch<B>, RowsForWorker> for SplitsByKey<R> {
+impl<B: Batch, R: RowToJoin> OperatorDefinition<LocatedBatch<B>, RowsForWorker> for SplitByKeyDefinition<R> {
     open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
         forall|i: int|
             0 <= i < item.batch.rows().len() ==> R::is_readable(#[trigger] item.batch.rows()[i])
@@ -170,37 +172,37 @@ fn split_rows<B: Batch, R: RowToJoin>(batch: &B, worker_count: usize) -> (parts:
 }
 
 impl<B: Batch, R: RowToJoin> SplitByKey<B, R> {
-    pub fn create(worker_count: usize) -> (step: Self)
+    pub fn create(worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
         ensures
-            step.invariant(),
-            step.definition() == (SplitsByKey::<R> {
+            operator.invariant(),
+            operator.definition() == (SplitByKeyDefinition::<R> {
                 worker_count: worker_count as int,
                 table: PhantomData,
             }),
-            step.history() == Seq::<Taken<LocatedBatch<B>, RowsForWorker>>::empty(),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, RowsForWorker>>::empty(),
     {
-        let step = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
+        let operator = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
         proof {
-            assert(items_sent(step.history@) =~= Seq::empty());
-            assert(items_taken(step.history@) =~= Seq::empty());
+            assert(items_sent(operator.history@) =~= Seq::empty());
+            assert(items_taken(operator.history@) =~= Seq::empty());
         }
-        step
+        operator
     }
 }
 
-impl<B: Batch, R: RowToJoin> Step<LocatedBatch<B>, RowsForWorker, SplitsByKey<R>> for SplitByKey<
+impl<B: Batch, R: RowToJoin> VerifiedOperator<LocatedBatch<B>, RowsForWorker, SplitByKeyDefinition<R>> for SplitByKey<
     B,
     R,
 > {
-    closed spec fn definition(&self) -> SplitsByKey<R> {
-        SplitsByKey { worker_count: self.worker_count as int, table: PhantomData }
+    closed spec fn definition(&self) -> SplitByKeyDefinition<R> {
+        SplitByKeyDefinition { worker_count: self.worker_count as int, table: PhantomData }
     }
 
     closed spec fn invariant(&self) -> bool {
         &&& self.worker_count > 0
-        &&& StepDefinition::<LocatedBatch<B>, RowsForWorker>::allows(
+        &&& OperatorDefinition::<LocatedBatch<B>, RowsForWorker>::allows(
             &self.definition(),
             self.history@,
             true,
@@ -227,7 +229,7 @@ impl<B: Batch, R: RowToJoin> Step<LocatedBatch<B>, RowsForWorker, SplitsByKey<R>
         located: LocatedBatch<B>,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         let ghost worker_count = self.worker_count as int;
@@ -311,14 +313,14 @@ impl<B: Batch, R: RowToJoin> Step<LocatedBatch<B>, RowsForWorker, SplitsByKey<R>
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(false)
     }
 
-    fn finish<S: Sender<RowsForWorker>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<RowsForWorker>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

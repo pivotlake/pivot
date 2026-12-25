@@ -1,13 +1,17 @@
-//! A step that works on one batch over several turns, as the page decoder does.
+//! An operator that works on one batch over several turns, as the page decoder does.
 
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::row_bags::rows_at;
-use crate::step::{OperatorIO, Sender, SendsRows, Step, StepError, Taken};
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows, continue_history, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use crate::value::Row;
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    OperatorDefinition, all_rows, continue_history, nothing_was_sent, sent_between,
+};
+use crate::verified_operator::{
+    OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -21,18 +25,18 @@ pub struct SplitRows<B: Batch> {
 }
 
 impl<B: Batch> SplitRows<B> {
-    pub fn create(piece_rows: u32) -> (step: Self)
+    pub fn create(piece_rows: u32) -> (operator: Self)
         requires
             piece_rows > 0,
         ensures
-            step.invariant(),
-            step.history() == Seq::<Taken<B, B>>::empty(),
+            operator.invariant(),
+            operator.history() == Seq::<Taken<B, B>>::empty(),
     {
         SplitRows { piece_rows, active: None, history: Ghost(Seq::empty()) }
     }
 
     /// Sends the next piece of the active batch.
-    fn send_piece<S: Sender<B>>(&mut self, sender: &mut S) -> (result: Result<(), StepError>)
+    fn send_piece<S: Sender<B>>(&mut self, sender: &mut S) -> (result: Result<(), OperatorError>)
         requires
             old(self).invariant(),
             old(self).active is Some,
@@ -87,7 +91,7 @@ impl<B: Batch> SplitRows<B> {
     }
 }
 
-impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
+impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
     open spec fn definition(&self) -> SendsRows<B> {
         SendsRows { domain: |batch: B| true, rows_of: |batch: B| batch.rows() }
     }
@@ -130,7 +134,7 @@ impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
         batch: B,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost earlier = self.history@;
         self.history = Ghost(earlier.push(Taken { item: batch, sent: Seq::empty() }));
         self.active = Some((batch, 0));
@@ -150,7 +154,7 @@ impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         if self.active.is_none() {
             proof {
                 nothing_was_sent(self.history@, sender.sent());
@@ -161,7 +165,7 @@ impl<B: Batch> Step<B, B, SendsRows<B>> for SplitRows<B> {
         Ok(true)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

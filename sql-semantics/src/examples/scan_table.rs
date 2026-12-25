@@ -1,4 +1,4 @@
-//! A scan of all rows of a table, for the steps of a query to be chained to.
+//! A scan of all rows of a table, for the operators of a query to be chained to.
 
 use super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
@@ -27,7 +27,7 @@ use crate::request_injector::{RequestPlan, are_handed_out};
 use crate::row_bags::{
     fewer_items_have_fewer_rows, item_is_only_in_its_list, rows_of_items, rows_of_lists,
 };
-use crate::scan_steps::Table;
+use crate::scan_operators::Table;
 use crate::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
 use crate::table_reads::{
@@ -342,7 +342,7 @@ proof fn all_rows_arrive<B: Batch>(
         ask_for_all(asked, table, columns, table.len() as int),
         plan == (RequestPlan {
             table,
-            first_requests: view_requests(asked, table),
+            initial_requests: view_requests(asked, table),
             can_follow: |request: Request| false,
         }),
         are_handed_out(plan, requests),
@@ -402,7 +402,7 @@ proof fn only_its_reader_has_a_row<B: Batch>(
         ask_for_all(asked, table, columns, table.len() as int),
         plan == (RequestPlan {
             table,
-            first_requests: view_requests(asked, table),
+            initial_requests: view_requests(asked, table),
             can_follow: |request: Request| false,
         }),
         are_handed_out(plan, requests),
@@ -419,7 +419,7 @@ proof fn only_its_reader_has_a_row<B: Batch>(
         }),
 {
     let lists = Seq::new(received.len(), |w: int| rows_of_batches(received[w]));
-    let first = plan.first_requests;
+    let first = plan.initial_requests;
     let request = row.request;
     let reads = |w: int| 0 <= w < requests.len() && requests[w].contains(request);
     assert forall|w: int| 0 <= w < received.len() && !reads(w) implies !(
@@ -538,7 +538,7 @@ pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<Loca
     let ghost requests = injector.requests();
     let ghost plan = RequestPlan {
         table: row_groups,
-        first_requests: view_requests(asked_for, row_groups),
+        initial_requests: view_requests(asked_for, row_groups),
         can_follow,
     };
     for sender in senders {

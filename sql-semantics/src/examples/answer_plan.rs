@@ -4,6 +4,8 @@ use super::filter_query::answer_query;
 use super::integer_equals::IntegerEquals;
 #[cfg(verus_only)]
 use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count};
+#[cfg(verus_only)]
+use super::query_definition::{QueryDefinition, accepts_table};
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::batch::is_null_or;
@@ -19,8 +21,8 @@ use crate::properties::project_adds_a_row;
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
-use crate::query::{QueryDefinition, accepts_table, rows_of_tables, rows_of_workers, table_rows};
-use crate::scan_steps::Table;
+use crate::query::{rows_of_tables, rows_of_workers, table_rows};
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
 #[cfg(verus_only)]

@@ -19,27 +19,21 @@ use super::passing_rows::find_passing_positions;
 use super::pending_reads::TableReads;
 #[cfg(verus_only)]
 use super::pending_reads::{PendingRead, count_missing};
+#[cfg(verus_only)]
+use super::query_definition::{QueryDefinition, accepts_table};
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::batch::{has_columns, pick_columns};
 #[cfg(verus_only)]
 use crate::operator::{filter, passes_all};
-#[cfg(verus_only)]
-use crate::query::{QueryDefinition, accepts_table};
 use crate::request_injector::RequestSender;
 #[cfg(verus_only)]
-use crate::request_injector::{RequestPlan, select_first_requests};
+use crate::request_injector::{RequestPlan, select_initial_requests};
 #[cfg(verus_only)]
 use crate::row_bags::{
     add_all, are_passing_positions, filter_keeps_all, is_ascending, missing_all_rows,
     missing_no_rows, missing_rows, missing_rows_arrive, passing_positions_select_filter,
     put_one_in, rows_at, take_one_out,
-};
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken, create_error};
-#[cfg(verus_only)]
-use crate::step::{
-    all_rows, continue_history, is_continued, items_sent, items_taken, nothing_was_sent,
-    sent_between,
 };
 use crate::table_reads::{ReadRequest, Request, RowSelection};
 #[cfg(verus_only)]
@@ -47,6 +41,14 @@ use crate::table_reads::{RequestedRow, arrive_once, can_be_read, is_from_table, 
 use crate::value::Row;
 #[cfg(verus_only)]
 use crate::value::Rows;
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    all_rows, continue_history, is_continued, items_sent, items_taken, nothing_was_sent,
+    sent_between,
+};
 use std::collections::HashMap;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -562,7 +564,7 @@ pub open spec fn owed(query: IntegerEquals, reads: TableReads<ReadFor>) -> Map<R
 }
 
 /// Whether a request is for the filtered column of a whole row group.
-pub open spec fn is_first_request(
+pub open spec fn is_initial_request(
     query: IntegerEquals,
     table: Seq<Seq<Row>>,
     info: ReadFor,
@@ -596,14 +598,14 @@ pub open spec fn is_second_request(query: IntegerEquals, request: Request) -> bo
 
 /// Sends the rows that pass of the row groups whose filtered column was requested for
 /// its worker at the start.
-pub ghost struct FiltersRequested {
+pub ghost struct FilterColumnsFirstDefinition {
     pub query: IntegerEquals,
     pub start: TableReads<ReadFor>,
     /// All that the worker reads until the query ends.
     pub requests: Seq<Request>,
 }
 
-impl<B: Batch> StepDefinition<LocatedBatch<B>, B> for FiltersRequested {
+impl<B: Batch> OperatorDefinition<LocatedBatch<B>, B> for FilterColumnsFirstDefinition {
     open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, batch: LocatedBatch<B>) -> bool {
         &&& arrive_once(
             rows_of_batches(earlier.push(batch)).to_multiset(),
@@ -626,18 +628,18 @@ impl<B: Batch> StepDefinition<LocatedBatch<B>, B> for FiltersRequested {
 
 /// Whether the worker reads what is pending at the start, and otherwise only requests
 /// the operator sends.
-pub open spec fn can_start(definition: FiltersRequested, plan: RequestPlan) -> bool {
-    let FiltersRequested { query, start, requests } = definition;
+pub open spec fn can_start(definition: FilterColumnsFirstDefinition, plan: RequestPlan) -> bool {
+    let FilterColumnsFirstDefinition { query, start, requests } = definition;
     &&& accepts_table(query, start.table)
     &&& plan.table == start.table
     &&& plan.can_follow == (|request: Request| is_second_request(query, request))
-    &&& plan.first_requests.len() <= usize::MAX
+    &&& plan.initial_requests.len() <= usize::MAX
     &&& forall|request: Request| #[trigger]
-        plan.first_requests.contains(request) ==> request.columns == seq![query.column]
+        plan.initial_requests.contains(request) ==> request.columns == seq![query.column]
     &&& forall|info: ReadFor| #[trigger]
         start.pending.contains_key(info) ==> {
-            &&& is_first_request(query, start.table, info, start.pending[info])
-            &&& plan.first_requests.contains(start.request(info))
+            &&& is_initial_request(query, start.table, info, start.pending[info])
+            &&& plan.initial_requests.contains(start.request(info))
             &&& requests.contains(start.request(info))
         }
     &&& forall|request: Request| #[trigger]
@@ -649,27 +651,27 @@ pub open spec fn can_start(definition: FiltersRequested, plan: RequestPlan) -> b
         }
 }
 
-/// What is pending at the start are different first requests that the worker takes.
-proof fn first_requests_are_taken(definition: FiltersRequested, plan: RequestPlan)
+/// What is pending at the start are different initial requests that the worker takes.
+proof fn initial_requests_are_taken(definition: FilterColumnsFirstDefinition, plan: RequestPlan)
     requires
         can_start(definition, plan),
     ensures
-        definition.start.pending.dom().len() <= select_first_requests(
+        definition.start.pending.dom().len() <= select_initial_requests(
             plan,
             definition.requests,
         ).len() <= usize::MAX,
 {
     broadcast use vstd::set::Set::lemma_map_contains;
 
-    let FiltersRequested { query, start, requests } = definition;
+    let FilterColumnsFirstDefinition { query, start, requests } = definition;
     let pending = start.pending.dom();
-    let taken = select_first_requests(plan, requests);
+    let taken = select_initial_requests(plan, requests);
     let request_of = |info: ReadFor| start.request(info);
     assert forall|info: ReadFor, other: ReadFor|
         pending.contains(info) && pending.contains(other) && #[trigger] request_of(info)
             == #[trigger] request_of(other) implies info == other by {
-        assert(is_first_request(query, start.table, info, start.pending[info]));
-        assert(is_first_request(query, start.table, other, start.pending[other]));
+        assert(is_initial_request(query, start.table, info, start.pending[info]));
+        assert(is_initial_request(query, start.table, other, start.pending[other]));
     }
     vstd::set_lib::lemma_map_size(pending, pending.map(request_of), request_of);
     assert(pending.map(request_of).subset_of(taken)) by {
@@ -681,9 +683,9 @@ proof fn first_requests_are_taken(definition: FiltersRequested, plan: RequestPla
         }
     }
     vstd::set_lib::lemma_len_subset(pending.map(request_of), taken);
-    assert(taken.subset_of(plan.first_requests.to_set()));
-    vstd::set_lib::lemma_len_subset(taken, plan.first_requests.to_set());
-    plan.first_requests.lemma_cardinality_of_set();
+    assert(taken.subset_of(plan.initial_requests.to_set()));
+    vstd::set_lib::lemma_len_subset(taken, plan.initial_requests.to_set());
+    plan.initial_requests.lemma_cardinality_of_set();
 }
 
 /// The `i`th row `request` asks for.
@@ -702,12 +704,12 @@ spec fn has_arrived(arrived: Multiset<RequestedRow>, request: Request, i: int) -
 /// Whether what is pending in `now` is what has to be, once the rows `arrived` came and
 /// the operator sent the requests `sent`.
 spec fn is_linked(
-    definition: FiltersRequested,
+    definition: FilterColumnsFirstDefinition,
     now: TableReads<ReadFor>,
     sent: Seq<Request>,
     arrived: Multiset<RequestedRow>,
 ) -> bool {
-    let FiltersRequested { query, start, requests } = definition;
+    let FilterColumnsFirstDefinition { query, start, requests } = definition;
     &&& now.table == start.table
     &&& forall|info: ReadFor| #[trigger]
         now.pending.contains_key(info) ==> {
@@ -945,7 +947,7 @@ proof fn accepted_rows_are_new<B: Batch>(
 
 /// How the pending requests change when rows arrive.
 proof fn link_after_arrival(
-    definition: FiltersRequested,
+    definition: FilterColumnsFirstDefinition,
     now: TableReads<ReadFor>,
     sent: Seq<Request>,
     arrived: Multiset<RequestedRow>,
@@ -1064,7 +1066,7 @@ proof fn link_after_arrival(
 
 /// How they change when the operator sends a request.
 proof fn link_after_request(
-    definition: FiltersRequested,
+    definition: FilterColumnsFirstDefinition,
     now: TableReads<ReadFor>,
     sent: Seq<Request>,
     arrived: Multiset<RequestedRow>,
@@ -1452,7 +1454,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         &&& plan.table == self.now@.table
         &&& plan.can_follow == (|request: Request| is_second_request(query, request))
         &&& forall|request: Request| #[trigger]
-            plan.first_requests.contains(request) ==> request.columns == seq![query.column]
+            plan.initial_requests.contains(request) ==> request.columns == seq![query.column]
         &&& forall|request: Request| #[trigger]
             self.requests.sent().contains(request) ==> request.row_group != row_group
     }
@@ -1930,8 +1932,8 @@ impl<B: Batch> FilterColumnsFirst<B> {
         result
     }
 
-    spec fn defined_as(&self) -> FiltersRequested {
-        FiltersRequested {
+    spec fn defined_as(&self) -> FilterColumnsFirstDefinition {
+        FilterColumnsFirstDefinition {
             query: self.query,
             start: self.start@,
             requests: self.requests.requests(),
@@ -1945,14 +1947,14 @@ impl<B: Batch> FilterColumnsFirst<B> {
     ) -> (operator: Self)
         requires
             can_start(
-                FiltersRequested { query, start: start@, requests: requests.requests() },
+                FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
                 requests.plan(),
             ),
             requests.sent().len() == 0,
             !requests.closed(),
         ensures
             operator.invariant(),
-            operator.definition() == (FiltersRequested {
+            operator.definition() == (FilterColumnsFirstDefinition {
                 query,
                 start: start@,
                 requests: requests.requests(),
@@ -1972,13 +1974,13 @@ impl<B: Batch> FilterColumnsFirst<B> {
         proof {
             broadcast use vstd::set_lib::range_set_properties;
 
-            first_requests_are_taken(operator.defined_as(), requests.plan());
+            initial_requests_are_taken(operator.defined_as(), requests.plan());
             let start = start@;
             let history = operator.history@;
             assert(start.pending.dom().difference(start.pending.dom()) =~= Set::empty());
             assert forall|info: ReadFor| #[trigger]
                 start.pending.contains_key(info) implies operator.knows(start, info) by {
-                assert(is_first_request(query, start.table, info, start.pending[info]));
+                assert(is_initial_request(query, start.table, info, start.pending[info]));
             }
             assert(items_sent(history) =~= Seq::empty());
             assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
@@ -1998,7 +2000,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                         i,
                     ))
             } by {
-                assert(is_first_request(query, start.table, info, start.pending[info]));
+                assert(is_initial_request(query, start.table, info, start.pending[info]));
                 assert(can_be_read(start.request(info)));
                 assert(start.pending[info].missing.contains(0));
             }
@@ -2070,7 +2072,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     proof fn accepted_rows_can_arrive(&self, located: LocatedBatch<B>, info: ReadFor)
         requires
             self.invariant(),
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &self.definition(),
                 items_taken(self.history()),
                 located,
@@ -2106,7 +2108,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             }
             let first = choose|info: ReadFor| #[trigger]
                 start.pending.contains_key(info) && start.request(info) == request;
-            assert(is_first_request(self.query, start.table, first, start.pending[first]));
+            assert(is_initial_request(self.query, start.table, first, start.pending[first]));
             assert(first == info);
             if !now.pending.contains_key(info) {
                 assert(has_arrived(arrived, start.request(info), first_row + 0));
@@ -2117,14 +2119,14 @@ impl<B: Batch> FilterColumnsFirst<B> {
             if !is_second_request(self.query, request) {
                 let first = choose|info: ReadFor| #[trigger]
                     start.pending.contains_key(info) && start.request(info) == request;
-                assert(is_first_request(self.query, start.table, first, start.pending[first]));
+                assert(is_initial_request(self.query, start.table, first, start.pending[first]));
             }
             let pending = now.request(info);
             assert(requests.contains(pending));
             if !is_second_request(self.query, pending) {
                 let first = choose|info: ReadFor| #[trigger]
                     start.pending.contains_key(info) && start.request(info) == pending;
-                assert(is_first_request(self.query, start.table, first, start.pending[first]));
+                assert(is_initial_request(self.query, start.table, first, start.pending[first]));
                 assert(pending.columns[0] == self.query.column);
                 assert(other_columns(self.query)[0] != self.query.column);
             }
@@ -2143,10 +2145,10 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     /// Takes in a batch. Returns the rows to send, if there are any.
-    fn handle_batch(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, StepError>)
+    fn handle_batch(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, OperatorError>)
         requires
             old(self).invariant(),
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2172,11 +2174,11 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     /// Handles a batch that has rows.
-    fn handle_rows(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, StepError>)
+    fn handle_rows(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, OperatorError>)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2206,7 +2208,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2251,7 +2253,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2307,7 +2309,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     proof fn nothing_is_left_to_send(&self)
         requires
             self.invariant(),
-            self.arrived_count == select_first_requests(
+            self.arrived_count == select_initial_requests(
                 self.requests.plan(),
                 self.requests.requests(),
             ).len(),
@@ -2317,7 +2319,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     {
         let (start, now) = (self.start@.pending.dom(), self.now@.pending.dom());
         let arrived = start.difference(now);
-        first_requests_are_taken(self.defined_as(), self.requests.plan());
+        initial_requests_are_taken(self.defined_as(), self.requests.plan());
         vstd::set_lib::lemma_len_subset(arrived, start);
         vstd::set_lib::lemma_subset_equality(arrived, start);
         assert forall|info: ReadFor| #[trigger]
@@ -2405,7 +2407,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     )
         requires
             before.invariant(),
-            StepDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
                 &before.definition(),
                 items_taken(before.history()),
                 located,
@@ -2453,7 +2455,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         assert(before.knows(before.now@, info));
         assert forall|other: ReadFor| #[trigger]
             start.pending.contains_key(other) implies other is FilteredColumn by {
-            assert(is_first_request(before.query, start.table, other, start.pending[other]));
+            assert(is_initial_request(before.query, start.table, other, start.pending[other]));
         }
         link_after_arrival(
             before.defined_as(),
@@ -2505,7 +2507,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         assert forall|other: ReadFor| #[trigger]
             start.pending.contains_key(other) && other != info implies start.request(other)
             != now.request(info) by {
-            assert(is_first_request(self.query, start.table, other, start.pending[other]));
+            assert(is_initial_request(self.query, start.table, other, start.pending[other]));
             if start.request(other) == now.request(info) {
                 assert(seq![self.query.column][0] == self.query.column);
                 assert(other_columns(self.query).len() > 0 ==> other_columns(self.query)[0]
@@ -2515,8 +2517,8 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 }
 
-impl<B: Batch> Step<LocatedBatch<B>, B, FiltersRequested> for FilterColumnsFirst<B> {
-    closed spec fn definition(&self) -> FiltersRequested {
+impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition> for FilterColumnsFirst<B> {
+    closed spec fn definition(&self) -> FilterColumnsFirstDefinition {
         self.defined_as()
     }
 
@@ -2548,7 +2550,7 @@ impl<B: Batch> Step<LocatedBatch<B>, B, FiltersRequested> for FilterColumnsFirst
         located: LocatedBatch<B>,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost sent_before = sender.sent();
         let passed = self.handle_batch(located)?;
         proof {
@@ -2566,7 +2568,7 @@ impl<B: Batch> Step<LocatedBatch<B>, B, FiltersRequested> for FilterColumnsFirst
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
@@ -2575,7 +2577,7 @@ impl<B: Batch> Step<LocatedBatch<B>, B, FiltersRequested> for FilterColumnsFirst
         }
         // The operator only sends a request when the filtered column of a row group
         // arrived.
-        let has_all = match self.requests.count_first_requests() {
+        let has_all = match self.requests.initial_request_count() {
             Some(count) => count == self.arrived_count,
             None => false,
         };
@@ -2590,7 +2592,7 @@ impl<B: Batch> Step<LocatedBatch<B>, B, FiltersRequested> for FilterColumnsFirst
         Ok(has_all)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
             self.all_is_sent_at_the_end();

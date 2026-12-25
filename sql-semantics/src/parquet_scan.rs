@@ -1,13 +1,13 @@
-//! Pivot's scan of a Parquet table, for proved code to chain steps to.
+//! Pivot's scan of a Parquet table, for proved code to chain operators to.
 //!
-//! Verus does not read this file. It has to do what `scan_steps` says.
+//! Verus does not read this file. It has to do what `scan_operators` says.
 
-use crate::chain::{Chain, ReturnsToWorker, StepFactory};
+use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
-use crate::run_on_dispatch::DispatchStep;
-use crate::scan_steps::{CutsRequests, DecodeRange, Page, Table};
-use crate::step::SendsRows;
+use crate::run_on_dispatch::TrustedOperator;
+use crate::scan_operators::{CutRequestsDefinition, DecodeRange, Page, Table};
 use crate::table_reads::{ReadRequest, Request, RowSelection};
+use crate::verified_operator::SendsRows;
 use arrow_array::RecordBatch;
 use dispatch::{
     DataFlowDispatcher, OperatorSpec, Projection, RECORD_BATCH_SIZE, RootUnaryOperatorFactory,
@@ -72,13 +72,13 @@ pub(crate) fn create_read(table: &ParquetTable, request: ReadRequest) -> QueryRo
 }
 
 /// The range cutter of pivot's scan.
-pub type RangeCutter = DispatchStep<
+pub type RangeCutter = TrustedOperator<
     <RangeCutterFactory as UnaryFactory<DecompressedPage, parquet_engine::DecodeRange>>::Unary,
-    CutsRequests,
+    CutRequestsDefinition,
 >;
 
 /// The page decoder of pivot's scan.
-pub type Decoder = DispatchStep<
+pub type Decoder = TrustedOperator<
     <DecoderFactory as UnaryFactory<parquet_engine::DecodeRange, RecordBatch>>::Unary,
     SendsRows<parquet_engine::DecodeRange>,
 >;
@@ -137,12 +137,12 @@ impl Table for ParquetScan {
 
     fn create_injector(
         &self,
-        first_requests: Vec<ReadRequest>,
+        initial_requests: Vec<ReadRequest>,
         _can_follow: Ghost<FnSpec<(Request,), bool>>,
     ) -> (RequestInjector, Vec<RequestSender>) {
         RequestInjector::create(
             self.table.clone(),
-            first_requests,
+            initial_requests,
             self.count_workers(),
             self.dispatcher.topology().node_count,
         )
@@ -154,7 +154,7 @@ impl Table for ParquetScan {
         let workers_left = Arc::new(AtomicUsize::new(worker_count));
         let fetchers = (0..worker_count).map(|worker| {
             // What was expected to be in memory but is not has to stay with this worker,
-            // whose steps wait for it. So no other worker shares the queue for those.
+            // whose operators wait for it. So no other worker shares the queue for those.
             let mut cache_misses = shared_work_queue(1).into_iter();
             RootUnaryOperatorFactory::new(
                 RowGroupFetcherFactory::new(
@@ -183,22 +183,26 @@ impl Table for ParquetScan {
         Chain::from_spec(pages)
     }
 
-    fn create_range_cutters(&self) -> Vec<StepFactory<RangeCutter>> {
+    fn create_range_cutters(&self) -> Vec<VerifiedOperatorFactory<RangeCutter>> {
         let factories = (0..self.count_workers()).map(|_| RangeCutterFactory {
             // Predicates make it leave out row groups.
             eq_predicates: Arc::default(),
             outstanding_row_groups: None,
             allocator: Arc::new(WorkerAllocator::new()),
         });
-        factories.map(StepFactory::from_dispatch).collect()
+        factories
+            .map(VerifiedOperatorFactory::from_dispatch)
+            .collect()
     }
 
-    fn create_decoders(&self) -> Vec<StepFactory<Decoder>> {
+    fn create_decoders(&self) -> Vec<VerifiedOperatorFactory<Decoder>> {
         let factories = (0..self.count_workers()).map(|_| DecoderFactory {
             batch_size: RECORD_BATCH_SIZE,
             add_row_group_metadata: false,
             allocator: Arc::new(WorkerAllocator::new()),
         });
-        factories.map(StepFactory::from_dispatch).collect()
+        factories
+            .map(VerifiedOperatorFactory::from_dispatch)
+            .collect()
     }
 }

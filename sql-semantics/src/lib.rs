@@ -1,21 +1,21 @@
-//! What the steps of a query plan mean, and operators proved to do just that,
+//! What the operators of a query plan mean, and operators proved to do just that,
 //! written for the Verus verifier.
 //!
 //! The trusted modules have to be right, because every proof builds on them:
 //!
-//! - `value`, `expression` and `operator` define which rows each step of a plan
+//! - `value`, `expression` and `operator` define which rows each operator of a plan
 //!   returns. They never run and are as simple as possible, so that a person can
 //!   check them by reading. Verus cannot tell whether they match SQL.
 //! - `query` says what it means that a query returns the right rows.
 //! - `batch` says what the functions on a batch do. `arrow_batch` is the code behind
 //!   it, for Arrow batches.
-//! - `step` is the interface of a step of a pipeline.
-//! - `chain` says what pivot promises about running a chain of steps on several
-//!   workers: which worker runs which step, and where the items in the channels
-//!   between two steps go. `run_on_dispatch` is the code behind it.
+//! - `verified_operator` is the interface of an operator of a pipeline.
+//! - `chain` says what pivot promises about running a chain of operators on several
+//!   workers: which worker runs which operator, and where the items in the channels
+//!   between two operators go. `run_on_dispatch` is the code behind it.
 //! - `table_reads` says what a request for rows of a table asks for, and
-//!   `request_injector` where a step sends one.
-//! - `scan_steps` says what pivot promises about a scan, from the requests to the
+//!   `request_injector` where an operator sends one.
+//! - `scan_operators` says what pivot promises about a scan, from the requests to the
 //!   batches. `parquet_scan` is the code behind it, for a Parquet table.
 //!
 //! - Each `pivot_plan` says which rows a plan returns. Pivot writes such a module
@@ -107,13 +107,13 @@ pub mod request_injector;
 #[cfg(not(verus_only))]
 pub mod run_on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
-pub mod scan_steps;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod step;
+pub mod scan_operators;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod table_reads;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod value;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod verified_operator;
 
 pub mod examples;
 #[cfg(verus_only)]

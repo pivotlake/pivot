@@ -1,13 +1,15 @@
-//! A wrapper that puts the same info on everything a step sends, for any step.
+//! A wrapper that puts the same info on everything an operator sends, for any operator.
 
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError};
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, VerifiedOperator,
+};
 #[cfg(verus_only)]
-use crate::step::{Taken, continue_history, is_continued, items_taken, sent_between};
+use crate::verified_operator::{Taken, continue_history, is_continued, items_taken, sent_between};
 use vstd::prelude::*;
 
 verus! {
 
-/// An item with something the wrapped steps do not know about, such as the
+/// An item with something the wrapped operators do not know about, such as the
 /// worker that asked for it.
 pub struct WithInfo<Info, T> {
     pub info: Info,
@@ -27,12 +29,12 @@ pub open spec fn all_have_info<Info, T>(items: Seq<WithInfo<Info, T>>, info: Inf
 }
 
 /// Sends what `definition` says, each with `info`.
-pub ghost struct AddsInfo<Info, D> {
+pub ghost struct AddInfoDefinition<Info, D> {
     pub info: Info,
     pub definition: D,
 }
 
-impl<Info, I, O, D: StepDefinition<I, O>> StepDefinition<I, WithInfo<Info, O>> for AddsInfo<
+impl<Info, I, O, D: OperatorDefinition<I, O>> OperatorDefinition<I, WithInfo<Info, O>> for AddInfoDefinition<
     Info,
     D,
 > {
@@ -99,7 +101,7 @@ impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> Sender<O> for InfoSender<'
         }
     }
 
-    fn send(&mut self, item: O) -> Result<(), StepError> {
+    fn send(&mut self, item: O) -> Result<(), OperatorError> {
         let info = self.info;
         let ghost before = self.sender.sent();
         let ghost plain = self.plain@;
@@ -146,7 +148,7 @@ impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> InfoSender<'a, Info, O, S>
     }
 }
 
-/// What a step sent through an [`InfoSender`] arrived with the info on it.
+/// What an operator sent through an [`InfoSender`] arrived with the info on it.
 proof fn arrives_with_info<Info, O>(
     info: Info,
     sent_before: Seq<WithInfo<Info, O>>,
@@ -178,7 +180,7 @@ proof fn arrives_with_info<Info, O>(
     }
 }
 
-/// What a step has done, with `info` on everything it sent.
+/// What an operator has done, with `info` on everything it sent.
 spec fn put_info<Info, I, O>(info: Info, history: Seq<Taken<I, O>>) -> Seq<
     Taken<I, WithInfo<Info, O>>,
 > {
@@ -225,65 +227,65 @@ proof fn info_is_put_on_what_is_sent_next<Info, I, O>(
     ));
 }
 
-/// Puts `info` on everything `step` sends.
+/// Puts `info` on everything `operator` sends.
 pub struct AddInfo<Info, U> {
-    step: U,
+    operator: U,
     info: Info,
 }
 
 impl<Info: Copy, U> AddInfo<Info, U> {
-    pub fn wrap<I, O, D: StepDefinition<I, O>>(step: U, info: Info) -> (wrapped: Self) where
-        U: Step<I, O, D>,
+    pub fn wrap<I, O, D: OperatorDefinition<I, O>>(operator: U, info: Info) -> (wrapped: Self) where
+        U: VerifiedOperator<I, O, D>,
 
         requires
-            step.invariant(),
-            step.history() == Seq::<Taken<I, O>>::empty(),
+            operator.invariant(),
+            operator.history() == Seq::<Taken<I, O>>::empty(),
         ensures
-            Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::invariant(&wrapped),
-            Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::definition(&wrapped) == (AddsInfo {
+            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::invariant(&wrapped),
+            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::definition(&wrapped) == (AddInfoDefinition {
                 info,
-                definition: step.definition(),
+                definition: operator.definition(),
             }),
-            Step::<I, WithInfo<Info, O>, AddsInfo<Info, D>>::history(&wrapped) == Seq::<
+            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::history(&wrapped) == Seq::<
                 Taken<I, WithInfo<Info, O>>,
             >::empty(),
     {
-        let wrapped = AddInfo { step, info };
+        let wrapped = AddInfo { operator, info };
         proof {
-            assert(put_info(info, step.history()) =~= Seq::empty());
+            assert(put_info(info, operator.history()) =~= Seq::empty());
         }
         wrapped
     }
 }
 
-impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
+impl<Info: Copy, I, O, D: OperatorDefinition<I, O>, U: VerifiedOperator<I, O, D>> VerifiedOperator<
     I,
     WithInfo<Info, O>,
-    AddsInfo<Info, D>,
+    AddInfoDefinition<Info, D>,
 > for AddInfo<Info, U> {
-    closed spec fn definition(&self) -> AddsInfo<Info, D> {
-        AddsInfo { info: self.info, definition: self.step.definition() }
+    closed spec fn definition(&self) -> AddInfoDefinition<Info, D> {
+        AddInfoDefinition { info: self.info, definition: self.operator.definition() }
     }
 
     closed spec fn invariant(&self) -> bool {
-        self.step.invariant()
+        self.operator.invariant()
     }
 
     closed spec fn history(&self) -> Seq<Taken<I, WithInfo<Info, O>>> {
-        put_info(self.info, self.step.history())
+        put_info(self.info, self.operator.history())
     }
 
     closed spec fn is_ready(&self) -> bool {
-        self.step.is_ready()
+        self.operator.is_ready()
     }
 
     proof fn sends_what_is_defined(&self) {
-        self.step.sends_what_is_defined();
-        putting_info_can_be_undone(self.info, self.step.history());
+        self.operator.sends_what_is_defined();
+        putting_info_can_be_undone(self.info, self.operator.history());
     }
 
     fn ready_for_more_work(&mut self) -> bool {
-        self.step.ready_for_more_work()
+        self.operator.ready_for_more_work()
     }
 
     fn consume<S: Sender<WithInfo<Info, O>>>(
@@ -291,13 +293,13 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         item: I,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
-        let ghost history = self.step.history();
+    ) -> Result<(), OperatorError> {
+        let ghost history = self.operator.history();
         proof {
             assert(items_taken(put_info(self.info, history)) =~= items_taken(history));
         }
         let mut info_sender = InfoSender::new(self.info, sender);
-        self.step.consume(item, &mut info_sender, io)?;
+        self.operator.consume(item, &mut info_sender, io)?;
         proof {
             let plain = info_sender.sent();
             arrives_with_info(self.info, info_sender.sent_before@, plain);
@@ -313,10 +315,10 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
-        let ghost history = self.step.history();
+    ) -> Result<bool, OperatorError> {
+        let ghost history = self.operator.history();
         let mut info_sender = InfoSender::new(self.info, sender);
-        let did_work = self.step.run(&mut info_sender, io)?;
+        let did_work = self.operator.run(&mut info_sender, io)?;
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
             info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
@@ -324,14 +326,14 @@ impl<Info: Copy, I, O, D: StepDefinition<I, O>, U: Step<I, O, D>> Step<
         Ok(did_work)
     }
 
-    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
-        let ghost history = self.step.history();
+    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+        let ghost history = self.operator.history();
         let mut info_sender = InfoSender::new(self.info, sender);
-        let is_done = self.step.finish(&mut info_sender)?;
+        let is_done = self.operator.finish(&mut info_sender)?;
         proof {
             arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
             info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
-            putting_info_can_be_undone(self.info, self.step.history());
+            putting_info_can_be_undone(self.info, self.operator.history());
         }
         Ok(is_done)
     }

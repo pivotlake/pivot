@@ -8,7 +8,7 @@ use super::join_pairs::{
 };
 use super::join_requests::JoinRequests;
 #[cfg(verus_only)]
-use super::join_requests::JoinsRequests;
+use super::join_requests::JoinRequestsDefinition;
 #[cfg(verus_only)]
 use super::keyed_rows::{
     KeyedRow, RowsForWorker, are_rows_for, is_row_for, requests_in, services_in,
@@ -28,10 +28,11 @@ use crate::arrivals::{
 };
 #[cfg(verus_only)]
 use crate::batch::{Batch, ColumnValue, has_columns, is_null_or, pick_columns};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::chain::{
-    ReturnsToWorker, are_items_of_both, arrives_at_its_worker, step_can_send, steps_can_send,
+    ReturnsToWorker, are_items_of_both, arrives_at_its_worker, operator_can_send,
+    operators_can_send,
 };
 #[cfg(verus_only)]
 use crate::expression::Expression;
@@ -48,11 +49,11 @@ use crate::row_bags::{
     fewer_items_have_fewer_rows, find_item_with_row, rows_of_both, rows_of_items, rows_of_lists,
     same_rows_of_each,
 };
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows};
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
+#[cfg(verus_only)]
+use crate::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -78,8 +79,8 @@ spec fn service_columns() -> Seq<usize> {
 }
 
 /// What the joining operator of each worker does.
-spec fn joining(worker_count: nat) -> Seq<JoinsRequests> {
-    Seq::new(worker_count, |w: int| JoinsRequests {  })
+spec fn joining(worker_count: nat) -> Seq<JoinRequestsDefinition> {
+    Seq::new(worker_count, |w: int| JoinRequestsDefinition {  })
 }
 
 /// Whether `items` are right, and once all are there, have the rows of both tables.
@@ -195,7 +196,7 @@ proof fn joined_rows_are_the_answer<B: Batch>(
     requires
         have_both_tables(items, requests, services, true),
         arrives_at_its_worker(items, received, true),
-        steps_can_send(joining(received.len()), received, answer, true),
+        operators_can_send(joining(received.len()), received, answer, true),
     ensures
         rows_of_workers(answer) == requests_with_teams(requests, services),
 {
@@ -225,7 +226,7 @@ proof fn joined_rows_are_the_answer<B: Batch>(
     assert forall|w: int| 0 <= w < answer.len() implies all_rows(
         #[trigger] answer[w],
     ).to_multiset() == joined(received[w]) by {
-        assert(step_can_send(definitions[w], received[w], answer[w], true));
+        assert(operator_can_send(definitions[w], received[w], answer[w], true));
     }
     rows_of_workers_are_rows_of_items(answer);
     same_rows_of_each(
@@ -332,7 +333,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
     }
 
     let ghost definitions = joining(worker_count as nat);
-    let mut joiners: Vec<StepFactory<JoinRequests<T::Batch>>> = Vec::new();
+    let mut joiners: Vec<VerifiedOperatorFactory<JoinRequests<T::Batch>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             joiners.len() == worker,
@@ -340,7 +341,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             forall|w: int|
                 0 <= w < joiners.len() ==> (#[trigger] joiners[w]).creates(definitions[w]),
     {
-        joiners.push(StepFactory::from_step(JoinRequests::create()));
+        joiners.push(VerifiedOperatorFactory::from_operator(JoinRequests::create()));
     }
     let channels = items.return_to_worker();
     proof {
@@ -367,7 +368,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                     &&& split.len() == worker_count
                     &&& #[trigger] items.can_send(split, true)
                     &&& #[trigger] channels.can_deliver(split, received, true)
-                    &&& steps_can_send(definitions, received, sent, true)
+                    &&& operators_can_send(definitions, received, sent, true)
                 };
             assert(arrives_at_its_worker(split, received, true));
             joined_rows_are_the_answer(requests, services, split, received, sent);

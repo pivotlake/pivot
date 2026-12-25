@@ -1,10 +1,10 @@
-//! Facts about the items that steps on several workers send each other.
+//! Facts about the items that operators on several workers send each other.
 
 use crate::batch::Batch;
 use crate::chain::{ReturnsToWorker, arrives_at_its_worker};
 use crate::query::rows_of_workers;
 use crate::row_bags::{item_is_only_in_its_list, rows_of_items};
-use crate::step::{Taken, all_rows, continue_history, items_sent, items_taken};
+use crate::verified_operator::{Taken, all_rows, continue_history, items_sent, items_taken};
 use vstd::prelude::*;
 
 verus! {

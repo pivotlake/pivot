@@ -5,33 +5,16 @@
 #[cfg(verus_only)]
 use crate::batch::Batch;
 #[cfg(verus_only)]
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::all_rows;
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use crate::verified_operator::all_rows;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
-
-/// What a query over one table returns.
-pub trait QueryDefinition: Sized {
-    /// What pivot has to know about every row of the table before it may run the
-    /// query, for example that a column holds integers.
-    spec fn accepts(&self, row: Row) -> bool;
-
-    /// The rows to return for a table with the rows `table`.
-    spec fn expected_output(&self, table: Rows) -> Rows;
-}
-
-pub open spec fn accepts_table<Q: QueryDefinition>(query: Q, table: Seq<Seq<Row>>) -> bool {
-    forall|row_group: int, row: int|
-        0 <= row_group < table.len() && 0 <= row < table[row_group].len() ==> query.accepts(
-            #[trigger] table[row_group][row],
-        )
-}
 
 /// The rows of all row groups.
 pub open spec fn table_rows(table: Seq<Seq<Row>>) -> Rows

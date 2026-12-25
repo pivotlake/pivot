@@ -22,11 +22,13 @@ use crate::batch::value_or_null;
 use crate::batch::{Batch, NewColumn};
 #[cfg(verus_only)]
 use crate::row_bags::rows_of_items;
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken};
-#[cfg(verus_only)]
-use crate::step::{all_rows, items_sent, items_taken, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use crate::value::Row;
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{all_rows, items_sent, items_taken, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -39,9 +41,9 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 const ROWS_PER_BATCH: usize = 8192;
 
 /// Returns the id and the team for each request and service with the same key.
-pub ghost struct JoinsRequests {}
+pub ghost struct JoinRequestsDefinition {}
 
-impl<B: Batch> StepDefinition<RowsForWorker, B> for JoinsRequests {
+impl<B: Batch> OperatorDefinition<RowsForWorker, B> for JoinRequestsDefinition {
     open spec fn accepts(&self, earlier: Seq<RowsForWorker>, item: RowsForWorker) -> bool {
         true
     }
@@ -67,7 +69,7 @@ fn create_answer<B: Batch>(
     pairs: &Vec<(usize, usize)>,
     from: usize,
     to: usize,
-) -> (answer: Result<B, StepError>)
+) -> (answer: Result<B, OperatorError>)
     requires
         from <= to <= pairs.len(),
         to - from <= ROWS_PER_BATCH,
@@ -123,7 +125,7 @@ fn send_pairs<B: Batch, S: Sender<B>>(
     services: &Vec<Service>,
     pairs: &Vec<(usize, usize)>,
     sender: &mut S,
-) -> (result: Result<(), StepError>)
+) -> (result: Result<(), OperatorError>)
     requires
         are_all_matches(pairs@, requests@, services@),
     ensures
@@ -181,32 +183,32 @@ fn send_pairs<B: Batch, S: Sender<B>>(
 }
 
 impl<B: Batch> JoinRequests<B> {
-    pub fn create() -> (step: Self)
+    pub fn create() -> (operator: Self)
         ensures
-            step.invariant(),
-            step.definition() == (JoinsRequests {  }),
-            step.history() == Seq::<Taken<RowsForWorker, B>>::empty(),
+            operator.invariant(),
+            operator.definition() == (JoinRequestsDefinition {  }),
+            operator.history() == Seq::<Taken<RowsForWorker, B>>::empty(),
     {
-        let step = JoinRequests {
+        let operator = JoinRequests {
             requests: RowsByKey::create(),
             services: RowsByKey::create(),
             history: Ghost(Seq::empty()),
         };
         proof {
-            assert(items_sent(step.history@) =~= Seq::empty());
-            assert(items_taken(step.history@) =~= Seq::empty());
-            assert(view_rows(step.requests.rows@).to_multiset() =~= Multiset::empty());
-            assert(view_rows(step.services.rows@).to_multiset() =~= Multiset::empty());
+            assert(items_sent(operator.history@) =~= Seq::empty());
+            assert(items_taken(operator.history@) =~= Seq::empty());
+            assert(view_rows(operator.requests.rows@).to_multiset() =~= Multiset::empty());
+            assert(view_rows(operator.services.rows@).to_multiset() =~= Multiset::empty());
             no_match_returns_nothing(Multiset::empty(), Multiset::empty());
-            assert(all_rows(items_sent(step.history@)).to_multiset() =~= Multiset::empty());
+            assert(all_rows(items_sent(operator.history@)).to_multiset() =~= Multiset::empty());
         }
-        step
+        operator
     }
 }
 
-impl<B: Batch> Step<RowsForWorker, B, JoinsRequests> for JoinRequests<B> {
-    closed spec fn definition(&self) -> JoinsRequests {
-        JoinsRequests {  }
+impl<B: Batch> VerifiedOperator<RowsForWorker, B, JoinRequestsDefinition> for JoinRequests<B> {
+    closed spec fn definition(&self) -> JoinRequestsDefinition {
+        JoinRequestsDefinition {  }
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -215,7 +217,7 @@ impl<B: Batch> Step<RowsForWorker, B, JoinsRequests> for JoinRequests<B> {
         &&& self.services.is_right()
         &&& view_rows(self.requests.rows@).to_multiset() == rows_of_items(taken, requests_in())
         &&& view_rows(self.services.rows@).to_multiset() == rows_of_items(taken, services_in())
-        &&& StepDefinition::<RowsForWorker, B>::allows(&self.definition(), self.history@, true)
+        &&& OperatorDefinition::<RowsForWorker, B>::allows(&self.definition(), self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RowsForWorker, B>> {
@@ -238,7 +240,7 @@ impl<B: Batch> Step<RowsForWorker, B, JoinsRequests> for JoinRequests<B> {
         item: RowsForWorker,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost taken = item;
         let ghost sent_before = sender.sent();
@@ -290,14 +292,14 @@ impl<B: Batch> Step<RowsForWorker, B, JoinsRequests> for JoinRequests<B> {
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

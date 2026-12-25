@@ -15,15 +15,17 @@ use super::super::time_range::comparisons_select_the_range;
 use super::count_services::{CountServices, PartialCounts};
 #[cfg(verus_only)]
 use super::count_services::{
-    CountsServices, by_service, count_star, is_log_row, rows_counted, rows_to_count,
+    CountServicesDefinition, by_service, count_star, is_log_row, rows_counted, rows_to_count,
 };
 #[cfg(verus_only)]
 use crate::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::batch::{Batch, ColumnValue, Microseconds, is_null_or, pick_columns};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{
+    arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
+};
 #[cfg(verus_only)]
 use crate::expression::Expression;
 #[cfg(verus_only)]
@@ -34,11 +36,11 @@ use crate::projected_rows::{all_columns_are_the_row, read_columns};
 use crate::query::table_rows;
 #[cfg(verus_only)]
 use crate::row_bags::rows_of_items;
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::StepDefinition;
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use crate::verified_operator::OperatorDefinition;
 use vstd::prelude::*;
 
 verus! {
@@ -134,11 +136,11 @@ pub proof fn plan_counts_the_rows_in_range(
 
 /// What the counting operator of each worker does.
 spec fn counting(range: TimeRange, worker_count: nat, merging_worker_count: usize) -> Seq<
-    CountsServices,
+    CountServicesDefinition,
 > {
     Seq::new(
         worker_count,
-        |w: int| CountsServices { range, worker_count: merging_worker_count as int },
+        |w: int| CountServicesDefinition { range, worker_count: merging_worker_count as int },
     )
 }
 
@@ -169,7 +171,7 @@ proof fn sent_counts_are_right<B: Batch>(
         arrives_at_any_worker(batches, received, is_finished),
         is_finished ==> rows_of_items(batches.flatten_alt(), rows_in::<B>())
             == rows_with_columns(table, scanned_columns()),
-        steps_can_send(
+        operators_can_send(
             counting(range, received.len(), merging_worker_count),
             received,
             counts,
@@ -186,14 +188,14 @@ proof fn sent_counts_are_right<B: Batch>(
     let definitions = counting(range, received.len(), merging_worker_count);
     assert forall|w: int, i: int| 0 <= w < counts.len() && 0 <= i < counts[w].len() implies (
     #[trigger] counts[w][i]).is_right(merging_worker_count as int) by {
-        assert(step_can_send(definitions[w], received[w], counts[w], is_finished));
+        assert(operator_can_send(definitions[w], received[w], counts[w], is_finished));
     }
     if is_finished {
         assert forall|w: int| 0 <= w < counts.len() implies rows_of_items(
             #[trigger] counts[w],
             rows_counted(),
         ) == rows_of_items(received[w], rows_to_count::<B>(range)) by {
-            assert(step_can_send(definitions[w], received[w], counts[w], true));
+            assert(operator_can_send(definitions[w], received[w], counts[w], true));
         }
         let passes = |row: Row| range.contains_row(row);
         all_passing_rows_are_used(batches, received, counts, rows_counted(), passes);
@@ -227,7 +229,7 @@ pub fn count_on_all_workers<T: Table>(
     let batches = scan_table(table, columns);
     let worker_count = batches.count_workers();
     let ghost definitions = counting(range, worker_count as nat, merging_worker_count);
-    let mut counters: Vec<StepFactory<CountServices<T::Batch>>> = Vec::new();
+    let mut counters: Vec<VerifiedOperatorFactory<CountServices<T::Batch>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             merging_worker_count > 0,
@@ -236,7 +238,7 @@ pub fn count_on_all_workers<T: Table>(
             forall|w: int|
                 0 <= w < counters.len() ==> (#[trigger] counters[w]).creates(definitions[w]),
     {
-        counters.push(StepFactory::from_step(CountServices::create(range, merging_worker_count)));
+        counters.push(VerifiedOperatorFactory::from_operator(CountServices::create(range, merging_worker_count)));
     }
     let channels = batches.stealable_fifo();
     proof {
@@ -248,7 +250,7 @@ pub fn count_on_all_workers<T: Table>(
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             LocatedBatch<T::Batch>,
             PartialCounts,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -278,7 +280,7 @@ pub fn count_on_all_workers<T: Table>(
                     &&& scanned.len() == worker_count
                     &&& #[trigger] batches.can_send(scanned, is_finished)
                     &&& #[trigger] channels.can_deliver(scanned, received, is_finished)
-                    &&& steps_can_send(definitions, received, sent, is_finished)
+                    &&& operators_can_send(definitions, received, sent, is_finished)
                 };
             assert(arrives_at_any_worker(scanned, received, is_finished));
             sent_counts_are_right(

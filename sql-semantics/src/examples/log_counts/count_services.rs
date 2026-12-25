@@ -28,14 +28,16 @@ use crate::operator::{
 };
 #[cfg(verus_only)]
 use crate::row_bags::{one_item_gets_more, rows_of_items};
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken, create_error};
-#[cfg(verus_only)]
-use crate::step::{
-    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
-};
 use crate::value::Rows;
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -235,7 +237,7 @@ impl CountTable {
 
     /// Counts `more` rows of `service`.
     fn add(&mut self, service: Option<&[u8]>, hash: u64, count: i64, more: Ghost<Rows>) -> (result:
-        Result<(), StepError>)
+        Result<(), OperatorError>)
         requires
             old(self).is_right(),
             hash == hash_of_service(value_or_null(service)),
@@ -327,12 +329,12 @@ pub open spec fn rows_to_count<B: Batch>(range: TimeRange) -> spec_fn(LocatedBat
 }
 
 /// Sends counts of the rows it took in, each row counted once.
-pub ghost struct CountsServices {
+pub ghost struct CountServicesDefinition {
     pub range: TimeRange,
     pub worker_count: int,
 }
 
-impl<B: Batch> StepDefinition<LocatedBatch<B>, PartialCounts> for CountsServices {
+impl<B: Batch> OperatorDefinition<LocatedBatch<B>, PartialCounts> for CountServicesDefinition {
     open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
         forall|i: int| 0 <= i < item.batch.rows().len() ==> is_log_row(#[trigger] item.batch.rows()[i])
     }
@@ -367,13 +369,13 @@ spec fn rows_in_table() -> spec_fn(CountTable) -> Rows {
 }
 
 impl<B: Batch> CountServices<B> {
-    pub fn create(range: TimeRange, worker_count: usize) -> (step: Self)
+    pub fn create(range: TimeRange, worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
         ensures
-            step.invariant(),
-            step.definition() == (CountsServices { range, worker_count: worker_count as int }),
-            step.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
+            operator.invariant(),
+            operator.definition() == (CountServicesDefinition { range, worker_count: worker_count as int }),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
     {
         let mut tables: Vec<CountTable> = Vec::with_capacity(worker_count);
         for worker in 0..worker_count
@@ -391,7 +393,7 @@ impl<B: Batch> CountServices<B> {
             assert(tables@.drop_last() =~= before);
             assert(rows_of_items(tables@, rows_in_table()) =~= Multiset::empty());
         }
-        let step = CountServices {
+        let operator = CountServices {
             range,
             worker_count,
             tables,
@@ -399,14 +401,14 @@ impl<B: Batch> CountServices<B> {
             history: Ghost(Seq::empty()),
         };
         proof {
-            let history = step.history@;
+            let history = operator.history@;
             assert(items_sent(history) =~= Seq::empty());
             assert(items_taken(history) =~= Seq::empty());
             assert(rows_of_items(items_sent(history), rows_counted()).add(
                 rows_of_items(tables@, rows_in_table()),
             ) =~= Multiset::empty());
         }
-        step
+        operator
     }
 
     spec fn tables_are_right(&self) -> bool {
@@ -420,7 +422,7 @@ impl<B: Batch> CountServices<B> {
     }
 
     /// Counts row `i` of `batch`.
-    fn count_row(&mut self, batch: &B, i: u32) -> (result: Result<(), StepError>)
+    fn count_row(&mut self, batch: &B, i: u32) -> (result: Result<(), OperatorError>)
         requires
             old(self).tables_are_right(),
             old(self).tables.len() == old(self).worker_count,
@@ -476,9 +478,9 @@ impl<B: Batch> CountServices<B> {
     }
 }
 
-impl<B: Batch> Step<LocatedBatch<B>, PartialCounts, CountsServices> for CountServices<B> {
-    closed spec fn definition(&self) -> CountsServices {
-        CountsServices { range: self.range, worker_count: self.worker_count as int }
+impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDefinition> for CountServices<B> {
+    closed spec fn definition(&self) -> CountServicesDefinition {
+        CountServicesDefinition { range: self.range, worker_count: self.worker_count as int }
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -516,7 +518,7 @@ impl<B: Batch> Step<LocatedBatch<B>, PartialCounts, CountsServices> for CountSer
         located: LocatedBatch<B>,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost rows = located.batch.rows();
         let ghost passes = |row: Row| self.range.contains_row(row);
@@ -572,7 +574,7 @@ impl<B: Batch> Step<LocatedBatch<B>, PartialCounts, CountsServices> for CountSer
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
@@ -580,7 +582,7 @@ impl<B: Batch> Step<LocatedBatch<B>, PartialCounts, CountsServices> for CountSer
     }
 
     /// Sends the counts for one worker.
-    fn finish<S: Sender<PartialCounts>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<PartialCounts>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {
@@ -624,11 +626,11 @@ impl<B: Batch> Step<LocatedBatch<B>, PartialCounts, CountsServices> for CountSer
 }
 
 /// Returns a row with the count of each service of all rows that were counted.
-pub ghost struct MergesCounts {
+pub ghost struct MergeCountsDefinition {
     pub worker_count: int,
 }
 
-impl<B: Batch> StepDefinition<PartialCounts, B> for MergesCounts {
+impl<B: Batch> OperatorDefinition<PartialCounts, B> for MergeCountsDefinition {
     open spec fn accepts(&self, earlier: Seq<PartialCounts>, item: PartialCounts) -> bool {
         item.is_right(self.worker_count)
     }
@@ -655,23 +657,23 @@ pub struct MergeCounts<B: Batch> {
 }
 
 impl<B: Batch> MergeCounts<B> {
-    pub fn create(worker_count: Ghost<int>) -> (step: Self)
+    pub fn create(worker_count: Ghost<int>) -> (operator: Self)
         ensures
-            step.invariant(),
-            step.definition() == (MergesCounts { worker_count: worker_count@ }),
-            step.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+            operator.invariant(),
+            operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
+            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
-        let step = MergeCounts {
+        let operator = MergeCounts {
             worker_count,
             table: CountTable::create(),
             is_sent: false,
             history: Ghost(Seq::empty()),
         };
         proof {
-            assert(items_sent(step.history@) =~= Seq::empty());
-            assert(items_taken(step.history@) =~= Seq::empty());
+            assert(items_sent(operator.history@) =~= Seq::empty());
+            assert(items_taken(operator.history@) =~= Seq::empty());
         }
-        step
+        operator
     }
 }
 
@@ -714,7 +716,7 @@ proof fn add_rows_of_key(rows: Rows, keys: Seq<Row>, i: int)
 
 impl CountTable {
     /// Adds the counts of another worker.
-    pub fn add_all(&mut self, partial: &PartialCounts) -> (result: Result<(), StepError>)
+    pub fn add_all(&mut self, partial: &PartialCounts) -> (result: Result<(), OperatorError>)
         requires
             old(self).is_right(),
             are_counts_of(partial.counts@, partial.rows@),
@@ -798,7 +800,7 @@ pub proof fn counts_are_the_aggregate(counts: Seq<ServiceCount>, rows: Rows)
 /// Creates a batch with a row for each count.
 fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (answer: Result<
     B,
-    StepError,
+    OperatorError,
 >)
     requires
         are_counts_of(counts@, rows@),
@@ -841,13 +843,13 @@ fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (ans
     Ok(answer)
 }
 
-impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
-    closed spec fn definition(&self) -> MergesCounts {
-        MergesCounts { worker_count: self.worker_count@ }
+impl<B: Batch> VerifiedOperator<PartialCounts, B, MergeCountsDefinition> for MergeCounts<B> {
+    closed spec fn definition(&self) -> MergeCountsDefinition {
+        MergeCountsDefinition { worker_count: self.worker_count@ }
     }
 
     closed spec fn invariant(&self) -> bool {
-        &&& self.is_sent ==> self.history@.len() > 0 && StepDefinition::<PartialCounts, B>::allows(
+        &&& self.is_sent ==> self.history@.len() > 0 && OperatorDefinition::<PartialCounts, B>::allows(
             &self.definition(),
             self.history@,
             true,
@@ -884,7 +886,7 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
         partial: PartialCounts,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost before = *self;
         self.table.add_all(&partial)?;
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
@@ -901,14 +903,14 @@ impl<B: Batch> Step<PartialCounts, B, MergesCounts> for MergeCounts<B> {
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {

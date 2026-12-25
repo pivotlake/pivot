@@ -10,18 +10,21 @@ use crate::arrivals::rows_of_two_lists;
 use crate::batch::Batch;
 use crate::chain::ReturnsToWorker;
 use crate::request_injector::AnsweredRequest;
-use crate::scan_steps::DecodeRange;
+use crate::scan_operators::DecodeRange;
 #[cfg(verus_only)]
-use crate::scan_steps::{decodes_ranges, rows_of_range};
-use crate::step::{
-    OperatorIO, Sender, SendsRows, Step, StepDefinition, StepError, Taken, create_error,
-};
-#[cfg(verus_only)]
-use crate::step::{all_rows, continue_history, is_continued, items_taken, sent_between};
+use crate::scan_operators::{decodes_ranges, rows_of_range};
 #[cfg(verus_only)]
 use crate::table_reads::{RequestedRow, number_rows};
 #[cfg(verus_only)]
 use crate::value::Row;
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
+    create_error,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    all_rows, continue_history, is_continued, items_taken, sent_between,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -77,12 +80,12 @@ pub open spec fn are_located_for<B>(located: Seq<LocatedBatch<B>>, worker: int) 
 }
 
 /// Sends the rows of each range, and says which they are.
-pub ghost struct LocatesRows {}
+pub ghost struct LocateRowsDefinition {}
 
-impl<R: DecodeRange, B: Batch> StepDefinition<
+impl<R: DecodeRange, B: Batch> OperatorDefinition<
     WithInfo<Reader, R>,
     LocatedBatch<B>,
-> for LocatesRows {
+> for LocateRowsDefinition {
     open spec fn accepts(
         &self,
         earlier: Seq<WithInfo<Reader, R>>,
@@ -288,7 +291,7 @@ impl<'a, B: Batch, S: Sender<LocatedBatch<B>>> Sender<B> for LocatingSender<'a, 
         }
     }
 
-    fn send(&mut self, batch: B) -> Result<(), StepError> {
+    fn send(&mut self, batch: B) -> Result<(), OperatorError> {
         let ghost was_right = self.is_right();
         let ghost sent_before = sent_between(self.sent_before@, self.sender.sent());
         let ghost plain = self.plain@;
@@ -370,7 +373,7 @@ pub struct LocateRows<R, B, Decoder> {
     history: Ghost<LocatedHistory<R, B>>,
 }
 
-impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> LocateRows<R, B, Decoder> {
+impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> LocateRows<R, B, Decoder> {
     pub fn wrap(decoder: Decoder) -> (wrapped: Self)
         requires
             decoder.invariant(),
@@ -378,7 +381,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> LocateRows<R, 
             decoder.history() == Seq::<Taken<R, B>>::empty(),
         ensures
             wrapped.invariant(),
-            wrapped.definition() == (LocatesRows {  }),
+            wrapped.definition() == (LocateRowsDefinition {  }),
             wrapped.history() == Seq::<Taken<WithInfo<Reader, R>, LocatedBatch<B>>>::empty(),
     {
         let wrapped = LocateRows {
@@ -449,7 +452,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> LocateRows<R, 
             decodes_ranges::<R>().allows(hide_locations(history), is_finished),
             forall|i: int| 0 <= i < history.len() ==> is_located_history(#[trigger] history[i]),
         ensures
-            (LocatesRows {  }).allows(history, is_finished),
+            (LocateRowsDefinition {  }).allows(history, is_finished),
     {
         let hidden = hide_locations(history);
         assert forall|i: int| 0 <= i < history.len() implies {
@@ -479,13 +482,13 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> LocateRows<R, 
     }
 }
 
-impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> Step<
+impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> VerifiedOperator<
     WithInfo<Reader, R>,
     LocatedBatch<B>,
-    LocatesRows,
+    LocateRowsDefinition,
 > for LocateRows<R, B, Decoder> {
-    closed spec fn definition(&self) -> LocatesRows {
-        LocatesRows {  }
+    closed spec fn definition(&self) -> LocateRowsDefinition {
+        LocateRowsDefinition {  }
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -530,7 +533,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> Step<
         range: WithInfo<Reader, R>,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost earlier = self.history@;
         let ghost taken_in = range;
         let WithInfo { info: Reader { worker }, item: range } = range;
@@ -576,7 +579,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> Step<
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         // Before the first range there is nothing to go on with.
         let Some(next) = self.next.take() else {
             proof {
@@ -599,7 +602,7 @@ impl<R: DecodeRange, B: Batch, Decoder: Step<R, B, SendsRows<R>>> Step<
         Ok(did_work)
     }
 
-    fn finish<S: Sender<LocatedBatch<B>>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<LocatedBatch<B>>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let Some(next) = self.next.take() else {
             proof {
                 assert(self.history@ =~= Seq::empty());

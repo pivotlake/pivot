@@ -1,13 +1,13 @@
 //! Finds the rows of a batch that pass the example definition's condition.
 
 use super::integer_equals::IntegerEquals;
+#[cfg(verus_only)]
+use super::query_definition::QueryDefinition;
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::operator::passes_all;
-#[cfg(verus_only)]
-use crate::query::QueryDefinition;
 #[cfg(verus_only)]
 use crate::row_bags::{add_passing_position, are_passing_positions};
 use crate::value::Row;

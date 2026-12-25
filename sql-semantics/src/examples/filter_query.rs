@@ -1,12 +1,13 @@
 //! The whole query around [`FilterColumnsFirst`]: `SELECT * FROM table WHERE
-//! column = constant`, as a chain of steps.
+//! column = constant`, as a chain of operators.
 
 #[cfg(verus_only)]
 use super::carry_info::WithInfo;
 use super::filter_columns_first::{FilterColumnsFirst, ReadFor};
 #[cfg(verus_only)]
 use super::filter_columns_first::{
-    FiltersRequested, can_start, is_first_request, is_second_request, owed, requested_rows,
+    FilterColumnsFirstDefinition, can_start, is_initial_request, is_second_request, owed,
+    requested_rows,
 };
 use super::integer_equals::IntegerEquals;
 #[cfg(verus_only)]
@@ -15,24 +16,24 @@ use super::locate_rows::{
 };
 use super::pending_reads::TableReads;
 #[cfg(verus_only)]
+use super::query_definition::{QueryDefinition, accepts_table};
+#[cfg(verus_only)]
 use super::return_rows::rows_are_at_their_reader;
 use super::return_rows::turn_pages_into_rows;
 #[cfg(verus_only)]
 use crate::batch::Batch;
 #[cfg(verus_only)]
 use crate::batch::has_columns;
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
 #[cfg(verus_only)]
-use crate::query::{QueryDefinition, accepts_table, rows_of_workers, table_rows};
+use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
 use crate::request_injector::{RequestPlan, are_handed_out};
 #[cfg(verus_only)]
 use crate::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::{Step, StepDefinition, Taken, all_rows, items_sent, items_taken};
+use crate::scan_operators::Table;
 use crate::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
 use crate::table_reads::{
@@ -40,6 +41,10 @@ use crate::table_reads::{
 };
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
+};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -53,7 +58,7 @@ broadcast use {
     vstd::set::group_set_lemmas,
 };
 
-/// The part of the first requests that `worker` reads.
+/// The part of the initial requests that `worker` reads.
 spec fn requests_of_worker(
     all: TableReads<ReadFor>,
     worker_of: spec_fn(ReadFor) -> int,
@@ -131,7 +136,7 @@ spec fn covers_row_groups(
 ) -> bool {
     &&& forall|info: ReadFor| #[trigger]
         reads.pending.contains_key(info) ==> {
-            &&& is_first_request(query, reads.table, info, reads.pending[info])
+            &&& is_initial_request(query, reads.table, info, reads.pending[info])
             &&& reads.pending[info].row_group < row_group_count
         }
     &&& add_all(owed(query, reads)) == query.expected_output(
@@ -204,7 +209,7 @@ proof fn covers_one_more(
 
 /// Whether `requests` ask for the filtered column of the first `row_group_count` row
 /// groups, and are what is pending in `all`.
-spec fn are_first_requests(
+spec fn are_initial_requests(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     requests: Seq<ReadRequest>,
@@ -232,7 +237,7 @@ spec fn are_first_requests(
 }
 
 /// Requests the filtered column of every row group that has rows.
-fn list_first_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
+fn list_initial_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
     Vec<ReadRequest>,
     Ghost<TableReads<ReadFor>>,
 ))
@@ -240,7 +245,7 @@ fn list_first_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
         accepts_table(*query, table.row_groups()),
     ensures
         listed.1@.table == table.row_groups(),
-        are_first_requests(
+        are_initial_requests(
             *query,
             listed.1@,
             listed.0@,
@@ -260,7 +265,7 @@ fn list_first_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
         invariant
             row_group <= row_group_count == table.row_groups().len(),
             all.table == table.row_groups(),
-            are_first_requests(*query, all, requests@, row_group as int),
+            are_initial_requests(*query, all, requests@, row_group as int),
         decreases row_group_count - row_group,
     {
         if table.count_rows(row_group) > 0 {
@@ -318,14 +323,14 @@ fn list_first_requests<T: Table>(query: &IntegerEquals, table: &T) -> (listed: (
     (requests, Ghost(all))
 }
 
-proof fn first_requests_can_be_sent(
+proof fn initial_requests_can_be_sent(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     requests: Seq<ReadRequest>,
     row_group_count: int,
 )
     requires
-        are_first_requests(query, all, requests, row_group_count),
+        are_initial_requests(query, all, requests, row_group_count),
     ensures
         forall|i: int|
             0 <= i < requests.len() ==> can_be_read(
@@ -359,11 +364,11 @@ spec fn define_operators(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     requests: Seq<Seq<Request>>,
-) -> Seq<FiltersRequested> {
+) -> Seq<FilterColumnsFirstDefinition> {
     Seq::new(
         requests.len(),
         |w: int|
-            FiltersRequested {
+            FilterColumnsFirstDefinition {
                 query,
                 start: requests_of_worker(all, find_worker(all, requests), w),
                 requests: requests[w],
@@ -371,24 +376,24 @@ spec fn define_operators(
     )
 }
 
-/// However the first requests are handed out, each worker can start.
+/// However the initial requests are handed out, each worker can start.
 proof fn every_worker_can_start(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
-    first_requests: Seq<ReadRequest>,
+    initial_requests: Seq<ReadRequest>,
     row_group_count: int,
     plan: RequestPlan,
     requests: Seq<Seq<Request>>,
     w: int,
 )
     requires
-        are_first_requests(query, all, first_requests, row_group_count),
+        are_initial_requests(query, all, initial_requests, row_group_count),
         plan == (RequestPlan {
             table: all.table,
-            first_requests: view_requests(first_requests, all.table),
+            initial_requests: view_requests(initial_requests, all.table),
             can_follow: |request: Request| is_second_request(query, request),
         }),
-        first_requests.len() <= usize::MAX,
+        initial_requests.len() <= usize::MAX,
         are_handed_out(plan, requests),
         0 <= w < requests.len(),
     ensures
@@ -397,18 +402,18 @@ proof fn every_worker_can_start(
     let worker_of = find_worker(all, requests);
     let definition = define_operators(query, all, requests)[w];
     let start = definition.start;
-    let first = plan.first_requests;
-    pending_requests_have_a_worker(query, all, first_requests, row_group_count, plan, requests);
+    let first = plan.initial_requests;
+    pending_requests_have_a_worker(query, all, initial_requests, row_group_count, plan, requests);
     assert forall|request: Request| #[trigger] first.contains(request) implies request.columns
         == seq![query.column] by {
         let i = first.index_of(request);
-        let info = ReadFor::FilteredColumn { row_group: first_requests[i].row_group };
+        let info = ReadFor::FilteredColumn { row_group: initial_requests[i].row_group };
         assert(all.pending.contains_key(info));
-        assert(is_first_request(query, all.table, info, all.pending[info]));
+        assert(is_initial_request(query, all.table, info, all.pending[info]));
     }
     assert forall|info: ReadFor| #[trigger] start.pending.contains_key(info) implies {
-        &&& is_first_request(query, start.table, info, start.pending[info])
-        &&& plan.first_requests.contains(start.request(info))
+        &&& is_initial_request(query, start.table, info, start.pending[info])
+        &&& plan.initial_requests.contains(start.request(info))
         &&& requests[w].contains(start.request(info))
     } by {
         assert(all.pending.contains_key(info));
@@ -426,8 +431,8 @@ proof fn every_worker_can_start(
         if !is_second_request(query, request) {
             assert(first.contains(request));
             let i = first.index_of(request);
-            assert(first[i] == first_requests[i].view_in(all.table));
-            let info = ReadFor::FilteredColumn { row_group: first_requests[i].row_group };
+            assert(first[i] == initial_requests[i].view_in(all.table));
+            let info = ReadFor::FilteredColumn { row_group: initial_requests[i].row_group };
             assert(all.pending.contains_key(info));
             assert(all.request(info) == request);
             let v = worker_of(info);
@@ -439,18 +444,18 @@ proof fn every_worker_can_start(
     }
 }
 
-/// Each first request is read by one of the workers.
+/// Each initial request is read by one of the workers.
 proof fn pending_requests_have_a_worker(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
-    first_requests: Seq<ReadRequest>,
+    initial_requests: Seq<ReadRequest>,
     row_group_count: int,
     plan: RequestPlan,
     requests: Seq<Seq<Request>>,
 )
     requires
-        are_first_requests(query, all, first_requests, row_group_count),
-        plan.first_requests == view_requests(first_requests, all.table),
+        are_initial_requests(query, all, initial_requests, row_group_count),
+        plan.initial_requests == view_requests(initial_requests, all.table),
         are_handed_out(plan, requests),
     ensures
         forall|info: ReadFor| #[trigger]
@@ -458,21 +463,21 @@ proof fn pending_requests_have_a_worker(
                 let w = find_worker(all, requests)(info);
                 &&& 0 <= w < requests.len()
                 &&& requests[w].contains(all.request(info))
-                &&& plan.first_requests.contains(all.request(info))
+                &&& plan.initial_requests.contains(all.request(info))
             },
 {
     assert forall|info: ReadFor| #[trigger] all.pending.contains_key(info) implies {
         let w = find_worker(all, requests)(info);
         &&& 0 <= w < requests.len()
         &&& requests[w].contains(all.request(info))
-        &&& plan.first_requests.contains(all.request(info))
+        &&& plan.initial_requests.contains(all.request(info))
     } by {
         let i = choose|i: int|
-            0 <= i < first_requests.len() && info == (ReadFor::FilteredColumn {
-                row_group: (#[trigger] first_requests[i]).row_group,
+            0 <= i < initial_requests.len() && info == (ReadFor::FilteredColumn {
+                row_group: (#[trigger] initial_requests[i]).row_group,
             });
-        assert(plan.first_requests[i] == all.request(info));
-        assert(plan.first_requests.contains(all.request(info)));
+        assert(plan.initial_requests[i] == all.request(info));
+        assert(plan.initial_requests.contains(all.request(info)));
     }
 }
 
@@ -512,19 +517,19 @@ proof fn received_batches_are_accepted<B: Batch>(
 proof fn workers_send_the_answer<B: Batch>(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
-    first_requests: Seq<ReadRequest>,
+    initial_requests: Seq<ReadRequest>,
     plan: RequestPlan,
     requests: Seq<Seq<Request>>,
     received: Seq<Seq<LocatedBatch<B>>>,
     sent: Seq<Seq<B>>,
 )
     requires
-        are_first_requests(query, all, first_requests, all.table.len() as int),
-        plan.first_requests == view_requests(first_requests, all.table),
+        are_initial_requests(query, all, initial_requests, all.table.len() as int),
+        plan.initial_requests == view_requests(initial_requests, all.table),
         are_handed_out(plan, requests),
         received.len() == requests.len(),
         rows_are_at_their_reader(requests, received, true),
-        steps_can_send(define_operators(query, all, requests), received, sent, true),
+        operators_can_send(define_operators(query, all, requests), received, sent, true),
     ensures
         rows_of_workers(sent) == query.expected_output(table_rows(all.table)),
 {
@@ -533,14 +538,14 @@ proof fn workers_send_the_answer<B: Batch>(
     pending_requests_have_a_worker(
         query,
         all,
-        first_requests,
+        initial_requests,
         all.table.len() as int,
         plan,
         requests,
     );
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
         == add_all(owed(query, requests_of_worker(all, worker_of, w))) by {
-        assert(step_can_send(definitions[w], received[w], sent[w], true));
+        assert(operator_can_send(definitions[w], received[w], sent[w], true));
         let history = choose|history: Seq<Taken<LocatedBatch<B>, B>>|
             {
                 &&& #[trigger] definitions[w].allows(history, true)
@@ -568,23 +573,23 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                 table_rows(table.row_groups()),
             ),
 {
-    let (first_requests, Ghost(all)) = list_first_requests(&query, table);
-    let ghost first = first_requests@;
-    assert(first.len() == first_requests.len());
+    let (initial_requests, Ghost(all)) = list_initial_requests(&query, table);
+    let ghost first = initial_requests@;
+    assert(first.len() == initial_requests.len());
     let ghost row_group_count = table.row_groups().len() as int;
     let ghost can_follow = |request: Request| is_second_request(query, request);
     proof {
-        first_requests_can_be_sent(query, all, first, row_group_count);
+        initial_requests_can_be_sent(query, all, first, row_group_count);
     }
-    let (injector, senders) = table.create_injector(first_requests, Ghost(can_follow));
+    let (injector, senders) = table.create_injector(initial_requests, Ghost(can_follow));
     let ghost requests = injector.requests();
     let ghost plan = RequestPlan {
         table: all.table,
-        first_requests: view_requests(first, all.table),
+        initial_requests: view_requests(first, all.table),
         can_follow,
     };
     let ghost definitions = define_operators(query, all, requests);
-    let mut operators: Vec<StepFactory<FilterColumnsFirst<T::Batch>>> = Vec::new();
+    let mut operators: Vec<VerifiedOperatorFactory<FilterColumnsFirst<T::Batch>>> = Vec::new();
     for sender in iter: senders
         invariant
             iter.seq() == senders@,
@@ -593,10 +598,10 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             definitions == define_operators(query, all, requests),
             plan == (RequestPlan {
                 table: all.table,
-                first_requests: view_requests(first, all.table),
+                initial_requests: view_requests(first, all.table),
                 can_follow: |request: Request| is_second_request(query, request),
             }),
-            are_first_requests(query, all, first, row_group_count),
+            are_initial_requests(query, all, first, row_group_count),
             first.len() <= usize::MAX,
             are_handed_out(plan, requests),
             forall|w: int|
@@ -621,7 +626,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             sender,
             Ghost(definitions[w].start),
         );
-        operators.push(StepFactory::from_step(operator));
+        operators.push(VerifiedOperatorFactory::from_operator(operator));
     }
     proof {
         assert forall|w: int, i: int|
@@ -645,7 +650,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         |
             sent.len() == rows.worker_count() && rows.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             LocatedBatch<T::Batch>,
             T::Batch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -669,7 +674,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                     &&& batches.len() == rows.worker_count()
                     &&& #[trigger] rows.can_send(batches, true)
                     &&& #[trigger] channels.can_deliver(batches, received, true)
-                    &&& steps_can_send(definitions, received, sent, true)
+                    &&& operators_can_send(definitions, received, sent, true)
                 };
             assert(arrives_at_its_worker(batches, received, true));
             workers_send_the_answer(query, all, first, plan, requests, received, sent);

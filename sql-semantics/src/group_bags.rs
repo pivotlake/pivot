@@ -6,8 +6,8 @@ use crate::operator::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
 use crate::row_bags::rows_of_items;
-use crate::step::all_rows;
 use crate::value::{Row, Rows};
+use crate::verified_operator::all_rows;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 

@@ -1,4 +1,4 @@
-//! Facts about a `GROUP BY` in two steps: every worker computes partial results from the rows
+//! Facts about a `GROUP BY` in two parts: every worker computes partial results from the rows
 //! it gets, and then the partial results for a group are merged on one worker.
 
 use super::locate_rows::LocatedBatch;
@@ -17,15 +17,15 @@ use crate::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, find_item_with_row,
     rows_of_items, rows_of_lists, rows_of_one_item_are_among_all, same_rows_of_each,
 };
-use crate::step::all_rows;
 use crate::value::{Row, Rows};
+use crate::verified_operator::all_rows;
 use vstd::prelude::*;
 
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
-/// The rows of a batch that a step has to take into account.
+/// The rows of a batch that an operator has to take into account.
 pub open spec fn passing_rows_in<B: Batch>(passes: spec_fn(Row) -> bool) -> spec_fn(
     LocatedBatch<B>,
 ) -> Rows {

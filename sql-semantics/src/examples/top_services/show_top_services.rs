@@ -20,14 +20,16 @@ use crate::group_bags::no_rows_have_no_groups;
 use crate::operator::{Answers, aggregate, limit, sort, take_rows};
 #[cfg(verus_only)]
 use crate::row_bags::{rows_of_items, values_of_the_same_items};
-use crate::step::{OperatorIO, Sender, Step, StepDefinition, StepError, Taken, create_error};
-#[cfg(verus_only)]
-use crate::step::{
-    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
-};
 use crate::value::Rows;
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
+use crate::verified_operator::{
+    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
+};
+#[cfg(verus_only)]
+use crate::verified_operator::{
+    all_rows, continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -53,11 +55,11 @@ pub open spec fn top_services(rows: Rows, page: Page) -> Answers {
 }
 
 /// Returns the services on the page, for all rows that were counted.
-pub ghost struct ShowsTopServices {
+pub ghost struct ShowTopServicesDefinition {
     pub page: Page,
 }
 
-impl<B: Batch> StepDefinition<PartialCounts, B> for ShowsTopServices {
+impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinition {
     /// All counts have to be for the first worker.
     open spec fn accepts(&self, earlier: Seq<PartialCounts>, item: PartialCounts) -> bool {
         item.is_right(1)
@@ -84,11 +86,11 @@ pub struct ShowTopServices<B: Batch> {
 }
 
 impl<B: Batch> ShowTopServices<B> {
-    pub fn create(page: Page) -> (step: Self)
+    pub fn create(page: Page) -> (operator: Self)
         ensures
-            step.invariant(),
-            step.definition() == (ShowsTopServices { page }),
-            step.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+            operator.invariant(),
+            operator.definition() == (ShowTopServicesDefinition { page }),
+            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
         ShowTopServices { page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
@@ -111,7 +113,7 @@ pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
 
 /// Creates a batch with the counts on the page.
 fn create_answer<B: Batch>(counts: Vec<ServiceCount>, page: Page, rows: Ghost<Rows>) -> (answer:
-    Result<B, StepError>)
+    Result<B, OperatorError>)
     requires
         are_counts_of(counts@, rows@),
     ensures
@@ -178,9 +180,9 @@ fn create_answer<B: Batch>(counts: Vec<ServiceCount>, page: Page, rows: Ghost<Ro
     Ok(answer)
 }
 
-impl<B: Batch> Step<PartialCounts, B, ShowsTopServices> for ShowTopServices<B> {
-    closed spec fn definition(&self) -> ShowsTopServices {
-        ShowsTopServices { page: self.page }
+impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for ShowTopServices<B> {
+    closed spec fn definition(&self) -> ShowTopServicesDefinition {
+        ShowTopServicesDefinition { page: self.page }
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -194,7 +196,7 @@ impl<B: Batch> Step<PartialCounts, B, ShowsTopServices> for ShowTopServices<B> {
             },
             None => {
                 &&& self.is_sent == (self.history@.len() > 0)
-                &&& self.is_sent ==> StepDefinition::<PartialCounts, B>::allows(
+                &&& self.is_sent ==> OperatorDefinition::<PartialCounts, B>::allows(
                     &self.definition(),
                     self.history@,
                     true,
@@ -228,7 +230,7 @@ impl<B: Batch> Step<PartialCounts, B, ShowsTopServices> for ShowTopServices<B> {
         partial: PartialCounts,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<(), StepError> {
+    ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost taken = items_taken(before.history@);
         proof {
@@ -256,14 +258,14 @@ impl<B: Batch> Step<PartialCounts, B, ShowsTopServices> for ShowTopServices<B> {
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
-    ) -> Result<bool, StepError> {
+    ) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, StepError> {
+    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {

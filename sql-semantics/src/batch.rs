@@ -5,9 +5,9 @@ use crate::arrow_batch::{
     create_large_integers, create_texts, read_boolean, read_integer, read_large_integer,
     read_microseconds, read_nanoseconds, read_text,
 };
-use crate::step::StepError;
 #[cfg(verus_only)]
 use crate::value::{Row, Value};
+use crate::verified_operator::OperatorError;
 #[cfg(not(verus_only))]
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, TimestampMicrosecondArray, TimestampNanosecondArray,
@@ -115,7 +115,7 @@ impl NewColumn {
     #[verifier::external_body]
     pub fn create<'a, T: ColumnValue<'a>>(values: Vec<Option<T>>) -> (created: Result<
         Self,
-        StepError,
+        OperatorError,
     >)
         ensures
             created matches Ok(created) ==> created.values() == values@.map_values(
@@ -143,7 +143,7 @@ pub trait ColumnValue<'a>: Sized {
     fn read_from(values: &'a dyn Array, row: usize) -> Self;
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError>;
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError>;
 }
 
 impl<'a> ColumnValue<'a> for bool {
@@ -157,7 +157,7 @@ impl<'a> ColumnValue<'a> for bool {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         Ok(Arc::new(BooleanArray::from(values)))
     }
 }
@@ -174,7 +174,7 @@ impl<'a> ColumnValue<'a> for i64 {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         Ok(Arc::new(Int64Array::from(values)))
     }
 }
@@ -192,7 +192,7 @@ impl<'a> ColumnValue<'a> for i128 {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         create_large_integers(values)
     }
 }
@@ -209,7 +209,7 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         create_texts(values)
     }
 }
@@ -230,7 +230,7 @@ impl<'a> ColumnValue<'a> for Microseconds {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         let values = values.into_iter().map(|time| time.map(|time| time.0));
         Ok(Arc::new(TimestampMicrosecondArray::from_iter(values)))
     }
@@ -252,7 +252,7 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
     }
 
     #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, StepError> {
+    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
         let values = values.into_iter().map(|time| time.map(|time| time.0));
         Ok(Arc::new(TimestampNanosecondArray::from_iter(values)))
     }

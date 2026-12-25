@@ -20,7 +20,7 @@ pub enum Value {
 /// The values of a row, by column index.
 pub type Row = Seq<Value>;
 
-/// The rows of a table or of a step's output. A row can be there more than
+/// The rows of a table or of an operator's output. A row can be there more than
 /// once, and the rows are in no order.
 pub type Rows = Multiset<Row>;
 

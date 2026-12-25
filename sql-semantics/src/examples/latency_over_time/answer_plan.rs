@@ -21,18 +21,19 @@ use super::pivot_plan::{accepts_constants, accepts_row, plan_output, table_count
 use super::sum_durations::{MergeSummaries, SumDurations};
 #[cfg(verus_only)]
 use super::sum_durations::{
-    MergesSummaries, PartialSummaries, SumsDurations, is_request_row, rows_summed, rows_to_sum,
-    summary_functions,
+    MergeSummariesDefinition, PartialSummaries, SumDurationsDefinition, is_request_row,
+    rows_summed, rows_to_sum, summary_functions,
 };
 #[cfg(verus_only)]
 use crate::arrivals::each_item_is_in_a_list;
 use crate::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::batch::{ColumnValue, pick_columns};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::chain::{
-    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send,
+    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, operator_can_send,
+    operators_can_send,
 };
 #[cfg(verus_only)]
 use crate::expression::Expression;
@@ -48,11 +49,11 @@ use crate::proved_plan::ProvedPlan;
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
 #[cfg(verus_only)]
 use crate::row_bags::rows_of_items;
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows};
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows};
+#[cfg(verus_only)]
+use crate::verified_operator::{OperatorDefinition, all_rows};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -153,13 +154,13 @@ proof fn plan_sums_up_the_panel(
 }
 
 /// What the summing operator of each worker does.
-spec fn summing(panel: Panel, worker_count: nat) -> Seq<SumsDurations> {
-    Seq::new(worker_count, |w: int| SumsDurations { panel })
+spec fn summing(panel: Panel, worker_count: nat) -> Seq<SumDurationsDefinition> {
+    Seq::new(worker_count, |w: int| SumDurationsDefinition { panel })
 }
 
 /// What the merging operator of each worker does.
-spec fn merging(panel: Panel, worker_count: nat) -> Seq<MergesSummaries> {
-    Seq::new(worker_count, |w: int| MergesSummaries { panel })
+spec fn merging(panel: Panel, worker_count: nat) -> Seq<MergeSummariesDefinition> {
+    Seq::new(worker_count, |w: int| MergeSummariesDefinition { panel })
 }
 
 /// All summaries that are sent are right.
@@ -170,7 +171,7 @@ proof fn sent_summaries_are_right<B: Batch>(
     is_finished: bool,
 )
     requires
-        steps_can_send(summing(panel, received.len()), received, sent, is_finished),
+        operators_can_send(summing(panel, received.len()), received, sent, is_finished),
     ensures
         forall|w: int, i: int|
             0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).is_right(panel),
@@ -178,7 +179,7 @@ proof fn sent_summaries_are_right<B: Batch>(
     assert forall|w: int, i: int| 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
     #[trigger] sent[w][i]).is_right(panel) by {
         let definition = summing(panel, received.len())[w];
-        assert(step_can_send(definition, received[w], sent[w], is_finished));
+        assert(operator_can_send(definition, received[w], sent[w], is_finished));
     }
 }
 
@@ -193,9 +194,9 @@ proof fn merged_summaries_are_the_answer<B: Batch>(
 )
     requires
         arrives_at_any_worker(batches, received_batches, true),
-        steps_can_send(summing(panel, received_batches.len()), received_batches, summaries, true),
+        operators_can_send(summing(panel, received_batches.len()), received_batches, summaries, true),
         arrives_at_its_worker(summaries, received_summaries, true),
-        steps_can_send(merging(panel, summaries.len()), received_summaries, answer, true),
+        operators_can_send(merging(panel, summaries.len()), received_summaries, answer, true),
     ensures
         rows_of_workers(answer) == aggregate(
             rows_of_items(batches.flatten_alt(), rows_in::<B>()).filter(
@@ -210,7 +211,7 @@ proof fn merged_summaries_are_the_answer<B: Batch>(
         rows_summed(),
     ) == rows_of_items(received_batches[w], rows_to_sum::<B>(panel)) by {
         let definition = summing(panel, received_batches.len())[w];
-        assert(step_can_send(definition, received_batches[w], summaries[w], true));
+        assert(operator_can_send(definition, received_batches[w], summaries[w], true));
     }
     let passes = |row: Row| panel.range.contains_row(row);
     all_passing_rows_are_used(batches, received_batches, summaries, rows_summed(), passes);
@@ -235,7 +236,7 @@ proof fn merged_summaries_are_the_answer<B: Batch>(
         summary_functions(),
     ) by {
         let definition = merging(panel, summaries.len())[w];
-        assert(step_can_send(definition, received_summaries[w], answer[w], true));
+        assert(operator_can_send(definition, received_summaries[w], answer[w], true));
     }
     merged_results_are_the_groups(
         summaries,
@@ -289,8 +290,8 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
     let worker_count = batches.count_workers();
     let ghost sum_definitions = summing(panel, worker_count as nat);
     let ghost merge_definitions = merging(panel, worker_count as nat);
-    let mut summers: Vec<StepFactory<SumDurations<T::Batch>>> = Vec::new();
-    let mut mergers: Vec<StepFactory<MergeSummaries<T::Batch>>> = Vec::new();
+    let mut summers: Vec<VerifiedOperatorFactory<SumDurations<T::Batch>>> = Vec::new();
+    let mut mergers: Vec<VerifiedOperatorFactory<MergeSummaries<T::Batch>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             panel.width > 0,
@@ -303,8 +304,8 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             forall|w: int|
                 0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(merge_definitions[w]),
     {
-        summers.push(StepFactory::from_step(SumDurations::create(panel)));
-        mergers.push(StepFactory::from_step(MergeSummaries::create(panel)));
+        summers.push(VerifiedOperatorFactory::from_operator(SumDurations::create(panel)));
+        mergers.push(VerifiedOperatorFactory::from_operator(MergeSummaries::create(panel)));
     }
     let batch_channels = batches.stealable_fifo();
     proof {
@@ -316,7 +317,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] batch_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             LocatedBatch<T::Batch>,
             PartialSummaries,
         >::accepts(&sum_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -333,7 +334,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             #[trigger] summaries.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i
                 < sent[w].len() implies (#[trigger] sent[w][i]).is_right(panel) by {
             let received = choose|received: Seq<Seq<LocatedBatch<T::Batch>>>| #[trigger]
-                steps_can_send(sum_definitions, received, sent, is_finished);
+                operators_can_send(sum_definitions, received, sent, is_finished);
             sent_summaries_are_right(panel, received, sent, is_finished);
         }
         assert forall|
@@ -344,7 +345,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         |
             sent.len() == worker_count && summaries.can_send(sent, false)
                 && #[trigger] summary_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             PartialSummaries,
             T::Batch,
         >::accepts(&merge_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -371,7 +372,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                     &&& summed.len() == worker_count
                     &&& #[trigger] summaries.can_send(summed, true)
                     &&& #[trigger] summary_channels.can_deliver(summed, merged, true)
-                    &&& steps_can_send(merge_definitions, merged, sent, true)
+                    &&& operators_can_send(merge_definitions, merged, sent, true)
                 };
             let (scanned, received) = choose|
                 scanned: Seq<Seq<LocatedBatch<T::Batch>>>,
@@ -381,7 +382,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                     &&& scanned.len() == worker_count
                     &&& #[trigger] batches.can_send(scanned, true)
                     &&& #[trigger] batch_channels.can_deliver(scanned, received, true)
-                    &&& steps_can_send(sum_definitions, received, summed, true)
+                    &&& operators_can_send(sum_definitions, received, summed, true)
                 };
             assert(arrives_at_its_worker(summed, merged, true));
             assert(arrives_at_any_worker(scanned, received, true));

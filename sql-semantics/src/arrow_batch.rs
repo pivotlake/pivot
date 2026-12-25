@@ -3,7 +3,7 @@
 //! Verus does not read this file. It has to do what `batch` says.
 
 use crate::batch::{Batch, ColumnValue, Microseconds, Nanoseconds, NewColumn};
-use crate::step::StepError;
+use crate::verified_operator::OperatorError;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal128Type, TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{
@@ -64,21 +64,21 @@ impl Batch for RecordBatch {
     }
 }
 
-pub(crate) fn create_large_integers(values: Vec<Option<i128>>) -> Result<ArrayRef, StepError> {
+pub(crate) fn create_large_integers(values: Vec<Option<i128>>) -> Result<ArrayRef, OperatorError> {
     let digits = DECIMAL128_MAX_PRECISION;
     let integers = Decimal128Array::from(values).with_data_type(DataType::Decimal128(digits, 0));
     integers
         .validate_decimal_precision(digits)
-        .map_err(|error| StepError::Operator(error.into()))?;
+        .map_err(|error| OperatorError::Operator(error.into()))?;
     Ok(Arc::new(integers))
 }
 
-pub(crate) fn create_texts(texts: Vec<Option<&[u8]>>) -> Result<ArrayRef, StepError> {
+pub(crate) fn create_texts(texts: Vec<Option<&[u8]>>) -> Result<ArrayRef, OperatorError> {
     let texts = texts
         .into_iter()
         .map(|text| text.map(str::from_utf8).transpose())
         .collect::<Result<StringViewArray, _>>()
-        .map_err(|error| StepError::Operator(error.into()))?;
+        .map_err(|error| OperatorError::Operator(error.into()))?;
     Ok(Arc::new(texts))
 }
 

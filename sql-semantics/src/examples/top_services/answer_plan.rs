@@ -15,15 +15,17 @@ use super::super::time_range::TimeRange;
 use super::pivot_plan::{accepts_constants, accepts_row, plan_answers, table_count};
 use super::show_top_services::{Page, ShowTopServices};
 #[cfg(verus_only)]
-use super::show_top_services::{ShowsTopServices, no_rows_have_no_top_services, top_services};
+use super::show_top_services::{
+    ShowTopServicesDefinition, no_rows_have_no_top_services, top_services,
+};
 #[cfg(verus_only)]
 use crate::arrivals::each_item_is_in_a_list;
 use crate::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::batch::{ColumnValue, is_null_or};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{ReturnsToWorker, arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send};
 #[cfg(verus_only)]
 use crate::group_bags::no_rows_have_no_groups;
 #[cfg(verus_only)]
@@ -36,11 +38,11 @@ use crate::proved_plan::ProvedPlan;
 use crate::query::{arrive_in_order, rows_of_tables};
 #[cfg(verus_only)]
 use crate::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, all_rows};
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::{Row, Rows, Value};
+#[cfg(verus_only)]
+use crate::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -61,8 +63,8 @@ pub open spec fn is_an_answer<B: Batch>(sent: Seq<Seq<B>>, answers: Answers) -> 
 }
 
 /// What the last operator of each worker does. Only the first worker gets any counts.
-spec fn showing(page: Page, worker_count: nat) -> Seq<ShowsTopServices> {
-    Seq::new(worker_count, |w: int| ShowsTopServices { page })
+spec fn showing(page: Page, worker_count: nat) -> Seq<ShowTopServicesDefinition> {
+    Seq::new(worker_count, |w: int| ShowTopServicesDefinition { page })
 }
 
 proof fn the_first_worker_sends_the_answer<B: Batch>(
@@ -76,7 +78,7 @@ proof fn the_first_worker_sends_the_answer<B: Batch>(
         counts.len() > 0,
         are_partial_counts_of(counts, rows, 1, true),
         arrives_at_its_worker(counts, received, true),
-        steps_can_send(showing(page, counts.len()), received, answer, true),
+        operators_can_send(showing(page, counts.len()), received, answer, true),
     ensures
         is_an_answer(answer, top_services(rows, page)),
 {
@@ -89,11 +91,11 @@ proof fn the_first_worker_sends_the_answer<B: Batch>(
     fewer_items_have_fewer_rows(all, received[0], rows_counted());
     assert(rows_of_items(received[0], rows_counted()) =~= rows);
     let definitions = showing(page, counts.len());
-    assert(step_can_send(definitions[0], received[0], answer[0], true));
+    assert(operator_can_send(definitions[0], received[0], answer[0], true));
     assert forall|other: int| 0 <= other < answer.len() && other != 0 implies all_rows(
         #[trigger] answer[other],
     ).len() == 0 by {
-        assert(step_can_send(definitions[other], received[other], answer[other], true));
+        assert(operator_can_send(definitions[other], received[other], answer[other], true));
         assert(received[other].len() == 0) by {
             if received[other].len() > 0 {
                 let item = received[other][0];
@@ -153,7 +155,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
     let worker_count = table.count_workers();
     let counts = count_on_all_workers(table, range, 1);
     let ghost definitions = showing(page, worker_count as nat);
-    let mut shown: Vec<StepFactory<ShowTopServices<T::Batch>>> = Vec::new();
+    let mut shown: Vec<VerifiedOperatorFactory<ShowTopServices<T::Batch>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             shown.len() == worker,
@@ -161,7 +163,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
             forall|w: int|
                 0 <= w < shown.len() ==> (#[trigger] shown[w]).creates(definitions[w]),
     {
-        shown.push(StepFactory::from_step(ShowTopServices::create(page)));
+        shown.push(VerifiedOperatorFactory::from_operator(ShowTopServices::create(page)));
     }
     let channels = counts.return_to_worker();
     proof {
@@ -173,7 +175,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
         |
             sent.len() == worker_count && counts.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             PartialCounts,
             T::Batch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -196,7 +198,7 @@ pub fn answer_plan<T: Table>(constants: &T::Batch, tables: &[T]) -> (answer: Cha
                     &&& counted.len() == worker_count
                     &&& #[trigger] counts.can_send(counted, true)
                     &&& #[trigger] channels.can_deliver(counted, received, true)
-                    &&& steps_can_send(definitions, received, sent, true)
+                    &&& operators_can_send(definitions, received, sent, true)
                 };
             assert(arrives_at_its_worker(counted, received, true));
             the_first_worker_sends_the_answer(rows, page, counted, received, sent);

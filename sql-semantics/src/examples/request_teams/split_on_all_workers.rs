@@ -11,24 +11,24 @@ use super::super::scan_table::{rows_in, rows_with_columns, scanned_rows_are_from
 use super::keyed_rows::{RowToJoin, RowsForWorker};
 use super::split_by_key::SplitByKey;
 #[cfg(verus_only)]
-use super::split_by_key::{SplitsByKey, are_split_rows, has_key, rows_with_key};
+use super::split_by_key::{SplitByKeyDefinition, are_split_rows, has_key, rows_with_key};
 #[cfg(verus_only)]
 use crate::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::batch::{Batch, has_columns, pick_columns};
-use crate::chain::{Chain, StepFactory};
+use crate::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_any_worker, step_can_send, steps_can_send};
+use crate::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
 #[cfg(verus_only)]
 use crate::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,
     same_rows_of_each,
 };
-use crate::scan_steps::Table;
-#[cfg(verus_only)]
-use crate::step::StepDefinition;
+use crate::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::value::Row;
+#[cfg(verus_only)]
+use crate::verified_operator::OperatorDefinition;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 #[cfg(verus_only)]
@@ -63,10 +63,10 @@ pub proof fn scanned_rows_are_readable<R: RowToJoin>(table: Seq<Seq<Row>>, colum
 }
 
 /// What the splitting operator of each worker does.
-spec fn splitting<R>(worker_count: nat) -> Seq<SplitsByKey<R>> {
+spec fn splitting<R>(worker_count: nat) -> Seq<SplitByKeyDefinition<R>> {
     Seq::new(
         worker_count,
-        |w: int| SplitsByKey { worker_count: worker_count as int, table: PhantomData },
+        |w: int| SplitByKeyDefinition { worker_count: worker_count as int, table: PhantomData },
     )
 }
 
@@ -78,7 +78,7 @@ proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
 )
     requires
         arrives_at_any_worker(batches, received, is_finished),
-        steps_can_send(splitting::<R>(received.len()), received, items, is_finished),
+        operators_can_send(splitting::<R>(received.len()), received, items, is_finished),
     ensures
         forall|i: int|
             0 <= i < items.flatten_alt().len() ==> (#[trigger] items.flatten_alt()[i]).is_right(
@@ -98,7 +98,7 @@ proof fn all_rows_are_split<B: Batch, R: RowToJoin>(
         rows_of_items(received[w], with_key),
         worker_count,
     ) by {
-        assert(step_can_send(definitions[w], received[w], items[w], is_finished));
+        assert(operator_can_send(definitions[w], received[w], items[w], is_finished));
     }
     assert forall|i: int| 0 <= i < items.flatten_alt().len() implies (
     #[trigger] items.flatten_alt()[i]).is_right(worker_count) by {
@@ -174,7 +174,7 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
     }
     let batches = scan_table(table, columns);
     let ghost definitions = splitting::<R>(worker_count as nat);
-    let mut splitters: Vec<StepFactory<SplitByKey<T::Batch, R>>> = Vec::new();
+    let mut splitters: Vec<VerifiedOperatorFactory<SplitByKey<T::Batch, R>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             worker_count > 0,
@@ -183,7 +183,7 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
             forall|w: int|
                 0 <= w < splitters.len() ==> (#[trigger] splitters[w]).creates(definitions[w]),
     {
-        splitters.push(StepFactory::from_step(SplitByKey::create(worker_count)));
+        splitters.push(VerifiedOperatorFactory::from_operator(SplitByKey::create(worker_count)));
     }
     let channels = batches.stealable_fifo();
     proof {
@@ -195,7 +195,7 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies StepDefinition::<
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             LocatedBatch<T::Batch>,
             RowsForWorker,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
@@ -222,7 +222,7 @@ pub fn split_on_all_workers<T: Table, R: RowToJoin>(table: &T, columns: Vec<usiz
                     &&& batches_sent.len() == worker_count
                     &&& #[trigger] batches.can_send(batches_sent, is_finished)
                     &&& #[trigger] channels.can_deliver(batches_sent, received, is_finished)
-                    &&& steps_can_send(definitions, received, sent, is_finished)
+                    &&& operators_can_send(definitions, received, sent, is_finished)
                 };
             assert(arrives_at_any_worker(batches_sent, received, is_finished));
             all_rows_are_split::<T::Batch, R>(batches_sent, received, sent, is_finished);

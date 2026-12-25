@@ -7,11 +7,11 @@
 
 use super::carry_info::{AddInfo, WithInfo};
 #[cfg(verus_only)]
-use super::carry_info::{AddsInfo, all_have_info, without_info};
+use super::carry_info::{AddInfoDefinition, all_have_info, without_info};
 use super::locate_rows::{LocateRows, LocatedBatch};
 #[cfg(verus_only)]
 use super::locate_rows::{
-    LocatesRows, are_located_for, rows_of_batch, rows_of_batches, rows_of_one_batch,
+    LocateRowsDefinition, are_located_for, rows_of_batch, rows_of_batches, rows_of_one_batch,
     rows_of_two_located_lists,
 };
 #[cfg(verus_only)]
@@ -19,26 +19,28 @@ use crate::arrivals::{
     a_list_is_part_of_all, each_item_is_in_a_list, received_items_are_for_the_worker,
 };
 use crate::batch::Batch;
-use crate::chain::{Chain, ReturnsToWorker, StepFactory};
+use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::chain::{arrives_at_any_worker, arrives_at_its_worker, step_can_send, steps_can_send};
+use crate::chain::{
+    arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
+};
 #[cfg(verus_only)]
 use crate::row_bags::{
     fewer_items_have_fewer_rows, items_without_rows_do_not_matter, rows_of_both, rows_of_items,
     rows_of_lists,
 };
-use crate::scan_steps::{CutsRequests, DecodeRange, Page};
+use crate::scan_operators::{CutRequestsDefinition, DecodeRange, Page};
 #[cfg(verus_only)]
-use crate::scan_steps::{
+use crate::scan_operators::{
     are_pages_of, are_same_page, decodes_ranges, has_page, have_all_pages, requests_of_pages,
     rows_of_range, rows_of_ranges,
 };
-use crate::step::{SendsRows, Step};
-#[cfg(verus_only)]
-use crate::step::{StepDefinition, Taken, items_sent, items_taken};
 use crate::table_reads::Request;
 #[cfg(verus_only)]
 use crate::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
+#[cfg(verus_only)]
+use crate::verified_operator::{OperatorDefinition, Taken, items_sent, items_taken};
+use crate::verified_operator::{SendsRows, VerifiedOperator};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -85,17 +87,17 @@ pub open spec fn rows_are_at_their_reader<B: Batch>(
 }
 
 /// What the wrapped range cutters do, by worker.
-pub open spec fn cutter_definitions(worker_count: nat) -> Seq<AddsInfo<Reader, CutsRequests>> {
+pub open spec fn cutter_definitions(worker_count: nat) -> Seq<AddInfoDefinition<Reader, CutRequestsDefinition>> {
     Seq::new(
         worker_count,
         |w: int|
-            AddsInfo { info: Reader { worker: w as usize }, definition: CutsRequests { worker: w } },
+            AddInfoDefinition { info: Reader { worker: w as usize }, definition: CutRequestsDefinition { worker: w } },
     )
 }
 
 /// What the wrapped decoders do, by worker.
-pub open spec fn decoder_definitions(worker_count: nat) -> Seq<LocatesRows> {
-    Seq::new(worker_count, |w: int| LocatesRows {  })
+pub open spec fn decoder_definitions(worker_count: nat) -> Seq<LocateRowsDefinition> {
+    Seq::new(worker_count, |w: int| LocateRowsDefinition {  })
 }
 
 /// The rows of `range` if worker `w` read them.
@@ -264,14 +266,14 @@ proof fn ranges_name_their_worker<P: Page, R: DecodeRange>(
     is_finished: bool,
 )
     requires
-        steps_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
+        operators_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
         0 <= w < ranges.len(),
     ensures
         all_have_info(ranges[w], Reader { worker: w as usize }),
 {
     let reader = Reader { worker: w as usize };
     let definition = cutter_definitions(pages.len())[w];
-    assert(step_can_send(definition, pages[w], ranges[w], is_finished));
+    assert(operator_can_send(definition, pages[w], ranges[w], is_finished));
     let history = choose|history: Seq<Taken<P, WithInfo<Reader, R>>>|
         {
             &&& #[trigger] definition.allows(history, is_finished)
@@ -304,7 +306,7 @@ proof fn cutters_send_rows_for_their_worker<P: Page, R: DecodeRange>(
         pages.len() == requests.len() <= usize::MAX,
         are_pages_of(sent.flatten_alt(), requests, is_finished),
         arrives_at_its_worker(sent, pages, is_finished),
-        steps_can_send(
+        operators_can_send(
             cutter_definitions(pages.len()),
             pages,
             ranges,
@@ -327,7 +329,7 @@ proof fn cutters_send_rows_for_their_worker<P: Page, R: DecodeRange>(
     ) by {
         ranges_name_their_worker(pages, ranges, sender, is_finished);
     }
-    assert(step_can_send(definition, pages[w], ranges[w], is_finished));
+    assert(operator_can_send(definition, pages[w], ranges[w], is_finished));
     let history = choose|history: Seq<Taken<P, WithInfo<Reader, R>>>|
         {
             &&& #[trigger] definition.allows(history, is_finished)
@@ -498,7 +500,7 @@ proof fn a_decoder_keeps_the_reader<R: DecodeRange, B: Batch>(
     is_finished: bool,
 )
     requires
-        (LocatesRows {  }).allows(history, is_finished),
+        (LocateRowsDefinition {  }).allows(history, is_finished),
     ensures
         ({
             let sent = rows_of_items(items_sent(history), batch_rows_for::<B>(w));
@@ -512,7 +514,7 @@ proof fn a_decoder_keeps_the_reader<R: DecodeRange, B: Batch>(
         let last = history.len() - 1;
         let earlier = history.drop_last();
         let taken = history[last];
-        assert((LocatesRows {  }).allows(earlier, true)) by {
+        assert((LocateRowsDefinition {  }).allows(earlier, true)) by {
             assert forall|i: int| 0 <= i < earlier.len() implies {
                 &&& are_located_for((#[trigger] earlier[i]).sent, earlier[i].item.worker())
                 &&& rows_of_batches(earlier[i].sent) == rows_of_range(earlier[i].item.item)
@@ -546,7 +548,7 @@ proof fn decoders_keep_the_reader<R: DecodeRange, B: Batch>(
     is_finished: bool,
 )
     requires
-        steps_can_send(
+        operators_can_send(
             decoder_definitions(ranges.len()),
             ranges,
             batches,
@@ -565,16 +567,16 @@ proof fn decoders_keep_the_reader<R: DecodeRange, B: Batch>(
         let last = ranges.len() - 1;
         let definitions = decoder_definitions(ranges.len());
         let earlier = decoder_definitions(last as nat);
-        assert forall|v: int| 0 <= v < last implies #[trigger] step_can_send(
+        assert forall|v: int| 0 <= v < last implies #[trigger] operator_can_send(
             earlier[v],
             ranges.drop_last()[v],
             batches.drop_last()[v],
             is_finished,
         ) by {
-            assert(step_can_send(definitions[v], ranges[v], batches[v], is_finished));
+            assert(operator_can_send(definitions[v], ranges[v], batches[v], is_finished));
         }
         decoders_keep_the_reader(ranges.drop_last(), batches.drop_last(), w, is_finished);
-        assert(step_can_send(definitions[last], ranges[last], batches[last], is_finished));
+        assert(operator_can_send(definitions[last], ranges[last], batches[last], is_finished));
         let history = choose|history: Seq<Taken<WithInfo<Reader, R>, LocatedBatch<B>>>|
             {
                 &&& #[trigger] definitions[last].allows(history, is_finished)
@@ -602,14 +604,14 @@ proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
         pages.len() == requests.len() <= usize::MAX,
         are_pages_of(sent.flatten_alt(), requests, is_finished),
         arrives_at_its_worker(sent, pages, is_finished),
-        steps_can_send(
+        operators_can_send(
             cutter_definitions(pages.len()),
             pages,
             ranges,
             is_finished,
         ),
         arrives_at_any_worker(ranges, stolen, is_finished),
-        steps_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
+        operators_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
         arrives_at_its_worker(batches, received, is_finished),
     ensures
         rows_are_at_their_reader(requests, received, is_finished),
@@ -659,16 +661,16 @@ proof fn batches_have_a_reader<P: Page, R: DecodeRange, B: Batch>(
 )
     requires
         pages.len() <= usize::MAX,
-        steps_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
+        operators_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
         arrives_at_any_worker(ranges, stolen, is_finished),
-        steps_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
+        operators_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
         0 <= v < batches.len(),
         0 <= i < batches[v].len(),
     ensures
         0 <= batches[v][i].worker() < pages.len(),
 {
     let decoder = decoder_definitions(pages.len())[v];
-    assert(step_can_send(decoder, stolen[v], batches[v], is_finished));
+    assert(operator_can_send(decoder, stolen[v], batches[v], is_finished));
     let history = choose|history: Seq<Taken<WithInfo<Reader, R>, LocatedBatch<B>>>|
         {
             &&& #[trigger] decoder.allows(history, is_finished)
@@ -696,18 +698,18 @@ proof fn batches_have_a_reader<P: Page, R: DecodeRange, B: Batch>(
     assert(ranges[w][k].info == (Reader { worker: w as usize }));
 }
 
-/// Adds the steps that turn pages into rows. If what comes out is returned to the
+/// Adds the operators that turn pages into rows. If what comes out is returned to the
 /// worker it names, the rows end up at the worker that read them.
 pub fn turn_pages_into_rows<
     P: Page + Send + 'static,
     R: DecodeRange + Send + 'static,
     B: Batch + Send + 'static,
-    Cutter: Step<P, R, CutsRequests> + 'static,
-    Decoder: Step<R, B, SendsRows<R>> + 'static,
+    Cutter: VerifiedOperator<P, R, CutRequestsDefinition> + 'static,
+    Decoder: VerifiedOperator<R, B, SendsRows<R>> + 'static,
 >(
     pages: Chain<P>,
-    range_cutters: Vec<StepFactory<Cutter>>,
-    decoders: Vec<StepFactory<Decoder>>,
+    range_cutters: Vec<VerifiedOperatorFactory<Cutter>>,
+    decoders: Vec<VerifiedOperatorFactory<Decoder>>,
     requests: Ghost<Seq<Seq<Request>>>,
 ) -> (rows: Chain<LocatedBatch<B>>)
     requires
@@ -725,7 +727,7 @@ pub fn turn_pages_into_rows<
         range_cutters.len() == pages.worker_count(),
         decoders.len() == pages.worker_count(),
         forall|w: int|
-            0 <= w < range_cutters.len() ==> (#[trigger] range_cutters[w]).creates(CutsRequests { worker: w }),
+            0 <= w < range_cutters.len() ==> (#[trigger] range_cutters[w]).creates(CutRequestsDefinition { worker: w }),
         forall|w: int|
             0 <= w < decoders.len() ==> (#[trigger] decoders[w]).creates(decodes_ranges::<R>()),
     ensures
@@ -746,7 +748,7 @@ pub fn turn_pages_into_rows<
     let ghost cutters = cutter_definitions(worker_count as nat);
     let ghost keeping_decoders = decoder_definitions(worker_count as nat);
     let ghost requests = requests@;
-    let mut wrapped_cutters: Vec<StepFactory<AddInfo<Reader, Cutter>>> = Vec::new();
+    let mut wrapped_cutters: Vec<VerifiedOperatorFactory<AddInfo<Reader, Cutter>>> = Vec::new();
     for range_cutter in iter: range_cutters
         invariant
             iter.seq() == range_cutters@,
@@ -755,7 +757,7 @@ pub fn turn_pages_into_rows<
             cutters == cutter_definitions(worker_count as nat),
             forall|w: int|
                 0 <= w < range_cutters.len() ==> (#[trigger] range_cutters[w]).creates(
-                    CutsRequests { worker: w },
+                    CutRequestsDefinition { worker: w },
                 ),
             forall|w: int|
                 0 <= w < wrapped_cutters.len() ==> (#[trigger] wrapped_cutters[w]).creates(
@@ -764,20 +766,20 @@ pub fn turn_pages_into_rows<
     {
         let worker = wrapped_cutters.len();
         let wrapped = range_cutter.wrap(
-            move |step: Cutter| -> (wrapped: AddInfo<Reader, Cutter>)
+            move |operator: Cutter| -> (wrapped: AddInfo<Reader, Cutter>)
                 requires
-                    step.invariant(),
-                    step.definition() == (CutsRequests { worker: worker as int }),
-                    step.history() == Seq::<Taken<P, R>>::empty(),
+                    operator.invariant(),
+                    operator.definition() == (CutRequestsDefinition { worker: worker as int }),
+                    operator.history() == Seq::<Taken<P, R>>::empty(),
                 ensures
                     wrapped.invariant(),
                     wrapped.definition() == cutters[worker as int],
                     wrapped.history() == Seq::<Taken<P, WithInfo<Reader, R>>>::empty(),
-                { AddInfo::wrap(step, Reader { worker }) },
+                { AddInfo::wrap(operator, Reader { worker }) },
         );
         wrapped_cutters.push(wrapped);
     }
-    let mut wrapped_decoders: Vec<StepFactory<LocateRows<R, B, Decoder>>> = Vec::new();
+    let mut wrapped_decoders: Vec<VerifiedOperatorFactory<LocateRows<R, B, Decoder>>> = Vec::new();
     for decoder in iter: decoders
         invariant
             iter.seq() == decoders@,
@@ -789,22 +791,22 @@ pub fn turn_pages_into_rows<
                 ),
             forall|w: int|
                 0 <= w < wrapped_decoders.len() ==> (#[trigger] wrapped_decoders[w]).creates(
-                    LocatesRows {  },
+                    LocateRowsDefinition {  },
                 ),
     {
         let wrapped = decoder.wrap(
-            move |step: Decoder| -> (wrapped: LocateRows<R, B, Decoder>)
+            move |operator: Decoder| -> (wrapped: LocateRows<R, B, Decoder>)
                 requires
-                    step.invariant(),
-                    step.definition() == decodes_ranges::<R>(),
-                    step.history() == Seq::<Taken<R, B>>::empty(),
+                    operator.invariant(),
+                    operator.definition() == decodes_ranges::<R>(),
+                    operator.history() == Seq::<Taken<R, B>>::empty(),
                 ensures
                     wrapped.invariant(),
-                    wrapped.definition() == (LocatesRows {  }),
+                    wrapped.definition() == (LocateRowsDefinition {  }),
                     wrapped.history() == Seq::<
                         Taken<WithInfo<Reader, R>, LocatedBatch<B>>,
                     >::empty(),
-                { LocateRows::wrap(step) },
+                { LocateRows::wrap(operator) },
         );
         wrapped_decoders.push(wrapped);
     }
@@ -820,7 +822,7 @@ pub fn turn_pages_into_rows<
         }
         assert forall|sent: Seq<Seq<P>>, read: Seq<Seq<P>>, w: int, i: int|
             sent.len() == worker_count && pages.can_send(sent, false) && #[trigger] page_channels.can_deliver(sent, read, false)
-                && 0 <= w < read.len() && 0 <= i < read[w].len() implies StepDefinition::<
+                && 0 <= w < read.len() && 0 <= i < read[w].len() implies OperatorDefinition::<
             P,
             WithInfo<Reader, R>,
         >::accepts(
@@ -852,10 +854,10 @@ pub fn turn_pages_into_rows<
                     &&& cut.len() == worker_count
                     &&& #[trigger] ranges.can_send(cut, is_finished)
                     &&& #[trigger] arrives_at_any_worker(cut, stolen, is_finished)
-                    &&& steps_can_send(keeping_decoders, stolen, batches, is_finished)
+                    &&& operators_can_send(keeping_decoders, stolen, batches, is_finished)
                 };
             let read = choose|read: Seq<Seq<P>>| #[trigger]
-                steps_can_send(cutters, read, cut, is_finished);
+                operators_can_send(cutters, read, cut, is_finished);
             batches_have_a_reader(read, cut, stolen, batches, w, i, is_finished);
         }
         assert forall|
@@ -876,13 +878,13 @@ pub fn turn_pages_into_rows<
                     &&& cut.len() == worker_count
                     &&& #[trigger] ranges.can_send(cut, is_finished)
                     &&& #[trigger] arrives_at_any_worker(cut, stolen, is_finished)
-                    &&& steps_can_send(keeping_decoders, stolen, batches, is_finished)
+                    &&& operators_can_send(keeping_decoders, stolen, batches, is_finished)
                 };
             let (sent, read) = choose|sent: Seq<Seq<P>>, read: Seq<Seq<P>>|
                 {
                     &&& #[trigger] pages.can_send(sent, is_finished)
                     &&& #[trigger] arrives_at_its_worker(sent, read, is_finished)
-                    &&& steps_can_send(cutters, read, cut, is_finished)
+                    &&& operators_can_send(cutters, read, cut, is_finished)
                 };
             rows_return(sent, read, cut, stolen, batches, received, requests, is_finished);
         }

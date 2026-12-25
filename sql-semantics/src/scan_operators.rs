@@ -1,22 +1,22 @@
-//! What pivot promises about a scan: the steps from the requests for rows of a table
+//! What pivot promises about a scan: the operators from the requests for rows of a table
 //! to the batches that hold them.
 //!
 //! The scan has to leave out all it does to skip rows: it has no predicate that
 //! prunes a row group by its dictionary, and the table has no deleted rows.
 
 use crate::batch::Batch;
-use crate::chain::{Chain, ReturnsToWorker, StepFactory};
+use crate::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 #[cfg(verus_only)]
 use crate::request_injector::{RequestPlan, are_handed_out};
-use crate::step::{SendsRows, Step, StepDefinition};
-#[cfg(verus_only)]
-use crate::step::{Taken, items_sent, items_taken};
 use crate::table_reads::{ReadRequest, Request};
 #[cfg(verus_only)]
 use crate::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows, view_requests};
 #[cfg(verus_only)]
 use crate::value::Row;
+use crate::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
+#[cfg(verus_only)]
+use crate::verified_operator::{Taken, items_sent, items_taken};
 use vstd::prelude::*;
 
 verus! {
@@ -124,11 +124,11 @@ pub open spec fn are_pages_of<P: Page>(
 
 /// What the range cutter of one worker does: it cuts the rows of each request into
 /// ranges. A range is sent once all pages it needs have arrived.
-pub ghost struct CutsRequests {
+pub ghost struct CutRequestsDefinition {
     pub worker: int,
 }
 
-impl<P: Page, R: DecodeRange> StepDefinition<P, R> for CutsRequests {
+impl<P: Page, R: DecodeRange> OperatorDefinition<P, R> for CutRequestsDefinition {
     /// No page comes twice.
     open spec fn accepts(&self, earlier: Seq<P>, page: P) -> bool {
         &&& page.worker() == self.worker
@@ -152,7 +152,7 @@ pub open spec fn decodes_ranges<R: DecodeRange>() -> SendsRows<R> {
     SendsRows { domain: |range: R| true, rows_of: |range: R| range.rows() }
 }
 
-/// A table that can be scanned, and the steps of its scan.
+/// A table that can be scanned, and the operators of its scan.
 pub trait Table: Sized {
     type Page: Page + Send + 'static;
 
@@ -160,9 +160,9 @@ pub trait Table: Sized {
 
     type Batch: Batch + Send + 'static;
 
-    type RangeCutter: Step<Self::Page, Self::Range, CutsRequests> + 'static;
+    type RangeCutter: VerifiedOperator<Self::Page, Self::Range, CutRequestsDefinition> + 'static;
 
-    type Decoder: Step<Self::Range, Self::Batch, SendsRows<Self::Range>> + 'static;
+    type Decoder: VerifiedOperator<Self::Range, Self::Batch, SendsRows<Self::Range>> + 'static;
 
     /// The rows of each row group. Only proofs use it.
     spec fn row_groups(&self) -> Seq<Seq<Row>>;
@@ -188,25 +188,25 @@ pub trait Table: Sized {
             count > 0,
     ;
 
-    /// The injector for a scan that begins with `first_requests`, and what each worker
+    /// The injector for a scan that begins with `initial_requests`, and what each worker
     /// sends its own requests into. `can_follow` says which those can be.
     fn create_injector(
         &self,
-        first_requests: Vec<ReadRequest>,
+        initial_requests: Vec<ReadRequest>,
         can_follow: Ghost<spec_fn(Request) -> bool>,
     ) -> (created: (RequestInjector, Vec<RequestSender>))
         requires
             forall|i: int|
-                0 <= i < first_requests.len() ==> can_be_read(
-                    #[trigger] view_requests(first_requests@, self.row_groups())[i],
+                0 <= i < initial_requests.len() ==> can_be_read(
+                    #[trigger] view_requests(initial_requests@, self.row_groups())[i],
                 ),
-            view_requests(first_requests@, self.row_groups()).no_duplicates(),
+            view_requests(initial_requests@, self.row_groups()).no_duplicates(),
         ensures
             ({
                 let (injector, senders) = created;
                 let plan = RequestPlan {
                     table: self.row_groups(),
-                    first_requests: view_requests(first_requests@, self.row_groups()),
+                    initial_requests: view_requests(initial_requests@, self.row_groups()),
                     can_follow: can_follow@,
                 };
                 &&& injector.requests().len() == self.worker_count()
@@ -238,17 +238,17 @@ pub trait Table: Sized {
     ;
 
     /// The range cutter of each worker.
-    fn create_range_cutters(&self) -> (factories: Vec<StepFactory<Self::RangeCutter>>)
+    fn create_range_cutters(&self) -> (factories: Vec<VerifiedOperatorFactory<Self::RangeCutter>>)
         ensures
             factories.len() == self.worker_count(),
             forall|w: int|
                 0 <= w < factories.len() ==> (#[trigger] factories[w]).creates(
-                    CutsRequests { worker: w },
+                    CutRequestsDefinition { worker: w },
                 ),
     ;
 
     /// The page decoder of each worker.
-    fn create_decoders(&self) -> (factories: Vec<StepFactory<Self::Decoder>>)
+    fn create_decoders(&self) -> (factories: Vec<VerifiedOperatorFactory<Self::Decoder>>)
         ensures
             factories.len() == self.worker_count(),
             forall|w: int|
