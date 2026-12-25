@@ -1,11 +1,14 @@
 //! What a plan writes down about the rows it returns.
 
 use super::common::*;
+use arrow_array::Int64Array;
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{Int32Type, Int64Type};
 use insta::assert_snapshot;
 use planner::output_definition::Error;
+use planner::types::Type;
 use rstest::rstest;
+use std::sync::Arc;
 
 #[rstest]
 fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
@@ -121,6 +124,25 @@ fn defines_groups_and_their_counts(mut testing_planner: TestingPlanner) {
          AggregateFunction::Count(Expression::Column(1)),]";
     assert!(output.contains("aggregate(project(tables[0],"));
     assert!(output.contains(&format!("{groups},{functions},)")));
+}
+
+#[rstest]
+fn takes_the_width_of_a_time_bucket_as_a_constant(mut testing_planner: TestingPlanner) {
+    let time = Arc::new(Int64Array::from(vec![0]));
+    testing_planner.add_table("events", &[("time", Type::Timestamp, time)]);
+    let mut define = |width: &str| {
+        let sql = format!("SELECT time_bucket(INTERVAL '{width}', time) FROM events");
+        testing_planner.plan(&sql).unwrap().define_output()
+    };
+
+    let minutes = define("5 minutes").unwrap();
+    let hours = define("3 hours").unwrap();
+    let months = define("2 months");
+
+    let width = hours.constants[0].clone().into_inner();
+    assert_eq!(minutes.module, hours.module);
+    assert_eq!(width.as_primitive::<Int64Type>().value(0), 10_800_000_000);
+    assert!(matches!(months, Err(Error::UndefinedExpression(_))));
 }
 
 #[rstest]

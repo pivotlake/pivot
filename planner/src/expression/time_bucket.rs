@@ -1,11 +1,14 @@
 //! [`TimeBucket`] — SQL `time_bucket(bucket_width, source[, offset | origin])`.
 
-use super::Expression;
 use super::date_part::{civil_from_days, days_from_civil};
+use super::{Expression, Function};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, indent};
 use crate::types::{MICROS_PER_DAY, Type, physical_arrow_type};
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, Date32Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow_array::{
+    ArrayRef, Date32Array, Int64Array, RecordBatch, Scalar, TimestampMicrosecondArray,
+};
 use arrow_schema::DataType;
 use std::fmt::{self, Display};
 use std::sync::Arc;
@@ -190,6 +193,33 @@ impl Display for TimeBucket {
 }
 
 impl TimeBucket {
+    /// Writes down the value of the call on a row (see [`output_definition`]). The width of
+    /// the buckets is a constant, so that one definition is for buckets of any width.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let (BucketGrid::Micros { width, origin }, Type::Timestamp | Type::TimestampTz) =
+            (self.grid, &self.result)
+        else {
+            let bucket = Expression::Function(Function::TimeBucket(self.clone()));
+            return Err(output_definition::Error::UndefinedExpression(bucket));
+        };
+        let mut define_micros = |micros: i64| {
+            let micros: ArrayRef = Arc::new(Int64Array::from(vec![micros]));
+            parameters.add_constant(&Scalar::new(micros), &Type::Int64)
+        };
+        let (width, origin) = (define_micros(width)?, define_micros(origin)?);
+        parameters.add_constant_fact(format!("{width}->Integer_0 > 0"));
+        let time = self.source.define_value(parameters)?;
+        Ok(format!(
+            "Expression::TimeBucket {{\n{},\n{},\n{},\n}}",
+            indent(&format!("width: Box::new(Expression::Constant({width}))")),
+            indent(&format!("origin: Box::new(Expression::Constant({origin}))")),
+            indent(&format!("time: Box::new({time})")),
+        ))
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         let grid = self.grid;
         let result_arrow = physical_arrow_type(&self.result);

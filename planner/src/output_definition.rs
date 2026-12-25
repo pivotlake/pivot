@@ -80,6 +80,11 @@ impl DefinitionParameters {
         self.constants.push(value.clone());
         Ok(name)
     }
+
+    /// Adds something that is known about constants the definition already has.
+    pub(crate) fn add_constant_fact(&mut self, fact: String) {
+        self.constant_facts.push(fact);
+    }
 }
 
 impl Plan {

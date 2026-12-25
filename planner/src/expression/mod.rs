@@ -220,6 +220,7 @@ impl Expression {
             Expression::Conjunction(conjunction) => conjunction.define_value(parameters),
             Expression::Not(not) => not.define_value(parameters),
             Expression::IsNull(is_null) => is_null.define_value(parameters),
+            Expression::Function(Function::TimeBucket(bucket)) => bucket.define_value(parameters),
             other => Err(output_definition::Error::UndefinedExpression(other.clone())),
         }
     }

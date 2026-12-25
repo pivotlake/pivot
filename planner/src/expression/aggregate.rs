@@ -42,6 +42,15 @@ impl NumericAggregate {
             other => unreachable!("aggregate argument not materialised to a column: {other}"),
         }
     }
+
+    fn define_value(
+        &self,
+        function: &str,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let argument = self.argument.define_value(parameters)?;
+        Ok(format!("AggregateFunction::{function}({argument})"))
+    }
 }
 
 /// An aggregate function call (e.g. `SUM`, `COUNT`).
@@ -110,10 +119,10 @@ impl AggregateFunc {
     ) -> Result<String, output_definition::Error> {
         match self {
             AggregateFunc::CountStar(_) => Ok("AggregateFunction::CountStar".to_string()),
-            AggregateFunc::Count(count) => {
-                let argument = count.argument.define_value(parameters)?;
-                Ok(format!("AggregateFunction::Count({argument})"))
-            }
+            AggregateFunc::Count(count) => count.define_value("Count", parameters),
+            AggregateFunc::Sum(sum) => sum.define_value("Sum", parameters),
+            AggregateFunc::Min(min) => min.define_value("Min", parameters),
+            AggregateFunc::Max(max) => max.define_value("Max", parameters),
             other => Err(output_definition::Error::UndefinedExpression(
                 Expression::AggregateFunc(other.clone()),
             )),
