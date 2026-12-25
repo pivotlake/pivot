@@ -36,7 +36,8 @@
 /// materialization's materializer or a compaction sends row groups to), the
 /// queue every worker's fetcher pushes the uncached row
 /// groups to and takes them from, and, for a table scan with files whose
-/// deleted positions are still to be read, what the fetcher reads them with.
+/// deleted positions are still to be read, those files with the queue the
+/// fetcher hands a read of positions on through.
 pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     read_medium: dispatch::io::ReadMedium,
     reads_ahead_of_cpu_work: bool,
@@ -46,7 +47,10 @@ pub struct RowGroupFetcherFactory<ReadsReceiverFactory> {
     populate_cache: bool,
     /// Regular scans can move a predicted hit to this queue after eviction.
     cache_misses: Option<dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
-    deletes: Option<DeleteReadHandoffFactory>,
+    deletes: Option<(
+        FilesAwaitingDeletesFactory,
+        dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
+    )>,
 }
 
 impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
@@ -55,7 +59,6 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
         reads_ahead_of_cpu_work: bool,
         reads_receiver_factory: ReadsReceiverFactory,
         uncached_row_groups_channel: dispatch::SharedWorkQueueChannelFactory<QueryRowGroupMetadata>,
-        deletes: Option<DeleteReadHandoffFactory>,
     ) -> Self {
         Self {
             read_medium,
@@ -64,8 +67,20 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
             release_order: None,
             populate_cache: true,
             cache_misses: Some(uncached_row_groups_channel),
-            deletes,
+            deletes: None,
         }
+    }
+
+    /// Have the fetcher read the deleted positions of `files`, a table
+    /// scan's, and hand each read that has come back on through
+    /// `fetched_positions`, for any worker to decode.
+    pub(crate) fn read_deleted_positions(
+        mut self,
+        files: FilesAwaitingDeletesFactory,
+        fetched_positions: dispatch::SharedWorkQueueChannelFactory<FetchedPositions>,
+    ) -> Self {
+        self.deletes = Some((files, fetched_positions));
+        self
     }
 
     /// Direct reads come exclusively from the receiver of reads, and none
@@ -96,7 +111,8 @@ where
     type Unary = RowGroupFetcher<ReadsReceiverFactory::Receiver>;
 
     /// Runs on the worker thread, where the receivers are built: a table
-    /// scan's snapshots which node's queue is local to the worker.
+    /// scan's snapshots which node's queue is local to the worker, as does
+    /// its handle on the files whose deleted positions are still to be read.
     fn build_unary(self, context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RowGroupFetcher::new(
             self.read_medium,
@@ -107,19 +123,21 @@ where
             self.populate_cache,
             self.cache_misses.map(dispatch::ChannelFactory::build),
             self.release_order,
-            self.deletes.map(DeleteReadHandoffFactory::build),
+            self.deletes.map(|(files, fetched_positions)| DeleteReads {
+                files: files.build(),
+                fetched_sender: fetched_positions.build_sender(),
+            }),
             context.create_custom_stat_sender(),
         ))
     }
 }
-mod delete_read_handoff;
 mod fetcher;
 mod release_order;
 pub(crate) use release_order::ReleaseOrder;
 
 mod table_source;
-pub use crate::reading::fetching::delete_read_handoff::DeleteReadHandoffFactory;
-use crate::reading::fetching::fetcher::RowGroupFetcher;
+use crate::reading::deleted_positions::FetchedPositions;
+use crate::reading::fetching::fetcher::{DeleteReads, RowGroupFetcher};
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};

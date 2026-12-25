@@ -60,8 +60,13 @@
 //! started. Each goes to the queue of its own node, whichever worker queued
 //! it, and is claimed like any row group: by a worker of
 //! that node, or of another once its own has none left.
+//!
+//! A read of a file's deleted positions that has come back waits here as
+//! well, by the node of the worker that asked for it, until a fetcher hands
+//! it on to the stages that gather the positions (see
+//! [`FilesAwaitingDeletes::take_fetched_positions_to_hand_on`]).
 
-use crate::reading::deleted_positions::DeletedRowsKey;
+use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
 use crate::types::deletes::FileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
@@ -677,6 +682,18 @@ struct ScanQueues {
     /// the filter left it. A fetcher reads the positions of these before
     /// anything in `reads`: their row groups wait for nothing else.
     files_missing_deletes: Injector<FileAwaitingDeletes>,
+    /// The reads of deleted positions that have come back and wait to be
+    /// handed on to the stages that gather the positions, oldest first, by
+    /// the node of the worker that asked for them; none for a scan no row
+    /// group of which waits for its file's deleted rows.
+    ///
+    /// A read is not handed on while its node has an in-memory row group to
+    /// take, and a worker of any node may be the one to take the last of
+    /// those, which wakes nobody. So no read is left to the workers of its
+    /// node alone: whichever worker takes that row group comes to the read
+    /// itself, on the turn it finds nothing else to do (see
+    /// [`FilesAwaitingDeletes::take_fetched_positions_to_hand_on`]).
+    fetched_positions: Vec<Injector<FetchedPositions>>,
     /// The row groups that still wait for their file's deleted rows: the
     /// count when the queues were filled, less each one that has taken them
     /// since or was pruned (see [`ScanQueues::note_deletes_settled`]).
@@ -1058,10 +1075,12 @@ impl ScanQueues {
 }
 
 /// The files of a table scan whose deleted positions are still to be read,
-/// as each worker's fetcher takes and gives them back.
-#[derive(Clone)]
+/// as each worker's fetcher takes and gives them back, with the reads of
+/// their positions that have come back and wait to be handed on.
 pub struct FilesAwaitingDeletes {
     queues: Arc<LazyScanQueues>,
+    /// Index of this worker's node's queues.
+    numa_node_idx: usize,
 }
 
 impl ScanQueues {
@@ -1071,6 +1090,28 @@ impl ScanQueues {
     fn are_in_memory_queues_empty(&self) -> bool {
         self.in_memory.iter().all(|queue| queue.is_empty())
             && self.released_in_memory.iter().all(|queue| queue.is_empty())
+    }
+
+    /// Whether a worker of `node` should take an in-memory row group before
+    /// the positions of one more file a worker of it read are decoded:
+    /// whether the node has one to take. A Top-N scan says no whatever is
+    /// queued: its throttle may keep a worker from
+    /// a row group that is there, and a file whose positions wait holds a
+    /// slot of the allowance the throttle counts.
+    fn should_prioritize_in_memory_work(&self, node: usize) -> bool {
+        self.speculation.is_none()
+            && !(self.in_memory[node].is_empty() && self.released_in_memory[node].is_empty())
+    }
+
+    /// Take the oldest read of deleted positions that waits at `node`.
+    fn take_fetched_positions(&self, node: usize) -> Option<FetchedPositions> {
+        loop {
+            match self.fetched_positions[node].steal() {
+                Steal::Success(fetched) => return Some(fetched),
+                Steal::Empty => return None,
+                Steal::Retry => {}
+            }
+        }
     }
 }
 
@@ -1092,18 +1133,17 @@ impl FilesAwaitingDeletes {
 
     /// Take from the cache of deleted rows the rows of `file`, claimed from
     /// the row groups expected to be in memory. The row group of the file
-    /// the calling worker, one of `node`, is to work on is handed back
-    /// holding them; `None` when no row group of the file is in memory, or
-    /// the cache keeps the rows no longer and the file is left to the
-    /// fetchers (see [`ScanQueues::take_cached_deleted_rows`]).
+    /// the calling worker is to work on is handed back holding them; `None`
+    /// when no row group of the file is in memory, or the cache keeps the
+    /// rows no longer and the file is left to the fetchers (see
+    /// [`ScanQueues::take_cached_deleted_rows`]).
     pub fn take_cached_deleted_rows(
         &self,
         file: FileAwaitingDeletes,
-        node: usize,
     ) -> Option<QueryRowGroupMetadata> {
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
-        queues.take_cached_deleted_rows(file, node)
+        queues.take_cached_deleted_rows(file, self.numa_node_idx)
     }
 
     /// Queue the row groups of `file` now that `deleted`, every position
@@ -1114,19 +1154,55 @@ impl FilesAwaitingDeletes {
         queues.release(file, deleted);
     }
 
-    /// Whether a worker of `node` should take an in-memory row group before
-    /// the positions of one more file a worker of it read are decoded:
-    /// whether the node has one to take. A Top-N scan says no whatever is
-    /// queued: its throttle may keep a worker from
-    /// a row group that is there, and a file whose positions wait holds a
-    /// slot of the allowance the throttle counts. Queues still to be filled
-    /// have none to take yet.
-    pub fn should_prioritize_in_memory_work(&self, node: usize) -> bool {
-        self.queues.get().is_some_and(|queues| {
-            queues.speculation.is_none()
-                && !(queues.in_memory[node].is_empty()
-                    && queues.released_in_memory[node].is_empty())
+    /// Keep `fetched`, a read of deleted positions that has come back to
+    /// this worker, with those of its node, until a worker hands it on.
+    pub(crate) fn keep_fetched_positions(&self, fetched: FetchedPositions) {
+        let queues = self.queues.get();
+        let queues = queues.expect("a file is claimed from the queues once they are filled");
+        queues.fetched_positions[self.numa_node_idx].push(fetched);
+        // A push into a queue, unlike a channel send, wakes nobody.
+        dispatch::waker::waker_set().notify_one_near(self.numa_node_idx);
+    }
+
+    /// Take the oldest read of deleted positions that has come back to a
+    /// worker of this one's node, to hand it on, or with none waiting
+    /// there, one that has come back to a worker of the next node in turn
+    /// that has one. None is taken while this worker's node has an
+    /// in-memory row group to take: the worker that found none may only
+    /// have lost it to another. Nor is a read of a node that has one, which
+    /// is taken first by its own workers or by this one. Queues still to be
+    /// filled hold no read.
+    pub(crate) fn take_fetched_positions_to_hand_on(&self) -> Option<FetchedPositions> {
+        let queues = self.queues.get()?;
+        if queues.should_prioritize_in_memory_work(self.numa_node_idx) {
+            return None;
+        }
+        let node_count = queues.fetched_positions.len();
+        (0..node_count)
+            .map(|offset| (self.numa_node_idx + offset) % node_count)
+            .filter(|&node| !queues.should_prioritize_in_memory_work(node))
+            .find_map(|node| queues.take_fetched_positions(node))
+    }
+
+    /// Whether a read of deleted positions that has come back, to a worker
+    /// of any node, still waits to be handed on.
+    pub(crate) fn has_fetched_positions_to_hand_on(&self) -> bool {
+        let queues = self.queues.get();
+        queues.is_some_and(|queues| {
+            queues
+                .fetched_positions
+                .iter()
+                .any(|queue| !queue.is_empty())
         })
+    }
+
+    /// Whether this worker should take an in-memory row group before the
+    /// positions of one more file are decoded (see
+    /// [`ScanQueues::should_prioritize_in_memory_work`]). Queues still to
+    /// be filled have none to take yet.
+    pub fn should_prioritize_in_memory_work(&self) -> bool {
+        let queues = self.queues.get();
+        queues.is_some_and(|queues| queues.should_prioritize_in_memory_work(self.numa_node_idx))
     }
 
     /// Whether a row group still waits for its file's deleted rows: no
@@ -1163,12 +1239,14 @@ pub struct FilesAwaitingDeletesFactory {
 }
 
 impl FilesAwaitingDeletesFactory {
-    /// Runs on the worker thread, as the scan's queues are filled by the
+    /// Runs on the worker thread, so the handle can snapshot which node's
+    /// queues are local to it, and the scan's queues are filled by the
     /// first worker to build a handle on them.
     pub(crate) fn build(&self) -> FilesAwaitingDeletes {
         self.queues.try_fill_once();
         FilesAwaitingDeletes {
             queues: self.queues.clone(),
+            numa_node_idx: dispatch::worker::current_node(),
         }
     }
 }
@@ -1429,6 +1507,13 @@ fn fill_scan_queues(
         let queues = (0..node_count).map(|_| ReleasedQueue::new(released_queue_parts));
         queues.collect()
     };
+    // A read of deleted positions comes back only to a scan with a row
+    // group that awaits them.
+    let fetched_positions_queue_count = if row_groups_awaiting_deletes == 0 {
+        0
+    } else {
+        node_count
+    };
     ScanQueues {
         table: table.clone(),
         projection,
@@ -1440,6 +1525,9 @@ fn fill_scan_queues(
         released_reads: build_released_queues(),
         queued_files,
         files_missing_deletes: Injector::new(),
+        fetched_positions: (0..fetched_positions_queue_count)
+            .map(|_| Injector::new())
+            .collect(),
         row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
         unclaimed_row_groups: AtomicUsize::new(order.len()),
         filter,
@@ -2340,6 +2428,16 @@ mod tests {
         assert_eq!(nodes, hashed_nodes);
     }
 
+    /// The handle on the files of a scan as a worker of the first node
+    /// builds it, the scan's queues filled if no handle was built before.
+    fn build_files_of_first_node(files: &FilesAwaitingDeletesFactory) -> FilesAwaitingDeletes {
+        files.queues.try_fill_once();
+        FilesAwaitingDeletes {
+            queues: files.queues.clone(),
+            numa_node_idx: 0,
+        }
+    }
+
     /// What one worker of a one-node pool claims of a scan of the first
     /// column of `table`, none of whose files awaits deletes: the row groups
     /// expected to be in memory, then those expected to need a read, each in
@@ -2351,7 +2449,7 @@ mod tests {
         dispatch::memory::init_test_free_pool(0);
         let (in_memory, reads, files, _) =
             create_scan_source(table, Projection::columns([0]), filter, None, 1, &[]);
-        let _files = files.build();
+        let _files = build_files_of_first_node(&files);
         let in_memory = RowGroupInjector {
             queues: in_memory.queues,
             numa_node_idx: 0,
@@ -2466,7 +2564,7 @@ mod tests {
     ) -> (RowGroupInjector, ReadInjector, FilesAwaitingDeletes) {
         let (_, reads, files, _) =
             create_scan_source(table, Projection::columns([]), None, scan_order, 1, &[]);
-        let files = files.build();
+        let files = build_files_of_first_node(&files);
         let in_memory = RowGroupInjector {
             queues: reads.queues.clone(),
             numa_node_idx: 0,
@@ -2490,7 +2588,7 @@ mod tests {
         dispatch::memory::init_test_free_pool(0);
         let (_, reads, files, _) =
             create_scan_source(table, Projection::columns([]), filter, scan_order, 1, &[]);
-        let files = files.build();
+        let files = build_files_of_first_node(&files);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
@@ -2511,7 +2609,7 @@ mod tests {
         claimed
             .filter_map(|next| match next {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
-                FetcherInput::File(file) => files.take_cached_deleted_rows(file, 0),
+                FetcherInput::File(file) => files.take_cached_deleted_rows(file),
             })
             .collect()
     }
@@ -2652,7 +2750,7 @@ mod tests {
 
         let claimed_before = drain_reads(&reads);
         let was_empty_before = Receiver::is_empty(&reads);
-        let files = files.build();
+        let files = build_files_of_first_node(&files);
         let claimed_after = drain_reads(&reads);
 
         assert!(claimed_before.is_empty() && !was_empty_before);
@@ -2747,7 +2845,7 @@ mod tests {
             1,
             &[None, Some(3)],
         );
-        let _files = files.build();
+        let _files = build_files_of_first_node(&files);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
@@ -2916,7 +3014,7 @@ mod tests {
         let Some(FetcherInput::File(claimed)) = take_fetcher_input(&in_memory) else {
             panic!("the file waits among the row groups expected to be in memory");
         };
-        let handed_back = files.take_cached_deleted_rows(claimed, 0);
+        let handed_back = files.take_cached_deleted_rows(claimed);
         let is_scan_drained = !files.has_row_groups_awaiting_deletes();
         let file = files.take_file_missing_deletes().unwrap();
         let row_groups_left_to_the_fetcher = file.row_groups().len();
@@ -2947,7 +3045,7 @@ mod tests {
             1,
             &[],
         );
-        let files = files.build();
+        let files = build_files_of_first_node(&files);
         let in_memory = RowGroupInjector {
             queues: in_memory.queues,
             numa_node_idx: 0,

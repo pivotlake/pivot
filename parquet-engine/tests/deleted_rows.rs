@@ -1577,6 +1577,44 @@ fn row_groups_in_memory_whose_files_deleted_rows_are_kept_arrive_before_any_row_
     }
 }
 
+/// How many files had deleted positions decoded before the last batch
+/// arrived of the row groups in memory whose files have nothing deleted.
+fn count_files_decoded_before_the_last_in_memory_row_group_awaiting_none(
+    events: &ScanEvents,
+) -> usize {
+    let events = events.lock().unwrap();
+    let awaits_none = FILES_AWAITING_POSITIONS * 2..ROW_GROUPS_IN_MEMORY;
+    let last_arrival = events.iter().rposition(|event| match event {
+        ScanEvent::BatchArrived(row_group) => awaits_none.contains(row_group),
+        ScanEvent::PositionsDecoded(_) => false,
+    });
+    let last_arrival = last_arrival.expect("the scan emits the row groups in memory");
+    let decoded = events[..last_arrival].iter().filter(|event| match event {
+        ScanEvent::PositionsDecoded(_) => true,
+        ScanEvent::BatchArrived(_) => false,
+    });
+    decoded.count()
+}
+
+#[test]
+fn positions_read_while_row_groups_in_memory_wait_are_decoded_after_those_row_groups() {
+    for write_deletes in WAYS_TO_STORE_DELETES {
+        let dir = TempDir::new().unwrap();
+        let events = ScanEvents::default();
+        let pool = Dispatch::spin_up(1, 32, None);
+        let dispatcher = pool.dispatcher();
+        let table = write_table_partly_in_memory(&dir, dispatcher, write_deletes, &events);
+
+        let scan = table_input(dispatcher, &table, Projection::all(1), true);
+        collect_through_a_slow_stage(scan, &events);
+
+        let decoded_early =
+            count_files_decoded_before_the_last_in_memory_row_group_awaiting_none(&events);
+        assert_eq!(decoded_early, 0);
+        pool.exit();
+    }
+}
+
 /// A table of `file_count` files of two row groups each, every one with
 /// its first row deleted by positions stored by `write_deletes`, all read
 /// once on `dispatcher`: a scan finds every row group in memory and the

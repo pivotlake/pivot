@@ -22,8 +22,7 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    DeleteReadHandoffFactory, FilesAwaitingDeletesFactory, create_scan_source,
-    has_files_awaiting_deletes,
+    FilesAwaitingDeletesFactory, create_scan_source, has_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -400,9 +399,9 @@ fn fetch_row_groups(
             counted_live_rows,
         );
     // A scan with files whose deleted positions are still to be read has,
-    // for each worker, what its fetcher reads them with and the last of the
-    // stages that gather them: the fetchers hand their reads on through one
-    // queue, for any worker to decode.
+    // for each worker, its end of the one queue the fetchers hand their
+    // reads on through, for any worker to decode, and the last of the
+    // stages that gather them.
     let mut deleted_positions_by_worker = has_files_awaiting_deletes(table, counted_live_rows)
         .then(|| {
             let fetched_positions: Vec<_> = shared_work_queue(n).into_iter().collect();
@@ -412,12 +411,7 @@ fn fetch_row_groups(
                 &files_awaiting_deletes,
                 fetched_positions.clone(),
             );
-            let handoffs = DeleteReadHandoffFactory::create_for_workers(
-                &files_awaiting_deletes,
-                fetched_positions,
-                node_count,
-            );
-            handoffs.into_iter().zip(gatherers)
+            fetched_positions.into_iter().zip(gatherers)
         });
     let siblings = Arc::new(AtomicUsize::new(n));
     let read_medium = table.get_read_medium();
@@ -428,15 +422,19 @@ fn fetch_row_groups(
                 let of_this_worker = by_worker.next();
                 of_this_worker.expect("a scan's stages are built once for each worker")
             });
-            let (delete_read_handoff, gatherer) = of_this_worker.unzip();
+            let (fetched_positions, gatherer) = of_this_worker.unzip();
+            let mut fetcher = RowGroupFetcherFactory::new(
+                read_medium,
+                reads_ahead_of_cpu_work,
+                read_injector.clone(),
+                uncached_row_groups_channel,
+            );
+            if let Some(fetched_positions) = fetched_positions {
+                fetcher = fetcher
+                    .read_deleted_positions(files_awaiting_deletes.clone(), fetched_positions);
+            }
             let fetcher = RootUnaryOperatorFactory::new(
-                RowGroupFetcherFactory::new(
-                    read_medium,
-                    reads_ahead_of_cpu_work,
-                    read_injector.clone(),
-                    uncached_row_groups_channel,
-                    delete_read_handoff,
-                ),
+                fetcher,
                 in_memory_injector.clone(),
                 siblings.clone(),
                 dispatcher.plan_node_id(),
@@ -581,7 +579,6 @@ pub fn materialize(
                         true,
                         io_row_groups_channel,
                         uncached_row_groups_channel,
-                        None,
                     ),
                     rq_ch,
                     siblings_fetcher.clone(),

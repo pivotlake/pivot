@@ -75,17 +75,20 @@
 //! The fetcher takes the first available action.
 //!
 //! 1. Process a row group or file from this node's in-memory queues.
-//! 2. Pass on one finished read of deleted positions, local node first.
+//! 2. Hand on one finished read of deleted positions, this node's first,
+//!    then another node's. A plain scan hands none on while this node has an
+//!    in-memory row group to take, and none of a node that has one.
 //! 3. Request the next read: a waiting object of deleted positions, or another
 //!    read if the budget allows. Also send a ready row group.
 //! 4. If idle, try the in-memory queues on any node.
 
 use super::ReleaseOrder;
-use super::delete_read_handoff::DeleteReadHandoff;
 use crate::reading::deleted_positions::{
     CachedDeletedRows, DeletedRowsKey, FetchedPositions, GatheredPositions, PositionsObject,
 };
-use crate::reading::fetching::table_source::{FetcherInput, FileAwaitingDeletes};
+use crate::reading::fetching::table_source::{
+    FetcherInput, FileAwaitingDeletes, FilesAwaitingDeletes,
+};
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};
@@ -122,6 +125,17 @@ enum InFlightRead {
     },
 }
 
+/// What one worker's fetcher reads a table scan's deleted positions with.
+pub(super) struct DeleteReads {
+    /// The files with row groups that wait for a read of their deleted
+    /// positions, and the reads of positions that have come back and wait
+    /// to be handed on.
+    pub(super) files: FilesAwaitingDeletes,
+    /// Where a read of positions that has come back is handed on, for any
+    /// worker to decode.
+    pub(super) fetched_sender: SharedWorkQueueSender<FetchedPositions>,
+}
+
 /// `ReadsReceiver` is the source of what is expected to need a read: a table
 /// scan's injector, or the queue a late materialization or a compaction
 /// sends row groups to as the dataflow runs. It hands out what the fetcher's
@@ -146,7 +160,7 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// `None` for a scan none of whose files has any still to be read, for a
     /// late materialization, whose rows already passed a scan, and for a
     /// compaction.
-    deletes: Option<DeleteReadHandoff>,
+    deletes: Option<DeleteReads>,
     /// The objects of a file this fetcher claimed that wait for a turn with
     /// a read left, each with what its positions are gathered in.
     positions_objects_to_read: VecDeque<(PositionsObject, Arc<GatheredPositions>)>,
@@ -170,7 +184,7 @@ impl<R> RowGroupFetcher<R> {
         populate_cache: bool,
         cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
-        deletes: Option<DeleteReadHandoff>,
+        deletes: Option<DeleteReads>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
@@ -399,7 +413,8 @@ impl<R> RowGroupFetcher<R> {
                 bytes: SegmentedBytes::default(),
                 gathered,
             };
-            self.expect_deletes().keep_fetched_positions(fetched);
+            let deletes = self.expect_deletes();
+            deletes.files.keep_fetched_positions(fetched);
             return Ok(());
         }
         let id = io.read(
@@ -421,7 +436,7 @@ impl<R> RowGroupFetcher<R> {
     /// What this fetcher reads deleted positions with: a file, and a read of
     /// a file's positions, reach only the fetcher of a scan that has some to
     /// read.
-    fn expect_deletes(&self) -> &DeleteReadHandoff {
+    fn expect_deletes(&self) -> &DeleteReads {
         let deletes = self.deletes.as_ref();
         deletes.expect("a file is claimed by a scan with deleted positions to read")
     }
@@ -441,7 +456,7 @@ where
     /// A file arrives in place of a row group when the cache of deleted
     /// rows seemed to keep its rows: they are taken from the cache here,
     /// for the file's every row group (see
-    /// [`DeleteReadHandoff::take_cached_deleted_rows`]). When the cache
+    /// [`FilesAwaitingDeletes::take_cached_deleted_rows`]). When the cache
     /// keeps them no longer the file is left for a fetcher to read its
     /// positions, and nothing is sent on.
     fn consume(
@@ -450,21 +465,19 @@ where
         sender: &mut dyn Sender<RowGroupBuffer>,
         _io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let (misses, _) = self.cache_misses.as_mut().ok_or_else(|| {
-            crate::op_err(std::io::Error::other("direct read received a cache probe"))
-        })?;
         let row_group = match claimed.into() {
             FetcherInput::RowGroup(row_group) => row_group,
             FetcherInput::File(file) => {
-                let deletes = self.deletes.as_ref();
-                let deletes =
-                    deletes.expect("a file is claimed by a scan with deleted positions to read");
-                match deletes.take_cached_deleted_rows(file) {
+                let deletes = self.expect_deletes();
+                match deletes.files.take_cached_deleted_rows(file) {
                     Some(holding_deleted_rows) => holding_deleted_rows,
                     None => return Ok(()),
                 }
             }
         };
+        let (misses, _) = self.cache_misses.as_mut().ok_or_else(|| {
+            crate::op_err(std::io::Error::other("direct read received a cache probe"))
+        })?;
         let request = RowGroupRequest::from(row_group);
         if request.reads_nothing() {
             self.custom_stat_sender.report(ROW_GROUP_FROM_MEMORY, || {
@@ -526,7 +539,8 @@ where
                     bytes: SegmentedBytes::new(response.into_segments()),
                     gathered,
                 };
-                self.expect_deletes().keep_fetched_positions(fetched);
+                let deletes = self.expect_deletes();
+                deletes.files.keep_fetched_positions(fetched);
             }
         }
         Ok(())
@@ -543,13 +557,14 @@ where
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if let Some(deletes) = &mut self.deletes
-            && let WorkStatus::Ran = deletes.hand_on_fetched_positions()?
+            && let Some(fetched) = deletes.files.take_fetched_positions_to_hand_on()
         {
+            deletes.fetched_sender.send(fetched)?;
             return Ok(WorkStatus::Ran);
         }
         let read_status = self.issue_next_read(io)?;
         let deletes = self.deletes.as_ref();
-        if deletes.is_some_and(DeleteReadHandoff::awaits_in_memory_row_groups) {
+        if deletes.is_some_and(|deletes| deletes.files.should_prioritize_in_memory_work()) {
             return Ok(read_status);
         }
         match self.next_ready_read() {
@@ -568,7 +583,7 @@ where
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
         let deletes = self.deletes.as_ref();
         let has_no_waiting_positions =
-            deletes.is_none_or(|deletes| !deletes.has_waiting_positions());
+            deletes.is_none_or(|deletes| !deletes.files.has_fetched_positions_to_hand_on());
         Ok(self.in_flight.is_empty()
             && self.positions_objects_to_read.is_empty()
             && self.fetched_row_groups.is_empty()
