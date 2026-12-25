@@ -2,6 +2,9 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, write_box, write_fields,
+};
 use arrow::compute::kernels::zip::zip;
 use arrow_array::{BooleanArray, RecordBatch};
 use std::fmt::{self, Display};
@@ -34,6 +37,23 @@ impl Display for Case {
 }
 
 impl Case {
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let conditions = self.checks.iter().map(|check| check.when.as_ref().clone());
+        let conditions = define_expressions(&conditions.collect::<Vec<_>>(), parameters)?;
+        let results = self.checks.iter().map(|check| check.then.as_ref().clone());
+        let results = define_expressions(&results.collect::<Vec<_>>(), parameters)?;
+        let otherwise = self.else_expr.define_value(parameters)?;
+        let fields = [
+            ("conditions", conditions),
+            ("results", results),
+            ("otherwise", write_box(&otherwise)),
+        ];
+        Ok(write_fields("Expression::Case", &fields))
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         // Compile the ELSE branch and each (WHEN, THEN) arm once. Per batch we
         // start from the ELSE value and fold the arms back-to-front with arrow's

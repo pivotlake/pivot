@@ -3,14 +3,16 @@
 use crate::facts::aggregated_values::{extreme_is_found, sum_adds_a_row};
 use crate::facts::joined_rows::join_two_rows;
 use crate::sql::expression::{
-    CompareType, Expression, and, are_conditions, compare, evaluate, find_time_bucket, is_infinite,
-    not, or,
+    CompareType, Expression, and, are_conditions, choose_case, compare, evaluate, not, or,
 };
+use crate::sql::number::{ArithmeticOperator, calculate_exactly, wrap_around};
 use crate::sql::operator::{
     AggregateFunction, SortKey, aggregate, comes_before, evaluate_aggregate, evaluate_aggregates,
     evaluate_each, evaluate_group_key, filter, limit, pair_with_each, passes_all, product, project,
     select_group, smaller_of, sort, take_rows,
 };
+use crate::sql::text::matches;
+use crate::sql::time::{find_time_bucket, is_infinite};
 use crate::sql::value::{Row, Rows, Value, find_place_of_float};
 use vstd::float::FloatBitsProperties;
 use vstd::multiset::Multiset;
@@ -259,6 +261,66 @@ proof fn count_of_no_rows(groups: Seq<Expression>)
     if groups.len() > 0 {
         assert(aggregate(Multiset::empty(), groups, functions) =~= Multiset::<Row>::empty());
     }
+}
+
+/// `_` is one character, however many bytes it has, and `%` can be none.
+proof fn a_pattern_matches_whole_characters()
+    ensures
+        ({
+            let a_e_b = seq![0x61u8, 0xc3, 0xa9, 0x62];
+            let (any, one) = ('%' as u8, '_' as u8);
+            &&& matches(a_e_b, seq![0x61, one, 0x62])
+            &&& !matches(a_e_b, seq![0x61, one, one, 0x62])
+            &&& matches(a_e_b, seq![any, 0x61, any, one, any])
+            &&& !matches(a_e_b, seq![any, 0x61])
+        }),
+{
+    assert(matches(seq![0x61u8, 0xc3, 0xa9, 0x62], seq![0x61, '_' as u8, 0x62])) by (compute);
+    assert(!matches(seq![0x61u8, 0xc3, 0xa9, 0x62], seq![0x61, '_' as u8, '_' as u8, 0x62]))
+        by (compute);
+    assert(matches(
+        seq![0x61u8, 0xc3, 0xa9, 0x62],
+        seq!['%' as u8, 0x61, '%' as u8, '_' as u8, '%' as u8],
+    )) by (compute);
+    assert(!matches(seq![0x61u8, 0xc3, 0xa9, 0x62], seq!['%' as u8, 0x61])) by (compute);
+}
+
+/// Every integer has a place in a type that is too small for it, and one that fits stays as it
+/// is.
+proof fn an_integer_that_fits_does_not_wrap_around(value: int)
+    ensures
+        i8::MIN <= wrap_around(value, i8::MIN as int, i8::MAX as int) <= i8::MAX,
+        i8::MIN <= value <= i8::MAX ==> wrap_around(value, i8::MIN as int, i8::MAX as int) == value,
+        wrap_around(128, i8::MIN as int, i8::MAX as int) == -128,
+{
+    if i8::MIN <= value <= i8::MAX {
+        vstd::arithmetic::div_mod::lemma_small_mod((value - i8::MIN) as nat, 256);
+    }
+}
+
+/// What is left after dividing has the sign of the left side, and there is nothing left if
+/// the division comes out even.
+proof fn a_remainder_has_the_sign_of_the_left_side()
+    ensures
+        calculate_exactly(7, ArithmeticOperator::Remainder, 2) == Some(1int),
+        calculate_exactly(-7, ArithmeticOperator::Remainder, 2) == Some(-1int),
+        calculate_exactly(7, ArithmeticOperator::Remainder, -2) == Some(1int),
+        calculate_exactly(-8, ArithmeticOperator::Remainder, 2) == Some(0int),
+        calculate_exactly(7, ArithmeticOperator::Remainder, 0) is None,
+{
+}
+
+/// `CASE` takes the first result whose condition is true. NULL is not true.
+proof fn a_case_takes_the_first_match(first: Value, second: Value, third: Value, otherwise: Value)
+    ensures
+        ({
+            let results = seq![first, second, third];
+            let null_then_true = seq![Value::Null, Value::Boolean(true), Value::Boolean(true)];
+            &&& choose_case(null_then_true, results, otherwise) == second
+            &&& choose_case(seq![Value::Null], results, otherwise) == otherwise
+        }),
+{
+    reveal_with_fuel(choose_case, 4);
 }
 
 /// A bucket starts no later than any time in it, and ends after it. This goes for times

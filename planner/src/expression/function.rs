@@ -9,6 +9,9 @@ use super::{
 };
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
 use crate::expression::Expression;
+use crate::output_definition::{
+    self, DefinitionParameters, define_expressions, write_box, write_fields,
+};
 use crate::types::Type;
 use arrow_array::{Int64Array, RecordBatch};
 use std::fmt::{self, Display};
@@ -315,6 +318,41 @@ impl Function {
                 });
                 any_argument_nullable
             }
+        }
+    }
+
+    /// Writes down what a call to this function returns. `None` if that is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let mut define_search = |text: &Expression, place: &str, searched: &Expression| {
+            let text = text.define_value(parameters)?;
+            let searched = searched.define_value(parameters)?;
+            let fields = [
+                ("text", write_box(&text)),
+                ("place", format!("TextPlace::{place}")),
+                ("searched", write_box(&searched)),
+            ];
+            Ok(Some(write_fields("Expression::HasText", &fields)))
+        };
+        match self {
+            Function::Contains(c) => define_search(&c.haystack, "Anywhere", &c.needle),
+            Function::Prefix(p) => define_search(&p.haystack, "Start", &p.prefix),
+            Function::Suffix(s) => define_search(&s.haystack, "End", &s.suffix),
+            Function::Like(like) => like.define_value(parameters).map(Some),
+            Function::Arithmetic(arithmetic) => arithmetic.define_value(parameters),
+            Function::Divide(divide) => divide.define_value(parameters),
+            Function::DateTrunc(date_trunc) => date_trunc.define_value(parameters),
+            Function::TimeBucket(time_bucket) => time_bucket.define_value(parameters),
+            Function::Coalesce { arguments, .. } => {
+                let arguments = define_expressions(arguments, parameters)?;
+                Ok(Some(format!("Expression::Coalesce({arguments})")))
+            }
+            Function::DropCache => Err(output_definition::Error::UndefinedExpression(
+                Expression::Function(self.clone()),
+            )),
+            _ => Ok(None),
         }
     }
 

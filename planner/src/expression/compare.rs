@@ -3,7 +3,7 @@
 use super::Error;
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
-use crate::output_definition::{self, DefinitionParameters, indent};
+use crate::output_definition::{self, DefinitionParameters, write_box, write_fields};
 use crate::types::Type;
 use arrow_array::{ArrayRef, BooleanArray, Datum, RecordBatch};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
@@ -113,17 +113,19 @@ impl CompareType {
     /// Writes down the comparison of two values, given what was written down for each.
     pub(crate) fn define_comparison(&self, left: &str, right: &str) -> String {
         let compare_type = match self {
-            CompareType::Equal => "Equal",
-            CompareType::NotEqual => "NotEqual",
-            CompareType::Less => "Less",
-            CompareType::Greater => "Greater",
-            CompareType::LessEqual => "LessEqual",
-            CompareType::GreaterEqual => "GreaterEqual",
+            CompareType::Equal => "CompareType::Equal",
+            CompareType::NotEqual => "CompareType::NotEqual",
+            CompareType::Less => "CompareType::Less",
+            CompareType::Greater => "CompareType::Greater",
+            CompareType::LessEqual => "CompareType::LessEqual",
+            CompareType::GreaterEqual => "CompareType::GreaterEqual",
         };
-        let fields = format!(
-            "left: Box::new({left}),\ncompare_type: CompareType::{compare_type},\nright: Box::new({right}),"
-        );
-        format!("Expression::Compare {{\n{}\n}}", indent(&fields))
+        let fields = [
+            ("left", write_box(left)),
+            ("compare_type", compare_type.to_string()),
+            ("right", write_box(right)),
+        ];
+        write_fields("Expression::Compare", &fields)
     }
 }
 

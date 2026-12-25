@@ -13,11 +13,12 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, write_box, write_fields};
 use crate::types::Type;
 use arrow::compute::kernels::boolean::not;
 use arrow_array::builder::BooleanBufferBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, StringViewArray};
 use dispatch::SegmentMatcher;
 use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use std::fmt::{self, Display};
@@ -50,6 +51,27 @@ struct LikeSegments {
 }
 
 impl Like {
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let pattern: ArrayRef = Arc::new(StringViewArray::from(vec![self.pattern.as_str()]));
+        let pattern = parameters.add_constant(&Scalar::new(pattern), &Type::Utf8);
+        let text = self.input.define_value(parameters)?;
+        let fields = [
+            ("text", write_box(&text)),
+            (
+                "pattern",
+                write_box(&format!("Expression::Constant({pattern})")),
+            ),
+        ];
+        let is_like = write_fields("Expression::Like", &fields);
+        Ok(match self.negated {
+            true => format!("Expression::Not({})", write_box(&is_like)),
+            false => is_like,
+        })
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         match self.input.as_ref() {
             Expression::Ref(r) if r.return_type == Type::Utf8 => {}

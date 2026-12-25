@@ -1,0 +1,65 @@
+//! Calculating with floats.
+//!
+//! Verus does not know what the result of such a calculation is, only that it is the same each
+//! time. So these name the result, and to get it, an operator has to do the same calculation.
+//! That is all it takes to do what a plan does. Nothing can be proved about doing it in another
+//! way, like adding three floats in another order.
+
+use vstd::prelude::*;
+
+verus! {
+
+/// `left + right`, rounded to a float.
+pub uninterp spec fn float_sum(left: f64, right: f64) -> f64;
+
+pub uninterp spec fn float_difference(left: f64, right: f64) -> f64;
+
+pub uninterp spec fn float_product(left: f64, right: f64) -> f64;
+
+/// `left / right`, rounded to a float. Dividing by zero gives an infinity or NaN.
+pub uninterp spec fn float_quotient(left: f64, right: f64) -> f64;
+
+/// The float that is closest to `value`.
+pub uninterp spec fn nearest_float(value: int) -> f64;
+
+#[verifier::external_body]
+pub fn add_floats(left: f64, right: f64) -> (sum: f64)
+    ensures
+        sum == float_sum(left, right),
+{
+    trusted_body!(left + right)
+}
+
+#[verifier::external_body]
+pub fn subtract_floats(left: f64, right: f64) -> (difference: f64)
+    ensures
+        difference == float_difference(left, right),
+{
+    trusted_body!(left - right)
+}
+
+#[verifier::external_body]
+pub fn multiply_floats(left: f64, right: f64) -> (product: f64)
+    ensures
+        product == float_product(left, right),
+{
+    trusted_body!(left * right)
+}
+
+#[verifier::external_body]
+pub fn divide_floats(left: f64, right: f64) -> (quotient: f64)
+    ensures
+        quotient == float_quotient(left, right),
+{
+    trusted_body!(left / right)
+}
+
+#[verifier::external_body]
+pub fn round_to_float(value: i128) -> (float: f64)
+    ensures
+        float == nearest_float(value as int),
+{
+    trusted_body!(value as f64)
+}
+
+} // verus!

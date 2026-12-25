@@ -12,6 +12,9 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, define_number_type, write_box, write_fields,
+};
 use crate::types::{Type, UTC_TIMEZONE, physical_arrow_type};
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
@@ -43,6 +46,33 @@ impl Display for Cast {
 }
 
 impl Cast {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let source_type = self.source.result_type()?;
+        if self.is_timestamp_retag() || source_type == self.target {
+            return self.source.define_value(parameters).map(Some);
+        }
+        let is_defined = match (&source_type, &self.target) {
+            (Type::Float32, Type::Float64) => true,
+            // The definition has no cast that rounds.
+            (Type::Decimal { scale, .. }, Type::Decimal { scale: target, .. }) => scale <= target,
+            (Type::Float32 | Type::Float64 | Type::Decimal { .. }, _) => false,
+            // Only integers are left.
+            (source, _) => define_number_type(source).is_some(),
+        };
+        match define_number_type(&self.target) {
+            Some(target) if is_defined => {
+                let input = self.source.define_value(parameters)?;
+                let fields = [("input", write_box(&input)), ("target", target)];
+                Ok(Some(write_fields("Expression::Cast", &fields)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The expression being converted.
     pub fn source(&self) -> &Expression {
         &self.source

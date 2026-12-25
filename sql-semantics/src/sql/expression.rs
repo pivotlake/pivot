@@ -1,6 +1,9 @@
 //! What an expression evaluates to on one row.
 
 use crate::sql::function::PivotFunction;
+use crate::sql::number::{ArithmeticOperator, NumberType, calculate, cast};
+use crate::sql::text::{TextPlace, has_text, like};
+use crate::sql::time::{find_time_bucket, truncate_time};
 use crate::sql::value::{Row, Value, find_place_of_float, is_text_before};
 use vstd::prelude::*;
 
@@ -26,10 +29,28 @@ pub enum Expression {
     Or(Seq<Expression>),
     Not(Box<Expression>),
     IsNull(Box<Expression>),
+    /// The first of `results` whose condition is true, or else `otherwise`.
+    Case { conditions: Seq<Expression>, results: Seq<Expression>, otherwise: Box<Expression> },
+    /// The first of these that is not NULL.
+    Coalesce(Seq<Expression>),
+    /// The query fails if `check` is true, and otherwise this is `value`.
+    FailIf { check: Box<Expression>, value: Box<Expression> },
+    Arithmetic {
+        left: Box<Expression>,
+        operator: ArithmeticOperator,
+        right: Box<Expression>,
+        result: NumberType,
+    },
+    Cast { input: Box<Expression>, target: NumberType },
+    HasText { text: Box<Expression>, place: TextPlace, searched: Box<Expression> },
+    Like { text: Box<Expression>, pattern: Box<Expression> },
     /// The start of the bucket that a point in time is in. A bucket starts at `origin` and
     /// at every multiple of `width` before and after it. Both are in microseconds, and
     /// `origin` counts from the start of 1970.
     TimeBucket { width: Box<Expression>, origin: Box<Expression>, time: Box<Expression> },
+    /// The start of the unit of time that a point in time is in, like of its hour. The unit is
+    /// in microseconds.
+    TruncateTime { unit: Box<Expression>, time: Box<Expression> },
     /// What a function of pivot returns.
     Call { function: PivotFunction, arguments: Seq<Expression> },
 }
@@ -50,9 +71,37 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
         Expression::Or(conditions) => or(evaluate_operands(conditions, row)),
         Expression::Not(condition) => not(evaluate(*condition, row)),
         Expression::IsNull(input) => Value::Boolean(evaluate(*input, row) == Value::Null),
+        Expression::Case { conditions, results, otherwise } => choose_case(
+            evaluate_operands(conditions, row),
+            evaluate_operands(results, row),
+            evaluate(*otherwise, row),
+        ),
+        Expression::Coalesce(values) => find_value(evaluate_operands(values, row)),
+        Expression::FailIf { check, value } => if evaluate(*check, row) == Value::Boolean(true) {
+            arbitrary()
+        } else {
+            evaluate(*value, row)
+        },
+        Expression::Arithmetic { left, operator, right, result } => calculate(
+            evaluate(*left, row),
+            operator,
+            evaluate(*right, row),
+            result,
+        ),
+        Expression::Cast { input, target } => cast(evaluate(*input, row), target),
+        Expression::HasText { text, place, searched } => has_text(
+            evaluate(*text, row),
+            place,
+            evaluate(*searched, row),
+        ),
+        Expression::Like { text, pattern } => like(evaluate(*text, row), evaluate(*pattern, row)),
         Expression::TimeBucket { width, origin, time } => find_time_bucket(
             evaluate(*width, row),
             evaluate(*origin, row),
+            evaluate(*time, row),
+        ),
+        Expression::TruncateTime { unit, time } => truncate_time(
+            evaluate(*unit, row),
             evaluate(*time, row),
         ),
         Expression::Call { function, arguments } => function.call(
@@ -113,27 +162,30 @@ pub open spec fn not(value: Value) -> Value {
     }
 }
 
-/// `%` is never negative here, so this rounds down before 1970 as well.
-pub open spec fn find_time_bucket(width: Value, origin: Value, time: Value) -> Value {
-    match (width, origin, time) {
-        (Value::Integer(width), Value::Integer(origin), Value::Timestamp(time)) => {
-            if width <= 0 {
-                arbitrary()
-            } else if is_infinite(time) {
-                Value::Timestamp(time)
-            } else {
-                Value::Timestamp(time - (time - origin * 1000) % (width * 1000))
-            }
-        },
-        (Value::Integer(_), Value::Integer(_), Value::Null) => Value::Null,
-        _ => arbitrary(),
+/// A condition that is NULL counts as false.
+pub open spec fn choose_case(conditions: Seq<Value>, results: Seq<Value>, otherwise: Value) -> Value
+    decreases conditions.len(),
+{
+    if conditions.len() == 0 {
+        otherwise
+    } else if conditions[0] == Value::Boolean(true) {
+        results[0]
+    } else {
+        choose_case(conditions.drop_first(), results.drop_first(), otherwise)
     }
 }
 
-/// The largest number of microseconds and its negative stand for `infinity` and
-/// `-infinity`, which are in no bucket.
-pub open spec fn is_infinite(time: int) -> bool {
-    time == i64::MAX * 1000 || time == -(i64::MAX * 1000)
+/// The first value that is not NULL, or NULL if there is none.
+pub open spec fn find_value(values: Seq<Value>) -> Value
+    decreases values.len(),
+{
+    if values.len() == 0 {
+        Value::Null
+    } else if values[0] != Value::Null {
+        values[0]
+    } else {
+        find_value(values.drop_first())
+    }
 }
 
 pub open spec fn are_conditions(values: Seq<Value>) -> bool {
@@ -150,6 +202,9 @@ pub open spec fn compare(left: Value, compare_type: CompareType, right: Value) -
         (Value::Null, _) | (_, Value::Null) => Value::Null,
         (Value::Integer(left), Value::Integer(right)) => Value::Boolean(
             is_comparison_true(compare_type, left < right, left == right),
+        ),
+        (Value::Boolean(left), Value::Boolean(right)) => Value::Boolean(
+            is_comparison_true(compare_type, !left && right, left == right),
         ),
         (Value::Text(left), Value::Text(right)) => Value::Boolean(
             is_comparison_true(compare_type, is_text_before(left, right), left == right),

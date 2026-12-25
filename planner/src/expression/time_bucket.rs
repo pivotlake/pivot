@@ -1,9 +1,9 @@
 //! [`TimeBucket`] — SQL `time_bucket(bucket_width, source[, offset | origin])`.
 
+use super::Expression;
 use super::date_part::{civil_from_days, days_from_civil};
-use super::{Expression, Function};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
-use crate::output_definition::{self, DefinitionParameters, indent};
+use crate::output_definition::{self, DefinitionParameters, write_box, write_fields};
 use crate::types::{MICROS_PER_DAY, Type, physical_arrow_type};
 use arrow_array::cast::AsArray;
 use arrow_array::{
@@ -195,15 +195,15 @@ impl Display for TimeBucket {
 impl TimeBucket {
     /// Writes down the value of the call on a row (see [`output_definition`]). The width of
     /// the buckets is a constant, so that one definition is for buckets of any width.
+    /// `None` if the result is not spelled out.
     pub(crate) fn define_value(
         &self,
         parameters: &mut DefinitionParameters,
-    ) -> Result<String, output_definition::Error> {
+    ) -> Result<Option<String>, output_definition::Error> {
         let (BucketGrid::Micros { width, origin }, Type::Timestamp | Type::TimestampTz) =
             (self.grid, &self.result)
         else {
-            let bucket = Expression::Function(Function::TimeBucket(self.clone()));
-            return Err(output_definition::Error::UndefinedExpression(bucket));
+            return Ok(None);
         };
         let mut define_micros = |micros: i64| {
             let micros: ArrayRef = Arc::new(Int64Array::from(vec![micros]));
@@ -212,12 +212,18 @@ impl TimeBucket {
         let (width, origin) = (define_micros(width), define_micros(origin));
         parameters.add_constant_fact(format!("{width}->Integer_0 > 0"));
         let time = self.source.define_value(parameters)?;
-        Ok(format!(
-            "Expression::TimeBucket {{\n{},\n{},\n{},\n}}",
-            indent(&format!("width: Box::new(Expression::Constant({width}))")),
-            indent(&format!("origin: Box::new(Expression::Constant({origin}))")),
-            indent(&format!("time: Box::new({time})")),
-        ))
+        let fields = [
+            (
+                "width",
+                write_box(&format!("Expression::Constant({width})")),
+            ),
+            (
+                "origin",
+                write_box(&format!("Expression::Constant({origin})")),
+            ),
+            ("time", write_box(&time)),
+        ];
+        Ok(Some(write_fields("Expression::TimeBucket", &fields)))
     }
 
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {

@@ -4,7 +4,7 @@
 //! operator (see [`crate::compile`]).
 
 use super::{Expression, Ref};
-use crate::output_definition::{self, DefinitionParameters, indent};
+use crate::output_definition::{self, DefinitionParameters, write_fields};
 use crate::types::Type;
 use std::fmt::{self, Display};
 
@@ -63,10 +63,8 @@ impl NumericAggregate {
             }
             Type::Decimal { scale, .. } => {
                 let argument = self.argument.define_value(parameters)?;
-                Ok(format!(
-                    "AggregateFunction::SumOfDecimals {{\n{},\n    scale: {scale},\n}}",
-                    indent(&format!("argument: {argument}"))
-                ))
+                let fields = [("argument", argument), ("scale", scale.to_string())];
+                Ok(write_fields("AggregateFunction::SumOfDecimals", &fields))
             }
             _ => self.define_value("Sum", parameters),
         }

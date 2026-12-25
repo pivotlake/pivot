@@ -214,7 +214,34 @@ fn defines_an_average_as_a_division(mut testing_planner: TestingPlanner) {
         "seq![AggregateFunction::Sum(Expression::Column(0)),\
          AggregateFunction::Count(Expression::Column(0)),]"
     ));
-    assert!(output.contains("seq![Expression::Call{"));
+    assert!(output.contains("operator:ArithmeticOperator::Divide"));
+    assert!(definition.functions.is_empty());
+}
+
+#[rstest]
+fn spells_out_calculations_and_searches(mut testing_planner: TestingPlanner) {
+    let mut define_output = |expression: &str| {
+        let sql = format!("SELECT {expression} FROM example_table");
+        let definition = testing_planner.plan(&sql).unwrap().define_output().unwrap();
+        assert!(definition.functions.is_empty(), "{expression}");
+        let (_, output) = definition.module.split_once("fn plan_output").unwrap();
+        output.split_whitespace().collect::<String>()
+    };
+
+    let sum = define_output("a + b");
+    let ratio = define_output("a / b");
+    let case = define_output("CASE WHEN a > 1 THEN a ELSE b END");
+    let not_like = define_output("name NOT LIKE '%a_b%'");
+    let contains = define_output("contains(name, 'b')");
+
+    assert!(sum.contains("operator:ArithmeticOperator::Add"));
+    assert!(sum.contains("smallest:i32::MINasint,largest:i32::MAXasint"));
+    assert!(ratio.contains("operator:ArithmeticOperator::Divide"));
+    assert!(ratio.contains("Expression::Cast{input:Box::new(Expression::Column("));
+    assert!(ratio.contains("target:NumberType::Double,}"));
+    assert!(case.contains("Expression::Case{conditions:seq![Expression::Compare{"));
+    assert!(not_like.contains("Expression::Not(Box::new(Expression::Like{text:"));
+    assert!(contains.contains("place:TextPlace::Anywhere,searched:"));
 }
 
 #[rstest]

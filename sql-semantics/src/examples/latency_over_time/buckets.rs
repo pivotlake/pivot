@@ -232,8 +232,13 @@ impl Buckets {
         };
         assert(past_first_start == distance as int % width as int);
         let first_start = start - past_first_start;
-        assert(0 * width == 0);
-        assert(first_start == panel.start_of(0));
+        assert(first_start == panel.start_of(0)) by {
+            let (start, origin) = (panel.range.start.0 as int, panel.origin as int);
+            let past_start = (start - origin) % (panel.width as int);
+            assert(past_start == past_first_start);
+            assert(panel.start_of(0) == start - past_start + 0 * panel.width);
+            assert(0 * panel.width == 0) by (nonlinear_arith);
+        }
         if first_start < i64::MIN as i128 {
             return None;
         }

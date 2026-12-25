@@ -2,10 +2,11 @@
 
 use super::{Expression, Function};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, write_box, write_fields};
 use crate::types::Type;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, RecordBatch, TimestampMicrosecondArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, Scalar, TimestampMicrosecondArray};
 use arrow_schema::DataType;
 use std::fmt::{self, Display};
 use std::sync::Arc;
@@ -32,25 +33,47 @@ impl Display for DateTrunc {
 }
 
 impl DateTrunc {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let (Some(width), Type::Timestamp | Type::TimestampTz) =
+            (self.find_unit_width(), self.source.result_type()?)
+        else {
+            return Ok(None);
+        };
+        let width: ArrayRef = Arc::new(Int64Array::from(vec![width]));
+        let width = parameters.add_constant(&Scalar::new(width), &Type::Int64);
+        parameters.add_constant_fact(format!("{width}->Integer_0 > 0"));
+        let time = self.source.define_value(parameters)?;
+        let fields = [
+            ("unit", write_box(&format!("Expression::Constant({width})"))),
+            ("time", write_box(&time)),
+        ];
+        Ok(Some(write_fields("Expression::TruncateTime", &fields)))
+    }
+
+    /// The microseconds in the unit. `None` if pivot does not support it.
+    fn find_unit_width(&self) -> Option<i64> {
+        let seconds = match self.unit.as_str() {
+            "second" => 1,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            _ => return None,
+        };
+        Some(seconds * MICROS_PER_SEC)
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         // A timestamp is stored as Int64 epoch *microseconds*, so truncating to
         // a unit is flooring to that many microseconds. `M = (t / step) * step`.
-        let step: i64 = MICROS_PER_SEC
-            * match self.unit.as_str() {
-                "second" => 1,
-                "minute" => 60,
-                "hour" => 3600,
-                "day" => 86400,
-                other => {
-                    return Err(compile::Error::UnsupportedExpression(Expression::Function(
-                        Function::DateTrunc(DateTrunc {
-                            unit: other.to_string(),
-                            source: self.source.clone(),
-                            result: self.result.clone(),
-                        }),
-                    )));
-                }
-            };
+        let step = self.find_unit_width().ok_or_else(|| {
+            compile::Error::UnsupportedExpression(Expression::Function(Function::DateTrunc(
+                self.clone(),
+            )))
+        })?;
         // The output timestamp keeps the source's zone-ness; flooring epoch
         // microseconds is zone-independent under the UTC session.
         let zone = match crate::types::physical_arrow_type(&self.result) {

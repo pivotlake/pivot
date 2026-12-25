@@ -220,14 +220,19 @@ impl Expression {
             Expression::Conjunction(conjunction) => conjunction.define_value(parameters),
             Expression::Not(not) => not.define_value(parameters),
             Expression::IsNull(is_null) => is_null.define_value(parameters),
-            Expression::Function(Function::TimeBucket(bucket)) => bucket.define_value(parameters),
-            Expression::Function(Function::DropCache)
-            | Expression::AggregateFunc(_)
-            | Expression::Case(_)
-            | Expression::MaybeError(_) => {
+            Expression::Case(case) => case.define_value(parameters),
+            Expression::MaybeError(maybe_error) => maybe_error.define_value(parameters),
+            Expression::Cast(cast) => match cast.define_value(parameters)? {
+                Some(definition) => Ok(definition),
+                None => self.define_call(parameters),
+            },
+            Expression::Function(function) => match function.define_value(parameters)? {
+                Some(definition) => Ok(definition),
+                None => self.define_call(parameters),
+            },
+            Expression::AggregateFunc(_) => {
                 Err(output_definition::Error::UndefinedExpression(self.clone()))
             }
-            Expression::Function(_) | Expression::Cast(_) => self.define_call(parameters),
         }
     }
 

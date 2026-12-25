@@ -178,7 +178,9 @@ pub open spec fn plan_output(
 use sql_semantics::pipeline::batch::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
+use sql_semantics::sql::number::*;
 use sql_semantics::sql::operator::*;
+use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
 
@@ -306,11 +308,12 @@ fn define_sort(
         .map(|order_by| {
             let expression = order_by.expression.define_value(parameters)?;
             let is_descending = matches!(order_by.direction, OrderByDirection::Desc);
-            Ok(format!(
-                "SortKey {{\n{},\n    is_descending: {is_descending},\n    has_nulls_first: {},\n}}",
-                indent(&format!("expression: {expression}")),
-                order_by.nulls_first,
-            ))
+            let fields = [
+                ("expression", expression),
+                ("is_descending", is_descending.to_string()),
+                ("has_nulls_first", order_by.nulls_first.to_string()),
+            ];
+            Ok(write_fields("SortKey", &fields))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let keys = indent(&write_sequence(&keys));
@@ -385,6 +388,48 @@ pub(crate) fn define_expressions(
         .map(|expression| expression.define_value(parameters))
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(write_sequence(&expressions))
+}
+
+/// The type of a calculated number. `None` if the definition of calculating does not cover
+/// numbers of `value_type`, or if they are no numbers.
+pub(crate) fn define_number_type(value_type: &Type) -> Option<String> {
+    let integer = match value_type {
+        Type::Int8 => "i8",
+        Type::Int16 => "i16",
+        Type::Int32 => "i32",
+        Type::Int64 => "i64",
+        Type::UInt8 => "u8",
+        Type::UInt16 => "u16",
+        Type::UInt32 => "u32",
+        Type::UInt64 => "u64",
+        Type::Int128 => return Some("NumberType::HugeInteger".to_string()),
+        Type::Float64 => return Some("NumberType::Double".to_string()),
+        Type::Decimal { precision, scale } => {
+            return Some(format!(
+                "NumberType::Decimal {{ precision: {precision}, scale: {scale} }}"
+            ));
+        }
+        _ => return None,
+    };
+    let fields = [
+        ("smallest", format!("{integer}::MIN as int")),
+        ("largest", format!("{integer}::MAX as int")),
+    ];
+    Some(write_fields("NumberType::Integer", &fields))
+}
+
+/// Writes down a value with `fields`, each with its name.
+pub(crate) fn write_fields(name: &str, fields: &[(&str, String)]) -> String {
+    let fields = fields
+        .iter()
+        .map(|(field, value)| indent(&format!("{field}: {value},")));
+    let fields: Vec<String> = fields.collect();
+    format!("{name} {{\n{}\n}}", fields.join("\n"))
+}
+
+/// Writes down an expression that is part of another one.
+pub(crate) fn write_box(expression: &str) -> String {
+    format!("Box::new({expression})")
 }
 
 pub(crate) fn write_sequence(items: &[String]) -> String {

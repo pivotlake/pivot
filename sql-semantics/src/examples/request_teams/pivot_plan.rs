@@ -3,7 +3,9 @@
 use sql_semantics::pipeline::batch::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
+use sql_semantics::sql::number::*;
 use sql_semantics::sql::operator::*;
+use sql_semantics::sql::text::*;
 use sql_semantics::sql::value::*;
 use vstd::prelude::*;
 

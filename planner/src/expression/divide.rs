@@ -1,7 +1,9 @@
 //! [`Divide`] — SQL `lhs / rhs` (float division).
 
 use super::Expression;
+use super::arithmetic::define_calculation;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters, define_number_type};
 use crate::types::Type;
 use arrow_array::RecordBatch;
 use std::fmt::{self, Display};
@@ -27,6 +29,24 @@ impl Display for Divide {
 }
 
 impl Divide {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let types = (self.left.result_type()?, self.right.result_type()?);
+        let is_double = types == (Type::Float64, Type::Float64);
+        match define_number_type(&self.return_type) {
+            Some(result) if is_double => {
+                let left = self.left.define_value(parameters)?;
+                let right = self.right.define_value(parameters)?;
+                let operator = "ArithmeticOperator::Divide";
+                Ok(Some(define_calculation(&left, operator, &right, result)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         let left_builder = self.left.compile()?;
         let right_builder = self.right.compile()?;
