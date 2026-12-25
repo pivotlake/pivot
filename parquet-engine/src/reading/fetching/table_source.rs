@@ -9,11 +9,11 @@
 //!    read is here when one of its row groups is and the cache of deleted
 //!    rows seems to keep its deleted rows whole (see [`DeletedRowsKey`]).
 //! 2. **Cache misses**: what was taken from 1 and needs a read after all. A
-//!    data file whose deleted rows the cache of deleted rows does not keep
-//!    whole waits in a queue here. A row group with a projected page the
-//!    decompressed cache does not hold waits in a queue the fetchers hold.
-//!    Every worker's fetcher takes from both when it asks for a read, data
-//!    files first, before 3.
+//!    row group with a projected page the decompressed cache does not hold
+//!    waits in a queue the fetchers hold. A data file whose deleted rows the
+//!    cache of deleted rows does not keep whole waits in a queue here. Every
+//!    worker's fetcher takes from both when it asks for a read, row groups
+//!    first, before 3.
 //! 3. **Expected reads**, claimed through a [`ReadInjector`] the fetcher
 //!    holds: taken when the fetcher asks for a read. Every other row group
 //!    is here, and every other data file whose deleted positions are still
@@ -770,8 +770,9 @@ struct ScanQueues {
     /// The data files claimed from `expected_in_memory` whose deleted rows
     /// the cache of deleted rows did not keep whole when a fetcher came to
     /// take them, each with the row groups the filter left it. A fetcher
-    /// reads the positions of these before anything in `expected_reads`:
-    /// their row groups wait for nothing else.
+    /// takes these after the row-group cache misses and before anything in
+    /// `expected_reads`: at least one row group of each had cached pages
+    /// when the scan was queued.
     deleted_rows_cache_misses: Injector<DataFileAwaitingDeletes>,
     /// The reads of deleted positions that have come back and wait to be
     /// handed on to the stages that gather the positions, oldest first, by

@@ -17,11 +17,11 @@
 //!   ┌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┐
 //!   ╎ a table scan's queues: state its workers share, not an operator ╎◀┄┄┄┄┄┄┄┐
 //!   └╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┘        ┆
-//!        │ 1            │ 2a*          │ 3                ▲                    ┆
+//!        │ 1            │ 2b*          │ 3                ▲                    ┆
 //!        │              │              │                  ┆ 4*                 ┆ 5*
 //!        ▼              ▼              ▼                  ▼                    ┆
 //!   ┌─────────────────────────────────────────────────────────────────┐        ┆
-//!   │                         RowGroupFetcher                         │◀──▶ 2b ┆
+//!   │                         RowGroupFetcher                         │◀──▶ 2a ┆
 //!   └─────────────────────────────────────────────────────────────────┘        ┆
 //!        │ RowGroupBuffer                 │ FetchedPositions*                  ┆
 //!        ▼                                ▼                                    ┆
@@ -32,12 +32,12 @@
 //!   1   Expected in memory: the in-memory injector, the operator's input,
 //!       taken in `consume`. A row group expected to be in memory, or a
 //!       data file whose deleted rows seemed cached.
-//!   2a* Deleted-rows cache misses: a data file of 1 whose deleted rows
-//!       were expected in the cache of deleted rows and were not all there,
-//!       taken when the fetcher asks for a read.
-//!   2b  Row-group cache misses: a row group of 1 that needs a read after
+//!   2a  Row-group cache misses: a row group of 1 that needs a read after
 //!       all. A queue every worker's fetcher shares: pushed to in `consume`,
 //!       taken from when the fetcher asks for a read.
+//!   2b* Deleted-rows cache misses: a data file of 1 whose deleted rows
+//!       were expected in the cache of deleted rows and were not all there,
+//!       taken when the fetcher asks for a read.
 //!   3   Expected reads: the read injector, which the fetcher holds, taken
 //!       when it asks for a read. A row group, or a data file whose deleted
 //!       positions are to be read.
@@ -53,7 +53,7 @@
 //! positions are still to be read; the stages that gather them are those of
 //! [`crate::reading::deleted_positions`]. A late materialization's fetcher
 //! takes 1 and 3 from queues its materializer sends row groups to and has a
-//! 2b of its own, and a compaction's takes 3 alone, from the queue its row
+//! 2a of its own, and a compaction's takes 3 alone, from the queue its row
 //! groups are sent to: neither has a scan's queues.
 //!
 //! What the fetcher does with each source:
@@ -62,25 +62,32 @@
 //!   taken on the worker's CPU turn, which reaches the fetcher only when
 //!   nothing further down the pipeline has work. A row group that is in
 //!   memory is sent on straight away. One that needs a read after all is
-//!   not read there: it is pushed to the row-group cache misses (2b). A
+//!   not read there: it is pushed to the row-group cache misses (2a). A
 //!   data file that arrives there has its deleted rows taken from the cache
-//!   of deleted rows, and goes to the deleted-rows cache misses (2a) when
+//!   of deleted rows, and goes to the deleted-rows cache misses (2b) when
 //!   the cache does not keep them whole (see
 //!   [Deleted positions](#deleted-positions)).
 //! - The cache misses (2a, 2b) are shared by every worker's fetcher and
 //!   kept in the order they were found.
 //! - The expected reads (3) wait in a receiver the fetcher holds itself.
 //!
-//! The next read asked for is a row-group cache miss when there is one, and
-//! only then an expected read: the decompressed cache holds part of such a
-//! row group, so its read is the smaller one and those pages are there to be
-//! used before they are evicted. A deleted-rows cache miss goes before both
-//! (see [Deleted positions](#deleted-positions)). A plain scan asks for the
-//! next read whenever the worker saturates the available IO, ahead of its CPU
-//! work, so the read is on its way before the worker needs it. A Top-N scan
-//! asks only on the CPU turn, once no in-memory row group is left: a row
-//! group it asks for early is judged against a boundary that has not
-//! tightened yet, and is read for nothing.
+//! The next read asked for is a row-group cache miss (2a) when there is one,
+//! then a deleted-rows cache miss (2b), and only then an expected read (3).
+//!
+//! - The decompressed cache holds part of a row group of 2a, so its read is
+//!   the smaller one and those pages are there to be used before they are
+//!   evicted. It is one read from being worked on, and counts only its own
+//!   bytes against the budget.
+//! - A data file of 2b needs its deletes read and decoded before any of its
+//!   row groups can be worked on, and its charge also counts its row groups
+//!   that have no cached pages. It goes before the expected reads because at
+//!   least one of its row groups had cached pages when the scan was queued.
+//!
+//! A plain scan asks for the next read whenever the worker saturates the
+//! available IO, ahead of its CPU work, so the read is on its way before the
+//! worker needs it. A Top-N scan asks only on the CPU turn, once no in-memory
+//! row group is left: a row group it asks for early is judged against a
+//! boundary that has not tightened yet, and is read for nothing.
 //!
 //! Every read of a row group counts the row group's projected bytes against
 //! the worker's read-ahead budget for the medium the table is read from (see
@@ -112,8 +119,8 @@
 //!    takes the deleted rows from the cache: the first row group with cached
 //!    pages is handed back at once and the others are queued. Where the
 //!    cache does not keep the rows whole, the data file goes to the
-//!    deleted-rows cache misses (2a). When the fetcher asks for a read
-//!    (`issue_next_read`), it takes the data file from 2a or 3.
+//!    deleted-rows cache misses (2b). When the fetcher asks for a read
+//!    (`issue_next_read`), it takes the data file from 2b or 3.
 //! 3. [`DeleteReadState::read_deletes_of_data_file`] asks the cache once more,
 //!    and releases the data file with no read and no charge if its rows are
 //!    whole there. Otherwise it counts the data file against the read-ahead
@@ -144,9 +151,9 @@
 //!
 //! 1. A delete file, of a data file it claimed, that waits for a turn with a
 //!    read left.
-//! 2. A deleted-rows cache miss (2a): the delete files or blob of that data
+//! 2. A row-group cache miss (2a).
+//! 3. A deleted-rows cache miss (2b): the delete files or blob of that data
 //!    file.
-//! 3. A row-group cache miss (2b).
 //! 4. The next of the expected reads (3): a row group, or the delete files
 //!    or blob of a data file awaiting its deletes.
 //!
@@ -302,10 +309,10 @@ impl<R> RowGroupFetcher<R> {
     /// Take what the next read is asked for, from the first of these that
     /// has something:
     ///
-    /// - 2a, the deleted-rows cache misses: a data file whose deleted rows
-    ///   were expected in the cache of deleted rows and were not all there;
-    /// - 2b, the row-group cache misses: a row group expected to be in
+    /// - 2a, the row-group cache misses: a row group expected to be in
     ///   memory that needs a read after all;
+    /// - 2b, the deleted-rows cache misses: a data file whose deleted rows
+    ///   were expected in the cache of deleted rows and were not all there;
     /// - 3, the expected reads: what the receiver's `try_recv` hands out,
     ///   then what its `steal` does. For a table scan that is this worker's
     ///   node's queues, then every node's. What the receiver hands out has
@@ -315,6 +322,11 @@ impl<R> RowGroupFetcher<R> {
         I: Into<FetcherInput>,
         R: Receiver<I>,
     {
+        if let Some((_, receiver)) = &self.row_group_cache_misses
+            && let Some(row_group) = receiver.try_recv()
+        {
+            return Some(FetcherInput::RowGroup(row_group));
+        }
         if let Some(delete_reads) = &self.delete_reads
             && let Some(data_file_awaiting_deletes) =
                 delete_reads.delete_queues.take_deleted_rows_cache_miss()
@@ -322,11 +334,6 @@ impl<R> RowGroupFetcher<R> {
             return Some(FetcherInput::DataFileAwaitingDeletes(
                 data_file_awaiting_deletes,
             ));
-        }
-        if let Some((_, receiver)) = &self.row_group_cache_misses
-            && let Some(row_group) = receiver.try_recv()
-        {
-            return Some(FetcherInput::RowGroup(row_group));
         }
         let reads_receiver = &self.reads_receiver;
         let claimed = reads_receiver
