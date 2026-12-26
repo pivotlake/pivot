@@ -44,9 +44,9 @@
 //!
 //! A blob holds every deleted position of its data file, so its read
 //! gathers nothing: it carries the data file whose deletes it reads (a
-//! [`DataFileWithDeletesBeingRead`]), and the opener checks the blob's
-//! bitmap where the read left its bytes, copies it into the cache of deleted
-//! rows and queues the data file's row groups. The positions delete files
+//! [`DataFileAwaitingDeletes`]), and the opener checks the blob's bitmap
+//! where the read left its bytes, copies it into the cache of deleted rows
+//! and queues the data file's row groups. The positions delete files
 //! delete from one data file are added to one [`DataFileDeletesInProgress`]
 //! by whichever workers decode them. The worker that adds the last writes
 //! them as a roaring bitmap into the cache of deleted rows and queues the
@@ -84,7 +84,7 @@ use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use bytes::Bytes;
-use dispatch::io::{OpenFile, OperatorIO, ReadAheadCharge};
+use dispatch::io::{OpenFile, OperatorIO};
 use dispatch::memory::{SlabAllocator, memory_ctx};
 use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use object_storage::DataFile;
@@ -108,7 +108,7 @@ pub(crate) enum FetchedPositions {
     Blob {
         blob: DeletedPositionsBlob,
         bytes: Vec<Bytes>,
-        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
     },
     /// The whole of `delete_file`, one of a data file's delete files, read
     /// from `open_delete_file`.
@@ -120,45 +120,6 @@ pub(crate) enum FetchedPositions {
         /// shares.
         shared_deleted_positions: Arc<DataFileDeletesInProgress>,
     },
-}
-
-/// A data file whose row groups wait for its deleted positions to be read,
-/// with what queuing them once the positions are read takes.
-pub(crate) struct DataFileWithDeletesBeingRead {
-    data_file_awaiting_deletes: DataFileAwaitingDeletes,
-    /// What the data file counts against the read-ahead budget of the worker
-    /// that claimed it, until its row groups are queued.
-    read_ahead_charge: ReadAheadCharge,
-    /// What the data file's deleted rows are kept by in the cache of deleted
-    /// rows.
-    key: DeletedRowsKey,
-}
-
-impl DataFileWithDeletesBeingRead {
-    pub(crate) fn new(
-        data_file_awaiting_deletes: DataFileAwaitingDeletes,
-        read_ahead_charge: ReadAheadCharge,
-        key: DeletedRowsKey,
-    ) -> Self {
-        Self {
-            data_file_awaiting_deletes,
-            read_ahead_charge,
-            key,
-        }
-    }
-
-    /// Queue the data file's row groups, each holding `deleted_rows`, the
-    /// data file's deleted rows as the cache of deleted rows keeps them,
-    /// when one falls in it.
-    fn queue_row_groups(self, delete_queues: &ScanDeleteQueues, deleted_rows: DeletionBitmap) {
-        delete_queues.queue_row_groups_with_pinned_deletes(
-            self.data_file_awaiting_deletes,
-            &Arc::new(deleted_rows),
-        );
-        // The data file counts against the budget until its row groups are
-        // queued.
-        drop(self.read_ahead_charge);
-    }
 }
 
 /// The positions delete files delete from one data file as a scan gathers
@@ -182,15 +143,15 @@ pub(crate) struct DataFileDeletesInProgress {
     /// How many rows the data file stores, deleted ones included.
     file_row_count: u64,
     /// `None` once the data file's row groups are queued.
-    data_file_with_deletes_being_read: Mutex<Option<DataFileWithDeletesBeingRead>>,
+    data_file_awaiting_deletes: Mutex<Option<DataFileAwaitingDeletes>>,
 }
 
 impl DataFileDeletesInProgress {
-    /// The deletes of the data file of `data_file_with_deletes_being_read`,
-    /// to be gathered from `delete_file_count` delete files on top of
-    /// `cached_rows`, the rows of its other delete files.
+    /// The deletes of `data_file_awaiting_deletes`, to be gathered from
+    /// `delete_file_count` delete files on top of `cached_rows`, the rows of
+    /// its other delete files.
     pub(crate) fn new(
-        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
         delete_file_count: usize,
         cached_rows: Option<DeletionBitmap>,
     ) -> Self {
@@ -198,10 +159,8 @@ impl DataFileDeletesInProgress {
             bitmap_builder: OnceLock::new(),
             parts_left: AtomicUsize::new(delete_file_count),
             cached_rows,
-            file_row_count: data_file_with_deletes_being_read
-                .data_file_awaiting_deletes
-                .get_file_row_count(),
-            data_file_with_deletes_being_read: Mutex::new(Some(data_file_with_deletes_being_read)),
+            file_row_count: data_file_awaiting_deletes.get_file_row_count(),
+            data_file_awaiting_deletes: Mutex::new(Some(data_file_awaiting_deletes)),
         }
     }
 
@@ -249,20 +208,21 @@ impl DataFileDeletesInProgress {
         // A data file whose every delete file held no position has none
         // started yet.
         let encoding = self.get_or_create_bitmap_builder(allocator)?.encode();
-        let data_file_with_deletes_being_read = self
-            .data_file_with_deletes_being_read
-            .lock()
-            .unwrap()
-            .take();
-        let data_file_with_deletes_being_read =
-            data_file_with_deletes_being_read.expect("a data file's row groups are queued once");
+        let data_file_awaiting_deletes = self.data_file_awaiting_deletes.lock().unwrap().take();
+        let data_file_awaiting_deletes =
+            data_file_awaiting_deletes.expect("a data file's row groups are queued once");
         // The positions gathered are written into the cache of deleted rows
         // in place of what it kept of the data file, where the data file's
         // row groups read them.
-        let deleted_rows = data_file_with_deletes_being_read
-            .key
-            .cache_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
-        data_file_with_deletes_being_read.queue_row_groups(delete_queues, deleted_rows);
+        let key = DeletedRowsKey::new(
+            data_file_awaiting_deletes.open_file(),
+            data_file_awaiting_deletes.deletes(),
+        );
+        let deleted_rows = key.cache_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            data_file_awaiting_deletes,
+            &Arc::new(deleted_rows),
+        );
         Ok(())
     }
 }
@@ -327,24 +287,27 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
             FetchedPositions::Blob {
                 blob,
                 bytes,
-                data_file_with_deletes_being_read,
+                data_file_awaiting_deletes,
             } => {
                 // The blob's bitmap is checked where the read left its
                 // bytes: when the check refuses, nothing is copied.
-                let file_row_count = data_file_with_deletes_being_read
-                    .data_file_awaiting_deletes
-                    .get_file_row_count();
+                let file_row_count = data_file_awaiting_deletes.get_file_row_count();
                 let checked = blob
                     .check_positions(&bytes, file_row_count)
                     .map_err(dispatch::UnaryError::Operator)?;
                 // It is copied into the cache of deleted rows in place of
                 // what it kept of the data file, where the data file's row
                 // groups read it.
-                let deleted_rows = data_file_with_deletes_being_read
-                    .key
-                    .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
-                data_file_with_deletes_being_read
-                    .queue_row_groups(&self.delete_queues, deleted_rows);
+                let key = DeletedRowsKey::new(
+                    data_file_awaiting_deletes.open_file(),
+                    data_file_awaiting_deletes.deletes(),
+                );
+                let deleted_rows =
+                    key.cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
+                self.delete_queues.queue_row_groups_with_pinned_deletes(
+                    data_file_awaiting_deletes,
+                    &Arc::new(deleted_rows),
+                );
                 Ok(())
             }
             FetchedPositions::ParquetFile {

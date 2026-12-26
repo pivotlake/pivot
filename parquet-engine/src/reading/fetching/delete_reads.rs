@@ -5,8 +5,8 @@
 //! and handed on (see [Deleted positions](super::fetcher#deleted-positions)).
 
 use crate::reading::deleted_positions::{
-    CachedDeletedRows, DataFileDeletesInProgress, DataFileWithDeletesBeingRead, DeletedRowsKey,
-    FetchedPositions, open_positions_object,
+    CachedDeletedRows, DataFileDeletesInProgress, DeletedRowsKey, FetchedPositions,
+    open_positions_object,
 };
 use crate::reading::fetching::table_source::{
     DataFileAwaitingDeletes, ScanDeleteQueues, ScanDeleteQueuesFactory,
@@ -28,7 +28,7 @@ enum InFlightPositionsRead {
     /// data file whose deletes it reads.
     Blob {
         blob: DeletedPositionsBlob,
-        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
     },
     /// One of a data file's delete files, read whole from
     /// `open_delete_file`.
@@ -106,7 +106,7 @@ impl DeleteReadState {
     /// order, those the turn has no read left for on the turns after.
     pub(super) fn read_deletes_of_data_file(
         &mut self,
-        data_file_awaiting_deletes: DataFileAwaitingDeletes,
+        mut data_file_awaiting_deletes: DataFileAwaitingDeletes,
         read_medium: ReadMedium,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
@@ -146,13 +146,9 @@ impl DeleteReadState {
             DataFileDeletes::Blob(blob) => {
                 let read_ahead_charge =
                     io.charge_read_ahead(read_medium, blob.slice.range.len + row_group_bytes);
-                let data_file_with_deletes_being_read = DataFileWithDeletesBeingRead::new(
-                    data_file_awaiting_deletes,
-                    read_ahead_charge,
-                    key,
-                );
+                data_file_awaiting_deletes.hold_read_ahead_charge(read_ahead_charge);
                 // The data file's charge counted this read against the turn.
-                self.read_positions_blob(blob.clone(), data_file_with_deletes_being_read, io)
+                self.read_positions_blob(blob.clone(), data_file_awaiting_deletes, io)
             }
             DataFileDeletes::DeleteFiles(delete_files) => {
                 let uncovered_delete_files = delete_files.iter().filter(|delete_file| {
@@ -173,13 +169,9 @@ impl DeleteReadState {
                 // Each read is counted against the turn as it is asked for.
                 let read_ahead_charge =
                     io.charge_read_ahead_bytes(read_medium, delete_file_bytes + row_group_bytes);
-                let data_file_with_deletes_being_read = DataFileWithDeletesBeingRead::new(
-                    data_file_awaiting_deletes,
-                    read_ahead_charge,
-                    key,
-                );
+                data_file_awaiting_deletes.hold_read_ahead_charge(read_ahead_charge);
                 let shared_deleted_positions = Arc::new(DataFileDeletesInProgress::new(
-                    data_file_with_deletes_being_read,
+                    data_file_awaiting_deletes,
                     delete_files_to_read.len(),
                     partial.map(|partial| partial.deleted),
                 ));
@@ -220,12 +212,12 @@ impl DeleteReadState {
     }
 
     /// Open the file `blob` is a slice of and ask for the blob's bytes, the
-    /// read carrying `data_file_with_deletes_being_read`, the blob's data
-    /// file. A blob with no bytes is queued as read at once.
+    /// read carrying `data_file_awaiting_deletes`, the blob's data file. A
+    /// blob with no bytes is queued as read at once.
     fn read_positions_blob(
         &mut self,
         blob: DeletedPositionsBlob,
-        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
+        data_file_awaiting_deletes: DataFileAwaitingDeletes,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         let open_blob_file =
@@ -235,7 +227,7 @@ impl DeleteReadState {
             let fetched = FetchedPositions::Blob {
                 blob,
                 bytes: Vec::new(),
-                data_file_with_deletes_being_read,
+                data_file_awaiting_deletes,
             };
             self.delete_queues.queue_fetched_positions(fetched);
             return Ok(());
@@ -244,7 +236,7 @@ impl DeleteReadState {
         let id = io.read(compressed_cache, open_blob_file, [blob.slice.range])?;
         let read = InFlightPositionsRead::Blob {
             blob,
-            data_file_with_deletes_being_read,
+            data_file_awaiting_deletes,
         };
         self.delete_reads_in_flight.insert(id, read);
         Ok(())
@@ -291,11 +283,11 @@ impl DeleteReadState {
         let fetched = match read.expect("response for an unknown read") {
             InFlightPositionsRead::Blob {
                 blob,
-                data_file_with_deletes_being_read,
+                data_file_awaiting_deletes,
             } => FetchedPositions::Blob {
                 blob,
                 bytes: response.into_segments(),
-                data_file_with_deletes_being_read,
+                data_file_awaiting_deletes,
             },
             InFlightPositionsRead::ParquetFile {
                 delete_file,

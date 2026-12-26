@@ -94,7 +94,7 @@ use arrow_ord::sort::sort_to_indices;
 use arrow_schema::SortOptions;
 use arrow_select::interleave::interleave;
 use crossbeam_deque::{Injector, Steal};
-use dispatch::io::OpenFile;
+use dispatch::io::{OpenFile, ReadAheadCharge};
 use dispatch::memory::memory_ctx;
 use dispatch::{Receiver, RootChannelFactory};
 use std::collections::HashMap;
@@ -315,6 +315,10 @@ pub struct DataFileAwaitingDeletes {
     /// The data file's place in a Top-N scan's allowance of outstanding
     /// claims, held until its row groups are queued with its deleted rows.
     reservation: Option<SpeculationReservation>,
+    /// What the data file counts against the read-ahead budget of the worker
+    /// that reads its deletes, held until its row groups are queued. `None`
+    /// until a fetcher asks for its deletes.
+    read_ahead_charge: Option<ReadAheadCharge>,
     /// The data file's index among the scan's
     /// [planned data files](ScanQueues::planned_data_files).
     file_index: usize,
@@ -347,6 +351,17 @@ impl DataFileAwaitingDeletes {
         let row_group = self.row_groups.first();
         let row_group = row_group.expect("a file is claimed with a row group left to read");
         row_group.get_metadata().file_row_count
+    }
+
+    /// Hold `read_ahead_charge`, what the data file counts against the
+    /// read-ahead budget of the worker that reads its deletes, until its row
+    /// groups are queued.
+    pub(crate) fn hold_read_ahead_charge(&mut self, read_ahead_charge: ReadAheadCharge) {
+        assert!(
+            self.read_ahead_charge.is_none(),
+            "a data file's deletes are charged once"
+        );
+        self.read_ahead_charge = Some(read_ahead_charge);
     }
 }
 
@@ -386,6 +401,7 @@ impl ClaimedDataFile {
                 .map(|row_group_index| queues.build_claimed_row_group(row_group_index))
                 .collect(),
             reservation: self.reservation.take(),
+            read_ahead_charge: None,
             file_index: self.file_index,
         }
     }
@@ -1006,7 +1022,9 @@ impl ScanQueues {
     /// expected reads otherwise. One worker is woken near each node that is
     /// handed a row group, and a worker that claims one wakes the next while
     /// more wait (see
-    /// [`Self::admit_row_group_with_pinned_deletes_unless_pruned`]).
+    /// [`Self::admit_row_group_with_pinned_deletes_unless_pruned`]). The
+    /// data file's slot of a Top-N scan's allowance, and what it counts
+    /// against a worker's read-ahead budget, go back once they are queued.
     fn queue_row_groups_with_pinned_deletes(
         &self,
         data_file_awaiting_deletes: DataFileAwaitingDeletes,
@@ -1015,6 +1033,7 @@ impl ScanQueues {
         let DataFileAwaitingDeletes {
             row_groups,
             reservation,
+            read_ahead_charge,
             ..
         } = data_file_awaiting_deletes;
         let row_group_count = row_groups.len();
@@ -1035,6 +1054,9 @@ impl ScanQueues {
         // so the scan never looks drained in between.
         self.note_deletes_settled(row_group_count);
         drop(reservation);
+        // The data file counts against the budget until its row groups are
+        // queued.
+        drop(read_ahead_charge);
         // A push into a queue, unlike a channel send, wakes nobody.
         for (node, should_notify) in nodes_to_notify.into_iter().enumerate() {
             if should_notify {
@@ -1939,7 +1961,7 @@ impl Receiver<ScanClaim> for ReadInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reading::deleted_positions::{DataFileWithDeletesBeingRead, DeletedRowsKey};
+    use crate::reading::deleted_positions::DeletedRowsKey;
     use crate::test_utils::{build_unread_deletes, dummy_row_group, read_bitmap_of};
     use crate::types::columns::TableColumns;
     use crate::types::deletes::DeleteFile;
@@ -1951,7 +1973,7 @@ mod tests {
         Int64Array, StringViewArray, TimestampMicrosecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
-    use dispatch::io::{LocalFile, ReadAheadBudget, RemoteFile};
+    use dispatch::io::{LocalFile, RemoteFile};
     use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
     use std::cmp::Ordering as CmpOrdering;
 
@@ -3428,16 +3450,10 @@ mod tests {
         let DataFileDeletes::Blob(blob) = deletes.as_ref() else {
             panic!("the file's deleted positions are in a blob");
         };
-        let key = DeletedRowsKey::new(data_file_awaiting_deletes.open_file(), &deletes);
-        let read_ahead_charge = ReadAheadBudget::of_bytes(1).charge(0);
         let fetched = FetchedPositions::Blob {
             blob: blob.clone(),
             bytes: Vec::new(),
-            data_file_with_deletes_being_read: DataFileWithDeletesBeingRead::new(
-                data_file_awaiting_deletes,
-                read_ahead_charge,
-                key,
-            ),
+            data_file_awaiting_deletes,
         };
         (in_memory, delete_queues, fetched)
     }
