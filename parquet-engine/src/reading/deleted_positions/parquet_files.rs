@@ -3,9 +3,10 @@
 //! positions out of each batch decoded of them.
 //!
 //! A data file may have several delete files, each of several row groups,
-//! decoded on different workers. Every row group counts as one part of the
-//! data file's [`DataFileDeletesInProgress`], gathered once its last row is
-//! collected.
+//! decoded on different workers. A delete file counts its rows whose
+//! positions are not collected yet, over all its row groups, and the data
+//! file's [`DataFileDeletesInProgress`] counts the delete files with any
+//! such row left.
 
 use super::{DataFileDeletesInProgress, DeleteFileDecoding, wrap_read_error};
 use crate::metadata::footer_len_from_tail;
@@ -26,15 +27,19 @@ use dispatch::io::{OpenFile, OperatorIO, ReadData};
 use dispatch::memory::SlabAllocator;
 use dispatch::{Built, BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A row group of a delete file that is being decoded.
-struct DecodingRowGroup {
-    /// The rows whose positions are not collected yet.
+/// A delete file whose row groups are being decoded.
+struct DecodingDeleteFile {
+    /// The rows whose positions are not collected yet, over all its row
+    /// groups.
     rows_left: AtomicUsize,
+    /// Where its row groups are among the scan's [`DecodingRowGroups`].
+    row_group_indices: Range<usize>,
     collect: CollectDeletedPositions,
-    /// The deletes of the data file the row group's positions belong to.
+    /// The deletes of the data file the delete file's positions belong to.
     shared_deleted_positions: Arc<DataFileDeletesInProgress>,
 }
 
@@ -44,6 +49,7 @@ const DECODING_ROW_GROUP_PARTS: usize = 64;
 /// The row groups of delete files a scan is decoding, by the index each
 /// goes through the decode stages by: its own among the row groups of every
 /// delete file of the scan, which those stages tell row groups apart by.
+/// Each is kept as the delete file it is a row group of.
 ///
 /// Every worker's collector looks a row group up as it turns to a batch of
 /// it, so the row groups are kept in parts, each behind a lock of its own:
@@ -54,8 +60,9 @@ pub(crate) struct DecodingRowGroups {
     parts: Box<[DecodingRowGroupsPart]>,
 }
 
-/// The row groups of one part of a [`DecodingRowGroups`], by index.
-type DecodingRowGroupsPart = Mutex<HashMap<usize, Arc<DecodingRowGroup>>>;
+/// The row groups of one part of a [`DecodingRowGroups`], by index, each as
+/// its delete file.
+type DecodingRowGroupsPart = Mutex<HashMap<usize, Arc<DecodingDeleteFile>>>;
 
 impl Default for DecodingRowGroups {
     fn default() -> Self {
@@ -73,20 +80,34 @@ impl DecodingRowGroups {
         &self.parts[index % self.parts.len()]
     }
 
-    /// Take `row_group` in under an index no other row group has.
-    fn insert(&self, row_group: DecodingRowGroup) -> usize {
-        let index = self.next_index.fetch_add(1, Ordering::Relaxed);
-        let mut part = self.find_part(index).lock().unwrap();
-        part.insert(index, Arc::new(row_group));
-        index
+    /// Set aside `row_group_count` indices in a row that no other row
+    /// group has, for the row groups of one delete file.
+    fn reserve_indices(&self, row_group_count: usize) -> Range<usize> {
+        let first = self
+            .next_index
+            .fetch_add(row_group_count, Ordering::Relaxed);
+        first..first + row_group_count
     }
 
-    fn get(&self, index: usize) -> Arc<DecodingRowGroup> {
+    /// Take `delete_file` in under the index of each of its row groups.
+    fn insert(&self, delete_file: DecodingDeleteFile) {
+        let delete_file = Arc::new(delete_file);
+        for index in delete_file.row_group_indices.clone() {
+            let mut part = self.find_part(index).lock().unwrap();
+            part.insert(index, delete_file.clone());
+        }
+    }
+
+    /// The delete file of the row group of `index`.
+    fn get(&self, index: usize) -> Arc<DecodingDeleteFile> {
         self.find_part(index).lock().unwrap()[&index].clone()
     }
 
-    fn remove(&self, index: usize) {
-        self.find_part(index).lock().unwrap().remove(&index);
+    /// Let go of the row groups of `indices`, those of one delete file.
+    fn remove(&self, indices: Range<usize>) {
+        for index in indices {
+            self.find_part(index).lock().unwrap().remove(&index);
+        }
     }
 }
 
@@ -114,9 +135,10 @@ pub(crate) fn count_delete_file_columns(table: &ParquetTable) -> Option<usize> {
 /// The row groups with any row of `delete_file`, whose whole content is
 /// `bytes`, read from `open_delete_file`: each as a
 /// fetcher sends a row group on, built from the bytes in hand, and taken in
-/// by `decoding` as one whose positions go to `shared_deleted_positions`. A
-/// row group with no row has no page for a stage to see and no position to
-/// gather.
+/// by `decoding` as one of a delete file whose positions go to
+/// `shared_deleted_positions`. A row group with no row has no page for a
+/// stage to see and no position to gather, and a delete file with no such
+/// row group is taken in as nothing.
 ///
 /// Each row group skips the decompressed cache: what is kept of the delete
 /// file is the positions gathered from it, in the cache of deleted rows (see
@@ -134,21 +156,35 @@ pub(super) fn cut_into_row_groups(
     let row_groups =
         parse_row_groups(&bytes, open_delete_file, delete_file).map_err(wrap_table_error)?;
     let delete_file_table = ParquetTable::new(row_groups);
-    (0..delete_file_table.row_groups().len())
+    let indices_in_file: Vec<usize> = (0..delete_file_table.row_groups().len())
         .filter(|&index| delete_file_table.row_groups()[index].num_rows > 0)
-        .map(|index| {
+        .collect();
+    if indices_in_file.is_empty() {
+        return Ok(Vec::new());
+    }
+    let row_count: usize = indices_in_file
+        .iter()
+        .map(|&index| delete_file_table.row_groups()[index].num_rows as usize)
+        .sum();
+    let row_group_indices = decoding.row_groups.reserve_indices(indices_in_file.len());
+    decoding.row_groups.insert(DecodingDeleteFile {
+        rows_left: AtomicUsize::new(row_count),
+        row_group_indices: row_group_indices.clone(),
+        collect: delete_file.collect.clone(),
+        shared_deleted_positions: shared_deleted_positions.clone(),
+    });
+    indices_in_file
+        .into_iter()
+        .zip(row_group_indices)
+        .map(|(index_in_file, row_group_index)| {
             let mut row_group = QueryRowGroupMetadata::new(
                 &delete_file_table,
-                index,
+                index_in_file,
                 RowSelection::All,
                 decoding.file_projection.clone(),
             )
             .skip_decompressed_cache();
-            row_group.row_group_index = decoding.row_groups.insert(DecodingRowGroup {
-                rows_left: AtomicUsize::new(row_group.num_rows() as usize),
-                collect: delete_file.collect.clone(),
-                shared_deleted_positions: shared_deleted_positions.clone(),
-            });
+            row_group.row_group_index = row_group_index;
             build_row_group_buffer(row_group, &bytes)
         })
         .collect::<Result<Vec<_>, TableError>>()
@@ -224,7 +260,7 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(DeletedPositionsCollector {
-            latest_row_group: None,
+            latest_delete_file: None,
             delete_queues: self.delete_queues.build(),
             decoding_row_groups: self.decoding_row_groups,
             allocator: None,
@@ -240,10 +276,10 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 /// batch without one. It sends nothing on: the row groups of a data file
 /// whose positions are all gathered are queued for the scan's fetchers.
 pub(crate) struct DeletedPositionsCollector {
-    /// The row group of the latest batch, under its index: a worker mostly
-    /// takes one row group's batches one after another. `None` before the
-    /// first batch and once the row group's last row is collected.
-    latest_row_group: Option<(usize, Arc<DecodingRowGroup>)>,
+    /// The delete file of the latest batch: a worker mostly takes one
+    /// delete file's batches one after another. `None` before the first
+    /// batch and once this worker collects the delete file's last row.
+    latest_delete_file: Option<Arc<DecodingDeleteFile>>,
     delete_queues: ScanDeleteQueues,
     decoding_row_groups: Arc<DecodingRowGroups>,
     /// Carves the ring memory each data file's deleted positions are held
@@ -252,14 +288,17 @@ pub(crate) struct DeletedPositionsCollector {
 }
 
 impl DeletedPositionsCollector {
-    /// The row group of index `row_group_index`, which a batch just named.
-    fn find_row_group(&mut self, row_group_index: usize) -> Arc<DecodingRowGroup> {
-        match &self.latest_row_group {
-            Some((index, row_group)) if *index == row_group_index => row_group.clone(),
+    /// The delete file of the row group of index `row_group_index`, which
+    /// a batch just named.
+    fn find_delete_file(&mut self, row_group_index: usize) -> Arc<DecodingDeleteFile> {
+        match &self.latest_delete_file {
+            Some(delete_file) if delete_file.row_group_indices.contains(&row_group_index) => {
+                delete_file.clone()
+            }
             _ => {
-                let row_group = self.decoding_row_groups.get(row_group_index);
-                self.latest_row_group = Some((row_group_index, row_group.clone()));
-                row_group
+                let delete_file = self.decoding_row_groups.get(row_group_index);
+                self.latest_delete_file = Some(delete_file.clone());
+                delete_file
             }
         }
     }
@@ -276,22 +315,24 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             .values()
             .as_primitive::<UInt32Type>()
             .value(0) as usize;
-        let row_group = self.find_row_group(row_group_index);
-        let bitmap_builder = row_group
+        let delete_file = self.find_delete_file(row_group_index);
+        let bitmap_builder = delete_file
             .shared_deleted_positions
             .get_or_create_bitmap_builder(&mut self.allocator)
             .map_err(dispatch::UnaryError::Operator)?;
-        (row_group.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
-        // The positions are collected before their rows count as such: the
-        // last row of the last row group of the data file's delete files
-        // queues the data file's row groups.
+        (delete_file.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
+        // The positions are collected before their rows count as such, so
+        // every position is in before the data file's row groups are
+        // queued: the last row of the last of the data file's delete files
+        // queues them.
         let rows = batch.num_rows();
-        if row_group.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
-            self.latest_row_group = None;
-            self.decoding_row_groups.remove(row_group_index);
-            row_group
+        if delete_file.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
+            self.latest_delete_file = None;
+            self.decoding_row_groups
+                .remove(delete_file.row_group_indices.clone());
+            delete_file
                 .shared_deleted_positions
-                .finish_part(&self.delete_queues, &mut self.allocator)
+                .count_delete_file_as_collected(&self.delete_queues, &mut self.allocator)
                 .map_err(dispatch::UnaryError::Operator)?;
         }
         Ok(())

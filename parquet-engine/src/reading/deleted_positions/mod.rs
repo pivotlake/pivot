@@ -126,24 +126,28 @@ pub(crate) enum FetchedPositions {
 /// them, on whichever workers decode those delete files, each adding its own
 /// without waiting on the others.
 ///
-/// It counts the parts still to come: a delete file whose bytes are not
-/// cut into row groups yet, and each row group of one not decoded to its
-/// last row. Once none is left the data file's row groups are queued,
-/// holding the positions.
+/// It counts the delete files whose positions are not all collected yet: a
+/// delete file counts from before its bytes are read until the last of its
+/// rows is collected. Once none is left the data file's row groups are
+/// queued, holding the positions.
 pub(crate) struct DataFileDeletesInProgress {
     /// One bit per row of the data file, held in ring memory from the first
-    /// part gathered: a data file whose positions are read and wait to be
-    /// decoded holds none yet.
+    /// positions gathered: a data file whose positions are read and wait to
+    /// be decoded holds none yet.
     bitmap_builder: OnceLock<DeletionBitmapBuilder>,
-    parts_left: AtomicUsize,
+    /// Delete files whose positions are not all collected yet. At zero the
+    /// data file's row groups are queued.
+    delete_files_left: AtomicUsize,
     /// The rows of the delete files that are not read, as the cache of
     /// deleted rows kept them: the positions gathered start from these.
     /// `None` for a data file whose every delete file is read.
     cached_rows: Option<DeletionBitmap>,
     /// How many rows the data file stores, deleted ones included.
     file_row_count: u64,
-    /// `None` once the data file's row groups are queued.
-    data_file_awaiting_deletes: Mutex<Option<DataFileAwaitingDeletes>>,
+    /// The data file, for the delete file collected last to take and queue
+    /// its row groups; `None` from then on. The count of delete files lets
+    /// one caller reach it, once, so the lock is never waited on.
+    data_file_for_last_delete_file: Mutex<Option<DataFileAwaitingDeletes>>,
 }
 
 impl DataFileDeletesInProgress {
@@ -157,15 +161,15 @@ impl DataFileDeletesInProgress {
     ) -> Self {
         Self {
             bitmap_builder: OnceLock::new(),
-            parts_left: AtomicUsize::new(delete_file_count),
+            delete_files_left: AtomicUsize::new(delete_file_count),
             cached_rows,
             file_row_count: data_file_awaiting_deletes.get_file_row_count(),
-            data_file_awaiting_deletes: Mutex::new(Some(data_file_awaiting_deletes)),
+            data_file_for_last_delete_file: Mutex::new(Some(data_file_awaiting_deletes)),
         }
     }
 
-    /// The positions gathered so far, for a part to add its own to. The
-    /// first part to ask has them carved out of ring memory by `allocator`,
+    /// The positions gathered so far, for a worker to add a batch's to.
+    /// The first to ask has them carved out of ring memory by `allocator`,
     /// starting from the rows the cache of deleted rows kept.
     fn get_or_create_bitmap_builder(
         &self,
@@ -185,30 +189,25 @@ impl DataFileDeletesInProgress {
         Ok(self.bitmap_builder.get_or_init(|| bitmap_builder))
     }
 
-    /// Count `row_group_count` more parts to come: the row groups a delete
-    /// file turned out to hold, before any of them is sent to be decoded.
-    fn add_pending_row_groups(&self, row_group_count: usize) {
-        self.parts_left.fetch_add(row_group_count, Ordering::AcqRel);
-    }
-
-    /// Count one part as gathered: a delete file cut into its row groups,
-    /// or a row group of one decoded to its last row. The last one queues
-    /// the data file's row groups with the positions gathered, and the ring
-    /// memory they were gathered in is given back with `self`. A part adds
-    /// its positions before it counts as gathered, so the count orders
-    /// every part's positions before the row groups are queued.
-    fn finish_part(
+    /// Count one delete file as collected: every position of it is among
+    /// those gathered, or it holds none. The last one queues the data
+    /// file's row groups with the positions gathered, and the ring memory
+    /// they were gathered in is given back with `self`. A delete file's
+    /// positions are all added before it counts as collected, so the count
+    /// orders every delete file's positions before the row groups are
+    /// queued.
+    fn count_delete_file_as_collected(
         &self,
         delete_queues: &ScanDeleteQueues,
         allocator: &mut Option<SlabAllocator>,
     ) -> Result<(), DeleteError> {
-        if self.parts_left.fetch_sub(1, Ordering::AcqRel) > 1 {
+        if self.delete_files_left.fetch_sub(1, Ordering::AcqRel) > 1 {
             return Ok(());
         }
         // A data file whose every delete file held no position has none
         // started yet.
         let encoding = self.get_or_create_bitmap_builder(allocator)?.encode();
-        let data_file_awaiting_deletes = self.data_file_awaiting_deletes.lock().unwrap().take();
+        let data_file_awaiting_deletes = self.data_file_for_last_delete_file.lock().unwrap().take();
         let data_file_awaiting_deletes =
             data_file_awaiting_deletes.expect("a data file's row groups are queued once");
         // The positions gathered are written into the cache of deleted rows
@@ -328,12 +327,12 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                     &shared_deleted_positions,
                 )
                 .map_err(dispatch::UnaryError::Operator)?;
-                // The row groups count as still to come before the delete
-                // file counts as cut into them.
-                shared_deleted_positions.add_pending_row_groups(row_groups.len());
-                shared_deleted_positions
-                    .finish_part(&self.delete_queues, &mut self.allocator)
-                    .map_err(dispatch::UnaryError::Operator)?;
+                if row_groups.is_empty() {
+                    // No row of the delete file is left to collect.
+                    shared_deleted_positions
+                        .count_delete_file_as_collected(&self.delete_queues, &mut self.allocator)
+                        .map_err(dispatch::UnaryError::Operator)?;
+                }
                 for row_group in row_groups {
                     sender.send(row_group)?;
                 }
