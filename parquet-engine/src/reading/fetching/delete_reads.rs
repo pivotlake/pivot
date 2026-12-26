@@ -195,7 +195,8 @@ impl DeleteReadState {
 
     /// Ask for the delete files still to be asked for, in their order, as
     /// many as this turn has reads left for, each counting one. A delete
-    /// file with no bytes is kept without a read and counts none.
+    /// file with no bytes is queued as read with nothing asked for, and
+    /// counts none.
     /// No room is asked of the read-ahead budget: their data file's charge
     /// already counts their bytes, and is given back only once the
     /// positions of every one of them are gathered.
@@ -220,7 +221,7 @@ impl DeleteReadState {
 
     /// Open the file `blob` is a slice of and ask for the blob's bytes, the
     /// read carrying `data_file_with_deletes_being_read`, the blob's data
-    /// file. A blob with no bytes is kept as read at once.
+    /// file. A blob with no bytes is queued as read at once.
     fn read_positions_blob(
         &mut self,
         blob: DeletedPositionsBlob,
@@ -236,7 +237,7 @@ impl DeleteReadState {
                 bytes: Vec::new(),
                 data_file_with_deletes_being_read,
             };
-            self.delete_queues.keep_fetched_positions(fetched);
+            self.delete_queues.queue_fetched_positions(fetched);
             return Ok(());
         }
         let compressed_cache = &memory_ctx().page_caches().compressed;
@@ -251,7 +252,7 @@ impl DeleteReadState {
 
     /// Open `delete_file` and ask for all its bytes, for its positions to
     /// be gathered in `shared_deleted_positions`. A delete file with no
-    /// bytes is kept as read at once.
+    /// bytes is queued as read at once.
     fn read_delete_file(
         &mut self,
         delete_file: DeleteFile,
@@ -269,7 +270,7 @@ impl DeleteReadState {
                 bytes: Vec::new(),
                 shared_deleted_positions,
             };
-            self.delete_queues.keep_fetched_positions(fetched);
+            self.delete_queues.queue_fetched_positions(fetched);
             return Ok(());
         }
         let compressed_cache = &memory_ctx().page_caches().compressed;
@@ -283,10 +284,9 @@ impl DeleteReadState {
         Ok(())
     }
 
-    /// Keep the read of positions `response` answers with those that have
-    /// come back to the workers of this one's node, until a fetcher hands
-    /// it on.
-    pub(super) fn keep_delete_read_response(&mut self, response: ReadResponse) {
+    /// Queue the read of positions `response` answers at this worker's
+    /// node, for a fetcher to hand on.
+    pub(super) fn queue_delete_read_response(&mut self, response: ReadResponse) {
         let read = self.delete_reads_in_flight.remove(&response.id());
         let fetched = match read.expect("response for an unknown read") {
             InFlightPositionsRead::Blob {
@@ -308,7 +308,7 @@ impl DeleteReadState {
                 shared_deleted_positions,
             },
         };
-        self.delete_queues.keep_fetched_positions(fetched);
+        self.delete_queues.queue_fetched_positions(fetched);
     }
 
     /// Hand on one read of positions that has come back, for any worker to

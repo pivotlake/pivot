@@ -41,8 +41,8 @@
 //!   3   Expected reads: the read injector, which the fetcher holds, taken
 //!       when it asks for a read. A row group, or a data file whose deleted
 //!       positions are to be read.
-//!   4*  A read of positions that has come back is kept in the scan's queues,
-//!       by node, until a fetcher takes it to hand it on.
+//!   4*  A read of positions that has come back is queued in the scan's
+//!       queues, by node, until a fetcher takes it to hand it on.
 //!   5*  Once a data file's deleted rows are at hand its row groups are
 //!       queued, each holding the data file's bitmap, for 1 and 3 to hand
 //!       out: by the stages, or by the fetcher where the cache of deleted
@@ -131,8 +131,8 @@
 //!    the turn has reads left for. The rest are asked for first on the next
 //!    turns, whatever room the budget has: the charge already counts their
 //!    bytes.
-//! 4. A read that comes back is kept in the scan's queues, by the node of
-//!    the worker it came back to (`keep_delete_read_response`). A fetcher
+//! 4. A read that comes back is queued in the scan's queues, at the node of
+//!    the worker it came back to (`queue_delete_read_response`). A fetcher
 //!    hands it on on its CPU turn (`try_hand_on_fetched_positions`); a plain
 //!    scan does not while its node has an in-memory row group to take.
 //! 5. The stages of [`crate::reading::deleted_positions`] take it, on any
@@ -491,7 +491,7 @@ where
             None => {
                 let delete_reads = self.delete_reads.as_mut();
                 let delete_reads = delete_reads.expect("response for an unknown read");
-                delete_reads.keep_delete_read_response(response);
+                delete_reads.queue_delete_read_response(response);
             }
         }
         Ok(())

@@ -1310,9 +1310,9 @@ impl ScanDeleteQueues {
         queues.queue_row_groups_with_pinned_deletes(data_file_awaiting_deletes, deleted_rows);
     }
 
-    /// Keep `fetched`, a read of deleted positions that has come back to
-    /// this worker, with those of its node, until a worker hands it on.
-    pub(crate) fn keep_fetched_positions(&self, fetched: FetchedPositions) {
+    /// Queue `fetched`, a read of deleted positions that has come back to
+    /// this worker, at its node, for a fetcher to hand on.
+    pub(crate) fn queue_fetched_positions(&self, fetched: FetchedPositions) {
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
         queues.fetched_positions_by_node[self.numa_node_idx].push(fetched);
@@ -3451,7 +3451,7 @@ mod tests {
     fn an_idle_steal_that_prunes_the_row_groups_a_read_is_held_for_wakes_its_worker() {
         let (in_memory, delete_queues, fetched) =
             build_scan_with_a_read_held_for_prunable_row_groups();
-        delete_queues.keep_fetched_positions(fetched);
+        delete_queues.queue_fetched_positions(fetched);
         let was_held = delete_queues.take_fetched_positions_to_hand_on().is_none();
         let wake_count_before = dispatch::waker::worker_waker().wake_count();
 

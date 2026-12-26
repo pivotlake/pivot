@@ -1629,10 +1629,10 @@ fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
 }
 
 /// A table with a position-delete file is counted by a scan, which reads
-/// the file, and with no scan once one kept the rows the file deletes. The
+/// the file, and with no scan once one cached the rows the file deletes. The
 /// position Spark's rewrite names twice is counted once either way.
 #[test]
-fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_kept_the_deleted_rows() {
+fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_cached_the_deleted_rows() {
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("counted_twice", "orders", orders_schema());
     harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
