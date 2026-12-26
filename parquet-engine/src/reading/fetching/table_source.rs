@@ -1193,6 +1193,11 @@ pub struct ScanDeleteQueues {
 }
 
 impl ScanQueues {
+    /// Whether the scan's claims are throttled while a Top-N boundary converges.
+    fn is_top_n_throttled(&self) -> bool {
+        self.speculation.is_some()
+    }
+
     /// Whether the queues of what is expected to be in memory have nothing
     /// left to claim for now: a row group that waits for a read of its
     /// file's deleted positions is in no queue yet.
@@ -1208,7 +1213,7 @@ impl ScanQueues {
     /// a row group that is there, and a file whose positions wait holds a
     /// slot of the allowance the throttle counts.
     fn should_prioritize_in_memory_work(&self, node: usize) -> bool {
-        self.speculation.is_none() && !self.expected_in_memory.is_empty_at(node)
+        !self.is_top_n_throttled() && !self.expected_in_memory.is_empty_at(node)
     }
 
     /// Take the oldest read of deleted positions that waits at `node`.
@@ -1891,7 +1896,7 @@ impl ReadInjector {
     /// in memory is the cheap way to tighten the boundary, and a row group
     /// claimed before it has tightened is read for nothing.
     fn must_wait_for_in_memory_work(queues: &ScanQueues) -> bool {
-        queues.speculation.is_some() && !queues.are_in_memory_queues_empty()
+        queues.is_top_n_throttled() && !queues.are_in_memory_queues_empty()
     }
 }
 
