@@ -80,7 +80,7 @@ use crate::types::deletes::{
     DeleteError, DeleteFile, DeletedPositionsBlob, UnreadableDeletesError,
 };
 use crate::types::deletion_bitmap::DeletionBitmap;
-use crate::types::deletion_bitmap_builder::{DeletionBitmapBuilder, RoaringEncoding};
+use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use bytes::Bytes;
@@ -147,46 +147,9 @@ impl DataFileWithDeletesBeingRead {
         }
     }
 
-    /// Queue the data file's row groups with the positions `bytes` hold,
-    /// the bytes of `blob` as a read handed them back: the blob's bitmap is
-    /// checked where they are, then copied into the cache of deleted rows
-    /// in place of what it kept of the data file, where the data file's row
-    /// groups read it.
-    /// Refused, with nothing copied, when the bytes are not the blob the
-    /// table format framed, and when the positions are not as many as the
-    /// table's metadata counts.
-    fn cache_blob_and_queue_row_groups(
-        self,
-        delete_queues: &ScanDeleteQueues,
-        blob: &DeletedPositionsBlob,
-        bytes: Vec<Bytes>,
-    ) -> Result<(), DeleteError> {
-        let checked =
-            blob.check_positions(&bytes, self.data_file_awaiting_deletes.get_file_row_count())?;
-        let deleted = self
-            .key
-            .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
-        self.queue_row_groups(delete_queues, deleted);
-        Ok(())
-    }
-
-    /// Queue the data file's row groups with `encoding`, every position
-    /// gathered of it: they are written into the cache of deleted rows in
-    /// place of what it kept of the data file, where the data file's row
-    /// groups read them.
-    fn cache_gathered_and_queue_row_groups(
-        self,
-        delete_queues: &ScanDeleteQueues,
-        encoding: &RoaringEncoding,
-    ) {
-        let deleted = self
-            .key
-            .cache_deleted_rows(memory_ctx().deleted_rows_cache(), encoding);
-        self.queue_row_groups(delete_queues, deleted);
-    }
-
     /// Queue the data file's row groups, each holding `deleted_rows`, the
-    /// data file's deleted rows, when one falls in it.
+    /// data file's deleted rows as the cache of deleted rows keeps them,
+    /// when one falls in it.
     fn queue_row_groups(self, delete_queues: &ScanDeleteQueues, deleted_rows: DeletionBitmap) {
         delete_queues.queue_row_groups_with_pinned_deletes(
             self.data_file_awaiting_deletes,
@@ -293,8 +256,13 @@ impl DataFileDeletesInProgress {
             .take();
         let data_file_with_deletes_being_read =
             data_file_with_deletes_being_read.expect("a data file's row groups are queued once");
-        data_file_with_deletes_being_read
-            .cache_gathered_and_queue_row_groups(delete_queues, &encoding);
+        // The positions gathered are written into the cache of deleted rows
+        // in place of what it kept of the data file, where the data file's
+        // row groups read them.
+        let deleted_rows = data_file_with_deletes_being_read
+            .key
+            .cache_deleted_rows(memory_ctx().deleted_rows_cache(), &encoding);
+        data_file_with_deletes_being_read.queue_row_groups(delete_queues, deleted_rows);
         Ok(())
     }
 }
@@ -360,9 +328,25 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
                 blob,
                 bytes,
                 data_file_with_deletes_being_read,
-            } => data_file_with_deletes_being_read
-                .cache_blob_and_queue_row_groups(&self.delete_queues, &blob, bytes)
-                .map_err(dispatch::UnaryError::Operator),
+            } => {
+                // The blob's bitmap is checked where the read left its
+                // bytes: when the check refuses, nothing is copied.
+                let file_row_count = data_file_with_deletes_being_read
+                    .data_file_awaiting_deletes
+                    .get_file_row_count();
+                let checked = blob
+                    .check_positions(&bytes, file_row_count)
+                    .map_err(dispatch::UnaryError::Operator)?;
+                // It is copied into the cache of deleted rows in place of
+                // what it kept of the data file, where the data file's row
+                // groups read it.
+                let deleted_rows = data_file_with_deletes_being_read
+                    .key
+                    .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
+                data_file_with_deletes_being_read
+                    .queue_row_groups(&self.delete_queues, deleted_rows);
+                Ok(())
+            }
             FetchedPositions::ParquetFile {
                 delete_file,
                 open_delete_file,
