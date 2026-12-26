@@ -35,7 +35,8 @@
 //!                 └────────────────────────┬──────────────────────┘
 //!                                          ▼
 //!               the data file's row groups are queued for the scan's fetchers,
-//!               each holding the data file's bitmap where the cache keeps it
+//!               each a deleted row falls in holding the data file's bitmap
+//!               where the cache keeps it
 //!                                          ┆
 //!                  cache of deleted rows: the bitmap is written there before
 //!                  the row groups are queued, and a later scan finds it there
@@ -50,12 +51,12 @@
 //! by whichever workers decode them. The worker that adds the last writes
 //! them as a roaring bitmap into the cache of deleted rows and queues the
 //! data file's row groups. They are queued for any worker's fetcher to
-//! claim, each holding the bitmap, pinned (see
-//! [`ScanDeleteQueues::queue_row_groups_with_pinned_deletes`]). The row
-//! groups read the bitmap where the cache keeps it, or in working memory
-//! with the cache off: never from the bytes of a read. [`cache`] says what
-//! the cache holds of a data file, how it is laid out there and how a later
-//! scan uses it.
+//! claim, each holding the bitmap, pinned, when a deleted row falls in it
+//! (see [`ScanDeleteQueues::queue_row_groups_with_pinned_deletes`]). The
+//! row groups read the bitmap where the cache keeps it, or in working
+//! memory with the cache off: never from the bytes of a read. [`cache`] says
+//! what the cache holds of a data file, how it is laid out there and how a
+//! later scan uses it.
 //!
 //! No row group of the table passes through these operators: the fetcher
 //! sends each one straight to the operator that takes a scan's row groups.
@@ -185,7 +186,7 @@ impl DataFileWithDeletesBeingRead {
     }
 
     /// Queue the data file's row groups, each holding `deleted_rows`, the
-    /// data file's deleted rows.
+    /// data file's deleted rows, when one falls in it.
     fn queue_row_groups(self, delete_queues: &ScanDeleteQueues, deleted_rows: DeletionBitmap) {
         delete_queues.queue_row_groups_with_pinned_deletes(
             self.data_file_awaiting_deletes,

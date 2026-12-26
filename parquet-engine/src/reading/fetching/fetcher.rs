@@ -44,9 +44,9 @@
 //!   4*  A read of positions that has come back is queued in the scan's
 //!       queues, by node, until a fetcher takes it to hand it on.
 //!   5*  Once a data file's deleted rows are at hand its row groups are
-//!       queued, each holding the data file's bitmap, for 1 and 3 to hand
-//!       out: by the stages, or by the fetcher where the cache of deleted
-//!       rows keeps them.
+//!       queued, each holding the data file's bitmap when a deleted row
+//!       falls in it, for 1 and 3 to hand out: by the stages, or by the
+//!       fetcher where the cache of deleted rows keeps them.
 //! ```
 //!
 //! What is marked `*` is there only in a scan with data files whose deleted
@@ -101,75 +101,39 @@
 //!
 //! # Deleted positions
 //!
-//! The fetcher reads the objects that store a data file's deleted positions:
-//! one blob, or delete files, each a Parquet file of deleted positions. It
-//! decodes none of them. It hands each finished read to the stages in
-//! [`crate::reading::deleted_positions`]. The data file counts against the
-//! read-ahead budget until those stages queue the waiting row groups. What
-//! the fetcher reads them with, and the reads of them it has asked for or
-//! has still to ask for, are its [`DeleteReadState`].
+//! A data file awaiting deletes is one item in place of its first waiting row
+//! group. It goes to 1 if any of its row groups has cached pages and all its
+//! deleted rows seem cached. Otherwise it goes to 3. The scan filters the row
+//! groups on claim and skips the data file if none remain.
 //!
-//! ## One data file, start to finish
+//! For a data file from 2b* or 3, [`DeleteReadState`] checks the cache of
+//! deleted rows. A complete hit goes straight to 5* at no charge. Otherwise
+//! the fetcher reads the blob or each delete file whole, skipping delete files
+//! covered by a usable partial bitmap. Before the first read it charges the
+//! worker's read-ahead budget for those bytes plus the projected bytes of the
+//! remaining row groups with no pages in the decompressed cache.
 //!
-//! 1. The data file waits in the scan's queues as one item, with its row
-//!    groups: in the expected reads (3), or in what is expected to be in
-//!    memory (1) when a row group of it has cached pages and its deleted
-//!    rows seem cached. No delete file is ever an item of a queue.
-//! 2. A fetcher takes it. On the CPU turn ([`RowGroupFetcher::consume`]) it
-//!    asks the cache for the deleted rows. Where the cache keeps them whole,
-//!    the data file's row groups are queued with them as in step 6, with no
-//!    read and no charge. Where it does not, the data file goes to the
-//!    deleted-rows cache misses (2b). When the fetcher asks for a read
-//!    (`issue_next_read`), it takes the data file from 2b or 3.
-//! 3. [`DeleteReadState::read_deletes_of_data_file`] asks the cache once more,
-//!    and queues the data file's row groups with no read and no charge if
-//!    its rows are whole there. Otherwise it counts the data file against
-//!    the read-ahead budget once: the objects it is to read, and the row
-//!    groups that will need a read. A blob is asked for at once. The delete
-//!    files the cached rows do not cover are queued in the fetcher and asked
-//!    for, each whole in one read through the compressed cache, as many as
-//!    the turn has reads left for. The rest are asked for first on the next
-//!    turns, whatever room the budget has: the charge already counts their
-//!    bytes.
-//! 4. A read that comes back is queued in the scan's queues, at the node of
-//!    the worker it came back to (`queue_delete_read_response`). A fetcher
-//!    hands it on on its CPU turn (`try_hand_on_fetched_positions`); a plain
-//!    scan does not while its node has an in-memory row group to take.
-//! 5. The stages of [`crate::reading::deleted_positions`] take it, on any
-//!    worker. A blob is checked: it is the data file's bitmap. A delete file
-//!    is decoded, and its positions are added to the one bitmap the data
-//!    file's delete files share, on top of the rows the cache kept. The
-//!    bitmap goes into the cache of deleted rows.
-//! 6. With every object gathered the data file's row groups are queued
-//!    ([`ScanDeleteQueues::queue_row_groups_with_pinned_deletes`](super::ScanDeleteQueues::queue_row_groups_with_pinned_deletes)):
-//!    each on its own, holding the bitmap, pinned, in 1 when the
-//!    decompressed cache holds pages of it, in 3 otherwise. The budget
-//!    charge is given back.
-//! 7. Those row groups come to a fetcher as row groups, and are read and
-//!    sent on like any other.
+//! The fetcher queues the bytes at its node (4*) and decodes nothing. The
+//! stages check the blob or add positions decoded from delete files to any
+//! cached subset. At 5* each row group is queued on its own node. A fetcher
+//! can claim it from 1 if it has cached pages, from 3 otherwise. Only row
+//! groups with deleted rows pin the bitmap. Queuing releases the data file's
+//! charge and Top-N slot, if any. Row-group reads count separately.
 //!
-//! The fetcher chooses the next read in this order.
+//! A blob counts as one read. The fetcher asks for delete files in order, one
+//! read per nonempty file, as many as the turn allows. On later turns it asks
+//! for the rest first, even with a full byte budget. With room in the budget
+//! and a read left this turn, it tries 2a, then 2b*, then 3. For 3 it tries
+//! its node once, then steals across nodes. Both attempts prefer row groups
+//! with pinned deletes to planned items. Top-N defers only 3 while 1 has work
+//! on any node.
 //!
-//! 1. A delete file, of a data file it claimed, that waits for a turn with a
-//!    read left.
-//! 2. A row-group cache miss (2a).
-//! 3. A deleted-rows cache miss (2b): the delete files or blob of that data
-//!    file.
-//! 4. The next of the expected reads (3): a row group, or the delete files
-//!    or blob of a data file awaiting its deletes.
-//!
-//! # What the fetcher does on a CPU turn
-//!
-//! The fetcher takes the first available action.
-//!
-//! 1. Process a row group or data file expected in memory (1), from this
-//!    node's queues.
-//! 2. Hand on one finished read of deleted positions, this node's first,
-//!    then another node's. A plain scan hands none on while this node has an
-//!    in-memory row group to take, and none of a node that has one.
-//! 3. Request the next read: a waiting delete file, or another read if the
-//!    budget allows. Also send a ready row group.
-//! 4. If idle, try what is expected in memory (1) at any node.
+//! If 1 yields a local claim, [`RowGroupFetcher::consume`] takes the CPU turn.
+//! Otherwise `run` tries to hand on one read from 4*, local node first, oldest
+//! first per node. A plain scan requires 1 to be empty on both the local node
+//! and the read's node. Top-N skips both checks since its throttle can block
+//! claims. Handing one on ends the turn. Otherwise `run` tries the next read,
+//! then sends one ready row group if it has one.
 
 use super::ReleaseOrder;
 use super::delete_reads::DeleteReadState;

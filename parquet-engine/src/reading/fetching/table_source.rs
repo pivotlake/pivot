@@ -36,10 +36,11 @@
 //!   deleted positions are still to be read wait together as one item, in
 //!   the place and at the node of the first of them in the scan's order.
 //! - The queue of row groups with pinned deletes takes the row groups of
-//!   such a data file once its deleted rows are at hand, each holding them,
-//!   pinned while it waits: found in the cache of deleted rows by the
-//!   fetcher that took the data file, or gathered from a read (see
-//!   [`ScanDeleteQueues`] and [`crate::reading::deleted_positions`]).
+//!   such a data file once its deleted rows are at hand, each holding them
+//!   when one falls in it, pinned while it waits: found in the cache of
+//!   deleted rows by the fetcher that took the data file, or gathered from
+//!   a read (see [`ScanDeleteQueues`] and
+//!   [`crate::reading::deleted_positions`]).
 //!   Each goes to that queue of 1 when the decompressed cache holds pages
 //!   of it, of 3 otherwise, at its own node whichever worker queued it. A
 //!   data file taken from 1 has the first of its row groups with
@@ -416,8 +417,9 @@ enum ClaimKind {
         queues: Arc<LazyScanQueues>,
         index: usize,
     },
-    /// A row group that holds its data file's deleted rows, pinned. Its
-    /// metadata was built with the data file's.
+    /// A row group of a data file whose deleted rows are at hand: it holds
+    /// them, pinned, when one falls in it. Its metadata was built with the
+    /// data file's.
     RowGroupWithPinnedDeletes(QueryRowGroupMetadata),
     /// A data file whose deleted positions its row groups wait for.
     DataFileAwaitingDeletes(ClaimedDataFile),
@@ -591,7 +593,7 @@ const PINNED_DELETES_QUEUE_PARTS: usize = 16;
 
 /// A queue that a scan's workers push to as well as claim from: the row
 /// groups of data files whose deletes are at hand, each holding its data
-/// file's deleted rows.
+/// file's deleted rows when one falls in it.
 ///
 /// Many workers queue the row groups of data files at the same moment, each
 /// pushing a data file's one after the other, and pushes to one [`Injector`]
@@ -680,8 +682,8 @@ struct SourceQueues {
     /// deletes, a data file standing where the first of its row groups does.
     planned: NodeQueues<PlannedItem>,
     /// Row groups of a data file whose deletes are at hand, each holding
-    /// its data file's deleted rows, pinned while it waits. Claimed before
-    /// what is planned, so the pin is short.
+    /// its data file's deleted rows when one falls in it, pinned while it
+    /// waits. Claimed before what is planned, so the pin is short.
     row_groups_with_pinned_deletes: Vec<PinnedDeletesQueue<QueryRowGroupMetadata>>,
 }
 
@@ -1000,12 +1002,12 @@ impl ScanQueues {
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
     /// `deleted_rows`, every position deleted from it, is at hand: each
-    /// holds the positions from here on, and goes to its node's
-    /// `row_groups_with_pinned_deletes` of what is expected to be in memory
-    /// when the decompressed cache holds pages of it, of the expected reads
-    /// otherwise. One worker is woken near each
-    /// node that is handed a row group, and a worker that claims one wakes
-    /// the next while more wait (see
+    /// holds the positions from here on when one falls in it, and goes to
+    /// its node's `row_groups_with_pinned_deletes` of what is expected to be
+    /// in memory when the decompressed cache holds pages of it, of the
+    /// expected reads otherwise. One worker is woken near each node that is
+    /// handed a row group, and a worker that claims one wakes the next while
+    /// more wait (see
     /// [`Self::admit_row_group_with_pinned_deletes_unless_pruned`]).
     fn queue_row_groups_with_pinned_deletes(
         &self,
@@ -1043,8 +1045,8 @@ impl ScanQueues {
         }
     }
 
-    /// Claim a row group with pinned deletes, one that holds its data
-    /// file's deleted rows: `None` (and the ticket released) when the
+    /// Claim a row group with pinned deletes, one of a data file whose
+    /// deleted rows are at hand: `None` (and the ticket released) when the
     /// row-group filter [prunes](Self::prune) it. While more of them wait at
     /// `node`, the claiming worker's, one more worker is woken for them:
     /// queuing a data file's row groups wakes one worker near a node however
@@ -1169,7 +1171,7 @@ impl ScanQueues {
     }
 
     /// Count `row_groups` fewer row groups as waiting for their file's
-    /// deleted rows: each holds them from here on, or was pruned. No row
+    /// deleted rows: each has them at hand from here on, or was pruned. No row
     /// group starts to wait once the queues are filled, so the count only
     /// falls. The pool is woken when it runs out, for the workers that found
     /// nothing to claim while it had not: every worker then owes its finish.
