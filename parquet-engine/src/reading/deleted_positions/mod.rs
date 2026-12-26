@@ -42,18 +42,20 @@
 //! ```
 //!
 //! A blob holds every deleted position of its data file, so its read
-//! gathers nothing: it carries what the data file is released with (a
-//! [`PendingDataFileRelease`]), and the opener checks the blob's bitmap where
-//! the read left its bytes, copies it into the cache of deleted rows and
-//! releases the data file. The positions delete files delete from one data
-//! file are added to one [`DataFileDeletesInProgress`] by whichever workers
-//! decode them. The worker that adds the last writes them as a roaring
-//! bitmap into the cache of deleted rows and releases the data file. A
-//! released data file has its row groups queued for any worker's fetcher to
-//! claim (see [`ScanDeleteQueues::release`]). The row groups read the bitmap
-//! where the cache keeps it, or in working memory with the cache off: never
-//! from the bytes of a read. [`cache`] says what the cache holds of a data
-//! file, how it is laid out there and how a later scan uses it.
+//! gathers nothing: it carries the data file whose deletes it reads (a
+//! [`DataFileWithDeletesBeingRead`]), and the opener checks the blob's
+//! bitmap where the read left its bytes, copies it into the cache of deleted
+//! rows and queues the data file's row groups. The positions delete files
+//! delete from one data file are added to one [`DataFileDeletesInProgress`]
+//! by whichever workers decode them. The worker that adds the last writes
+//! them as a roaring bitmap into the cache of deleted rows and queues the
+//! data file's row groups. They are queued for any worker's fetcher to
+//! claim, each holding the bitmap, pinned (see
+//! [`ScanDeleteQueues::queue_row_groups_with_pinned_deletes`]). The row
+//! groups read the bitmap where the cache keeps it, or in working memory
+//! with the cache off: never from the bytes of a read. [`cache`] says what
+//! the cache holds of a data file, how it is laid out there and how a later
+//! scan uses it.
 //!
 //! No row group of the table passes through these operators: the fetcher
 //! sends each one straight to the operator that takes a scan's row groups.
@@ -100,12 +102,12 @@ pub(crate) fn open_positions_object(file: &DataFile) -> Result<OpenFile, DeleteE
 /// the compressed cache they cross: holding them holds its slots.
 pub(crate) enum FetchedPositions {
     /// The bytes of `blob`, which holds every position of its data file:
-    /// nothing is gathered, and the read carries what the data file is
-    /// released with.
+    /// nothing is gathered, and the read carries the data file whose
+    /// deletes it reads.
     Blob {
         blob: DeletedPositionsBlob,
         bytes: Vec<Bytes>,
-        pending_release: PendingDataFileRelease,
+        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
     },
     /// The whole of `delete_file`, one of a data file's delete files, read
     /// from `open_delete_file`.
@@ -120,8 +122,8 @@ pub(crate) enum FetchedPositions {
 }
 
 /// A data file whose row groups wait for its deleted positions to be read,
-/// with what releasing it takes.
-pub(crate) struct PendingDataFileRelease {
+/// with what queuing them once the positions are read takes.
+pub(crate) struct DataFileWithDeletesBeingRead {
     data_file_awaiting_deletes: DataFileAwaitingDeletes,
     /// What the data file counts against the read-ahead budget of the worker
     /// that claimed it, until its row groups are queued.
@@ -131,7 +133,7 @@ pub(crate) struct PendingDataFileRelease {
     key: DeletedRowsKey,
 }
 
-impl PendingDataFileRelease {
+impl DataFileWithDeletesBeingRead {
     pub(crate) fn new(
         data_file_awaiting_deletes: DataFileAwaitingDeletes,
         read_ahead_charge: ReadAheadCharge,
@@ -144,15 +146,15 @@ impl PendingDataFileRelease {
         }
     }
 
-    /// Release the data file with the positions `bytes` hold, the bytes of
-    /// `blob` as a read handed them back: the blob's bitmap is checked
-    /// where they are, then copied into the cache of deleted rows in place
-    /// of what it kept of the data file, where the data file's row groups
-    /// read it.
+    /// Queue the data file's row groups with the positions `bytes` hold,
+    /// the bytes of `blob` as a read handed them back: the blob's bitmap is
+    /// checked where they are, then copied into the cache of deleted rows
+    /// in place of what it kept of the data file, where the data file's row
+    /// groups read it.
     /// Refused, with nothing copied, when the bytes are not the blob the
     /// table format framed, and when the positions are not as many as the
     /// table's metadata counts.
-    fn release_with_blob(
+    fn cache_blob_and_queue_row_groups(
         self,
         delete_queues: &ScanDeleteQueues,
         blob: &DeletedPositionsBlob,
@@ -163,24 +165,32 @@ impl PendingDataFileRelease {
         let deleted = self
             .key
             .cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
-        self.release(delete_queues, deleted);
+        self.queue_row_groups(delete_queues, deleted);
         Ok(())
     }
 
-    /// Release the data file with `encoding`, every position gathered of
-    /// it: they are written into the cache of deleted rows in place of what
-    /// it kept of the data file, where the data file's row groups read them.
-    fn release_with_gathered(self, delete_queues: &ScanDeleteQueues, encoding: &RoaringEncoding) {
+    /// Queue the data file's row groups with `encoding`, every position
+    /// gathered of it: they are written into the cache of deleted rows in
+    /// place of what it kept of the data file, where the data file's row
+    /// groups read them.
+    fn cache_gathered_and_queue_row_groups(
+        self,
+        delete_queues: &ScanDeleteQueues,
+        encoding: &RoaringEncoding,
+    ) {
         let deleted = self
             .key
             .cache_deleted_rows(memory_ctx().deleted_rows_cache(), encoding);
-        self.release(delete_queues, deleted);
+        self.queue_row_groups(delete_queues, deleted);
     }
 
-    /// Queue the data file's row groups, each holding `deleted`, the data
-    /// file's deleted rows.
-    fn release(self, delete_queues: &ScanDeleteQueues, deleted: DeletionBitmap) {
-        delete_queues.release(self.data_file_awaiting_deletes, &Arc::new(deleted));
+    /// Queue the data file's row groups, each holding `deleted_rows`, the
+    /// data file's deleted rows.
+    fn queue_row_groups(self, delete_queues: &ScanDeleteQueues, deleted_rows: DeletionBitmap) {
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            self.data_file_awaiting_deletes,
+            &Arc::new(deleted_rows),
+        );
         // The data file counts against the budget until its row groups are
         // queued.
         drop(self.read_ahead_charge);
@@ -193,8 +203,8 @@ impl PendingDataFileRelease {
 ///
 /// It counts the parts still to come: a delete file whose bytes are not
 /// cut into row groups yet, and each row group of one not decoded to its
-/// last row. Once none is left the data file is released: its row groups
-/// are queued, holding the positions.
+/// last row. Once none is left the data file's row groups are queued,
+/// holding the positions.
 pub(crate) struct DataFileDeletesInProgress {
     /// One bit per row of the data file, held in ring memory from the first
     /// part gathered: a data file whose positions are read and wait to be
@@ -207,16 +217,16 @@ pub(crate) struct DataFileDeletesInProgress {
     cached_rows: Option<DeletionBitmap>,
     /// How many rows the data file stores, deleted ones included.
     file_row_count: u64,
-    /// `None` once the data file is released.
-    pending_release: Mutex<Option<PendingDataFileRelease>>,
+    /// `None` once the data file's row groups are queued.
+    data_file_with_deletes_being_read: Mutex<Option<DataFileWithDeletesBeingRead>>,
 }
 
 impl DataFileDeletesInProgress {
-    /// The deletes of the data file `pending_release` releases, to be
-    /// gathered from `delete_file_count` delete files on top of
+    /// The deletes of the data file of `data_file_with_deletes_being_read`,
+    /// to be gathered from `delete_file_count` delete files on top of
     /// `cached_rows`, the rows of its other delete files.
     pub(crate) fn new(
-        pending_release: PendingDataFileRelease,
+        data_file_with_deletes_being_read: DataFileWithDeletesBeingRead,
         delete_file_count: usize,
         cached_rows: Option<DeletionBitmap>,
     ) -> Self {
@@ -224,10 +234,10 @@ impl DataFileDeletesInProgress {
             bitmap_builder: OnceLock::new(),
             parts_left: AtomicUsize::new(delete_file_count),
             cached_rows,
-            file_row_count: pending_release
+            file_row_count: data_file_with_deletes_being_read
                 .data_file_awaiting_deletes
                 .get_file_row_count(),
-            pending_release: Mutex::new(Some(pending_release)),
+            data_file_with_deletes_being_read: Mutex::new(Some(data_file_with_deletes_being_read)),
         }
     }
 
@@ -259,11 +269,11 @@ impl DataFileDeletesInProgress {
     }
 
     /// Count one part as gathered: a delete file cut into its row groups,
-    /// or a row group of one decoded to its last row. The last one releases
-    /// the data file with the positions gathered, and the ring memory they
-    /// were gathered in is given back with `self`. A part adds its
-    /// positions before it counts as gathered, so the count orders every
-    /// part's positions before the release.
+    /// or a row group of one decoded to its last row. The last one queues
+    /// the data file's row groups with the positions gathered, and the ring
+    /// memory they were gathered in is given back with `self`. A part adds
+    /// its positions before it counts as gathered, so the count orders
+    /// every part's positions before the row groups are queued.
     fn finish_part(
         &self,
         delete_queues: &ScanDeleteQueues,
@@ -275,9 +285,15 @@ impl DataFileDeletesInProgress {
         // A data file whose every delete file held no position has none
         // started yet.
         let encoding = self.get_or_create_bitmap_builder(allocator)?.encode();
-        let pending_release = self.pending_release.lock().unwrap().take();
-        let pending_release = pending_release.expect("a data file is released once");
-        pending_release.release_with_gathered(delete_queues, &encoding);
+        let data_file_with_deletes_being_read = self
+            .data_file_with_deletes_being_read
+            .lock()
+            .unwrap()
+            .take();
+        let data_file_with_deletes_being_read =
+            data_file_with_deletes_being_read.expect("a data file's row groups are queued once");
+        data_file_with_deletes_being_read
+            .cache_gathered_and_queue_row_groups(delete_queues, &encoding);
         Ok(())
     }
 }
@@ -321,8 +337,8 @@ impl UnaryFactory<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpenerFa
 }
 
 /// Takes each read of deleted positions a fetcher hands on. A blob is the
-/// positions of its data file, which is released with them. A delete file
-/// is cut into its row groups, which are sent on to be decoded.
+/// positions of its data file, whose row groups are queued with them. A
+/// delete file is cut into its row groups, which are sent on to be decoded.
 pub(crate) struct DeletedPositionsOpener {
     delete_queues: ScanDeleteQueues,
     delete_file_decoding: Option<DeleteFileDecoding>,
@@ -342,9 +358,9 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
             FetchedPositions::Blob {
                 blob,
                 bytes,
-                pending_release,
-            } => pending_release
-                .release_with_blob(&self.delete_queues, &blob, bytes)
+                data_file_with_deletes_being_read,
+            } => data_file_with_deletes_being_read
+                .cache_blob_and_queue_row_groups(&self.delete_queues, &blob, bytes)
                 .map_err(dispatch::UnaryError::Operator),
             FetchedPositions::ParquetFile {
                 delete_file,

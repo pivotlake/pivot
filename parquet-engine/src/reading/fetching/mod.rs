@@ -69,9 +69,9 @@ impl<ReadsReceiverFactory> RowGroupFetcherFactory<ReadsReceiverFactory> {
     }
 
     /// Have the fetcher read the deleted positions of a table scan's data
-    /// files, which it takes and releases through `delete_queues`, and hand
-    /// each read that has come back on through `fetched_positions`, for any
-    /// worker to decode.
+    /// files, which it takes through `delete_queues` and whose row groups
+    /// it queues there, and hand each read that has come back on through
+    /// `fetched_positions`, for any worker to decode.
     pub(crate) fn enable_deleted_positions_reads(
         mut self,
         delete_queues: ScanDeleteQueuesFactory,

@@ -314,7 +314,7 @@ pub struct DataFileAwaitingDeletes {
     /// The row groups, in the order the scan claims them.
     row_groups: Vec<QueryRowGroupMetadata>,
     /// The data file's place in a Top-N scan's allowance of outstanding
-    /// claims, held until its row groups are released.
+    /// claims, held until its row groups are queued with its deleted rows.
     reservation: Option<SpeculationReservation>,
     /// The data file's index among the scan's
     /// [planned data files](ScanQueues::planned_data_files).
@@ -416,8 +416,8 @@ enum ClaimKind {
         queues: Arc<LazyScanQueues>,
         index: usize,
     },
-    /// A row group of a released data file, which holds its data file's
-    /// deleted rows. Its metadata was built with the data file's.
+    /// A row group that holds its data file's deleted rows, pinned. Its
+    /// metadata was built with the data file's.
     RowGroupWithPinnedDeletes(QueryRowGroupMetadata),
     /// A data file whose deleted positions its row groups wait for.
     DataFileAwaitingDeletes(ClaimedDataFile),
@@ -593,14 +593,14 @@ const PINNED_DELETES_QUEUE_PARTS: usize = 16;
 /// groups of data files whose deletes are at hand, each holding its data
 /// file's deleted rows.
 ///
-/// Many workers release data files at the same moment, each pushing a data
-/// file's row groups one after the other, and pushes to one [`Injector`]
+/// Many workers queue the row groups of data files at the same moment, each
+/// pushing a data file's one after the other, and pushes to one [`Injector`]
 /// retry against one another until most of a push is retries. So the queue
 /// is in parts: a worker pushes to the part its index falls on, and a claim
 /// looks through the parts starting at the claiming worker's own.
 ///
 /// A scan with no data file whose deleted positions are still to be read
-/// releases none: its queues have no part and stay empty.
+/// queues none: its queues have no part and stay empty.
 struct PinnedDeletesQueue<T> {
     parts: Box<[Injector<T>]>,
     queued: QueuedCount,
@@ -628,7 +628,7 @@ impl<T> PinnedDeletesQueue<T> {
     fn push(&self, item: T) {
         assert!(
             !self.parts.is_empty(),
-            "a scan pushes the row groups of a data file it released to a queue in parts"
+            "a scan pushes row groups with pinned deletes to a queue in parts"
         );
         // Counted before it is pushed, so the count is never below what the
         // parts hold: a claim may look for an item that is not there yet,
@@ -999,18 +999,18 @@ impl ScanQueues {
     }
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
-    /// `deleted`, every position deleted from it, is at hand: each holds the
-    /// positions from here on, and goes to its node's
+    /// `deleted_rows`, every position deleted from it, is at hand: each
+    /// holds the positions from here on, and goes to its node's
     /// `row_groups_with_pinned_deletes` of what is expected to be in memory
     /// when the decompressed cache holds pages of it, of the expected reads
     /// otherwise. One worker is woken near each
     /// node that is handed a row group, and a worker that claims one wakes
     /// the next while more wait (see
     /// [`Self::admit_row_group_with_pinned_deletes_unless_pruned`]).
-    fn release(
+    fn queue_row_groups_with_pinned_deletes(
         &self,
         data_file_awaiting_deletes: DataFileAwaitingDeletes,
-        deleted: &Arc<DeletionBitmap>,
+        deleted_rows: &Arc<DeletionBitmap>,
     ) {
         let DataFileAwaitingDeletes {
             row_groups,
@@ -1021,7 +1021,7 @@ impl ScanQueues {
         let mut nodes_to_notify =
             vec![false; self.expected_reads.row_groups_with_pinned_deletes.len()];
         for mut row_group in row_groups {
-            row_group.hold_deleted_rows(deleted);
+            row_group.hold_deleted_rows(deleted_rows);
             let metadata = row_group.get_metadata();
             let node = self.affinity_nodes[row_group.index()];
             if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
@@ -1046,8 +1046,9 @@ impl ScanQueues {
     /// Claim a row group with pinned deletes, one that holds its data
     /// file's deleted rows: `None` (and the ticket released) when the
     /// row-group filter [prunes](Self::prune) it. While more of them wait at
-    /// `node`, the claiming worker's, one more worker is woken for them: a
-    /// release wakes one worker however many row groups it queues.
+    /// `node`, the claiming worker's, one more worker is woken for them:
+    /// queuing a data file's row groups wakes one worker near a node however
+    /// many of them the node is handed.
     fn admit_row_group_with_pinned_deletes_unless_pruned(
         &self,
         row_group: QueryRowGroupMetadata,
@@ -1246,8 +1247,10 @@ impl ScanQueues {
 impl ScanDeleteQueues {
     /// The deleted rows of `data_file_awaiting_deletes`, claimed from what is
     /// expected to be in memory, when the cache of deleted rows keeps them
-    /// whole (see [`ScanQueues::find_cached_deleted_rows`]). The data file
-    /// is then [released](Self::release) with them, and otherwise
+    /// whole (see [`ScanQueues::find_cached_deleted_rows`]). The data
+    /// file's row groups are then
+    /// [queued with them](Self::queue_row_groups_with_pinned_deletes), and
+    /// otherwise the data file is
     /// [queued for a read](Self::queue_deleted_rows_cache_miss).
     pub fn find_cached_deleted_rows(
         &self,
@@ -1290,16 +1293,16 @@ impl ScanDeleteQueues {
     }
 
     /// Queue the row groups of `data_file_awaiting_deletes` now that
-    /// `deleted`, every position deleted from it, is at hand (see
-    /// [`ScanQueues::release`]).
-    pub fn release(
+    /// `deleted_rows`, every position deleted from it, is at hand (see
+    /// [`ScanQueues::queue_row_groups_with_pinned_deletes`]).
+    pub fn queue_row_groups_with_pinned_deletes(
         &self,
         data_file_awaiting_deletes: DataFileAwaitingDeletes,
-        deleted: &Arc<DeletionBitmap>,
+        deleted_rows: &Arc<DeletionBitmap>,
     ) {
         let queues = self.queues.get();
         let queues = queues.expect("a file is claimed from the queues once they are filled");
-        queues.release(data_file_awaiting_deletes, deleted);
+        queues.queue_row_groups_with_pinned_deletes(data_file_awaiting_deletes, deleted_rows);
     }
 
     /// Keep `fetched`, a read of deleted positions that has come back to
@@ -1508,7 +1511,7 @@ fn find_awaited_deletes<'a>(
 ///   [`DeletedRowsKey::peek_is_cached_whole`]), which is asked once for such a
 ///   file, pins nothing and leaves the order the caches evict in as it was.
 ///   The fetcher of the worker that claims the file asks the cache for the
-///   rows (see [`ScanQueues::find_cached_deleted_rows`]), and releases the
+///   rows (see [`ScanQueues::find_cached_deleted_rows`]), and queues the
 ///   file's row groups with them.
 /// - In the expected reads otherwise. Whoever claims the file reads the
 ///   positions.
@@ -1936,7 +1939,7 @@ impl Receiver<ScanClaim> for ReadInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reading::deleted_positions::{DeletedRowsKey, PendingDataFileRelease};
+    use crate::reading::deleted_positions::{DataFileWithDeletesBeingRead, DeletedRowsKey};
     use crate::test_utils::{build_unread_deletes, dummy_row_group, read_bitmap_of};
     use crate::types::columns::TableColumns;
     use crate::types::deletes::DeleteFile;
@@ -2770,10 +2773,10 @@ mod tests {
     }
 
     /// The row groups `in_memory` hands a worker's fetcher until it has
-    /// nothing left. A file it hands out is released with its deleted rows
-    /// where the cache keeps them whole, so its row groups in memory follow
-    /// as row groups, and is queued among the deleted-rows cache misses
-    /// where it does not.
+    /// nothing left. A file it hands out has its row groups queued with its
+    /// deleted rows where the cache keeps them whole, so those in memory
+    /// follow as row groups, and is queued among the deleted-rows cache
+    /// misses where it does not.
     fn drain_in_memory_row_groups(
         in_memory: &InMemoryInjector,
         delete_queues: &ScanDeleteQueues,
@@ -2784,9 +2787,10 @@ mod tests {
                 FetcherInput::RowGroup(row_group) => Some(row_group),
                 FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
                     match delete_queues.find_cached_deleted_rows(&data_file_awaiting_deletes) {
-                        Some(deleted_rows) => {
-                            delete_queues.release(data_file_awaiting_deletes, &deleted_rows)
-                        }
+                        Some(deleted_rows) => delete_queues.queue_row_groups_with_pinned_deletes(
+                            data_file_awaiting_deletes,
+                            &deleted_rows,
+                        ),
                         None => {
                             delete_queues.queue_deleted_rows_cache_miss(data_file_awaiting_deletes)
                         }
@@ -2842,7 +2846,7 @@ mod tests {
     }
 
     #[test]
-    fn the_row_groups_of_a_released_file_are_claimed_before_the_reads_left() {
+    fn the_row_groups_queued_with_pinned_deletes_are_claimed_before_the_reads_left() {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
         let order = ScanOrder {
@@ -2856,7 +2860,10 @@ mod tests {
             panic!("the file stands first in the key's order");
         };
 
-        delete_queues.release(data_file_awaiting_deletes, &Arc::new(build_empty_bitmap()));
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            data_file_awaiting_deletes,
+            &Arc::new(build_empty_bitmap()),
+        );
         let claimed = drain_reads(&reads);
 
         assert_eq!(claimed, vec![vec![0], vec![1], vec![2]]);
@@ -2864,7 +2871,8 @@ mod tests {
     }
 
     #[test]
-    fn the_cached_row_groups_of_a_released_file_are_claimed_before_those_that_waited_for_nothing() {
+    fn the_cached_row_groups_queued_with_pinned_deletes_are_claimed_before_those_that_waited_for_nothing()
+     {
         let deletes = build_unread_deletes();
         let table = table_with_deletes(&[Some(&deletes), Some(&deletes), None]);
         for cached in [0, 2] {
@@ -2884,7 +2892,10 @@ mod tests {
             panic!("the file stands first among the reads");
         };
 
-        delete_queues.release(data_file_awaiting_deletes, &Arc::new(build_empty_bitmap()));
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            data_file_awaiting_deletes,
+            &Arc::new(build_empty_bitmap()),
+        );
         let claimed_in_memory: Vec<usize> = drain_in_memory_row_groups(&in_memory, &delete_queues)
             .iter()
             .map(QueryRowGroupMetadata::index)
@@ -3222,13 +3233,16 @@ mod tests {
         let is_scan_drained = !delete_queues.has_row_groups_awaiting_deletes();
         let data_file_awaiting_deletes = delete_queues.take_deleted_rows_cache_miss().unwrap();
         let row_groups_left_to_the_fetcher = data_file_awaiting_deletes.row_groups().len();
-        delete_queues.release(data_file_awaiting_deletes, &Arc::new(build_empty_bitmap()));
-        let claimed_once_released = drain_in_memory_row_groups(&in_memory, &delete_queues);
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            data_file_awaiting_deletes,
+            &Arc::new(build_empty_bitmap()),
+        );
+        let claimed_once_queued = drain_in_memory_row_groups(&in_memory, &delete_queues);
 
         assert!(claimed_before_the_read.is_empty() && !is_scan_drained);
         assert_eq!(row_groups_left_to_the_fetcher, 2);
-        assert_eq!(claimed_once_released.len(), 1);
-        assert_eq!(claimed_once_released[0].index(), 0);
+        assert_eq!(claimed_once_queued.len(), 1);
+        assert_eq!(claimed_once_queued[0].index(), 0);
         assert_eq!(drain_reads(&reads), vec![vec![1]]);
         assert!(!delete_queues.has_row_groups_awaiting_deletes());
     }
@@ -3355,12 +3369,15 @@ mod tests {
         else {
             panic!("every file's deleted positions are still to be read");
         };
-        delete_queues.release(data_file_awaiting_deletes, &Arc::new(build_empty_bitmap()));
-        let claimed_once_released = drain_reads(&reads);
+        delete_queues.queue_row_groups_with_pinned_deletes(
+            data_file_awaiting_deletes,
+            &Arc::new(build_empty_bitmap()),
+        );
+        let claimed_once_queued = drain_reads(&reads);
 
         assert_eq!(claimed.len(), SPECULATION_ALLOWANCE_FLOOR - 1);
         assert_eq!(
-            claimed_once_released,
+            claimed_once_queued,
             vec![vec![SPECULATION_ALLOWANCE_FLOOR - 1]]
         );
     }
@@ -3416,7 +3433,7 @@ mod tests {
         let fetched = FetchedPositions::Blob {
             blob: blob.clone(),
             bytes: Vec::new(),
-            pending_release: PendingDataFileRelease::new(
+            data_file_with_deletes_being_read: DataFileWithDeletesBeingRead::new(
                 data_file_awaiting_deletes,
                 read_ahead_charge,
                 key,

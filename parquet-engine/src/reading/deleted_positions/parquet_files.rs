@@ -237,8 +237,8 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 /// into those of the data file they are deleted from. A batch names its row
 /// group in the column the decoder adds after the delete file's own (see
 /// [`global_row_group`]), and holds at least one row: a decoder sends no
-/// batch without one. It sends nothing on: a data file whose positions
-/// are all gathered is released to the scan's fetchers.
+/// batch without one. It sends nothing on: the row groups of a data file
+/// whose positions are all gathered are queued for the scan's fetchers.
 pub(crate) struct DeletedPositionsCollector {
     /// The row group of the latest batch, under its index: a worker mostly
     /// takes one row group's batches one after another. `None` before the
@@ -284,7 +284,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
         (row_group.collect)(&batch, bitmap_builder).map_err(dispatch::UnaryError::Operator)?;
         // The positions are collected before their rows count as such: the
         // last row of the last row group of the data file's delete files
-        // releases the data file.
+        // queues the data file's row groups.
         let rows = batch.num_rows();
         if row_group.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
             self.latest_row_group = None;
