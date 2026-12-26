@@ -140,8 +140,8 @@ where
     }
 }
 
-/// The decompress → cut → decode stages, appended onto the stage that
-/// splits each row group into its compressed pages.
+/// Decompress each page and return it to the worker that claimed the read
+/// so that worker can assemble decode ranges for the entire row group.
 fn decode_pages(
     pages: OperatorSpec<CompressedPage, impl OperatorFactory<CompressedPage> + 'static>,
     page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
@@ -152,71 +152,54 @@ fn decode_pages(
 ) -> RecordBatchOperatorSpec {
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
-    let ranges = cut_pages(
-        pages,
+    let decompressed = pages.chain(
         page_channels,
-        populate_page_cache,
-        eq_predicates,
-        outstanding_row_groups,
-    );
-    // A worker takes its own row groups' ranges oldest first, so it
-    // follows each row group as one stream; a peer with nothing to do
-    // takes the oldest range waiting on another worker.
-    let decoded = ranges.chain(
-        stealable_fifo::<DecodeRange>(topology)
-            .into_iter()
-            .collect(),
         (0..n)
-            .map(|_| DecoderFactory {
-                batch_size: RECORD_BATCH_SIZE,
-                add_row_group_metadata,
-                allocator: Arc::new(WorkerAllocator::new()),
+            .map(|_| DecompressorFactory {
+                use_page_cache: populate_page_cache,
             })
             .collect(),
     );
-    RecordBatchOperatorSpec::from_spec(decoded)
-}
-
-/// The decompress → cut stages, appended onto the stage that splits each row
-/// group into its compressed pages: the ranges each row group is decoded by.
-/// Each page is decompressed and returned to the worker that claimed the
-/// read, so that worker can assemble the ranges of the entire row group.
-///
-/// A worker's cutter builds its dictionaries, which live as long as their
-/// row group, out of an allocator of its own, apart from the one the stage
-/// decoding the ranges builds its batches out of, which usually die before
-/// the next one is built. Kept apart, a dictionary never pins the buffer the
-/// batches cycle through, so the decoder keeps rewriting the same
-/// cache-resident bytes.
-fn cut_pages(
-    pages: OperatorSpec<CompressedPage, impl OperatorFactory<CompressedPage> + 'static>,
-    page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
-    populate_page_cache: bool,
-    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
-    outstanding_row_groups: Option<Arc<AtomicUsize>>,
-) -> OperatorSpec<DecodeRange, impl OperatorFactory<DecodeRange> + 'static> {
-    let n = pages.dispatcher().worker_count();
-    pages
-        .chain(
-            page_channels,
-            (0..n)
-                .map(|_| DecompressorFactory {
-                    use_page_cache: populate_page_cache,
-                })
-                .collect(),
-        )
+    // Two allocators per worker: one for the dictionaries its range cutter
+    // builds, which live as long as their row group, and one for the batches
+    // its decoder emits, which usually die before the next one is built. Kept
+    // apart, a dictionary never pins the buffer the batches cycle through, so
+    // the decoder keeps rewriting the same cache-resident bytes.
+    let dictionary_allocators: Vec<Arc<WorkerAllocator>> =
+        (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
+    let batch_allocators: Vec<Arc<WorkerAllocator>> =
+        (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
+    let decoded = decompressed
         .chain(
             return_to_worker_mpsc::<DecompressedPage>(n)
                 .into_iter()
                 .collect(),
-            (0..n)
-                .map(|_| RangeCutterFactory {
+            dictionary_allocators
+                .into_iter()
+                .map(|allocator| RangeCutterFactory {
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
-                    allocator: Arc::new(WorkerAllocator::new()),
+                    allocator,
                 })
                 .collect(),
         )
+        // A worker takes its own row groups' ranges oldest first, so it
+        // follows each row group as one stream; a peer with nothing to do
+        // takes the oldest range waiting on another worker.
+        .chain(
+            stealable_fifo::<DecodeRange>(topology)
+                .into_iter()
+                .collect(),
+            batch_allocators
+                .into_iter()
+                .map(|allocator| DecoderFactory {
+                    batch_size: RECORD_BATCH_SIZE,
+                    add_row_group_metadata,
+                    allocator,
+                })
+                .collect(),
+        );
+    RecordBatchOperatorSpec::from_spec(decoded)
 }
 
 /// A [`RecordBatchOperatorSpec`] that scans a Parquet table.
@@ -494,31 +477,21 @@ fn gather_deleted_positions(
         stealable::<RowGroupBuffer>(topology).into_iter().collect(),
         IndexerFactory::create_for_workers(n),
     );
-    let ranges = cut_pages(
+    let batches = decode_pages(
         pages,
         stealable(topology).into_iter().collect(),
         // The row groups of these files skip the decompressed cache
         // themselves (see `QueryRowGroupMetadata::skip_decompressed_cache`).
         true,
+        // A batch names its row group to the stage that collects its
+        // positions.
+        true,
         Arc::new(Vec::new()),
         // No scan throttles its claims against the row groups of these files.
         None,
     );
-    let batches = ranges.chain(
-        stealable_fifo::<DecodeRange>(topology)
-            .into_iter()
-            .collect(),
-        (0..n)
-            .map(|_| DecoderFactory {
-                batch_size: RECORD_BATCH_SIZE,
-                // A batch names its row group to the stage that collects its
-                // positions.
-                add_row_group_metadata: true,
-                allocator: Arc::new(WorkerAllocator::new()),
-            })
-            .collect(),
-    );
-    let gathered = batches.chain(
+    let (dispatcher, decoders) = batches.into_parts();
+    let gathered = OperatorSpec::new(dispatcher, decoders).chain(
         stealable::<RecordBatch>(topology).into_iter().collect(),
         (0..n)
             .map(|_| DeletedPositionsCollectorFactory {
