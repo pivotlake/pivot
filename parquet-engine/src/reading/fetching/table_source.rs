@@ -1350,20 +1350,6 @@ impl ScanDeleteQueues {
         })
     }
 
-    /// Whether the scan's claims are throttled while a Top-N boundary
-    /// converges.
-    pub fn is_top_n_throttled(&self) -> bool {
-        self.queues.is_top_n_throttled
-    }
-
-    /// Whether this worker's node has something expected in memory left to
-    /// claim, planned or with pinned deletes. Queues still to be filled have
-    /// none to take yet.
-    pub fn has_in_memory_work_at_own_node(&self) -> bool {
-        let queues = self.queues.get();
-        queues.is_some_and(|queues| queues.has_in_memory_work_at(self.numa_node_idx))
-    }
-
     /// Whether a row group still waits for its file's deleted rows: no
     /// worker is done while one does, as any of them may be the one to read
     /// the positions it turns out to need. Queues still to be filled may
@@ -1421,10 +1407,6 @@ struct LazyScanQueues {
     /// Fills the queues; taken by the one worker that runs it.
     fill: Mutex<Option<FillScanQueues>>,
     filled: OnceLock<ScanQueues>,
-    /// Whether the scan's claims are throttled while a Top-N boundary
-    /// converges: known from the scan's order, so before the queues, which
-    /// hold the throttle, are filled.
-    is_top_n_throttled: bool,
 }
 
 type FillScanQueues = Box<dyn FnOnce() -> ScanQueues + Send>;
@@ -1572,7 +1554,6 @@ pub fn create_scan_source(
     let queues = Arc::new(LazyScanQueues {
         fill: Mutex::new(Some(fill)),
         filled: OnceLock::new(),
-        is_top_n_throttled: outstanding_row_groups.is_some(),
     });
     ScanSource {
         in_memory_injector: InMemoryInjectorFactory {

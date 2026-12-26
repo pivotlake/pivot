@@ -475,7 +475,7 @@ where
     }
 
     /// Keep what has come back until the worker's CPU turn reaches the
-    /// fetcher with no in-memory row group to take (see [`run`](Self::run)).
+    /// fetcher with no in-memory row group claimed (see [`run`](Self::run)).
     fn process_read_response(
         &mut self,
         _sender: &mut dyn Sender<RowGroupBuffer>,
@@ -500,9 +500,7 @@ where
     /// The worker's CPU turn with no in-memory row group of its node
     /// claimed. Hand on a read of deleted positions that has come back.
     /// Otherwise ask for the next read while the budget has room and, in
-    /// the same turn, send on a row group whose read is back. A scan that
-    /// reads deletes and has no Top-N throttle sends none on while the node
-    /// has an in-memory row group still to take.
+    /// the same turn, send on a row group whose read is back.
     fn run(
         &mut self,
         sender: &mut dyn Sender<RowGroupBuffer>,
@@ -514,16 +512,6 @@ where
             return Ok(WorkStatus::Ran);
         }
         let read_status = self.issue_next_read(io)?;
-        // An in-memory row group goes first: decoding what a read brought
-        // back can evict its cached pages. A Top-N scan does not wait for
-        // one: its throttle may refuse a worker a queued row group until
-        // the fetched one gives its slot back.
-        if let Some(delete_reads) = &self.delete_reads
-            && !delete_reads.delete_queues.is_top_n_throttled()
-            && delete_reads.delete_queues.has_in_memory_work_at_own_node()
-        {
-            return Ok(read_status);
-        }
         match self.next_ready_read() {
             Some(row_group_buffer) => {
                 let request_number = row_group_buffer.metadata.request_number;
