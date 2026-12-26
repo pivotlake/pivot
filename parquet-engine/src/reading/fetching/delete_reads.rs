@@ -58,7 +58,7 @@ pub(super) struct DeleteReadState {
     /// more delete files than that.
     queued_delete_files: VecDeque<(DeleteFile, Arc<DataFileDeletesInProgress>)>,
     /// The reads of positions on their way.
-    in_flight: HashMap<ReadRequestId, InFlightPositionsRead>,
+    delete_reads_in_flight: HashMap<ReadRequestId, InFlightPositionsRead>,
 }
 
 /// Builds one worker's [`DeleteReadState`].
@@ -79,7 +79,7 @@ impl DeleteReadStateFactory {
             delete_queues: self.delete_queues.build(),
             fetched_sender: self.fetched_positions.build_sender(),
             queued_delete_files: VecDeque::new(),
-            in_flight: HashMap::new(),
+            delete_reads_in_flight: HashMap::new(),
         }
     }
 }
@@ -245,7 +245,7 @@ impl DeleteReadState {
             blob,
             data_file_with_deletes_being_read,
         };
-        self.in_flight.insert(id, read);
+        self.delete_reads_in_flight.insert(id, read);
         Ok(())
     }
 
@@ -279,15 +279,15 @@ impl DeleteReadState {
             open_delete_file,
             shared_deleted_positions,
         };
-        self.in_flight.insert(id, read);
+        self.delete_reads_in_flight.insert(id, read);
         Ok(())
     }
 
     /// Keep the read of positions `response` answers with those that have
     /// come back to the workers of this one's node, until a fetcher hands
     /// it on.
-    pub(super) fn keep_positions_read(&mut self, response: ReadResponse) {
-        let read = self.in_flight.remove(&response.id());
+    pub(super) fn keep_delete_read_response(&mut self, response: ReadResponse) {
+        let read = self.delete_reads_in_flight.remove(&response.id());
         let fetched = match read.expect("response for an unknown read") {
             InFlightPositionsRead::Blob {
                 blob,
@@ -327,7 +327,7 @@ impl DeleteReadState {
     /// back and waiting to be handed on: the fetcher is not finished while
     /// one is.
     pub(super) fn has_unfinished_reads(&self) -> bool {
-        !self.in_flight.is_empty()
+        !self.delete_reads_in_flight.is_empty()
             || !self.queued_delete_files.is_empty()
             || self.delete_queues.has_fetched_positions_to_hand_on()
     }

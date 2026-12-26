@@ -132,9 +132,9 @@
 //!    turns, whatever room the budget has: the charge already counts their
 //!    bytes.
 //! 4. A read that comes back is kept in the scan's queues, by the node of
-//!    the worker it came back to (`keep_positions_read`). A fetcher hands it
-//!    on on its CPU turn (`try_hand_on_fetched_positions`); a plain scan
-//!    does not while its node has an in-memory row group to take.
+//!    the worker it came back to (`keep_delete_read_response`). A fetcher
+//!    hands it on on its CPU turn (`try_hand_on_fetched_positions`); a plain
+//!    scan does not while its node has an in-memory row group to take.
 //! 5. The stages of [`crate::reading::deleted_positions`] take it, on any
 //!    worker. A blob is checked: it is the data file's bitmap. A delete file
 //!    is decoded, and its positions are added to the one bitmap the data
@@ -224,7 +224,7 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     delete_reads: Option<DeleteReadState>,
     /// The reads of row groups on their way, each with what it counts
     /// against the worker's read-ahead budget.
-    in_flight: HashMap<ReadRequestId, (RowGroupRequest, ReadAheadCharge)>,
+    row_group_reads_in_flight: HashMap<ReadRequestId, (RowGroupRequest, ReadAheadCharge)>,
     /// Shared across workers of one ordered scan. Other scans send in completion order.
     release_order: Option<Arc<ReleaseOrder>>,
     /// Completed reads, still compressed and charged to the read-ahead budget.
@@ -254,7 +254,7 @@ impl<R> RowGroupFetcher<R> {
             populate_cache,
             row_group_cache_misses,
             delete_reads,
-            in_flight: HashMap::new(),
+            row_group_reads_in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
             custom_stat_sender,
@@ -390,7 +390,8 @@ impl<R> RowGroupFetcher<R> {
                     compressed_cache,
                 )?
             };
-            self.in_flight.insert(id, (request, read_ahead_charge));
+            self.row_group_reads_in_flight
+                .insert(id, (request, read_ahead_charge));
         }
         Ok(())
     }
@@ -481,10 +482,12 @@ where
         _io: &mut OperatorIO,
         response: ReadResponse,
     ) -> dispatch::UnaryResult<()> {
-        let Some((request, read_ahead_charge)) = self.in_flight.remove(&response.id()) else {
+        let Some((request, read_ahead_charge)) =
+            self.row_group_reads_in_flight.remove(&response.id())
+        else {
             let delete_reads = self.delete_reads.as_mut();
             let delete_reads = delete_reads.expect("response for an unknown read");
-            delete_reads.keep_positions_read(response);
+            delete_reads.keep_delete_read_response(response);
             return Ok(());
         };
         self.fetched_row_groups
@@ -530,7 +533,7 @@ where
 
     fn finish(&mut self, _sender: &mut dyn Sender<RowGroupBuffer>) -> dispatch::UnaryResult<bool> {
         let delete_reads = self.delete_reads.as_ref();
-        Ok(self.in_flight.is_empty()
+        Ok(self.row_group_reads_in_flight.is_empty()
             && self.fetched_row_groups.is_empty()
             && delete_reads.is_none_or(|delete_reads| !delete_reads.has_unfinished_reads()))
     }
