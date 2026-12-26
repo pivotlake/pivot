@@ -29,7 +29,7 @@ use dispatch::{Built, BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFact
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// A delete file whose row groups are being decoded.
 struct DecodingDeleteFile {
@@ -276,10 +276,15 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 /// batch without one. It sends nothing on: the row groups of a data file
 /// whose positions are all gathered are queued for the scan's fetchers.
 pub(crate) struct DeletedPositionsCollector {
-    /// The delete file of the latest batch: a worker mostly takes one
-    /// delete file's batches one after another. `None` before the first
-    /// batch and once this worker collects the delete file's last row.
-    latest_delete_file: Option<Arc<DecodingDeleteFile>>,
+    /// The delete file of the latest batch, with the indices of its row
+    /// groups: a worker mostly takes one delete file's batches one after
+    /// another. `None` before the first batch and once this worker collects
+    /// the delete file's last row.
+    ///
+    /// The reference is weak, so that a worker that collected an earlier
+    /// batch of a delete file keeps neither it nor the positions gathered
+    /// for its data file alive once another worker collects its last row.
+    latest_delete_file: Option<(Range<usize>, Weak<DecodingDeleteFile>)>,
     delete_queues: ScanDeleteQueues,
     decoding_row_groups: Arc<DecodingRowGroups>,
     /// Carves the ring memory each data file's deleted positions are held
@@ -292,12 +297,20 @@ impl DeletedPositionsCollector {
     /// a batch just named.
     fn find_delete_file(&mut self, row_group_index: usize) -> Arc<DecodingDeleteFile> {
         match &self.latest_delete_file {
-            Some(delete_file) if delete_file.row_group_indices.contains(&row_group_index) => {
-                delete_file.clone()
+            Some((row_group_indices, delete_file))
+                if row_group_indices.contains(&row_group_index) =>
+            {
+                // A batch of a row group is yet to be collected, so its
+                // delete file has a row left and is still among the scan's
+                // decoding row groups.
+                delete_file
+                    .upgrade()
+                    .expect("a delete file with a row left to collect is still being decoded")
             }
             _ => {
                 let delete_file = self.decoding_row_groups.get(row_group_index);
-                self.latest_delete_file = Some(delete_file.clone());
+                let row_group_indices = delete_file.row_group_indices.clone();
+                self.latest_delete_file = Some((row_group_indices, Arc::downgrade(&delete_file)));
                 delete_file
             }
         }
