@@ -139,7 +139,9 @@ impl Decompressor {
 
     fn decompress_body(&mut self, page: &CompressedPage) -> Result<Vec<Bytes>> {
         let size = page.header.uncompressed_page_size as usize;
-        if !self.use_page_cache {
+        // A scan that keeps no page, and a row group that skips the
+        // decompressed cache in a scan that keeps the others'.
+        if !self.use_page_cache || !page.row_group.uses_decompressed_cache() {
             let allocator = self
                 .page_allocator
                 .get_or_insert_with(|| SlabAllocator::new(false));
