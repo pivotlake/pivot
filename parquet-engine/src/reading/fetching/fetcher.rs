@@ -482,16 +482,18 @@ where
         _io: &mut OperatorIO,
         response: ReadResponse,
     ) -> dispatch::UnaryResult<()> {
-        let Some((request, read_ahead_charge)) =
-            self.row_group_reads_in_flight.remove(&response.id())
-        else {
-            let delete_reads = self.delete_reads.as_mut();
-            let delete_reads = delete_reads.expect("response for an unknown read");
-            delete_reads.keep_delete_read_response(response);
-            return Ok(());
-        };
-        self.fetched_row_groups
-            .push_back(request.into_row_group_buffer(Some(response), Some(read_ahead_charge)));
+        match self.row_group_reads_in_flight.remove(&response.id()) {
+            Some((request, read_ahead_charge)) => {
+                let buffer = request.into_row_group_buffer(Some(response), Some(read_ahead_charge));
+                self.fetched_row_groups.push_back(buffer);
+            }
+            // A read that is not a row group's is a read of deletes.
+            None => {
+                let delete_reads = self.delete_reads.as_mut();
+                let delete_reads = delete_reads.expect("response for an unknown read");
+                delete_reads.keep_delete_read_response(response);
+            }
+        }
         Ok(())
     }
 
