@@ -42,11 +42,9 @@
 //!   a read (see [`ScanDeleteQueues`] and
 //!   [`crate::reading::deleted_positions`]).
 //!   Each goes to that queue of 1 when the decompressed cache holds pages
-//!   of it, of 3 otherwise, at its own node whichever worker queued it. A
-//!   data file taken from 1 has the first of its row groups with
-//!   cached pages handed straight to the worker that took it. The positions
-//!   are held by row groups alone, so a scan holds the positions of the data
-//!   files it is reading and of no other.
+//!   of it, of 3 otherwise, at its own node whichever worker queued it. The
+//!   positions are held by row groups alone, so a scan holds the positions
+//!   of the data files it is reading and of no other.
 //!
 //! An injector's `try_recv` makes one attempt at its worker's node: at the
 //! queue of row groups with pinned deletes when it is not empty, at the
