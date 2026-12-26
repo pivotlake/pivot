@@ -1206,14 +1206,10 @@ impl ScanQueues {
             && self.expected_in_memory.is_pinned_deletes_queue_empty()
     }
 
-    /// Whether a worker of `node` should take an in-memory row group before
-    /// the positions of one more file a worker of it read are decoded:
-    /// whether the node has one to take. A Top-N scan says no whatever is
-    /// queued: its throttle may keep a worker from
-    /// a row group that is there, and a file whose positions wait holds a
-    /// slot of the allowance the throttle counts.
-    fn should_prioritize_in_memory_work(&self, node: usize) -> bool {
-        !self.is_top_n_throttled() && !self.expected_in_memory.is_empty_at(node)
+    /// Whether `node` has something expected in memory left to claim,
+    /// planned or with pinned deletes.
+    fn has_in_memory_work_at(&self, node: usize) -> bool {
+        !self.expected_in_memory.is_empty_at(node)
     }
 
     /// Take the oldest read of deleted positions that waits at `node`.
@@ -1229,16 +1225,23 @@ impl ScanQueues {
 
     /// The nodes a worker of `node` hands reads of deleted positions on
     /// from, as the queues stand, its own first. None while its own node
-    /// has an in-memory row group to take: the worker that found none may
-    /// only have lost it to another. Nor a node that has one, whose reads
-    /// are taken first by its own workers or by this one.
+    /// has an in-memory row group to take, which goes before the positions
+    /// of one more file are decoded: the worker that found none may only
+    /// have lost it to another. Nor a node that has one, whose reads are
+    /// taken first by its own workers or by this one.
+    ///
+    /// A Top-N scan hands on from every node whatever is queued: its
+    /// throttle may refuse a worker a row group that is queued, and a file
+    /// whose positions wait holds a slot of the allowance the throttle
+    /// counts.
     fn find_nodes_to_hand_on_from(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
-        let is_own_node_held = self.should_prioritize_in_memory_work(node);
+        let is_top_n_throttled = self.is_top_n_throttled();
+        let is_own_node_held = !is_top_n_throttled && self.has_in_memory_work_at(node);
         let node_count = self.fetched_positions_by_node.len();
         (0..node_count)
             .filter(move |_| !is_own_node_held)
             .map(move |offset| (node + offset) % node_count)
-            .filter(|&candidate| !self.should_prioritize_in_memory_work(candidate))
+            .filter(move |&candidate| is_top_n_throttled || !self.has_in_memory_work_at(candidate))
     }
 
     /// Whether a worker of `node` has a read of deleted positions to hand
@@ -1323,9 +1326,10 @@ impl ScanDeleteQueues {
     /// Take the oldest read of deleted positions that has come back to a
     /// worker of this one's node, to hand it on, or with none waiting
     /// there, one that has come back to a worker of the next node in turn
-    /// that has one. None is taken while this worker's node has an
-    /// in-memory row group to take, nor is a read of a node that has one
-    /// (see [`ScanQueues::find_nodes_to_hand_on_from`]). Queues still to be
+    /// that has one. Unless the scan is a Top-N scan, none is taken while
+    /// this worker's node has an in-memory row group to take, nor is a read
+    /// of a node that has one (see
+    /// [`ScanQueues::find_nodes_to_hand_on_from`]). Queues still to be
     /// filled hold no read.
     pub(crate) fn take_fetched_positions_to_hand_on(&self) -> Option<FetchedPositions> {
         let queues = self.queues.get()?;
@@ -1346,13 +1350,18 @@ impl ScanDeleteQueues {
         })
     }
 
-    /// Whether this worker should take an in-memory row group before the
-    /// positions of one more file are decoded (see
-    /// [`ScanQueues::should_prioritize_in_memory_work`]). Queues still to
-    /// be filled have none to take yet.
-    pub fn should_prioritize_in_memory_work(&self) -> bool {
+    /// Whether the scan's claims are throttled while a Top-N boundary
+    /// converges.
+    pub fn is_top_n_throttled(&self) -> bool {
+        self.queues.is_top_n_throttled
+    }
+
+    /// Whether this worker's node has something expected in memory left to
+    /// claim, planned or with pinned deletes. Queues still to be filled have
+    /// none to take yet.
+    pub fn has_in_memory_work_at_own_node(&self) -> bool {
         let queues = self.queues.get();
-        queues.is_some_and(|queues| queues.should_prioritize_in_memory_work(self.numa_node_idx))
+        queues.is_some_and(|queues| queues.has_in_memory_work_at(self.numa_node_idx))
     }
 
     /// Whether a row group still waits for its file's deleted rows: no
@@ -1412,6 +1421,10 @@ struct LazyScanQueues {
     /// Fills the queues; taken by the one worker that runs it.
     fill: Mutex<Option<FillScanQueues>>,
     filled: OnceLock<ScanQueues>,
+    /// Whether the scan's claims are throttled while a Top-N boundary
+    /// converges: known from the scan's order, so before the queues, which
+    /// hold the throttle, are filled.
+    is_top_n_throttled: bool,
 }
 
 type FillScanQueues = Box<dyn FnOnce() -> ScanQueues + Send>;
@@ -1559,6 +1572,7 @@ pub fn create_scan_source(
     let queues = Arc::new(LazyScanQueues {
         fill: Mutex::new(Some(fill)),
         filled: OnceLock::new(),
+        is_top_n_throttled: outstanding_row_groups.is_some(),
     });
     ScanSource {
         in_memory_injector: InMemoryInjectorFactory {
