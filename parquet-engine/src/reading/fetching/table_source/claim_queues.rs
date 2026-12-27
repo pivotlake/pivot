@@ -7,7 +7,7 @@ use super::claims::{PlannedItem, ScanClaim};
 use super::scan_queues::{LazyScanQueues, ScanQueues};
 use super::speculation::SpeculationTicket;
 use crate::types::metadata::QueryRowGroupMetadata;
-use crossbeam_deque::{Injector, Steal};
+use crossbeam_deque::Injector;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,9 +18,9 @@ type NodeQueues<T> = Vec<PrefilledQueue<T>>;
 pub(super) trait ClaimQueue<T> {
     fn is_empty(&self) -> bool;
 
-    /// One attempt to take an item, which another worker at the queue may
-    /// defeat ([`Steal::Retry`]).
-    fn steal(&self) -> Steal<T>;
+    /// One attempt to take an item: `None` when the queue is empty or
+    /// another worker was at it.
+    fn try_take(&self) -> Option<T>;
 }
 
 /// A queue filled before any worker claims from it, which hands its items
@@ -58,12 +58,9 @@ impl<T: Copy> ClaimQueue<T> for PrefilledQueue<T> {
         self.next_index.0.load(Ordering::Relaxed) >= self.items.len()
     }
 
-    fn steal(&self) -> Steal<T> {
+    fn try_take(&self) -> Option<T> {
         let item_index = self.next_index.0.fetch_add(1, Ordering::Relaxed);
-        match self.items.get(item_index) {
-            Some(item) => Steal::Success(*item),
-            None => Steal::Empty,
-        }
+        self.items.get(item_index).copied()
     }
 }
 
@@ -73,8 +70,8 @@ impl<T> ClaimQueue<T> for Injector<T> {
         Injector::is_empty(self)
     }
 
-    fn steal(&self) -> Steal<T> {
-        Injector::steal(self)
+    fn try_take(&self) -> Option<T> {
+        self.steal().success()
     }
 }
 
@@ -217,8 +214,8 @@ impl SourceQueues {
 /// Claim one item of `queue`, a queue of `node`'s or another node's, for a
 /// worker of `node`: `None` when the scan is throttled, the queue is empty or
 /// another worker was at it, or the item claimed was pruned. A single
-/// non-spinning attempt, so a hot loop does not spin on `Steal::Retry`; the
-/// next call retries.
+/// attempt, so a hot loop does not spin on a queue another worker is at;
+/// the next call tries again.
 fn claim_one<T, C>(
     queues: &ScanQueues,
     queue: &impl ClaimQueue<T>,
@@ -231,12 +228,10 @@ fn claim_one<T, C>(
         return None;
     }
     let ticket = queues.acquire_speculation_ticket()?;
-    match queue.steal() {
-        Steal::Success(item) => admit(item, ticket),
-        // Dropping the ticket releases its reservation; the next call
-        // retries.
-        Steal::Retry | Steal::Empty => None,
-    }
+    // With no item taken, dropping the ticket releases its reservation; the
+    // next call tries again.
+    let item = queue.try_take()?;
+    admit(item, ticket)
 }
 
 /// Claim from the queues of every node, the one of `node` first, until an
@@ -249,19 +244,21 @@ fn claim_from_any_node<T, C>(
     mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<C>,
 ) -> Option<C> {
     let queue_count = node_queues.len();
-    // A ticket is acquired only once a non-empty queue is found; a lost
-    // steal race or a queue drained under us carries it to the next
-    // attempt rather than bouncing the reservation off the gate.
+    // A ticket is acquired only once a non-empty queue is found; an attempt
+    // another worker defeated, or a queue drained under us, carries it to
+    // the next attempt rather than bouncing the reservation off the gate.
     let mut ticket = None;
     for offset in 0..queue_count {
         let queue = &node_queues[(node + offset) % queue_count];
+        // An attempt that takes nothing comes back here: a drained queue
+        // ends the loop, and one another worker was at is tried again.
         while !queue.is_empty() {
             let held = match ticket.take() {
                 Some(held) => held,
                 None => queues.acquire_speculation_ticket()?,
             };
-            match queue.steal() {
-                Steal::Success(item) => {
+            match queue.try_take() {
+                Some(item) => {
                     // A pruned item released the ticket; keep claiming
                     // (back through the gate) rather than handing the
                     // worker a no-op.
@@ -269,11 +266,7 @@ fn claim_from_any_node<T, C>(
                         return Some(claimed);
                     }
                 }
-                Steal::Retry => ticket = Some(held),
-                Steal::Empty => {
-                    ticket = Some(held);
-                    break;
-                }
+                None => ticket = Some(held),
             }
         }
     }
@@ -288,7 +281,7 @@ mod tests {
     fn a_prefilled_queue_hands_out_its_items_in_the_order_it_was_filled_in() {
         let queue = PrefilledQueue::new(vec![7, 3, 5]);
 
-        let claimed: Vec<usize> = std::iter::from_fn(|| queue.steal().success()).collect();
+        let claimed: Vec<usize> = std::iter::from_fn(|| queue.try_take()).collect();
 
         assert_eq!(claimed, vec![7, 3, 5]);
         assert!(queue.is_empty());
@@ -300,7 +293,7 @@ mod tests {
 
         let mut claimed: Vec<usize> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
-                .map(|_| scope.spawn(|| std::iter::from_fn(|| queue.steal().success()).collect()))
+                .map(|_| scope.spawn(|| std::iter::from_fn(|| queue.try_take()).collect()))
                 .collect();
             let claimed_by_each = workers.into_iter().map(|worker| worker.join().unwrap());
             claimed_by_each
