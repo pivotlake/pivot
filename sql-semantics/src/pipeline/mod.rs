@@ -9,6 +9,8 @@
 //! - `chain` says what pivot promises about running a chain of operators on several
 //!   workers: which worker runs which operator, and where the items in the channels
 //!   between two operators go. `run_on_dispatch` is the code behind it.
+//! - `group_by` is pivot's own `GROUP BY` as a part of a chain, and `group_on_dispatch` the
+//!   code behind it.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
@@ -24,6 +26,10 @@ pub mod chain;
 pub mod chain_after;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod group_by;
+#[cfg(not(verus_only))]
+mod group_on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod new_column;
 #[cfg_attr(verus_only, verus::trusted)]

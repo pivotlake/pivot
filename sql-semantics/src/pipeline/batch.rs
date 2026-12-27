@@ -4,6 +4,8 @@
 use crate::pipeline::arrow_batch::{
     convert_column, convert_to_decimals, convert_to_large_integers,
 };
+#[cfg(not(verus_only))]
+use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
 use crate::pipeline::new_column::NewColumn;
 use crate::pipeline::ring_memory::SlabAllocator;
@@ -28,6 +30,8 @@ use arrow_array::{
 };
 #[cfg(not(verus_only))]
 use arrow_schema::{DataType, TimeUnit};
+#[cfg(not(verus_only))]
+use dispatch::RecordBatchOperatorSpec;
 #[cfg(not(verus_only))]
 use dispatch::arrays::{BooleanBuilder, PrimitiveBuilder};
 use vstd::prelude::*;
@@ -134,6 +138,13 @@ pub trait Batch: Sized {
         ensures
             all.rows() == batches@.map_values(|batch: Self| batch.rows()).flatten_alt(),
     ;
+
+    /// Lets operators of dispatch take what `chain` sends.
+    #[cfg(not(verus_only))]
+    fn chain_on_dispatch(
+        chain: Chain<Self>,
+        add_operators: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
+    ) -> Chain<Self>;
 }
 
 pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {

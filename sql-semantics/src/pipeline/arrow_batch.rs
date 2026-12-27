@@ -3,6 +3,7 @@
 //! Verus does not read this file. It has to do what `batch` says.
 
 use crate::pipeline::batch::{Batch, ColumnValue, Days, Microseconds, Nanoseconds};
+use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
 use crate::pipeline::new_column::{MAX_NEW_ROWS, NewColumn};
 use crate::pipeline::ring_memory::SlabAllocator;
@@ -10,9 +11,10 @@ use crate::pipeline::verified_operator::{OperatorError, create_error};
 use crate::sql::function::FunctionEvaluator;
 use arrow_array::{Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use dispatch::arrays::take;
+use dispatch::{OperatorSpec, RecordBatchOperatorSpec};
 use std::slice;
 use std::sync::Arc;
 
@@ -70,16 +72,12 @@ impl Batch for RecordBatch {
         assert_eq!(self.num_columns(), evaluator.argument_types.len());
         // The same value can be held in several ways: an integer with more bits than the
         // function takes, for one.
-        let options = CastOptions {
-            safe: false,
-            ..CastOptions::default()
-        };
         let arguments = self
             .columns()
             .iter()
             .zip(evaluator.argument_types.iter())
             .map(|(column, argument_type)| match argument_type {
-                Some(argument_type) => cast_with_options(column, argument_type, &options),
+                Some(argument_type) => convert_to_type(column, argument_type),
                 None => Ok(column.clone()),
             })
             .collect::<Result<Vec<_>, _>>()
@@ -109,6 +107,30 @@ impl Batch for RecordBatch {
     fn concat(batches: Vec<Self>) -> Self {
         concat_batches(&batches[0].schema(), &batches).expect("the batches have the same columns")
     }
+
+    fn chain_on_dispatch(
+        chain: Chain<Self>,
+        add_operators: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
+    ) -> Chain<Self> {
+        let batches = RecordBatchOperatorSpec::from_spec(chain.into_spec());
+        let (dispatcher, factories) = add_operators(batches).into_parts();
+        Chain::from_spec(OperatorSpec::new(dispatcher, factories))
+    }
+}
+
+/// The same values, held as a `data_type`. Fails if that does not have one of them.
+pub(crate) fn convert_to_type(
+    column: &ArrayRef,
+    data_type: &DataType,
+) -> Result<ArrayRef, ArrowError> {
+    if column.data_type() == data_type {
+        return Ok(column.clone());
+    }
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    cast_with_options(column, data_type, &options)
 }
 
 /// The values of `column`, held as an `A`, whose type is `data_type`. The definition of a plan
@@ -120,11 +142,7 @@ pub(crate) fn convert_column<A: Array + Clone + 'static>(
     if let Some(values) = column.as_any().downcast_ref::<A>() {
         return values.clone();
     }
-    let options = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
-    let converted = cast_with_options(column, data_type, &options)
+    let converted = convert_to_type(column, data_type)
         .expect("a column is read as a type that has all its values");
     let values = converted.as_any().downcast_ref::<A>();
     values

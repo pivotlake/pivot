@@ -45,7 +45,7 @@ pub use group::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
     CountValidSlot, Distinct, Dynamic, F64Cell, Fold, GroupFactory, GroupLimit,
     HashOnlyIntKeyExtractor, IntCell, IntKeyExtractor, IntPairKeyExtractor, IntRead,
-    IntStrKeyExtractor, KeyExtractor, Max, MaxSlot, Min, MinSlot, NoRead, OpTuple, Read,
+    IntStrKeyExtractor, KeyExtractor, Max, MaxSlot, Min, MinSlot, NoRead, OpTuple, Pair, Read,
     RowKeyExtractor, RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot,
     WideCell, WideSum,
 };
