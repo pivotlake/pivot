@@ -5,7 +5,7 @@ use super::super::locate_rows::LocatedBatch;
 use super::super::scan_table::rows_in;
 use super::keyed_rows::{KeyedRow, RowsForWorker};
 #[cfg(verus_only)]
-use super::keyed_rows::{are_rows_for, is_row_for, rows_in_item, view_rows};
+use super::keyed_rows::{are_read_from, are_rows_for, is_row_for, rows_in_item, view_rows};
 #[cfg(verus_only)]
 use crate::facts::arrivals::taking_in_and_sending_goes_on;
 #[cfg(verus_only)]
@@ -117,27 +117,28 @@ fn split_rows<B: Batch, R: KeyedRow>(batch: &B, worker_count: usize) -> (parts: 
         assert(parts@.drop_last() =~= before);
         assert(rows_of_items(parts@, rows_in_part::<R>()) =~= Multiset::empty());
     }
-    let row_count = batch.count_rows();
+    let ghost mut count = 0;
     assert(rows.take(0).to_multiset().filter(has_key()) =~= Multiset::empty());
-    for i in 0..row_count
+    for read in iter: R::read_all(batch)
         invariant
             worker_count > 0,
-            rows == batch.rows(),
-            row_count == rows.len(),
-            forall|i: int| 0 <= i < rows.len() ==> R::is_readable(#[trigger] rows[i]),
+            are_read_from(iter.seq(), rows),
+            count == iter.index@,
             parts.len() == worker_count,
             are_parts(parts@, worker_count as int),
-            rows_of_items(parts@, rows_in_part::<R>()) == rows.take(i as int).to_multiset().filter(
+            rows_of_items(parts@, rows_in_part::<R>()) == rows.take(count).to_multiset().filter(
                 has_key(),
             ),
     {
-        let ghost row = rows[i as int];
+        let ghost i = count;
+        proof {
+            count = count + 1;
+        }
+        let ghost row = rows[i];
         let ghost before = parts@;
-        assert(rows.take(i + 1) =~= rows.take(i as int).push(row));
-        let Some(keyed) = R::read(batch, i) else {
-            assert(rows.take(i + 1).to_multiset().filter(has_key()) =~= rows.take(
-                i as int,
-            ).to_multiset().filter(has_key()));
+        assert(rows.take(i + 1) =~= rows.take(i).push(row));
+        let Some(keyed) = read else {
+            assert(rows.take(i + 1).to_multiset().filter(has_key()) =~= rows.take(i).to_multiset().filter(has_key()));
             continue;
         };
         proof {

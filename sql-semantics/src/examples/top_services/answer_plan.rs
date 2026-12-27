@@ -144,11 +144,11 @@ pub fn answer_plan<T: Table>(
 {
     let table = &tables[0];
     let ghost row_groups = table.row_groups();
-    let start = constants.read::<Microseconds>(0, 0).unwrap();
-    let end = constants.read::<Microseconds>(1, 0).unwrap();
+    let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
+    let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let range = TimeRange { start, end };
-    let row_count = constants.read::<i64>(2, 0).unwrap();
-    let skipped = constants.read::<i64>(3, 0).unwrap();
+    let row_count = constants.read_column::<i64>(2).read(0).unwrap();
+    let skipped = constants.read_column::<i64>(3).read(0).unwrap();
     assert(constants.rows()[0][2] == Value::Integer(row_count as int));
     assert(constants.rows()[0][3] == Value::Integer(skipped as int));
     let page = Page { row_count: row_count as u64, skipped: skipped as u64 };

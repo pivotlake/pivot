@@ -205,7 +205,7 @@ pub fn answer_plan<T: Table>(
             ),
 {
     let table = &tables[0];
-    let constant = constants.read::<i64>(0, 0).unwrap();
+    let constant = constants.read_column::<i64>(0).read(0).unwrap();
     let query = IntegerEquals { column: 1, constant, column_count: 3 };
     proof {
         assert(accepts_table(query, table.row_groups()));

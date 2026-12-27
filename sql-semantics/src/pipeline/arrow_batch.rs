@@ -5,22 +5,17 @@
 use crate::pipeline::batch::{
     Batch, ColumnValue, Days, Decimal, Microseconds, Nanoseconds, NewColumn,
 };
+use crate::pipeline::column::Column;
 use crate::pipeline::verified_operator::OperatorError;
 use crate::sql::function::FunctionEvaluator;
-use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, TimestampMicrosecondType,
-    TimestampNanosecondType, UInt64Type,
-};
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    UInt32Array, downcast_integer_array,
+    Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions, StringViewArray, UInt32Array,
 };
-use arrow_buffer::ArrowNativeType;
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
+use std::slice;
 use std::sync::Arc;
 
 impl Batch for RecordBatch {
@@ -28,10 +23,9 @@ impl Batch for RecordBatch {
         u32::try_from(self.num_rows()).expect("a batch has less than 2^32 rows")
     }
 
-    fn read<'a, T: ColumnValue<'a>>(&'a self, column: usize, row: u32) -> Option<T> {
-        let values = self.column(column);
-        let row = row as usize;
-        values.is_valid(row).then(|| T::read_from(values, row))
+    fn read_column<'a, T: ColumnValue<'a>>(&self, column: usize) -> Column<'a, T> {
+        let values = T::read_all(self.column(column));
+        Column { values }
     }
 
     fn select_rows(&self, positions: &[u32]) -> Self {
@@ -146,65 +140,62 @@ pub(crate) fn create_texts(texts: Vec<Option<&[u8]>>) -> Result<ArrayRef, Operat
     Ok(Arc::new(texts))
 }
 
-pub(crate) fn read_boolean(values: &dyn Array, row: usize) -> bool {
-    values.as_boolean().value(row)
-}
-
-pub(crate) fn read_integer(values: &dyn Array, row: usize) -> i64 {
-    downcast_integer_array!(
-        values => values.value(row).to_i64().expect("the integer has at most 64 bits"),
-        other => panic!("a column of {other} has no integers")
-    )
-}
-
-pub(crate) fn read_large_integer(values: &dyn Array, row: usize) -> i128 {
-    match values.data_type() {
-        DataType::Decimal128(_, 0) => values.as_primitive::<Decimal128Type>().value(row),
-        DataType::UInt64 => i128::from(values.as_primitive::<UInt64Type>().value(row)),
-        _ => i128::from(read_integer(values, row)),
+/// The values of `column`, held as an `A`, whose type is `data_type`. The definition of a plan
+/// says which values a column has, but not how many bits it uses for them.
+pub(crate) fn convert_column<A: Array + Clone + 'static>(
+    column: &ArrayRef,
+    data_type: &DataType,
+) -> A {
+    if let Some(values) = column.as_any().downcast_ref::<A>() {
+        return values.clone();
     }
-}
-
-pub(crate) fn read_text(values: &dyn Array, row: usize) -> &[u8] {
-    let text = match values.data_type() {
-        DataType::Utf8 => values.as_string::<i32>().value(row),
-        DataType::LargeUtf8 => values.as_string::<i64>().value(row),
-        DataType::Utf8View => values.as_string_view().value(row),
-        other => panic!("a column of {other} has no text"),
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
     };
-    text.as_bytes()
+    let converted = cast_with_options(column, data_type, &options)
+        .expect("a column is read as a type that has all its values");
+    let values = converted.as_any().downcast_ref::<A>();
+    values
+        .expect("a conversion returns the type it was asked for")
+        .clone()
 }
 
-pub(crate) fn read_microseconds(values: &dyn Array, row: usize) -> Microseconds {
-    Microseconds(values.as_primitive::<TimestampMicrosecondType>().value(row))
+pub(crate) fn convert_to_large_integers(column: &ArrayRef) -> Decimal128Array {
+    convert_to_scale(column, 0)
 }
 
-pub(crate) fn read_nanoseconds(values: &dyn Array, row: usize) -> Nanoseconds {
-    Nanoseconds(values.as_primitive::<TimestampNanosecondType>().value(row))
-}
-
-pub(crate) fn read_date(values: &dyn Array, row: usize) -> Days {
-    Days(values.as_primitive::<Date32Type>().value(row))
-}
-
-pub(crate) fn read_decimal(values: &dyn Array, row: usize) -> Decimal {
-    let (digits, scale) = match values.data_type() {
-        DataType::Decimal64(_, scale) => {
-            let digits = values.as_primitive::<Decimal64Type>().value(row);
-            (i128::from(digits), *scale)
-        }
-        DataType::Decimal128(_, scale) => {
-            (values.as_primitive::<Decimal128Type>().value(row), *scale)
+pub(crate) fn convert_to_decimals(column: &ArrayRef) -> Decimal128Array {
+    match column.data_type() {
+        DataType::Decimal64(_, scale) | DataType::Decimal128(_, scale) => {
+            convert_to_scale(column, *scale)
         }
         other => panic!("a column of {other} has no decimals"),
-    };
-    Decimal { digits, scale }
-}
-
-pub(crate) fn read_float(values: &dyn Array, row: usize) -> f64 {
-    match values.data_type() {
-        DataType::Float32 => f64::from(values.as_primitive::<Float32Type>().value(row)),
-        DataType::Float64 => values.as_primitive::<Float64Type>().value(row),
-        other => panic!("a column of {other} has no floats"),
     }
 }
+
+fn convert_to_scale(column: &ArrayRef, scale: i8) -> Decimal128Array {
+    let decimals = convert_column::<Decimal128Array>(
+        column,
+        &DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale),
+    );
+    assert_eq!(decimals.scale(), scale, "the column has another scale");
+    decimals
+}
+
+/// `integers` as the type that says what they count.
+pub(crate) fn wrap_integers<N, W: WrapsInteger<N>>(integers: &[N]) -> &[W] {
+    // SAFETY: a `W` is an `N` and nothing else.
+    unsafe { slice::from_raw_parts(integers.as_ptr().cast(), integers.len()) }
+}
+
+/// A type that only has a field of type `N`, and is marked as `repr(transparent)`.
+///
+/// # Safety
+///
+/// This has to be true.
+pub(crate) unsafe trait WrapsInteger<N> {}
+
+unsafe impl WrapsInteger<i64> for Microseconds {}
+unsafe impl WrapsInteger<i64> for Nanoseconds {}
+unsafe impl WrapsInteger<i32> for Days {}

@@ -35,9 +35,9 @@ use crate::sql::aggregate::{
 };
 #[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
-use crate::sql::value::Rows;
 #[cfg(verus_only)]
-use crate::sql::value::{Row, Value};
+use crate::sql::value::Value;
+use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -421,16 +421,18 @@ impl<B: Batch> CountServices<B> {
             }
     }
 
-    /// Counts row `i` of `batch`.
-    fn count_row(&mut self, batch: &B, i: u32) -> (result: Result<(), OperatorError>)
+    /// Counts one row.
+    fn count_row(&mut self, time: Option<Microseconds>, service: Option<&[u8]>, row: Ghost<Row>) -> (result:
+        Result<(), OperatorError>)
         requires
             old(self).tables_are_right(),
             old(self).tables.len() == old(self).worker_count,
-            i < batch.rows().len(),
-            is_log_row(batch.rows()[i as int]),
+            is_log_row(row@),
+            row@[0] == value_or_null(time),
+            row@[1] == value_or_null(service),
         ensures
             result is Ok ==> {
-                let row = batch.rows()[i as int];
+                let row = row@;
                 let before = rows_of_items(old(self).tables@, rows_in_table());
                 &&& final(self).tables_are_right()
                 &&& final(self).tables.len() == old(self).tables.len()
@@ -446,11 +448,10 @@ impl<B: Batch> CountServices<B> {
                 }
             },
     {
-        let ghost row = batch.rows()[i as int];
-        if !self.range.contains(batch.read::<Microseconds>(0, i)) {
+        let ghost row = row@;
+        if !self.range.contains(time) {
             return Ok(());
         }
-        let service = batch.read::<&[u8]>(1, i);
         let hash = hash_service(service);
         let worker = ((hash >> 32) % self.worker_count as u64) as usize;
         let ghost before = self.tables@;
@@ -527,11 +528,19 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDef
             assert(rows.take(0) =~= Seq::empty());
             assert(earlier.add(rows.take(0).to_multiset().filter(passes)) =~= earlier);
         }
+        let times = located.batch.read_column::<Microseconds>(0);
+        let services = located.batch.read_column::<&[u8]>(1);
         let row_count = located.batch.count_rows();
         for i in 0..row_count
             invariant
                 row_count == rows.len(),
-                rows == located.batch.rows(),
+                times@.len() == rows.len(),
+                services@.len() == rows.len(),
+                forall|i: int|
+                    0 <= i < rows.len() ==> {
+                        &&& (#[trigger] rows[i])[0] == value_or_null(times@[i])
+                        &&& rows[i][1] == value_or_null(services@[i])
+                    },
                 forall|i: int| 0 <= i < rows.len() ==> is_log_row(#[trigger] rows[i]),
                 self.tables_are_right(),
                 self.tables.len() == self.worker_count,
@@ -544,7 +553,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDef
                     rows.take(i as int).to_multiset().filter(passes),
                 ),
         {
-            self.count_row(&located.batch, i)?;
+            self.count_row(times.read(i), services.read(i), Ghost(rows[i as int]))?;
             proof {
                 let row = rows[i as int];
                 assert(rows.take(i + 1) =~= rows.take(i as int).push(row));

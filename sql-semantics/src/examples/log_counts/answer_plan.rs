@@ -131,8 +131,8 @@ pub fn answer_plan<T: Table>(
 {
     let table = &tables[0];
     let ghost row_groups = table.row_groups();
-    let start = constants.read::<Microseconds>(0, 0).unwrap();
-    let end = constants.read::<Microseconds>(1, 0).unwrap();
+    let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
+    let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let range = TimeRange { start, end };
     let ghost rows = rows_in_range(row_groups, range);
     proof {

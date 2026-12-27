@@ -282,10 +282,10 @@ pub fn answer_plan<T: Table>(
 {
     let table = &tables[0];
     let ghost row_groups = table.row_groups();
-    let start = constants.read::<Microseconds>(0, 0).unwrap();
-    let end = constants.read::<Microseconds>(1, 0).unwrap();
-    let width = constants.read::<i64>(2, 0).unwrap();
-    let origin = constants.read::<i64>(3, 0).unwrap();
+    let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
+    let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
+    let width = constants.read_column::<i64>(2).read(0).unwrap();
+    let origin = constants.read_column::<i64>(3).read(0).unwrap();
     let panel = Panel { range: TimeRange { start, end }, width, origin };
     let columns = vec![1, 0];
     proof {

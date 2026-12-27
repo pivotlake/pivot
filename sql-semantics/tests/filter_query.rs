@@ -43,7 +43,8 @@ fn check_query(row_count: usize, column: usize, constant: i64, in_memory: &[usiz
     dispatch.exit();
 
     let all = sort_rows(&all);
-    let passes = |row: &u32| all.read::<i64>(column, *row) == Some(constant);
+    let all_values = all.read_column::<i64>(column);
+    let passes = |row: &u32| all_values.read(*row) == Some(constant);
     let expected = all.select_rows(&(0..all.count_rows()).filter(passes).collect::<Vec<_>>());
     assert!(expected.num_rows() > 0);
     assert_eq!(sort_rows(&answer), expected);

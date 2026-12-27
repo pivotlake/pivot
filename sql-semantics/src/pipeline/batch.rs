@@ -2,9 +2,10 @@
 
 #[cfg(not(verus_only))]
 use crate::pipeline::arrow_batch::{
-    create_decimals, create_large_integers, create_texts, read_boolean, read_date, read_decimal,
-    read_float, read_integer, read_large_integer, read_microseconds, read_nanoseconds, read_text,
+    convert_column, convert_to_decimals, convert_to_large_integers, create_decimals,
+    create_large_integers, create_texts,
 };
+use crate::pipeline::column::Column;
 use crate::pipeline::verified_operator::OperatorError;
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
@@ -13,9 +14,11 @@ use crate::sql::function::PivotFunction;
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int64Array,
-    TimestampMicrosecondArray, TimestampNanosecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
+    StringViewArray, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
+#[cfg(not(verus_only))]
+use arrow_schema::{DataType, TimeUnit};
 #[cfg(not(verus_only))]
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -35,16 +38,19 @@ pub trait Batch: Sized {
             count == self.rows().len(),
     ;
 
-    /// The value in `column` of row `row`, or `None` when it is NULL.
-    fn read<'a, T: ColumnValue<'a>>(&'a self, column: usize, row: u32) -> (value: Option<T>)
+    /// The values in `column`, where `None` is NULL.
+    fn read_column<'a, T: ColumnValue<'a>>(&self, column: usize) -> (values: Column<'a, T>)
         requires
-            row < self.rows().len(),
-            is_null_or::<T>(self.rows()[row as int], column as int),
+            forall|row: int|
+                0 <= row < self.rows().len() ==> is_null_or::<T>(
+                    #[trigger] self.rows()[row],
+                    column as int,
+                ),
         ensures
-            self.rows()[row as int][column as int] == match value {
-                Some(value) => value.sql_value(),
-                None => Value::Null,
-            },
+            values@.len() == self.rows().len(),
+            forall|row: int|
+                0 <= row < self.rows().len() ==> #[trigger] self.rows()[row][column as int]
+                    == value_or_null(values@[row]),
     ;
 
     /// The rows at `positions`, in that order.
@@ -152,25 +158,47 @@ pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Valu
 
 /// A type of the values of a column, to read them from one and to create one.
 pub trait ColumnValue<'a>: Sized {
+    /// How Arrow holds a column of these values.
+    #[cfg(not(verus_only))]
+    type Values: Array;
+
     /// The SQL value this is.
     spec fn sql_value(self) -> Value;
 
-    /// Reads row `row` of `values`, which is not NULL.
+    /// The values of `column`, held as `Values`. A column that is held in another way is
+    /// converted, such as one of narrower integers.
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self;
+    fn read_all(column: &ArrayRef) -> Self::Values;
+
+    /// Reads a row that is not NULL.
+    ///
+    /// # Safety
+    ///
+    /// `values` has more than `row` rows.
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self;
 
     #[cfg(not(verus_only))]
     fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError>;
 }
 
 impl<'a> ColumnValue<'a> for bool {
+    #[cfg(not(verus_only))]
+    type Values = BooleanArray;
+
     open spec fn sql_value(self) -> Value {
         Value::Boolean(self)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_boolean(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Boolean)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }
     }
 
     #[cfg(not(verus_only))]
@@ -181,13 +209,22 @@ impl<'a> ColumnValue<'a> for bool {
 
 /// Reads an integer column of any width.
 impl<'a> ColumnValue<'a> for i64 {
+    #[cfg(not(verus_only))]
+    type Values = Int64Array;
+
     open spec fn sql_value(self) -> Value {
         Value::Integer(self as int)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_integer(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Int64)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }
     }
 
     #[cfg(not(verus_only))]
@@ -199,13 +236,22 @@ impl<'a> ColumnValue<'a> for i64 {
 /// Reads an integer column of any width, which includes `HUGEINT`. Arrow holds it with up to 38
 /// digits.
 impl<'a> ColumnValue<'a> for i128 {
+    #[cfg(not(verus_only))]
+    type Values = Decimal128Array;
+
     open spec fn sql_value(self) -> Value {
         Value::Integer(self as int)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_large_integer(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_to_large_integers(column)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }
     }
 
     #[cfg(not(verus_only))]
@@ -216,13 +262,22 @@ impl<'a> ColumnValue<'a> for i128 {
 
 /// Text, as its UTF-8 bytes.
 impl<'a> ColumnValue<'a> for &'a [u8] {
+    #[cfg(not(verus_only))]
+    type Values = StringViewArray;
+
     open spec fn sql_value(self) -> Value {
         Value::Text(self@)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_text(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Utf8View)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }.as_bytes()
     }
 
     #[cfg(not(verus_only))]
@@ -234,16 +289,26 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
 /// A point in time, as a column of type `TIMESTAMP` holds it: in microseconds since the
 /// start of 1970 in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Microseconds(pub i64);
 
 impl<'a> ColumnValue<'a> for Microseconds {
+    #[cfg(not(verus_only))]
+    type Values = TimestampMicrosecondArray;
+
     open spec fn sql_value(self) -> Value {
         Value::Timestamp(self.0 * 1000)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_microseconds(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Timestamp(TimeUnit::Microsecond, None))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        Microseconds(unsafe { values.value_unchecked(row) })
     }
 
     #[cfg(not(verus_only))]
@@ -256,16 +321,26 @@ impl<'a> ColumnValue<'a> for Microseconds {
 /// A point in time, as a column of type `TIMESTAMP_NS` holds it: in nanoseconds since the
 /// start of 1970 in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Nanoseconds(pub i64);
 
 impl<'a> ColumnValue<'a> for Nanoseconds {
+    #[cfg(not(verus_only))]
+    type Values = TimestampNanosecondArray;
+
     open spec fn sql_value(self) -> Value {
         Value::Timestamp(self.0 as int)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_nanoseconds(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Timestamp(TimeUnit::Nanosecond, None))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        Nanoseconds(unsafe { values.value_unchecked(row) })
     }
 
     #[cfg(not(verus_only))]
@@ -277,16 +352,26 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
 
 /// A day, counted from the first of 1970.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Days(pub i32);
 
 impl<'a> ColumnValue<'a> for Days {
+    #[cfg(not(verus_only))]
+    type Values = Date32Array;
+
     open spec fn sql_value(self) -> Value {
         Value::Date(self.0 as int)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_date(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Date32)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        Days(unsafe { values.value_unchecked(row) })
     }
 
     #[cfg(not(verus_only))]
@@ -305,13 +390,22 @@ pub struct Decimal {
 }
 
 impl<'a> ColumnValue<'a> for Decimal {
+    #[cfg(not(verus_only))]
+    type Values = Decimal128Array;
+
     open spec fn sql_value(self) -> Value {
         Value::Decimal { digits: self.digits as int, scale: self.scale as int }
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_decimal(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_to_decimals(column)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        Decimal { digits: unsafe { values.value_unchecked(row) }, scale: values.scale() }
     }
 
     #[cfg(not(verus_only))]
@@ -322,13 +416,22 @@ impl<'a> ColumnValue<'a> for Decimal {
 
 /// Reads a column of floats of either width.
 impl<'a> ColumnValue<'a> for f64 {
+    #[cfg(not(verus_only))]
+    type Values = Float64Array;
+
     open spec fn sql_value(self) -> Value {
         Value::Float(self)
     }
 
     #[cfg(not(verus_only))]
-    fn read_from(values: &'a dyn Array, row: usize) -> Self {
-        read_float(values, row)
+    fn read_all(column: &ArrayRef) -> Self::Values {
+        convert_column(column, &DataType::Float64)
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        unsafe { values.value_unchecked(row) }
     }
 
     #[cfg(not(verus_only))]

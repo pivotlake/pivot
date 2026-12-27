@@ -20,7 +20,7 @@ use crate::facts::group_bags::{
 use crate::facts::row_bags::{rows_of_items, rows_of_one_item};
 use crate::pipeline::batch::{Batch, Microseconds, NewColumn};
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
@@ -511,6 +511,21 @@ impl<B: Batch> SumDurations<B> {
     }
 }
 
+/// Whether `times` and `durations` are the columns of `rows`.
+spec fn are_values_of(
+    times: Seq<Option<Microseconds>>,
+    durations: Seq<Option<i64>>,
+    rows: Seq<Row>,
+) -> bool {
+    &&& times.len() == rows.len()
+    &&& durations.len() == rows.len()
+    &&& forall|i: int|
+        0 <= i < rows.len() ==> {
+            &&& (#[trigger] rows[i])[0] == value_or_null(times[i])
+            &&& rows[i][1] == value_or_null(durations[i])
+        }
+}
+
 /// Adds the rows of a batch that are in the range.
 fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: &B) -> (result:
     Result<(), OperatorError>)
@@ -536,11 +551,13 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
         assert(rows.take(0) =~= Seq::empty());
         assert(before.add(rows.take(0).to_multiset().filter(passes)) =~= before);
     }
+    let times = batch.read_column::<Microseconds>(0);
+    let durations = batch.read_column::<i64>(1);
     let row_count = batch.count_rows();
     for i in 0..row_count
         invariant
             row_count == rows.len(),
-            rows == batch.rows(),
+            are_values_of(times@, durations@, rows),
             forall|i: int| 0 <= i < rows.len() ==> is_request_row(#[trigger] rows[i]),
             buckets.is_right(),
             range == buckets.panel().range,
@@ -551,10 +568,10 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
         let ghost row = rows[i as int];
         let ghost rows_before = partial.rows@;
         assert(is_request_row(row));
-        let time = batch.read::<Microseconds>(0, i);
+        let time = times.read(i);
         if let Some(time) = time {
             if range.contains(Some(time)) {
-                let duration = batch.read::<i64>(1, i);
+                let duration = durations.read(i);
                 partial.add_row(buckets, time, duration, Ghost(row))?;
             }
         }

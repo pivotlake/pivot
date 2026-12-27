@@ -7,6 +7,8 @@ use super::query_definition::QueryDefinition;
 use crate::facts::row_bags::{add_passing_position, are_passing_positions};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
+use crate::pipeline::batch::is_null_or;
+#[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::sql::operator::passes_all;
@@ -64,6 +66,13 @@ pub fn find_passing_positions<B: Batch>(
 {
     let ghost rows = rows@;
     let ghost passes = |row: Row| passes_all(definition.conditions(), row);
+    assert forall|i: int| 0 <= i < batch.rows().len() implies is_null_or::<i64>(
+        #[trigger] batch.rows()[i],
+        column as int,
+    ) by {
+        assert(definition.accepts(rows[i]));
+    }
+    let integers = batch.read_column::<i64>(column);
     let row_count = batch.count_rows();
     let mut positions: Vec<u32> = Vec::new();
     let mut row: u32 = 0;
@@ -78,7 +87,7 @@ pub fn find_passing_positions<B: Batch>(
             add_passing_position(positions@, rows, passes, row);
             passes_when_equal(*definition, rows[row as int]);
         }
-        if let Some(integer) = batch.read::<i64>(column, row) {
+        if let Some(integer) = integers.read(row) {
             if integer == definition.constant {
                 positions.push(row);
             }

@@ -29,7 +29,8 @@ fn calls_a_function_for_each_row() {
     let results = logs.call_function(&mut evaluator).unwrap();
 
     let results = RecordBatch::create(vec![results]);
-    let read = |row: u32| results.read::<&[u8]>(0, row);
+    let results = results.read_column::<&[u8]>(0);
+    let read = |row: u32| results.read(row);
     let nothing: &[u8] = b"";
     assert_eq!([0, 1, 2].map(read), [Some(&b"a"[..]), None, Some(nothing)]);
 }
@@ -49,6 +50,7 @@ fn casts_arguments_to_the_types_of_the_function() {
     let too_large = batch(1 << 20).call_function(&mut evaluator);
 
     let text = RecordBatch::create(vec![text]);
-    assert_eq!(text.read::<&[u8]>(0, 0), Some(&b"12"[..]));
+    let text = text.read_column::<&[u8]>(0);
+    assert_eq!(text.read(0), Some(&b"12"[..]));
     assert!(too_large.is_err());
 }

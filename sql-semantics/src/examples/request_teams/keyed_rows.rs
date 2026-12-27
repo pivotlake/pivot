@@ -64,17 +64,29 @@ pub trait KeyedRow: Sized + Send + 'static {
             key == self.key(),
     ;
 
-    /// Reads row `i` of `batch`. `None` if its key is NULL.
-    fn read<B: Batch>(batch: &B, i: u32) -> (read: Option<Self>)
+    /// Reads the rows of `batch`, with `None` for those whose key is NULL.
+    fn read_all<B: Batch>(batch: &B) -> (read: Vec<Option<Self>>)
         requires
-            i < batch.rows().len(),
-            Self::is_readable(batch.rows()[i as int]),
+            forall|i: int|
+                0 <= i < batch.rows().len() ==> Self::is_readable(#[trigger] batch.rows()[i]),
         ensures
-            match read {
-                Some(read) => read.row() == batch.rows()[i as int],
-                None => batch.rows()[i as int][0] == Value::Null,
-            },
+            read.len() == batch.rows().len(),
+            forall|i: int|
+                0 <= i < read.len() ==> match #[trigger] read[i] {
+                    Some(read) => read.row() == batch.rows()[i],
+                    None => batch.rows()[i][0] == Value::Null,
+                },
     ;
+}
+
+/// Whether `read` has the rows `rows`, with `None` for those whose key is NULL.
+pub open spec fn are_read_from<R: KeyedRow>(read: Seq<Option<R>>, rows: Seq<Row>) -> bool {
+    &&& read.len() == rows.len()
+    &&& forall|i: int|
+        0 <= i < rows.len() ==> match #[trigger] read[i] {
+            Some(read) => read.row() == rows[i],
+            None => rows[i][0] == Value::Null,
+        }
 }
 
 pub open spec fn view_rows<R: KeyedRow>(rows: Seq<R>) -> Seq<Row> {
@@ -130,11 +142,40 @@ impl KeyedRow for Request {
         self.service
     }
 
-    fn read<B: Batch>(batch: &B, i: u32) -> Option<Self> {
-        let service = batch.read::<i64>(0, i)?;
-        let request = Request { service, id: batch.read::<i64>(1, i) };
-        assert(request.row() =~= batch.rows()[i as int]);
-        Some(request)
+    fn read_all<B: Batch>(batch: &B) -> Vec<Option<Self>> {
+        let services = batch.read_column::<i64>(0);
+        let ids = batch.read_column::<i64>(1);
+        let row_count = batch.count_rows();
+        let mut read: Vec<Option<Self>> = Vec::with_capacity(row_count as usize);
+        for i in 0..row_count
+            invariant
+                row_count == batch.rows().len(),
+                services@.len() == row_count,
+                ids@.len() == row_count,
+                forall|j: int|
+                    0 <= j < row_count ==> {
+                        &&& (#[trigger] batch.rows()[j]).len() == 2
+                        &&& batch.rows()[j][0] == value_or_null(services@[j])
+                        &&& batch.rows()[j][1] == value_or_null(ids@[j])
+                    },
+                read.len() == i,
+                forall|j: int|
+                    0 <= j < i ==> match #[trigger] read[j] {
+                        Some(read) => read.row() == batch.rows()[j],
+                        None => batch.rows()[j][0] == Value::Null,
+                    },
+        {
+            let request = match services.read(i) {
+                Some(service) => {
+                    let request = Request { service, id: ids.read(i) };
+                    assert(request.row() =~= batch.rows()[i as int]);
+                    Some(request)
+                },
+                None => None,
+            };
+            read.push(request);
+        }
+        read
     }
 }
 
@@ -160,15 +201,44 @@ impl KeyedRow for Service {
         self.id
     }
 
-    fn read<B: Batch>(batch: &B, i: u32) -> Option<Self> {
-        let id = batch.read::<i64>(0, i)?;
-        let team = match batch.read::<&[u8]>(1, i) {
-            Some(team) => Some(vstd::slice::slice_to_vec(team)),
-            None => None,
-        };
-        let service = Service { id, team };
-        assert(service.row() =~= batch.rows()[i as int]);
-        Some(service)
+    fn read_all<B: Batch>(batch: &B) -> Vec<Option<Self>> {
+        let ids = batch.read_column::<i64>(0);
+        let teams = batch.read_column::<&[u8]>(1);
+        let row_count = batch.count_rows();
+        let mut read: Vec<Option<Self>> = Vec::with_capacity(row_count as usize);
+        for i in 0..row_count
+            invariant
+                row_count == batch.rows().len(),
+                ids@.len() == row_count,
+                teams@.len() == row_count,
+                forall|j: int|
+                    0 <= j < row_count ==> {
+                        &&& (#[trigger] batch.rows()[j]).len() == 2
+                        &&& batch.rows()[j][0] == value_or_null(ids@[j])
+                        &&& batch.rows()[j][1] == value_or_null(teams@[j])
+                    },
+                read.len() == i,
+                forall|j: int|
+                    0 <= j < i ==> match #[trigger] read[j] {
+                        Some(read) => read.row() == batch.rows()[j],
+                        None => batch.rows()[j][0] == Value::Null,
+                    },
+        {
+            let service = match ids.read(i) {
+                Some(id) => {
+                    let team = match teams.read(i) {
+                        Some(team) => Some(vstd::slice::slice_to_vec(team)),
+                        None => None,
+                    };
+                    let service = Service { id, team };
+                    assert(service.row() =~= batch.rows()[i as int]);
+                    Some(service)
+                },
+                None => None,
+            };
+            read.push(service);
+        }
+        read
     }
 }
 
