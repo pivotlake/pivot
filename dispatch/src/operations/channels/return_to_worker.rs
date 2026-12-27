@@ -63,7 +63,7 @@ impl<O: WorkerIdOutput> Sender<O> for WorkerAwareSender<O> {
 /// sender slice (for routing) and its own receiver.
 pub fn return_to_worker_mpsc<T: 'static + Send + WorkerIdOutput>(
     count: usize,
-) -> impl IntoIterator<Item = ReturnToWorkerMpscFactory<T>> {
+) -> Vec<ReturnToWorkerMpscFactory<T>> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..count)
         .map(|worker| mpsc_channel_to::<T>(worker))
         .unzip();
@@ -75,4 +75,5 @@ pub fn return_to_worker_mpsc<T: 'static + Send + WorkerIdOutput>(
             senders: senders.clone(),
             receiver: rx,
         })
+        .collect()
 }

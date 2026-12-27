@@ -254,9 +254,7 @@ fn encoding_queue<T: Send>(
 ) -> Vec<dispatch::SharedWorkQueueChannelFactory<T>> {
     // An idle encoder may be waiting for an upload to finish. Wake it when
     // new CPU work arrives.
-    let mut channels: Vec<_> = shared_work_queue_waking_io_waiters(workers)
-        .into_iter()
-        .collect();
+    let mut channels = shared_work_queue_waking_io_waiters(workers);
     if workers > 1 {
         channels[coordinator_worker].send_only();
     }

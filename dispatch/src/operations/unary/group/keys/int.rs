@@ -25,14 +25,9 @@ impl_persisted_key!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
 ///
 /// Native integer types are `Copy`, so live and persisted key forms are
 /// identical — no arena allocation is needed.
-pub struct IntKeyExtractor<T: ArrowPrimitiveType>(PhantomData<T>)
-where
-    T::Native: PersistedKey + Hash + Eq;
+pub struct IntKeyExtractor<T: ArrowPrimitiveType>(PhantomData<T>);
 
-unsafe impl<T: ArrowPrimitiveType> Send for IntKeyExtractor<T> where
-    T::Native: PersistedKey + Hash + Eq
-{
-}
+unsafe impl<T: ArrowPrimitiveType> Send for IntKeyExtractor<T> {}
 
 impl<T: ArrowPrimitiveType + Send + 'static> KeyExtractor for IntKeyExtractor<T>
 where

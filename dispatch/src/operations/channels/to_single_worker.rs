@@ -54,7 +54,7 @@ impl<O> Sender<O> for SingleWorkerSender<O> {
 pub fn to_single_worker_mpsc<T: 'static + Send>(
     count: usize,
     target: Identifier,
-) -> impl IntoIterator<Item = SingleWorkerMpscFactory<T>> {
+) -> Vec<SingleWorkerMpscFactory<T>> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..count)
         .map(|worker| mpsc_channel_to::<T>(worker))
         .unzip();
@@ -67,4 +67,5 @@ pub fn to_single_worker_mpsc<T: 'static + Send>(
             target,
             receiver: rx,
         })
+        .collect()
 }

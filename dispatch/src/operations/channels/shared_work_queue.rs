@@ -122,28 +122,30 @@ impl<T> Receiver<T> for SharedWorkQueueReceiver<T> {
 }
 
 /// Creates `worker_count` endpoints backed by one queue.
-pub fn shared_work_queue<T: Send>(
-    worker_count: usize,
-) -> impl IntoIterator<Item = SharedWorkQueueChannelFactory<T>> {
+pub fn shared_work_queue<T: Send>(worker_count: usize) -> Vec<SharedWorkQueueChannelFactory<T>> {
     let queue = Arc::new(Injector::new());
-    (0..worker_count).map(move |_| SharedWorkQueueChannelFactory {
-        queue: queue.clone(),
-        receive: true,
-        wakes_io_waiters: false,
-    })
+    (0..worker_count)
+        .map(|_| SharedWorkQueueChannelFactory {
+            queue: queue.clone(),
+            receive: true,
+            wakes_io_waiters: false,
+        })
+        .collect()
 }
 
 /// Wake a worker even if it is waiting for an I/O completion. This costs a
 /// system call but lets idle upload workers take queued jobs immediately.
 pub fn shared_work_queue_waking_io_waiters<T: Send>(
     worker_count: usize,
-) -> impl IntoIterator<Item = SharedWorkQueueChannelFactory<T>> {
+) -> Vec<SharedWorkQueueChannelFactory<T>> {
     let queue = Arc::new(Injector::new());
-    (0..worker_count).map(move |_| SharedWorkQueueChannelFactory {
-        queue: queue.clone(),
-        receive: true,
-        wakes_io_waiters: true,
-    })
+    (0..worker_count)
+        .map(|_| SharedWorkQueueChannelFactory {
+            queue: queue.clone(),
+            receive: true,
+            wakes_io_waiters: true,
+        })
+        .collect()
 }
 
 #[cfg(test)]

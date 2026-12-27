@@ -180,9 +180,7 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         UF: UnaryFactory<O, O2>,
     {
         let worker_count = self.factories.len();
-        let channels: Vec<_> = to_single_worker_mpsc::<O>(worker_count, worker)
-            .into_iter()
-            .collect();
+        let channels = to_single_worker_mpsc::<O>(worker_count, worker);
         let unaries = SingleWorkerUnaryFactory::create_for_workers(unary, worker_count, worker);
         self.chain(channels, unaries)
     }
@@ -207,9 +205,7 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         F: FnMut(O) -> crate::UnaryResult<O2> + Clone + Send + 'static,
     {
         let worker_count = self.factories.len();
-        let channels: Vec<_> = stealable::<O>(self.dispatcher.topology())
-            .into_iter()
-            .collect();
+        let channels = stealable::<O>(self.dispatcher.topology());
         let unaries: Vec<_> = (0..worker_count).map(|_| MapFactory(f.clone())).collect();
         self.chain(channels, unaries)
     }
