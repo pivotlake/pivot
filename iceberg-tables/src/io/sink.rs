@@ -47,7 +47,7 @@ impl InsertTarget {
     /// commit; `on_start` runs once as the dataflow is built, before any file
     /// can land, which is where the caller stages what commits or discards
     /// them. This is the write mirror of the scan's
-    /// [`table_input_with_filter_and_eq_predicates`](parquet_engine::table_input_with_filter_and_eq_predicates):
+    /// [`table_input_with_conditions`](parquet_engine::table_input_with_conditions):
     /// it wires the encode pipeline into the engine's upload sink. Called on
     /// the coordinating thread, where the store's write credentials are primed
     /// for the workers.

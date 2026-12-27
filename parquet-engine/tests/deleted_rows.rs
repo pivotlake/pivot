@@ -22,8 +22,8 @@ use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
     CheckedRoaringBitmap, DataFileDeletes, DeleteFile, DeletedPositionsBlob, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, table_input, table_input_with_filter,
-    table_input_with_filter_and_eq_predicates,
+    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, table_input,
+    table_input_with_conditions, table_input_with_filter,
 };
 use planner::catalog::Column;
 use planner::types::Type;
@@ -1189,7 +1189,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
         min.as_any().downcast_ref::<Int64Array>().unwrap().value(0) < 300
     });
 
-    let batches = table_input_with_filter_and_eq_predicates(
+    let batches = table_input_with_conditions(
         four_worker_dispatcher(),
         &table,
         Projection::all(1),
@@ -1200,6 +1200,7 @@ fn a_scan_in_a_keys_order_reads_the_deleted_positions_of_the_files_it_claims() {
             descending: false,
         }),
         Arc::default(),
+        Vec::new(),
     )
     .collect()
     .unwrap();
@@ -1231,7 +1232,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
         min.as_any().downcast_ref::<Int64Array>().unwrap().value(0) < 300
     });
 
-    let batches = table_input_with_filter_and_eq_predicates(
+    let batches = table_input_with_conditions(
         four_worker_dispatcher(),
         &table,
         Projection::all(1),
@@ -1242,6 +1243,7 @@ fn a_scan_in_a_keys_order_decodes_the_parquet_files_of_positions_of_the_files_it
             descending: false,
         }),
         Arc::default(),
+        Vec::new(),
     )
     .collect()
     .unwrap();
@@ -1902,7 +1904,7 @@ fn a_scan_in_a_keys_order_has_the_deleted_positions_read_that_the_caches_let_go_
         let dispatcher = pool.dispatcher();
         let table = write_table_read_once(&dir, dispatcher, 24, write_deletes, &events);
 
-        let batches = table_input_with_filter_and_eq_predicates(
+        let batches = table_input_with_conditions(
             dispatcher,
             &table,
             Projection::all(1),
@@ -1913,6 +1915,7 @@ fn a_scan_in_a_keys_order_has_the_deleted_positions_read_that_the_caches_let_go_
                 descending: false,
             }),
             Arc::default(),
+            Vec::new(),
         )
         .collect()
         .unwrap();

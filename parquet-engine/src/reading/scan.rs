@@ -22,8 +22,10 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_data_files_awaiting_deletes,
+    RepeatedReads, ScanDeleteQueuesFactory, ScanSource, create_scan_source,
+    has_data_files_awaiting_deletes,
 };
+use crate::reading::fetching_filter::{FetchingFilterFactory, FilteredScan, ScanCondition};
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
 use dispatch::{
@@ -122,6 +124,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            None,
         )
     } else {
         let topology = input.dispatcher().topology();
@@ -136,6 +139,7 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
+            None,
         )
     }
 }
@@ -149,6 +153,7 @@ fn decode_pages(
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    repeated_reads: Option<Arc<RepeatedReads>>,
 ) -> RecordBatchOperatorSpec {
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
@@ -179,6 +184,7 @@ fn decode_pages(
                 .map(|allocator| RangeCutterFactory {
                     eq_predicates: eq_predicates.clone(),
                     outstanding_row_groups: outstanding_row_groups.clone(),
+                    repeated_reads: repeated_reads.clone(),
                     allocator,
                 })
                 .collect(),
@@ -209,7 +215,7 @@ pub fn table_input(
     projection: Projection,
     add_row_group_metadata: bool,
 ) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
+    table_input_with_conditions(
         dispatcher,
         table,
         projection,
@@ -217,6 +223,7 @@ pub fn table_input(
         None,
         None,
         Arc::new(Vec::new()),
+        Vec::new(),
     )
 }
 
@@ -229,7 +236,7 @@ pub fn table_input_with_filter(
     add_row_group_metadata: bool,
     filter: Option<RowGroupFilter>,
 ) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
+    table_input_with_conditions(
         dispatcher,
         table,
         projection,
@@ -237,13 +244,17 @@ pub fn table_input_with_filter(
         filter,
         None,
         Arc::new(Vec::new()),
+        Vec::new(),
     )
 }
 
-/// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
-/// pushed-down equality predicates (the decoder pruning row groups by
-/// dictionary contents). Either can be inert (`None` / empty `Vec`).
-pub fn table_input_with_filter_and_eq_predicates(
+/// Like [`table_input`] but with a dynamic [`RowGroupFilter`], pushed-down
+/// equality predicates (the decoder pruning row groups by dictionary contents)
+/// and the conditions the query tests each emitted row with (see
+/// [`FetchingFilter`](super::fetching_filter)). Each can be inert (`None` /
+/// empty `Vec`).
+#[allow(clippy::too_many_arguments)] // each is one independent way to read less
+pub fn table_input_with_conditions(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
     projection: Projection,
@@ -251,6 +262,7 @@ pub fn table_input_with_filter_and_eq_predicates(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
+    conditions: Vec<ScanCondition>,
 ) -> RecordBatchOperatorSpec {
     // A projection with no data columns can't go through the column-driven page
     // pipeline (it would fetch nothing and emit no rows), so route it to a source
@@ -274,25 +286,82 @@ pub fn table_input_with_filter_and_eq_predicates(
                 rows_to_emit.into_iter().flatten().collect(),
             );
         }
-        let (fetched, _) =
-            fetch_row_groups(dispatcher, table, projection, filter, None, &rows_to_emit);
+        let fetched = fetch_row_groups(
+            dispatcher,
+            table,
+            projection,
+            filter,
+            None,
+            &rows_to_emit,
+            None,
+        );
         let emitters = (0..dispatcher.worker_count())
             .map(|_| LiveRowEmitterFactory {
                 add_row_group_metadata,
             })
             .collect();
-        return RecordBatchOperatorSpec::from_spec(take_row_groups(dispatcher, fetched, emitters));
+        return RecordBatchOperatorSpec::from_spec(take_row_groups(
+            dispatcher,
+            fetched.inputs,
+            emitters,
+        ));
     }
-    let (fetched, outstanding_row_groups) =
-        fetch_row_groups(dispatcher, table, projection, filter, scan_order, &[]);
+    // A Top-N scan throttles its reads by how many row groups it has finished,
+    // and a late-materialized one already reads its other columns only for the
+    // rows that pass.
+    let filtered_scan = if scan_order.is_some() || add_row_group_metadata {
+        None
+    } else {
+        FilteredScan::plan(table, &projection, conditions).map(Arc::new)
+    };
+    let filtered_reads = filtered_scan.map(|scan| {
+        let columns_scan = scan.clone();
+        let reads = RepeatedReads::new(
+            table.row_groups().len(),
+            Box::new(move |row_group| columns_scan.choose_first_columns(row_group)),
+        );
+        (scan, Arc::new(reads))
+    });
+    let repeated_reads = filtered_reads.as_ref().map(|(_, reads)| reads.clone());
+    let fetched = fetch_row_groups(
+        dispatcher,
+        table,
+        projection,
+        filter,
+        scan_order,
+        &[],
+        repeated_reads.clone(),
+    );
     let indexers = IndexerFactory::create_for_workers(dispatcher.worker_count());
-    decode_pages(
-        take_row_groups(dispatcher, fetched, indexers),
+    let decoded = decode_pages(
+        take_row_groups(dispatcher, fetched.inputs, indexers),
         stealable(dispatcher.topology()).into_iter().collect(),
         true, // populate_page_cache
-        add_row_group_metadata,
+        add_row_group_metadata || filtered_reads.is_some(),
         eq_predicates,
-        outstanding_row_groups,
+        fetched.outstanding_row_groups,
+        repeated_reads,
+    );
+    let Some((scan, reads)) = filtered_reads else {
+        return decoded;
+    };
+    // The fetchers read the row-group cache misses first, so a row group sent
+    // back there is read before a new one.
+    let filters = fetched
+        .row_group_cache_misses
+        .into_iter()
+        .map(|requests_channel| FetchingFilterFactory {
+            scan: scan.clone(),
+            reads: reads.clone(),
+            requests_channel,
+        })
+        .collect();
+    let (dispatcher, factories) = decoded.into_parts();
+    let batches = stealable::<RecordBatch>(dispatcher.topology())
+        .into_iter()
+        .collect();
+    RecordBatchOperatorSpec::from_spec(
+        OperatorSpec::new(dispatcher, factories).chain(batches, filters),
     )
 }
 
@@ -303,6 +372,15 @@ struct RowGroupInputs<Fetcher> {
     /// The last of the worker's stages that gather deleted positions, in a
     /// scan with files whose deleted positions are still to be read.
     gatherer: Option<Box<dyn OperatorFactory<RowGroupBuffer>>>,
+}
+
+/// The fetching stage of a table scan (see [`fetch_row_groups`]).
+struct FetchedRowGroups<Fetcher> {
+    inputs: Vec<RowGroupInputs<Fetcher>>,
+    outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// The queue every worker's fetcher takes its reads from first, one end
+    /// per worker.
+    row_group_cache_misses: Vec<SharedWorkQueueChannelFactory<QueryRowGroupMetadata>>,
 }
 
 /// The stage that takes the row groups a scan's fetchers send on: one
@@ -356,6 +434,8 @@ where
 /// scan has claimed but not yet cut into decode ranges: a claim increments
 /// it, the range cutters decrement it, and the scan throttles its claims
 /// against it while its boundary converges.
+///
+/// `repeated_reads` is set for a scan that can read a row group more than once.
 fn fetch_row_groups(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -363,10 +443,8 @@ fn fetch_row_groups(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
     counted_live_rows: &[Option<usize>],
-) -> (
-    Vec<RowGroupInputs<impl OperatorFactory<RowGroupBuffer> + 'static>>,
-    Option<Arc<AtomicUsize>>,
-) {
+    repeated_reads: Option<Arc<RepeatedReads>>,
+) -> FetchedRowGroups<impl OperatorFactory<RowGroupBuffer> + 'static> {
     let n = dispatcher.worker_count();
     let node_count = dispatcher.topology().node_count;
     // A Top-N scan asks for no read ahead of its CPU work: a row group asked
@@ -384,6 +462,7 @@ fn fetch_row_groups(
         scan_order,
         node_count,
         counted_live_rows,
+        repeated_reads,
     );
     // A scan with files whose deleted positions are still to be read has,
     // for each worker, its end of the one queue the fetchers hand their
@@ -402,8 +481,12 @@ fn fetch_row_groups(
         });
     let siblings = Arc::new(AtomicUsize::new(n));
     let read_medium = table.get_read_medium();
-    let inputs = shared_work_queue::<QueryRowGroupMetadata>(n)
+    let row_group_cache_misses: Vec<_> = shared_work_queue::<QueryRowGroupMetadata>(n)
         .into_iter()
+        .collect();
+    let inputs = row_group_cache_misses
+        .iter()
+        .cloned()
         .map(|row_group_cache_misses| {
             let of_this_worker = deleted_positions_by_worker.as_mut().map(|by_worker| {
                 let of_this_worker = by_worker.next();
@@ -429,7 +512,11 @@ fn fetch_row_groups(
             RowGroupInputs { fetcher, gatherer }
         })
         .collect();
-    (inputs, outstanding_row_groups)
+    FetchedRowGroups {
+        inputs,
+        outstanding_row_groups,
+        row_group_cache_misses,
+    }
 }
 
 /// The stages that gather the deleted positions the fetchers of a scan of
@@ -488,6 +575,8 @@ fn gather_deleted_positions(
         true,
         Arc::new(Vec::new()),
         // No scan throttles its claims against the row groups of these files.
+        None,
+        // Each is read once.
         None,
     );
     let (dispatcher, decoders) = batches.into_parts();

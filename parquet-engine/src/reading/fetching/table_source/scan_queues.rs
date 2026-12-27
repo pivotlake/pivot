@@ -7,6 +7,7 @@ use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem, ScanC
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
 use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
+use crate::reading::fetching::RepeatedReads;
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER;
 use crate::types::deletes::DataFileDeletes;
 use crate::types::deletion_bitmap::DeletionBitmap;
@@ -27,8 +28,11 @@ use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 pub(super) struct ScanQueues {
     /// The table the queued indices are row groups of.
     pub(super) table: Arc<ParquetTable>,
-    /// The columns the scan reads of every row group.
+    /// The columns the scan reads of every row group, unless `repeated_reads`
+    /// chooses them.
     projection: Arc<Projection>,
+    /// Set for a scan that can read a row group more than once.
+    pub(super) repeated_reads: Option<Arc<RepeatedReads>>,
     /// By row group index, how many rows a row group emits whose live rows
     /// are counted in place of reading its file's deleted positions (see
     /// [`create_scan_source`]).
@@ -106,12 +110,12 @@ impl ScanQueues {
     /// through. A row group whose live rows are counted emits that many with
     /// none of its file's deleted positions read.
     pub(super) fn build_claimed_row_group(&self, row_group_index: usize) -> QueryRowGroupMetadata {
-        let row_group = QueryRowGroupMetadata::new(
-            &self.table,
-            row_group_index,
-            RowSelection::All,
-            self.projection.clone(),
-        );
+        let projection = match &self.repeated_reads {
+            Some(reads) => reads.choose_first_columns(row_group_index),
+            None => self.projection.clone(),
+        };
+        let row_group =
+            QueryRowGroupMetadata::new(&self.table, row_group_index, RowSelection::All, projection);
         let counted_live_rows = self.counted_live_rows.get(row_group_index);
         match counted_live_rows.copied().flatten() {
             Some(live_rows) if row_group.awaits_deleted_rows() => {
@@ -355,7 +359,8 @@ impl ScanQueues {
     }
 
     /// Whether the row-group filter proves `row_group` holds no matching
-    /// row, which is reported through `custom_stat_sender`.
+    /// row, which is reported through `custom_stat_sender` and finishes the
+    /// row group.
     pub(super) fn prune(
         &self,
         row_group: &RowGroupMetadata,
@@ -369,6 +374,9 @@ impl ScanQueues {
             custom_stat_sender.report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
                 row_group.describe_for_live_stats()
             });
+            if let Some(reads) = &self.repeated_reads {
+                reads.finish_row_group();
+            }
         }
         is_pruned
     }
@@ -746,6 +754,7 @@ fn find_awaited_deletes<'a>(
 /// the caches of the pool stand now.
 ///
 /// [`create_scan_source`]: super::create_scan_source
+#[allow(clippy::too_many_arguments)] // one call per scan; each piece is needed
 pub(super) fn fill_scan_queues(
     table: &Arc<ParquetTable>,
     projection: Projection,
@@ -754,6 +763,7 @@ pub(super) fn fill_scan_queues(
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
     node_count: usize,
     counted_live_rows: Vec<Option<usize>>,
+    repeated_reads: Option<Arc<RepeatedReads>>,
 ) -> ScanQueues {
     let order = match &scan_order {
         Some(order) => steal_order(table, order),
@@ -850,6 +860,7 @@ pub(super) fn fill_scan_queues(
     ScanQueues {
         table: table.clone(),
         projection,
+        repeated_reads,
         counted_live_rows,
         expected_in_memory: SourceQueues {
             planned: in_memory.into_iter().map(PrefilledQueue::new).collect(),

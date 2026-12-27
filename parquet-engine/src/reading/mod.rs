@@ -10,6 +10,8 @@
 //! - [`range_cutter`] — collects each row group's pages and cuts its rows
 //!   into decode ranges.
 //! - [`decoding`] — decodes ranges into Arrow arrays.
+//! - [`fetching_filter`] — tests the query's conditions on a row group's first
+//!   columns and has the others read only for the rows that pass.
 //! - [`materializer`] — late materialization: re-reads surviving rows by row id.
 //! - [`scan`] — the builders that chain the stages into one spec.
 //! - [`scan_live_stats`] — what the scan reports to a query's live stats.
@@ -34,6 +36,9 @@ pub use decoding::{ColumnDecoderError, DecoderFactory, ScanEqualityPredicate, Wo
 mod range_cutter;
 pub use range_cutter::{DecodeRange, RangeCutterFactory};
 
+mod fetching_filter;
+pub use fetching_filter::ScanCondition;
+
 mod materializer;
 pub use materializer::MaterializerFactory;
 
@@ -45,6 +50,4 @@ mod empty_projection_scan;
 
 mod scan;
 pub(crate) use scan::compaction_scan;
-pub use scan::{
-    materialize, table_input, table_input_with_filter, table_input_with_filter_and_eq_predicates,
-};
+pub use scan::{materialize, table_input, table_input_with_conditions, table_input_with_filter};

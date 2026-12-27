@@ -404,7 +404,15 @@ impl RowGroupDecoder {
         };
         let batch = match (self.add_row_group_metadata, &live) {
             (false, _) => record_batch,
-            (true, None) => with_row_index(record_batch, first_row),
+            (true, None) => match self.metadata.selection() {
+                RowSelection::All | RowSelection::Range(_) => {
+                    with_row_index(record_batch, first_row)
+                }
+                RowSelection::Indices(rows) => with_row_positions(
+                    record_batch,
+                    UInt32Array::from_iter_values(rows[first_row..self.next_row].iter().copied()),
+                ),
+            },
             (true, Some(live)) => with_row_positions(
                 record_batch,
                 UInt32Array::from_iter_values(

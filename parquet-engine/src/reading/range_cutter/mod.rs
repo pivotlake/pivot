@@ -19,6 +19,7 @@ pub use row_group_pages::DecodeRange;
 
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
+use crate::reading::fetching::RepeatedReads;
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DICTIONARY;
 use crate::types::page::{DecompressedPage, DecompressedPageType};
 use ahash::HashMap;
@@ -39,6 +40,9 @@ pub struct RangeCutterFactory {
     /// range is decoded, on whichever worker; one that is pruned or empty
     /// is released here.
     pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// Set for a scan that can read a row group more than once: told how many
+    /// rows each read emits before it is cut, and of each read pruned here.
+    pub repeated_reads: Option<Arc<RepeatedReads>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -50,6 +54,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
         Built::new(RangeCutter::new(
             self.eq_predicates,
             self.outstanding_row_groups,
+            self.repeated_reads,
             self.allocator,
             context.create_custom_stat_sender(),
         ))
@@ -79,12 +84,14 @@ pub struct RangeCutter {
     /// group can have several projections or ranges in flight.
     open: HashMap<usize, OpenRowGroup>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    repeated_reads: Option<Arc<RepeatedReads>>,
 }
 
 impl RangeCutter {
     pub fn new(
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
         outstanding_row_groups: Option<Arc<AtomicUsize>>,
+        repeated_reads: Option<Arc<RepeatedReads>>,
         allocator: Arc<WorkerAllocator>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
@@ -94,6 +101,7 @@ impl RangeCutter {
             custom_stat_sender,
             open: HashMap::default(),
             outstanding_row_groups,
+            repeated_reads,
         }
     }
 
@@ -165,6 +173,9 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                     leaf_decoders,
                 },
             );
+            if let Some(reads) = &self.repeated_reads {
+                reads.start_read(&metadata);
+            }
         }
         let open = self.open.get_mut(&request_id).unwrap();
         let column = page.column_idx;
@@ -187,6 +198,9 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
                             .report(ROW_GROUP_PRUNED_BY_DICTIONARY, || {
                                 metadata.row_group_metadata.describe_for_live_stats()
                             });
+                        if let Some(reads) = &self.repeated_reads {
+                            reads.abandon_read(&metadata);
+                        }
                         self.close(request_id);
                         return Ok(());
                     }
@@ -373,6 +387,7 @@ mod tests {
         let cutter = RangeCutter::new(
             Arc::new(Vec::new()),
             Some(outstanding.clone()),
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         );
@@ -394,6 +409,7 @@ mod tests {
         let dict = i32_dict_page(metadata.clone(), &[10, 20]);
         let cutter = RangeCutter::new(
             Arc::new(vec![i32_eq_predicate(5)]),
+            None,
             None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),

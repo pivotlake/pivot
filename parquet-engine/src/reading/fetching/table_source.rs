@@ -56,6 +56,7 @@ pub(super) mod claims;
 pub(super) mod scan_queues;
 mod speculation;
 
+use super::RepeatedReads;
 use crate::types::metadata::RowGroupMetadata;
 use crate::types::projection::Projection;
 use crate::types::table::ParquetTable;
@@ -243,6 +244,11 @@ pub struct ScanSource {
 /// row groups it has claimed and not yet cut into decode ranges (see
 /// [`SpeculationGate`]).
 ///
+/// `repeated_reads` is set for a scan that can read a row group more than once.
+/// It chooses the columns a claimed row group is read for in place of
+/// `projection`, and the source is not empty until it has every row group
+/// finished.
+///
 /// [`DeletedRowsKey::peek_is_cached_whole`]:
 ///     crate::reading::deleted_positions::DeletedRowsKey::peek_is_cached_whole
 /// [`SpeculationGate`]: speculation::SpeculationGate
@@ -253,6 +259,7 @@ pub fn create_scan_source(
     scan_order: Option<ScanOrder>,
     node_count: usize,
     counted_live_rows: &[Option<usize>],
+    repeated_reads: Option<Arc<RepeatedReads>>,
 ) -> ScanSource {
     let table = table.clone();
     let counted_live_rows = counted_live_rows.to_vec();
@@ -267,6 +274,7 @@ pub fn create_scan_source(
             outstanding_of_gate,
             node_count,
             counted_live_rows,
+            repeated_reads,
         )
     });
     let queues = Arc::new(LazyScanQueues {
@@ -416,11 +424,16 @@ impl ReadInjector {
 
 impl Receiver<ScanClaim> for ReadInjector {
     /// Queues still to be filled are not empty: what the scan has to ask
-    /// reads for is on its way into them.
+    /// reads for is on its way into them. Nor is the source while a row group
+    /// may come back to be read again.
     fn is_empty(&self) -> bool {
         self.queues.get().is_some_and(|queues| {
             queues.expected_reads.is_pinned_deletes_queue_empty()
                 && queues.expected_reads.is_planned_empty()
+                && queues
+                    .repeated_reads
+                    .as_ref()
+                    .is_none_or(|reads| reads.is_every_row_group_finished())
         })
     }
 
@@ -555,7 +568,7 @@ mod tests {
             read_injector: reads,
             delete_queues,
             ..
-        } = create_scan_source(table, Projection::columns([0]), filter, None, 1, &[]);
+        } = create_scan_source(table, Projection::columns([0]), filter, None, 1, &[], None);
         let _delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
             queues: in_memory.queues,
@@ -675,7 +688,15 @@ mod tests {
             read_injector: reads,
             delete_queues,
             ..
-        } = create_scan_source(table, Projection::columns([]), None, scan_order, 1, &[]);
+        } = create_scan_source(
+            table,
+            Projection::columns([]),
+            None,
+            scan_order,
+            1,
+            &[],
+            None,
+        );
         let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
             queues: reads.queues.clone(),
@@ -702,7 +723,15 @@ mod tests {
             read_injector: reads,
             delete_queues,
             ..
-        } = create_scan_source(table, Projection::columns([]), filter, scan_order, 1, &[]);
+        } = create_scan_source(
+            table,
+            Projection::columns([]),
+            filter,
+            scan_order,
+            1,
+            &[],
+            None,
+        );
         let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let reads = ReadInjector {
             queues: reads.queues,
@@ -885,7 +914,7 @@ mod tests {
             read_injector: reads,
             delete_queues,
             ..
-        } = create_scan_source(&table, Projection::columns([]), None, None, 1, &[]);
+        } = create_scan_source(&table, Projection::columns([]), None, None, 1, &[], None);
         let reads = ReadInjector {
             queues: reads.queues,
             numa_node_idx: 0,
@@ -968,6 +997,7 @@ mod tests {
             None,
             1,
             &[None, Some(3)],
+            None,
         );
         let _delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let reads = ReadInjector {
@@ -1176,6 +1206,7 @@ mod tests {
             None,
             1,
             &[],
+            None,
         );
         let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {
@@ -1318,6 +1349,7 @@ mod tests {
             None,
             1,
             &[],
+            None,
         );
         let delete_queues = build_delete_queues_of_first_node(&delete_queues);
         let in_memory = InMemoryInjector {

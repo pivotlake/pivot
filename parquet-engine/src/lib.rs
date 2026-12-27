@@ -53,8 +53,8 @@ pub use reading::scan_live_stats;
 pub use reading::{
     ColumnDecoderError, DecodeRange, DecoderFactory, DecompressorError, DecompressorFactory,
     InMemoryInjectorFactory, IndexerFactory, MaterializerFactory, RangeCutterFactory,
-    RowGroupFetcherFactory, ScanEqualityPredicate, WorkerAllocator, materialize, table_input,
-    table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    RowGroupFetcherFactory, ScanCondition, ScanEqualityPredicate, WorkerAllocator, materialize,
+    table_input, table_input_with_conditions, table_input_with_filter,
 };
 
 pub mod writing;

@@ -469,6 +469,7 @@ pub(crate) mod tests {
         RangeCutter::new(
             Arc::new(eq_predicates),
             None,
+            None,
             Arc::new(WorkerAllocator::new()),
             dispatch::CustomStatSender::default(),
         )

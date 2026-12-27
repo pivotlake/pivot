@@ -522,6 +522,15 @@ impl QueryRowGroupMetadata {
         self.num_rows() - self.count_deleted_in(0..self.num_rows() as u32) as i64
     }
 
+    /// How many rows this metadata reads: those selected and not deleted.
+    pub fn count_selected_live_rows(&self) -> usize {
+        match &self.selection {
+            RowSelection::All => self.live_rows() as usize,
+            RowSelection::Range(rows) => rows.len() - self.count_deleted_in(rows.clone()) as usize,
+            RowSelection::Indices(rows) => rows.len(),
+        }
+    }
+
     /// How many of this row group's `rows` are deleted.
     fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
         self.deleted_positions().map_or(0, |deleted| {

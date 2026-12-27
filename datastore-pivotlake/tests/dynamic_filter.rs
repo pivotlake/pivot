@@ -19,8 +19,8 @@ use tempfile::TempDir;
 use common::*;
 use dispatch::Projection;
 use parquet_engine::{
-    RowGroupFilter, RowGroupMetadata, ScanOrder, table_input_with_filter,
-    table_input_with_filter_and_eq_predicates,
+    RowGroupFilter, RowGroupMetadata, ScanOrder, table_input_with_conditions,
+    table_input_with_filter,
 };
 
 /// Write a single Int64 column with one row group per three rows, so each row
@@ -80,7 +80,7 @@ fn scan_sorted_values(
     filter: Option<RowGroupFilter>,
     scan_order: Option<ScanOrder>,
 ) -> Vec<i64> {
-    let batches = table_input_with_filter_and_eq_predicates(
+    let batches = table_input_with_conditions(
         dispatch,
         table,
         Projection::all(1),
@@ -88,6 +88,7 @@ fn scan_sorted_values(
         filter,
         scan_order,
         Arc::new(Vec::new()),
+        Vec::new(),
     )
     .collect()
     .unwrap();

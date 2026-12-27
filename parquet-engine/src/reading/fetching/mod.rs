@@ -134,6 +134,8 @@ mod delete_reads;
 mod fetcher;
 mod release_order;
 pub(crate) use release_order::ReleaseOrder;
+mod repeated_reads;
+pub use repeated_reads::RepeatedReads;
 
 mod table_source;
 use crate::reading::deleted_positions::FetchedPositions;
