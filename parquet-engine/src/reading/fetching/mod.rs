@@ -142,8 +142,8 @@ use crate::reading::fetching::fetcher::RowGroupFetcher;
 use crate::types::metadata::QueryRowGroupMetadata;
 use dispatch::OperatorBuildContext;
 use dispatch::{Built, BuiltUnary};
-pub use table_source::{
-    DataFileAwaitingDeletes, FetcherInput, InMemoryInjectorFactory, ScanDeleteQueues,
-    ScanDeleteQueuesFactory, ScanSource, create_scan_source,
-};
-pub(crate) use table_source::{has_data_files_awaiting_deletes, plain_scan_order};
+pub use table_source::claims::{DataFileAwaitingDeletes, FetcherInput};
+pub(crate) use table_source::plain_scan_order;
+pub(crate) use table_source::scan_queues::has_data_files_awaiting_deletes;
+pub use table_source::scan_queues::{ScanDeleteQueues, ScanDeleteQueuesFactory};
+pub use table_source::{InMemoryInjectorFactory, ScanSource, create_scan_source};

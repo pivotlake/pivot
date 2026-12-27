@@ -137,7 +137,7 @@
 
 use super::ReleaseOrder;
 use super::delete_reads::DeleteReadState;
-use crate::reading::fetching::table_source::FetcherInput;
+use crate::reading::fetching::table_source::claims::FetcherInput;
 use crate::reading::scan_live_stats::{ROW_GROUP_FROM_MEMORY, ROW_GROUP_READ};
 use crate::types::metadata::QueryRowGroupMetadata;
 use crate::types::requests::{RowGroupBuffer, RowGroupRequest};

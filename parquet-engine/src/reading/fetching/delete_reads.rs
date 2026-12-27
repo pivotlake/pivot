@@ -8,8 +8,9 @@ use crate::reading::deleted_positions::{
     CachedDeletedRows, DataFileDeletesInProgress, DeletedRowsKey, FetchedPositions,
     open_positions_object,
 };
-use crate::reading::fetching::table_source::{
-    DataFileAwaitingDeletes, ScanDeleteQueues, ScanDeleteQueuesFactory,
+use crate::reading::fetching::table_source::claims::DataFileAwaitingDeletes;
+use crate::reading::fetching::table_source::scan_queues::{
+    ScanDeleteQueues, ScanDeleteQueuesFactory,
 };
 use crate::types::deletes::{DataFileDeletes, DeleteFile, DeletedPositionsBlob};
 use crate::types::metadata::QueryRowGroupMetadata;
