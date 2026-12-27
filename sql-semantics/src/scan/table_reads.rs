@@ -4,9 +4,10 @@
 //! in batches, in any order, and a batch can have the rows of only a part of it.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::scan::parquet_table::{Table, can_be_projected, projected_columns};
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::scan::parquet_table::{Table, can_be_projected};
+use crate::sql::operator::evaluate_each;
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use dispatch::Projection;
@@ -47,7 +48,8 @@ pub open spec fn selected_positions(selection: RowSelection, row_count: nat) -> 
 pub ghost struct Request {
     pub table: ParquetTable,
     pub row_group: int,
-    pub columns: Seq<usize>,
+    /// What it reads of each row: columns, or values at paths of them.
+    pub columns: Seq<Expression>,
     /// The row at `positions[i]` of the row group is the `i`th requested row.
     pub positions: Seq<int>,
 }
@@ -85,7 +87,7 @@ pub assume_specification[ QueryRowGroupMetadata::new ](
         read.request() == (Request {
             table: *table,
             row_group: index as int,
-            columns: projection.column_indices@,
+            columns: projected_columns(*projection),
             positions: selected_positions(
                 selection,
                 table.rows_by_row_group()[index as int].len(),
@@ -119,7 +121,7 @@ pub assume_specification[ QueryRowGroupMetadata::projection ](
     read: &QueryRowGroupMetadata,
 ) -> (projection: &Arc<Projection>)
     ensures
-        projection.column_indices@ == read.request().columns,
+        projected_columns(**projection) == read.request().columns,
 ;
 
 pub assume_specification[ <QueryRowGroupMetadata as Clone>::clone ](
@@ -133,12 +135,11 @@ pub open spec fn requests_of(reads: Seq<QueryRowGroupMetadata>) -> Seq<Request> 
     reads.map_values(|read: QueryRowGroupMetadata| read.request())
 }
 
-/// Whether `request` is for rows and columns the table has.
+/// Whether `request` is for rows that the table has, and for at least one column.
 pub open spec fn can_be_read(request: Request) -> bool {
     let positions = request.positions;
     &&& 0 <= request.row_group < request.table.rows_by_row_group().len()
     &&& request.columns.len() > 0
-    &&& has_columns(request.table.column_types(), request.columns)
     &&& positions.len() > 0
     &&& forall|i: int|
         0 <= i < positions.len() ==> 0 <= #[trigger] positions[i] < request.row_group_rows().len()
@@ -156,7 +157,7 @@ pub ghost struct RequestedRow {
 pub open spec fn is_from_table(requested: RequestedRow) -> bool {
     let RequestedRow { request, index, row } = requested;
     &&& 0 <= index < request.positions.len()
-    &&& row == pick_columns(request.row_group_rows()[request.positions[index]], request.columns)
+    &&& row == evaluate_each(request.columns, request.row_group_rows()[request.positions[index]])
 }
 
 /// Whether `rows` are rows of `requests`, each at most once: all of them when

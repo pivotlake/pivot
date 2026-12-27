@@ -7,6 +7,8 @@ use crate::facts::projected_rows::{project_both, project_each};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 #[cfg(verus_only)]
+use crate::facts::whole_columns::{projection_reads_whole_columns, whole_columns_have_their_types};
+#[cfg(verus_only)]
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
@@ -160,11 +162,16 @@ pub fn scan_table(
     proof {
         a_scan_is_a_projection(table.rows_by_row_group(), columns@);
         assert(filter(all, conditions_of(no_conditions@)) =~= all);
+        whole_columns_have_their_types(columns@, table.column_types());
+    }
+    let projection = Projection { column_indices: columns, extracts: Vec::new() };
+    proof {
+        projection_reads_whole_columns(&projection);
     }
     let rows = table_input_with_filter_and_eq_predicates(
         dispatcher,
         table,
-        Projection { column_indices: columns, extracts: Vec::new() },
+        projection,
         false,  // add_row_group_metadata
         None,
         None,

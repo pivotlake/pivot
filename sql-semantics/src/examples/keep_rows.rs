@@ -24,6 +24,10 @@ use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, passing_positions_select_filter,
     rows_at, rows_of_items, rows_of_lists, same_rows_of_each,
 };
+#[cfg(verus_only)]
+use crate::facts::table_rows::each_row_is_in_a_row_group;
+#[cfg(verus_only)]
+use crate::facts::whole_columns::{projection_reads_whole_columns, whole_columns_have_their_types};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
@@ -31,7 +35,7 @@ use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
     Chain, Channels, arrives_at_any_worker, definitions_of, operator_can_send, operators_can_send,
-    worker_count,
+    sends_types, worker_count,
 };
 #[cfg(verus_only)]
 use crate::pipeline::column_value::is_null_or;
@@ -53,9 +57,12 @@ use crate::scan::predicate::create_predicate;
 use crate::scan::predicate::{ScanPredicate, conditions_of};
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
+use crate::sql::expression::Expression;
+#[cfg(verus_only)]
 use crate::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
 #[cfg(verus_only)]
-use crate::sql::value::{Row, Rows};
+use crate::sql::value::Row;
+use crate::sql::value::Rows;
 use arrow_array::RecordBatch;
 use dispatch::{
     Built, DataFlowDispatcher, OperatorBuildContext, OperatorIO, Projection, Sender, Unary,
@@ -66,6 +73,7 @@ use parquet_engine::ScanEqualityPredicate;
 use parquet_engine::{
     ParquetTable, PushedPredicate, equality_predicates, table_input_with_filter_and_eq_predicates,
 };
+use planner::types::Type;
 use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -290,8 +298,8 @@ proof fn all_columns_are_read(query: IntegerEquals, rows: Rows, columns: Seq<usi
 }
 
 /// The rows that pass are all among those that a scan with `predicates` has to return.
-proof fn passing_rows_are_needed(
-    query: IntegerEquals,
+pub proof fn passing_rows_are_needed(
+    condition: Expression,
     all: Rows,
     left: Rows,
     predicates: Seq<PushedPredicate>,
@@ -300,60 +308,32 @@ proof fn passing_rows_are_needed(
     requires
         forall|i: int|
             0 <= i < predicates.len() ==> (#[trigger] predicates[i]).condition()
-                == query.conditions()[0],
+                == condition,
         forall|i: int|
             0 <= i < equal.len() ==> conditions_of(predicates).contains(
                 (#[trigger] equal[i]).condition(),
             ),
         filter(all, conditions_of(predicates)).subset_of(left),
     ensures
-        filter(all, query.conditions()).subset_of(filter(left, conditions_of(equal))),
+        filter(all, seq![condition]).subset_of(filter(left, conditions_of(equal))),
 {
-    let passing = filter(all, query.conditions());
+    let conditions = seq![condition];
+    let passing = filter(all, conditions);
+    assert(conditions[0] == condition);
     assert forall|row: Row| #[trigger] passing.count(row) <= filter(
         left,
         conditions_of(equal),
     ).count(row) by {
-        if passes_all(query.conditions(), row) {
+        if passes_all(conditions, row) {
             assert(passes_all(conditions_of(predicates), row));
             assert(filter(all, conditions_of(predicates)).count(row) <= left.count(row));
             assert forall|i: int| 0 <= i < equal.len() implies conditions_of(equal)[i]
-                == query.conditions()[0] by {
+                == condition by {
                 let given = conditions_of(predicates);
                 assert(given.contains(equal[i].condition()));
                 assert(given[given.index_of(equal[i].condition())] == equal[i].condition());
             }
             assert(passes_all(conditions_of(equal), row));
-        }
-    }
-}
-
-proof fn every_row_is_accepted(query: IntegerEquals, table: Seq<Seq<Row>>)
-    requires
-        accepts_table(query, table),
-    ensures
-        forall|row: Row| #[trigger] table_rows(table).count(row) > 0 ==> query.accepts(row),
-    decreases table.len(),
-{
-    if table.len() > 0 {
-        let others = table.drop_last();
-        assert forall|row_group: int, i: int|
-            0 <= row_group < others.len() && 0 <= i < others[row_group].len() implies query.accepts(
-            #[trigger] others[row_group][i],
-        ) by {
-            assert(query.accepts(table[row_group][i]));
-        }
-        every_row_is_accepted(query, others);
-        let last = table.last();
-        assert forall|row: Row| #[trigger] table_rows(table).count(row) > 0 implies query.accepts(
-            row,
-        ) by {
-            if last.to_multiset().count(row) > 0 {
-                assert(last.contains(row));
-                assert(query.accepts(table[table.len() - 1][last.index_of(row)]));
-            } else {
-                assert(table_rows(others).count(row) > 0);
-            }
         }
     }
 }
@@ -371,6 +351,95 @@ fn list_columns(column_count: usize) -> (columns: Vec<usize>)
         assert(columns@ =~= Seq::new((column + 1) as nat, |column: int| column as usize));
     }
     columns
+}
+
+/// Adds the filter of `query` to a chain that sends rows of `all`, and leaves out none that passes.
+pub fn filter_rows(
+    batches: BoxedChain<RecordBatch>,
+    query: IntegerEquals,
+    Ghost(types): Ghost<Seq<Type>>,
+    Ghost(all): Ghost<Rows>,
+) -> (answer: BoxedChain<RecordBatch>)
+    requires
+        sends_types(batches, types),
+        query.accepts_types(types),
+        forall|row: Row| #[trigger] all.count(row) > 0 ==> query.accepts(row),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            batches.can_send(sent, is_finished) ==> {
+                &&& rows_of_workers(sent).subset_of(all)
+                &&& is_finished ==> filter(all, query.conditions()).subset_of(rows_of_workers(sent))
+            },
+    ensures
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            answer.can_send(sent, true) ==> rows_of_workers(sent) == filter(
+                all,
+                query.conditions(),
+            ),
+{
+    let worker_count = batches.dispatcher().worker_count();
+    let ghost definitions = Seq::new(worker_count as nat, |w: int| keeps_rows(query));
+    let mut filters: Vec<KeepRowsFactory> = Vec::new();
+    for worker in 0..worker_count
+        invariant
+            filters.len() == worker,
+            definitions == Seq::new(worker_count as nat, |w: int| keeps_rows(query)),
+            forall|w: int|
+                0 <= w < filters.len() ==> builds(#[trigger] filters[w], definitions[w]),
+    {
+        filters.push(KeepRowsFactory { query });
+    }
+    let channels = stealable_fifo(batches.dispatcher().topology());
+    proof {
+        assert forall|
+            sent: Seq<Seq<RecordBatch>>,
+            received: Seq<Seq<RecordBatch>>,
+            w: int,
+            i: int,
+        |
+            sent.len() == worker_count && batches.can_send(sent, false)
+                && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
+            assert(arrives_at_any_worker(sent, received, false));
+            rows_of_workers_are_rows_of_batches(sent);
+            received_rows_were_scanned(sent, received, all, w, i);
+            received_batches_have_types(sent, received, types);
+        }
+    }
+    proof {
+        keep_rows_is_proved();
+        assert(definitions_of(filters@) =~= definitions);
+    }
+    let answer = batches.chain(channels, filters).boxed();
+    proof {
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+            answer.can_send(sent, true) implies rows_of_workers(sent) == filter(
+            all,
+            query.conditions(),
+        ) by {
+            let (scanned, received) = choose|
+                scanned: Seq<Seq<RecordBatch>>,
+                received: Seq<Seq<RecordBatch>>,
+            |
+                {
+                    &&& scanned.len() == worker_count
+                    &&& #[trigger] batches.can_send(scanned, true)
+                    &&& #[trigger] channels.can_deliver(scanned, received, true)
+                    &&& operators_can_send(definitions, received, sent, true)
+                };
+            assert(arrives_at_any_worker(scanned, received, true));
+            kept_rows_are_the_passing_rows(query, scanned, received, sent);
+            assert(filter(all, query.conditions()) == all.filter(passes_query(query)));
+            filter_does_not_need_failing_rows(
+                rows_of_workers(scanned),
+                all,
+                passes_query(query),
+            );
+        }
+    }
+    answer
 }
 
 /// The chain that answers `query`.
@@ -405,16 +474,21 @@ pub fn scan_and_filter(
     let ghost left = table_rows(pruned.rows_by_row_group());
     let ghost needed = filter(left, conditions_of(equal@));
     proof {
-        every_row_is_accepted(query, table.rows_by_row_group());
+        each_row_is_in_a_row_group(table.rows_by_row_group(), |row: Row| query.accepts(row));
         assert forall|row: Row| #[trigger] left.count(row) > 0 implies query.accepts(row) by {
             assert(all.count(row) > 0);
         }
         all_columns_are_read(query, left, read);
         all_columns_are_read(query, needed, read);
-        passing_rows_are_needed(query, all, left, predicates@, equal@);
+        passing_rows_are_needed(query.conditions()[0], all, left, predicates@, equal@);
+        assert(query.conditions() =~= seq![query.conditions()[0]]);
         assert(pick_columns(table.column_types(), read) =~= table.column_types());
     }
     let projection = Projection { column_indices: columns, extracts: Vec::new() };
+    proof {
+        projection_reads_whole_columns(&projection);
+        whole_columns_have_their_types(read, table.column_types());
+    }
     let batches = table_input_with_filter_and_eq_predicates(
         dispatcher,
         &pruned,
@@ -424,69 +498,7 @@ pub fn scan_and_filter(
         None,
         equal,
     ).into_spec();
-    let worker_count = batches.dispatcher().worker_count();
-    let ghost definitions = Seq::new(worker_count as nat, |w: int| keeps_rows(query));
-    let mut filters: Vec<KeepRowsFactory> = Vec::new();
-    for worker in 0..worker_count
-        invariant
-            filters.len() == worker,
-            definitions == Seq::new(worker_count as nat, |w: int| keeps_rows(query)),
-            forall|w: int|
-                0 <= w < filters.len() ==> builds(#[trigger] filters[w], definitions[w]),
-    {
-        filters.push(KeepRowsFactory { query });
-    }
-    let channels = stealable_fifo(batches.dispatcher().topology());
-    proof {
-        assert forall|
-            sent: Seq<Seq<RecordBatch>>,
-            received: Seq<Seq<RecordBatch>>,
-            w: int,
-            i: int,
-        |
-            sent.len() == worker_count && batches.can_send(sent, false)
-                && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
-                    received[w].take(i),
-                    #[trigger] received[w][i],
-                ) by {
-            assert(arrives_at_any_worker(sent, received, false));
-            rows_of_workers_are_rows_of_batches(sent);
-            received_rows_were_scanned(sent, received, all, w, i);
-            received_batches_have_types(sent, received, table.column_types());
-        }
-    }
-    proof {
-        keep_rows_is_proved();
-        assert(definitions_of(filters@) =~= definitions);
-    }
-    let answer = batches.chain(channels, filters).boxed();
-    proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
-            answer.can_send(sent, true) implies rows_of_workers(sent) == query.expected_output(
-            all,
-        ) by {
-            let (scanned, received) = choose|
-                scanned: Seq<Seq<RecordBatch>>,
-                received: Seq<Seq<RecordBatch>>,
-            |
-                {
-                    &&& scanned.len() == worker_count
-                    &&& #[trigger] batches.can_send(scanned, true)
-                    &&& #[trigger] channels.can_deliver(scanned, received, true)
-                    &&& operators_can_send(definitions, received, sent, true)
-                };
-            assert(arrives_at_any_worker(scanned, received, true));
-            kept_rows_are_the_passing_rows(query, scanned, received, sent);
-            assert(filter(all, query.conditions()) == all.filter(passes_query(query)));
-            filter_does_not_need_failing_rows(
-                rows_of_workers(scanned),
-                all,
-                passes_query(query),
-            );
-        }
-    }
-    answer
+    filter_rows(batches, query, Ghost(table.column_types()), Ghost(all))
 }
 
 } // verus!

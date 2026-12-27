@@ -9,8 +9,6 @@ use super::return_rows::Reader;
 use crate::facts::arrivals::rows_of_two_lists;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::pick_columns;
-#[cfg(verus_only)]
 use crate::pipeline::chain::WorkerIdOutputSpec;
 use crate::pipeline::collected_items::CollectedItems;
 #[cfg(verus_only)]
@@ -24,7 +22,7 @@ use crate::pipeline::operator::{Taken, create_error};
 #[cfg(verus_only)]
 use crate::pipeline::{chain, operator};
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
 use crate::scan::scan_operators::{RowsToDecode, decodes_ranges, rows_of_range};
 #[cfg(verus_only)]
@@ -99,7 +97,7 @@ pub open spec fn are_located_for(located: Seq<LocatedBatch>, worker: int) -> boo
 /// Whether the columns of a batch have the types that the requested ones have in the table.
 pub open spec fn has_requested_types(located: LocatedBatch) -> bool {
     let request = located.location.request.request();
-    located.batch.column_types() == pick_columns(request.table.column_types(), request.columns)
+    located.batch.column_types() == read_types(request.columns, request.table.column_types())
 }
 
 /// Sends the rows of each range, and says which they are.

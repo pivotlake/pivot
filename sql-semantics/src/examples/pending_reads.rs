@@ -3,11 +3,12 @@
 #[cfg(verus_only)]
 use super::carry_info::WithInfo;
 #[cfg(verus_only)]
-use crate::pipeline::batch::pick_columns;
-#[cfg(verus_only)]
 use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::scan::table_reads::{ReadRequest, Request, can_be_read};
+use crate::sql::expression::Expression;
+#[cfg(verus_only)]
+use crate::sql::operator::evaluate_each;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use parquet_engine::ParquetTable;
@@ -22,7 +23,8 @@ broadcast use {vstd::map::group_map_lemmas, vstd::set::group_set_lemmas};
 /// A request that has not arrived in full.
 pub ghost struct PendingRead {
     pub row_group: int,
-    pub columns: Seq<usize>,
+    /// What is read of each row.
+    pub columns: Seq<Expression>,
     /// The positions asked for. The `i`th requested row is the one at
     /// `positions[i]` of the row group.
     pub positions: Seq<int>,
@@ -103,9 +105,9 @@ impl<Info> TableReads<Info> {
         &&& forall|i: int|
             0 <= i < rows.len() ==> {
                 &&& #[trigger] pending.missing.contains(first_row + i)
-                &&& rows[i] == pick_columns(
-                    self.rows()[pending.row_group][pending.positions[first_row + i]],
+                &&& rows[i] == evaluate_each(
                     pending.columns,
+                    self.rows()[pending.row_group][pending.positions[first_row + i]],
                 )
             }
     }

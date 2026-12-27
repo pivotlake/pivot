@@ -3,7 +3,7 @@
 use crate::facts::properties::project_adds_a_row;
 use crate::facts::row_bags::rows_of_items;
 use crate::sql::expression::Expression;
-use crate::sql::operator::{evaluate_each, project};
+use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -132,6 +132,110 @@ pub proof fn projecting_each_item_projects_all<T>(
     if items.len() > 0 {
         projecting_each_item_projects_all(items.drop_last(), rows_of, expressions);
         project_both(rows_of_items(items.drop_last(), rows_of), rows_of(items.last()), expressions);
+    }
+}
+
+/// A filter can come after other calculations, as long as the same rows pass and the same values
+/// are left of them.
+pub proof fn filters_after_other_calculations_agree(
+    input: Rows,
+    (first, conditions, second): (Seq<Expression>, Seq<Expression>, Seq<Expression>),
+    (columns, conditions_on_columns): (Seq<Expression>, Seq<Expression>),
+)
+    requires
+        forall|row: Row| #[trigger]
+            input.count(row) > 0 ==> {
+                let between = evaluate_each(first, row);
+                let read = evaluate_each(columns, row);
+                &&& passes_all(conditions, between) == passes_all(conditions_on_columns, read)
+                &&& evaluate_each(second, between) == read
+            },
+    ensures
+        project(filter(project(input, first), conditions), second) == filter(
+            project(input, columns),
+            conditions_on_columns,
+        ),
+    decreases input.len(),
+{
+    if input.len() == 0 {
+        assert(input =~= Multiset::empty());
+        assert(filter(input, conditions) =~= Multiset::empty());
+        assert(filter(input, conditions_on_columns) =~= Multiset::empty());
+    } else {
+        let row = input.choose();
+        let others = input.remove(row);
+        assert(input.count(row) > 0);
+        assert forall|other: Row| #[trigger] others.count(other) > 0 implies input.count(other)
+            > 0 by {}
+        filters_after_other_calculations_agree(
+            others,
+            (first, conditions, second),
+            (columns, conditions_on_columns),
+        );
+        assert(others.insert(row) =~= input);
+        project_adds_a_row(others, first, row);
+        project_adds_a_row(others, columns, row);
+        let between = evaluate_each(first, row);
+        let earlier = filter(project(others, first), conditions);
+        let all = filter(project(input, first), conditions);
+        let earlier_read = filter(project(others, columns), conditions_on_columns);
+        let all_read = filter(project(input, columns), conditions_on_columns);
+        if passes_all(conditions, between) {
+            assert(all =~= earlier.insert(between));
+            project_adds_a_row(earlier, second, between);
+            assert(all_read =~= earlier_read.insert(evaluate_each(columns, row)));
+        } else {
+            assert(all =~= earlier);
+            assert(all_read =~= earlier_read);
+        }
+    }
+}
+
+/// The rows that pass a filter after a projection are made from rows that pass `needed`, if each of
+/// them does.
+pub proof fn passing_rows_are_made_from_needed_rows(
+    input: Rows,
+    columns: Seq<Expression>,
+    conditions: Seq<Expression>,
+    needed: Seq<Expression>,
+)
+    requires
+        forall|row: Row| #[trigger]
+            input.count(row) > 0 && passes_all(conditions, evaluate_each(columns, row))
+                ==> passes_all(needed, row),
+    ensures
+        filter(project(input, columns), conditions).subset_of(
+            project(filter(input, needed), columns),
+        ),
+    decreases input.len(),
+{
+    if input.len() == 0 {
+        assert(input =~= Multiset::empty());
+        assert(filter(input, conditions) =~= Multiset::empty());
+    } else {
+        let row = input.choose();
+        let others = input.remove(row);
+        assert(input.count(row) > 0);
+        assert forall|other: Row| #[trigger] others.count(other) > 0 implies input.count(other)
+            > 0 by {}
+        passing_rows_are_made_from_needed_rows(others, columns, conditions, needed);
+        assert(others.insert(row) =~= input);
+        project_adds_a_row(others, columns, row);
+        let read = evaluate_each(columns, row);
+        let earlier = filter(project(others, columns), conditions);
+        let all = filter(project(input, columns), conditions);
+        let earlier_needed = filter(others, needed);
+        let all_needed = filter(input, needed);
+        if passes_all(needed, row) {
+            assert(all_needed =~= earlier_needed.insert(row));
+            project_adds_a_row(earlier_needed, columns, row);
+        } else {
+            assert(all_needed =~= earlier_needed);
+        }
+        assert(all.subset_of(earlier.insert(read)));
+        if !passes_all(conditions, read) {
+            assert(all =~= earlier);
+        }
     }
 }
 

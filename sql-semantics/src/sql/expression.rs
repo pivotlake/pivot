@@ -2,10 +2,20 @@
 
 pub use crate::sql::compare_type::CompareType;
 use crate::sql::function::PivotFunction;
-use crate::sql::number::{ArithmeticOperator, NumberType, calculate, cast};
-use crate::sql::text::{TextPlace, has_text, like};
+use crate::sql::number::{ArithmeticOperator, NumberType};
+#[cfg(verus_only)]
+use crate::sql::number::{calculate, cast};
+use crate::sql::text::TextPlace;
+#[cfg(verus_only)]
+use crate::sql::text::{has_text, like};
+#[cfg(verus_only)]
 use crate::sql::time::{find_time_bucket, truncate_time};
-use crate::sql::value::{Row, Value, find_place_of_float, is_text_before};
+use crate::sql::value::Value;
+#[cfg(verus_only)]
+use crate::sql::value::{Row, find_place_of_float, is_text_before};
+#[cfg(verus_only)]
+use crate::sql::variant::value_at_path;
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -43,6 +53,8 @@ pub enum Expression {
     /// The start of the unit of time that a point in time is in, like of its hour. The unit is
     /// in microseconds.
     TruncateTime { unit: Box<Expression>, time: Box<Expression> },
+    /// What a variant has at `path` (see `value_at_path`).
+    ValueAtPath { variant: Box<Expression>, path: Seq<Seq<char>>, as_type: Option<Type> },
     /// What a function of pivot returns.
     Call { function: PivotFunction, arguments: Seq<Expression> },
 }
@@ -95,6 +107,11 @@ pub open spec fn evaluate(expression: Expression, row: Row) -> Value
         Expression::TruncateTime { unit, time } => truncate_time(
             evaluate(*unit, row),
             evaluate(*time, row),
+        ),
+        Expression::ValueAtPath { variant, path, as_type } => value_at_path(
+            evaluate(*variant, row),
+            path,
+            as_type,
         ),
         Expression::Call { function, arguments } => function.call(
             evaluate_operands(arguments, row),

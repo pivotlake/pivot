@@ -4,8 +4,6 @@
 //! every row that was requested.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::pick_columns;
-#[cfg(verus_only)]
 use crate::pipeline::chain::WorkerIdOutputSpec;
 use crate::pipeline::chain::{self};
 use crate::pipeline::operator::{self};
@@ -14,7 +12,7 @@ use crate::pipeline::operator::{
     OperatorDefinition, Taken, is_proved, items_sent, items_taken, sends_rows,
 };
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
 use crate::scan::table_reads::{
     ReadRequest, Request, RequestedRow, arrive_once, can_be_read, number_rows,
@@ -238,7 +236,7 @@ pub open spec fn decodes_ranges() -> OperatorDefinition<DecodeRange, RecordBatch
         |range: DecodeRange| true,
         |range: DecodeRange| range.requested_rows(),
         |range: DecodeRange|
-            pick_columns(range.request().table.column_types(), range.request().columns),
+            read_types(range.request().columns, range.request().table.column_types()),
     )
 }
 

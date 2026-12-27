@@ -1,9 +1,12 @@
 //! What calculating with numbers and casting them gives.
 
+#[cfg(verus_only)]
 use crate::sql::float::{
     float_difference, float_product, float_quotient, float_sum, nearest_float,
 };
+#[cfg(verus_only)]
 use crate::sql::value::Value;
+#[cfg(verus_only)]
 use vstd::arithmetic::power::pow;
 use vstd::prelude::*;
 

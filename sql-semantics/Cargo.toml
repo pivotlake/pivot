@@ -13,6 +13,7 @@ verify = true
 ahash = { workspace = true }
 dispatch = { workspace = true }
 parquet-engine = { workspace = true }
+parquet-variant = { workspace = true }
 planner = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
@@ -29,7 +30,8 @@ vstd = "=0.0.0-2026-12-20-0236"
 dispatch = { workspace = true, features = ["test-util"] }
 arrow-ord = { workspace = true }
 object-storage = { workspace = true }
-parquet = { workspace = true }
+# `variant_experimental` so `ArrowWriter` marks a variant column as one in the file.
+parquet = { workspace = true, features = ["variant_experimental"] }
 parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
 tempfile = { workspace = true }

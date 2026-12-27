@@ -11,16 +11,20 @@ use crate::pipeline::column_value::ColumnValue;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
 #[cfg(verus_only)]
+use crate::pipeline::extract::{cast_of, extracted_type, read_extract};
+#[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
+#[cfg(verus_only)]
+use crate::sql::expression::{Expression, evaluate};
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::ArrowError;
-use dispatch::UnaryError;
+use dispatch::{UnaryError, VariantExtract};
 use planner::types::Type;
 use std::fmt::Debug;
 use vstd::prelude::*;
@@ -259,6 +263,24 @@ pub trait Batch: Sized {
             },
     ;
 
+    /// What `extract` reads out of the variant in `column` of each row. Fails if a value cannot be
+    /// cast to the type of the extract.
+    fn read_extract(&self, column: usize, extract: &VariantExtract) -> (values: Result<
+        ArrayRef,
+        UnaryError,
+    >)
+        requires
+            column < self.column_types().len(),
+            self.column_types()[column as int] is Variant,
+            cast_of(*extract) != Some(Type::Variant),
+        ensures
+            values matches Ok(values) ==> {
+                let read = read_extract(Expression::Column(column as int), *extract);
+                &&& values.values() == self.rows().map_values(|row: Row| evaluate(read, row))
+                &&& values.column_type() == extracted_type(*extract)
+            },
+    ;
+
     /// A batch with new values.
     fn create(columns: Vec<ArrayRef>) -> (created: Self)
         requires
@@ -335,6 +357,14 @@ impl Batch for RecordBatch {
     #[verifier::external_body]
     fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<ArrayRef, UnaryError> {
         arrow_batch::call_function(self, evaluator)
+    }
+
+    #[verifier::external_body]
+    fn read_extract(&self, column: usize, extract: &VariantExtract) -> Result<
+        ArrayRef,
+        UnaryError,
+    > {
+        arrow_batch::read_extract(self, column, extract)
     }
 
     #[verifier::external_body]

@@ -4,24 +4,28 @@
 //! another table.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::batch::has_columns;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types, worker_count};
 #[cfg(verus_only)]
 use crate::pipeline::column_type::is_null_or_value;
 #[cfg(verus_only)]
+use crate::pipeline::extract::{cast_of, read_extract};
+#[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
 use crate::scan::predicate::{ScanPredicate, conditions_of};
+#[cfg(verus_only)]
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
 use crate::sql::operator::{filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
+use dispatch::Projection;
 #[cfg(verus_only)]
-use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
-use dispatch::{Projection, VariantExtract};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec, VariantExtract};
 use parquet_engine::{ParquetTable, RowGroupFilter, RowGroupMetadata, ScanOrder};
 #[cfg(verus_only)]
 use parquet_engine::{
@@ -56,7 +60,7 @@ impl Table for ParquetTable {
 }
 
 /// Each row has a value of the right type, or NULL, for each column.
-pub axiom fn rows_have_their_types(table: ParquetTable)
+pub axiom fn rows_have_their_types(table: &ParquetTable)
     ensures
         forall|row_group: int, i: int|
             0 <= row_group < table.rows_by_row_group().len() && 0 <= i
@@ -100,17 +104,53 @@ pub assume_specification[ ParquetTable::prune_row_groups ](
         }),
 ;
 
-/// The columns that a scan reads. An extract is the value at a path of a variant.
+/// The columns that a scan reads. Where there is an extract, it is what that reads of the column.
 #[verifier::external_type_specification]
 pub struct ExProjection(Projection);
 
-#[verifier::external_type_specification]
-pub struct ExVariantExtract(VariantExtract);
+/// What a scan with `projection` reads of each row: a column, or the value at a path of one.
+pub open spec fn projected_columns(projection: Projection) -> Seq<Expression> {
+    Seq::new(
+        projection.column_indices.len() as nat,
+        |i: int|
+            {
+                let column = Expression::Column(projection.column_indices[i] as int);
+                if projection.extracts.len() == 0 {
+                    column
+                } else {
+                    match projection.extracts[i] {
+                        Some(extract) => read_extract(column, extract),
+                        None => column,
+                    }
+                }
+            },
+    )
+}
+
+/// The types of what a scan reads of a table whose columns have `types`.
+pub open spec fn read_types(columns: Seq<Expression>, types: Seq<Type>) -> Seq<Type> {
+    columns.map_values(
+        |column: Expression|
+            match column {
+                Expression::Column(column) => types[column],
+                Expression::ValueAtPath { as_type: Some(as_type), .. } => as_type,
+                Expression::ValueAtPath { as_type: None, .. } => Type::Variant,
+                _ => arbitrary(),
+            },
+    )
+}
 
 /// Whether a scan of `table` can read the columns.
 pub open spec fn can_be_projected(table: ParquetTable, projection: Projection) -> bool {
-    &&& has_columns(table.column_types(), projection.column_indices@)
-    &&& projection.extracts.len() == 0
+    let columns = projection.column_indices@;
+    let extracts = projection.extracts@;
+    &&& has_columns(table.column_types(), columns)
+    &&& extracts.len() == 0 || extracts.len() == columns.len()
+    &&& forall|i: int|
+        0 <= i < extracts.len() ==> (#[trigger] extracts[i] matches Some(extract) ==> {
+            &&& table.column_types()[columns[i] as int] is Variant
+            &&& cast_of(extract) != Some(Type::Variant)
+        })
 }
 
 /// Looks at the statistics of a row group when it is its turn to be read, and can leave it out.
@@ -141,10 +181,10 @@ pub assume_specification[ table_input_with_filter_and_eq_predicates ](
         scan_order matches Some(order) ==> order.column_idx < table.column_types().len(),
     ensures
         batches.worker_count() == worker_count(*dispatcher),
-        sends_types(batches, pick_columns(table.column_types(), projection.column_indices@)),
+        sends_types(batches, read_types(projected_columns(projection), table.column_types())),
         forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
             batches.can_send(sent, is_finished) ==> {
-                let columns = read_columns(projection.column_indices@);
+                let columns = projected_columns(projection);
                 let all = table_rows(table.rows_by_row_group());
                 let needed = crate::sql::operator::filter(all, conditions_of(eq_predicates@));
                 &&& sent.len() == batches.worker_count()

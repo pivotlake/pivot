@@ -13,9 +13,11 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
-use dispatch::UnaryError;
 use dispatch::arrays::take;
 use dispatch::arrays::variant::unify_variant_layouts;
+use dispatch::{UnaryError, VariantExtract};
+use parquet_variant::VariantPathElement;
+use planner::expression::extract_variant_path;
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
 use std::sync::Arc;
@@ -127,6 +129,21 @@ pub(crate) fn call_function(
 ) -> Result<ArrayRef, UnaryError> {
     let results = (evaluator.evaluate)(batch);
     Ok(results.into_array(batch.num_rows()))
+}
+
+pub(crate) fn read_extract(
+    batch: &RecordBatch,
+    column: usize,
+    extract: &VariantExtract,
+) -> Result<ArrayRef, UnaryError> {
+    let path = extract.path.iter();
+    let path = path.map(|field| VariantPathElement::field(field.as_str()));
+    extract_variant_path(
+        batch.column(column),
+        path.collect(),
+        extract.as_type.as_ref(),
+    )
+    .map_err(|error| UnaryError::Operator(error.into()))
 }
 
 pub(crate) fn create(columns: Vec<ArrayRef>) -> RecordBatch {

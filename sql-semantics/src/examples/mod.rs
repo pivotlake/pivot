@@ -4,6 +4,7 @@
 
 pub mod answer_plan;
 pub mod carry_info;
+pub mod document_rows;
 pub mod filter_columns_first;
 pub mod filter_query;
 pub mod hash_index;

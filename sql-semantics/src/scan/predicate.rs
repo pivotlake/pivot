@@ -11,6 +11,8 @@ use crate::pipeline::column_value::ColumnValue;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{has_scale, is_null_or};
 #[cfg(verus_only)]
+use crate::pipeline::extract::{cast_of, read_extract};
+#[cfg(verus_only)]
 use crate::scan::parquet_table::Table;
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
@@ -18,10 +20,15 @@ use crate::sql::expression::Expression;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
-use arrow_array::Scalar;
+use arrow_array::{ArrayRef, Scalar};
+#[cfg(not(verus_only))]
+use arrow_schema::DataType;
+use dispatch::VariantExtract;
 #[cfg(verus_only)]
 use parquet_engine::equality_predicates;
 use parquet_engine::{ParquetTable, PushedPredicate, ScanEqualityPredicate};
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -80,14 +87,44 @@ pub fn create_predicate<'a, T: ColumnValue<'a>>(
         }),
 {
     trusted_body!({
-        let value = value.into_array();
         let column_type = table.schema().field(column).data_type();
-        let converted = convert_to_type(&value, column_type).ok()?;
-        // Converting to a type that is less exact changes the value.
-        let converted_back = convert_to_type(&converted, value.data_type()).ok()?;
-        (converted_back == value).then(|| {
-            PushedPredicate::on_column(column, compare_type.into(), Scalar::new(converted))
-        })
+        let value = convert_exactly(value, column_type)?;
+        Some(PushedPredicate::on_column(column, compare_type.into(), value))
+    })
+}
+
+/// The value that `extract` reads out of the variant in `column`, compared with `value`. None if
+/// the type that the extract casts to does not have `value`.
+#[verifier::external_body]
+pub fn create_predicate_on_extract<'a, T: ColumnValue<'a>>(
+    column: usize,
+    extract: &VariantExtract,
+    compare_type: CompareType,
+    value: T,
+) -> (predicate: Option<PushedPredicate>)
+    requires
+        extract.path.len() > 0,
+        cast_of(*extract) matches Some(as_type) && as_type != Type::Variant && forall|row: Row|
+            #[trigger]
+            is_null_or_value(row, 0, as_type) ==> {
+                &&& is_null_or::<T>(row, 0)
+                &&& value.sql_value() matches Value::Decimal { scale, .. } ==> has_scale(
+                    row,
+                    0,
+                    scale,
+                )
+            },
+    ensures
+        predicate matches Some(predicate) ==> predicate.condition() == (Expression::Compare {
+            left: Box::new(read_extract(Expression::Column(column as int), *extract)),
+            compare_type,
+            right: Box::new(Expression::Constant(value.sql_value())),
+        }),
+{
+    trusted_body!({
+        let as_type = extract.as_type.as_ref().expect("the extract has a type");
+        let value = convert_exactly(value, as_type)?;
+        Some(PushedPredicate::on_extract(column, extract, compare_type.into(), value))
     })
 }
 
@@ -103,6 +140,20 @@ pub assume_specification[ equality_predicates ](predicates: &[PushedPredicate]) 
 ;
 
 } // verus!
+
+/// `value` as a `data_type`, or `None` if that does not have it.
+#[cfg(not(verus_only))]
+fn convert_exactly<'a, T: ColumnValue<'a>>(
+    value: T,
+    data_type: &DataType,
+) -> Option<Scalar<ArrayRef>> {
+    let value = value.into_array();
+    let converted = convert_to_type(&value, data_type).ok()?;
+    // Converting to a type that is less exact changes the value.
+    let converted_back = convert_to_type(&converted, value.data_type()).ok()?;
+    (converted_back == value).then(|| Scalar::new(converted))
+}
+
 #[cfg(not(verus_only))]
 impl From<CompareType> for planner::expression::CompareType {
     fn from(compare_type: CompareType) -> Self {

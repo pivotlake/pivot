@@ -1,11 +1,12 @@
 //! What searching a text gives. A text is its UTF-8 bytes.
 
+#[cfg(verus_only)]
 use crate::sql::value::Value;
 use vstd::prelude::*;
 
 verus! {
 
-/// Which part of a text [`has_text`] looks at.
+/// Which part of a text `has_text` looks at.
 pub enum TextPlace {
     Start,
     End,

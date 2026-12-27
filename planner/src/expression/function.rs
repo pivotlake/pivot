@@ -345,6 +345,7 @@ impl Function {
             Function::Divide(divide) => divide.define_value(parameters),
             Function::DateTrunc(date_trunc) => date_trunc.define_value(parameters),
             Function::TimeBucket(time_bucket) => time_bucket.define_value(parameters),
+            Function::VariantGet(variant_get) => variant_get.define_value(parameters),
             Function::Coalesce { arguments, .. } => {
                 let arguments = define_expressions(arguments, parameters)?;
                 Ok(Some(format!("Expression::Coalesce({arguments})")))

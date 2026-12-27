@@ -9,8 +9,7 @@
 pub mod aggregate;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod compare_type;
-#[cfg(verus_only)]
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod expression;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod float;
@@ -19,8 +18,7 @@ pub mod function;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod join;
-#[cfg(verus_only)]
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod number;
 #[cfg(verus_only)]
 #[verus::trusted]
@@ -28,14 +26,16 @@ pub mod operator;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod order;
-#[cfg(verus_only)]
-#[verus::trusted]
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod text;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod time;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod value;
+#[cfg(verus_only)]
+#[verus::trusted]
+pub mod variant;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod window;

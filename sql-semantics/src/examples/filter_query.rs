@@ -6,7 +6,7 @@ use super::carry_info::WithInfo;
 use super::filter_columns_first::ReadFor;
 #[cfg(verus_only)]
 use super::filter_columns_first::{
-    FilterColumnsFirst, FilterColumnsFirstDefinition, can_start, is_initial_request,
+    FilterColumnsFirst, FilterColumnsFirstDefinition, can_start, first_columns, is_initial_request,
     is_second_request, owed, requested_rows,
 };
 use super::integer_equals::IntegerEquals;
@@ -28,6 +28,8 @@ use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
 #[cfg(verus_only)]
+use crate::facts::whole_columns::projection_reads_whole_columns;
+#[cfg(verus_only)]
 use crate::pipeline::batch::{Batch, has_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
@@ -42,7 +44,7 @@ use crate::pipeline::operator::{
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
-use crate::scan::parquet_table::{Table, can_be_projected};
+use crate::scan::parquet_table::{Table, can_be_projected, projected_columns};
 use crate::scan::request_injector::RequestInjector;
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, are_handed_out};
@@ -174,7 +176,7 @@ proof fn covers_one_more(
                 &&& request.item.request().table == reads.table
                 &&& request.info == (ReadFor::FilteredColumn { row_group })
                 &&& request.item.request().row_group == row_group
-                &&& request.item.request().columns == seq![query.column]
+                &&& request.item.request().columns == first_columns(query)
                 &&& request.item.request().positions == Seq::new(
                     reads.rows()[row_group as int].len(),
                     |position: int| position,
@@ -267,7 +269,10 @@ fn list_initial_requests(query: &IntegerEquals, table: &ParquetTable) -> (listed
     let ghost mut all = TableReads::<ReadFor>::none(*table);
     let row_group_count = table.row_groups().len();
     let columns = Arc::new(Projection { column_indices: vec![query.column], extracts: Vec::new() });
-    assert(columns.column_indices@ =~= seq![query.column]);
+    proof {
+        assert(columns.column_indices@ =~= seq![query.column]);
+        projection_reads_whole_columns(&*columns);
+    }
     let mut row_group: usize = 0;
     proof {
         assert(owed(*query, all).dom() =~= Set::empty());
@@ -279,7 +284,7 @@ fn list_initial_requests(query: &IntegerEquals, table: &ParquetTable) -> (listed
             row_group <= row_group_count == table.rows_by_row_group().len(),
             all.table == *table,
             query.accepts_types(table.column_types()),
-            columns.column_indices@ == seq![query.column],
+            projected_columns(*columns) == first_columns(*query),
             can_be_projected(*table, *columns),
             are_initial_requests(*query, all, requests@, row_group as int),
         decreases row_group_count - row_group,
@@ -434,7 +439,7 @@ proof fn every_worker_can_start(
     let first = plan.initial_requests;
     pending_requests_have_a_worker(query, all, initial_requests, row_group_count, plan, requests);
     assert forall|request: Request| #[trigger] first.contains(request) implies request.columns
-        == seq![query.column] by {
+        == first_columns(query) by {
         let i = first.index_of(request);
         let info = ReadFor::FilteredColumn { row_group: initial_requests[i].request().row_group as usize };
         assert(all.pending.contains_key(info));

@@ -5,6 +5,7 @@
 //!   types that they can have.
 //! - `column_type` says which values the columns of each type can have, and `stored_integer`
 //!   which integers Arrow holds for them.
+//! - `extract` reads what a variant has at a path.
 //! - `bytes` hashes and compares texts.
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.
@@ -38,6 +39,8 @@ pub mod column;
 pub mod column_type;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column_value;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod extract;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod group_by;
 #[cfg_attr(verus_only, verus::trusted)]

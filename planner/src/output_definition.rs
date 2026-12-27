@@ -6,7 +6,7 @@
 //! definition mean is said in the `sql-semantics` crate.
 //!
 //! An operator or expression without a definition is an error. Of a value of a type like
-//! `VARIANT`, the definition only says where it goes.
+//! `VARIANT`, the definition only says where it goes, and which of its paths are read.
 
 use crate::catalog::BoundTable;
 use crate::compile;
@@ -606,16 +606,27 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<St
 
 /// What is known about `place`, which holds the type `value_type`.
 pub(crate) fn define_column_type(place: &str, value_type: &Type) -> String {
+    if let Some(name) = name_type(value_type) {
+        return format!("{place} == {name}");
+    }
+    let kind = match value_type {
+        Type::Struct(_) => "Struct",
+        Type::List(_) => "List",
+        Type::Map { .. } => "Map",
+        other => unreachable!("{other} has a name"),
+    };
+    format!("{place} is {kind}")
+}
+
+/// Writes down a type. `None` for one with fields, as a definition cannot name their types.
+pub(crate) fn name_type(value_type: &Type) -> Option<String> {
     let name = match value_type {
+        Type::Struct(_) | Type::List(_) | Type::Map { .. } => return None,
         Type::Decimal { precision, scale } => {
-            return format!(
-                "{place} == Type::Decimal {{ precision: {precision}, scale: {scale} }}"
-            );
+            return Some(format!(
+                "Type::Decimal {{ precision: {precision}, scale: {scale} }}"
+            ));
         }
-        // A definition cannot name the types of the fields.
-        Type::Struct(_) => return format!("{place} is Struct"),
-        Type::List(_) => return format!("{place} is List"),
-        Type::Map { .. } => return format!("{place} is Map"),
         Type::Boolean => "Boolean",
         Type::Int8 => "Int8",
         Type::Int16 => "Int16",
@@ -640,7 +651,7 @@ pub(crate) fn define_column_type(place: &str, value_type: &Type) -> String {
         Type::Time => "Time",
         Type::Uuid => "Uuid",
     };
-    format!("{place} == Type::{name}")
+    Some(format!("Type::{name}"))
 }
 
 pub(crate) fn define_expressions(

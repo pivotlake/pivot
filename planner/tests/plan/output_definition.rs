@@ -202,26 +202,44 @@ fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: Te
     let call = |function: usize, argument: &str| {
         format!("Expression::Call{{function:functions[{function}],arguments:seq![{argument},],}}")
     };
-    let extracted = call(1, "Expression::Column(0)");
-    assert!(output.contains(&call(0, "Expression::Column(1)")));
-    assert!(output.contains(&call(2, &extracted)));
-    assert!(output.contains(&call(3, "Expression::Column(1)")));
-    let text = |function: usize| format!("&&&only_returns::<&[u8]>(functions[{function}])");
-    assert!(output.contains("functions.len()==4"));
-    assert!(output.contains(&text(1)));
-    assert!(output.contains(&text(2)));
-    assert!(output.contains("&&&only_returns::<i32>(functions[3])"));
-    for (function, argument, result) in [
-        (0, "Variant", "Variant"),
-        (1, "Utf8", "Utf8"),
-        (2, "Utf8", "Utf8"),
-        (3, "Variant", "Int32"),
-    ] {
+    let extracted = call(0, "Expression::Column(0)");
+    assert!(output.contains(&call(1, &extracted)));
+    assert!(output.contains("functions.len()==2"));
+    for function in 0..2 {
+        assert!(output.contains(&format!("&&&only_returns::<&[u8]>(functions[{function}])")));
         assert!(output.contains(&format!(
-            "functions[{function}].argument_types()[0]==Type::{argument}\
-             &&&functions[{function}].result_type()==Type::{result}"
+            "functions[{function}].argument_types()[0]==Type::Utf8\
+             &&&functions[{function}].result_type()==Type::Utf8"
         )));
     }
+}
+
+#[rstest]
+fn defines_what_is_read_of_a_variant(mut testing_planner: TestingPlanner) {
+    let documents: ArrayRef = Arc::new(StringArray::from(vec![r#"{"it's": {"port": 80}}"#]));
+    let documents: ArrayRef = Arc::new(json_to_variant(&documents).unwrap().into_inner());
+    testing_planner.add_table("logs", &[("document", Type::Variant, documents)]);
+    let mut define_output = |columns: &str| {
+        let sql = format!("SELECT {columns} FROM logs");
+        let definition = testing_planner.plan(&sql).unwrap().define_output().unwrap();
+        definition.module.split_whitespace().collect::<String>()
+    };
+
+    let one_path = define_output("(document->'it''s'->'port')::INTEGER");
+    let both_paths = define_output("(document->'it''s'->'port')::INTEGER, document->'it''s'");
+
+    let read = |path: &str, as_type: &str| {
+        format!(
+            "Expression::ValueAtPath{{variant:Box::new(Expression::Column(0)),\
+             path:seq![{path}],as_type:{as_type},}}"
+        )
+    };
+    assert!(one_path.contains(&read(r#""it's"@,"port"@,"#, "None")));
+    assert!(one_path.contains(&read("", "Some(Type::Int32)")));
+    assert!(one_path.contains("types[0]==Type::Variant"));
+    // What both have in common is read once.
+    assert!(both_paths.contains(&read(r#""it's"@,"#, "None")));
+    assert!(both_paths.contains(&read(r#""port"@,"#, "Some(Type::Int32)")));
 }
 
 #[rstest]
