@@ -1,8 +1,8 @@
 //! The operators that turn what a scan's fetcher read of a data file's
 //! deleted positions (see
 //! [`DataFileDeletes`](crate::types::deletes::DataFileDeletes)) into the
-//! data file's deleted rows: [`DeletedPositionsOpener`] and
-//! [`parquet_files::DeletedPositionsCollector`], with the operators that
+//! data file's deleted rows: [`opener::DeletedPositionsOpener`] and
+//! [`collector::DeletedPositionsCollector`], with the operators that
 //! decode a delete file's row groups between them. Solid arrows carry data.
 //! The dashed line is a write to a cache.
 //!
@@ -66,27 +66,26 @@
 //! handed on are gathered before the fetcher is asked for anything else.
 
 mod cache;
-mod parquet_files;
+mod collector;
+mod decoding_delete_files;
+mod opener;
 
 pub(crate) use cache::{CachedDeletedRows, DeletedRowsKey};
-pub(crate) use parquet_files::{
-    DecodingDeleteFiles, DeletedPositionsCollectorFactory, count_delete_file_columns,
-};
+pub(crate) use collector::DeletedPositionsCollectorFactory;
+pub(crate) use decoding_delete_files::DecodingDeleteFiles;
+pub(crate) use opener::DeletedPositionsOpenerFactory;
 
-use crate::reading::fetching::{
-    DataFileAwaitingDeletes, ScanDeleteQueues, ScanDeleteQueuesFactory,
-};
+use crate::reading::fetching::{DataFileAwaitingDeletes, ScanDeleteQueues};
 use crate::types::deletes::{
-    DeleteError, DeleteFile, DeletedPositionsBlob, UnreadableDeletesError,
+    DataFileDeletes, DeleteError, DeleteFile, DeletedPositionsBlob, UnreadableDeletesError,
 };
 use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
 use crate::types::projection::Projection;
-use crate::types::requests::RowGroupBuffer;
+use crate::types::table::ParquetTable;
 use bytes::Bytes;
-use dispatch::io::{OpenFile, OperatorIO};
+use dispatch::io::OpenFile;
 use dispatch::memory::{SlabAllocator, memory_ctx};
-use dispatch::{BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
 use object_storage::DataFile;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -244,107 +243,23 @@ pub(crate) struct DeleteFileDecoding {
     pub(crate) decoding_delete_files: Arc<DecodingDeleteFiles>,
 }
 
-/// Builds each worker's [`DeletedPositionsOpener`].
-pub(crate) struct DeletedPositionsOpenerFactory {
-    pub(crate) delete_queues: ScanDeleteQueuesFactory,
-    /// `None` for a scan none of whose data files has its positions in
-    /// delete files.
-    pub(crate) delete_file_decoding: Option<DeleteFileDecoding>,
-}
-
-impl UnaryFactory<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpenerFactory {
-    type Unary = DeletedPositionsOpener;
-
-    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
-        dispatch::Built::new(DeletedPositionsOpener {
-            delete_queues: self.delete_queues.build(),
-            delete_file_decoding: self.delete_file_decoding,
-            allocator: None,
+/// How many columns the delete files of `table` are read by, as many for
+/// each of them; `None` when no data file of `table` has its positions in
+/// delete files.
+pub(crate) fn count_delete_file_columns(table: &ParquetTable) -> Option<usize> {
+    let mut column_counts = table
+        .row_groups()
+        .iter()
+        .filter_map(|row_group| match row_group.deletes.as_deref()? {
+            DataFileDeletes::DeleteFiles(delete_files) => Some(delete_files),
+            DataFileDeletes::Blob(_) => None,
         })
-    }
-}
-
-/// Takes each read of deleted positions a fetcher hands on. A blob is the
-/// positions of its data file, whose row groups are queued with them. A
-/// delete file is cut into its row groups, which are sent on to be decoded.
-pub(crate) struct DeletedPositionsOpener {
-    delete_queues: ScanDeleteQueues,
-    delete_file_decoding: Option<DeleteFileDecoding>,
-    /// Carves the ring memory each data file's deleted positions are
-    /// gathered in.
-    allocator: Option<SlabAllocator>,
-}
-
-impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
-    fn consume(
-        &mut self,
-        fetched: FetchedPositions,
-        sender: &mut dyn Sender<RowGroupBuffer>,
-        _io: &mut OperatorIO,
-    ) -> dispatch::UnaryResult<()> {
-        match fetched {
-            FetchedPositions::Blob {
-                blob,
-                bytes,
-                data_file_awaiting_deletes,
-            } => {
-                // The blob's bitmap is checked where the read left its
-                // bytes: when the check refuses, nothing is copied.
-                let file_row_count = data_file_awaiting_deletes.get_file_row_count();
-                let checked = blob
-                    .check_positions(&bytes, file_row_count)
-                    .map_err(dispatch::UnaryError::Operator)?;
-                // It is copied into the cache of deleted rows in place of
-                // what it kept of the data file, where the data file's row
-                // groups read it.
-                let key = DeletedRowsKey::new(
-                    data_file_awaiting_deletes.open_file(),
-                    data_file_awaiting_deletes.deletes(),
-                );
-                let deleted_rows =
-                    key.cache_checked_rows(memory_ctx().deleted_rows_cache(), &checked);
-                self.delete_queues.queue_row_groups_with_pinned_deletes(
-                    data_file_awaiting_deletes,
-                    &Arc::new(deleted_rows),
-                );
-                Ok(())
-            }
-            FetchedPositions::ParquetFile {
-                delete_file,
-                open_delete_file,
-                bytes,
-                shared_deleted_positions,
-            } => {
-                let decoding = self
-                    .delete_file_decoding
-                    .as_ref()
-                    .expect("a scan with a delete file has the stages to decode it");
-                let row_groups = parquet_files::cut_into_row_groups(
-                    &delete_file,
-                    open_delete_file,
-                    bytes.concat(),
-                    decoding,
-                    &shared_deleted_positions,
-                )
-                .map_err(dispatch::UnaryError::Operator)?;
-                if row_groups.is_empty() {
-                    // No row of the delete file is left to collect.
-                    shared_deleted_positions
-                        .count_delete_file_as_collected(&self.delete_queues, &mut self.allocator)
-                        .map_err(dispatch::UnaryError::Operator)?;
-                }
-                for row_group in row_groups {
-                    sender.send(row_group)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// A row group that still waits for its data file's deleted rows keeps
-    /// every worker's opener from finishing: a read of the data file's
-    /// positions may still be handed on, to any of them.
-    fn has_pending_work(&self) -> bool {
-        self.delete_queues.has_row_groups_awaiting_deletes()
-    }
+        .flatten()
+        .map(|delete_file| delete_file.columns.columns().len());
+    let column_count = column_counts.next()?;
+    assert!(
+        column_counts.all(|other| other == column_count),
+        "the delete files of a table are read by the same columns"
+    );
+    Some(column_count)
 }
