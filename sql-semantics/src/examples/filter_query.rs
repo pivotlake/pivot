@@ -22,19 +22,20 @@ use super::return_rows::rows_are_at_their_reader;
 use super::return_rows::turn_pages_into_rows;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
-#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::has_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{
     OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
 };
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
+use crate::scan::request_injector::RequestSender;
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, are_handed_out};
 use crate::scan::scan_operators::Table;
@@ -563,6 +564,44 @@ proof fn workers_send_the_answer<B: Batch>(
     assert(all.table.take(all.table.len() as int) =~= all.table);
 }
 
+/// Creates the operator that filters, on the worker that runs it.
+fn filter_on_worker<B: Batch + 'static>(
+    query: IntegerEquals,
+    requests: RequestSender,
+    start: Ghost<TableReads<ReadFor>>,
+) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst<B>>)
+    requires
+        can_start(
+            FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+            requests.plan(),
+        ),
+        requests.sent().len() == 0,
+        !requests.closed(),
+    ensures
+        factory.creates(
+            FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+        ),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: FilterColumnsFirst<B>)
+        requires
+            can_start(
+                FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+                requests.plan(),
+            ),
+            requests.sent().len() == 0,
+            !requests.closed(),
+        ensures
+            operator.invariant(),
+            operator.definition() == (FilterColumnsFirstDefinition {
+                query,
+                start: start@,
+                requests: requests.requests(),
+            }),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+        { FilterColumnsFirst::create(allocator, query, requests, start) };
+    VerifiedOperatorFactory::create_on_worker(create)
+}
+
 /// The chain that answers `query`.
 pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<T::Batch>)
     requires
@@ -621,12 +660,13 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             assert(senders[w] == sender);
         }
         let IntegerEquals { column, constant, column_count } = query;
-        let operator = FilterColumnsFirst::create(
-            IntegerEquals { column, constant, column_count },
-            sender,
-            Ghost(definitions[w].start),
+        operators.push(
+            filter_on_worker(
+                IntegerEquals { column, constant, column_count },
+                sender,
+                Ghost(definitions[w].start),
+            ),
         );
-        operators.push(VerifiedOperatorFactory::from_operator(operator));
     }
     proof {
         assert forall|w: int, i: int|

@@ -2,6 +2,7 @@
 
 mod common;
 
+use arrow_select::filter::filter_record_batch;
 use common::{ROWS_PER_ROW_GROUP, create_rows, sort_rows, write_table};
 use dispatch::{Dispatch, Projection, RecordBatchOperatorSpec};
 use parquet_engine::table_input;
@@ -44,8 +45,8 @@ fn check_query(row_count: usize, column: usize, constant: i64, in_memory: &[usiz
 
     let all = sort_rows(&all);
     let all_values = all.read_column::<i64>(column);
-    let passes = |row: &u32| all_values.read(*row) == Some(constant);
-    let expected = all.select_rows(&(0..all.count_rows()).filter(passes).collect::<Vec<_>>());
+    let passes = (0..all.count_rows()).map(|row| Some(all_values.read(row) == Some(constant)));
+    let expected = filter_record_batch(&all, &passes.collect()).unwrap();
     assert!(expected.num_rows() > 0);
     assert_eq!(sort_rows(&answer), expected);
 }

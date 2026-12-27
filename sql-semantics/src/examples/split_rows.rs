@@ -3,6 +3,7 @@
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_at;
 use crate::pipeline::batch::Batch;
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{
     OperatorDefinition, all_rows, continue_history, nothing_was_sent, sent_between,
@@ -18,6 +19,7 @@ verus! {
 
 /// Sends each batch in pieces of at most `piece_rows` rows, one a turn.
 pub struct SplitRows<B: Batch> {
+    allocator: SlabAllocator,
     piece_rows: u32,
     /// The batch being split, and how many of its rows were sent.
     active: Option<(B, u32)>,
@@ -25,14 +27,14 @@ pub struct SplitRows<B: Batch> {
 }
 
 impl<B: Batch> SplitRows<B> {
-    pub fn create(piece_rows: u32) -> (operator: Self)
+    pub fn create(allocator: SlabAllocator, piece_rows: u32) -> (operator: Self)
         requires
             piece_rows > 0,
         ensures
             operator.invariant(),
             operator.history() == Seq::<Taken<B, B>>::empty(),
     {
-        SplitRows { piece_rows, active: None, history: Ghost(Seq::empty()) }
+        SplitRows { allocator, piece_rows, active: None, history: Ghost(Seq::empty()) }
     }
 
     /// Sends the next piece of the active batch.
@@ -72,7 +74,7 @@ impl<B: Batch> SplitRows<B> {
             positions.push(row);
             row += 1;
         }
-        let piece = batch.select_rows(&positions);
+        let piece = batch.select_rows(&mut self.allocator, &positions)?;
         sender.send(piece)?;
         self.history = Ghost(continue_history(self.history@, seq![piece]));
         proof {

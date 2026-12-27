@@ -2,16 +2,23 @@
 
 #[cfg(not(verus_only))]
 use crate::pipeline::arrow_batch::{
-    convert_column, convert_to_decimals, convert_to_large_integers, create_decimals,
-    create_large_integers, create_texts,
+    convert_column, convert_to_decimals, convert_to_large_integers,
 };
 use crate::pipeline::column::Column;
+use crate::pipeline::new_column::NewColumn;
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
+#[cfg(not(verus_only))]
+use crate::pipeline::write_arrow::{WriteColumn, WriteDecimals, WriteElements, WriteTexts};
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
+#[cfg(not(verus_only))]
+use arrow_array::types::{
+    Date32Type, Float64Type, Int64Type, TimestampMicrosecondType, TimestampNanosecondType,
+};
 #[cfg(not(verus_only))]
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
@@ -20,7 +27,7 @@ use arrow_array::{
 #[cfg(not(verus_only))]
 use arrow_schema::{DataType, TimeUnit};
 #[cfg(not(verus_only))]
-use std::sync::Arc;
+use dispatch::arrays::{BooleanBuilder, PrimitiveBuilder};
 use vstd::prelude::*;
 
 verus! {
@@ -53,12 +60,16 @@ pub trait Batch: Sized {
                     == value_or_null(values@[row]),
     ;
 
-    /// The rows at `positions`, in that order.
-    fn select_rows(&self, positions: &[u32]) -> (selected: Self)
+    /// The rows at `positions`, in that order. Fails if there are more than a new column can
+    /// have, see `MAX_NEW_ROWS`.
+    fn select_rows(&self, allocator: &mut SlabAllocator, positions: &[u32]) -> (result: Result<
+        Self,
+        OperatorError,
+    >)
         requires
             forall|i: int| 0 <= i < positions.len() ==> positions[i] < self.rows().len(),
         ensures
-            selected.rows() == Seq::new(
+            result matches Ok(selected) ==> selected.rows() == Seq::new(
                 positions.len() as nat,
                 |i: int| self.rows()[positions[i] as int],
             ),
@@ -123,32 +134,6 @@ pub trait Batch: Sized {
     ;
 }
 
-/// A column for [`Batch::create`].
-#[verifier::external_body]
-pub struct NewColumn {
-    #[cfg(not(verus_only))]
-    pub(crate) array: ArrayRef,
-}
-
-impl NewColumn {
-    pub uninterp spec fn values(&self) -> Seq<Value>;
-
-    /// A column with `values`, where `None` is NULL. Fails if Arrow cannot hold one of them,
-    /// like a text that is not UTF-8.
-    #[verifier::external_body]
-    pub fn create<'a, T: ColumnValue<'a>>(values: Vec<Option<T>>) -> (created: Result<
-        Self,
-        OperatorError,
-    >)
-        ensures
-            created matches Ok(created) ==> created.values() == values@.map_values(
-                |value: Option<T>| value_or_null(value),
-            ),
-    {
-        trusted_body!(Ok(NewColumn { array: T::create_array(values)? }))
-    }
-}
-
 pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {
     match value {
         Some(value) => value.sql_value(),
@@ -161,6 +146,10 @@ pub trait ColumnValue<'a>: Sized {
     /// How Arrow holds a column of these values.
     #[cfg(not(verus_only))]
     type Values: Array;
+
+    /// Writes a new column of these values.
+    #[cfg(not(verus_only))]
+    type Writer: WriteColumn<Self>;
 
     /// The SQL value this is.
     spec fn sql_value(self) -> Value;
@@ -177,14 +166,14 @@ pub trait ColumnValue<'a>: Sized {
     /// `values` has more than `row` rows.
     #[cfg(not(verus_only))]
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self;
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError>;
 }
 
 impl<'a> ColumnValue<'a> for bool {
     #[cfg(not(verus_only))]
     type Values = BooleanArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<BooleanBuilder>;
 
     open spec fn sql_value(self) -> Value {
         Value::Boolean(self)
@@ -200,17 +189,15 @@ impl<'a> ColumnValue<'a> for bool {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        Ok(Arc::new(BooleanArray::from(values)))
-    }
 }
 
 /// Reads an integer column of any width.
 impl<'a> ColumnValue<'a> for i64 {
     #[cfg(not(verus_only))]
     type Values = Int64Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<Int64Type>>;
 
     open spec fn sql_value(self) -> Value {
         Value::Integer(self as int)
@@ -226,11 +213,6 @@ impl<'a> ColumnValue<'a> for i64 {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        Ok(Arc::new(Int64Array::from(values)))
-    }
 }
 
 /// Reads an integer column of any width, which includes `HUGEINT`. Arrow holds it with up to 38
@@ -238,6 +220,9 @@ impl<'a> ColumnValue<'a> for i64 {
 impl<'a> ColumnValue<'a> for i128 {
     #[cfg(not(verus_only))]
     type Values = Decimal128Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteDecimals;
 
     open spec fn sql_value(self) -> Value {
         Value::Integer(self as int)
@@ -253,17 +238,15 @@ impl<'a> ColumnValue<'a> for i128 {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        create_large_integers(values)
-    }
 }
 
 /// Text, as its UTF-8 bytes.
 impl<'a> ColumnValue<'a> for &'a [u8] {
     #[cfg(not(verus_only))]
     type Values = StringViewArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteTexts;
 
     open spec fn sql_value(self) -> Value {
         Value::Text(self@)
@@ -279,11 +262,6 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }.as_bytes()
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        create_texts(values)
-    }
 }
 
 /// A point in time, as a column of type `TIMESTAMP` holds it: in microseconds since the
@@ -295,6 +273,9 @@ pub struct Microseconds(pub i64);
 impl<'a> ColumnValue<'a> for Microseconds {
     #[cfg(not(verus_only))]
     type Values = TimestampMicrosecondArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<TimestampMicrosecondType>>;
 
     open spec fn sql_value(self) -> Value {
         Value::Timestamp(self.0 * 1000)
@@ -310,12 +291,6 @@ impl<'a> ColumnValue<'a> for Microseconds {
         // SAFETY: the caller promises that there is such a row.
         Microseconds(unsafe { values.value_unchecked(row) })
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        let values = values.into_iter().map(|time| time.map(|time| time.0));
-        Ok(Arc::new(TimestampMicrosecondArray::from_iter(values)))
-    }
 }
 
 /// A point in time, as a column of type `TIMESTAMP_NS` holds it: in nanoseconds since the
@@ -327,6 +302,9 @@ pub struct Nanoseconds(pub i64);
 impl<'a> ColumnValue<'a> for Nanoseconds {
     #[cfg(not(verus_only))]
     type Values = TimestampNanosecondArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<TimestampNanosecondType>>;
 
     open spec fn sql_value(self) -> Value {
         Value::Timestamp(self.0 as int)
@@ -342,12 +320,6 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
         // SAFETY: the caller promises that there is such a row.
         Nanoseconds(unsafe { values.value_unchecked(row) })
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        let values = values.into_iter().map(|time| time.map(|time| time.0));
-        Ok(Arc::new(TimestampNanosecondArray::from_iter(values)))
-    }
 }
 
 /// A day, counted from the first of 1970.
@@ -358,6 +330,9 @@ pub struct Days(pub i32);
 impl<'a> ColumnValue<'a> for Days {
     #[cfg(not(verus_only))]
     type Values = Date32Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<Date32Type>>;
 
     open spec fn sql_value(self) -> Value {
         Value::Date(self.0 as int)
@@ -373,12 +348,6 @@ impl<'a> ColumnValue<'a> for Days {
         // SAFETY: the caller promises that there is such a row.
         Days(unsafe { values.value_unchecked(row) })
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        let values = values.into_iter().map(|date| date.map(|date| date.0));
-        Ok(Arc::new(Date32Array::from_iter(values)))
-    }
 }
 
 /// `digits` divided by ten to the power of `scale`. A column can only be created from decimals
@@ -392,6 +361,9 @@ pub struct Decimal {
 impl<'a> ColumnValue<'a> for Decimal {
     #[cfg(not(verus_only))]
     type Values = Decimal128Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteDecimals;
 
     open spec fn sql_value(self) -> Value {
         Value::Decimal { digits: self.digits as int, scale: self.scale as int }
@@ -407,17 +379,15 @@ impl<'a> ColumnValue<'a> for Decimal {
         // SAFETY: the caller promises that there is such a row.
         Decimal { digits: unsafe { values.value_unchecked(row) }, scale: values.scale() }
     }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        create_decimals(values)
-    }
 }
 
 /// Reads a column of floats of either width.
 impl<'a> ColumnValue<'a> for f64 {
     #[cfg(not(verus_only))]
     type Values = Float64Array;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<Float64Type>>;
 
     open spec fn sql_value(self) -> Value {
         Value::Float(self)
@@ -432,11 +402,6 @@ impl<'a> ColumnValue<'a> for f64 {
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }
-    }
-
-    #[cfg(not(verus_only))]
-    fn create_array(values: Vec<Option<Self>>) -> Result<ArrayRef, OperatorError> {
-        Ok(Arc::new(Float64Array::from(values)))
     }
 }
 

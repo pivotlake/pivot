@@ -9,6 +9,8 @@ use crate::pipeline::verified_operator::create_error;
 #[cfg(not(verus_only))]
 use arrow_array::builder::make_view;
 #[cfg(not(verus_only))]
+use arrow_buffer::Buffer;
+#[cfg(not(verus_only))]
 use dispatch::arrays::SlabColumn;
 #[cfg(not(verus_only))]
 pub use dispatch::memory::SlabAllocator;
@@ -156,12 +158,9 @@ pub struct RingTexts {
     /// Each text the way Arrow refers to it: a short one as its bytes, and a longer one as where
     /// it is in the blocks.
     #[cfg(not(verus_only))]
-    pub(crate) views: RingVec<u128>,
+    views: RingVec<u128>,
     #[cfg(not(verus_only))]
-    pub(crate) blocks: Vec<SlabColumn<u8>>,
-    /// How many bytes the last block still has room for.
-    #[cfg(not(verus_only))]
-    bytes_left: usize,
+    blocks: TextBlocks,
 }
 
 impl View for RingTexts {
@@ -176,7 +175,7 @@ impl RingTexts {
         ensures
             texts@ == Seq::<Seq<u8>>::empty(),
     {
-        trusted_body!(RingTexts { views: RingVec::new(), blocks: Vec::new(), bytes_left: 0 })
+        trusted_body!(RingTexts { views: RingVec::new(), blocks: TextBlocks::default() })
     }
 
     #[verifier::external_body]
@@ -204,7 +203,7 @@ impl RingTexts {
             result is Ok ==> final(self)@ == old(self)@.push(text@),
     {
         trusted_body!({
-            let view = self.store(allocator, text)?;
+            let view = self.blocks.store(allocator, text)?;
             self.views.push(allocator, view);
             Ok(())
         })
@@ -221,7 +220,7 @@ impl RingTexts {
             debug_assert!(i < self.views.len);
             // SAFETY: the list has this text, as every caller proves, and nothing changes or
             // moves it while the list is borrowed.
-            unsafe { self.read_view(&*self.views.find_place(i)) }
+            unsafe { self.blocks.read(&*self.views.find_place(i)) }
         })
     }
 }
@@ -301,15 +300,28 @@ impl Default for RingTexts {
     }
 }
 
+/// Memory with the bytes of texts, other than the short ones.
 #[cfg(not(verus_only))]
-impl RingTexts {
+#[derive(Default)]
+pub(crate) struct TextBlocks {
+    blocks: Vec<SlabColumn<u8>>,
+    /// How many bytes the last block still has room for.
+    bytes_left: usize,
+}
+
+#[cfg(not(verus_only))]
+impl TextBlocks {
     /// Texts are copied into blocks of this size, unless a single one needs more.
     const BLOCK_SIZE: usize = 64 * 1024;
     /// What Arrow keeps in the view itself.
     const MAX_INLINE_LEN: usize = 12;
 
-    /// Copies `text` and returns the view of it.
-    fn store(&mut self, allocator: &mut SlabAllocator, text: &[u8]) -> Result<u128, OperatorError> {
+    /// Copies `text` and returns Arrow's view of it.
+    pub(crate) fn store(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        text: &[u8],
+    ) -> Result<u128, OperatorError> {
         if text.len() <= Self::MAX_INLINE_LEN {
             return Ok(make_view(text, 0, 0));
         }
@@ -331,9 +343,9 @@ impl RingTexts {
 
     /// # Safety
     ///
-    /// `view` is one that this list stored.
+    /// `store` of this returned `view`.
     #[inline(always)]
-    unsafe fn read_view<'a>(&'a self, view: &'a u128) -> &'a [u8] {
+    unsafe fn read<'a>(&'a self, view: &'a u128) -> &'a [u8] {
         let len = *view as u32 as usize;
         if len <= Self::MAX_INLINE_LEN {
             let bytes = ptr::from_ref(view).cast::<u8>();
@@ -347,5 +359,12 @@ impl RingTexts {
             let block = self.blocks.get_unchecked(block_id).as_slice();
             block.get_unchecked(offset..offset + len)
         }
+    }
+
+    pub(crate) fn into_buffers(self) -> Vec<Buffer> {
+        self.blocks
+            .into_iter()
+            .map(SlabColumn::into_buffer)
+            .collect()
     }
 }

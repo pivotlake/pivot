@@ -17,10 +17,12 @@ use crate::facts::group_bags::{
 };
 #[cfg(verus_only)]
 use crate::facts::row_bags::{one_item_gets_more, rows_of_items};
-use crate::pipeline::batch::{Batch, Microseconds, NewColumn};
+use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
@@ -659,6 +661,7 @@ impl<B: Batch> OperatorDefinition<PartialCounts, B> for MergeCountsDefinition {
 
 /// Adds up the counts of all workers.
 pub struct MergeCounts<B: Batch> {
+    allocator: SlabAllocator,
     worker_count: Ghost<int>,
     table: CountTable,
     is_sent: bool,
@@ -666,13 +669,14 @@ pub struct MergeCounts<B: Batch> {
 }
 
 impl<B: Batch> MergeCounts<B> {
-    pub fn create(worker_count: Ghost<int>) -> (operator: Self)
+    pub fn create(allocator: SlabAllocator, worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
         let operator = MergeCounts {
+            allocator,
             worker_count,
             table: CountTable::create(),
             is_sent: false,
@@ -807,10 +811,11 @@ pub proof fn counts_are_the_aggregate(counts: Seq<ServiceCount>, rows: Rows)
 }
 
 /// Creates a batch with a row for each count.
-fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (answer: Result<
-    B,
-    OperatorError,
->)
+fn create_answer<B: Batch>(
+    allocator: &mut SlabAllocator,
+    counts: Vec<ServiceCount>,
+    rows: Ghost<Rows>,
+) -> (answer: Result<B, OperatorError>)
     requires
         are_counts_of(counts@, rows@),
     ensures
@@ -820,25 +825,27 @@ fn create_answer<B: Batch>(counts: Vec<ServiceCount>, rows: Ghost<Rows>) -> (ans
             count_star(),
         ),
 {
-    if counts.len() > u32::MAX as usize {
+    if counts.len() > MAX_NEW_ROWS {
         return Err(create_error("more services than a batch has rows"));
     }
     let ghost all = counts@;
-    let mut services: Vec<Option<&[u8]>> = Vec::with_capacity(counts.len());
-    let mut numbers: Vec<Option<i64>> = Vec::with_capacity(counts.len());
+    let mut services = ColumnBuilder::<&[u8]>::new(allocator, counts.len());
+    let mut numbers = ColumnBuilder::<i64>::new(allocator, counts.len());
     for i in 0..counts.len()
         invariant
             all == counts@,
-            services.len() == i,
-            numbers.len() == i,
+            services.capacity() == counts.len(),
+            numbers.capacity() == counts.len(),
+            services@.len() == i,
+            numbers@.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] services@[j] == text_value(all[j].service),
             forall|j: int|
-                0 <= j < i ==> value_or_null(#[trigger] services[j]) == text_value(all[j].service),
-            forall|j: int| 0 <= j < i ==> #[trigger] numbers[j] == Some(all[j].count),
+                0 <= j < i ==> #[trigger] numbers@[j] == Value::Integer(all[j].count as int),
     {
-        services.push(as_slice(&counts[i].service));
-        numbers.push(Some(counts[i].count));
+        services.push(allocator, as_slice(&counts[i].service))?;
+        numbers.push(allocator, Some(counts[i].count))?;
     }
-    let columns = vec![NewColumn::create(services)?, NewColumn::create(numbers)?];
+    let columns = vec![services.finish(), numbers.finish()];
     let ghost created = columns@;
     let answer = B::create(columns);
     proof {
@@ -943,7 +950,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, MergeCountsDefinition> for Mer
         }
         let mut table = CountTable::create();
         std::mem::swap(&mut table, &mut self.table);
-        let answer = create_answer::<B>(table.counts, table.rows)?;
+        let answer = create_answer::<B>(&mut self.allocator, table.counts, table.rows)?;
         sender.send(answer)?;
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, seq![answer]));

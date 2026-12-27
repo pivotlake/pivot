@@ -18,10 +18,12 @@ use crate::facts::group_bags::{
 };
 #[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, rows_of_one_item};
-use crate::pipeline::batch::{Batch, Microseconds, NewColumn};
+use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
@@ -727,6 +729,7 @@ impl<B: Batch> OperatorDefinition<PartialSummaries, B> for MergeSummariesDefinit
 }
 
 pub struct MergeSummaries<B: Batch> {
+    allocator: SlabAllocator,
     panel: Panel,
     /// `None` until the first summaries, and after the answer was sent.
     merged: Option<PartialSummaries>,
@@ -735,7 +738,7 @@ pub struct MergeSummaries<B: Batch> {
 }
 
 impl<B: Batch> MergeSummaries<B> {
-    pub fn create(panel: Panel) -> (operator: Self)
+    pub fn create(allocator: SlabAllocator, panel: Panel) -> (operator: Self)
         requires
             panel.width > 0,
         ensures
@@ -743,7 +746,7 @@ impl<B: Batch> MergeSummaries<B> {
             operator.definition() == (MergeSummariesDefinition { panel }),
             operator.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
     {
-        MergeSummaries { panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
+        MergeSummaries { allocator, panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
 }
 
@@ -852,10 +855,10 @@ proof fn shown_buckets_are_the_groups(
 
 /// The columns of the answer, by row.
 struct AnswerColumns {
-    starts: Vec<Option<Microseconds>>,
-    sums: Vec<Option<i128>>,
-    mins: Vec<Option<i64>>,
-    maxs: Vec<Option<i64>>,
+    starts: ColumnBuilder<'static, Microseconds>,
+    sums: ColumnBuilder<'static, i128>,
+    mins: ColumnBuilder<'static, i64>,
+    maxs: ColumnBuilder<'static, i64>,
 }
 
 impl AnswerColumns {
@@ -864,55 +867,76 @@ impl AnswerColumns {
     }
 
     spec fn has_row(&self, k: int, start: int, durations: Option<Durations>) -> bool {
-        &&& self.starts[k] matches Some(found) && found.0 == start
+        &&& self.starts@[k] == Value::Timestamp(start * 1000)
         &&& match durations {
             Some(durations) => {
-                &&& self.sums[k] == Some(durations.sum)
-                &&& self.mins[k] == Some(durations.min)
-                &&& self.maxs[k] == Some(durations.max)
+                &&& self.sums@[k] == Value::Integer(durations.sum as int)
+                &&& self.mins@[k] == Value::Integer(durations.min as int)
+                &&& self.maxs@[k] == Value::Integer(durations.max as int)
             },
-            None => self.sums[k] is None && self.mins[k] is None && self.maxs[k] is None,
+            None => self.sums@[k] == Value::Null && self.mins@[k] == Value::Null && self.maxs@[k]
+                == Value::Null,
         }
     }
 
     spec fn have_same_length(&self) -> bool {
-        &&& self.sums.len() == self.len()
-        &&& self.mins.len() == self.len()
-        &&& self.maxs.len() == self.len()
+        &&& self.sums@.len() == self.len()
+        &&& self.mins@.len() == self.len()
+        &&& self.maxs@.len() == self.len()
     }
 
-    fn add_row(&mut self, start: Microseconds, durations: Option<Durations>)
+    spec fn have_capacity(&self, capacity: nat) -> bool {
+        &&& self.starts.capacity() == capacity
+        &&& self.sums.capacity() == capacity
+        &&& self.mins.capacity() == capacity
+        &&& self.maxs.capacity() == capacity
+    }
+
+    fn add_row(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        start: Microseconds,
+        durations: Option<Durations>,
+        capacity: Ghost<nat>,
+    ) -> (result: Result<(), OperatorError>)
         requires
             old(self).have_same_length(),
+            old(self).have_capacity(capacity@),
+            old(self).len() < capacity@,
         ensures
-            final(self).have_same_length(),
-            final(self).len() == old(self).len() + 1,
-            final(self).has_row(old(self).len() as int, start.0 as int, durations),
-            forall|k: int, start: int, durations: Option<Durations>|
-                0 <= k < old(self).len() && old(self).has_row(k, start, durations)
-                    ==> #[trigger] final(self).has_row(k, start, durations),
+            result is Ok ==> {
+                &&& final(self).have_same_length()
+                &&& final(self).have_capacity(capacity@)
+                &&& final(self).len() == old(self).len() + 1
+                &&& final(self).has_row(old(self).len() as int, start.0 as int, durations)
+                &&& forall|k: int, start: int, durations: Option<Durations>|
+                    0 <= k < old(self).len() && old(self).has_row(k, start, durations)
+                        ==> #[trigger] final(self).has_row(k, start, durations)
+            },
     {
-        self.starts.push(Some(start));
+        self.starts.push(allocator, Some(start))?;
         match durations {
             Some(Durations { sum, min, max }) => {
-                self.sums.push(Some(sum));
-                self.mins.push(Some(min));
-                self.maxs.push(Some(max));
+                self.sums.push(allocator, Some(sum))?;
+                self.mins.push(allocator, Some(min))?;
+                self.maxs.push(allocator, Some(max))?;
             },
             None => {
-                self.sums.push(None);
-                self.mins.push(None);
-                self.maxs.push(None);
+                self.sums.push(allocator, None)?;
+                self.mins.push(allocator, None)?;
+                self.maxs.push(allocator, None)?;
             },
         }
+        Ok(())
     }
 }
 
 /// Creates a batch with a row for each bucket that has one.
-fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (answer: Result<
-    B,
-    OperatorError,
->)
+fn create_answer<B: Batch>(
+    allocator: &mut SlabAllocator,
+    partial: PartialSummaries,
+    buckets: &Buckets,
+) -> (answer: Result<B, OperatorError>)
     requires
         buckets.is_right(),
         partial.is_right(buckets.panel()),
@@ -926,13 +950,16 @@ fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (ans
     let ghost panel = buckets.panel();
     let ghost summaries = partial.summaries@;
     let ghost mut shown = Seq::<int>::empty();
-    let mut columns = AnswerColumns {
-        starts: Vec::new(),
-        sums: Vec::new(),
-        mins: Vec::new(),
-        maxs: Vec::new(),
-    };
     let count = buckets.count();
+    if count > MAX_NEW_ROWS {
+        return Err(create_error("more buckets than a batch has rows"));
+    }
+    let mut columns = AnswerColumns {
+        starts: ColumnBuilder::new(allocator, count),
+        sums: ColumnBuilder::new(allocator, count),
+        mins: ColumnBuilder::new(allocator, count),
+        maxs: ColumnBuilder::new(allocator, count),
+    };
     for i in 0..count
         invariant
             buckets.is_right(),
@@ -941,6 +968,7 @@ fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (ans
             count == summaries.len(),
             count == panel.bucket_count(),
             columns.have_same_length(),
+            columns.have_capacity(count as nat),
             columns.len() == shown.len(),
             shown.len() <= i,
             are_buckets_with_rows(shown, summaries, i as int),
@@ -954,7 +982,12 @@ fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (ans
         let summary = partial.summaries[i];
         if summary.has_rows {
             let ghost earlier = shown;
-            columns.add_row(buckets.find_start(i), summary.durations);
+            columns.add_row(
+                allocator,
+                buckets.find_start(i),
+                summary.durations,
+                Ghost(count as nat),
+            )?;
             proof {
                 shown = earlier.push(i as int);
                 assert(shown[earlier.len() as int] == i);
@@ -979,10 +1012,10 @@ fn create_answer<B: Batch>(partial: PartialSummaries, buckets: &Buckets) -> (ans
     }
     let AnswerColumns { starts, sums, mins, maxs } = columns;
     let new_columns = vec![
-        NewColumn::create(starts)?,
-        NewColumn::create(sums)?,
-        NewColumn::create(mins)?,
-        NewColumn::create(maxs)?,
+        starts.finish(),
+        sums.finish(),
+        mins.finish(),
+        maxs.finish(),
     ];
     let ghost created = new_columns@;
     let answer = B::create(new_columns);
@@ -1112,7 +1145,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         let Some(merged) = self.merged.take() else {
             return Ok(true);
         };
-        let answer = create_answer::<B>(merged, &create_buckets(self.panel)?)?;
+        let answer = create_answer::<B>(&mut self.allocator, merged, &create_buckets(self.panel)?)?;
         sender.send(answer)?;
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, seq![answer]));

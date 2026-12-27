@@ -3,6 +3,7 @@
 //! - `batch` says what the functions on a batch do, and `column` those on one of its columns.
 //!   `arrow_batch` is the code behind them, for Arrow batches.
 //! - `verified_operator` is the interface of an operator.
+//! - `new_column` writes the columns of a new batch.
 //! - `ring_memory` has lists that an operator keeps in pivot's own memory.
 //! - `chain` says what pivot promises about running a chain of operators on several
 //!   workers: which worker runs which operator, and where the items in the channels
@@ -21,6 +22,8 @@ pub mod chain_after;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column;
 #[cfg_attr(verus_only, verus::trusted)]
+pub mod new_column;
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod ring_memory;
 #[cfg(not(verus_only))]
 pub mod run_on_dispatch;
@@ -28,3 +31,5 @@ pub mod run_on_dispatch;
 mod start_after;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod verified_operator;
+#[cfg(not(verus_only))]
+mod write_arrow;

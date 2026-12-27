@@ -41,8 +41,11 @@ use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, operator_can_send,
     operators_can_send,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -255,6 +258,26 @@ proof fn merged_summaries_are_the_answer<B: Batch>(
     );
 }
 
+/// Creates the operator that merges summaries, on the worker that runs it.
+fn merge_on_worker<B: Batch + 'static>(panel: Panel) -> (factory: VerifiedOperatorFactory<
+    MergeSummaries<B>,
+>)
+    requires
+        panel.width > 0,
+    ensures
+        factory.creates(MergeSummariesDefinition { panel }),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: MergeSummaries<B>)
+        requires
+            panel.width > 0,
+        ensures
+            operator.invariant(),
+            operator.definition() == (MergeSummariesDefinition { panel }),
+            operator.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
+        { MergeSummaries::create(allocator, panel) };
+    VerifiedOperatorFactory::create_on_worker(create)
+}
+
 /// Returns the rows that the plan returns.
 pub fn answer_plan<T: Table>(
     constants: &T::Batch,
@@ -318,7 +341,7 @@ pub fn answer_plan<T: Table>(
                 0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(merge_definitions[w]),
     {
         summers.push(VerifiedOperatorFactory::from_operator(SumDurations::create(panel)));
-        mergers.push(VerifiedOperatorFactory::from_operator(MergeSummaries::create(panel)));
+        mergers.push(merge_on_worker(panel));
     }
     let batch_channels = batches.stealable_fifo();
     proof {

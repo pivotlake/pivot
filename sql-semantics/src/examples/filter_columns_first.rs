@@ -30,6 +30,7 @@ use crate::facts::row_bags::{
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
@@ -74,6 +75,7 @@ pub ghost enum ReadFor {
 }
 
 pub struct FilterColumnsFirst<B: Batch> {
+    allocator: SlabAllocator,
     query: IntegerEquals,
     requests: RequestSender,
     /// What passed so far of the filtered column, by row group. Row groups nothing
@@ -197,13 +199,14 @@ impl<B: Batch> GatheredValues<B> {
     /// Adds the passing values of a batch that arrived.
     fn add_batch(
         &mut self,
+        allocator: &mut SlabAllocator,
         definition: &IntegerEquals,
         first_row: u32,
         batch: &B,
         table_rows: Ghost<Seq<Row>>,
         before: Ghost<Set<int>>,
         after: Ghost<Set<int>>,
-    )
+    ) -> (result: Result<(), OperatorError>)
         requires
             old(self).is_right(*definition, table_rows@, before@),
             table_rows@.len() <= u32::MAX,
@@ -225,8 +228,10 @@ impl<B: Batch> GatheredValues<B> {
                 after@.contains(row) <==> before@.contains(row) && !(first_row <= row
                     < first_row + batch.rows().len()),
         ensures
-            final(self).is_right(*definition, table_rows@, after@),
-            final(self).rows_left == old(self).rows_left,
+            result is Ok ==> {
+                &&& final(self).is_right(*definition, table_rows@, after@)
+                &&& final(self).rows_left == old(self).rows_left
+            },
     {
         let ghost table_rows = table_rows@;
         let ghost end_row = first_row + batch.rows().len();
@@ -255,9 +260,9 @@ impl<B: Batch> GatheredValues<B> {
             }
         }
         if found.is_empty() {
-            return ;
+            return Ok(());
         }
-        let values = batch.select_rows(&found);
+        let values = batch.select_rows(allocator, &found)?;
         let positions = add_to_positions(&found, first_row);
         proof {
             assert forall|position: u32|
@@ -286,6 +291,7 @@ impl<B: Batch> GatheredValues<B> {
             before,
             after,
         );
+        Ok(())
     }
 
     /// Adds the passing values of the rows from `first_row` to `end_row`.
@@ -1503,7 +1509,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         requested_count: u32,
         batch: B,
         sent: Ghost<Seq<B>>,
-    ) -> (passed: Option<B>)
+    ) -> (result: Result<Option<B>, OperatorError>)
         requires
             old(self).is_consistent_with(sent@),
             old(self).can_request_other_columns(row_group),
@@ -1513,17 +1519,19 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 &&& requested_count == old(self).now@.pending[info].positions.len()
             }),
         ensures
-            final(self).is_consistent_with(sent_after(sent@, passed)),
-            exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
-                final(self).went_on_from(
-                    *old(self),
-                    old(self).now@.after_arrival(
-                        ReadFor::FilteredColumn { row_group },
-                        first_row as int,
-                        batch.rows().len(),
-                    ),
-                    request,
-                ),
+            result matches Ok(passed) ==> {
+                &&& final(self).is_consistent_with(sent_after(sent@, passed))
+                &&& exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+                    final(self).went_on_from(
+                        *old(self),
+                        old(self).now@.after_arrival(
+                            ReadFor::FilteredColumn { row_group },
+                            first_row as int,
+                            batch.rows().len(),
+                        ),
+                        request,
+                    )
+            },
     {
         let ghost before = self.now@;
         let ghost info = ReadFor::FilteredColumn { row_group };
@@ -1574,13 +1582,14 @@ impl<B: Batch> FilterColumnsFirst<B> {
             },
         };
         gathered.add_batch(
+            &mut self.allocator,
             &self.query,
             first_row,
             &batch,
             Ghost(table_rows),
             Ghost(pending.missing),
             Ghost(missing),
-        );
+        )?;
         gathered.rows_left -= row_count;
         self.now = Ghost(arrived);
         if gathered.rows_left == 0 {
@@ -1607,7 +1616,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                     self.went_on_from(waiting, arrived, request);
                 assert(self.went_on_from(*old(self), arrived, request));
             }
-            passed
+            Ok(passed)
         } else {
             self.gathered.insert(row_group, gathered);
             proof {
@@ -1628,7 +1637,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 }
                 assert(self.went_on_from(*old(self), arrived, None));
             }
-            None
+            Ok(None)
         }
     }
 
@@ -1811,7 +1820,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         first_row: u32,
         batch: B,
         sent: Ghost<Seq<B>>,
-    ) -> (passed: B)
+    ) -> (result: Result<B, OperatorError>)
         requires
             old(self).is_consistent_with(sent@),
             old(self).now@.can_arrive(
@@ -1820,16 +1829,18 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 batch.rows(),
             ),
         ensures
-            final(self).is_consistent_with(sent@.push(passed)),
-            final(self).went_on_from(
-                *old(self),
-                old(self).now@.after_arrival(
-                    ReadFor::OtherColumns { row_group },
-                    first_row as int,
-                    batch.rows().len(),
-                ),
-                None,
-            ),
+            result matches Ok(passed) ==> {
+                &&& final(self).is_consistent_with(sent@.push(passed))
+                &&& final(self).went_on_from(
+                    *old(self),
+                    old(self).now@.after_arrival(
+                        ReadFor::OtherColumns { row_group },
+                        first_row as int,
+                        batch.rows().len(),
+                    ),
+                    None,
+                )
+            },
     {
         let ghost before = self.now@;
         let ghost info = ReadFor::OtherColumns { row_group };
@@ -1867,7 +1878,10 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 assert(passes(query)(requested[first_row + i]));
             }
         }
-        let kept_part = kept.select_rows(&list_positions(first_row, row_count));
+        let kept_part = kept.select_rows(
+            &mut self.allocator,
+            &list_positions(first_row, row_count),
+        )?;
         let joined = kept_part.join_columns(&batch);
         let table_order = list_joined_positions(&self.query);
         proof {
@@ -1931,7 +1945,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 }
             }
         }
-        result
+        Ok(result)
     }
 
     spec fn defined_as(&self) -> FilterColumnsFirstDefinition {
@@ -1943,6 +1957,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     pub fn create(
+        allocator: SlabAllocator,
         query: IntegerEquals,
         requests: RequestSender,
         start: Ghost<TableReads<ReadFor>>,
@@ -1964,6 +1979,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
     {
         let operator = FilterColumnsFirst {
+            allocator,
             query,
             requests,
             gathered: HashMap::new(),
@@ -2197,16 +2213,19 @@ impl<B: Batch> FilterColumnsFirst<B> {
         let columns = located.location.request.columns();
         if columns.len() == 1 && columns[0] == self.query.column {
             assert(columns@ =~= seq![self.query.column]);
-            return Ok(self.handle_filtered_column(located));
+            return self.handle_filtered_column(located);
         }
         let row_group = located.location.request.row_group();
         if !self.kept.contains_key(&row_group) {
             return Err(create_error("rows came back that were not asked for"));
         }
-        Ok(Some(self.handle_other_columns(located)))
+        self.handle_other_columns(located)
     }
 
-    fn handle_filtered_column(&mut self, located: LocatedBatch<B>) -> (passed: Option<B>)
+    fn handle_filtered_column(&mut self, located: LocatedBatch<B>) -> (result: Result<
+        Option<B>,
+        OperatorError,
+    >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
@@ -2217,13 +2236,13 @@ impl<B: Batch> FilterColumnsFirst<B> {
             ),
             located.location.request@.columns == seq![old(self).query.column],
         ensures
-            ({
+            result is Ok ==> {
                 &&& final(self).invariant()
                 &&& final(self).definition() == old(self).definition()
                 &&& final(self).history() == old(self).history().push(
-                    Taken { item: located, sent: to_seq(passed) },
+                    Taken { item: located, sent: to_seq(result->Ok_0) },
                 )
-            }),
+            },
     {
         let ghost taken_in = located;
         let ghost before = *self;
@@ -2242,16 +2261,19 @@ impl<B: Batch> FilterColumnsFirst<B> {
             requested_count,
             batch,
             Ghost(sent),
-        );
+        )?;
         let ghost waiting = *self;
         self.history = Ghost(before.history@.push(Taken { item: taken_in, sent: to_seq(passed) }));
         proof {
             Self::is_right_after_batch(before, waiting, *self, taken_in, passed);
         }
-        passed
+        Ok(passed)
     }
 
-    fn handle_other_columns(&mut self, located: LocatedBatch<B>) -> (joined: B)
+    fn handle_other_columns(&mut self, located: LocatedBatch<B>) -> (result: Result<
+        Option<B>,
+        OperatorError,
+    >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
@@ -2263,13 +2285,13 @@ impl<B: Batch> FilterColumnsFirst<B> {
             located.location.request@.columns != seq![old(self).query.column],
             old(self).kept@.contains_key(located.location.request@.row_group as usize),
         ensures
-            ({
+            result is Ok ==> {
                 &&& final(self).invariant()
                 &&& final(self).definition() == old(self).definition()
                 &&& final(self).history() == old(self).history().push(
-                    Taken { item: located, sent: seq![joined] },
+                    Taken { item: located, sent: to_seq(result->Ok_0) },
                 )
-            }),
+            },
     {
         let ghost taken_in = located;
         let ghost before = *self;
@@ -2280,13 +2302,13 @@ impl<B: Batch> FilterColumnsFirst<B> {
         proof {
             self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
         }
-        let joined = self.consume_other_columns(row_group, first_row, batch, Ghost(sent));
+        let joined = self.consume_other_columns(row_group, first_row, batch, Ghost(sent))?;
         let ghost waiting = *self;
         self.history = Ghost(before.history@.push(Taken { item: taken_in, sent: to_seq(Some(joined)) }));
         proof {
             Self::is_right_after_batch(before, waiting, *self, taken_in, Some(joined));
         }
-        joined
+        Ok(Some(joined))
     }
 
     /// While the filtered column of a row group is pending, no request was sent for its

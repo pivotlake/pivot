@@ -34,8 +34,11 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -118,6 +121,22 @@ proof fn the_first_worker_sends_the_answer<B: Batch>(
     assert(arrive_in_order(answer, all_rows(answer[0])));
 }
 
+/// Creates the operator that shows the page, on the worker that runs it.
+fn show_on_worker<B: Batch + 'static>(page: Page) -> (factory: VerifiedOperatorFactory<
+    ShowTopServices<B>,
+>)
+    ensures
+        factory.creates(ShowTopServicesDefinition { page }),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: ShowTopServices<B>)
+        ensures
+            operator.invariant(),
+            operator.definition() == (ShowTopServicesDefinition { page }),
+            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+        { ShowTopServices::create(allocator, page) };
+    VerifiedOperatorFactory::create_on_worker(create)
+}
+
 /// Returns rows that the plan may return, in an order that it may return them in.
 pub fn answer_plan<T: Table>(
     constants: &T::Batch,
@@ -175,7 +194,7 @@ pub fn answer_plan<T: Table>(
             forall|w: int|
                 0 <= w < shown.len() ==> (#[trigger] shown[w]).creates(definitions[w]),
     {
-        shown.push(VerifiedOperatorFactory::from_operator(ShowTopServices::create(page)));
+        shown.push(show_on_worker(page));
     }
     let channels = counts.return_to_worker();
     proof {

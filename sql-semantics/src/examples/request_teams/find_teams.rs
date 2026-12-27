@@ -18,10 +18,12 @@ use super::match_rows::are_all_matches;
 use crate::facts::arrivals::{rows_of_two_lists, taking_in_and_sending_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::value_or_null;
-use crate::pipeline::batch::{Batch, NewColumn};
 use crate::pipeline::chain_after::AllSent;
+use crate::pipeline::new_column::ColumnBuilder;
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
 };
@@ -72,6 +74,7 @@ impl<B: Batch> OperatorDefinition<RowsForWorker<Request>, B> for FindTeamsDefini
 
 /// Keeps no requests. It only looks each one up in the tables.
 pub struct FindTeams<B: Batch> {
+    allocator: SlabAllocator,
     tables: AllSent<ServiceTable>,
     definition: Ghost<FindTeamsDefinition>,
     history: Ghost<Seq<Taken<RowsForWorker<Request>, B>>>,
@@ -79,6 +82,7 @@ pub struct FindTeams<B: Batch> {
 
 /// Creates a batch with the rows of some of the pairs.
 fn create_answer<B: Batch>(
+    allocator: &mut SlabAllocator,
     requests: &Vec<Request>,
     services: &Vec<Service>,
     pairs: &Vec<(usize, usize)>,
@@ -97,27 +101,30 @@ fn create_answer<B: Batch>(
             to as int,
         ).map_values(row_of_pair(requests@, services@)),
 {
-    let mut ids: Vec<Option<i64>> = Vec::with_capacity(to - from);
-    let mut teams: Vec<Option<&[u8]>> = Vec::with_capacity(to - from);
+    let mut ids = ColumnBuilder::<i64>::new(allocator, to - from);
+    let mut teams = ColumnBuilder::<&[u8]>::new(allocator, to - from);
     for p in from..to
         invariant
             from <= to <= pairs.len(),
             forall|p: int|
                 0 <= p < pairs.len() ==> (#[trigger] pairs[p]).0 < requests.len() && pairs[p].1
                     < services.len(),
-            ids.len() == p - from,
-            teams.len() == p - from,
+            ids.capacity() == to - from,
+            teams.capacity() == to - from,
+            ids@.len() == p - from,
+            teams@.len() == p - from,
             forall|i: int|
-                0 <= i < ids.len() ==> #[trigger] ids[i] == requests[pairs[from + i].0 as int].id,
+                0 <= i < p - from ==> #[trigger] ids@[i] == value_or_null(
+                    requests[pairs[from + i].0 as int].id,
+                ),
             forall|i: int|
-                0 <= i < teams.len() ==> value_or_null(#[trigger] teams[i])
-                    == services[pairs[from + i].1 as int].row()[1],
+                0 <= i < p - from ==> #[trigger] teams@[i] == services[pairs[from + i].1 as int].row()[1],
     {
         let (i, j) = pairs[p];
-        ids.push(requests[i].id);
-        teams.push(as_slice(&services[j].team));
+        ids.push(allocator, requests[i].id)?;
+        teams.push(allocator, as_slice(&services[j].team))?;
     }
-    let columns = vec![NewColumn::create(ids)?, NewColumn::create(teams)?];
+    let columns = vec![ids.finish(), teams.finish()];
     let ghost created = columns@;
     let answer = B::create(columns);
     proof {
@@ -136,6 +143,7 @@ fn create_answer<B: Batch>(
 
 /// Sends the rows of all pairs.
 fn send_pairs<B: Batch, S: Sender<B>>(
+    allocator: &mut SlabAllocator,
     requests: &Vec<Request>,
     services: &Vec<Service>,
     pairs: &Vec<(usize, usize)>,
@@ -175,7 +183,7 @@ fn send_pairs<B: Batch, S: Sender<B>>(
         } else {
             pairs.len()
         };
-        let answer = create_answer::<B>(requests, services, pairs, from, to)?;
+        let answer = create_answer::<B>(allocator, requests, services, pairs, from, to)?;
         sender.send(answer)?;
         proof {
             let earlier = sent;
@@ -199,6 +207,7 @@ fn send_pairs<B: Batch, S: Sender<B>>(
 
 impl<B: Batch> FindTeams<B> {
     pub fn create(
+        allocator: SlabAllocator,
         tables: AllSent<ServiceTable>,
         definition: Ghost<FindTeamsDefinition>,
     ) -> (operator: Self)
@@ -209,7 +218,7 @@ impl<B: Batch> FindTeams<B> {
             operator.definition() == definition@,
             operator.history() == Seq::<Taken<RowsForWorker<Request>, B>>::empty(),
     {
-        let operator = FindTeams { tables, definition, history: Ghost(Seq::empty()) };
+        let operator = FindTeams { allocator, tables, definition, history: Ghost(Seq::empty()) };
         proof {
             assert(items_sent(operator.history@) =~= Seq::empty());
             assert(items_taken(operator.history@) =~= Seq::empty());
@@ -296,7 +305,7 @@ impl<B: Batch> VerifiedOperator<RowsForWorker<Request>, B, FindTeamsDefinition> 
             if table.worker == item.worker {
                 let pairs = table.services.find_matches(&item.rows);
                 let ghost sent_until_now = sender.sent();
-                send_pairs(&item.rows, &table.services.rows, &pairs, sender)?;
+                send_pairs(&mut self.allocator, &item.rows, &table.services.rows, &pairs, sender)?;
                 proof {
                     let new = sent_between(sent_until_now, sender.sent());
                     sent = sent_earlier + new;

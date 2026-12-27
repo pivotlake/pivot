@@ -105,7 +105,7 @@ fn find_teams_in_tables<B: Batch + 'static>(definition: Ghost<FindTeamsDefinitio
             operator.invariant(),
             operator.definition() == definition@,
             operator.history() == Seq::<Taken<RowsForWorker<Request>, B>>::empty(),
-        { FindTeams::create(tables, definition) }
+        { FindTeams::create(allocator, tables, definition) }
 }
 
 /// Together the workers return the join of all rows.

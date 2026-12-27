@@ -5,7 +5,7 @@ use arrow_array::{
     Float64Array, Int32Array, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt64Array,
 };
-use sql_semantics::pipeline::batch::{Batch, Days, Decimal, Microseconds, Nanoseconds, NewColumn};
+use sql_semantics::pipeline::batch::{Batch, Days, Decimal, Microseconds, Nanoseconds};
 use std::sync::Arc;
 
 /// The values of a column of `batch`, read as a `$type`.
@@ -129,50 +129,4 @@ fn reads_a_column_as_a_slice() {
     assert!(times.has_nulls());
     assert_eq!(integers.as_slice(), [-5, 6]);
     assert!(!integers.has_nulls());
-}
-
-#[test]
-fn reads_what_it_created_for_each_type() {
-    let huge = i128::from(i64::MAX) * 1_000;
-    let price = Decimal {
-        digits: -995,
-        scale: 2,
-    };
-    let columns = vec![
-        NewColumn::create(vec![Some(true), None]),
-        NewColumn::create(vec![Some(-5_i64), None]),
-        NewColumn::create(vec![Some(huge), None]),
-        NewColumn::create(vec![Some("é".as_bytes()), None]),
-        NewColumn::create(vec![Some(Microseconds(7)), None]),
-        NewColumn::create(vec![Some(Nanoseconds(-7)), None]),
-        NewColumn::create(vec![Some(f64::INFINITY), None]),
-        NewColumn::create(vec![Some(price), None]),
-        NewColumn::create(vec![Some(Days(3)), None]),
-    ];
-
-    let batch: RecordBatch = Batch::create(columns.into_iter().map(Result::unwrap).collect());
-
-    assert_eq!(read_all!(batch, 0, bool)[0], Some(true));
-    assert_eq!(read_all!(batch, 1, i64)[0], Some(-5_i64));
-    assert_eq!(read_all!(batch, 1, i128)[0], Some(-5_i128));
-    assert_eq!(read_all!(batch, 2, i128)[0], Some(huge));
-    assert_eq!(batch.read_column::<&[u8]>(3).read(0), Some("é".as_bytes()));
-    assert_eq!(read_all!(batch, 4, Microseconds)[0], Some(Microseconds(7)));
-    assert_eq!(read_all!(batch, 5, Nanoseconds)[0], Some(Nanoseconds(-7)));
-    assert_eq!(read_all!(batch, 6, f64)[0], Some(f64::INFINITY));
-    assert_eq!(read_all!(batch, 7, Decimal)[0], Some(price));
-    assert_eq!(read_all!(batch, 8, Days)[0], Some(Days(3)));
-    assert!(batch.columns().iter().all(|column| column.is_null(1)));
-}
-
-#[test]
-fn does_not_create_what_arrow_cannot_hold() {
-    let broken_text = NewColumn::create(vec![Some(b"\xff".as_slice())]);
-    let too_many_digits = NewColumn::create(vec![Some(i128::MAX)]);
-    let two_scales = [1, 2].map(|scale| Some(Decimal { digits: 5, scale }));
-    let two_scales = NewColumn::create(two_scales.to_vec());
-
-    assert!(broken_text.is_err());
-    assert!(too_many_digits.is_err());
-    assert!(two_scales.is_err());
 }

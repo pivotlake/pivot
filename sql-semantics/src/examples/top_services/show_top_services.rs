@@ -15,9 +15,11 @@ use crate::facts::arrivals::{rows_of_one, sending_goes_on, taking_in_goes_on};
 use crate::facts::group_bags::no_rows_have_no_groups;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, values_of_the_same_items};
-use crate::pipeline::batch::{Batch, NewColumn};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, value_or_null};
+use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
@@ -80,6 +82,7 @@ impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinitio
 }
 
 pub struct ShowTopServices<B: Batch> {
+    allocator: SlabAllocator,
     page: Page,
     /// `None` until the first counts, and after the answer was sent.
     table: Option<CountTable>,
@@ -88,13 +91,13 @@ pub struct ShowTopServices<B: Batch> {
 }
 
 impl<B: Batch> ShowTopServices<B> {
-    pub fn create(page: Page) -> (operator: Self)
+    pub fn create(allocator: SlabAllocator, page: Page) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (ShowTopServicesDefinition { page }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
-        ShowTopServices { page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
+        ShowTopServices { allocator, page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
 }
 
@@ -114,8 +117,12 @@ pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
 }
 
 /// Creates a batch with the counts on the page.
-fn create_answer<B: Batch>(counts: Vec<ServiceCount>, page: Page, rows: Ghost<Rows>) -> (answer:
-    Result<B, OperatorError>)
+fn create_answer<B: Batch>(
+    allocator: &mut SlabAllocator,
+    counts: Vec<ServiceCount>,
+    page: Page,
+    rows: Ghost<Rows>,
+) -> (answer: Result<B, OperatorError>)
     requires
         are_counts_of(counts@, rows@),
     ensures
@@ -144,31 +151,33 @@ fn create_answer<B: Batch>(counts: Vec<ServiceCount>, page: Page, rows: Ghost<Ro
     } else {
         positions.len() - from
     };
-    if shown > u32::MAX as usize {
+    if shown > MAX_NEW_ROWS {
         return Err(create_error("more services than a batch has rows"));
     }
-    let mut services: Vec<Option<&[u8]>> = Vec::with_capacity(shown);
-    let mut numbers: Vec<Option<i64>> = Vec::with_capacity(shown);
+    let mut services = ColumnBuilder::<&[u8]>::new(allocator, shown);
+    let mut numbers = ColumnBuilder::<i64>::new(allocator, shown);
     for i in 0..shown
         invariant
             from + shown <= positions.len(),
             forall|j: int| 0 <= j < positions.len() ==> #[trigger] positions[j] < counts.len(),
-            services.len() == i,
-            numbers.len() == i,
+            services.capacity() == shown,
+            numbers.capacity() == shown,
+            services@.len() == i,
+            numbers@.len() == i,
             forall|j: int|
-                0 <= j < i ==> value_or_null(#[trigger] services[j]) == text_value(
+                0 <= j < i ==> #[trigger] services@[j] == text_value(
                     counts[positions[from + j] as int].service,
                 ),
             forall|j: int|
-                0 <= j < i ==> #[trigger] numbers[j] == Some(
-                    counts[positions[from + j] as int].count,
+                0 <= j < i ==> #[trigger] numbers@[j] == Value::Integer(
+                    counts[positions[from + j] as int].count as int,
                 ),
     {
         let count = &counts[positions[from + i]];
-        services.push(as_slice(&count.service));
-        numbers.push(Some(count.count));
+        services.push(allocator, as_slice(&count.service))?;
+        numbers.push(allocator, Some(count.count))?;
     }
-    let columns = vec![NewColumn::create(services)?, NewColumn::create(numbers)?];
+    let columns = vec![services.finish(), numbers.finish()];
     let ghost created = columns@;
     let answer = B::create(columns);
     proof {
@@ -278,7 +287,12 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
             return Ok(true);
         };
         let ghost rows = table.rows();
-        let answer = create_answer::<B>(table.into_counts(), self.page, Ghost(rows))?;
+        let answer = create_answer::<B>(
+            &mut self.allocator,
+            table.into_counts(),
+            self.page,
+            Ghost(rows),
+        )?;
         sender.send(answer)?;
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, seq![answer]));

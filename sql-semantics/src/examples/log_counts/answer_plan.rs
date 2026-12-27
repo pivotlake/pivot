@@ -28,8 +28,11 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
+#[cfg(verus_only)]
+use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -104,6 +107,21 @@ proof fn merged_counts_are_the_answer<B: Batch>(
     );
 }
 
+/// Creates the operator that merges counts, on the worker that runs it.
+fn merge_on_worker<B: Batch + 'static>(worker_count: Ghost<int>) -> (factory:
+    VerifiedOperatorFactory<MergeCounts<B>>)
+    ensures
+        factory.creates(MergeCountsDefinition { worker_count: worker_count@ }),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: MergeCounts<B>)
+        ensures
+            operator.invariant(),
+            operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
+            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+        { MergeCounts::create(allocator, worker_count) };
+    VerifiedOperatorFactory::create_on_worker(create)
+}
+
 /// Returns the rows that the plan returns.
 pub fn answer_plan<T: Table>(
     constants: &T::Batch,
@@ -157,7 +175,7 @@ pub fn answer_plan<T: Table>(
             forall|w: int|
                 0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(definitions[w]),
     {
-        mergers.push(VerifiedOperatorFactory::from_operator(MergeCounts::create(Ghost(worker_count as int))));
+        mergers.push(merge_on_worker(Ghost(worker_count as int)));
     }
     let channels = counts.return_to_worker();
     proof {
