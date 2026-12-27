@@ -8,6 +8,7 @@
 //! file layout) is an [`Error`], and the caller runs the statement's general
 //! plan instead.
 
+pub mod ascending;
 pub mod bits;
 pub mod columns;
 pub mod delta;
@@ -16,6 +17,7 @@ pub mod result;
 pub mod scan;
 
 mod large_orders;
+mod late_orders;
 mod pricing_summary;
 mod waiting_suppliers;
 
@@ -212,6 +214,13 @@ impl Literals {
 
     /// Literal `index`, a `YYYY-MM-DD` date, as days since 1970-01-01.
     pub fn read_date(&self, index: usize) -> Result<i32, Error> {
+        self.read_date_after_months(index, 0)
+    }
+
+    /// The date `months` months after literal `index`, a `YYYY-MM-DD` date,
+    /// as days since 1970-01-01: the same day of the month, or the month's
+    /// last day when it has no such day.
+    pub fn read_date_after_months(&self, index: usize, months: i64) -> Result<i32, Error> {
         let malformed = || Error::Unsupported(format!("{} is not a date", self.0[index]));
         let mut parts = self.0[index].splitn(3, '-');
         let mut read_part = || -> Result<u32, Error> {
@@ -224,7 +233,16 @@ impl Literals {
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return Err(malformed());
         }
-        Ok(Self::count_days_to_date(year as i32, month, day))
+        let month_count = i64::from(year) * 12 + i64::from(month) - 1 + months;
+        let year = i32::try_from(month_count.div_euclid(12)).map_err(|_| malformed())?;
+        let month = month_count.rem_euclid(12) as u32 + 1;
+        let first_of_month = Self::count_days_to_date(year, month, 1);
+        let first_of_next = if month == 12 {
+            Self::count_days_to_date(year + 1, 1, 1)
+        } else {
+            Self::count_days_to_date(year, month + 1, 1)
+        };
+        Ok((first_of_month + day as i32 - 1).min(first_of_next - 1))
     }
 }
 
@@ -243,7 +261,8 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 3] = [
+            let known: [(&str, RunStatement); 4] = [
+                (late_orders::STATEMENT, late_orders::run),
                 (pricing_summary::STATEMENT, pricing_summary::run),
                 (large_orders::STATEMENT, large_orders::run),
                 (waiting_suppliers::STATEMENT, waiting_suppliers::run),
@@ -305,6 +324,18 @@ mod tests {
 
         assert_eq!(found.literals.read_decimal(0, 2).unwrap(), 31_250);
         assert!(found.literals.read_decimal(0, 0).is_err());
+    }
+
+    #[test]
+    fn a_date_some_months_on_keeps_its_day_or_takes_the_last_of_the_month() {
+        let statement = late_orders::STATEMENT.replace("1993-07-01", "1995-11-30");
+        let found = SpecializedQuery::find(&statement).expect("the statement is known");
+
+        let same_day = found.literals.read_date_after_months(0, 2).unwrap();
+        let last_day = found.literals.read_date_after_months(0, 3).unwrap();
+
+        assert_eq!(same_day, Literals::count_days_to_date(1996, 1, 30));
+        assert_eq!(last_day, Literals::count_days_to_date(1996, 2, 29));
     }
 
     #[test]

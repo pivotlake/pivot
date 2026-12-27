@@ -11,6 +11,27 @@ enum Run {
     Packed { left: usize, bit: usize },
 }
 
+/// Where one run of a column chunk's indices lies, for reading any one of
+/// them.
+pub struct PlacedRun {
+    pub first_row: usize,
+    /// The row after the run's last.
+    pub end_row: usize,
+    pub values: PlacedValues,
+}
+
+pub enum PlacedValues {
+    /// Every index of the run.
+    Repeated(u32),
+    /// The indices packed `width` bits each from bit `first_bit` of the
+    /// body of data page `page`.
+    Packed {
+        page: usize,
+        first_bit: usize,
+        width: u32,
+    },
+}
+
 /// The indices of one dictionary-encoded data page.
 pub struct HybridDecoder {
     bytes: Bytes,
@@ -58,6 +79,49 @@ impl HybridDecoder {
                 value,
             };
         }
+    }
+
+    /// Appends to `runs` where each run of the page's `value_count` indices
+    /// lies. The page is data page `page` of its chunk and starts at row
+    /// `first_row`. Fails for a page whose runs end before its indices do.
+    pub fn place_runs(
+        page_body: Bytes,
+        page: usize,
+        first_row: usize,
+        value_count: usize,
+        runs: &mut Vec<PlacedRun>,
+    ) -> Result<(), String> {
+        let mut decoder = Self::new(page_body);
+        let end_row = first_row + value_count;
+        let mut row = first_row;
+        while row < end_row {
+            if decoder.position >= decoder.bytes.len() {
+                return Err("a page's runs end before its indices do".into());
+            }
+            decoder.start_next_run();
+            let (length, values) = match decoder.run {
+                Run::Repeated { left, value } => (left, PlacedValues::Repeated(value as u32)),
+                Run::Packed { left, bit } => (
+                    left,
+                    PlacedValues::Packed {
+                        page,
+                        first_bit: bit,
+                        width: decoder.width,
+                    },
+                ),
+            };
+            // The last packed run is padded to a whole group of eight.
+            let run_end = (row + length).min(end_row);
+            if run_end > row {
+                runs.push(PlacedRun {
+                    first_row: row,
+                    end_row: run_end,
+                    values,
+                });
+            }
+            row = run_end;
+        }
+        Ok(())
     }
 
     /// Decodes the next `out.len()` indices. The page must hold them.

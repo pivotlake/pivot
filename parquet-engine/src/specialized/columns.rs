@@ -4,9 +4,9 @@
 use bytes::Bytes;
 
 use super::Error;
-use super::bits::Unpacked;
+use super::bits::{Unpacked, prefetch_range, read_bits};
 use super::delta::DeltaDecoder;
-use super::hybrid::HybridDecoder;
+use super::hybrid::{HybridDecoder, PlacedRun, PlacedValues};
 use super::scan::ColumnChunkPages;
 use crate::thrift::general::Encoding;
 use crate::types::page::DataPage;
@@ -113,6 +113,85 @@ impl IndexReader<'_> {
             self.read(&mut index);
             out.push(index[0]);
             next_row = row + 1;
+        }
+    }
+}
+
+/// Reads the dictionary index of any row of a dictionary-encoded column
+/// chunk without decoding the rows around it. Cheapest when rows are asked
+/// for in ascending order.
+pub struct IndexPicker {
+    pages: Vec<Bytes>,
+    runs: Vec<PlacedRun>,
+    /// The run the last row asked for lies in.
+    cursor: usize,
+}
+
+impl IndexPicker {
+    /// Fails for a chunk with a page that is not dictionary encoded or whose
+    /// indices are wider than 32 bits.
+    pub fn new(chunk: &ColumnChunkPages) -> Result<Self, Error> {
+        IndexReader::new(chunk, 32)?;
+        let mut pages = Vec::with_capacity(chunk.pages.len());
+        let mut runs = Vec::new();
+        let mut first_row = 0;
+        for (index, page) in chunk.pages.iter().enumerate() {
+            let body = chunk.slice_page_values(page);
+            let value_count = page.header.num_values as usize;
+            HybridDecoder::place_runs(body.clone(), index, first_row, value_count, &mut runs)
+                .map_err(Error::Unsupported)?;
+            pages.push(body);
+            first_row += value_count;
+        }
+        Ok(Self {
+            pages,
+            runs,
+            cursor: 0,
+        })
+    }
+
+    /// Moves the cursor to the run `row` lies in.
+    #[inline(always)]
+    fn find_run(&mut self, row: usize) -> &PlacedRun {
+        if row < self.runs[self.cursor].first_row {
+            self.cursor = self.runs.partition_point(|run| run.end_row <= row);
+        }
+        while row >= self.runs[self.cursor].end_row {
+            self.cursor += 1;
+        }
+        &self.runs[self.cursor]
+    }
+
+    /// The index at `row`, which the chunk must hold.
+    #[inline(always)]
+    pub fn pick(&mut self, row: usize) -> u32 {
+        let run = self.find_run(row);
+        match run.values {
+            PlacedValues::Repeated(index) => index,
+            PlacedValues::Packed {
+                page,
+                first_bit,
+                width,
+            } => {
+                let bit = first_bit + (row - run.first_row) * width as usize;
+                read_bits(&self.pages[page], bit, width) as u32
+            }
+        }
+    }
+
+    /// Prefetches the bytes the index at `row` is packed in, for a pick
+    /// that follows later.
+    #[inline(always)]
+    pub fn prefetch(&mut self, row: usize) {
+        let run = self.find_run(row);
+        if let PlacedValues::Packed {
+            page,
+            first_bit,
+            width,
+        } = run.values
+        {
+            let bit = first_bit + (row - run.first_row) * width as usize;
+            prefetch_range(&self.pages[page], bit / 8, 8);
         }
     }
 }
@@ -392,6 +471,18 @@ mod tests {
             .read_rows(&[1, 6, 9, 13], &mut indices);
 
         assert_eq!(indices, [5, 0, 3, 7]);
+    }
+
+    #[test]
+    fn any_index_of_a_chunk_is_picked() {
+        // Three-bit indices: a run of six 5s, then eight packed 0..=7.
+        let page = vec![3, 12, 5, 3, 0b1000_1000, 0b1100_0110, 0b1111_1010];
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(Encoding::RLE_DICTIONARY, 14, page)]);
+        let mut picker = IndexPicker::new(&chunk).unwrap();
+
+        let picked = [13, 2, 6, 9].map(|row| picker.pick(row));
+
+        assert_eq!(picked, [7, 5, 0, 3]);
     }
 
     #[test]
