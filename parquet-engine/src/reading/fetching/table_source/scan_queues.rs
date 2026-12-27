@@ -5,7 +5,7 @@
 use super::claim_queues::{
     ClaimQueue, FilledQueue, PINNED_DELETES_QUEUE_PARTS, PinnedDeletesQueue, SourceQueues,
 };
-use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem, identify_file};
+use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem};
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
 use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
@@ -19,6 +19,7 @@ use crate::{RowGroupFilter, ScanOrder};
 use crossbeam_deque::{Injector, Steal};
 use dispatch::memory::memory_ctx;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
@@ -655,7 +656,9 @@ pub(super) fn fill_scan_queues(
     // where the first of its row groups does.
     let mut planned_items = Vec::with_capacity(order.len());
     let mut planned_data_files: Vec<PlannedDataFile> = Vec::new();
-    let mut file_indices: HashMap<usize, usize> = HashMap::new();
+    // The row groups of a data file share its deletes, which tell it from
+    // every other data file of the table.
+    let mut file_indices: HashMap<*const DataFileDeletes, usize> = HashMap::new();
     let mut row_groups_awaiting_deletes = 0;
     for &index in &order {
         let Some(deletes) = awaited_deletes[index] else {
@@ -663,19 +666,23 @@ pub(super) fn fill_scan_queues(
             continue;
         };
         row_groups_awaiting_deletes += 1;
-        if let Some(&file_index) = file_indices.get(&identify_file(deletes)) {
-            planned_data_files[file_index].row_group_indices.push(index);
-            continue;
+        match file_indices.entry(Arc::as_ptr(deletes)) {
+            Entry::Occupied(file_index) => {
+                let file = &mut planned_data_files[*file_index.get()];
+                file.row_group_indices.push(index);
+            }
+            Entry::Vacant(file_index) => {
+                file_index.insert(planned_data_files.len());
+                planned_items.push(PlannedItem::DataFileAwaitingDeletes(
+                    planned_data_files.len(),
+                ));
+                planned_data_files.push(PlannedDataFile {
+                    deletes: deletes.clone(),
+                    row_group_indices: vec![index],
+                    cached_rows_key: None,
+                });
+            }
         }
-        file_indices.insert(identify_file(deletes), planned_data_files.len());
-        planned_items.push(PlannedItem::DataFileAwaitingDeletes(
-            planned_data_files.len(),
-        ));
-        planned_data_files.push(PlannedDataFile {
-            deletes: deletes.clone(),
-            row_group_indices: vec![index],
-            cached_rows_key: None,
-        });
     }
     // The caches are asked only about a file with a row group the scan
     // expects in memory, and once for the file.

@@ -45,12 +45,6 @@ pub struct DataFileAwaitingDeletes {
     pub(super) file_index: usize,
 }
 
-/// What tells the data file of `deletes` from every other data file of a
-/// scan's table.
-pub(super) fn identify_file(deletes: &Arc<DataFileDeletes>) -> usize {
-    Arc::as_ptr(deletes).addr()
-}
-
 impl DataFileAwaitingDeletes {
     pub fn deletes(&self) -> &Arc<DataFileDeletes> {
         &self.deletes
