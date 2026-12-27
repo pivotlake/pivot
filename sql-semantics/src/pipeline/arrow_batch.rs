@@ -5,7 +5,6 @@
 use crate::pipeline::batch::{Batch, ColumnValue, Days, Microseconds, Nanoseconds};
 use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::new_column::{MAX_NEW_ROWS, NewColumn};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{OperatorError, create_error};
@@ -18,6 +17,7 @@ use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
 use dispatch::arrays::take;
 use dispatch::{OperatorSpec, RecordBatchOperatorSpec};
+use planner::types::{Type, physical_arrow_type};
 use std::slice;
 use std::sync::Arc;
 
@@ -34,8 +34,8 @@ impl Batch for RecordBatch {
         }
     }
 
-    fn cast_column(&self, column: usize, column_type: ColumnType) -> Result<Self, OperatorError> {
-        let data_type = column_type.data_type();
+    fn cast_column(&self, column: usize, column_type: Type) -> Result<Self, OperatorError> {
+        let data_type = physical_arrow_type(&column_type);
         let mut columns = self.columns().to_vec();
         columns[column] = convert_to_type(&columns[column], &data_type)
             .map_err(|error| OperatorError::Operator(error.into()))?;

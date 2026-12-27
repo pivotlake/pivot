@@ -24,12 +24,23 @@ pub enum Value {
     /// A float of either width. One of 32 bits is held as the one of 64 bits that is the same
     /// number.
     Float(f64),
-    /// A value of any other type, like a variant. Nothing is known about it.
-    Other(OtherValue),
+    /// The time of a day, in microseconds since its start.
+    Time(int),
+    /// Neither a month nor a day has a fixed length, so these stay apart.
+    Interval { months: int, days: int, nanoseconds: int },
+    Variant(VariantValue),
+    Binary(Seq<u8>),
+    Uuid(Seq<u8>),
+    /// The values of the fields.
+    Struct(Seq<Value>),
+    List(Seq<Value>),
+    /// The keys, each with its value.
+    Map(Seq<(Value, Value)>),
 }
 
+/// What a variant holds. Only the functions that read a path of one say something about it.
 #[verifier::external_body]
-pub struct OtherValue {}
+pub struct VariantValue {}
 
 /// The values of a row, by column index.
 pub type Row = Seq<Value>;

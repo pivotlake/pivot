@@ -1,7 +1,7 @@
 //! Values that a `GROUP BY` reads and keeps as integers.
 
 use crate::pipeline::batch::{Days, Microseconds, Nanoseconds};
-use crate::pipeline::column_type::{ColumnType, HasColumnType};
+use crate::pipeline::column_type::HasColumnType;
 #[cfg(not(verus_only))]
 use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -12,6 +12,7 @@ use arrow_array::types::{
 use dispatch::arrays::IntBits;
 #[cfg(not(verus_only))]
 use dispatch::{IntKeyExtractor, IntRead, KeyExtractor, Read};
+use planner::types::Type;
 #[cfg(not(verus_only))]
 use std::hash::Hash;
 use vstd::prelude::*;
@@ -27,7 +28,7 @@ pub trait IntegerValue: HasColumnType + Sized {
     type Extractor: KeyExtractor<Config = ()>;
 
     #[cfg(not(verus_only))]
-    const COLUMN_TYPE: ColumnType;
+    const COLUMN_TYPE: Type;
 }
 
 /// Those that fit an `i64`, so all but `u64`.
@@ -54,7 +55,7 @@ macro_rules! define_integer_values {
             type Extractor = IntKeyExtractor<$arrow_type>;
 
             #[cfg(not(verus_only))]
-            const COLUMN_TYPE: ColumnType = ColumnType::$column_type;
+            const COLUMN_TYPE: Type = Type::$column_type;
         }
 
         } // verus!

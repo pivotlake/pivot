@@ -13,7 +13,7 @@ use super::count_on_all_workers::{are_partial_counts_of, received_counts_are_rig
 use super::count_services::{PartialCounts, rows_counted};
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_answers, table_count,
 };
 use super::show_top_services::{Page, ShowTopServices};
@@ -146,7 +146,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
-        constants.column_types() == constant_types(),
+        accepts_constant_types(constants.column_types()),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|

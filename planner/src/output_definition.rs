@@ -12,7 +12,7 @@ use crate::catalog::BoundTable;
 use crate::compile;
 use crate::expression::Expression;
 use crate::operator::{Limit, OrderByDirection, OrderByNode, Projection};
-use crate::types::{MAX_DECIMAL64_PRECISION, Type, type_from_physical};
+use crate::types::{Type, type_from_physical};
 use crate::{Operator, Plan, PlanNode};
 use arrow_array::{ArrayRef, Datum, Int64Array, Scalar};
 use std::collections::HashMap;
@@ -59,7 +59,7 @@ pub(crate) struct DefinitionParameters {
     /// What is known about the types of the columns of a table.
     table_type_facts: Vec<String>,
     constant_facts: Vec<String>,
-    constant_types: Vec<String>,
+    constant_type_facts: Vec<String>,
     constants: Vec<Scalar<ArrayRef>>,
     function_facts: Vec<String>,
     functions: Vec<Expression>,
@@ -119,7 +119,8 @@ impl DefinitionParameters {
         self.constant_facts
             .extend(define_type("constants", index, value_type));
         self.constant_facts.push(format!("{name} != Value::Null"));
-        self.constant_types.push(define_column_type(value_type));
+        self.constant_type_facts
+            .push(define_column_type(&format!("types[{index}]"), value_type));
         self.constants.push(value.clone());
         name
     }
@@ -150,13 +151,17 @@ impl DefinitionParameters {
             self.function_facts
                 .push(format!("only_returns_scale({name}, {scale})"));
         }
-        let argument_types: Vec<String> = argument_types.iter().map(define_column_type).collect();
-        let argument_types = write_sequence(&argument_types);
+        let count = argument_types.len();
         self.function_facts
-            .push(format!("{name}.argument_types() == {argument_types}"));
-        let result_type = define_column_type(&result_type);
+            .push(format!("{name}.argument_types().len() == {count}"));
+        for (i, argument_type) in argument_types.iter().enumerate() {
+            let place = format!("{name}.argument_types()[{i}]");
+            self.function_facts
+                .push(define_column_type(&place, argument_type));
+        }
+        let place = format!("{name}.result_type()");
         self.function_facts
-            .push(format!("{name}.result_type() == {result_type}"));
+            .push(define_column_type(&place, &result_type));
         self.functions.push(expression);
         Ok(name)
     }
@@ -263,14 +268,17 @@ impl Plan {
         };
         let mut constant_facts = vec![format!("constants.len() == {}", parameters.constants.len())];
         constant_facts.append(&mut parameters.constant_facts);
+        let mut constant_type_facts =
+            vec![format!("types.len() == {}", parameters.constants.len())];
+        constant_type_facts.append(&mut parameters.constant_type_facts);
         let mut function_facts = vec![format!("functions.len() == {}", parameters.functions.len())];
         function_facts.append(&mut parameters.function_facts);
         let module = format!(
             "\
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
+use planner::types::Type;
 use sql_semantics::pipeline::batch::*;
-use sql_semantics::pipeline::column_type::*;
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
@@ -296,7 +304,7 @@ pub open spec fn accepts_row(table: int, row: Row) -> bool {{
 }}
 
 /// What pivot knows about the types of the columns of a table.
-pub open spec fn accepts_table_types(table: int, types: Seq<ColumnType>) -> bool {{
+pub open spec fn accepts_table_types(table: int, types: Seq<Type>) -> bool {{
 {}
 }}
 
@@ -305,8 +313,8 @@ pub open spec fn accepts_constants(constants: Row) -> bool {{
 {}
 }}
 
-/// The type of each constant.
-pub open spec fn constant_types() -> Seq<ColumnType> {{
+/// What pivot knows about the types of the constants.
+pub open spec fn accepts_constant_types(types: Seq<Type>) -> bool {{
 {}
 }}
 
@@ -323,7 +331,7 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
             indent(&join_facts(&parameters.row_facts)),
             indent(&join_facts(&parameters.table_type_facts)),
             indent(&join_facts(&constant_facts)),
-            indent(&write_sequence(&parameters.constant_types)),
+            indent(&join_facts(&constant_type_facts)),
             indent(&join_facts(&function_facts)),
         );
         Ok(OutputDefinition {
@@ -596,9 +604,18 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<St
     facts
 }
 
-/// How a column of `value_type` is held.
-pub(crate) fn define_column_type(value_type: &Type) -> String {
+/// What is known about `place`, which holds the type `value_type`.
+pub(crate) fn define_column_type(place: &str, value_type: &Type) -> String {
     let name = match value_type {
+        Type::Decimal { precision, scale } => {
+            return format!(
+                "{place} == Type::Decimal {{ precision: {precision}, scale: {scale} }}"
+            );
+        }
+        // A definition cannot name the types of the fields.
+        Type::Struct(_) => return format!("{place} is Struct"),
+        Type::List(_) => return format!("{place} is List"),
+        Type::Map { .. } => return format!("{place} is Map"),
         Type::Boolean => "Boolean",
         Type::Int8 => "Int8",
         Type::Int16 => "Int16",
@@ -611,32 +628,19 @@ pub(crate) fn define_column_type(value_type: &Type) -> String {
         Type::Int128 => "Int128",
         Type::Float32 => "Float32",
         Type::Float64 => "Float64",
-        Type::Decimal { precision, scale } => {
-            let digits = if *precision <= MAX_DECIMAL64_PRECISION {
-                64
-            } else {
-                128
-            };
-            return format!(
-                "ColumnType::Decimal{digits} {{ precision: {precision}, scale: {scale} }}"
-            );
-        }
-        Type::Utf8 => "Text",
+        Type::Utf8 => "Utf8",
         Type::Date => "Date",
         Type::Timestamp => "Timestamp",
         Type::TimestampTz => "TimestampTz",
         Type::TimestampNs => "TimestampNs",
         Type::TimestampTzNs => "TimestampTzNs",
-        Type::Interval
-        | Type::Variant
-        | Type::Struct(_)
-        | Type::Binary
-        | Type::Time
-        | Type::Uuid
-        | Type::List(_)
-        | Type::Map { .. } => "Other",
+        Type::Interval => "Interval",
+        Type::Variant => "Variant",
+        Type::Binary => "Binary",
+        Type::Time => "Time",
+        Type::Uuid => "Uuid",
     };
-    format!("ColumnType::{name}")
+    format!("{place} == Type::{name}")
 }
 
 pub(crate) fn define_expressions(

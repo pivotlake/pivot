@@ -6,14 +6,15 @@ use arrow_array::{
 };
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
+use planner::types::Type;
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::column_type::ColumnType;
 use sql_semantics::pipeline::join::{JoinInput, JoinKind, PairCondition, PairFilter};
 use sql_semantics::pipeline::new_column::{ColumnBuilder, NewColumn};
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::pipeline::verified_operator::OperatorError;
 use sql_semantics::sql::compare_type::CompareType;
+use std::slice;
 use std::sync::Arc;
 
 const BATCH_ROWS: usize = 1_000;
@@ -134,9 +135,9 @@ fn find_expected(
 }
 
 /// The numbers of the rows are in column 0. A join sends those of the inputs that it can send.
-fn create_inputs(kind: JoinKind, key_types: &[ColumnType]) -> (JoinInput, JoinInput) {
+fn create_inputs(kind: JoinKind, key_types: &[Type]) -> (JoinInput, JoinInput) {
     let create_input = |is_sent: bool| JoinInput {
-        column_types: [&[ColumnType::Int64], key_types].concat(),
+        column_types: [&[Type::Int64], key_types].concat(),
         keys: (1..=key_types.len()).collect(),
         output: if is_sent { vec![0] } else { Vec::new() },
     };
@@ -171,7 +172,7 @@ fn joins_on_a_key_with_nulls() {
         let keys = Int64Array::from_iter((0..build_count).map(build_key));
         let build: Vec<ArrayRef> = vec![number_rows(build_count), Arc::new(keys)];
         for kind in KINDS {
-            let (probe_input, build_input) = create_inputs(kind, &[ColumnType::Int64]);
+            let (probe_input, build_input) = create_inputs(kind, &[Type::Int64]);
 
             let rows = join_tables(&probe, &build, |probe, build| {
                 probe.join(build, kind, probe_input, build_input)
@@ -200,8 +201,7 @@ fn joins_on_several_keys() {
         if kind == JoinKind::ProbeMark {
             continue;
         }
-        let (probe_input, build_input) =
-            create_inputs(kind, &[ColumnType::Text, ColumnType::Int32]);
+        let (probe_input, build_input) = create_inputs(kind, &[Type::Utf8, Type::Int32]);
 
         let rows = join_tables(&create_table(2_500), &create_table(120), |probe, build| {
             probe.join(build, kind, probe_input, build_input)
@@ -227,32 +227,32 @@ fn joins_on_keys_of_each_type() {
     let small_decimals = Decimal64Array::from(values.to_vec());
     let small_decimals = small_decimals.with_precision_and_scale(9, 2).unwrap();
     let days = Date32Array::from(values.map(|value| value as i32).to_vec());
-    let keys: [(ArrayRef, ColumnType); 6] = [
-        (Arc::new(UInt8Array::from(vec![5, 7, 7])), ColumnType::UInt8),
-        (Arc::new(days), ColumnType::Date),
+    let keys: [(ArrayRef, Type); 6] = [
+        (Arc::new(UInt8Array::from(vec![5, 7, 7])), Type::UInt8),
+        (Arc::new(days), Type::Date),
         (
             Arc::new(TimestampMicrosecondArray::from(values.to_vec())),
-            ColumnType::Timestamp,
+            Type::Timestamp,
         ),
         (
             Arc::new(small_decimals),
-            ColumnType::Decimal64 {
+            Type::Decimal {
                 precision: 9,
                 scale: 2,
             },
         ),
         (
             Arc::new(decimals(20, 3)),
-            ColumnType::Decimal128 {
+            Type::Decimal {
                 precision: 20,
                 scale: 3,
             },
         ),
-        (Arc::new(decimals(38, 0)), ColumnType::Int128),
+        (Arc::new(decimals(38, 0)), Type::Int128),
     ];
     for (key, key_type) in keys {
         let table = [number_rows(3), key];
-        let (probe_input, build_input) = create_inputs(JoinKind::Inner, &[key_type]);
+        let (probe_input, build_input) = create_inputs(JoinKind::Inner, slice::from_ref(&key_type));
 
         let rows = join_tables(&table, &table, |probe, build| {
             probe.join(build, JoinKind::Inner, probe_input, build_input)
@@ -297,9 +297,9 @@ fn joins_on_a_key_and_another_condition() {
         if kind == JoinKind::ProbeMark {
             continue;
         }
-        let (mut probe_input, mut build_input) = create_inputs(kind, &[ColumnType::Int64]);
-        probe_input.column_types.push(ColumnType::Int64);
-        build_input.column_types.push(ColumnType::Int64);
+        let (mut probe_input, mut build_input) = create_inputs(kind, &[Type::Int64]);
+        probe_input.column_types.push(Type::Int64);
+        build_input.column_types.push(Type::Int64);
         let condition = PairCondition {
             create: || FirstIsLess {
                 allocator: SlabAllocator::new(false),
@@ -334,7 +334,7 @@ fn joins_on_keys_that_are_less_or_greater() {
         (CompareType::GreaterEqual, i64::ge),
     ];
     for (compare_type, compare) in comparisons {
-        let (probe_input, build_input) = create_inputs(JoinKind::Inner, &[ColumnType::Int64]);
+        let (probe_input, build_input) = create_inputs(JoinKind::Inner, &[Type::Int64]);
 
         let rows = join_tables(&probe, &build, |probe, build| {
             probe.range_join(build, probe_input, compare_type, build_input)

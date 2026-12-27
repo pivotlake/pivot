@@ -38,11 +38,11 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
     }
 
     /// What pivot knows about the types of the columns of a table.
-    pub open spec fn accepts_table_types(table: int, types: Seq<ColumnType>) -> bool {
+    pub open spec fn accepts_table_types(table: int, types: Seq<Type>) -> bool {
         &&& table == 0 ==> {
             &&& types.len() == 4
-            &&& types[1] == ColumnType::Int32
-            &&& types[3] == ColumnType::Text
+            &&& types[1] == Type::Int32
+            &&& types[3] == Type::Utf8
         }
     }
 
@@ -55,12 +55,11 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         &&& constants[1] != Value::Null
     }
 
-    /// The type of each constant.
-    pub open spec fn constant_types() -> Seq<ColumnType> {
-        seq![
-            ColumnType::Int32,
-            ColumnType::Text,
-        ]
+    /// What pivot knows about the types of the constants.
+    pub open spec fn accepts_constant_types(types: Seq<Type>) -> bool {
+        &&& types.len() == 2
+        &&& types[0] == Type::Int32
+        &&& types[1] == Type::Utf8
     }
 
     /// What pivot knows about the functions that the query calls.
@@ -213,14 +212,14 @@ fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: Te
     assert!(output.contains(&text(2)));
     assert!(output.contains("&&&only_returns::<i32>(functions[3])"));
     for (function, argument, result) in [
-        (0, "Other", "Other"),
-        (1, "Text", "Text"),
-        (2, "Text", "Text"),
-        (3, "Other", "Int32"),
+        (0, "Variant", "Variant"),
+        (1, "Utf8", "Utf8"),
+        (2, "Utf8", "Utf8"),
+        (3, "Variant", "Int32"),
     ] {
         assert!(output.contains(&format!(
-            "functions[{function}].argument_types()==seq![ColumnType::{argument},]\
-             &&&functions[{function}].result_type()==ColumnType::{result}"
+            "functions[{function}].argument_types()[0]==Type::{argument}\
+             &&&functions[{function}].result_type()==Type::{result}"
         )));
     }
 }

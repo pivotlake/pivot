@@ -9,7 +9,8 @@ use crate::pipeline::batch::{has_columns, pick_columns};
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::sends_types;
-use crate::pipeline::column_type::ColumnType;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::{has_order, is_float};
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::new_column::NewColumn;
@@ -33,6 +34,9 @@ use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Field};
 #[cfg(not(verus_only))]
 use dispatch::{JoinResidualFn, JoinResidualSpec, JoinSpec, RangeCompare, RangeJoinSpec};
+use planner::types::Type;
+#[cfg(not(verus_only))]
+use planner::types::physical_arrow_type;
 #[cfg(not(verus_only))]
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -89,7 +93,7 @@ impl JoinKind {
 /// What a join reads from one of its inputs.
 pub struct JoinInput {
     /// The types of all columns of the input.
-    pub column_types: Vec<ColumnType>,
+    pub column_types: Vec<Type>,
     /// The columns that are compared with those of the other input: the first of them with the
     /// first of the other input, and so on.
     pub keys: Vec<usize>,
@@ -102,10 +106,10 @@ impl JoinInput {
     pub open spec fn can_be_read(self) -> bool {
         &&& has_columns(self.column_types@, self.keys@)
         &&& has_columns(self.column_types@, self.output@)
-        &&& !pick_columns(self.column_types@, self.output@).contains(ColumnType::Other)
+        &&& !pick_columns(self.column_types@, self.output@).contains(Type::Variant)
     }
 
-    pub open spec fn key_type(self, i: int) -> ColumnType {
+    pub open spec fn key_type(self, i: int) -> Type {
         self.column_types[self.keys[i] as int]
     }
 }
@@ -117,13 +121,13 @@ pub open spec fn have_same_keys(probe: JoinInput, build: JoinInput) -> bool {
 }
 
 /// Whether pivot can look up values of the type.
-pub open spec fn can_be_looked_up(key_type: ColumnType) -> bool {
-    !(key_type is Boolean || key_type.is_float() || key_type is Other)
+pub open spec fn can_be_looked_up(key_type: Type) -> bool {
+    has_order(key_type) && !(key_type is Boolean || is_float(key_type))
 }
 
 /// Whether pivot can find the values of the type that are less or greater than another one.
-pub open spec fn has_ranges(key_type: ColumnType) -> bool {
-    !(key_type is Boolean || key_type is Text || key_type is Other)
+pub open spec fn has_ranges(key_type: Type) -> bool {
+    has_order(key_type) && !(key_type is Boolean || key_type is Utf8)
 }
 
 /// The comparisons of the keys, for a pair of rows.
@@ -211,14 +215,14 @@ pub open spec fn output_columns(kind: JoinKind, probe: JoinInput, build: JoinInp
 }
 
 pub open spec fn output_types(kind: JoinKind, probe: JoinInput, build: JoinInput) -> Seq<
-    ColumnType,
+    Type,
 > {
     let types = pick_columns(probe.column_types@, probe.output@) + pick_columns(
         build.column_types@,
         build.output@,
     );
     if kind is ProbeMark {
-        types.push(ColumnType::Boolean)
+        types.push(Type::Boolean)
     } else {
         types
     }
@@ -271,7 +275,7 @@ pub trait PairFilter<B: Batch> {
     spec fn accepts(&self, pair: Row) -> bool;
 
     /// The types of these columns.
-    spec fn column_types(&self) -> Seq<ColumnType>;
+    spec fn column_types(&self) -> Seq<Type>;
 
     /// The value of the condition for each of `pairs`: true for those that match, and false or
     /// NULL for the others. If it fails, so does the query.
@@ -443,7 +447,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
                 probe_output_indices: probe.output,
                 build_output_indices: build.output,
             };
-            let key_type = probe.column_types[probe.keys[0]].data_type();
+            let key_type = physical_arrow_type(&probe.column_types[probe.keys[0]]);
             let build_batches = B::into_dispatch(build_chain);
             B::from_dispatch(B::into_dispatch(self).range_join(build_batches, &key_type, spec))
         })
@@ -465,14 +469,14 @@ pub open spec fn can_join(kind: JoinKind, probe: JoinInput, build: JoinInput) ->
 impl JoinInput {
     fn list_key_types(&self) -> Vec<DataType> {
         let keys = self.keys.iter();
-        keys.map(|&key| self.column_types[key].data_type())
+        keys.map(|&key| physical_arrow_type(&self.column_types[key]))
             .collect()
     }
 
     fn create_output_fields(&self, input_name: &str) -> Vec<Field> {
         let columns = self.output.iter().enumerate();
         let fields = columns.map(|(i, &column)| {
-            let data_type = self.column_types[column].data_type();
+            let data_type = physical_arrow_type(&self.column_types[column]);
             Field::new(format!("{input_name}_{i}"), data_type, true)
         });
         fields.collect()

@@ -3,7 +3,8 @@
 //! The functions of a tuple in `slots` are compiled for just these functions. Pivot looks up
 //! what to do for each function of a list, once for each batch.
 
-use crate::pipeline::column_type::ColumnType;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::{is_float, is_narrow_decimal};
 use crate::pipeline::group_by::slots::{AggregateSlots, SumWidth};
 #[cfg(verus_only)]
 use crate::sql::aggregate::AggregateFunction;
@@ -15,6 +16,9 @@ use crate::sql::value::{Row, Rows, Value};
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 #[cfg(not(verus_only))]
 use dispatch::{AggregationKind, AggregationSlot};
+use planner::types::Type;
+#[cfg(not(verus_only))]
+use planner::types::physical_arrow_type;
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
@@ -27,16 +31,16 @@ pub enum ListedSlot {
     Count { column: usize },
     Sum {
         column: usize,
-        column_type: ColumnType,
+        column_type: Type,
         /// No value of the column is farther from zero, or no digits if it has decimals.
         farthest: Ghost<int>,
     },
-    Min { column: usize, column_type: ColumnType },
-    Max { column: usize, column_type: ColumnType },
+    Min { column: usize, column_type: Type },
+    Max { column: usize, column_type: Type },
     /// `first(column)`
-    First { column: usize, column_type: ColumnType },
+    First { column: usize, column_type: Type },
     /// `any_value(column)`
-    AnyValue { column: usize, column_type: ColumnType },
+    AnyValue { column: usize, column_type: Type },
 }
 
 impl ListedSlot {
@@ -48,12 +52,13 @@ impl ListedSlot {
             ),
             ListedSlot::Sum { column, column_type, .. } => {
                 let argument = Expression::Column(column as int);
-                if column_type.is_float() {
-                    AggregateFunction::SumOfFloats(argument)
-                } else if column_type.is_decimal() {
-                    AggregateFunction::SumOfDecimals { argument, scale: column_type.scale() }
-                } else {
-                    AggregateFunction::Sum(argument)
+                match column_type {
+                    Type::Float32 | Type::Float64 => AggregateFunction::SumOfFloats(argument),
+                    Type::Decimal { scale, .. } => AggregateFunction::SumOfDecimals {
+                        argument,
+                        scale: scale as int,
+                    },
+                    _ => AggregateFunction::Sum(argument),
                 }
             },
             ListedSlot::Min { column, .. } => AggregateFunction::Min(
@@ -78,12 +83,12 @@ impl ListedSlot {
             ListedSlot::CountStar | ListedSlot::Count { .. } => true,
             ListedSlot::Sum { column_type, .. } => {
                 &&& is_number(column_type)
-                &&& column_type.is_float() ==> !only_adds_up
-                &&& column_type.is_decimal() ==> is_wide
+                &&& is_float(column_type) ==> !only_adds_up
+                &&& column_type is Decimal ==> is_wide
                 &&& is_wide || fits_64_bits(column_type)
             },
             ListedSlot::Min { column_type, .. } | ListedSlot::Max { column_type, .. } => {
-                &&& is_number(column_type) || is_time(column_type) || column_type is Text
+                &&& is_number(column_type) || is_time(column_type) || column_type is Utf8
                 &&& !only_adds_up
                 &&& is_wide || fits_64_bits(column_type)
             },
@@ -91,7 +96,7 @@ impl ListedSlot {
                 &&& {
                     ||| is_number(column_type)
                     ||| is_time(column_type)
-                    ||| column_type is Text
+                    ||| column_type is Utf8
                     ||| column_type is Boolean
                 }
                 &&& !only_adds_up
@@ -100,7 +105,7 @@ impl ListedSlot {
         }
     }
 
-    pub open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+    pub open spec fn can_read(&self, types: Seq<Type>) -> bool {
         match *self {
             ListedSlot::CountStar => true,
             ListedSlot::Count { column } => column < types.len(),
@@ -115,13 +120,12 @@ impl ListedSlot {
     }
 
     /// The type of the column with its results. `sum_type` is the one for sums of integers.
-    pub open spec fn output_type(&self, sum_type: ColumnType) -> ColumnType {
+    pub open spec fn output_type(&self, sum_type: Type) -> Type {
         match *self {
-            ListedSlot::CountStar | ListedSlot::Count { .. } => ColumnType::Int64,
+            ListedSlot::CountStar | ListedSlot::Count { .. } => Type::Int64,
             ListedSlot::Sum { column_type, .. } => match column_type {
-                ColumnType::Float32 | ColumnType::Float64 => ColumnType::Float64,
-                ColumnType::Decimal64 { scale, .. }
-                | ColumnType::Decimal128 { scale, .. } => ColumnType::Decimal128 {
+                Type::Float32 | Type::Float64 => Type::Float64,
+                Type::Decimal { scale, .. } => Type::Decimal {
                     precision: 38,
                     scale,
                 },
@@ -157,7 +161,7 @@ impl ListedSlot {
 
     pub open spec fn has_room<Width: SumWidth>(&self, rows: Rows) -> bool {
         match *self {
-            ListedSlot::Sum { column_type, farthest, .. } => column_type.is_float()
+            ListedSlot::Sum { column_type, farthest, .. } => is_float(column_type)
                 || Width::has_room(farthest@, rows.len()),
             _ => true,
         }
@@ -170,7 +174,7 @@ impl ListedSlot {
             ListedSlot::Sum { column_type, .. }
             | ListedSlot::Min { column_type, .. }
             | ListedSlot::Max { column_type, .. } => {
-                !has_nulls && !(column_type.is_float() || column_type is Text)
+                !has_nulls && !(is_float(column_type) || column_type is Utf8)
             },
             ListedSlot::First { .. } | ListedSlot::AnyValue { .. } => false,
         }
@@ -188,8 +192,8 @@ impl ListedSlot {
             },
             ListedSlot::Sum { column, column_type, .. } => {
                 let output_type = match column_type {
-                    ColumnType::Float32 | ColumnType::Float64 => DataType::Float64,
-                    ColumnType::Decimal64 { scale, .. } | ColumnType::Decimal128 { scale, .. } => {
+                    Type::Float32 | Type::Float64 => DataType::Float64,
+                    Type::Decimal { scale, .. } => {
                         DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)
                     },
                     _ => Width::DATA_TYPE,
@@ -205,33 +209,33 @@ impl ListedSlot {
                 (AggregationKind::AnyValue, column, column_type)
             },
         };
-        AggregationSlot::new(kind, column, column_type.data_type())
+        AggregationSlot::new(kind, column, physical_arrow_type(&column_type))
     }
 }
 
 /// The numbers that a function of a list can read. Others have to be cast to one of these.
-pub open spec fn is_number(column_type: ColumnType) -> bool {
+pub open spec fn is_number(column_type: Type) -> bool {
     match column_type {
-        ColumnType::Int16
-        | ColumnType::Int32
-        | ColumnType::Int64
-        | ColumnType::UInt16
-        | ColumnType::Int128
-        | ColumnType::Decimal64 { .. }
-        | ColumnType::Decimal128 { .. }
-        | ColumnType::Float32
-        | ColumnType::Float64 => true,
+        Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::UInt16
+        | Type::Int128
+        | Type::Decimal { .. }
+        | Type::Float32
+        | Type::Float64 => true,
         _ => false,
     }
 }
 
-pub open spec fn is_time(column_type: ColumnType) -> bool {
+pub open spec fn is_time(column_type: Type) -> bool {
     column_type is Date || column_type is Timestamp || column_type is TimestampTz
 }
 
 /// Whether pivot can keep any value of the type in an `i64`.
-pub open spec fn fits_64_bits(column_type: ColumnType) -> bool {
-    !(column_type is Int128 || column_type is Decimal128 || column_type is Text)
+pub open spec fn fits_64_bits(column_type: Type) -> bool {
+    !(column_type is Int128 || column_type is Utf8 || column_type is Decimal
+        && !is_narrow_decimal(column_type))
 }
 
 /// Any functions, whose values are kept in a `Width` each. An `i128` can keep all of them, and
@@ -272,11 +276,11 @@ impl<Width: SumWidth, const ONLY_ADDS_UP: bool> AggregateSlots for SlotList<Widt
             )
     }
 
-    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+    open spec fn can_read(&self, types: Seq<Type>) -> bool {
         forall|i: int| 0 <= i < self.slots.len() ==> (#[trigger] self.slots[i]).can_read(types)
     }
 
-    open spec fn output_types(&self) -> Seq<ColumnType> {
+    open spec fn output_types(&self) -> Seq<Type> {
         self.slots@.map_values(|slot: ListedSlot| slot.output_type(Width::sum_type()))
     }
 

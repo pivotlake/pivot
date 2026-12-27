@@ -1,13 +1,13 @@
 //! The functions of pivot that a definition does not spell out.
 
 #[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
-#[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use planner::compile::{self, ExprEvalFn, ExprFn};
 #[cfg(not(verus_only))]
 use planner::expression::Expression;
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -26,9 +26,9 @@ pub struct PivotFunction {
 impl PivotFunction {
     pub uninterp spec fn call(&self, arguments: Row) -> Value;
 
-    pub uninterp spec fn argument_types(&self) -> Seq<ColumnType>;
+    pub uninterp spec fn argument_types(&self) -> Seq<Type>;
 
-    pub uninterp spec fn result_type(&self) -> ColumnType;
+    pub uninterp spec fn result_type(&self) -> Type;
 
     /// Creates what one worker calls the function with.
     #[verifier::external_body]

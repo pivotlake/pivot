@@ -135,8 +135,8 @@ impl Input {
                 }
                 column => column.visit_column_refs_mut(&mut |column| {
                     row_facts.extend(define_type("row", column.column_idx, &column.return_type));
-                    let column_type = define_column_type(&column.return_type);
-                    type_facts.push(format!("types[{}] == {column_type}", column.column_idx));
+                    let place = format!("types[{}]", column.column_idx);
+                    type_facts.push(define_column_type(&place, &column.return_type));
                 }),
             }
         }

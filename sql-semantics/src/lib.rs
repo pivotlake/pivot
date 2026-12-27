@@ -24,10 +24,10 @@
 //! `request_teams` joins two tables. An `answer_plan` builds the chain for a query, and
 //! ensures that the chain returns the rows of the plan.
 //!
-//! Check everything with:
+//! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!
 //! ```sh
-//! verus --crate-type=lib --edition=2024 --no-cheating sql-semantics/src/lib.rs
+//! cargo verus focus -p sql-semantics -- --no-cheating
 //! ```
 //!
 //! A plain Rust build leaves out all definitions and proofs, and the modules and

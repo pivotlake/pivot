@@ -6,9 +6,9 @@ use arrow_array::{
 };
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
+use planner::types::Type;
 use sql_semantics::pipeline::batch::{Batch, Days, Microseconds};
 use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::column_type::ColumnType;
 use sql_semantics::pipeline::group_by::keys::{
     Decimal64Key, Decimal128Key, GroupKey, IntKey, IntPairKey, IntStringKey, KeyColumn, RowKey,
     StringKey,
@@ -104,10 +104,7 @@ fn groups_by_columns_with_nulls() {
         is_nullable: true,
     };
     let key = RowKey {
-        columns: vec![
-            key_column(2, ColumnType::Text),
-            key_column(1, ColumnType::Int32),
-        ],
+        columns: vec![key_column(2, Type::Utf8), key_column(1, Type::Int32)],
     };
     let values = WithNulls {
         slots: (
@@ -152,7 +149,7 @@ fn adds_up_values_that_were_cast() {
     ));
     let keys = RecordBatch::try_from_iter([("key", keys as ArrayRef)]).unwrap();
 
-    let keys = keys.cast_column(0, ColumnType::Int32).unwrap();
+    let keys = keys.cast_column(0, Type::Int32).unwrap();
     let keys = keys.column(0).clone();
     let key = IntKey::<i32>::new(0);
     let values = WithoutNulls {
@@ -197,7 +194,7 @@ fn can_group_the_groups_of_another_one() {
     ];
     let columns_of_key = [0, 1].map(|column| KeyColumn {
         column,
-        column_type: ColumnType::Int64,
+        column_type: Type::Int64,
         is_nullable: false,
     });
 
@@ -297,10 +294,10 @@ fn groups_by_values_that_are_kept_as_integers() {
         ),
     ];
     let types = [
-        ColumnType::Boolean,
-        ColumnType::Date,
-        ColumnType::Timestamp,
-        ColumnType::Decimal64 {
+        Type::Boolean,
+        Type::Date,
+        Type::Timestamp,
+        Type::Decimal {
             precision: 10,
             scale: 2,
         },
@@ -346,7 +343,7 @@ fn computes_any_number_of_functions_over_any_types() {
             rows.map(|row| value(row).map(|value| value as i32)),
         )),
     ];
-    let decimal = ColumnType::Decimal64 {
+    let decimal = Type::Decimal {
         precision: 10,
         scale: 2,
     };
@@ -367,22 +364,22 @@ fn computes_any_number_of_functions_over_any_types() {
     let slots = vec![
         ListedSlot::CountStar,
         ListedSlot::Count { column: 1 },
-        min(1, ColumnType::Text),
-        max(1, ColumnType::Text),
-        sum(2, ColumnType::Float64),
-        max(2, ColumnType::Float64),
-        sum(3, decimal),
-        min(3, decimal),
+        min(1, Type::Utf8),
+        max(1, Type::Utf8),
+        sum(2, Type::Float64),
+        max(2, Type::Float64),
+        sum(3, decimal.clone()),
+        min(3, decimal.clone()),
         max(3, decimal),
-        max(4, ColumnType::Timestamp),
-        max(5, ColumnType::Date),
+        max(4, Type::Timestamp),
+        max(5, Type::Date),
         ListedSlot::First {
             column: 0,
-            column_type: ColumnType::Int64,
+            column_type: Type::Int64,
         },
         ListedSlot::AnyValue {
             column: 0,
-            column_type: ColumnType::Int64,
+            column_type: Type::Int64,
         },
     ];
     let values = WithNulls {
@@ -428,15 +425,15 @@ fn keeps_a_list_of_values_in_64_bits() {
     let sums = || {
         vec![
             ListedSlot::CountStar,
-            sum(0, ColumnType::Int64),
-            sum(1, ColumnType::Int32),
+            sum(0, Type::Int64),
+            sum(1, Type::Int32),
             ListedSlot::Count { column: 1 },
         ]
     };
     let mut sums_and_extremes = sums();
     sums_and_extremes.push(ListedSlot::Max {
         column: 2,
-        column_type: ColumnType::Timestamp,
+        column_type: Type::Timestamp,
     });
 
     let only_sums = WithoutNulls {

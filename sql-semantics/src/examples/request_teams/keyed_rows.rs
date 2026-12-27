@@ -5,9 +5,9 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
-#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+#[cfg(verus_only)]
+use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -68,7 +68,7 @@ pub trait KeyedRow: Sized + Send + 'static {
     spec fn row(&self) -> Row;
 
     /// The types of the columns.
-    spec fn row_types() -> Seq<ColumnType>;
+    spec fn row_types() -> Seq<Type>;
 
     /// Whether the values of `row` have the right types.
     spec fn is_readable(row: Row) -> bool;
@@ -156,8 +156,8 @@ impl KeyedRow for Request {
         &&& is_null_or::<i64>(row, 1)
     }
 
-    open spec fn row_types() -> Seq<ColumnType> {
-        seq![ColumnType::Int64, ColumnType::Int64]
+    open spec fn row_types() -> Seq<Type> {
+        seq![Type::Int64, Type::Int64]
     }
 
     proof fn starts_with_key(&self) {
@@ -219,8 +219,8 @@ impl KeyedRow for Service {
         &&& is_null_or::<&[u8]>(row, 1)
     }
 
-    open spec fn row_types() -> Seq<ColumnType> {
-        seq![ColumnType::Int64, ColumnType::Text]
+    open spec fn row_types() -> Seq<Type> {
+        seq![Type::Int64, Type::Utf8]
     }
 
     proof fn starts_with_key(&self) {

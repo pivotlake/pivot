@@ -10,6 +10,7 @@ use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{GroupLimit, RecordBatchOperatorSpec, UnaryResult};
+use planner::types::physical_arrow_type;
 use std::sync::Arc;
 
 pub fn group_on_dispatch<Key: GroupKey, Values: GroupValues>(
@@ -20,7 +21,9 @@ pub fn group_on_dispatch<Key: GroupKey, Values: GroupValues>(
 ) -> RecordBatchOperatorSpec {
     let (key_columns, key_config) = key.into_dispatch();
     let columns = key_columns.iter().map(|key| key.column).collect();
-    let key_types = key_columns.iter().map(|key| key.column_type.data_type());
+    let key_types = key_columns
+        .iter()
+        .map(|key| physical_arrow_type(&key.column_type));
     let key_types: Arc<[DataType]> = key_types.collect();
     batches
         .group_by_aggregate::<Key::Extractor, Values::Values>(

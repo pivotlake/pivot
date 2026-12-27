@@ -16,7 +16,7 @@ use super::super::time_range::comparisons_select_the_range;
 use super::buckets::Panel;
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
 use super::sum_durations::{MergeSummaries, SumDurations};
@@ -285,7 +285,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
-        constants.column_types() == constant_types(),
+        accepts_constant_types(constants.column_types()),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|

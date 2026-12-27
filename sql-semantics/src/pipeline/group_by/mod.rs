@@ -29,8 +29,6 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::sends_types;
-#[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::group_by::keys::GroupKey;
 #[cfg(verus_only)]
 use crate::pipeline::group_by::keys::{columns_of_key, key_can_hold, key_can_read, types_of_key};
@@ -48,6 +46,8 @@ use crate::sql::operator::read_columns;
 use crate::sql::value::{Row, Rows};
 #[cfg(not(verus_only))]
 use dispatch::{AggregationSlot, AggregationValue, Distinct};
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -63,10 +63,10 @@ pub trait GroupValues: Sized {
     spec fn is_supported(&self) -> bool;
 
     /// Whether the functions can read batches whose columns have `types`.
-    spec fn can_read(&self, types: Seq<ColumnType>) -> bool;
+    spec fn can_read(&self, types: Seq<Type>) -> bool;
 
     /// The types of the columns with their results.
-    spec fn output_types(&self) -> Seq<ColumnType>;
+    spec fn output_types(&self) -> Seq<Type>;
 
     /// Whether the values they read from `row` are ones that they were told to expect.
     spec fn can_hold(&self, row: Row) -> bool;
@@ -95,11 +95,11 @@ impl GroupValues for NoValues {
         true
     }
 
-    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+    open spec fn can_read(&self, types: Seq<Type>) -> bool {
         true
     }
 
-    open spec fn output_types(&self) -> Seq<ColumnType> {
+    open spec fn output_types(&self) -> Seq<Type> {
         seq![]
     }
 
@@ -138,11 +138,11 @@ impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
         self.slots.is_supported()
     }
 
-    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+    open spec fn can_read(&self, types: Seq<Type>) -> bool {
         self.slots.can_read(types)
     }
 
-    open spec fn output_types(&self) -> Seq<ColumnType> {
+    open spec fn output_types(&self) -> Seq<Type> {
         self.slots.output_types()
     }
 
@@ -181,11 +181,11 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
         self.slots.is_supported()
     }
 
-    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+    open spec fn can_read(&self, types: Seq<Type>) -> bool {
         self.slots.can_read(types)
     }
 
-    open spec fn output_types(&self) -> Seq<ColumnType> {
+    open spec fn output_types(&self) -> Seq<Type> {
         self.slots.output_types()
     }
 
@@ -216,7 +216,7 @@ pub open spec fn can_be_grouped<B: Batch + Send + 'static, Key: GroupKey, Values
     &&& key.key_columns().len() > 0
     &&& key.is_supported()
     &&& values.is_supported()
-    &&& exists|types: Seq<ColumnType>| #[trigger]
+    &&& exists|types: Seq<Type>| #[trigger]
         sends_types(input, types) && key_can_read(key, types) && values.can_read(types)
     &&& forall|taken: Seq<Seq<B>>|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)

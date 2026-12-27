@@ -21,8 +21,6 @@ use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
-#[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
@@ -43,6 +41,8 @@ use crate::sql::expression::{CompareType, Expression, evaluate};
 use crate::sql::value::Value;
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
+use planner::types::Type;
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -58,8 +58,8 @@ pub open spec fn is_request_row(row: Row) -> bool {
 }
 
 /// The types of the time and the duration.
-pub open spec fn request_row_types() -> Seq<ColumnType> {
-    seq![ColumnType::Timestamp, ColumnType::Int32]
+pub open spec fn request_row_types() -> Seq<Type> {
+    seq![Type::Timestamp, Type::Int32]
 }
 
 pub open spec fn are_request_rows(rows: Rows) -> bool {

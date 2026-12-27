@@ -19,7 +19,7 @@ use super::keyed_rows::{KeyedRow, RowsForWorker, rows_in_item};
 use super::keyed_rows::{Request, Service};
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
 #[cfg(verus_only)]
@@ -196,7 +196,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
-        constants.column_types() == constant_types(),
+        accepts_constant_types(constants.column_types()),
         accepts_functions(functions@),
         tables.len() == table_count(),
         have_same_workers(tables@),

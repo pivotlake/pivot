@@ -18,8 +18,6 @@ use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns, value_or_null};
 use crate::pipeline::column::Column;
-#[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
@@ -33,6 +31,8 @@ use crate::sql::operator::{evaluate_each, project};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
+#[cfg(verus_only)]
+use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -69,7 +69,7 @@ impl<B: Batch> OperatorDefinition<B, B> for KeepServicesDefinition {
         &&& forall|i: int|
             0 <= i < items_sent(history).len() ==> (#[trigger] items_sent(
                 history,
-            )[i]).column_types() == seq![ColumnType::Text]
+            )[i]).column_types() == seq![Type::Utf8]
     }
 }
 
@@ -217,7 +217,7 @@ impl<B: Batch> KeepServices<B> {
                 match kept {
                     Some(kept) => {
                         &&& kept.rows().to_multiset() == project(passing, only_service())
-                        &&& kept.column_types() == seq![ColumnType::Text]
+                        &&& kept.column_types() == seq![Type::Utf8]
                     },
                     None => project(passing, only_service()) == Multiset::<Row>::empty(),
                 }
@@ -235,7 +235,7 @@ impl<B: Batch> KeepServices<B> {
         }
         let services = batch.select_columns(&[1]);
         assert([1usize]@ =~= seq![1usize]);
-        assert(services.column_types() =~= seq![ColumnType::Text]);
+        assert(services.column_types() =~= seq![Type::Utf8]);
         if let RowsInRange::All = found {
             proof {
                 everything_passes(rows, passes);

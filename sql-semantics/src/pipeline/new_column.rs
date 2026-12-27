@@ -3,8 +3,6 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch::value_or_null;
 use crate::pipeline::batch::{ColumnValue, Decimal};
-#[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
@@ -13,6 +11,8 @@ use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals};
 use crate::sql::value::Value;
 #[cfg(not(verus_only))]
 use arrow_array::ArrayRef;
+#[cfg(verus_only)]
+use planner::types::Type;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -33,7 +33,7 @@ pub struct NewColumn {
 impl NewColumn {
     pub uninterp spec fn values(&self) -> Seq<Value>;
 
-    pub uninterp spec fn column_type(&self) -> ColumnType;
+    pub uninterp spec fn column_type(&self) -> Type;
 }
 
 /// A column that is being written.
@@ -57,7 +57,7 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
     /// How many values there is room for.
     pub uninterp spec fn capacity(&self) -> nat;
 
-    pub uninterp spec fn column_type(&self) -> ColumnType;
+    pub uninterp spec fn column_type(&self) -> Type;
 
     #[verifier::external_body]
     pub fn new(allocator: &mut SlabAllocator, capacity: usize) -> (builder: Self) where
@@ -112,7 +112,7 @@ impl ColumnBuilder<'static, Decimal> {
         ensures
             builder@ == Seq::<Value>::empty(),
             builder.capacity() == capacity,
-            builder.column_type() == (ColumnType::Decimal128 { precision: 38, scale }),
+            builder.column_type() == (Type::Decimal { precision: 38, scale }),
     {
         trusted_body!(ColumnBuilder {
             writer: WriteDecimals::with_scale(allocator, capacity, scale),

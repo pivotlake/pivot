@@ -5,11 +5,11 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, have_types,
 };
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{
     Taken, all_rows, continue_history, items_sent, items_taken,
 };
 use crate::query::rows_of_workers;
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -202,7 +202,7 @@ pub proof fn rows_of_workers_are_rows_of_items<B: Batch>(sent: Seq<Seq<B>>)
 pub proof fn received_batches_have_types<B: Batch>(
     sent: Seq<Seq<B>>,
     received: Seq<Seq<B>>,
-    types: Seq<ColumnType>,
+    types: Seq<Type>,
 )
     requires
         arrives_at_any_worker(sent, received, false),

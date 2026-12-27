@@ -4,13 +4,13 @@ use super::query_definition::QueryDefinition;
 #[cfg(verus_only)]
 use crate::pipeline::batch::is_null_or;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
-#[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression};
 #[cfg(verus_only)]
 use crate::sql::operator::filter;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -40,10 +40,10 @@ impl QueryDefinition for IntegerEquals {
         row.len() == self.column_count && is_null_or::<i64>(row, self.column as int)
     }
 
-    open spec fn accepts_types(&self, column_types: Seq<ColumnType>) -> bool {
+    open spec fn accepts_types(&self, column_types: Seq<Type>) -> bool {
         &&& column_types.len() == self.column_count
         &&& self.column < column_types.len()
-        &&& column_types[self.column as int] == ColumnType::Int64
+        &&& column_types[self.column as int] == Type::Int64
     }
 
     open spec fn expected_output(&self, table: Rows) -> Rows {

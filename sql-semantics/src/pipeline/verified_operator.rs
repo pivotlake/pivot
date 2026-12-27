@@ -9,10 +9,10 @@
 //! forever or fail, but not send anything wrong.
 
 use crate::pipeline::batch::Batch;
-use crate::pipeline::column_type::ColumnType;
 use crate::sql::value::Row;
 #[cfg(not(verus_only))]
 pub use dispatch::{OperatorIO, UnaryError as OperatorError};
+use planner::types::Type;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -250,7 +250,7 @@ impl<I, O> OperatorDefinition<I, O> for MapsEach<I, O> {
 pub ghost struct SendsRows<I> {
     pub domain: spec_fn(I) -> bool,
     pub rows_of: spec_fn(I) -> Seq<Row>,
-    pub types_of: spec_fn(I) -> Seq<ColumnType>,
+    pub types_of: spec_fn(I) -> Seq<Type>,
 }
 
 pub open spec fn all_rows<B: Batch>(batches: Seq<B>) -> Seq<Row> {

@@ -16,7 +16,7 @@ use super::log_rows::{
 };
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
 #[cfg(verus_only)]
@@ -42,7 +42,6 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     arrives_at_any_worker, have_types, operator_can_send, operators_can_send, sends_types,
 };
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::group_by::WithoutNulls;
 use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
 use crate::pipeline::group_by::slots::CountSlot;
@@ -67,6 +66,7 @@ use crate::sql::function::PivotFunction;
 use crate::sql::operator::{evaluate_each, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use planner::types::Type;
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -204,7 +204,7 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
         has_log_types(table.column_types()),
     ensures
         services.worker_count() == table.worker_count(),
-        sends_types(services, seq![ColumnType::Text]),
+        sends_types(services, seq![Type::Utf8]),
         forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
             sent.len() == services.worker_count() && #[trigger] services.can_send(sent, is_finished)
                 ==> {
@@ -281,13 +281,13 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
         assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool| #[trigger]
             services.can_send(sent, is_finished) implies have_types(
             sent,
-            seq![ColumnType::Text],
+            seq![Type::Utf8],
         ) by {
             let received = choose|received: Seq<Seq<T::Batch>>| #[trigger]
                 operators_can_send(definitions, received, sent, is_finished);
             assert forall|w: int, i: int|
                 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
-            #[trigger] sent[w][i]).column_types() == seq![ColumnType::Text] by {
+            #[trigger] sent[w][i]).column_types() == seq![Type::Utf8] by {
                 assert(operator_can_send(definitions[w], received[w], sent[w], is_finished));
             }
         }
@@ -303,7 +303,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
-        constants.column_types() == constant_types(),
+        accepts_constant_types(constants.column_types()),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -344,13 +344,13 @@ pub fn answer_plan<T: Table>(
         assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
     let services = read_services(table, range);
-    let service = KeyColumn { column: 0, column_type: ColumnType::Text, is_nullable: true };
+    let service = KeyColumn { column: 0, column_type: Type::Utf8, is_nullable: true };
     let key = RowKey { columns: vec![service] };
     let count = WithoutNulls { slots: (CountSlot {  },) };
     proof {
         assert(columns_of_key(key) =~= seq![0usize]);
-        assert(key_can_read(key, seq![ColumnType::Text]));
-        assert(count.can_read(seq![ColumnType::Text]));
+        assert(key_can_read(key, seq![Type::Utf8]));
+        assert(count.can_read(seq![Type::Utf8]));
         assert(count.functions() =~= count_star());
         assert forall|taken: Seq<Seq<T::Batch>>, row: Row|
             taken.len() == services.worker_count() && #[trigger] services.can_send(taken, false)

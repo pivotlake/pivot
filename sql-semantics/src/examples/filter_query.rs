@@ -30,7 +30,6 @@ use crate::pipeline::batch::has_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
-use crate::pipeline::column_type::ColumnType;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{
     OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
@@ -48,6 +47,7 @@ use crate::scan::table_reads::{
 };
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -366,7 +366,7 @@ spec fn find_worker(all: TableReads<ReadFor>, requests: Seq<Seq<Request>>) -> sp
 spec fn define_operators(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     requests: Seq<Seq<Request>>,
 ) -> Seq<FilterColumnsFirstDefinition> {
     Seq::new(
@@ -388,7 +388,7 @@ proof fn every_worker_can_start(
     initial_requests: Seq<ReadRequest>,
     row_group_count: int,
     plan: RequestPlan,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     requests: Seq<Seq<Request>>,
     w: int,
 )
@@ -526,7 +526,7 @@ proof fn workers_send_the_answer<B: Batch>(
     all: TableReads<ReadFor>,
     initial_requests: Seq<ReadRequest>,
     plan: RequestPlan,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     requests: Seq<Seq<Request>>,
     received: Seq<Seq<LocatedBatch<B>>>,
     sent: Seq<Seq<B>>,
@@ -576,7 +576,7 @@ fn filter_on_worker<B: Batch + 'static>(
     query: IntegerEquals,
     requests: RequestSender,
     start: Ghost<TableReads<ReadFor>>,
-    column_types: Ghost<Seq<ColumnType>>,
+    column_types: Ghost<Seq<Type>>,
 ) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst<B>>)
     requires
         can_start(

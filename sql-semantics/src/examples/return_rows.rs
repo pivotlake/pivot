@@ -29,7 +29,6 @@ use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
-use crate::pipeline::column_type::ColumnType;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, items_sent, items_taken};
 use crate::pipeline::verified_operator::{SendsRows, VerifiedOperator};
@@ -42,6 +41,7 @@ use crate::scan::scan_operators::{
 use crate::scan::table_reads::Request;
 #[cfg(verus_only)]
 use crate::scan::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
+use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -99,7 +99,7 @@ pub open spec fn cutter_definitions(worker_count: nat) -> Seq<AddInfoDefinition<
 /// What the wrapped decoders do, by worker.
 pub open spec fn decoder_definitions(
     worker_count: nat,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
 ) -> Seq<LocateRowsDefinition> {
     Seq::new(worker_count, |w: int| LocateRowsDefinition { column_types })
 }
@@ -500,7 +500,7 @@ proof fn rows_of_batches_for_worker<B: Batch>(
 /// A decoder sends the rows of the ranges it took in, for the same worker.
 proof fn a_decoder_keeps_the_reader<R: DecodeRange, B: Batch>(
     history: Seq<Taken<WithInfo<Reader, R>, LocatedBatch<B>>>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     w: int,
     is_finished: bool,
 )
@@ -554,7 +554,7 @@ proof fn a_decoder_keeps_the_reader<R: DecodeRange, B: Batch>(
 proof fn decoders_keep_the_reader<R: DecodeRange, B: Batch>(
     ranges: Seq<Seq<WithInfo<Reader, R>>>,
     batches: Seq<Seq<LocatedBatch<B>>>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     w: int,
     is_finished: bool,
 )
@@ -615,7 +615,7 @@ proof fn rows_return<P: Page, R: DecodeRange, B: Batch>(
     batches: Seq<Seq<LocatedBatch<B>>>,
     received: Seq<Seq<LocatedBatch<B>>>,
     requests: Seq<Seq<Request>>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     is_finished: bool,
 )
     requires
@@ -671,7 +671,7 @@ pub open spec fn names_a_worker<T: ReturnsToWorker + Send + 'static>(chain: Chai
 /// in a table with `column_types`.
 pub open spec fn sends_requested_types<B: Batch + Send + 'static>(
     chain: Chain<LocatedBatch<B>>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
 ) -> bool {
     forall|sent: Seq<Seq<LocatedBatch<B>>>, is_finished: bool, w: int, i: int|
         #[trigger] chain.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i < sent[w].len()
@@ -684,7 +684,7 @@ proof fn batches_have_a_reader<P: Page, R: DecodeRange, B: Batch>(
     ranges: Seq<Seq<WithInfo<Reader, R>>>,
     stolen: Seq<Seq<WithInfo<Reader, R>>>,
     batches: Seq<Seq<LocatedBatch<B>>>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
     v: int,
     i: int,
     is_finished: bool,
@@ -743,7 +743,7 @@ pub fn turn_pages_into_rows<
     range_cutters: Vec<VerifiedOperatorFactory<Cutter>>,
     decoders: Vec<VerifiedOperatorFactory<Decoder>>,
     requests: Ghost<Seq<Seq<Request>>>,
-    column_types: Ghost<Seq<ColumnType>>,
+    column_types: Ghost<Seq<Type>>,
 ) -> (rows: Chain<LocatedBatch<B>>)
     requires
         requests@.len() == pages.worker_count(),

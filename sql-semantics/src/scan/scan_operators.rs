@@ -10,8 +10,6 @@ use crate::pipeline::batch::{has_columns, pick_columns};
 #[cfg(verus_only)]
 use crate::pipeline::chain::sends_types;
 use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
-#[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
@@ -32,6 +30,8 @@ use crate::scan::table_reads::{
 use crate::sql::operator::{filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -164,7 +164,7 @@ impl<P: Page, R: DecodeRange> OperatorDefinition<P, R> for CutRequestsDefinition
 
 /// What the page decoder does: it sends the rows of each range. The columns of the table have
 /// `column_types`.
-pub open spec fn decodes_ranges<R: DecodeRange>(column_types: Seq<ColumnType>) -> SendsRows<R> {
+pub open spec fn decodes_ranges<R: DecodeRange>(column_types: Seq<Type>) -> SendsRows<R> {
     SendsRows {
         domain: |range: R| true,
         rows_of: |range: R| range.rows(),
@@ -188,7 +188,7 @@ pub trait Table: Sized {
     spec fn row_groups(&self) -> Seq<Seq<Row>>;
 
     /// The type of each column, the same in all row groups. Only proofs use it.
-    spec fn column_types(&self) -> Seq<ColumnType>;
+    spec fn column_types(&self) -> Seq<Type>;
 
     /// How many workers scan the table.
     spec fn worker_count(&self) -> nat;

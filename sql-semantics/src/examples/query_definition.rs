@@ -1,9 +1,9 @@
 //! What a query over one table returns, for proofs that hold for any such query.
 
 #[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
-#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -15,7 +15,7 @@ pub trait QueryDefinition: Sized {
     spec fn accepts(&self, row: Row) -> bool;
 
     /// What pivot has to know about the types of the columns of the table.
-    spec fn accepts_types(&self, column_types: Seq<ColumnType>) -> bool;
+    spec fn accepts_types(&self, column_types: Seq<Type>) -> bool;
 
     /// The rows to return for a table with the rows `table`.
     spec fn expected_output(&self, table: Rows) -> Rows;

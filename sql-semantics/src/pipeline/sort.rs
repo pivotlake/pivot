@@ -6,7 +6,7 @@ use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::sends_types;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::ColumnType;
+use crate::pipeline::column_type::has_order;
 #[cfg(verus_only)]
 use crate::query::{arrive_in_order, rows_of_workers};
 #[cfg(verus_only)]
@@ -17,6 +17,8 @@ use crate::sql::order::{Answers, SortKey, limit, sort};
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use dispatch::OrderBy;
+#[cfg(verus_only)]
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -46,11 +48,11 @@ pub open spec fn sort_all<B: Batch>(taken: Seq<Seq<B>>, columns: Seq<SortColumn>
 }
 
 /// Whether pivot can sort rows by `columns` if their columns have `types`.
-pub open spec fn can_be_sorted(types: Seq<ColumnType>, columns: Seq<SortColumn>) -> bool {
+pub open spec fn can_be_sorted(types: Seq<Type>, columns: Seq<SortColumn>) -> bool {
     &&& columns.len() > 0
     &&& forall|i: int|
         0 <= i < columns.len() ==> (#[trigger] columns[i]).column < types.len()
-            && !(types[columns[i].column as int] is Other)
+            && has_order(types[columns[i].column as int])
 }
 
 #[cfg(not(verus_only))]
@@ -62,18 +64,16 @@ fn list_order(columns: Vec<SortColumn>) -> Vec<OrderBy> {
 }
 
 impl<B: Batch + Send + 'static> Chain<B> {
-    /// Adds pivot's `ORDER BY columns`. One worker sends all rows, once it has all batches. A
-    /// column of a type that `ColumnType` does not list cannot be in the rows.
+    /// Adds pivot's `ORDER BY columns`. One worker sends all rows, once it has all batches. The
+    /// rows cannot have a variant, as batches can hold those in different ways.
     #[verifier::external_body]
     pub fn sort(self, columns: Vec<SortColumn>) -> (sorted: Chain<B>)
         requires
-            exists|types: Seq<ColumnType>| #[trigger]
-                sends_types(self, types) && can_be_sorted(types, columns@) && !types.contains(
-                    ColumnType::Other,
-                ),
+            exists|types: Seq<Type>| #[trigger]
+                sends_types(self, types) && can_be_sorted(types, columns@) && !types.contains(Type::Variant),
         ensures
             sorted.worker_count() == self.worker_count(),
-            forall|types: Seq<ColumnType>| #[trigger]
+            forall|types: Seq<Type>| #[trigger]
                 sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
             forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
                 sorted.can_send(sent, is_finished) ==> {
@@ -108,12 +108,12 @@ impl<B: Batch + Send + 'static> Chain<B> {
         skipped: usize,
     ) -> (sorted: Chain<B>)
         requires
-            exists|types: Seq<ColumnType>| #[trigger]
+            exists|types: Seq<Type>| #[trigger]
                 sends_types(self, types) && can_be_sorted(types, columns@),
             row_count + skipped <= usize::MAX,
         ensures
             sorted.worker_count() == self.worker_count(),
-            forall|types: Seq<ColumnType>| #[trigger]
+            forall|types: Seq<Type>| #[trigger]
                 sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
             forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
                 sorted.can_send(sent, is_finished) ==> {

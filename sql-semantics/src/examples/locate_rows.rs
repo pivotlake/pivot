@@ -11,7 +11,6 @@ use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
 use crate::pipeline::chain::ReturnsToWorker;
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
     create_error,
@@ -28,6 +27,7 @@ use crate::scan::scan_operators::{decodes_ranges, rows_of_range};
 use crate::scan::table_reads::{RequestedRow, number_rows};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
+use planner::types::Type;
 use vstd::prelude::*;
 
 verus! {
@@ -86,7 +86,7 @@ pub open spec fn are_located_for<B>(located: Seq<LocatedBatch<B>>, worker: int) 
 /// `column_types`.
 pub open spec fn has_requested_types<B: Batch>(
     located: LocatedBatch<B>,
-    column_types: Seq<ColumnType>,
+    column_types: Seq<Type>,
 ) -> bool {
     located.batch.column_types() == pick_columns(column_types, located.location.request@.columns)
 }
@@ -94,7 +94,7 @@ pub open spec fn has_requested_types<B: Batch>(
 /// Sends the rows of each range, and says which they are.
 pub ghost struct LocateRowsDefinition {
     /// The types of the columns of the table.
-    pub column_types: Seq<ColumnType>,
+    pub column_types: Seq<Type>,
 }
 
 impl<R: DecodeRange, B: Batch> OperatorDefinition<
@@ -391,12 +391,12 @@ pub struct LocateRows<R, B, Decoder> {
     /// Of the first batch for the range taken in last.
     start: Ghost<Location>,
     /// The types of the columns of the table.
-    column_types: Ghost<Seq<ColumnType>>,
+    column_types: Ghost<Seq<Type>>,
     history: Ghost<LocatedHistory<R, B>>,
 }
 
 impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> LocateRows<R, B, Decoder> {
-    pub fn wrap(decoder: Decoder, column_types: Ghost<Seq<ColumnType>>) -> (wrapped: Self)
+    pub fn wrap(decoder: Decoder, column_types: Ghost<Seq<Type>>) -> (wrapped: Self)
         requires
             decoder.invariant(),
             decoder.definition() == decodes_ranges::<R>(column_types@),
@@ -472,7 +472,7 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Lo
     /// batches.
     proof fn located_rows_are_right(
         history: LocatedHistory<R, B>,
-        column_types: Seq<ColumnType>,
+        column_types: Seq<Type>,
         is_finished: bool,
     )
         requires

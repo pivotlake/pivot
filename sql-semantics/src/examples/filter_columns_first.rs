@@ -31,7 +31,6 @@ use crate::facts::row_bags::{
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
-use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
@@ -54,6 +53,7 @@ use crate::sql::operator::{filter, passes_all};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
+use planner::types::Type;
 use std::collections::HashMap;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -91,7 +91,7 @@ pub struct FilterColumnsFirst<B: Batch> {
     /// What was pending at the start.
     start: Ghost<TableReads<ReadFor>>,
     /// The types of the columns of the table.
-    column_types: Ghost<Seq<ColumnType>>,
+    column_types: Ghost<Seq<Type>>,
     /// What is pending now.
     now: Ghost<TableReads<ReadFor>>,
     history: Ghost<Seq<Taken<LocatedBatch<B>, B>>>,
@@ -184,7 +184,7 @@ impl<B: Batch> GatheredValues<B> {
     ) -> bool {
         &&& self.pieces.len() == self.values.len()
         &&& forall|i: int|
-            0 <= i < self.values.len() ==> (#[trigger] self.values[i]).column_types() == seq![ColumnType::Int64]
+            0 <= i < self.values.len() ==> (#[trigger] self.values[i]).column_types() == seq![Type::Int64]
         &&& forall|i: int|
             0 <= i < self.pieces.len() ==> is_piece(
                 definition,
@@ -217,7 +217,7 @@ impl<B: Batch> GatheredValues<B> {
             old(self).is_right(*definition, table_rows@, before@),
             table_rows@.len() <= u32::MAX,
             batch.rows().len() > 0,
-            batch.column_types() == seq![ColumnType::Int64],
+            batch.column_types() == seq![Type::Int64],
             forall|row: int| 0 <= row < table_rows@.len() ==> definition.accepts(
                 #[trigger] table_rows@[row],
             ),
@@ -317,7 +317,7 @@ impl<B: Batch> GatheredValues<B> {
     )
         requires
             old(self).is_right(definition@, rows@, before@),
-            values.column_types() == seq![ColumnType::Int64],
+            values.column_types() == seq![Type::Int64],
             is_piece(
                 definition@,
                 Piece { first_row, end_row, positions },
@@ -439,7 +439,7 @@ impl<B: Batch> GatheredValues<B> {
                 rows@.len() as int,
             ),
             are_filtered_values(definition@, merged.1.rows(), rows_at(rows@, merged.0@)),
-            merged.1.column_types() == seq![ColumnType::Int64],
+            merged.1.column_types() == seq![Type::Int64],
     {
         let GatheredValues { pieces, values, rows_left } = self;
         let ghost parts = values@.map_values(|batch: B| batch.rows());
@@ -621,7 +621,7 @@ pub ghost struct FilterColumnsFirstDefinition {
     pub query: IntegerEquals,
     pub start: TableReads<ReadFor>,
     /// The types of the columns of the table.
-    pub column_types: Seq<ColumnType>,
+    pub column_types: Seq<Type>,
     /// All that the worker reads until the query ends.
     pub requests: Seq<Request>,
 }
@@ -1422,7 +1422,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 &&& self.kept@.contains_key(row_group)
                 &&& self.kept@[row_group].rows_left == pending.missing.len()
                 &&& are_filtered_values(query, self.kept@[row_group].values.rows(), requested)
-                &&& self.kept@[row_group].values.column_types() == seq![ColumnType::Int64]
+                &&& self.kept@[row_group].values.column_types() == seq![Type::Int64]
                 &&& forall|i: int|
                     0 <= i < requested.len() ==> passes(query)(#[trigger] requested[i])
             },
@@ -1529,7 +1529,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     ) -> (result: Result<Option<B>, OperatorError>)
         requires
             old(self).is_consistent_with(sent@),
-            batch.column_types() == seq![ColumnType::Int64],
+            batch.column_types() == seq![Type::Int64],
             old(self).can_request_other_columns(row_group),
             ({
                 let info = ReadFor::FilteredColumn { row_group };
@@ -1767,7 +1767,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             !old(self).now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
             !old(self).now@.pending.contains_key(ReadFor::OtherColumns { row_group }),
             positions.len() > 0,
-            kept.column_types() == seq![ColumnType::Int64],
+            kept.column_types() == seq![Type::Int64],
             ({
                 let query = old(self).query;
                 let now = old(self).now@;
@@ -1985,7 +1985,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         query: IntegerEquals,
         requests: RequestSender,
         start: Ghost<TableReads<ReadFor>>,
-        column_types: Ghost<Seq<ColumnType>>,
+        column_types: Ghost<Seq<Type>>,
     ) -> (operator: Self)
         requires
             can_start(
@@ -2286,7 +2286,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         proof {
             self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
             self.nothing_was_requested_for(row_group);
-            assert(batch.column_types() =~= seq![ColumnType::Int64]);
+            assert(batch.column_types() =~= seq![Type::Int64]);
         }
         let passed = self.consume_filtered_column(
             row_group,

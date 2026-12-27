@@ -3,9 +3,10 @@
 #[cfg(not(verus_only))]
 use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
-use crate::pipeline::column_type::ColumnType;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::HasColumnType;
+use crate::pipeline::column_type::{
+    HasColumnType, can_be_cast, is_narrow_decimal, is_null_or_value,
+};
 use crate::pipeline::new_column::NewColumn;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
@@ -34,6 +35,7 @@ use arrow_schema::DECIMAL128_MAX_PRECISION;
 use dispatch::RecordBatchOperatorSpec;
 #[cfg(not(verus_only))]
 use dispatch::arrays::{BooleanBuilder, PrimitiveBuilder};
+use planner::types::Type;
 #[cfg(not(verus_only))]
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -49,7 +51,7 @@ pub trait Batch: Sized {
     spec fn rows(&self) -> Seq<Row>;
 
     /// The type of each column. Only proofs use it.
-    spec fn column_types(&self) -> Seq<ColumnType>;
+    spec fn column_types(&self) -> Seq<Type>;
 
     proof fn values_have_their_types(&self)
         ensures
@@ -58,9 +60,10 @@ pub trait Batch: Sized {
                     == self.column_types().len(),
             forall|row: int, column: int|
                 0 <= row < self.rows().len() && 0 <= column < self.column_types().len()
-                    ==> #[trigger] self.column_types()[column].is_null_or_value(
+                    ==> is_null_or_value(
                     #[trigger] self.rows()[row],
                     column,
+                    #[trigger] self.column_types()[column],
                 ),
     ;
 
@@ -83,13 +86,13 @@ pub trait Batch: Sized {
 
     /// The same values, with `column` held as `column_type`. Fails if that does not have one
     /// of them, like an integer that needs more bits.
-    fn cast_column(&self, column: usize, column_type: ColumnType) -> (result: Result<
+    fn cast_column(&self, column: usize, column_type: Type) -> (result: Result<
         Self,
         OperatorError,
     >)
         requires
             column < self.column_types().len(),
-            self.column_types()[column as int].can_be_cast_to(column_type),
+            can_be_cast(self.column_types()[column as int], column_type),
         ensures
             result matches Ok(cast) ==> {
                 &&& cast.rows() == self.rows()
@@ -219,7 +222,7 @@ pub trait ColumnValue<'a>: Sized {
     spec fn sql_value(self) -> Value;
 
     /// Whether these can be read from a column of this type.
-    spec fn can_read(column_type: ColumnType) -> bool;
+    spec fn can_read(column_type: Type) -> bool;
 
     /// An array with this value only.
     #[cfg(not(verus_only))]
@@ -245,7 +248,7 @@ impl<'a> ColumnValue<'a> for bool {
         Value::Boolean(self)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type == Self::column_type()
     }
 
@@ -278,7 +281,7 @@ macro_rules! read_integers {
                 Value::Integer(self as int)
             }
 
-            open spec fn can_read(column_type: ColumnType) -> bool {
+            open spec fn can_read(column_type: Type) -> bool {
                 column_type == Self::column_type()
             }
 
@@ -324,7 +327,7 @@ impl<'a> ColumnValue<'a> for i128 {
         Value::Integer(self as int)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type == Self::column_type()
     }
 
@@ -352,7 +355,7 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
         Value::Text(self@)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type == Self::column_type()
     }
 
@@ -385,7 +388,7 @@ impl<'a> ColumnValue<'a> for Microseconds {
         Value::Timestamp(self.0 * 1000)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type is Timestamp || column_type is TimestampTz
     }
 
@@ -418,7 +421,7 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
         Value::Timestamp(self.0 as int)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type is TimestampNs || column_type is TimestampTzNs
     }
 
@@ -450,7 +453,7 @@ impl<'a> ColumnValue<'a> for Days {
         Value::Date(self.0 as int)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type == Self::column_type()
     }
 
@@ -485,8 +488,8 @@ impl<'a> ColumnValue<'a> for Decimal {
         Value::Decimal { digits: self.digits as int, scale: self.scale as int }
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
-        column_type is Decimal128
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type is Decimal && !is_narrow_decimal(column_type)
     }
 
     #[cfg(not(verus_only))]
@@ -514,7 +517,7 @@ impl<'a> ColumnValue<'a> for f64 {
         Value::Float(self)
     }
 
-    open spec fn can_read(column_type: ColumnType) -> bool {
+    open spec fn can_read(column_type: Type) -> bool {
         column_type == Self::column_type()
     }
 

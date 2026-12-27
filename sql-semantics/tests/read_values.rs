@@ -5,8 +5,8 @@ use arrow_array::{
     Float64Array, Int32Array, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt64Array,
 };
+use planner::types::Type;
 use sql_semantics::pipeline::batch::{Batch, Days, Decimal, Microseconds, Nanoseconds};
-use sql_semantics::pipeline::column_type::ColumnType;
 use std::sync::Arc;
 
 /// The values of a column of `batch`, read as a `$type`.
@@ -70,8 +70,8 @@ fn reads_timestamps_with_and_without_a_time_zone() {
 fn reads_decimals_floats_and_dates() {
     let decimals = Decimal64Array::from(vec![Some(-150)]);
     let wide_decimals = Decimal128Array::from(vec![Some(i128::MAX / 10)]);
-    let wide_type = ColumnType::Decimal128 {
-        precision: 10,
+    let wide_type = Type::Decimal {
+        precision: 19,
         scale: 2,
     };
     let batch = RecordBatch::try_from_iter([
@@ -137,10 +137,10 @@ fn casts_a_column_to_a_type_that_has_its_values() {
     ])
     .unwrap();
 
-    let narrow = batch.cast_column(1, ColumnType::Int32).unwrap();
-    let too_narrow = batch.cast_column(1, ColumnType::Int16);
-    let nanoseconds = batch.cast_column(2, ColumnType::TimestampNs).unwrap();
-    let doubles = batch.cast_column(3, ColumnType::Float64).unwrap();
+    let narrow = batch.cast_column(1, Type::Int32).unwrap();
+    let too_narrow = batch.cast_column(1, Type::Int16);
+    let nanoseconds = batch.cast_column(2, Type::TimestampNs).unwrap();
+    let doubles = batch.cast_column(3, Type::Float64).unwrap();
 
     assert_eq!(read_all!(narrow, 0, i64), [Some(3)]);
     assert_eq!(read_all!(narrow, 1, i32), [Some(1 << 20)]);
