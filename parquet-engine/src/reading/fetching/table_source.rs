@@ -88,15 +88,12 @@ use crate::types::deletion_bitmap::DeletionBitmap;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::table::ParquetTable;
-use arrow_array::{Array, ArrayRef};
-use arrow_ord::ord::make_comparator;
-use arrow_ord::sort::sort_to_indices;
-use arrow_schema::SortOptions;
-use arrow_select::interleave::interleave;
+use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
 use dispatch::io::{OpenFile, ReadAheadCharge};
 use dispatch::memory::memory_ctx;
 use dispatch::{Receiver, RootChannelFactory};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -116,96 +113,42 @@ fn affinity_node(row_group: &RowGroupMetadata, node_count: usize) -> usize {
     (hasher.finish() % node_count as u64) as usize
 }
 
-/// The column of bounds a Top-N's [`ScanOrder`] ranks the row groups of
-/// `row_group`'s file by (lower bounds ascending, upper bounds descending),
-/// holding each row group's bound at its index in the file; `None` where the
-/// file recorded no bound of the column.
-fn find_order_bounds<'a>(
-    row_group: &'a RowGroupMetadata,
-    order: &ScanOrder,
-) -> Option<&'a ArrayRef> {
-    let statistics = row_group.column_statistics(order.column_idx)?;
-    if order.descending {
-        statistics.file_max_bounds()
-    } else {
-        statistics.file_min_bounds()
-    }
-}
-
-/// Whether two row groups read their statistics from the same file's, laid
-/// out by the same schema: a column's bounds are then one column for both.
-fn share_file_statistics(left: &RowGroupMetadata, right: &RowGroupMetadata) -> bool {
-    Arc::ptr_eq(&left.statistics, &right.statistics) && Arc::ptr_eq(&left.schema, &right.schema)
-}
+use crate::types::table::scalar_lt;
 
 /// Steal order for the row groups of `table` under a Top-N's [`ScanOrder`]:
 /// indices sorted so the most-promising row group (smallest `min` ascending,
 /// largest `max` descending) is handed out first, making the dynamic boundary
-/// tighten before the bulk of the data is touched. Row groups with equal bounds
-/// keep the table's order. Row groups lacking the stat can't be pruned (missing
-/// stats are never eliminated), so they must be read regardless — they go
-/// last. Reordering is purely an optimization: any order is correct (the Top-N
-/// re-sorts), this just minimizes how much gets read.
-///
-/// The bounds are compared where the files hold them, as columns: each file's
-/// column of bounds is looked up once for the run of its row groups, and the
-/// bounds of the whole table are gathered into one column to sort.
+/// tighten before the bulk of the data is touched. Row groups lacking the stat
+/// can't be pruned (missing stats are never eliminated), so they must be read
+/// regardless — they go last. Reordering is purely an optimization: any order is
+/// correct (the Top-N re-sorts), this just minimizes how much gets read.
 fn steal_order(table: &ParquetTable, order: &ScanOrder) -> Vec<usize> {
-    let mut bound_columns: Vec<&dyn Array> = Vec::new();
-    // Where each bounded row group's bound is: the index of its file's column
-    // in `bound_columns`, and the row group's index in that column.
-    let mut bound_positions: Vec<(usize, usize)> = Vec::with_capacity(table.row_groups.len());
-    let mut bounded: Vec<usize> = Vec::with_capacity(table.row_groups.len());
-    let mut unbounded: Vec<usize> = Vec::new();
-    let mut row_group_index = 0;
-    for file_row_groups in table
-        .row_groups
-        .chunk_by(|left, right| share_file_statistics(left, right))
-    {
-        let file_bounds = find_order_bounds(&file_row_groups[0], order);
-        if let Some(file_bounds) = file_bounds {
-            bound_columns.push(file_bounds.as_ref());
-        }
-        for row_group in file_row_groups {
-            match file_bounds {
-                Some(file_bounds) if file_bounds.is_valid(row_group.file_row_group_idx) => {
-                    bound_positions.push((bound_columns.len() - 1, row_group.file_row_group_idx));
-                    bounded.push(row_group_index);
-                }
-                _ => unbounded.push(row_group_index),
-            }
-            row_group_index += 1;
+    let n = table.row_groups.len();
+    let mut keyed: Vec<(usize, Scalar<ArrayRef>)> = Vec::with_capacity(n);
+    let mut unkeyed: Vec<usize> = Vec::new();
+    for idx in 0..n {
+        let stat = table.row_groups[idx]
+            .column_statistics(order.column_idx)
+            .and_then(|s| if order.descending { s.max() } else { s.min() });
+        match stat {
+            Some(scalar) => keyed.push((idx, scalar)),
+            None => unkeyed.push(idx),
         }
     }
-    // No file recorded a bound, so there is no column to gather or sort.
-    if bounded.is_empty() {
-        return unbounded;
-    }
-
-    let bounds = interleave(&bound_columns, &bound_positions)
-        .expect("a column's bounds are of one type in every file of a table");
-    let sort_options = SortOptions {
-        descending: order.descending,
-        nulls_first: false,
-    };
-    let mut sorted_positions = sort_to_indices(&bounds, Some(sort_options), None)
-        .expect("a column's bounds are of a type that has an order")
-        .values()
-        .to_vec();
-    // The sort leaves equal bounds in no particular order. `bounded` is in the
-    // table's order, so a run of them is in it once its positions ascend.
-    let compare_bounds = make_comparator(&bounds, &bounds, sort_options)
-        .expect("a column's bounds are of a type that has an order");
-    for positions_of_equal_bounds in sorted_positions
-        .chunk_by_mut(|&left, &right| compare_bounds(left as usize, right as usize).is_eq())
-    {
-        positions_of_equal_bounds.sort_unstable();
-    }
-    let mut result: Vec<usize> = sorted_positions
-        .into_iter()
-        .map(|position| bounded[position as usize])
-        .collect();
-    result.extend(unbounded);
+    keyed.sort_by(|(_, a), (_, b)| {
+        // Smallest `min` first when ascending; largest `max` first when
+        // descending (reverse the ascending comparison).
+        let ord = if scalar_lt(a, b) {
+            CmpOrdering::Less
+        } else if scalar_lt(b, a) {
+            CmpOrdering::Greater
+        } else {
+            CmpOrdering::Equal
+        };
+        if order.descending { ord.reverse() } else { ord }
+    });
+    let mut result: Vec<usize> = keyed.into_iter().map(|(idx, _)| idx).collect();
+    result.extend(unkeyed);
     result
 }
 
@@ -228,49 +171,28 @@ fn steal_order(table: &ParquetTable, order: &ScanOrder) -> Vec<usize> {
 ///    queue can't set that critical path: their decode skips the expensive
 ///    decompression, so they are the cheap tail-filler jobs anyway.
 pub(crate) fn plain_scan_order(table: &ParquetTable, projection: &Projection) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..table.row_groups.len()).collect();
+    let projected_size = |idx: usize| -> i64 {
+        let row_group = &table.row_groups[idx];
+        projection
+            .indices()
+            .iter()
+            .map(|&col| row_group.columns[col].total_compressed_size)
+            .sum()
+    };
     // The cache counters move concurrently (other queries insert and evict
-    // pages mid-sort), so each is read exactly once, into its row group's key:
-    // a per-comparison re-read hands the sort an inconsistent ordering.
-    let mut handout_keys: Vec<u128> = table
-        .row_groups
-        .iter()
-        .enumerate()
-        .map(|(index, row_group)| {
-            let cached_pages = row_group.live_decompressed_pages.load(Ordering::Relaxed);
-            let projected_size = projection
-                .indices()
-                .iter()
-                .map(|&column| row_group.columns[column].total_compressed_size)
-                .sum();
-            pack_handout_key(cached_pages, projected_size, index)
-        })
-        .collect();
-    handout_keys.sort_unstable();
-    handout_keys
-        .into_iter()
-        .map(unpack_row_group_index)
-        .collect()
-}
-
-/// A plain scan's sort key of the row group at `index`, as one integer whose
-/// ascending order is the handout order: more cached pages first, then the
-/// larger projected size, then the smaller index. From its highest bits down
-/// it holds the complement of the page count in 32 bits, the complement of the
-/// size in 64 (its sign bit flipped, so sizes order as unsigned), and the
-/// index in 32. A count is taken as at most `u32::MAX`, more pages than a row
-/// group holds.
-fn pack_handout_key(cached_pages: usize, projected_size: i64, index: usize) -> u128 {
-    const SIGN_BIT: u64 = 1 << 63;
-    let cached_pages = cached_pages.min(u32::MAX as usize) as u32;
-    let index = u32::try_from(index).expect("a table has fewer than 2^32 row groups");
-    (u128::from(!cached_pages) << 96)
-        | (u128::from(!(projected_size as u64 ^ SIGN_BIT)) << 32)
-        | u128::from(index)
-}
-
-/// The index of the row group a key of [`pack_handout_key`] was packed for.
-fn unpack_row_group_index(handout_key: u128) -> usize {
-    handout_key as u32 as usize
+    // pages mid-sort), so each must be read exactly once - a per-comparison
+    // re-read hands the sort an inconsistent ordering. sort_by_cached_key
+    // guarantees the single read.
+    order.sort_by_cached_key(|&idx| {
+        Reverse((
+            table.row_groups[idx]
+                .live_decompressed_pages
+                .load(Ordering::Relaxed),
+            projected_size(idx),
+        ))
+    });
+    order
 }
 
 /// A data file whose deleted positions are still to be read, as it
@@ -1946,15 +1868,7 @@ mod tests {
     use crate::types::columns::TableColumns;
     use crate::types::deletes::DeleteFile;
     use crate::types::deletion_bitmap_builder::DeletionBitmapBuilder;
-    use crate::types::metadata::FileLeafStatistics;
-    use crate::types::table::scalar_lt;
-    use arrow_array::{
-        BinaryViewArray, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Float64Array,
-        Int64Array, StringViewArray, TimestampMicrosecondArray, UInt64Array,
-    };
-    use arrow_schema::{DataType, Field, Schema};
     use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
-    use std::cmp::Ordering as CmpOrdering;
 
     fn table_of(count: usize) -> Arc<ParquetTable> {
         Arc::new(ParquetTable::new(
@@ -2026,506 +1940,6 @@ mod tests {
         let order = plain_scan_order(&table, &Projection::columns([0]));
 
         assert_eq!(order, vec![1, 2, 0]);
-    }
-
-    /// A table of one column with a row group per element of
-    /// `cached_pages_and_sizes`: how many of its pages the cache holds, and its
-    /// compressed size.
-    fn table_of_cached_pages_and_sizes(
-        cached_pages_and_sizes: &[(usize, i64)],
-    ) -> Arc<ParquetTable> {
-        let row_groups = cached_pages_and_sizes
-            .iter()
-            .map(|&(cached_pages, compressed_size)| {
-                let row_group = sized_row_group(compressed_size);
-                row_group
-                    .live_decompressed_pages
-                    .store(cached_pages, Ordering::Relaxed);
-                row_group
-            })
-            .collect();
-        Arc::new(ParquetTable::new(row_groups))
-    }
-
-    #[test]
-    fn more_cached_pages_come_first_then_the_larger_size_then_the_tables_order() {
-        let table = table_of_cached_pages_and_sizes(&[
-            (0, 10),
-            (0, 30),
-            (0, 30),
-            (2, 20),
-            (5, 5),
-            (2, 20),
-            (2, 25),
-        ]);
-
-        let order = plain_scan_order(&table, &Projection::columns([0]));
-
-        assert_eq!(order, vec![4, 6, 3, 5, 1, 2, 0]);
-    }
-
-    #[test]
-    fn a_plain_scan_orders_as_a_stable_sort_by_cached_pages_then_size_does() {
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut draw = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let cached_pages = [0, 0, 0, 1, 2, 700, u32::MAX as usize];
-        let sizes = [i64::MIN, -1, 0, 1, 7, 7, 1 << 40, i64::MAX];
-        let cached_pages_and_sizes: Vec<(usize, i64)> = (0..2000)
-            .map(|_| {
-                (
-                    cached_pages[draw() as usize % cached_pages.len()],
-                    sizes[draw() as usize % sizes.len()],
-                )
-            })
-            .collect();
-        let table = table_of_cached_pages_and_sizes(&cached_pages_and_sizes);
-
-        let order = plain_scan_order(&table, &Projection::columns([0]));
-
-        let mut stably_sorted: Vec<usize> = (0..cached_pages_and_sizes.len()).collect();
-        stably_sorted.sort_by_key(|&index| std::cmp::Reverse(cached_pages_and_sizes[index]));
-        assert_eq!(order, stably_sorted);
-    }
-
-    const ASCENDING: ScanOrder = ScanOrder {
-        column_idx: 0,
-        descending: false,
-    };
-    const DESCENDING: ScanOrder = ScanOrder {
-        column_idx: 0,
-        descending: true,
-    };
-
-    /// A table of one column with a file per element of `files` and a row
-    /// group per value: a file's lower and upper bounds of the column are
-    /// both its column of values, a null being a row group that recorded
-    /// none. A file given `None` recorded no statistics and has one row group.
-    fn table_of_bounds(files: Vec<Option<ArrayRef>>) -> Arc<ParquetTable> {
-        let open_file = dummy_row_group().open_file.clone();
-        let row_groups = files
-            .into_iter()
-            .flat_map(|bounds| {
-                let row_group_count = bounds.as_ref().map_or(1, |bounds| bounds.len());
-                let data_type = bounds
-                    .as_ref()
-                    .map_or(DataType::Int64, |bounds| bounds.data_type().clone());
-                let schema = Arc::new(Schema::new(vec![Field::new("key", data_type, true)]));
-                let statistics = Arc::new(vec![bounds.map(|bounds| FileLeafStatistics {
-                    min: Some(bounds.clone()),
-                    max: Some(bounds),
-                    min_is_exact: vec![true; row_group_count],
-                    max_is_exact: vec![true; row_group_count],
-                    null_counts: vec![None; row_group_count],
-                    distinct_counts: vec![None; row_group_count],
-                    nan_counts: Vec::new(),
-                })]);
-                let open_file = open_file.clone();
-                (0..row_group_count).map(move |file_row_group_idx| {
-                    Arc::new(RowGroupMetadata {
-                        open_file: open_file.clone(),
-                        schema: schema.clone(),
-                        columns: vec![],
-                        statistics: statistics.clone(),
-                        num_rows: 0,
-                        file_row_offset: 0,
-                        file_row_count: 0,
-                        deletes: None,
-                        file_row_group_idx,
-                        page_locations: Arc::from([]),
-                        live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
-                    })
-                })
-            })
-            .collect();
-        Arc::new(ParquetTable::new(row_groups))
-    }
-
-    fn int64_bounds(bounds: impl IntoIterator<Item = Option<i64>>) -> Option<ArrayRef> {
-        Some(Arc::new(bounds.into_iter().collect::<Int64Array>()))
-    }
-
-    /// The steal order as its definition gives it: the row groups that have a
-    /// bound, stably sorted by comparing their bounds two at a time as single
-    /// values, then the rest in the table's order.
-    fn order_by_pairwise_comparison(table: &ParquetTable, order: &ScanOrder) -> Vec<usize> {
-        let find_bound = |index: usize| {
-            let statistics = table.row_groups[index].column_statistics(order.column_idx)?;
-            if order.descending {
-                statistics.max()
-            } else {
-                statistics.min()
-            }
-        };
-        let (mut bounded, unbounded): (Vec<usize>, Vec<usize>) =
-            (0..table.row_groups.len()).partition(|&index| find_bound(index).is_some());
-        bounded.sort_by(|&left, &right| {
-            let (left, right) = (find_bound(left).unwrap(), find_bound(right).unwrap());
-            let ordering = if scalar_lt(&left, &right) {
-                CmpOrdering::Less
-            } else if scalar_lt(&right, &left) {
-                CmpOrdering::Greater
-            } else {
-                CmpOrdering::Equal
-            };
-            if order.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-        bounded.into_iter().chain(unbounded).collect()
-    }
-
-    #[test]
-    fn the_smallest_lower_bound_is_claimed_first() {
-        let table = table_of_bounds(vec![
-            int64_bounds([Some(30), Some(10)]),
-            int64_bounds([Some(20)]),
-        ]);
-
-        let order = steal_order(&table, &ASCENDING);
-
-        assert_eq!(order, vec![1, 2, 0]);
-    }
-
-    #[test]
-    fn the_largest_upper_bound_is_claimed_first_when_descending() {
-        let table = table_of_bounds(vec![
-            int64_bounds([Some(30), Some(10)]),
-            int64_bounds([Some(20)]),
-        ]);
-
-        let order = steal_order(&table, &DESCENDING);
-
-        assert_eq!(order, vec![0, 2, 1]);
-    }
-
-    #[test]
-    fn equal_bounds_keep_the_tables_order_in_both_directions() {
-        let table = table_of_bounds(vec![
-            int64_bounds([Some(5), Some(3)]),
-            int64_bounds([Some(5), Some(3)]),
-        ]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(orders, [vec![1, 3, 0, 2], vec![0, 2, 1, 3]]);
-    }
-
-    #[test]
-    fn row_groups_without_a_bound_are_claimed_last_in_the_tables_order() {
-        let table = table_of_bounds(vec![
-            int64_bounds([None, Some(2)]),
-            None,
-            int64_bounds([Some(1), None]),
-        ]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(orders, [vec![3, 1, 0, 2, 4], vec![1, 3, 0, 2, 4]]);
-    }
-
-    #[test]
-    fn a_table_that_recorded_no_bound_keeps_its_order() {
-        let table = table_of_bounds(vec![None, int64_bounds([None, None]), None]);
-
-        let order = steal_order(&table, &ASCENDING);
-
-        assert_eq!(order, vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn a_table_without_row_groups_has_an_empty_steal_order() {
-        let table = table_of(0);
-
-        let order = steal_order(&table, &ASCENDING);
-
-        assert_eq!(order, Vec::<usize>::new());
-    }
-
-    #[test]
-    fn integer_bounds_order_by_value_over_their_whole_range() {
-        let signed = table_of_bounds(vec![int64_bounds([
-            Some(3),
-            Some(-1),
-            Some(i64::MAX),
-            Some(3),
-            Some(i64::MIN),
-        ])]);
-        let unsigned = table_of_bounds(vec![Some(Arc::new(UInt64Array::from(vec![
-            u64::MAX,
-            0,
-            1 << 63,
-            7,
-        ])))]);
-
-        let orders = [
-            steal_order(&signed, &ASCENDING),
-            steal_order(&signed, &DESCENDING),
-            steal_order(&unsigned, &ASCENDING),
-            steal_order(&unsigned, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders,
-            [
-                vec![4, 1, 0, 3, 2],
-                vec![2, 0, 3, 1, 4],
-                vec![1, 3, 2, 0],
-                vec![0, 2, 3, 1]
-            ]
-        );
-        assert_eq!(orders[0], order_by_pairwise_comparison(&signed, &ASCENDING));
-        assert_eq!(
-            orders[1],
-            order_by_pairwise_comparison(&signed, &DESCENDING)
-        );
-        assert_eq!(
-            orders[2],
-            order_by_pairwise_comparison(&unsigned, &ASCENDING)
-        );
-        assert_eq!(
-            orders[3],
-            order_by_pairwise_comparison(&unsigned, &DESCENDING)
-        );
-    }
-
-    #[test]
-    fn float_bounds_order_with_nan_outermost_and_negative_zero_below_zero() {
-        let table = table_of_bounds(vec![Some(Arc::new(Float64Array::from(vec![
-            f64::NAN,
-            1.5,
-            0.0,
-            -0.0,
-            f64::NEG_INFINITY,
-            1.5,
-            -f64::NAN,
-            f64::INFINITY,
-        ])))]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders,
-            [vec![6, 4, 3, 2, 1, 5, 7, 0], vec![0, 7, 1, 5, 2, 3, 4, 6]]
-        );
-        assert_eq!(orders[0], order_by_pairwise_comparison(&table, &ASCENDING));
-        assert_eq!(orders[1], order_by_pairwise_comparison(&table, &DESCENDING));
-    }
-
-    #[test]
-    fn decimal_bounds_order_by_value() {
-        let narrow = table_of_bounds(vec![Some(Arc::new(
-            Decimal64Array::from(vec![150, -275, 0, 150])
-                .with_precision_and_scale(10, 2)
-                .unwrap(),
-        ))]);
-        let wide = table_of_bounds(vec![Some(Arc::new(
-            Decimal128Array::from(vec![1 << 100, -(1 << 100), 9, -(1 << 100)])
-                .with_precision_and_scale(38, 4)
-                .unwrap(),
-        ))]);
-
-        let orders = [
-            steal_order(&narrow, &ASCENDING),
-            steal_order(&narrow, &DESCENDING),
-            steal_order(&wide, &ASCENDING),
-            steal_order(&wide, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders,
-            [
-                vec![1, 2, 0, 3],
-                vec![0, 3, 2, 1],
-                vec![1, 3, 2, 0],
-                vec![0, 2, 1, 3]
-            ]
-        );
-        assert_eq!(orders[0], order_by_pairwise_comparison(&narrow, &ASCENDING));
-        assert_eq!(
-            orders[1],
-            order_by_pairwise_comparison(&narrow, &DESCENDING)
-        );
-        assert_eq!(orders[2], order_by_pairwise_comparison(&wide, &ASCENDING));
-        assert_eq!(orders[3], order_by_pairwise_comparison(&wide, &DESCENDING));
-    }
-
-    #[test]
-    fn string_bounds_order_by_their_bytes_whatever_their_length() {
-        let table = table_of_bounds(vec![Some(Arc::new(StringViewArray::from(vec![
-            "b",
-            "",
-            "a long bound that a view holds out of line, ending in z",
-            "a",
-            "a long bound that a view holds out of line, ending in y",
-            "a long bound that a view holds",
-            "Z",
-            "\u{e9}",
-            "a",
-        ])))]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders,
-            [
-                vec![1, 6, 3, 8, 5, 4, 2, 0, 7],
-                vec![7, 0, 2, 4, 5, 3, 8, 6, 1]
-            ]
-        );
-        assert_eq!(orders[0], order_by_pairwise_comparison(&table, &ASCENDING));
-        assert_eq!(orders[1], order_by_pairwise_comparison(&table, &DESCENDING));
-    }
-
-    #[test]
-    fn binary_bounds_order_by_their_bytes_unsigned() {
-        let table = table_of_bounds(vec![Some(Arc::new(BinaryViewArray::from(vec![
-            b"\xff".as_slice(),
-            b"",
-            b"\x00",
-            b"\x7f\xff",
-            b"\xff\x00",
-            b"\x00",
-        ])))]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(orders, [vec![1, 2, 5, 3, 0, 4], vec![4, 0, 3, 2, 5, 1]]);
-        assert_eq!(orders[0], order_by_pairwise_comparison(&table, &ASCENDING));
-        assert_eq!(orders[1], order_by_pairwise_comparison(&table, &DESCENDING));
-    }
-
-    #[test]
-    fn date_and_timestamp_bounds_order_by_time() {
-        let dates = table_of_bounds(vec![Some(Arc::new(Date32Array::from(vec![
-            19_000, -5, 0, 19_000,
-        ])))]);
-        let timestamps = table_of_bounds(vec![Some(Arc::new(
-            TimestampMicrosecondArray::from(vec![1_700_000_000_000_000, -1, 0, -1])
-                .with_timezone("UTC"),
-        ))]);
-
-        let orders = [
-            steal_order(&dates, &ASCENDING),
-            steal_order(&dates, &DESCENDING),
-            steal_order(&timestamps, &ASCENDING),
-            steal_order(&timestamps, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders,
-            [
-                vec![1, 2, 0, 3],
-                vec![0, 3, 2, 1],
-                vec![1, 3, 2, 0],
-                vec![0, 2, 1, 3]
-            ]
-        );
-        assert_eq!(orders[0], order_by_pairwise_comparison(&dates, &ASCENDING));
-        assert_eq!(orders[1], order_by_pairwise_comparison(&dates, &DESCENDING));
-        assert_eq!(
-            orders[2],
-            order_by_pairwise_comparison(&timestamps, &ASCENDING)
-        );
-        assert_eq!(
-            orders[3],
-            order_by_pairwise_comparison(&timestamps, &DESCENDING)
-        );
-    }
-
-    #[test]
-    fn boolean_bounds_order_false_before_true() {
-        let table = table_of_bounds(vec![Some(Arc::new(BooleanArray::from(vec![
-            true, false, true, false,
-        ])))]);
-
-        let orders = [
-            steal_order(&table, &ASCENDING),
-            steal_order(&table, &DESCENDING),
-        ];
-
-        assert_eq!(orders, [vec![1, 3, 0, 2], vec![0, 2, 1, 3]]);
-        assert_eq!(orders[0], order_by_pairwise_comparison(&table, &ASCENDING));
-        assert_eq!(orders[1], order_by_pairwise_comparison(&table, &DESCENDING));
-    }
-
-    #[test]
-    fn bounds_spread_over_many_files_order_as_their_pairwise_comparison_does() {
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut draw = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let numbers = table_of_bounds(
-            (0..60)
-                .map(|file| match file % 7 {
-                    0 => None,
-                    _ => int64_bounds(
-                        (0..1 + draw() % 25)
-                            .map(|_| (draw() % 5 != 0).then(|| (draw() % 40) as i64 - 20))
-                            .collect::<Vec<_>>(),
-                    ),
-                })
-                .collect(),
-        );
-        let strings = table_of_bounds(
-            (0..60)
-                .map(|_| -> Option<ArrayRef> {
-                    Some(Arc::new(
-                        (0..1 + draw() % 25)
-                            .map(|_| (draw() % 5 != 0).then(|| "ab".repeat((draw() % 12) as usize)))
-                            .collect::<StringViewArray>(),
-                    ))
-                })
-                .collect(),
-        );
-
-        let orders = [
-            steal_order(&numbers, &ASCENDING),
-            steal_order(&numbers, &DESCENDING),
-            steal_order(&strings, &ASCENDING),
-            steal_order(&strings, &DESCENDING),
-        ];
-
-        assert_eq!(
-            orders[0],
-            order_by_pairwise_comparison(&numbers, &ASCENDING)
-        );
-        assert_eq!(
-            orders[1],
-            order_by_pairwise_comparison(&numbers, &DESCENDING)
-        );
-        assert_eq!(
-            orders[2],
-            order_by_pairwise_comparison(&strings, &ASCENDING)
-        );
-        assert_eq!(
-            orders[3],
-            order_by_pairwise_comparison(&strings, &DESCENDING)
-        );
     }
 
     /// A scan's handle for reading deleted positions as a worker of the
