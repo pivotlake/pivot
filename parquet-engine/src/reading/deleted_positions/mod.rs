@@ -1,6 +1,5 @@
 //! The operators that turn what a scan's fetcher read of a data file's
-//! deleted positions (see
-//! [`DataFileDeletes`](crate::types::deletes::DataFileDeletes)) into the
+//! deleted positions (see [`DataFileDeletes`]) into the
 //! data file's deleted rows: [`opener::DeletedPositionsOpener`] and
 //! [`collector::DeletedPositionsCollector`], with the operators that
 //! decode a delete file's row groups between them. Solid arrows carry data.
