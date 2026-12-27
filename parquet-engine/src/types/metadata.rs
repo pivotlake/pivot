@@ -507,7 +507,7 @@ impl QueryRowGroupMetadata {
     }
 
     /// How many of this row group's `rows` are deleted.
-    pub fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
+    fn count_deleted_in(&self, rows: Range<u32>) -> u64 {
         self.deleted_positions().map_or(0, |deleted| {
             deleted.count_deleted_in(self.file_positions_of(rows))
         })
