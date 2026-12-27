@@ -4,6 +4,7 @@
 
 use crate::pipeline::chain::{Chain, ChannelKind, Channels};
 use crate::pipeline::chain_after::AllSent;
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::run_on_dispatch::RunOperator;
 use crate::pipeline::verified_operator::{OperatorDefinition, OperatorIO, VerifiedOperator};
 use dispatch::waker::waker_set;
@@ -144,7 +145,7 @@ enum State<U, F, D> {
     Starting,
 }
 
-impl<T, U, F: FnOnce(AllSent<T>) -> U, D> RunAfter<T, U, F, D> {
+impl<T, U, F: FnOnce(AllSent<T>, SlabAllocator) -> U, D> RunAfter<T, U, F, D> {
     /// The operator, or `None` while the other chain still runs.
     fn start_if_ready(&mut self) -> Option<&mut RunOperator<U, D>> {
         if matches!(self.state, State::Waiting(_)) && self.all.all.get().is_some() {
@@ -152,7 +153,10 @@ impl<T, U, F: FnOnce(AllSent<T>) -> U, D> RunAfter<T, U, F, D> {
                 unreachable!("the state was just checked")
             };
             let items = self.all.clone();
-            self.state = State::Running(RunOperator::new(create(AllSent { items })));
+            self.state = State::Running(RunOperator::new(create(
+                AllSent { items },
+                SlabAllocator::new(false),
+            )));
         }
         match &mut self.state {
             State::Running(operator) => Some(operator),
@@ -166,7 +170,7 @@ impl<T, I, O, D, U, F> Unary<I, O> for RunAfter<T, U, F, D>
 where
     D: OperatorDefinition<I, O>,
     U: VerifiedOperator<I, O, D>,
-    F: FnOnce(AllSent<T>) -> U,
+    F: FnOnce(AllSent<T>, SlabAllocator) -> U,
 {
     fn name(&self) -> &'static str {
         std::any::type_name::<U>()
@@ -214,7 +218,7 @@ where
     T: Send + Sync + 'static,
     D: OperatorDefinition<I, O> + 'static,
     U: VerifiedOperator<I, O, D> + 'static,
-    F: FnOnce(AllSent<T>) -> U + Send + 'static,
+    F: FnOnce(AllSent<T>, SlabAllocator) -> U + Send + 'static,
 {
     type Unary = RunAfter<T, U, F, D>;
 
@@ -239,7 +243,7 @@ where
     Kind: ChannelKind<O>,
     D: OperatorDefinition<O, Next> + 'static,
     U: VerifiedOperator<O, Next, D> + 'static,
-    F: FnOnce(AllSent<T>) -> U + Send + 'static,
+    F: FnOnce(AllSent<T>, SlabAllocator) -> U + Send + 'static,
 {
     let worker_count = first.spec.dispatcher().worker_count();
     let all = Arc::new(AllItems::new(worker_count));

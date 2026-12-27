@@ -1,0 +1,71 @@
+//! Keeps values and texts in the memory of the ring.
+
+use dispatch::memory::init_test_free_pool;
+use sql_semantics::pipeline::ring_memory::{RingTexts, RingVec, SlabAllocator};
+
+#[test]
+fn a_list_has_what_was_put_in_after_growing() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let mut list = RingVec::new();
+    let values: Vec<u64> = (0..100_000).map(|i| i * 7).collect();
+
+    for value in &values {
+        list.push(&mut allocator, *value);
+    }
+    list.set(70_000, 1);
+
+    let kept: Vec<u64> = (0..list.len()).map(|i| list.get(i)).collect();
+    assert_eq!(kept[..70_000], values[..70_000]);
+    assert_eq!(kept[70_000], 1);
+    assert_eq!(kept[70_001..], values[70_001..]);
+}
+
+#[test]
+fn a_list_that_repeats_a_value_can_grow() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+
+    for len in [0, 1, 33, 16_384, 40_000] {
+        let mut list = RingVec::repeat(&mut allocator, 5_u32, len);
+        (0..100).for_each(|value| list.push(&mut allocator, value));
+
+        assert_eq!(list.len(), len + 100);
+        assert!((0..len).all(|i| list.get(i) == 5));
+        assert!((0..100).all(|i| list.get(len + i) == i as u32));
+    }
+}
+
+#[test]
+fn an_emptied_list_starts_over() {
+    init_test_free_pool(4);
+    let mut allocator = SlabAllocator::new(false);
+    let mut list = RingVec::repeat(&mut allocator, 'a', 10);
+
+    list.clear();
+    list.push(&mut allocator, 'b');
+
+    assert_eq!((list.len(), list.get(0)), (1, 'b'));
+}
+
+#[test]
+fn texts_of_any_length_are_kept() {
+    init_test_free_pool(16);
+    let mut allocator = SlabAllocator::new(false);
+    let mut texts = RingTexts::new();
+    let lengths = (0..2_000).chain([12, 13, 65_535, 65_536, 65_537, 2 << 20, 0]);
+    let expected: Vec<Vec<u8>> = lengths
+        .enumerate()
+        .map(|(i, len)| vec![i as u8; len])
+        .collect();
+
+    for text in &expected {
+        texts.push(&mut allocator, text).unwrap();
+    }
+    let too_long = texts.push(&mut allocator, &vec![0; (2 << 20) + 1]);
+
+    assert!(too_long.is_err());
+    assert_eq!(texts.len(), expected.len());
+    let mut kept = (0..texts.len()).map(|i| texts.get(i));
+    assert!(expected.iter().all(|text| kept.next() == Some(&text[..])));
+}

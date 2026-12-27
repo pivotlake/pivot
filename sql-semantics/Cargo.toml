@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 vstd = "=0.0.0-2026-12-20-0236"
 
 [dev-dependencies]
+dispatch = { workspace = true, features = ["test-util"] }
 arrow-ord = { workspace = true }
 object-storage = { workspace = true }
 parquet = { workspace = true }

@@ -41,6 +41,7 @@ use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators
 use crate::pipeline::chain_after::AllSent;
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::{can_be_all_sent, creates_after};
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
@@ -90,13 +91,14 @@ spec fn finding_teams(services: Rows, worker_count: nat) -> Seq<FindTeamsDefinit
 /// Creates the operator that looks up services, once their tables are there.
 fn find_teams_in_tables<B: Batch + 'static>(definition: Ghost<FindTeamsDefinition>) -> (create: impl FnOnce(
     AllSent<ServiceTable>,
+    SlabAllocator,
 ) -> FindTeams<B>)
     ensures
         forall|tables: AllSent<ServiceTable>|
             are_tables_of(tables@, definition@.services, definition@.worker_count)
                 ==> #[trigger] creates_after(create, tables, definition@),
 {
-    move |tables: AllSent<ServiceTable>| -> (operator: FindTeams<B>)
+    move |tables: AllSent<ServiceTable>, allocator: SlabAllocator| -> (operator: FindTeams<B>)
         requires
             are_tables_of(tables@, definition@.services, definition@.worker_count),
         ensures

@@ -6,6 +6,7 @@
 #[cfg(verus_only)]
 use crate::pipeline::chain::operators_can_send;
 use crate::pipeline::chain::{Chain, ChannelKind, Channels};
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(not(verus_only))]
 use crate::pipeline::start_after::{AllItems, start_after};
 #[cfg(verus_only)]
@@ -64,11 +65,11 @@ pub open spec fn creates_after<
     O,
     D: OperatorDefinition<I, O>,
     U: VerifiedOperator<I, O, D>,
-    F: FnOnce(AllSent<T>) -> U,
+    F: FnOnce(AllSent<T>, SlabAllocator) -> U,
 >(create: F, all_sent: AllSent<T>, definition: D) -> bool {
-    &&& create.requires((all_sent,))
-    &&& forall|operator: U| #[trigger]
-        create.ensures((all_sent,), operator) ==> {
+    &&& forall|allocator: SlabAllocator| #[trigger] create.requires((all_sent, allocator))
+    &&& forall|allocator: SlabAllocator, operator: U| #[trigger]
+        create.ensures((all_sent, allocator), operator) ==> {
             &&& operator.invariant()
             &&& operator.definition() == definition
             &&& operator.history() == Seq::<Taken<I, O>>::empty()
@@ -78,7 +79,8 @@ pub open spec fn creates_after<
 impl<O: Send + 'static> Chain<O> {
     /// Adds an operator that starts when `first` has finished. Until then, this chain waits as
     /// well. The operator of worker `w` is the one that `create[w]` returns for everything that
-    /// `first` sent, so what it has to do, `definitions`, can depend on that too.
+    /// `first` sent, so what it has to do, `definitions`, can depend on that too. It gets some
+    /// memory of the ring as well.
     #[verifier::external_body]
     pub fn chain_after<
         T: Send + Sync + 'static,
@@ -86,7 +88,7 @@ impl<O: Send + 'static> Chain<O> {
         Kind: ChannelKind<O>,
         D: OperatorDefinition<O, Next> + 'static,
         U: VerifiedOperator<O, Next, D> + 'static,
-        F: FnOnce(AllSent<T>) -> U + Send + 'static,
+        F: FnOnce(AllSent<T>, SlabAllocator) -> U + Send + 'static,
     >(
         self,
         first: Chain<T>,

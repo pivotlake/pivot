@@ -9,6 +9,7 @@
 //! None of the functions here has a proof: what they `ensure` is what dispatch
 //! does. If an operator fails, so does the query, and nothing it sent counts.
 
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(not(verus_only))]
 use crate::pipeline::run_on_dispatch::{CreateOperator, ReturningChannel, RunOperatorFactory};
 use crate::pipeline::verified_operator::{OperatorDefinition, VerifiedOperator};
@@ -161,6 +162,25 @@ impl<U: 'static> VerifiedOperatorFactory<U> {
     {
         trusted_body!(VerifiedOperatorFactory {
             create: Box::new(move |_| Built { inner: operator, evictor: None }),
+        })
+    }
+
+    /// Creates an operator that needs memory of the ring, which it can only get on its worker.
+    #[verifier::external_body]
+    pub fn create_on_worker<F: FnOnce(SlabAllocator) -> U + Send + 'static>(create: F) -> (factory:
+        VerifiedOperatorFactory<U>)
+        requires
+            forall|allocator: SlabAllocator| #[trigger] create.requires((allocator,)),
+        ensures
+            forall|created: U| #[trigger]
+                factory.can_create(created) ==> exists|allocator: SlabAllocator| #[trigger]
+                    create.ensures((allocator,), created),
+    {
+        trusted_body!(VerifiedOperatorFactory {
+            create: Box::new(move |_| Built {
+                inner: create(SlabAllocator::new(false)),
+                evictor: None,
+            }),
         })
     }
 
