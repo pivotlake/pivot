@@ -97,7 +97,7 @@ pub struct KeyColumn {
     pub is_nullable: bool,
 }
 
-/// Any number of columns of any types, written one after the other.
+/// Any number of columns of any types but floats, written one after the other.
 pub struct RowKey {
     pub columns: Vec<KeyColumn>,
 }
@@ -114,6 +114,7 @@ impl GroupKey for RowKey {
         forall|i: int|
             0 <= i < self.columns.len() ==> {
                 let KeyColumn { column, column_type, is_nullable } = #[trigger] self.columns[i];
+                &&& !(column_type is Float)
                 &&& column_type.is_null_or_value(row, column as int)
                 &&& is_nullable || row[column as int] != Value::Null
             }

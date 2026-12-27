@@ -1,5 +1,7 @@
 //! What a `GROUP BY` computes for each group, one slot for each function.
 
+#[cfg(verus_only)]
+use crate::pipeline::group_by::column_type::has_38_digits;
 use crate::pipeline::group_by::column_type::{SmallIntegerValue, SummedInteger};
 #[cfg(not(verus_only))]
 use crate::pipeline::group_by::on_dispatch::{ReadColumn, SlotInput, SlotOnDispatch};
@@ -15,8 +17,8 @@ use arrow_array::types::ArrowPrimitiveType;
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 #[cfg(not(verus_only))]
 use dispatch::{
-    AggregationKind, AggregationValue, Compiled, Count, Fold, Max, Min, NoRead, Pair, Read, Sum,
-    ValidRead,
+    AggregationKind, AggregationValue, Compiled, Count, Dynamic, Fold, Max, Min, NoRead, Pair,
+    Read, Sum, ValidRead,
 };
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -125,8 +127,17 @@ pub trait SumWidth: Sized {
     #[cfg(not(verus_only))]
     type Fold: Fold<Val = i64, Acc: Into<i128>>;
 
+    /// All values of a group in a list of integers of this width.
+    #[cfg(not(verus_only))]
+    type List<const ONLY_ADDS_UP: bool>: AggregationValue + ?Sized;
+
+    #[cfg(not(verus_only))]
+    type ListWithNulls<const ONLY_ADDS_UP: bool>: AggregationValue + ?Sized;
+
     #[cfg(not(verus_only))]
     const DATA_TYPE: DataType;
+
+    spec fn is_wide() -> bool;
 
     /// Whether it has room for the sum of any of `row_count` values, of which none is farther
     /// from zero than `farthest`.
@@ -138,7 +149,17 @@ impl SumWidth for i64 {
     type Fold = Sum<i64>;
 
     #[cfg(not(verus_only))]
+    type List<const ONLY_ADDS_UP: bool> = Dynamic<i64, ONLY_ADDS_UP>;
+
+    #[cfg(not(verus_only))]
+    type ListWithNulls<const ONLY_ADDS_UP: bool> = Dynamic<i64, ONLY_ADDS_UP, u8>;
+
+    #[cfg(not(verus_only))]
     const DATA_TYPE: DataType = DataType::Int64;
+
+    open spec fn is_wide() -> bool {
+        false
+    }
 
     open spec fn has_room(farthest: int, row_count: nat) -> bool {
         farthest * row_count <= i64::MAX
@@ -150,11 +171,21 @@ impl SumWidth for i128 {
     type Fold = Sum<i128>;
 
     #[cfg(not(verus_only))]
+    type List<const ONLY_ADDS_UP: bool> = Dynamic<i128, ONLY_ADDS_UP>;
+
+    #[cfg(not(verus_only))]
+    type ListWithNulls<const ONLY_ADDS_UP: bool> = Dynamic<i128, ONLY_ADDS_UP, u8>;
+
+    #[cfg(not(verus_only))]
     const DATA_TYPE: DataType = DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0);
 
-    /// 2^63 integers of 64 bits add up to less than 10^38.
-    open spec fn has_room(farthest: int, row_count: nat) -> bool {
+    open spec fn is_wide() -> bool {
         true
+    }
+
+    /// It only holds up to 38 digits, which 2^60 integers of 64 bits never need.
+    open spec fn has_room(farthest: int, row_count: nat) -> bool {
+        farthest <= u64::MAX || has_38_digits(farthest * row_count)
     }
 }
 
@@ -211,15 +242,18 @@ impl<T: SummedInteger, Width: SumWidth> AggregateSlot for SumSlot<T, Width> {
     }
 }
 
-/// A tuple of slots, one for each function.
+/// The functions that are computed for each group, one slot for each.
 pub trait AggregateSlots: Sized {
     #[cfg(not(verus_only))]
-    type WithoutNulls: AggregationValue;
+    type WithoutNulls: AggregationValue + ?Sized;
 
     #[cfg(not(verus_only))]
-    type WithNulls: AggregationValue;
+    type WithNulls: AggregationValue + ?Sized;
 
     spec fn functions(&self) -> Seq<AggregateFunction>;
+
+    /// Whether pivot has all of these functions.
+    spec fn is_supported(&self) -> bool;
 
     spec fn can_read(&self, row: Row) -> bool;
 
@@ -312,6 +346,10 @@ macro_rules! define_slot_tuples {
 
             open spec fn functions(&self) -> Seq<AggregateFunction> {
                 seq![$(self.$i.function()),+]
+            }
+
+            open spec fn is_supported(&self) -> bool {
+                true
             }
 
             open spec fn can_read(&self, row: Row) -> bool {

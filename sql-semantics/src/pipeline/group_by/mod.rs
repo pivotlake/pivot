@@ -2,13 +2,14 @@
 //!
 //! It is faster the more it knows: how wide a key is, that a column has no NULL, or that a
 //! sum fits 64 bits. A chain picks what it wants by the types it passes, and has to prove what
-//! they need. What `GROUP BY` returns is what `aggregate` says, for any of them.
+//! they need. What `GROUP BY` returns is what `aggregate_to_any` says, for any of them.
 //!
 //! - `keys` has what rows can be grouped by, and `slots` which functions there are.
+//!   `slot_list` has the same for a list of functions, over columns of any type.
 //! - `column_type` says what the columns hold that they read.
 //! - `on_dispatch` is the code behind it.
 //!
-//! A count always fits its 64 bits, and a sum an `i128`: no query has 2^63 rows.
+//! A count always fits its 64 bits, and a sum an `i128`: no query has 2^60 rows.
 
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column_type;
@@ -16,6 +17,8 @@ pub mod column_type;
 pub mod keys;
 #[cfg(not(verus_only))]
 mod on_dispatch;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod slot_list;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod slots;
 
@@ -28,13 +31,13 @@ use crate::pipeline::group_by::slots::AggregateSlots;
 #[cfg(verus_only)]
 use crate::query::rows_of_workers;
 #[cfg(verus_only)]
-use crate::sql::aggregate::{AggregateFunction, aggregate};
+use crate::sql::aggregate::{AggregateFunction, aggregate_to_any};
 #[cfg(verus_only)]
 use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(not(verus_only))]
-use dispatch::AggregationValue;
+use dispatch::{AggregationValue, Distinct};
 use vstd::prelude::*;
 
 verus! {
@@ -42,9 +45,12 @@ verus! {
 /// What is computed for each group.
 pub trait GroupValues: Sized {
     #[cfg(not(verus_only))]
-    type Values: AggregationValue;
+    type Values: AggregationValue + ?Sized;
 
     spec fn functions(&self) -> Seq<AggregateFunction>;
+
+    /// Whether pivot has all of these functions.
+    spec fn is_supported(&self) -> bool;
 
     spec fn can_read(&self, row: Row) -> bool;
 
@@ -52,6 +58,35 @@ pub trait GroupValues: Sized {
 
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> Vec<SlotOnDispatch>;
+}
+
+/// No function at all: each group is just its key, as `SELECT DISTINCT` returns it.
+pub struct NoValues {}
+
+impl GroupValues for NoValues {
+    #[cfg(not(verus_only))]
+    type Values = Distinct;
+
+    open spec fn functions(&self) -> Seq<AggregateFunction> {
+        seq![]
+    }
+
+    open spec fn is_supported(&self) -> bool {
+        true
+    }
+
+    open spec fn can_read(&self, row: Row) -> bool {
+        true
+    }
+
+    open spec fn have_room(&self, rows: Rows) -> bool {
+        true
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+        vec![]
+    }
 }
 
 /// The functions of `slots`, over columns that have no NULL.
@@ -65,6 +100,10 @@ impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
 
     open spec fn functions(&self) -> Seq<AggregateFunction> {
         self.slots.functions()
+    }
+
+    open spec fn is_supported(&self) -> bool {
+        self.slots.is_supported()
     }
 
     open spec fn can_read(&self, row: Row) -> bool {
@@ -94,6 +133,10 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
         self.slots.functions()
     }
 
+    open spec fn is_supported(&self) -> bool {
+        self.slots.is_supported()
+    }
+
     open spec fn can_read(&self, row: Row) -> bool {
         self.slots.can_read(row)
     }
@@ -116,6 +159,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
         Chain<B>)
         requires
             key.columns().len() > 0,
+            values.is_supported(),
             forall|taken: Seq<Seq<B>>|
                 taken.len() == self.worker_count() && #[trigger] self.can_send(taken, false)
                     ==> values.have_room(rows_of_workers(taken)),
@@ -130,15 +174,15 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     &&& sent.len() == self.worker_count()
                     &&& {
                         ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<B>>|
+                        ||| exists|taken: Seq<Seq<B>>, all_groups: Rows|
                             {
-                                let all_groups = aggregate(
+                                &&& taken.len() == self.worker_count()
+                                &&& #[trigger] self.can_send(taken, true)
+                                &&& #[trigger] aggregate_to_any(
                                     rows_of_workers(taken),
                                     read_columns(key.columns()),
                                     values.functions(),
-                                );
-                                &&& taken.len() == self.worker_count()
-                                &&& #[trigger] self.can_send(taken, true)
+                                )(all_groups)
                                 &&& rows_of_workers(sent).subset_of(all_groups)
                                 &&& is_finished ==> rows_of_workers(sent) == all_groups
                             }

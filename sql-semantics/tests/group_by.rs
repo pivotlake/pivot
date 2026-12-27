@@ -1,8 +1,8 @@
 //! Groups rows with pivot's own `GROUP BY`, called from a chain.
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Int32Array, Int64Array,
-    RecordBatch, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
@@ -10,10 +10,11 @@ use sql_semantics::pipeline::batch::{Days, Microseconds};
 use sql_semantics::pipeline::chain::Chain;
 use sql_semantics::pipeline::group_by::column_type::ColumnType;
 use sql_semantics::pipeline::group_by::keys::{IntKey, KeyColumn, RowKey, StringKey};
+use sql_semantics::pipeline::group_by::slot_list::{ListedSlot, SlotList};
 use sql_semantics::pipeline::group_by::slots::{
     CountSlot, CountValuesSlot, MaxSlot, MinSlot, SumSlot,
 };
-use sql_semantics::pipeline::group_by::{WithNulls, WithoutNulls};
+use sql_semantics::pipeline::group_by::{NoValues, WithNulls, WithoutNulls};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use vstd::prelude::Ghost;
@@ -298,5 +299,156 @@ fn groups_by_values_that_are_kept_as_integers() {
 
     let expected = expected.iter().map(|(key, count)| format!("{key},{count}"));
     assert_eq!(groups, sort_texts(expected));
+    dispatch.exit();
+}
+
+#[test]
+fn computes_any_number_of_functions_over_any_types() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    // Each group has every value of 0..60 a hundred times, and NULL instead of 0.
+    let rows = 0..ROW_COUNT;
+    let value = |row: i64| (row % 60 != 0).then_some(row % 60);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(
+            rows.clone().map(|row| row / 60 % 10),
+        )),
+        Arc::new(StringViewArray::from_iter(rows.clone().map(|row| {
+            value(row).map(|value| format!("a text with number {value:02}"))
+        }))),
+        Arc::new(Float64Array::from_iter(
+            rows.clone()
+                .map(|row| value(row).map(|value| value as f64 / 4.0)),
+        )),
+        Arc::new(
+            Decimal64Array::from_iter(rows.clone().map(value))
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        ),
+        Arc::new(TimestampMicrosecondArray::from_iter(
+            rows.clone().map(value),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.clone().map(|row| value(row).map(|value| value > 30)),
+        )),
+        Arc::new(Date32Array::from_iter(
+            rows.map(|row| value(row).map(|value| value as i32)),
+        )),
+    ];
+    let sum = |column, column_type| ListedSlot::Sum {
+        column,
+        column_type,
+        farthest: Ghost::assume_new(),
+    };
+    let min = |column, column_type| ListedSlot::Min {
+        column,
+        column_type,
+    };
+    let max = |column, column_type| ListedSlot::Max {
+        column,
+        column_type,
+    };
+
+    let slots = vec![
+        ListedSlot::CountStar,
+        ListedSlot::Count { column: 1 },
+        min(1, ColumnType::Text),
+        max(1, ColumnType::Text),
+        sum(2, ColumnType::Float),
+        max(2, ColumnType::Float),
+        sum(3, ColumnType::Decimal64(2)),
+        sum(3, ColumnType::Decimal128(2)),
+        min(3, ColumnType::Decimal64(2)),
+        max(3, ColumnType::Decimal128(2)),
+        max(4, ColumnType::Timestamp),
+        max(4, ColumnType::TimestampNanoseconds),
+        min(5, ColumnType::Boolean),
+        max(5, ColumnType::Boolean),
+        max(6, ColumnType::Date),
+        ListedSlot::First {
+            column: 0,
+            column_type: ColumnType::Int64,
+        },
+        ListedSlot::AnyValue {
+            column: 0,
+            column_type: ColumnType::UInt64,
+        },
+    ];
+    let values = WithNulls {
+        slots: SlotList::<i128, false>::new(slots),
+    };
+    let groups = create_chain(&dispatch, columns).group_by(IntKey::<i64>::new(0), values);
+    let groups = collect_rows(groups);
+
+    let time = write_value(TimestampMicrosecondArray::from(vec![59]));
+    let date = write_value(Date32Array::from(vec![59]));
+    let expected = (0..10).map(|key| {
+        [
+            &format!("{key},6000,5900,a text with number 01,a text with number 59"),
+            "44250.0,14.75,1770.00,1770.00,0.01,0.59",
+            &format!("{time},{time},false,true,{date},{key},{key}"),
+        ]
+        .join(",")
+    });
+    assert_eq!(groups, sort_texts(expected));
+    dispatch.exit();
+}
+
+#[test]
+fn keeps_a_list_of_values_in_64_bits() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let column = |value: fn(i64) -> i64| -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values((0..ROW_COUNT).map(value)))
+    };
+    let columns = vec![column(|row| row % 100), column(|row| row / 100)];
+    let sum = |column, column_type| ListedSlot::Sum {
+        column,
+        column_type,
+        farthest: Ghost::assume_new(),
+    };
+    let sums = || {
+        vec![
+            ListedSlot::CountStar,
+            sum(0, ColumnType::Int8),
+            sum(0, ColumnType::UInt32),
+            sum(1, ColumnType::Int64),
+            sum(1, ColumnType::UInt16),
+            ListedSlot::Count { column: 1 },
+        ]
+    };
+    let mut sums_and_extremes = sums();
+    sums_and_extremes.push(ListedSlot::Max {
+        column: 1,
+        column_type: ColumnType::Timestamp,
+    });
+
+    let only_sums = WithoutNulls {
+        slots: SlotList::<i64, true>::new(sums()),
+    };
+    let only_sums =
+        create_chain(&dispatch, columns.clone()).group_by(IntKey::<i64>::new(0), only_sums);
+    let all = WithoutNulls {
+        slots: SlotList::<i64, false>::new(sums_and_extremes),
+    };
+    let all = create_chain(&dispatch, columns).group_by(IntKey::<i64>::new(0), all);
+
+    let time = write_value(TimestampMicrosecondArray::from(vec![599]));
+    let expected = (0..100).map(|key| format!("{key},600,{0},{0},179700,179700,600", key * 600));
+    assert_eq!(collect_rows(only_sums), sort_texts(expected.clone()));
+    let expected = expected.map(|group| format!("{group},{time}"));
+    assert_eq!(collect_rows(all), sort_texts(expected));
+    dispatch.exit();
+}
+
+#[test]
+fn returns_each_key_once_without_functions() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let texts = (0..ROW_COUNT).map(|row| format!("text {}", row % 500));
+    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
+
+    let groups =
+        create_chain(&dispatch, vec![texts]).group_by(StringKey { column: 0 }, NoValues {});
+
+    let expected = (0..500).map(|key| format!("text {key}"));
+    assert_eq!(collect_rows(groups), sort_texts(expected));
     dispatch.exit();
 }

@@ -66,6 +66,7 @@ pub enum ColumnType {
     Decimal64(i8),
     /// Decimals with this scale and up to 38 digits.
     Decimal128(i8),
+    Float,
     Text,
 }
 
@@ -99,6 +100,7 @@ impl ColumnType {
                 &&& has_scale(row, column, scale as int)
                 &&& row[column] matches Value::Decimal { digits, .. } ==> has_38_digits(digits)
             },
+            ColumnType::Float => is_null_or::<f64>(row, column),
             ColumnType::Text => is_null_or::<&[u8]>(row, column),
         }
     }
@@ -121,6 +123,7 @@ impl ColumnType {
             ColumnType::TimestampNanoseconds => DataType::Timestamp(TimeUnit::Nanosecond, None),
             ColumnType::Decimal64(scale) => DataType::Decimal64(DECIMAL64_MAX_PRECISION, scale),
             ColumnType::Decimal128(scale) => DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale),
+            ColumnType::Float => DataType::Float64,
             ColumnType::Text => DataType::Utf8View,
         }
     }

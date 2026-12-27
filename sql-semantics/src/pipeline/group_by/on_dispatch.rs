@@ -25,6 +25,8 @@ pub enum SlotInput {
     /// Only which rows of this column are NULL.
     Validity(usize),
     Values(ReadColumn),
+    /// The values of a type that the function cannot read, converted to one that it can.
+    Converted(ReadColumn, DataType),
 }
 
 pub struct SlotOnDispatch {
@@ -78,6 +80,11 @@ fn read_columns(batch: &RecordBatch, reads: &[SlotInput]) -> UnaryResult<RecordB
         SlotInput::Validity(column) => Ok(batch.column(*column).clone()),
         SlotInput::Values(ReadColumn { column, data_type }) => {
             convert_to_type(batch.column(*column), data_type)
+        }
+        SlotInput::Converted(ReadColumn { column, data_type }, read_type) => {
+            // The column can count in other units than `data_type` does.
+            let values = convert_to_type(batch.column(*column), data_type)?;
+            convert_to_type(&values, read_type)
         }
     });
     create_batch(columns.collect::<Result<_, _>>()?)

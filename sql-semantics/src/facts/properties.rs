@@ -365,62 +365,6 @@ proof fn aggregates_of_only_nulls_are_null(argument: Expression, group: Rows)
 {
 }
 
-/// Where each function has one right value, [`aggregate_to_any`] allows just the output of
-/// [`aggregate`].
-proof fn one_right_value_makes_one_right_output(
-    input: Rows,
-    groups: Seq<Expression>,
-    functions: Seq<AggregateFunction>,
-    output: Rows,
-)
-    requires
-        forall|i: int|
-            0 <= i < functions.len() ==> !((#[trigger] functions[i]) is SumOfFloats
-                || functions[i] is First || functions[i] is AnyValue),
-    ensures
-        aggregate_to_any(input, groups, functions)(output) <==> output == aggregate(
-            input,
-            groups,
-            functions,
-        ),
-{
-    let keys = find_group_keys(input, groups);
-    let exact = |key: Row| evaluate_aggregates(functions, select_group(input, groups, key));
-    assert(are_right_results(exact, input, groups, functions));
-    let rows_of = |results: spec_fn(Row) -> Row|
-        Multiset::from_set(keys.map(|key: Row| key + results(key)));
-    assert forall|results: spec_fn(Row) -> Row| #[trigger]
-        are_right_results(results, input, groups, functions) implies rows_of(results) == rows_of(
-        exact,
-    ) by {
-        assert forall|key: Row| #[trigger] keys.contains(key) implies results(key) == exact(
-            key,
-        ) by {
-            assert(results(key) =~= exact(key));
-        }
-        assert(keys.map(|key: Row| key + results(key)) =~= keys.map(|key: Row| key + exact(key)));
-    }
-    if groups.len() == 0 {
-        let no_key = Seq::<Value>::empty();
-        assert(select_group(input, groups, no_key) =~= input) by {
-            assert forall|row: Row| evaluate_group_key(groups, row) == no_key by {
-                assert(evaluate_group_key(groups, row) =~= no_key);
-            }
-        }
-        assert(no_key + exact(no_key) =~= exact(no_key));
-        let rows = keys.map(|key: Row| key + exact(key));
-        assert(keys.contains(no_key));
-        assert(rows.contains(no_key + exact(no_key)));
-        assert(rows =~= set![exact(no_key)]);
-        assert(rows_of(exact) =~= Multiset::singleton(exact(no_key)));
-    } else {
-        assert(keys.map(|key: Row| key + exact(key)) =~= keys.map(
-            |key: Row| key + evaluate_aggregates(functions, select_group(input, groups, key)),
-        ));
-    }
-    assert(aggregate(input, groups, functions) == rows_of(exact));
-}
-
 /// Two floats can be added up either way around, with or without a zero to start with.
 proof fn a_sum_of_floats_can_be_in_any_order(first: f64, second: f64, group: Rows)
     requires

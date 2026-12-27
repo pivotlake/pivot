@@ -19,6 +19,8 @@ use super::pivot_plan::{
     accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
 };
 #[cfg(verus_only)]
+use crate::facts::aggregated_values::one_right_value_makes_one_right_output;
+#[cfg(verus_only)]
 use crate::facts::arrivals::rows_of_workers_are_rows_of_items;
 #[cfg(verus_only)]
 use crate::facts::group_bags::projected_rows_have_the_same_counts;
@@ -325,6 +327,11 @@ pub fn answer_plan<T: Table>(
             a_service_is_a_text(row_groups, range, row);
         }
         services_are_counted_like_rows(rows_in_range(row_groups, range), key.columns());
+        one_right_value_makes_one_right_output(
+            services_in_range(row_groups, range),
+            read_columns(key.columns()),
+            count.functions(),
+        );
     }
     services.group_by(key, count)
 }
