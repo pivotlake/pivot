@@ -17,6 +17,7 @@ pub mod scan;
 
 mod large_orders;
 mod pricing_summary;
+mod waiting_suppliers;
 
 use std::sync::{Arc, LazyLock};
 
@@ -186,6 +187,11 @@ impl Literals {
         digits.parse().map_err(|_| malformed())
     }
 
+    /// Literal `index` as written: a string's content, a number's digits.
+    pub fn read_text(&self, index: usize) -> &str {
+        &self.0[index]
+    }
+
     /// Literal `index` as a whole number.
     pub fn read_integer(&self, index: usize) -> Result<i64, Error> {
         self.0[index]
@@ -237,9 +243,10 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 2] = [
+            let known: [(&str, RunStatement); 3] = [
                 (pricing_summary::STATEMENT, pricing_summary::run),
                 (large_orders::STATEMENT, large_orders::run),
+                (waiting_suppliers::STATEMENT, waiting_suppliers::run),
             ];
             known
                 .into_iter()
