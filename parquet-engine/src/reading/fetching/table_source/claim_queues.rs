@@ -3,12 +3,9 @@
 //! and the queues of both kinds that the NUMA nodes have in a source of the
 //! scan's work.
 
-use super::claims::{PlannedItem, ScanClaim};
-use super::scan_queues::ScanQueues;
-use super::speculation::SpeculationTicket;
+use super::claims::PlannedItem;
 use crate::types::metadata::QueryRowGroupMetadata;
 use crossbeam_deque::Injector;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A planned queue per NUMA node.
@@ -104,7 +101,10 @@ impl SourceQueues {
     /// The queue of row groups with pinned deletes of `node`: `None` for a
     /// scan with no data file whose deleted positions are still to be read,
     /// which has no such queue.
-    fn find_pinned_deletes_queue(&self, node: usize) -> Option<&Injector<QueryRowGroupMetadata>> {
+    pub(super) fn find_pinned_deletes_queue(
+        &self,
+        node: usize,
+    ) -> Option<&Injector<QueryRowGroupMetadata>> {
         let queues = &self.row_groups_with_pinned_deletes;
         (!queues.is_empty()).then(|| &queues[node])
     }
@@ -128,68 +128,6 @@ impl SourceQueues {
         queue.is_some_and(|queue| !queue.is_empty())
     }
 
-    /// Claim from the queues of `node` for a worker of it: a row group with
-    /// pinned deletes when the node has one, the next planned item
-    /// otherwise. One attempt at one queue (see [`claim_one`]), so a queue
-    /// of row groups with pinned deletes that is not empty is the only one
-    /// tried, whatever comes of it. `queues` are the scan's, which this
-    /// source is one of.
-    pub(super) fn claim_from_own_node(
-        &self,
-        queues: &Arc<ScanQueues>,
-        node: usize,
-        custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<ScanClaim> {
-        if let Some(pinned_deletes_queue) = self.find_pinned_deletes_queue(node)
-            && !pinned_deletes_queue.is_empty()
-        {
-            return claim_one(queues, pinned_deletes_queue, |row_group, ticket| {
-                ScanClaim::admit_row_group_with_pinned_deletes(
-                    queues,
-                    row_group,
-                    ticket,
-                    node,
-                    custom_stat_sender,
-                )
-            });
-        }
-        claim_one(queues, &self.planned[node], |next, ticket| {
-            ScanClaim::admit_planned(queues, next, ticket, node, custom_stat_sender)
-        })
-    }
-
-    /// Claim for a worker of `node` from the queues of every node: a row
-    /// group with pinned deletes of any node before a planned item of any,
-    /// and within each the queue of `node` first (see
-    /// [`claim_from_any_node`]). `queues` are the scan's, which this source
-    /// is one of.
-    pub(super) fn claim_from_every_node(
-        &self,
-        queues: &Arc<ScanQueues>,
-        node: usize,
-        custom_stat_sender: &dispatch::CustomStatSender,
-    ) -> Option<ScanClaim> {
-        claim_from_any_node(
-            queues,
-            &self.row_groups_with_pinned_deletes,
-            node,
-            |row_group, ticket| {
-                ScanClaim::admit_row_group_with_pinned_deletes(
-                    queues,
-                    row_group,
-                    ticket,
-                    node,
-                    custom_stat_sender,
-                )
-            },
-        )
-        .or_else(|| {
-            claim_from_any_node(queues, &self.planned, node, |next, ticket| {
-                ScanClaim::admit_planned(queues, next, ticket, node, custom_stat_sender)
-            })
-        })
-    }
-
     /// Whether no node has a planned item left to claim.
     pub(super) fn is_planned_empty(&self) -> bool {
         self.planned.iter().all(|queue| queue.is_empty())
@@ -207,68 +145,6 @@ impl SourceQueues {
     pub(super) fn is_empty_at(&self, node: usize) -> bool {
         self.planned[node].is_empty() && !self.has_row_groups_with_pinned_deletes_at(node)
     }
-}
-
-/// Claim one item of `queue`, a queue of `node`'s or another node's, for a
-/// worker of `node`: `None` when the scan is throttled, the queue is empty or
-/// another worker was at it, or the item claimed was pruned. A single
-/// attempt, so a hot loop does not spin on a queue another worker is at;
-/// the next call tries again.
-fn claim_one<T, C>(
-    queues: &ScanQueues,
-    queue: &impl ClaimQueue<T>,
-    admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<C>,
-) -> Option<C> {
-    // This pre-check is a plain load; once the queue drains (every pass
-    // for the rest of the query) it avoids a write to what the queue's
-    // workers share per call.
-    if queue.is_empty() {
-        return None;
-    }
-    let ticket = queues.acquire_speculation_ticket()?;
-    // With no item taken, dropping the ticket releases its reservation; the
-    // next call tries again.
-    let item = queue.try_take()?;
-    admit(item, ticket)
-}
-
-/// Claim from the queues of every node, the one of `node` first, until an
-/// item is admitted: `None` when the scan is throttled or every queue is
-/// drained.
-fn claim_from_any_node<T, C>(
-    queues: &ScanQueues,
-    node_queues: &[impl ClaimQueue<T>],
-    node: usize,
-    mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<C>,
-) -> Option<C> {
-    let queue_count = node_queues.len();
-    // A ticket is acquired only once a non-empty queue is found; an attempt
-    // another worker defeated, or a queue drained under us, carries it to
-    // the next attempt rather than bouncing the reservation off the gate.
-    let mut ticket = None;
-    for offset in 0..queue_count {
-        let queue = &node_queues[(node + offset) % queue_count];
-        // An attempt that takes nothing comes back here: a drained queue
-        // ends the loop, and one another worker was at is tried again.
-        while !queue.is_empty() {
-            let held = match ticket.take() {
-                Some(held) => held,
-                None => queues.acquire_speculation_ticket()?,
-            };
-            match queue.try_take() {
-                Some(item) => {
-                    // A pruned item released the ticket; keep claiming
-                    // (back through the gate) rather than handing the
-                    // worker a no-op.
-                    if let Some(claimed) = admit(item, held) {
-                        return Some(claimed);
-                    }
-                }
-                None => ticket = Some(held),
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

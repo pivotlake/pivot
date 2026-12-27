@@ -354,8 +354,8 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     /// fetcher takes the claim.
     fn try_recv(&self) -> Option<ScanClaim> {
         let queues = self.queues.get()?;
-        queues.expected_in_memory.claim_from_own_node(
-            queues,
+        queues.claim_from_own_node(
+            &queues.expected_in_memory,
             self.numa_node_idx,
             &self.custom_stat_sender,
         )
@@ -375,8 +375,8 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     /// takes the row group it is held for comes to it.
     fn steal(&self) -> Option<ScanClaim> {
         let queues = self.queues.get()?;
-        let claimed = queues.expected_in_memory.claim_from_every_node(
-            queues,
+        let claimed = queues.claim_from_every_node(
+            &queues.expected_in_memory,
             self.numa_node_idx,
             &self.custom_stat_sender,
         );
@@ -432,8 +432,8 @@ impl Receiver<ScanClaim> for ReadInjector {
         if Self::must_wait_for_in_memory_work(queues) {
             return None;
         }
-        queues.expected_reads.claim_from_own_node(
-            queues,
+        queues.claim_from_own_node(
+            &queues.expected_reads,
             self.numa_node_idx,
             &self.custom_stat_sender,
         )
@@ -445,8 +445,8 @@ impl Receiver<ScanClaim> for ReadInjector {
         if Self::must_wait_for_in_memory_work(queues) {
             return None;
         }
-        queues.expected_reads.claim_from_every_node(
-            queues,
+        queues.claim_from_every_node(
+            &queues.expected_reads,
             self.numa_node_idx,
             &self.custom_stat_sender,
         )

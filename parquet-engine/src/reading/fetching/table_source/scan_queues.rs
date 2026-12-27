@@ -1,9 +1,9 @@
-//! A table scan's queues: everything the scan still has to claim, how the
-//! queues are filled, and each worker's handle onto them for reading deleted
-//! positions.
+//! A table scan's queues: everything the scan still has to claim, how its
+//! workers claim it, how the queues are filled, and each worker's handle onto
+//! them for reading deleted positions.
 
-use super::claim_queues::{PrefilledQueue, SourceQueues};
-use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem};
+use super::claim_queues::{ClaimQueue, PrefilledQueue, SourceQueues};
+use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem, ScanClaim};
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
 use crate::reading::deleted_positions::{DeletedRowsKey, FetchedPositions};
@@ -203,6 +203,128 @@ impl ScanQueues {
                 dispatch::waker::waker_set().notify_one_near(node);
             }
         }
+    }
+
+    /// Claim from the queues `node` has in `source`, one of the scan's two
+    /// sources, for a worker of the node: a row group with pinned deletes
+    /// when the node has one, the next planned item otherwise. One attempt
+    /// at one queue (see [`Self::claim_one`]), so a queue of row groups with
+    /// pinned deletes that is not empty is the only one tried, whatever
+    /// comes of it.
+    pub(super) fn claim_from_own_node(
+        self: &Arc<Self>,
+        source: &SourceQueues,
+        node: usize,
+        custom_stat_sender: &dispatch::CustomStatSender,
+    ) -> Option<ScanClaim> {
+        if let Some(pinned_deletes_queue) = source.find_pinned_deletes_queue(node)
+            && !pinned_deletes_queue.is_empty()
+        {
+            return self.claim_one(pinned_deletes_queue, |row_group, ticket| {
+                ScanClaim::admit_row_group_with_pinned_deletes(
+                    self,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                )
+            });
+        }
+        self.claim_one(&source.planned[node], |next, ticket| {
+            ScanClaim::admit_planned(self, next, ticket, node, custom_stat_sender)
+        })
+    }
+
+    /// Claim for a worker of `node` from the queues every node has in
+    /// `source`, one of the scan's two sources: a row group with pinned
+    /// deletes of any node before a planned item of any, and within each
+    /// the queue of `node` first (see [`Self::claim_from_any_node`]).
+    pub(super) fn claim_from_every_node(
+        self: &Arc<Self>,
+        source: &SourceQueues,
+        node: usize,
+        custom_stat_sender: &dispatch::CustomStatSender,
+    ) -> Option<ScanClaim> {
+        self.claim_from_any_node(
+            &source.row_groups_with_pinned_deletes,
+            node,
+            |row_group, ticket| {
+                ScanClaim::admit_row_group_with_pinned_deletes(
+                    self,
+                    row_group,
+                    ticket,
+                    node,
+                    custom_stat_sender,
+                )
+            },
+        )
+        .or_else(|| {
+            self.claim_from_any_node(&source.planned, node, |next, ticket| {
+                ScanClaim::admit_planned(self, next, ticket, node, custom_stat_sender)
+            })
+        })
+    }
+
+    /// Claim one item of `queue`, a queue of `node`'s or another node's, for a
+    /// worker of `node`: `None` when the scan is throttled, the queue is empty or
+    /// another worker was at it, or the item claimed was pruned. A single
+    /// attempt, so a hot loop does not spin on a queue another worker is at;
+    /// the next call tries again.
+    fn claim_one<T>(
+        &self,
+        queue: &impl ClaimQueue<T>,
+        admit: impl FnOnce(T, SpeculationTicket<'_>) -> Option<ScanClaim>,
+    ) -> Option<ScanClaim> {
+        // This pre-check is a plain load; once the queue drains (every pass
+        // for the rest of the query) it avoids a write to what the queue's
+        // workers share per call.
+        if queue.is_empty() {
+            return None;
+        }
+        let ticket = self.acquire_speculation_ticket()?;
+        // With no item taken, dropping the ticket releases its reservation; the
+        // next call tries again.
+        let item = queue.try_take()?;
+        admit(item, ticket)
+    }
+
+    /// Claim from the queues of every node, the one of `node` first, until an
+    /// item is admitted: `None` when the scan is throttled or every queue is
+    /// drained.
+    fn claim_from_any_node<T>(
+        &self,
+        node_queues: &[impl ClaimQueue<T>],
+        node: usize,
+        mut admit: impl FnMut(T, SpeculationTicket<'_>) -> Option<ScanClaim>,
+    ) -> Option<ScanClaim> {
+        let queue_count = node_queues.len();
+        // A ticket is acquired only once a non-empty queue is found; an attempt
+        // another worker defeated, or a queue drained under us, carries it to
+        // the next attempt rather than bouncing the reservation off the gate.
+        let mut ticket = None;
+        for offset in 0..queue_count {
+            let queue = &node_queues[(node + offset) % queue_count];
+            // An attempt that takes nothing comes back here: a drained queue
+            // ends the loop, and one another worker was at is tried again.
+            while !queue.is_empty() {
+                let held = match ticket.take() {
+                    Some(held) => held,
+                    None => self.acquire_speculation_ticket()?,
+                };
+                match queue.try_take() {
+                    Some(item) => {
+                        // A pruned item released the ticket; keep claiming
+                        // (back through the gate) rather than handing the
+                        // worker a no-op.
+                        if let Some(claimed) = admit(item, held) {
+                            return Some(claimed);
+                        }
+                    }
+                    None => ticket = Some(held),
+                }
+            }
+        }
+        None
     }
 
     /// Claim a row group with pinned deletes, one of a data file whose
