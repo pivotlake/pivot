@@ -17,7 +17,7 @@ use dispatch::{
 
 use super::Error;
 use crate::thrift::general::Encoding;
-use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
+use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::page::{DataPage, DecompressedPage, DecompressedPageType};
 use crate::{DecompressorFactory, IndexerFactory, ParquetTable, RowGroupFetcherFactory};
 
@@ -59,6 +59,33 @@ impl ColumnChunkPages {
     }
 }
 
+#[cfg(test)]
+impl ColumnChunkPages {
+    /// A chunk without a dictionary or definition levels, from each data
+    /// page's encoding, value count and body.
+    pub fn from_page_bodies(pages: Vec<(Encoding, usize, Vec<u8>)>) -> Self {
+        let pages = pages
+            .into_iter()
+            .map(|(encoding, value_count, body)| DataPage {
+                header: crate::thrift::headers::DataPageHeader {
+                    num_values: value_count as i32,
+                    encoding,
+                    definition_level_encoding: Encoding::RLE,
+                    repetition_level_encoding: Encoding::RLE,
+                    statistics: None,
+                },
+                data: vec![Bytes::from(body)],
+                filter_mask: None,
+            })
+            .collect();
+        Self {
+            dictionary: None,
+            pages,
+            has_definition_levels: false,
+        }
+    }
+}
+
 struct RowGroupContents {
     metadata: QueryRowGroupMetadata,
     /// The table column each entry of `chunks` holds.
@@ -83,13 +110,17 @@ impl RowGroupPages {
     /// The bounds this row group's statistics give the integer or decimal
     /// column `column`, a decimal's as its unscaled values.
     pub fn read_integer_bounds(&self, column: usize) -> Result<(i64, i64), Error> {
+        Self::read_bounds_of(self.0.metadata.get_metadata(), column)
+    }
+
+    /// The bounds the statistics of `row_group` give its integer or decimal
+    /// column `column`, a decimal's as its unscaled values.
+    pub fn read_bounds_of(
+        row_group: &RowGroupMetadata,
+        column: usize,
+    ) -> Result<(i64, i64), Error> {
         let missing = || Error::Unsupported(format!("column {column} has no integer bounds"));
-        let statistics = self
-            .0
-            .metadata
-            .get_metadata()
-            .column_statistics(column)
-            .ok_or_else(missing)?;
+        let statistics = row_group.column_statistics(column).ok_or_else(missing)?;
         let read_bound = |bound: Option<Scalar<ArrayRef>>| -> Option<i64> {
             let array = bound?.into_inner();
             let values = array.as_any();
@@ -277,10 +308,23 @@ type Refusal = Arc<OnceLock<String>>;
 #[derive(Clone)]
 struct RowGroupClaims {
     table: Arc<ParquetTable>,
+    /// The row groups to hand out, by their position in the table; every
+    /// row group when `None`.
+    selected: Option<Arc<[usize]>>,
     projection: Arc<Projection>,
-    /// The next row group to hand out; past the table's end once all are.
+    /// How many row groups were handed out; more than there are once all
+    /// are.
     next: Arc<AtomicUsize>,
     refusal: Refusal,
+}
+
+impl RowGroupClaims {
+    fn count_row_groups(&self) -> usize {
+        match &self.selected {
+            Some(selected) => selected.len(),
+            None => self.table.row_groups().len(),
+        }
+    }
 }
 
 impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupClaims {
@@ -293,16 +337,19 @@ impl RootChannelFactory<QueryRowGroupMetadata> for RowGroupClaims {
 
 impl Receiver<QueryRowGroupMetadata> for RowGroupClaims {
     fn is_empty(&self) -> bool {
-        self.next.load(Ordering::Relaxed) >= self.table.row_groups().len()
-            || self.refusal.get().is_some()
+        self.next.load(Ordering::Relaxed) >= self.count_row_groups() || self.refusal.get().is_some()
     }
 
     fn try_recv(&self) -> Option<QueryRowGroupMetadata> {
         if self.is_empty() {
             return None;
         }
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
-        (index < self.table.row_groups().len()).then(|| {
+        let claimed = self.next.fetch_add(1, Ordering::Relaxed);
+        (claimed < self.count_row_groups()).then(|| {
+            let index = match &self.selected {
+                Some(selected) => selected[claimed],
+                None => claimed,
+            };
             QueryRowGroupMetadata::new(
                 &self.table,
                 index,
@@ -389,10 +436,23 @@ pub fn scan_row_groups<C: RowGroupConsumer>(
     columns: &[usize],
     create_consumer: impl Fn() -> C,
 ) -> Result<Vec<C>, Error> {
+    scan_some_row_groups(dispatcher, table, None, columns, create_consumer)
+}
+
+/// [`scan_row_groups`] over the row groups at the positions `selected` of
+/// `table` only, or over all of them when `None`.
+pub fn scan_some_row_groups<C: RowGroupConsumer>(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    selected: Option<Vec<usize>>,
+    columns: &[usize],
+    create_consumer: impl Fn() -> C,
+) -> Result<Vec<C>, Error> {
     let workers = dispatcher.worker_count();
     let topology = dispatcher.topology();
     let claims = RowGroupClaims {
         table: Arc::clone(table),
+        selected: selected.map(Arc::from),
         projection: Arc::new(Projection::columns(columns.iter().copied())),
         next: Arc::new(AtomicUsize::new(0)),
         refusal: Refusal::default(),

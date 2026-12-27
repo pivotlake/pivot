@@ -264,8 +264,10 @@ impl NarrowLanes {
 }
 
 impl DeltaDecoder {
-    /// Decodes the next `out.len()` values of a page whose values all lie in
-    /// `0..=u32::MAX`. The page must hold them.
+    /// Decodes the low 32 bits of the next `out.len()` values, which are the
+    /// values themselves in a page whose values all lie in `0..=u32::MAX`.
+    /// The page must hold them. A page is read with this or with
+    /// [`Self::read`], not both.
     #[inline]
     pub fn read_u32(&mut self, out: &mut [u32]) {
         debug_assert!(out.len() <= self.remaining);
@@ -323,6 +325,16 @@ impl DeltaDecoder {
             (1u128 << width) - 1
         };
         ((value >> (bit & 7)) & mask) as u64
+    }
+
+    /// Where the bytes after the page's packed values start. Meaningful once
+    /// every value has been read.
+    pub fn find_end(&self) -> usize {
+        if self.miniblock >= self.miniblocks_per_block {
+            return self.position;
+        }
+        let width = usize::from(self.widths[self.miniblock]);
+        self.position + (self.values_per_miniblock * width).div_ceil(8)
     }
 
     /// Prefetches the bytes the next `count` values are packed in, taking
@@ -420,6 +432,19 @@ mod tests {
 
         let expected: Vec<u32> = values.iter().map(|&value| value as u32).collect();
         assert_eq!([first, second].concat(), expected);
+    }
+
+    #[test]
+    fn the_bytes_after_the_packed_values_are_found() {
+        let values: Vec<i64> = (0..21).map(|index| index * index).collect();
+        let mut page = encode(&values);
+        let packed_len = page.len();
+        page.extend_from_slice(b"what follows");
+        let mut decoder = DeltaDecoder::new(Bytes::copy_from_slice(&page));
+
+        decoder.read(&mut [0i64; 21]);
+
+        assert_eq!(decoder.find_end(), packed_len);
     }
 
     #[test]

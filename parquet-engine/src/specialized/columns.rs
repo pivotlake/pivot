@@ -1,5 +1,7 @@
-//! Readers over one column chunk's pages, a batch of rows at a time, and its
-//! dictionary page.
+//! Readers over one column chunk's pages, a batch of rows at a time, its
+//! dictionary page, and its byte-array values.
+
+use bytes::Bytes;
 
 use super::Error;
 use super::bits::Unpacked;
@@ -76,6 +78,41 @@ impl<'a> IndexReader<'a> {
         // The caller's next batch is most likely this size again.
         if let Some(decoder) = &self.decoder {
             decoder.prefetch_next(out.len().min(self.left_in_page));
+        }
+    }
+}
+
+impl IndexReader<'_> {
+    /// Advances past the next `count` indices, which the chunk must hold.
+    pub fn skip(&mut self, mut count: usize) {
+        while count > 0 {
+            if self.left_in_page == 0 {
+                let page = self
+                    .pages
+                    .next()
+                    .expect("the chunk holds the rows asked for");
+                self.left_in_page = page.header.num_values as usize;
+                self.decoder = Some(HybridDecoder::new(self.chunk.slice_page_values(page)));
+                continue;
+            }
+            let skipped = count.min(self.left_in_page);
+            self.decoder.as_mut().expect("a page is open").skip(skipped);
+            self.left_in_page -= skipped;
+            count -= skipped;
+        }
+    }
+
+    /// Appends to `out` the indices at `rows`, which are rows of the chunk
+    /// in ascending order, counted from the reader's next row. Leaves the
+    /// reader after the last of them.
+    pub fn read_rows<T: Unpacked>(&mut self, rows: &[usize], out: &mut Vec<T>) {
+        let mut next_row = 0;
+        for &row in rows {
+            self.skip(row - next_row);
+            let mut index = [T::default()];
+            self.read(&mut index);
+            out.push(index[0]);
+            next_row = row + 1;
         }
     }
 }
@@ -165,6 +202,106 @@ impl<'a> DeltaReader<'a> {
     }
 }
 
+/// The values of a `DELTA_LENGTH_BYTE_ARRAY` column chunk, with every
+/// value's place worked out up front so that any row's value can be taken.
+pub struct ByteArrayChunk {
+    pages: Vec<ByteArrayPage>,
+}
+
+struct ByteArrayPage {
+    first_row: usize,
+    /// The page's values end to end, after its packed lengths.
+    bytes: Bytes,
+    /// Where each value ends in `bytes`; a value starts where the one before
+    /// it ends.
+    ends: Vec<u32>,
+}
+
+impl ByteArrayChunk {
+    /// Fails for a chunk with a page in another encoding.
+    pub fn read(chunk: &ColumnChunkPages) -> Result<Self, Error> {
+        let mut pages = Vec::with_capacity(chunk.pages.len());
+        let mut first_row = 0;
+        let mut lengths = Vec::new();
+        for page in &chunk.pages {
+            if page.header.encoding != Encoding::DELTA_LENGTH_BYTE_ARRAY {
+                return Err(Error::Unsupported(format!(
+                    "expected length-prefixed delta pages, found {}",
+                    page.header.encoding
+                )));
+            }
+            let body = chunk.slice_page_values(page);
+            let mut decoder = DeltaDecoder::new(body.clone());
+            lengths.clear();
+            lengths.resize(page.header.num_values as usize, 0i64);
+            decoder.read(&mut lengths);
+            let mut end = 0u32;
+            let ends = lengths
+                .iter()
+                .map(|length| {
+                    end += *length as u32;
+                    end
+                })
+                .collect();
+            pages.push(ByteArrayPage {
+                first_row,
+                bytes: body.slice(decoder.find_end()..),
+                ends,
+            });
+            first_row += lengths.len();
+        }
+        Ok(Self { pages })
+    }
+
+    /// The value of row `row`, which the chunk must hold.
+    pub fn read_value(&self, row: usize) -> &[u8] {
+        let page_index = self.pages.partition_point(|page| page.first_row <= row) - 1;
+        let page = &self.pages[page_index];
+        let value = row - page.first_row;
+        let start = if value == 0 { 0 } else { page.ends[value - 1] };
+        &page.bytes[start as usize..page.ends[value] as usize]
+    }
+}
+
+impl DeltaReader<'_> {
+    /// Appends to `out` the values at `rows`, which are rows of the chunk in
+    /// ascending order, counted from the reader's next row. Decodes up to
+    /// the last of them and leaves the reader after it.
+    pub fn read_rows(&mut self, rows: &[usize], out: &mut Vec<i64>) {
+        self.pick_rows(rows, Self::read, out);
+    }
+
+    /// [`Self::read_rows`] for a chunk whose values all lie in
+    /// `0..=u32::MAX`.
+    pub fn read_u32_rows(&mut self, rows: &[usize], out: &mut Vec<u32>) {
+        self.pick_rows(rows, Self::read_u32, out);
+    }
+
+    fn pick_rows<T: Copy + Default>(
+        &mut self,
+        rows: &[usize],
+        read: fn(&mut Self, &mut [T]),
+        out: &mut Vec<T>,
+    ) {
+        const BATCH_ROWS: usize = 2048;
+        let Some(&last_row) = rows.last() else {
+            return;
+        };
+        let mut batch = [T::default(); BATCH_ROWS];
+        let mut batch_start = 0;
+        let mut picked = 0;
+        while batch_start <= last_row {
+            let count = (last_row + 1 - batch_start).min(BATCH_ROWS);
+            read(self, &mut batch[..count]);
+            while picked < rows.len() && rows[picked] < batch_start + count {
+                out.push(batch[rows[picked] - batch_start]);
+                picked += 1;
+            }
+            batch_start += count;
+        }
+    }
+}
+
 impl ColumnChunkPages {
     fn dictionary_bytes(&self) -> Result<(usize, &[u8]), Error> {
         let (entries, bytes) = self
@@ -220,5 +357,59 @@ impl ColumnChunkPages {
             position += length;
         }
         Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chosen_rows_are_read_from_a_delta_chunk() {
+        // Twenty values from 5 in steps of 3: blocks of 8 whose differences
+        // all equal the block's smallest, so none are packed.
+        let page = vec![8, 2, 20, 10, 6, 0, 0, 6, 0, 0, 6, 0, 0];
+        let chunk =
+            ColumnChunkPages::from_page_bodies(vec![(Encoding::DELTA_BINARY_PACKED, 20, page)]);
+        let mut values = Vec::new();
+
+        DeltaReader::new(&chunk)
+            .unwrap()
+            .read_rows(&[0, 7, 19], &mut values);
+
+        assert_eq!(values, [5, 26, 62]);
+    }
+
+    #[test]
+    fn chosen_rows_are_read_from_an_index_chunk() {
+        // Three-bit indices: a run of six 5s, then eight packed 0..=7.
+        let page = vec![3, 12, 5, 3, 0b1000_1000, 0b1100_0110, 0b1111_1010];
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(Encoding::RLE_DICTIONARY, 14, page)]);
+        let mut indices: Vec<u8> = Vec::new();
+
+        IndexReader::new(&chunk, 8)
+            .unwrap()
+            .read_rows(&[1, 6, 9, 13], &mut indices);
+
+        assert_eq!(indices, [5, 0, 3, 7]);
+    }
+
+    #[test]
+    fn any_row_of_a_byte_array_chunk_is_read() {
+        // Lengths 1, 3, 2 and then, in a second page, a single 2.
+        let mut first_page = vec![8, 2, 3, 2, 1, 8, 8, 3, 0, 0, 0];
+        first_page.extend_from_slice(b"abbbcc");
+        let mut second_page = vec![8, 2, 1, 4];
+        second_page.extend_from_slice(b"zz");
+        let chunk = ColumnChunkPages::from_page_bodies(vec![
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, first_page),
+            (Encoding::DELTA_LENGTH_BYTE_ARRAY, 1, second_page),
+        ]);
+
+        let values = ByteArrayChunk::read(&chunk).unwrap();
+
+        assert_eq!(values.read_value(1), b"bbb");
+        assert_eq!(values.read_value(2), b"cc");
+        assert_eq!(values.read_value(3), b"zz");
     }
 }

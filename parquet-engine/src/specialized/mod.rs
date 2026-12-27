@@ -15,6 +15,7 @@ pub mod hybrid;
 pub mod result;
 pub mod scan;
 
+mod large_orders;
 mod pricing_summary;
 
 use std::sync::{Arc, LazyLock};
@@ -66,6 +67,24 @@ impl QueryContext<'_> {
             .ok_or_else(|| Error::Unsupported(format!("{table} is not kept in Parquet files")))?
             .downcast::<ParquetTable>()
             .map_err(|_| Error::Unsupported(format!("{table} has row groups of another kind")))
+    }
+
+    /// How many digits the decimal column at `column` of `table` keeps after
+    /// its point; none for a column of whole numbers.
+    pub fn find_scale(&self, table: &ParquetTable, column: usize) -> Result<u32, Error> {
+        match table.schema().field(column).data_type() {
+            DataType::Decimal32(_, scale)
+            | DataType::Decimal64(_, scale)
+            | DataType::Decimal128(_, scale)
+                if *scale >= 0 =>
+            {
+                Ok(*scale as u32)
+            }
+            DataType::Int32 | DataType::Int64 => Ok(0),
+            other => Err(Error::Unsupported(format!(
+                "column {column} is of type {other}, not a number"
+            ))),
+        }
     }
 
     /// The position of the column named `name` in `table`.
@@ -153,6 +172,20 @@ impl Literals {
         )))
     }
 
+    /// Literal `index`, a number with at most `scale` digits after its
+    /// point, as a count of its smallest units.
+    pub fn read_decimal(&self, index: usize, scale: u32) -> Result<i64, Error> {
+        let malformed = || Error::Unsupported(format!("{} is not a number", self.0[index]));
+        let (whole, fraction) = self.0[index]
+            .split_once('.')
+            .unwrap_or((&self.0[index], ""));
+        if fraction.len() > scale as usize {
+            return Err(malformed());
+        }
+        let digits = format!("{whole}{fraction:0<width$}", width = scale as usize);
+        digits.parse().map_err(|_| malformed())
+    }
+
     /// Literal `index` as a whole number.
     pub fn read_integer(&self, index: usize) -> Result<i64, Error> {
         self.0[index]
@@ -204,8 +237,10 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 1] =
-                [(pricing_summary::STATEMENT, pricing_summary::run)];
+            let known: [(&str, RunStatement); 2] = [
+                (pricing_summary::STATEMENT, pricing_summary::run),
+                (large_orders::STATEMENT, large_orders::run),
+            ];
             known
                 .into_iter()
                 .map(|(statement, run)| (StatementShape::parse(statement).skeleton, run))
@@ -253,6 +288,16 @@ mod tests {
         let found = SpecializedQuery::find(&statement);
 
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn a_number_is_read_in_the_units_of_its_column() {
+        let statement = large_orders::STATEMENT.replace("> 300", "> 312.5");
+
+        let found = SpecializedQuery::find(&statement).expect("the statement is known");
+
+        assert_eq!(found.literals.read_decimal(0, 2).unwrap(), 31_250);
+        assert!(found.literals.read_decimal(0, 0).is_err());
     }
 
     #[test]

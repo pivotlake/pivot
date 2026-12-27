@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StringArray, StringViewArray,
+    ArrayRef, Date32Array, Decimal64Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 
@@ -57,6 +57,20 @@ impl ResultValues {
                 (DataType::Decimal128(precision, scale), ResultValues::Decimal(decimals)) => {
                     Arc::new(
                         Decimal128Array::from(decimals)
+                            .with_precision_and_scale(*precision, *scale)
+                            .map_err(|error| Error::Unsupported(error.to_string()))?,
+                    )
+                }
+                (DataType::Decimal64(precision, scale), ResultValues::Decimal(decimals)) => {
+                    let narrowed: Vec<i64> = decimals
+                        .into_iter()
+                        .map(i64::try_from)
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| {
+                            Error::Unsupported(format!("result column {name} does not fit 64 bits"))
+                        })?;
+                    Arc::new(
+                        Decimal64Array::from(narrowed)
                             .with_precision_and_scale(*precision, *scale)
                             .map_err(|error| Error::Unsupported(error.to_string()))?,
                     )
