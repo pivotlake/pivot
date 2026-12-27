@@ -14,6 +14,7 @@ pub mod columns;
 pub mod delta;
 pub mod huge;
 pub mod hybrid;
+pub mod index_set;
 pub mod result;
 pub mod scan;
 

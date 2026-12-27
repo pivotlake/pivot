@@ -12,6 +12,7 @@ use arrow_array::RecordBatch;
 
 use super::ascending::AscendingKeys;
 use super::columns::{IndexPicker, IndexReader};
+use super::index_set::IndexSet;
 use super::result::ResultValues;
 use super::scan::{RowGroupConsumer, RowGroupPages, scan_row_groups};
 use super::{Error, Literals, QueryContext};
@@ -74,7 +75,7 @@ struct OrderConsumer {
     end_date: i32,
     codes: Arc<PriorityCodes>,
     runs: Vec<OrderRun>,
-    rows_in_range: Vec<usize>,
+    rows_in_range: Vec<u32>,
     priority_indices: Vec<u8>,
 }
 
@@ -91,9 +92,8 @@ impl RowGroupConsumer for OrderConsumer {
             return Ok(());
         }
 
-        // Every row is written here and kept if its date is in range, so
-        // that no branch depends on the data.
-        self.rows_in_range.resize(rows + 1, 0);
+        let dates_in_range = IndexSet::new(&is_in_range);
+        self.rows_in_range.resize(rows, 0);
         let mut in_range_count = 0;
         let mut date_reader = IndexReader::new(date_chunk, 16)?;
         let mut date_indices = [0u16; BATCH_ROWS];
@@ -108,10 +108,11 @@ impl RowGroupConsumer for OrderConsumer {
                     "an index points past its dictionary".into(),
                 ));
             }
-            for (row, date_index) in date_indices.iter().enumerate() {
-                self.rows_in_range[in_range_count] = batch_start + row;
-                in_range_count += usize::from(is_in_range[usize::from(*date_index)]);
-            }
+            in_range_count += dates_in_range.find_members(
+                date_indices,
+                batch_start as u32,
+                &mut self.rows_in_range[in_range_count..],
+            );
             batch_start += count;
         }
         let rows_in_range = &self.rows_in_range[..in_range_count];
@@ -130,7 +131,7 @@ impl RowGroupConsumer for OrderConsumer {
         let mut keys = AscendingKeys::new(row_group.column(self.order_key)?, lowest_key)?;
         let key_offsets = rows_in_range
             .iter()
-            .map(|row| keys.read_at(*row))
+            .map(|row| keys.read_at(*row as usize))
             .collect::<Result<Vec<u32>, Error>>()?;
         if !key_offsets.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(Error::Unsupported("two orders share a key".into()));
@@ -142,13 +143,13 @@ impl RowGroupConsumer for OrderConsumer {
             .iter()
             .map(|priority| self.codes.find_code(priority))
             .collect::<Result<_, _>>()?;
-        self.priority_indices.resize(last_row + 1, 0);
+        self.priority_indices.resize(*last_row as usize + 1, 0);
         IndexReader::new(priority_chunk, 8)?.read(&mut self.priority_indices);
         let priorities = rows_in_range
             .iter()
             .map(|row| {
                 code_of_index
-                    .get(usize::from(self.priority_indices[*row]))
+                    .get(usize::from(self.priority_indices[*row as usize]))
                     .copied()
                     .ok_or_else(|| Error::Unsupported("an index points past its dictionary".into()))
             })

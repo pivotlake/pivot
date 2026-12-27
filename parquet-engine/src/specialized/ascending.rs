@@ -2,14 +2,18 @@
 //! as the keys of a table stored in key order do.
 //!
 //! The values are walked a miniblock at a time. Ascending values that lie
-//! close together have small differences, so a miniblock is kept as 16-bit
-//! distances from the value before it, which are summed sixteen to a step,
-//! and a value is found in it by counting the distances below it.
+//! close together have small differences, so a miniblock's values are
+//! handled as 16-bit distances from the value before it. Walking sums the
+//! differences sixteen at a time and keeps the distance after each sixteen;
+//! the distances inside a sixteen are worked out only for the sixteen a
+//! value is looked for in.
 
 use bytes::Bytes;
 
 use super::Error;
-use super::bits::{MAX_WORD_WIDTH, read_bits, read_uvarint, read_zigzag_varint, unpack};
+use super::bits::{
+    MAX_WORD_WIDTH, read_bits, read_uvarint, read_zigzag_varint, sum_running_sixteen, sum_sixteens,
+};
 use super::scan::ColumnChunkPages;
 use crate::thrift::general::Encoding;
 
@@ -41,17 +45,23 @@ pub struct AscendingKeys {
     base: u32,
     /// The current miniblock's last key.
     last: u32,
-    /// Whether the current miniblock's values are in `narrow`, not `wide`.
+    /// Whether the current miniblock's distances fit 16 bits and are kept
+    /// by sixteens, not in `wide`.
     is_narrow: bool,
-    /// Each value's distance from the base, padded with `u16::MAX` to a
-    /// multiple of sixteen.
-    narrow: Vec<u16>,
-    /// The last of every sixteen values of `narrow`, padded with `u16::MAX`
-    /// to a multiple of eight.
+    /// Where a narrow miniblock's differences are packed, how wide, and
+    /// what each is raised by.
+    packed_bit: usize,
+    width: u32,
+    raise: u16,
+    /// The distance from the base of the last of every sixteen values, and
+    /// of the last value; padded with `u16::MAX` to a multiple of eight.
     samples: Vec<u16>,
-    /// Each value's distance from the base.
+    /// The sixteen whose values' distances are in `expanded`, where places
+    /// past the miniblock's last value hold `u16::MAX`.
+    expanded_sixteen: usize,
+    expanded: [u16; 16],
+    /// Each value's distance from the base, when not narrow.
     wide: Vec<u32>,
-    packed: Vec<u8>,
     is_done: bool,
 }
 
@@ -89,10 +99,13 @@ impl AscendingKeys {
             base: 0,
             last: 0,
             is_narrow: true,
-            narrow: Vec::new(),
+            packed_bit: 0,
+            width: 0,
+            raise: 0,
             samples: Vec::new(),
+            expanded_sixteen: 0,
+            expanded: [u16::MAX; 16],
             wide: Vec::new(),
-            packed: Vec::new(),
             is_done: false,
         })
     }
@@ -134,11 +147,9 @@ impl AscendingKeys {
             self.values_per_miniblock = values_per_block / miniblocks_per_block;
             self.miniblocks_per_block = miniblocks_per_block;
             self.next_miniblock = miniblocks_per_block;
-            let padded = self.values_per_miniblock.div_ceil(16) * 16;
-            self.narrow.resize(padded, u16::MAX);
-            self.samples.resize((padded / 16).div_ceil(8) * 8, u16::MAX);
+            let sixteens = self.values_per_miniblock.div_ceil(16);
+            self.samples.resize(sixteens.div_ceil(8) * 8, u16::MAX);
             self.wide.resize(self.values_per_miniblock, 0);
-            self.packed.resize(padded, 0);
             if value_count == 0 {
                 continue;
             }
@@ -154,9 +165,11 @@ impl AscendingKeys {
             self.base = first;
             self.last = first;
             self.is_narrow = true;
-            self.narrow.fill(u16::MAX);
-            self.narrow[0] = 0;
             self.samples.fill(u16::MAX);
+            self.samples[0] = 0;
+            self.expanded = [u16::MAX; 16];
+            self.expanded[0] = 0;
+            self.expanded_sixteen = 0;
             return Ok(true);
         }
 
@@ -183,22 +196,21 @@ impl AscendingKeys {
             && largest_delta <= 255
             && largest_delta * self.values_per_miniblock as i64 <= i64::from(u16::MAX);
         let sum = if self.is_narrow {
-            if len < self.packed.len() {
-                self.packed.fill(0);
-            }
-            unpack::<u8>(&self.bytes, first_bit, width, &mut self.packed[..len]);
-            Self::sum_narrow(
-                &self.packed,
-                self.min_delta as u8,
-                &mut self.narrow,
-                &mut self.samples,
+            self.packed_bit = first_bit;
+            self.width = width;
+            self.raise = self.min_delta as u16;
+            self.expanded_sixteen = usize::MAX;
+            let sixteens = len.div_ceil(16);
+            let sum = sum_sixteens(
+                &self.bytes,
+                first_bit,
+                width,
+                self.raise,
+                len,
+                &mut self.samples[..sixteens],
             );
-            let sum = u32::from(self.narrow[len - 1]);
-            if len < self.narrow.len() {
-                self.narrow[len..].fill(u16::MAX);
-                self.samples[len / 16..].fill(u16::MAX);
-            }
-            sum
+            self.samples[sixteens..].fill(u16::MAX);
+            u32::from(sum)
         } else {
             let mut sum = 0u32;
             for (index, distance) in self.wide[..len].iter_mut().enumerate() {
@@ -230,60 +242,6 @@ impl AscendingKeys {
         Ok(true)
     }
 
-    /// Writes to `sums` the running sums of `packed`, each raised by
-    /// `min_delta`, and to `samples` every sixteenth sum. `packed` and
-    /// `sums` hold the same multiple of sixteen values, `samples` at least
-    /// one per sixteen, and no sum passes 16 bits.
-    #[cfg(target_arch = "aarch64")]
-    fn sum_narrow(packed: &[u8], min_delta: u8, sums: &mut [u16], samples: &mut [u16]) {
-        use std::arch::aarch64::*;
-        assert!(
-            packed.len() % 16 == 0
-                && sums.len() == packed.len()
-                && samples.len() >= packed.len() / 16
-        );
-        // SAFETY: every load and store is inside `packed`, `sums` and
-        // `samples`, whose lengths are checked above.
-        unsafe {
-            let zero = vdupq_n_u16(0);
-            let raise = vdupq_n_u8(min_delta);
-            let mut carry = zero;
-            for sixteen in 0..packed.len() / 16 {
-                let start = sixteen * 16;
-                let deltas = vaddq_u8(vld1q_u8(packed.as_ptr().add(start)), raise);
-                let mut low = vmovl_u8(vget_low_u8(deltas));
-                let mut high = vmovl_high_u8(deltas);
-                low = vaddq_u16(low, vextq_u16::<7>(zero, low));
-                high = vaddq_u16(high, vextq_u16::<7>(zero, high));
-                low = vaddq_u16(low, vextq_u16::<6>(zero, low));
-                high = vaddq_u16(high, vextq_u16::<6>(zero, high));
-                low = vaddq_u16(low, vextq_u16::<4>(zero, low));
-                high = vaddq_u16(high, vextq_u16::<4>(zero, high));
-                let low_total = vdupq_laneq_u16::<7>(low);
-                let both_total = vaddq_u16(low_total, vdupq_laneq_u16::<7>(high));
-                vst1q_u16(sums.as_mut_ptr().add(start), vaddq_u16(low, carry));
-                vst1q_u16(
-                    sums.as_mut_ptr().add(start + 8),
-                    vaddq_u16(vaddq_u16(high, low_total), carry),
-                );
-                carry = vaddq_u16(carry, both_total);
-                vst1q_lane_u16::<0>(samples.as_mut_ptr().add(sixteen), carry);
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    fn sum_narrow(packed: &[u8], min_delta: u8, sums: &mut [u16], samples: &mut [u16]) {
-        let mut sum = 0u16;
-        for (index, (packed, out)) in packed.iter().zip(sums).enumerate() {
-            sum = sum.wrapping_add(u16::from(*packed) + u16::from(min_delta));
-            *out = sum;
-            if index % 16 == 15 {
-                samples[index / 16] = sum;
-            }
-        }
-    }
-
     /// How many of `values`, a multiple of eight of them, are below `bound`.
     #[inline(always)]
     fn count_values_below(values: &[u16], bound: u16) -> usize {
@@ -309,10 +267,33 @@ impl AscendingKeys {
         }
     }
 
+    /// Works out the distances of the values of sixteen `sixteen` of the
+    /// current miniblock, which is narrow.
+    #[inline(always)]
+    fn expand(&mut self, sixteen: usize) {
+        if self.expanded_sixteen == sixteen {
+            return;
+        }
+        let carry = match sixteen.checked_sub(1) {
+            Some(before) => self.samples[before],
+            None => 0,
+        };
+        sum_running_sixteen(
+            &self.bytes,
+            self.packed_bit + sixteen * 16 * self.width as usize,
+            self.width,
+            self.raise,
+            carry,
+            (self.len - sixteen * 16).min(16),
+            &mut self.expanded,
+        );
+        self.expanded_sixteen = sixteen;
+    }
+
     /// How many of the current miniblock's values are less than `distance`
     /// above its base.
     #[inline(always)]
-    fn count_below(&self, distance: u32) -> usize {
+    fn count_below(&mut self, distance: u32) -> usize {
         if !self.is_narrow {
             return self.wide[..self.len].partition_point(|value| *value < distance);
         }
@@ -322,16 +303,52 @@ impl AscendingKeys {
         // The values ascend, so those below are the sixteens that end below,
         // then the start of the next sixteen.
         let sixteens = Self::count_values_below(&self.samples, distance);
-        let Some(next) = self.narrow.get(sixteens * 16..sixteens * 16 + 16) else {
+        if sixteens * 16 >= self.len {
             return self.len;
-        };
-        sixteens * 16 + Self::count_values_below(next, distance)
+        }
+        self.expand(sixteens);
+        (sixteens * 16 + Self::count_values_below(&self.expanded, distance)).min(self.len)
     }
 
-    #[inline]
-    fn read_distance(&self, index: usize) -> u32 {
+    /// How many of the current miniblock's values from the one at `index`
+    /// on are `distance` above its base, when none from there on is less.
+    #[inline(always)]
+    fn count_equal_from(&mut self, mut index: usize, distance: u32) -> usize {
+        let first = index;
+        if !self.is_narrow {
+            while index < self.len && self.wide[index] == distance {
+                index += 1;
+            }
+            return index - first;
+        }
+        let Ok(distance) = u16::try_from(distance) else {
+            return 0;
+        };
+        while index < self.len {
+            self.expand(index / 16);
+            let sixteen_end = (index / 16 * 16 + 16).min(self.len);
+            // Places past the last value hold the largest distance there is,
+            // so they are counted out again by the sixteen's end.
+            let not_above = match distance.checked_add(1) {
+                Some(above) => Self::count_values_below(&self.expanded, above),
+                None => 16,
+            };
+            let equal_end = (index / 16 * 16 + not_above).min(sixteen_end);
+            if equal_end < sixteen_end {
+                return equal_end.max(index) - first;
+            }
+            index = sixteen_end;
+        }
+        index - first
+    }
+
+    /// The distance from the base of the current miniblock's value at
+    /// `index`.
+    #[inline(always)]
+    fn read_distance(&mut self, index: usize) -> u32 {
         if self.is_narrow {
-            u32::from(self.narrow[index])
+            self.expand(index / 16);
+            u32::from(self.expanded[index % 16])
         } else {
             self.wide[index]
         }
@@ -356,12 +373,10 @@ impl AscendingKeys {
         }
         let mut lines = 0;
         loop {
-            while index < self.len && self.read_distance(index) == distance {
-                index += 1;
-                lines += 1;
-            }
+            let equal = self.count_equal_from(index, distance);
+            lines += equal;
             // Rows with this key may go on in the next miniblock.
-            if index < self.len || !self.advance()? {
+            if index + equal < self.len || !self.advance()? {
                 return Ok((first_row, lines));
             }
             if self.base != key {

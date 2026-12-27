@@ -324,6 +324,175 @@ mod vector {
         }
         done
     }
+
+    /// For as many whole sixteens of values of 1 to 8 bits, packed from
+    /// byte `first_byte`, as `sums` has places and `bytes` lets load: writes
+    /// the running total after each sixteen, every value raised by `raise`.
+    /// Returns how many sixteens that was and the last total.
+    #[inline]
+    pub fn sum_sixteens(
+        bytes: &[u8],
+        first_byte: usize,
+        width: usize,
+        raise: u16,
+        sums: &mut [u16],
+    ) -> (usize, u16) {
+        let lanes = &BYTE_LANES[width];
+        let loadable = match bytes.len().checked_sub(first_byte + 16) {
+            Some(spare) => spare / (2 * width) + 1,
+            None => 0,
+        };
+        let sixteens = sums.len().min(loadable);
+        let raise = raise.wrapping_mul(16);
+        let mut total = 0u16;
+        // SAFETY: sixteen `sixteen` loads 16 bytes at `first_byte + sixteen *
+        // 2 * width`, and `loadable` counts the sixteens for which those
+        // lie inside `bytes`.
+        unsafe {
+            let low_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr());
+            let high_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr().add(16));
+            let low_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr());
+            let high_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr().add(8));
+            let mask = vdupq_n_u16((1u16 << width) - 1);
+            let mut source = bytes.as_ptr().add(first_byte);
+            for sum in &mut sums[..sixteens] {
+                let packed = vld1q_u8(source);
+                let low = vreinterpretq_u16_u8(vqtbl1q_u8(packed, low_bytes));
+                let high = vreinterpretq_u16_u8(vqtbl1q_u8(packed, high_bytes));
+                let low = vandq_u16(vshlq_u16(low, low_shifts), mask);
+                let high = vandq_u16(vshlq_u16(high, high_shifts), mask);
+                total = total
+                    .wrapping_add(vaddvq_u16(vaddq_u16(low, high)))
+                    .wrapping_add(raise);
+                *sum = total;
+                source = source.add(2 * width);
+            }
+        }
+        (sixteens, total)
+    }
+
+    /// Writes the running totals of the sixteen values of 1 to 8 bits
+    /// packed from byte `first_byte`, every value raised by `raise`,
+    /// starting from `carry`. `bytes` holds 16 bytes from `first_byte` on.
+    #[inline]
+    pub fn sum_running_sixteen(
+        bytes: &[u8],
+        first_byte: usize,
+        width: usize,
+        raise: u16,
+        carry: u16,
+        sums: &mut [u16; 16],
+    ) {
+        assert!(first_byte + 16 <= bytes.len());
+        let lanes = &BYTE_LANES[width];
+        // SAFETY: the 16 bytes loaded lie inside `bytes`, as checked above,
+        // and `sums` holds the sixteen totals stored.
+        unsafe {
+            let zero = vdupq_n_u16(0);
+            let mask = vdupq_n_u16((1u16 << width) - 1);
+            let raise = vdupq_n_u16(raise);
+            let packed = vld1q_u8(bytes.as_ptr().add(first_byte));
+            let low = vqtbl1q_u8(packed, vld1q_u8(lanes.byte_of_lane.as_ptr()));
+            let high = vqtbl1q_u8(packed, vld1q_u8(lanes.byte_of_lane.as_ptr().add(16)));
+            let low = vshlq_u16(
+                vreinterpretq_u16_u8(low),
+                vld1q_s16(lanes.shift_of_lane.as_ptr()),
+            );
+            let high = vshlq_u16(
+                vreinterpretq_u16_u8(high),
+                vld1q_s16(lanes.shift_of_lane.as_ptr().add(8)),
+            );
+            let mut low = vaddq_u16(vandq_u16(low, mask), raise);
+            let mut high = vaddq_u16(vandq_u16(high, mask), raise);
+            low = vaddq_u16(low, vextq_u16::<7>(zero, low));
+            high = vaddq_u16(high, vextq_u16::<7>(zero, high));
+            low = vaddq_u16(low, vextq_u16::<6>(zero, low));
+            high = vaddq_u16(high, vextq_u16::<6>(zero, high));
+            low = vaddq_u16(low, vextq_u16::<4>(zero, low));
+            high = vaddq_u16(high, vextq_u16::<4>(zero, high));
+            let carry = vdupq_n_u16(carry);
+            let low = vaddq_u16(low, carry);
+            let high = vaddq_u16(high, vdupq_laneq_u16::<7>(low));
+            vst1q_u16(sums.as_mut_ptr(), low);
+            vst1q_u16(sums.as_mut_ptr().add(8), high);
+        }
+    }
+}
+
+/// Writes to `sums` the running total of `count` values of `width` bits (8
+/// at most) packed from bit `first_bit`, each raised by `raise`: the total
+/// after every sixteenth value and after the last one. `sums` holds a place
+/// per sixteen values begun. Returns the last total. Totals wrap at 16 bits.
+#[inline]
+pub fn sum_sixteens(
+    bytes: &[u8],
+    first_bit: usize,
+    width: u32,
+    raise: u16,
+    count: usize,
+    sums: &mut [u16],
+) -> u16 {
+    let sums = &mut sums[..count.div_ceil(16)];
+    let mut total = 0u16;
+    let mut summed = 0;
+    #[cfg(target_arch = "aarch64")]
+    if (1..=8).contains(&width) && first_bit & 7 == 0 {
+        (summed, total) = vector::sum_sixteens(
+            bytes,
+            first_bit >> 3,
+            width as usize,
+            raise,
+            &mut sums[..count / 16],
+        );
+    }
+    let mut values = [0u8; 16];
+    for (sixteen, sum) in sums.iter_mut().enumerate().skip(summed) {
+        let values = &mut values[..(count - sixteen * 16).min(16)];
+        unpack(
+            bytes,
+            first_bit + sixteen * 16 * width as usize,
+            width,
+            values,
+        );
+        for value in values.iter() {
+            total = total.wrapping_add(u16::from(*value)).wrapping_add(raise);
+        }
+        *sum = total;
+    }
+    total
+}
+
+/// Writes to `sums` the running totals of the `count` values (16 at most) of
+/// `width` bits (8 at most) packed from bit `first_bit`, each raised by
+/// `raise`, starting from `carry`. The places past `count` get `u16::MAX`.
+/// Totals wrap at 16 bits.
+#[inline]
+pub fn sum_running_sixteen(
+    bytes: &[u8],
+    first_bit: usize,
+    width: u32,
+    raise: u16,
+    carry: u16,
+    count: usize,
+    sums: &mut [u16; 16],
+) {
+    #[cfg(target_arch = "aarch64")]
+    if count == 16
+        && (1..=8).contains(&width)
+        && first_bit & 7 == 0
+        && (first_bit >> 3) + 16 <= bytes.len()
+    {
+        vector::sum_running_sixteen(bytes, first_bit >> 3, width as usize, raise, carry, sums);
+        return;
+    }
+    let mut values = [0u8; 16];
+    unpack(bytes, first_bit, width, &mut values[..count]);
+    let mut total = carry;
+    sums.fill(u16::MAX);
+    for (sum, value) in sums.iter_mut().zip(&values[..count]) {
+        total = total.wrapping_add(u16::from(*value)).wrapping_add(raise);
+        *sum = total;
+    }
 }
 
 #[inline(always)]
