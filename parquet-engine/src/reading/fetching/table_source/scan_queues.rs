@@ -2,9 +2,7 @@
 //! queues are filled, and each worker's handle onto them for reading deleted
 //! positions.
 
-use super::claim_queues::{
-    ClaimQueue, FilledQueue, PINNED_DELETES_QUEUE_PARTS, PinnedDeletesQueue, SourceQueues,
-};
+use super::claim_queues::{FilledQueue, SourceQueues};
 use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem};
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
@@ -178,17 +176,18 @@ impl ScanQueues {
             ..
         } = data_file_awaiting_deletes;
         let row_group_count = row_groups.len();
-        let node_count = self.expected_reads.row_groups_with_pinned_deletes.len();
+        let node_count = self.expected_reads.count_nodes();
         let mut nodes_to_notify = vec![false; node_count];
         for mut row_group in row_groups {
             row_group.hold_deleted_rows(deleted_rows);
             let metadata = row_group.get_metadata();
             let node = affinity_node(metadata, node_count);
-            if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
-                self.expected_in_memory.row_groups_with_pinned_deletes[node].push(row_group);
+            let source = if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
+                &self.expected_in_memory
             } else {
-                self.expected_reads.row_groups_with_pinned_deletes[node].push(row_group);
-            }
+                &self.expected_reads
+            };
+            source.push_row_group_with_pinned_deletes(node, row_group);
             nodes_to_notify[node] = true;
         }
         // The row groups are queued before they stop counting as waiting,
@@ -225,8 +224,8 @@ impl ScanQueues {
         }
         self.admit_claim(ticket, node);
         let (in_memory, reads) = (&self.expected_in_memory, &self.expected_reads);
-        if !(in_memory.row_groups_with_pinned_deletes[node].is_empty()
-            && reads.row_groups_with_pinned_deletes[node].is_empty())
+        if in_memory.has_row_groups_with_pinned_deletes_at(node)
+            || reads.has_row_groups_with_pinned_deletes_at(node)
         {
             dispatch::waker::waker_set().notify_one_near(node);
         }
@@ -716,23 +715,15 @@ pub(super) fn fill_scan_queues(
         node_queues[node].push(planned_item);
     }
 
-    // A row group that awaits deleted rows is queued once they are at hand.
-    let pinned_deletes_queue_parts = if row_groups_awaiting_deletes == 0 {
-        0
-    } else {
-        PINNED_DELETES_QUEUE_PARTS
-    };
-    let build_pinned_deletes_queues = || {
-        let queues = (0..node_count).map(|_| PinnedDeletesQueue::new(pinned_deletes_queue_parts));
-        queues.collect()
-    };
-    // A read of deleted positions comes back only to a scan with a row
-    // group that awaits them.
-    let fetched_positions_queue_count = if row_groups_awaiting_deletes == 0 {
+    // A row group that awaits deleted rows is queued once they are at hand,
+    // and a read of deleted positions comes back only to a scan with such a
+    // row group: a scan with none builds no queue of either.
+    let delete_queue_count = if row_groups_awaiting_deletes == 0 {
         0
     } else {
         node_count
     };
+    let build_pinned_deletes_queues = || (0..delete_queue_count).map(|_| Injector::new()).collect();
     ScanQueues {
         table: table.clone(),
         projection,
@@ -747,9 +738,7 @@ pub(super) fn fill_scan_queues(
         },
         planned_data_files,
         deleted_rows_cache_misses: Injector::new(),
-        fetched_positions_by_node: (0..fetched_positions_queue_count)
-            .map(|_| Injector::new())
-            .collect(),
+        fetched_positions_by_node: (0..delete_queue_count).map(|_| Injector::new()).collect(),
         row_groups_awaiting_deletes: AtomicUsize::new(row_groups_awaiting_deletes),
         unclaimed_row_groups: AtomicUsize::new(order.len()),
         filter,

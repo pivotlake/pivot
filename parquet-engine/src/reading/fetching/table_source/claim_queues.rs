@@ -1,6 +1,7 @@
 //! The queues a table scan's workers claim from: one filled before any
-//! worker claims, one the workers push to as they claim, and the pair of them
-//! each NUMA node has in a source of the scan's work.
+//! worker claims, one the workers push to as they claim (an [`Injector`]),
+//! and the queues of both kinds that the NUMA nodes have in a source of the
+//! scan's work.
 
 use super::claims::{PlannedItem, ScanClaim};
 use super::scan_queues::{LazyScanQueues, ScanQueues};
@@ -66,94 +67,21 @@ impl<T: Copy> ClaimQueue<T> for FilledQueue<T> {
     }
 }
 
-/// How many parts a [`PinnedDeletesQueue`] is in.
-pub(super) const PINNED_DELETES_QUEUE_PARTS: usize = 16;
-
-/// A queue that a scan's workers push to as well as claim from: the row
-/// groups of data files whose deletes are at hand, each holding its data
-/// file's deleted rows when one falls in it.
-///
-/// Many workers queue the row groups of data files at the same moment, each
-/// pushing a data file's one after the other, and pushes to one [`Injector`]
-/// retry against one another until most of a push is retries. So the queue
-/// is in parts: a worker pushes to the part its index falls on, and a claim
-/// looks through the parts starting at the claiming worker's own.
-///
-/// A scan with no data file whose deleted positions are still to be read
-/// queues none: its queues have no part and stay empty.
-pub(super) struct PinnedDeletesQueue<T> {
-    parts: Box<[Injector<T>]>,
-    queued: QueuedCount,
-}
-
-/// How many items are in the parts of a [`PinnedDeletesQueue`] or about to be
-/// pushed to one, for a claim to find the queue empty by one load. Every
-/// worker at the queue writes it, so it has cache lines to itself.
-#[repr(align(128))]
-struct QueuedCount(AtomicUsize);
-
-impl<T> PinnedDeletesQueue<T> {
-    pub(super) fn new(part_count: usize) -> Self {
-        Self {
-            parts: (0..part_count).map(|_| Injector::new()).collect(),
-            queued: QueuedCount(AtomicUsize::new(0)),
-        }
-    }
-
-    /// The part the calling thread pushes to and claims from first.
-    fn own_part(&self) -> usize {
-        dispatch::worker::WORKER_IDX.get() % self.parts.len()
-    }
-
-    pub(super) fn push(&self, item: T) {
-        assert!(
-            !self.parts.is_empty(),
-            "a scan pushes row groups with pinned deletes to a queue in parts"
-        );
-        // Counted before it is pushed, so the count is never below what the
-        // parts hold: a claim may look for an item that is not there yet,
-        // and never misses one that is.
-        self.queued.0.fetch_add(1, Ordering::Release);
-        self.parts[self.own_part()].push(item);
-    }
-}
-
-impl<T> ClaimQueue<T> for PinnedDeletesQueue<T> {
+/// The queue a scan's workers push to as well as claim from.
+impl<T> ClaimQueue<T> for Injector<T> {
     fn is_empty(&self) -> bool {
-        self.queued.0.load(Ordering::Acquire) == 0
+        Injector::is_empty(self)
     }
 
     fn steal(&self) -> Steal<T> {
-        if self.parts.is_empty() {
-            return Steal::Empty;
-        }
-        let first = self.own_part();
-        let mut lost_a_race = false;
-        for offset in 0..self.parts.len() {
-            let part = &self.parts[(first + offset) % self.parts.len()];
-            if part.is_empty() {
-                continue;
-            }
-            match part.steal() {
-                Steal::Success(item) => {
-                    self.queued.0.fetch_sub(1, Ordering::Release);
-                    return Steal::Success(item);
-                }
-                Steal::Retry => lost_a_race = true,
-                Steal::Empty => {}
-            }
-        }
-        if lost_a_race {
-            Steal::Retry
-        } else {
-            Steal::Empty
-        }
+        Injector::steal(self)
     }
 }
 
 /// One of the two sources of work a scan plans when it starts: what is
-/// expected to be in memory, or what is expected to need a read. It has two
-/// queues for each NUMA node.
+/// expected to be in memory, or what is expected to need a read. It has a
+/// planned queue for each NUMA node, and a scan with a data file awaiting
+/// deletes has a queue of row groups with pinned deletes for each too.
 pub(super) struct SourceQueues {
     /// What the scan queued for each node when it started, in the order the
     /// scan claims it: row groups with no deletes, and data files awaiting
@@ -161,11 +89,48 @@ pub(super) struct SourceQueues {
     pub(super) planned: NodeQueues<PlannedItem>,
     /// Row groups of a data file whose deletes are at hand, each holding
     /// its data file's deleted rows when one falls in it, pinned while it
-    /// waits. Claimed before what is planned, so the pin is short.
-    pub(super) row_groups_with_pinned_deletes: Vec<PinnedDeletesQueue<QueryRowGroupMetadata>>,
+    /// waits. Claimed before what is planned, so the pin is short. The
+    /// scan's workers push to these queues as well as claim from them.
+    ///
+    /// One queue for each NUMA node, and none for a scan with no data file
+    /// whose deleted positions are still to be read: it queues no such row
+    /// group.
+    pub(super) row_groups_with_pinned_deletes: Vec<Injector<QueryRowGroupMetadata>>,
 }
 
 impl SourceQueues {
+    /// How many NUMA nodes the source has queues for.
+    pub(super) fn count_nodes(&self) -> usize {
+        self.planned.len()
+    }
+
+    /// The queue of row groups with pinned deletes of `node`: `None` for a
+    /// scan with no data file whose deleted positions are still to be read,
+    /// which has no such queue.
+    fn find_pinned_deletes_queue(&self, node: usize) -> Option<&Injector<QueryRowGroupMetadata>> {
+        let queues = &self.row_groups_with_pinned_deletes;
+        (!queues.is_empty()).then(|| &queues[node])
+    }
+
+    /// Queue `row_group`, one of a data file whose deletes are at hand, for
+    /// the workers of `node`.
+    pub(super) fn push_row_group_with_pinned_deletes(
+        &self,
+        node: usize,
+        row_group: QueryRowGroupMetadata,
+    ) {
+        let queue = self.find_pinned_deletes_queue(node);
+        queue
+            .expect("a scan that queues a row group with pinned deletes has a queue for them")
+            .push(row_group);
+    }
+
+    /// Whether `node` has a row group with pinned deletes to claim for now.
+    pub(super) fn has_row_groups_with_pinned_deletes_at(&self, node: usize) -> bool {
+        let queue = self.find_pinned_deletes_queue(node);
+        queue.is_some_and(|queue| !queue.is_empty())
+    }
+
     /// Claim from the queues of `node` for a worker of it: a row group with
     /// pinned deletes when the node has one, the next planned item
     /// otherwise. One attempt at one queue (see [`claim_one`]), so a queue
@@ -179,8 +144,9 @@ impl SourceQueues {
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<ScanClaim> {
-        let pinned_deletes_queue = &self.row_groups_with_pinned_deletes[node];
-        if !pinned_deletes_queue.is_empty() {
+        if let Some(pinned_deletes_queue) = self.find_pinned_deletes_queue(node)
+            && !pinned_deletes_queue.is_empty()
+        {
             return claim_one(queues, pinned_deletes_queue, |row_group, ticket| {
                 ScanClaim::admit_row_group_with_pinned_deletes(
                     queues,
@@ -244,7 +210,7 @@ impl SourceQueues {
     /// Whether `node` has nothing to claim for now, planned or with pinned
     /// deletes.
     pub(super) fn is_empty_at(&self, node: usize) -> bool {
-        self.planned[node].is_empty() && self.row_groups_with_pinned_deletes[node].is_empty()
+        self.planned[node].is_empty() && !self.has_row_groups_with_pinned_deletes_at(node)
     }
 }
 
@@ -317,36 +283,6 @@ fn claim_from_any_node<T, C>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_pinned_deletes_queue_hands_out_once_each_item_that_workers_push_at_the_same_time() {
-        let queue = PinnedDeletesQueue::new(PINNED_DELETES_QUEUE_PARTS);
-
-        std::thread::scope(|scope| {
-            for worker in 0..4 {
-                let queue = &queue;
-                scope.spawn(move || {
-                    dispatch::worker::WORKER_IDX.set(worker * 7);
-                    for item in 0..500 {
-                        queue.push(worker * 1000 + item);
-                    }
-                });
-            }
-        });
-        let mut claimed = Vec::new();
-        while !queue.is_empty() {
-            if let Steal::Success(item) = queue.steal() {
-                claimed.push(item);
-            }
-        }
-
-        claimed.sort_unstable();
-        let pushed: Vec<usize> = (0..4)
-            .flat_map(|worker| (0..500).map(move |item| worker * 1000 + item))
-            .collect();
-        assert_eq!(claimed, pushed);
-        assert!(matches!(queue.steal(), Steal::Empty));
-    }
 
     #[test]
     fn a_filled_queue_hands_out_its_items_in_the_order_it_was_filled_in() {
