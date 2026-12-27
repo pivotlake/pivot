@@ -2,7 +2,7 @@
 
 use super::query_definition::QueryDefinition;
 #[cfg(verus_only)]
-use crate::pipeline::batch::is_null_or;
+use crate::pipeline::column_value::is_null_or;
 #[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression};
 #[cfg(verus_only)]

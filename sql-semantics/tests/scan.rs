@@ -10,7 +10,7 @@ use arrow_array::{
 };
 use common::{ROWS_PER_ROW_GROUP, create_rows, sort_rows, write_table};
 use dispatch::{Dispatch, copy_out};
-use sql_semantics::pipeline::batch::{Days, Decimal, Microseconds, Nanoseconds};
+use sql_semantics::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
 use sql_semantics::scan::parquet_scan::ParquetScan;
 use sql_semantics::scan::scan_condition::ScanCondition;
 use sql_semantics::scan::scan_operators::Table;

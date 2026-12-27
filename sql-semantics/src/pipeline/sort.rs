@@ -1,6 +1,7 @@
 //! Pivot's own `ORDER BY`, with or without a `LIMIT`, for a chain to use like any other
 //! operator.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
@@ -15,6 +16,7 @@ use crate::sql::expression::Expression;
 use crate::sql::order::{Answers, SortKey, limit, sort};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
+use arrow_array::RecordBatch;
 #[cfg(not(verus_only))]
 use dispatch::OrderBy;
 #[cfg(verus_only)]
@@ -43,7 +45,7 @@ impl SortColumn {
 }
 
 /// `ORDER BY columns` over what `input` sent by the end.
-pub open spec fn sort_all<B: Batch>(taken: Seq<Seq<B>>, columns: Seq<SortColumn>) -> Answers {
+pub open spec fn sort_all(taken: Seq<Seq<RecordBatch>>, columns: Seq<SortColumn>) -> Answers {
     sort(rows_of_workers(taken), columns.map_values(|column: SortColumn| column.sort_key()))
 }
 
@@ -63,11 +65,11 @@ fn list_order(columns: Vec<SortColumn>) -> Vec<OrderBy> {
     columns.collect()
 }
 
-impl<B: Batch + Send + 'static> Chain<B> {
+impl Chain<RecordBatch> {
     /// Adds pivot's `ORDER BY columns`. One worker sends all rows, once it has all batches. The
     /// rows cannot have a variant, as batches can hold those in different ways.
     #[verifier::external_body]
-    pub fn sort(self, columns: Vec<SortColumn>) -> (sorted: Chain<B>)
+    pub fn sort(self, columns: Vec<SortColumn>) -> (sorted: Chain<RecordBatch>)
         requires
             exists|types: Seq<Type>| #[trigger]
                 sends_types(self, types) && can_be_sorted(types, columns@) && !types.contains(Type::Variant),
@@ -75,12 +77,12 @@ impl<B: Batch + Send + 'static> Chain<B> {
             sorted.worker_count() == self.worker_count(),
             forall|types: Seq<Type>| #[trigger]
                 sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
-            forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
                 sorted.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
                     &&& {
                         ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<B>>, output: Seq<Row>, sent_rows: Seq<Row>|
+                        ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>, sent_rows: Seq<Row>|
                             {
                                 &&& taken.len() == self.worker_count()
                                 &&& #[trigger] self.can_send(taken, true)
@@ -93,8 +95,8 @@ impl<B: Batch + Send + 'static> Chain<B> {
                 },
     {
         trusted_body!({
-            let batches = B::into_dispatch(self).order_by(list_order(columns));
-            B::from_dispatch(batches)
+            let batches = Chain::into_batches(self).order_by(list_order(columns));
+            Chain::from_batches(batches)
         })
     }
 
@@ -106,7 +108,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
         columns: Vec<SortColumn>,
         row_count: usize,
         skipped: usize,
-    ) -> (sorted: Chain<B>)
+    ) -> (sorted: Chain<RecordBatch>)
         requires
             exists|types: Seq<Type>| #[trigger]
                 sends_types(self, types) && can_be_sorted(types, columns@),
@@ -115,12 +117,12 @@ impl<B: Batch + Send + 'static> Chain<B> {
             sorted.worker_count() == self.worker_count(),
             forall|types: Seq<Type>| #[trigger]
                 sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
-            forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
                 sorted.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
                     &&& {
                         ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<B>>, output: Seq<Row>|
+                        ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
                             {
                                 &&& taken.len() == self.worker_count()
                                 &&& #[trigger] self.can_send(taken, true)
@@ -136,8 +138,8 @@ impl<B: Batch + Send + 'static> Chain<B> {
     {
         trusted_body!({
             let order = list_order(columns);
-            let batches = B::into_dispatch(self);
-            B::from_dispatch(batches.order_by_limit_offset(order, row_count, skipped, None))
+            let batches = Chain::into_batches(self);
+            Chain::from_batches(batches.order_by_limit_offset(order, row_count, skipped, None))
         })
     }
 }

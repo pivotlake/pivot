@@ -4,6 +4,7 @@
 //! them. Or it sends its own requests for rows, and puts the scan together from the
 //! operators between a request and the batches. Those return every row that was requested.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
@@ -30,6 +31,7 @@ use crate::scan::table_reads::{
 use crate::sql::operator::{filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use planner::types::Type;
 use vstd::prelude::*;
@@ -178,11 +180,9 @@ pub trait Table: Sized {
 
     type Range: DecodeRange + Send + 'static;
 
-    type Batch: Batch + Send + 'static;
-
     type RangeCutter: VerifiedOperator<Self::Page, Self::Range, CutRequestsDefinition> + 'static;
 
-    type Decoder: VerifiedOperator<Self::Range, Self::Batch, SendsRows<Self::Range>> + 'static;
+    type Decoder: VerifiedOperator<Self::Range, RecordBatch, SendsRows<Self::Range>> + 'static;
 
     /// The rows of each row group. Only proofs use it.
     spec fn row_groups(&self) -> Seq<Seq<Row>>;
@@ -215,7 +215,7 @@ pub trait Table: Sized {
     /// `conditions`. It does so where it can tell without looking at each row, so an operator
     /// after the scan still has to check them.
     fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> (rows: Chain<
-        Self::Batch,
+        RecordBatch,
     >)
         requires
             columns.len() > 0,
@@ -235,7 +235,7 @@ pub trait Table: Sized {
         ensures
             rows.worker_count() == self.worker_count(),
             sends_types(rows, pick_columns(self.column_types(), columns@)),
-            forall|sent: Seq<Seq<Self::Batch>>, is_finished: bool| #[trigger]
+            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
                 rows.can_send(sent, is_finished) ==> {
                     let all = project(table_rows(self.row_groups()), read_columns(columns@));
                     let needed = filter(all, condition_expressions(conditions@));

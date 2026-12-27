@@ -1,7 +1,7 @@
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use planner::types::Type;
-use sql_semantics::pipeline::batch::*;
+use sql_semantics::pipeline::column_value::*;
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;

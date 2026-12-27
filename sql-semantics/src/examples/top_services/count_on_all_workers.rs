@@ -18,6 +18,7 @@ use super::count_services::{CountServicesDefinition, rows_counted, rows_to_count
 use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
@@ -29,6 +30,8 @@ use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOper
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+#[cfg(verus_only)]
+use arrow_array::RecordBatch;
 use vstd::prelude::*;
 
 verus! {
@@ -59,18 +62,18 @@ pub open spec fn are_partial_counts_of(
     &&& is_finished ==> rows_of_items(counts.flatten_alt(), rows_counted()) == rows
 }
 
-proof fn sent_counts_are_right<B: Batch>(
+proof fn sent_counts_are_right(
     table: Seq<Seq<Row>>,
     range: TimeRange,
     merging_worker_count: usize,
-    batches: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     counts: Seq<Seq<PartialCounts>>,
     is_finished: bool,
 )
     requires
         arrives_at_any_worker(batches, received, is_finished),
-        is_finished ==> rows_of_items(batches.flatten_alt(), rows_in::<B>())
+        is_finished ==> rows_of_items(batches.flatten_alt(), rows_in())
             == rows_with_columns(table, scanned_columns()),
         operators_can_send(
             counting(range, received.len(), merging_worker_count),
@@ -95,7 +98,7 @@ proof fn sent_counts_are_right<B: Batch>(
         assert forall|w: int| 0 <= w < counts.len() implies rows_of_items(
             #[trigger] counts[w],
             rows_counted(),
-        ) == rows_of_items(received[w], rows_to_count::<B>(range)) by {
+        ) == rows_of_items(received[w], rows_to_count(range)) by {
             assert(operator_can_send(definitions[w], received[w], counts[w], true));
         }
         let passes = |row: Row| range.contains_row(row);
@@ -104,8 +107,8 @@ proof fn sent_counts_are_right<B: Batch>(
 }
 
 /// Creates the operator that counts, on the worker that runs it.
-fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: usize) -> (factory:
-    VerifiedOperatorFactory<CountServices<B>>)
+fn count_on_worker(range: TimeRange, merging_worker_count: usize) -> (factory:
+    VerifiedOperatorFactory<CountServices>)
     requires
         merging_worker_count > 0,
     ensures
@@ -113,7 +116,7 @@ fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: u
             CountServicesDefinition { range, worker_count: merging_worker_count as int },
         ),
 {
-    let create = move || -> (operator: CountServices<B>)
+    let create = move || -> (operator: CountServices)
         requires
             merging_worker_count > 0,
         ensures
@@ -122,7 +125,7 @@ fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: u
                 range,
                 worker_count: merging_worker_count as int,
             }),
-            operator.history() == Seq::<Taken<B, PartialCounts>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, PartialCounts>>::empty(),
         { CountServices::create(range, merging_worker_count) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
@@ -155,7 +158,7 @@ pub fn count_on_all_workers<T: Table>(
     let batches = scan_table(table, columns);
     let worker_count = batches.count_workers();
     let ghost definitions = counting(range, worker_count as nat, merging_worker_count);
-    let mut counters: Vec<VerifiedOperatorFactory<CountServices<T::Batch>>> = Vec::new();
+    let mut counters: Vec<VerifiedOperatorFactory<CountServices>> = Vec::new();
     for worker in 0..worker_count
         invariant
             merging_worker_count > 0,
@@ -169,15 +172,15 @@ pub fn count_on_all_workers<T: Table>(
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<T::Batch>>,
-            received: Seq<Seq<T::Batch>>,
+            sent: Seq<Seq<RecordBatch>>,
+            received: Seq<Seq<RecordBatch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            T::Batch,
+            RecordBatch,
             PartialCounts,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -200,8 +203,8 @@ pub fn count_on_all_workers<T: Table>(
             is_finished,
         ) by {
             let (scanned, received) = choose|
-                scanned: Seq<Seq<T::Batch>>,
-                received: Seq<Seq<T::Batch>>,
+                scanned: Seq<Seq<RecordBatch>>,
+                received: Seq<Seq<RecordBatch>>,
             |
                 {
                     &&& scanned.len() == worker_count

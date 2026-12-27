@@ -22,7 +22,9 @@ use crate::facts::group_bags::no_rows_have_no_groups;
 use crate::facts::row_bags::{rows_of_items, values_of_the_same_items};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, value_or_null};
+use crate::pipeline::batch::ColumnValues;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, value_or_null};
 use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
@@ -39,6 +41,7 @@ use crate::sql::order::{Answers, limit, sort, take_rows};
 use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -68,7 +71,7 @@ pub ghost struct ShowTopServicesDefinition {
     pub page: Page,
 }
 
-impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinition {
+impl OperatorDefinition<PartialCounts, RecordBatch> for ShowTopServicesDefinition {
     /// All counts have to be for the first worker.
     open spec fn accepts(&self, earlier: Seq<PartialCounts>, item: PartialCounts) -> bool {
         item.is_right(1)
@@ -76,7 +79,7 @@ impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinitio
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<PartialCounts, B>>,
+        history: Seq<Taken<PartialCounts, RecordBatch>>,
         is_finished: bool,
     ) -> bool {
         is_finished ==> top_services(
@@ -86,34 +89,34 @@ impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinitio
     }
 }
 
-pub struct ShowTopServices<B: Batch> {
+pub struct ShowTopServices {
     table_allocator: SlabAllocator,
     answer_allocator: SlabAllocator,
     page: Page,
     /// `None` until the first counts, and after the answer was sent.
     table: Option<CountTable>,
     is_sent: bool,
-    history: Ghost<Seq<Taken<PartialCounts, B>>>,
+    history: Ghost<Seq<Taken<PartialCounts, RecordBatch>>>,
 }
 
-impl<B: Batch> ShowTopServices<B> {
+impl ShowTopServices {
     pub fn create(page: Page) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (ShowTopServicesDefinition { page }),
-            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+            operator.history() == Seq::<Taken<PartialCounts, RecordBatch>>::empty(),
     {
         ShowTopServices { table_allocator: SlabAllocator::new(false), answer_allocator: SlabAllocator::new(false), page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
 }
 
-pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
+pub proof fn no_rows_have_no_top_services(page: Page)
     ensures
-        top_services(Multiset::empty(), page)(all_rows(Seq::<B>::empty())),
+        top_services(Multiset::empty(), page)(all_rows(Seq::<RecordBatch>::empty())),
 {
     let nothing = Seq::<Row>::empty();
-    no_rows_have_no_groups::<B>(by_service(), count_star());
-    assert(all_rows(Seq::<B>::empty()) =~= nothing);
+    no_rows_have_no_groups(by_service(), count_star());
+    assert(all_rows(Seq::<RecordBatch>::empty()) =~= nothing);
     let sorted = sort(
         aggregate(Multiset::empty(), by_service(), count_star()),
         largest_count_first(),
@@ -123,12 +126,12 @@ pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
 }
 
 /// Creates a batch with the counts on the page.
-fn create_answer<B: Batch>(
+fn create_answer(
     allocator: &mut SlabAllocator,
     counts: ServiceCounts,
     page: Page,
     rows: Ghost<Rows>,
-) -> (answer: Result<B, OperatorError>)
+) -> (answer: Result<RecordBatch, OperatorError>)
     requires
         counts.is_consistent(),
         are_counts_of(counts@, rows@),
@@ -187,7 +190,7 @@ fn create_answer<B: Batch>(
     }
     let columns = vec![services.finish(), numbers.finish()];
     let ghost created = columns@;
-    let answer = B::create(columns);
+    let answer = RecordBatch::create(columns);
     proof {
         let page_rows = take_rows(all, page.row_count as int, page.skipped as int);
         assert forall|i: int| 0 <= i < shown implies #[trigger] answer.rows()[i] == page_rows[i] by {
@@ -199,7 +202,7 @@ fn create_answer<B: Batch>(
     Ok(answer)
 }
 
-impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for ShowTopServices<B> {
+impl VerifiedOperator<PartialCounts, RecordBatch, ShowTopServicesDefinition> for ShowTopServices {
     closed spec fn definition(&self) -> ShowTopServicesDefinition {
         ShowTopServicesDefinition { page: self.page }
     }
@@ -211,11 +214,11 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
                 &&& !self.is_sent
                 &&& table.is_right()
                 &&& table.rows() == rows_of_items(items_taken(self.history@), rows_counted())
-                &&& items_sent(self.history@) == Seq::<B>::empty()
+                &&& items_sent(self.history@) == Seq::<RecordBatch>::empty()
             },
             None => {
                 &&& self.is_sent == (self.history@.len() > 0)
-                &&& self.is_sent ==> OperatorDefinition::<PartialCounts, B>::allows(
+                &&& self.is_sent ==> OperatorDefinition::<PartialCounts, RecordBatch>::allows(
                     &self.definition(),
                     self.history@,
                     true,
@@ -224,7 +227,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         }
     }
 
-    closed spec fn history(&self) -> Seq<Taken<PartialCounts, B>> {
+    closed spec fn history(&self) -> Seq<Taken<PartialCounts, RecordBatch>> {
         self.history@
     }
 
@@ -236,7 +239,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         if self.history@.len() == 0 {
             assert(items_sent(self.history@) =~= Seq::empty());
             assert(items_taken(self.history@) =~= Seq::empty());
-            no_rows_have_no_top_services::<B>(self.page);
+            no_rows_have_no_top_services(self.page);
         }
     }
 
@@ -244,7 +247,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         !self.is_sent
     }
 
-    fn consume<S: Sender<B>>(
+    fn consume<S: Sender<RecordBatch>>(
         &mut self,
         partial: PartialCounts,
         sender: &mut S,
@@ -273,7 +276,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         Ok(())
     }
 
-    fn run<S: Sender<B>>(
+    fn run<S: Sender<RecordBatch>>(
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
@@ -284,7 +287,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {
@@ -295,7 +298,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
             return Ok(true);
         };
         let ghost rows = table.rows();
-        let answer = create_answer::<B>(
+        let answer = create_answer(
             &mut self.answer_allocator,
             table.into_counts(),
             self.page,
@@ -307,7 +310,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         proof {
             assert(sent_between(sent_before, sender.sent()) =~= seq![answer]);
             sending_goes_on(before.history@, seq![answer]);
-            assert(Seq::<B>::empty() + seq![answer] =~= seq![answer]);
+            assert(Seq::<RecordBatch>::empty() + seq![answer] =~= seq![answer]);
             rows_of_one(answer);
         }
         Ok(true)

@@ -6,7 +6,8 @@ use arrow_array::{
     TimestampNanosecondArray, UInt64Array,
 };
 use planner::types::Type;
-use sql_semantics::pipeline::batch::{Batch, Days, Decimal, Microseconds, Nanoseconds};
+use sql_semantics::pipeline::batch::Batch;
+use sql_semantics::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
 use std::sync::Arc;
 
 /// The values of a column of `batch`, read as a `$type`.

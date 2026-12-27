@@ -53,6 +53,7 @@ use crate::sql::operator::{filter, passes_all};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
+use arrow_array::RecordBatch;
 use planner::types::Type;
 use std::collections::HashMap;
 #[cfg(verus_only)]
@@ -76,16 +77,16 @@ pub ghost enum ReadFor {
     OtherColumns { row_group: usize },
 }
 
-pub struct FilterColumnsFirst<B: Batch> {
+pub struct FilterColumnsFirst {
     allocator: SlabAllocator,
     query: IntegerEquals,
     requests: RequestSender,
     /// What passed so far of the filtered column, by row group. Row groups nothing
     /// arrived of are not in it.
-    gathered: HashMap<usize, GatheredValues<B>>,
+    gathered: HashMap<usize, GatheredValues>,
     /// The passing values of the filtered column, by row group, while the other
     /// columns of their rows are requested.
-    kept: HashMap<usize, KeptValues<B>>,
+    kept: HashMap<usize, KeptValues>,
     /// How many row groups the whole filtered column arrived of.
     arrived_count: usize,
     /// What was pending at the start.
@@ -94,21 +95,21 @@ pub struct FilterColumnsFirst<B: Batch> {
     column_types: Ghost<Seq<Type>>,
     /// What is pending now.
     now: Ghost<TableReads<ReadFor>>,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, B>>>,
+    history: Ghost<Seq<Taken<LocatedBatch, RecordBatch>>>,
 }
 
 /// The passing values of a row group whose filtered column is still arriving.
-struct GatheredValues<B: Batch> {
+struct GatheredValues {
     /// In the order of the row group. The batches can arrive in another one.
     pieces: Vec<Piece>,
     /// The passing values of each piece.
-    values: Vec<B>,
+    values: Vec<RecordBatch>,
     /// How many rows are still to arrive.
     rows_left: u32,
 }
 
-struct KeptValues<B: Batch> {
-    values: B,
+struct KeptValues {
+    values: RecordBatch,
     /// How many rows of the other columns are still to arrive.
     rows_left: u32,
 }
@@ -174,7 +175,7 @@ spec fn is_in_pieces(pieces: Seq<Piece>, position: u32) -> bool {
     exists|i: int| 0 <= i < pieces.len() && (#[trigger] pieces[i]).positions@.contains(position)
 }
 
-impl<B: Batch> GatheredValues<B> {
+impl GatheredValues {
     /// Whether these are the passing values of the rows that are not missing.
     closed spec fn is_right(
         &self,
@@ -208,7 +209,7 @@ impl<B: Batch> GatheredValues<B> {
         allocator: &mut SlabAllocator,
         definition: &IntegerEquals,
         first_row: u32,
-        batch: &B,
+        batch: &RecordBatch,
         table_rows: Ghost<Seq<Row>>,
         before: Ghost<Set<int>>,
         after: Ghost<Set<int>>,
@@ -308,7 +309,7 @@ impl<B: Batch> GatheredValues<B> {
         &mut self,
         first_row: u32,
         positions: Vec<u32>,
-        values: B,
+        values: RecordBatch,
         end_row: Ghost<int>,
         definition: Ghost<IntegerEquals>,
         rows: Ghost<Seq<Row>>,
@@ -424,7 +425,7 @@ impl<B: Batch> GatheredValues<B> {
     /// All passing values of the row group in its order, and where they are.
     fn merge(self, definition: Ghost<IntegerEquals>, rows: Ghost<Seq<Row>>) -> (merged: (
         Vec<u32>,
-        B,
+        RecordBatch,
     ))
         requires
             self.is_right(definition@, rows@, Set::empty()),
@@ -442,7 +443,7 @@ impl<B: Batch> GatheredValues<B> {
             merged.1.column_types() == seq![Type::Int64],
     {
         let GatheredValues { pieces, values, rows_left } = self;
-        let ghost parts = values@.map_values(|batch: B| batch.rows());
+        let ghost parts = values@.map_values(|batch: RecordBatch| batch.rows());
         let mut positions: Vec<u32> = Vec::new();
         let mut index: usize = 0;
         while index < pieces.len()
@@ -451,7 +452,7 @@ impl<B: Batch> GatheredValues<B> {
                 self.is_right(definition@, rows@, Set::empty()),
                 pieces == self.pieces,
                 values == self.values,
-                parts == values@.map_values(|batch: B| batch.rows()),
+                parts == values@.map_values(|batch: RecordBatch| batch.rows()),
                 index > 0 ==> positions.len() > 0,
                 is_ascending(positions@),
                 forall|i: int|
@@ -524,7 +525,7 @@ impl<B: Batch> GatheredValues<B> {
             }
             ascending_positions_fit(positions@, rows@.len() as int);
         }
-        (positions, B::concat(values))
+        (positions, RecordBatch::concat(values))
     }
 }
 
@@ -626,8 +627,8 @@ pub ghost struct FilterColumnsFirstDefinition {
     pub requests: Seq<Request>,
 }
 
-impl<B: Batch> OperatorDefinition<LocatedBatch<B>, B> for FilterColumnsFirstDefinition {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, batch: LocatedBatch<B>) -> bool {
+impl OperatorDefinition<LocatedBatch, RecordBatch> for FilterColumnsFirstDefinition {
+    open spec fn accepts(&self, earlier: Seq<LocatedBatch>, batch: LocatedBatch) -> bool {
         &&& arrive_once(
             rows_of_batches(earlier.push(batch)).to_multiset(),
             self.requests,
@@ -638,7 +639,7 @@ impl<B: Batch> OperatorDefinition<LocatedBatch<B>, B> for FilterColumnsFirstDefi
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<LocatedBatch<B>, B>>,
+        history: Seq<Taken<LocatedBatch, RecordBatch>>,
         is_finished: bool,
     ) -> bool {
         let arrived = rows_of_batches(items_taken(history)).to_multiset();
@@ -924,9 +925,9 @@ spec fn is_new_row(
 
 /// What it means that a batch is accepted: its rows are of a request the worker reads,
 /// are what the table holds, and none of them arrived before.
-proof fn accepted_rows_are_new<B: Batch>(
-    earlier: Seq<LocatedBatch<B>>,
-    batch: LocatedBatch<B>,
+proof fn accepted_rows_are_new(
+    earlier: Seq<LocatedBatch>,
+    batch: LocatedBatch,
     requests: Seq<Request>,
 )
     requires
@@ -1234,13 +1235,13 @@ proof fn arrival_reduces_owed(
     }
 }
 
-proof fn sent_rows_grow<B: Batch>(sent: Seq<B>, batch: B)
+proof fn sent_rows_grow(sent: Seq<RecordBatch>, batch: RecordBatch)
     ensures
         all_rows(sent.push(batch)).to_multiset() == all_rows(sent).to_multiset().add(
             batch.rows().to_multiset(),
         ),
 {
-    let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+    let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
     assert(rows(sent.push(batch)).drop_last() =~= rows(sent));
     assert(all_rows(sent.push(batch)) =~= all_rows(sent) + batch.rows());
     vstd::seq_lib::lemma_multiset_commutative(all_rows(sent), batch.rows());
@@ -1362,7 +1363,7 @@ fn add_to_positions(positions: &[u32], offset: u32) -> (moved: Vec<u32>)
 }
 
 /// What the request a batch is for was sent for.
-spec fn info_of_batch<B>(query: IntegerEquals, located: LocatedBatch<B>) -> ReadFor {
+spec fn info_of_batch(query: IntegerEquals, located: LocatedBatch) -> ReadFor {
     let request = located.location.request@;
     let row_group = request.row_group as usize;
     if request.columns == seq![query.column] {
@@ -1372,7 +1373,7 @@ spec fn info_of_batch<B>(query: IntegerEquals, located: LocatedBatch<B>) -> Read
     }
 }
 
-spec fn to_seq<B>(passed: Option<B>) -> Seq<B> {
+spec fn to_seq(passed: Option<RecordBatch>) -> Seq<RecordBatch> {
     match passed {
         Some(batch) => seq![batch],
         None => Seq::empty(),
@@ -1380,14 +1381,14 @@ spec fn to_seq<B>(passed: Option<B>) -> Seq<B> {
 }
 
 /// All that was sent once `passed` is sent too.
-spec fn sent_after<B>(sent: Seq<B>, passed: Option<B>) -> Seq<B> {
+spec fn sent_after(sent: Seq<RecordBatch>, passed: Option<RecordBatch>) -> Seq<RecordBatch> {
     match passed {
         Some(batch) => sent.push(batch),
         None => sent,
     }
 }
 
-impl<B: Batch> FilterColumnsFirst<B> {
+impl FilterColumnsFirst {
     /// Whether the operator has what it needs for a pending request.
     closed spec fn knows(&self, reads: TableReads<ReadFor>, info: ReadFor) -> bool {
         let query = self.query;
@@ -1463,7 +1464,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
 
     /// The state between two calls: what was sent, together with what is still
     /// owed, is all that was owed at the start.
-    closed spec fn is_consistent_with(&self, sent: Seq<B>) -> bool {
+    closed spec fn is_consistent_with(&self, sent: Seq<RecordBatch>) -> bool {
         &&& self.knows_all(self.now@)
         &&& self.counts_row_groups()
         &&& all_rows(sent).to_multiset().add(add_all(owed(self.query, self.now@))) == add_all(
@@ -1524,9 +1525,9 @@ impl<B: Batch> FilterColumnsFirst<B> {
         row_group: usize,
         first_row: u32,
         requested_count: u32,
-        batch: B,
-        sent: Ghost<Seq<B>>,
-    ) -> (result: Result<Option<B>, OperatorError>)
+        batch: RecordBatch,
+        sent: Ghost<Seq<RecordBatch>>,
+    ) -> (result: Result<Option<RecordBatch>, OperatorError>)
         requires
             old(self).is_consistent_with(sent@),
             batch.column_types() == seq![Type::Int64],
@@ -1664,9 +1665,9 @@ impl<B: Batch> FilterColumnsFirst<B> {
     fn request_other_columns(
         &mut self,
         row_group: usize,
-        gathered: GatheredValues<B>,
-        sent: Ghost<Seq<B>>,
-    ) -> (passed: Option<B>)
+        gathered: GatheredValues,
+        sent: Ghost<Seq<RecordBatch>>,
+    ) -> (passed: Option<RecordBatch>)
         requires
             old(self).knows_all(old(self).now@),
             old(self).counts_row_groups(),
@@ -1753,8 +1754,8 @@ impl<B: Batch> FilterColumnsFirst<B> {
         &mut self,
         row_group: usize,
         positions: Vec<u32>,
-        kept: B,
-        sent: Ghost<Seq<B>>,
+        kept: RecordBatch,
+        sent: Ghost<Seq<RecordBatch>>,
     )
         requires
             old(self).knows_all(old(self).now@),
@@ -1837,9 +1838,9 @@ impl<B: Batch> FilterColumnsFirst<B> {
         &mut self,
         row_group: usize,
         first_row: u32,
-        batch: B,
-        sent: Ghost<Seq<B>>,
-    ) -> (result: Result<B, OperatorError>)
+        batch: RecordBatch,
+        sent: Ghost<Seq<RecordBatch>>,
+    ) -> (result: Result<RecordBatch, OperatorError>)
         requires
             old(self).is_consistent_with(sent@),
             old(self).query.accepts_types(old(self).column_types@),
@@ -1921,7 +1922,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 table_order@,
             ) by {}
         }
-        let result = joined.select_columns(&table_order);
+        let result = joined.project(&table_order).unwrap();
         proof {
             assert(result.rows() =~= rows) by {
                 assert forall|i: int| 0 <= i < rows.len() implies #[trigger] result.rows()[i]
@@ -2007,7 +2008,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 column_types: column_types@,
                 requests: requests.requests(),
             }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+            operator.history() == Seq::<Taken<LocatedBatch, RecordBatch>>::empty(),
     {
         let operator = FilterColumnsFirst {
             allocator: SlabAllocator::new(false),
@@ -2033,8 +2034,8 @@ impl<B: Batch> FilterColumnsFirst<B> {
                 assert(is_initial_request(query, start.table, info, start.pending[info]));
             }
             assert(items_sent(history) =~= Seq::empty());
-            assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
-            assert(all_rows(Seq::<B>::empty()).to_multiset().add(add_all(owed(query, start)))
+            assert(all_rows(Seq::<RecordBatch>::empty()) =~= Seq::empty());
+            assert(all_rows(Seq::<RecordBatch>::empty()).to_multiset().add(add_all(owed(query, start)))
                 =~= add_all(owed(query, start)));
             let arrived = rows_of_batches(items_taken(history)).to_multiset();
             assert(rows_of_batches(items_taken(history)) =~= Seq::empty());
@@ -2101,9 +2102,9 @@ impl<B: Batch> FilterColumnsFirst<B> {
 
     /// Notes that `batch` was taken in, and what was sent for it.
     proof fn take_in(
-        history: Seq<Taken<LocatedBatch<B>, B>>,
-        batch: LocatedBatch<B>,
-        sent: Seq<B>,
+        history: Seq<Taken<LocatedBatch, RecordBatch>>,
+        batch: LocatedBatch,
+        sent: Seq<RecordBatch>,
     )
         ensures
             ({
@@ -2113,16 +2114,16 @@ impl<B: Batch> FilterColumnsFirst<B> {
             }),
     {
         let after = history.push(Taken { item: batch, sent });
-        let sent_of = |taken: Taken<LocatedBatch<B>, B>| taken.sent;
+        let sent_of = |taken: Taken<LocatedBatch, RecordBatch>| taken.sent;
         assert(items_taken(after) =~= items_taken(history).push(batch));
         assert(after.map_values(sent_of).drop_last() =~= history.map_values(sent_of));
     }
 
     /// What is pending for the rows of a batch that was accepted.
-    proof fn accepted_rows_can_arrive(&self, located: LocatedBatch<B>, info: ReadFor)
+    proof fn accepted_rows_can_arrive(&self, located: LocatedBatch, info: ReadFor)
         requires
             self.invariant(),
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &self.definition(),
                 items_taken(self.history()),
                 located,
@@ -2195,10 +2196,10 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     /// Takes in a batch. Returns the rows to send, if there are any.
-    fn handle_batch(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, OperatorError>)
+    fn handle_batch(&mut self, located: LocatedBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
         requires
             old(self).invariant(),
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2224,11 +2225,11 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     /// Handles a batch that has rows.
-    fn handle_rows(&mut self, located: LocatedBatch<B>) -> (result: Result<Option<B>, OperatorError>)
+    fn handle_rows(&mut self, located: LocatedBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2254,14 +2255,14 @@ impl<B: Batch> FilterColumnsFirst<B> {
         self.handle_other_columns(located)
     }
 
-    fn handle_filtered_column(&mut self, located: LocatedBatch<B>) -> (result: Result<
-        Option<B>,
+    fn handle_filtered_column(&mut self, located: LocatedBatch) -> (result: Result<
+        Option<RecordBatch>,
         OperatorError,
     >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2303,14 +2304,14 @@ impl<B: Batch> FilterColumnsFirst<B> {
         Ok(passed)
     }
 
-    fn handle_other_columns(&mut self, located: LocatedBatch<B>) -> (result: Result<
-        Option<B>,
+    fn handle_other_columns(&mut self, located: LocatedBatch) -> (result: Result<
+        Option<RecordBatch>,
         OperatorError,
     >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &old(self).definition(),
                 items_taken(old(self).history()),
                 located,
@@ -2434,7 +2435,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         }
     }
 
-    proof fn empty_batch_changes_nothing(before: Self, after: Self, located: LocatedBatch<B>)
+    proof fn empty_batch_changes_nothing(before: Self, after: Self, located: LocatedBatch)
         requires
             before.invariant(),
             after.differs_only_in_history(before),
@@ -2446,7 +2447,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
         let earlier = items_taken(before.history@);
         let sent = items_sent(before.history@);
         Self::take_in(before.history@, located, Seq::empty());
-        assert(sent + Seq::<B>::empty() =~= sent);
+        assert(sent + Seq::<RecordBatch>::empty() =~= sent);
         assert(earlier.push(located) =~= earlier + seq![located]);
         rows_of_two_located_lists(earlier, seq![located]);
         rows_of_one_batch(located);
@@ -2460,12 +2461,12 @@ impl<B: Batch> FilterColumnsFirst<B> {
         before: Self,
         waiting: Self,
         after: Self,
-        located: LocatedBatch<B>,
-        passed: Option<B>,
+        located: LocatedBatch,
+        passed: Option<RecordBatch>,
     )
         requires
             before.invariant(),
-            OperatorDefinition::<LocatedBatch<B>, B>::accepts(
+            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
                 &before.definition(),
                 items_taken(before.history()),
                 located,
@@ -2575,7 +2576,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 }
 
-impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition> for FilterColumnsFirst<B> {
+impl VerifiedOperator<LocatedBatch, RecordBatch, FilterColumnsFirstDefinition> for FilterColumnsFirst {
     closed spec fn definition(&self) -> FilterColumnsFirstDefinition {
         self.defined_as()
     }
@@ -2587,7 +2588,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition
         &&& is_linked(self.defined_as(), self.now@, self.requests.sent(), arrived)
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, B>> {
+    closed spec fn history(&self) -> Seq<Taken<LocatedBatch, RecordBatch>> {
         self.history@
     }
 
@@ -2603,9 +2604,9 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition
         true
     }
 
-    fn consume<S: Sender<B>>(
+    fn consume<S: Sender<RecordBatch>>(
         &mut self,
-        located: LocatedBatch<B>,
+        located: LocatedBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
@@ -2622,7 +2623,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition
         Ok(())
     }
 
-    fn run<S: Sender<B>>(
+    fn run<S: Sender<RecordBatch>>(
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
@@ -2650,7 +2651,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, FilterColumnsFirstDefinition
         Ok(has_all)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
             self.all_is_sent_at_the_end();

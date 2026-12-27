@@ -22,6 +22,7 @@ use crate::scan::scan_operators::Table;
 use crate::sql::operator::{evaluate_each, filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -31,8 +32,8 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// The rows of a batch, which are in no order.
-pub open spec fn rows_in<B: Batch>() -> spec_fn(B) -> Rows {
-    |batch: B| batch.rows().to_multiset()
+pub open spec fn rows_in() -> spec_fn(RecordBatch) -> Rows {
+    |batch: RecordBatch| batch.rows().to_multiset()
 }
 
 pub open spec fn pick_from_each(rows: Seq<Row>, columns: Seq<usize>) -> Seq<Row> {
@@ -95,9 +96,9 @@ pub proof fn a_scan_is_a_projection(table: Seq<Seq<Row>>, columns: Seq<usize>)
 }
 
 /// The rows of a list of batches, as rows of a list of items.
-proof fn rows_of_batches_are_rows_of_items<B: Batch>(batches: Seq<B>)
+proof fn rows_of_batches_are_rows_of_items(batches: Seq<RecordBatch>)
     ensures
-        all_rows(batches).to_multiset() == rows_of_items(batches, rows_in::<B>()),
+        all_rows(batches).to_multiset() == rows_of_items(batches, rows_in()),
     decreases batches.len(),
 {
     if batches.len() == 0 {
@@ -106,33 +107,33 @@ proof fn rows_of_batches_are_rows_of_items<B: Batch>(batches: Seq<B>)
     } else {
         let earlier = batches.drop_last();
         rows_of_batches_are_rows_of_items(earlier);
-        let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+        let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
         assert(rows(batches).drop_last() =~= rows(earlier));
         assert(all_rows(batches) == all_rows(earlier) + batches.last().rows());
         vstd::seq_lib::lemma_multiset_commutative(all_rows(earlier), batches.last().rows());
     }
 }
 
-pub proof fn rows_of_workers_are_rows_of_batches<B: Batch>(sent: Seq<Seq<B>>)
+pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
     ensures
-        rows_of_workers(sent) == rows_of_items(sent.flatten_alt(), rows_in::<B>()),
+        rows_of_workers(sent) == rows_of_items(sent.flatten_alt(), rows_in()),
 {
     rows_of_workers_are_rows_of_items(sent);
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
-        == rows_of_items(sent[w], rows_in::<B>()) by {
+        == rows_of_items(sent[w], rows_in()) by {
         rows_of_batches_are_rows_of_items(sent[w]);
     }
     same_rows_of_each(
         sent,
-        |batches: Seq<B>| all_rows(batches).to_multiset(),
+        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
         sent,
-        |batches: Seq<B>| rows_of_items(batches, rows_in::<B>()),
+        |batches: Seq<RecordBatch>| rows_of_items(batches, rows_in()),
     );
-    rows_of_lists(sent, rows_in::<B>());
+    rows_of_lists(sent, rows_in());
 }
 
 /// Reads `columns` of all rows of `table`.
-pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<T::Batch>)
+pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<RecordBatch>)
     requires
         columns.len() > 0,
         forall|row_group: int, row: int|
@@ -145,9 +146,9 @@ pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<T::B
     ensures
         rows.worker_count() == table.worker_count(),
         sends_types(rows, pick_columns(table.column_types(), columns@)),
-        forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == rows.worker_count() && #[trigger] rows.can_send(sent, is_finished) ==> {
-                let all = rows_of_items(sent.flatten_alt(), rows_in::<T::Batch>());
+                let all = rows_of_items(sent.flatten_alt(), rows_in());
                 &&& all.subset_of(rows_with_columns(table.row_groups(), columns@))
                 &&& is_finished ==> all == rows_with_columns(table.row_groups(), columns@)
             },
@@ -161,12 +162,12 @@ pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<T::B
     }
     let rows = table.scan(columns, conditions);
     proof {
-        assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == rows.worker_count() && #[trigger] rows.can_send(
                 sent,
                 is_finished,
             ) implies {
-            let arrived = rows_of_items(sent.flatten_alt(), rows_in::<T::Batch>());
+            let arrived = rows_of_items(sent.flatten_alt(), rows_in());
             &&& arrived.subset_of(all)
             &&& is_finished ==> arrived == all
         } by {

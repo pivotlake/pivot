@@ -8,35 +8,30 @@
 //! The proof is about what is sent, not about getting there: an operator could wait
 //! forever or fail, but not send anything wrong.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 use crate::sql::value::Row;
-#[cfg(not(verus_only))]
+use arrow_array::RecordBatch;
 pub use dispatch::{OperatorIO, UnaryError as OperatorError};
 use planner::types::Type;
-#[cfg(verus_only)]
-use std::marker::PhantomData;
 use vstd::prelude::*;
 
 verus! {
 
 /// Why an operator failed. The query it is part of then fails and returns nothing.
-#[cfg(verus_only)]
+#[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct OperatorError {
-    phantom: PhantomData<()>,
-}
+pub struct ExOperatorError(OperatorError);
 
 /// What an operator does its reads and writes through.
-#[cfg(verus_only)]
+#[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct OperatorIO {
-    phantom: PhantomData<()>,
-}
+pub struct ExOperatorIO<'a>(OperatorIO<'a>);
 
 /// The error of an operator that got something it cannot go on with.
 #[verifier::external_body]
 pub fn create_error(message: &'static str) -> OperatorError {
-    trusted_body!(OperatorError::Operator(message.into()))
+    OperatorError::Operator(message.into())
 }
 
 /// Where an operator sends its items.
@@ -253,16 +248,16 @@ pub ghost struct SendsRows<I> {
     pub types_of: spec_fn(I) -> Seq<Type>,
 }
 
-pub open spec fn all_rows<B: Batch>(batches: Seq<B>) -> Seq<Row> {
-    batches.map_values(|batch: B| batch.rows()).flatten_alt()
+pub open spec fn all_rows(batches: Seq<RecordBatch>) -> Seq<Row> {
+    batches.map_values(|batch: RecordBatch| batch.rows()).flatten_alt()
 }
 
-impl<I, B: Batch> OperatorDefinition<I, B> for SendsRows<I> {
+impl<I> OperatorDefinition<I, RecordBatch> for SendsRows<I> {
     open spec fn accepts(&self, earlier: Seq<I>, item: I) -> bool {
         (self.domain)(item)
     }
 
-    open spec fn allows(&self, history: Seq<Taken<I, B>>, is_finished: bool) -> bool {
+    open spec fn allows(&self, history: Seq<Taken<I, RecordBatch>>, is_finished: bool) -> bool {
         forall|i: int|
             0 <= i < history.len() ==> {
                 let Taken { item, sent } = #[trigger] history[i];

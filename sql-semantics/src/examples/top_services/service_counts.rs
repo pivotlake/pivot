@@ -1,7 +1,7 @@
 //! The counts of services, in the memory of the ring.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, value_or_null};
+use crate::pipeline::column_value::{ColumnValue, value_or_null};
 use crate::pipeline::ring_memory::{RingTexts, RingVec, SlabAllocator};
 use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]

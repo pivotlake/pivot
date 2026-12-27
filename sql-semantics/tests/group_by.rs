@@ -7,8 +7,9 @@ use arrow_array::{
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
 use planner::types::Type;
-use sql_semantics::pipeline::batch::{Batch, Days, Microseconds};
+use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::chain::Chain;
+use sql_semantics::pipeline::column_value::{Days, Microseconds};
 use sql_semantics::pipeline::group_by::keys::{
     Decimal64Key, Decimal128Key, GroupKey, IntKey, IntPairKey, IntStringKey, KeyColumn, RowKey,
     StringKey,

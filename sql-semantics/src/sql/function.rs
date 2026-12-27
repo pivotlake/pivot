@@ -2,9 +2,7 @@
 
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
-#[cfg(not(verus_only))]
 use planner::compile::{self, ExprEvalFn, ExprFn};
-#[cfg(not(verus_only))]
 use planner::expression::Expression;
 #[cfg(verus_only)]
 use planner::types::Type;
@@ -19,7 +17,6 @@ verus! {
 /// same for the same arguments. So to get the result, an operator has to call the function.
 #[verifier::external_body]
 pub struct PivotFunction {
-    #[cfg(not(verus_only))]
     create_evaluator: ExprFn,
 }
 
@@ -36,16 +33,15 @@ impl PivotFunction {
         ensures
             evaluator.function() == *self,
     {
-        trusted_body!(FunctionEvaluator {
+        FunctionEvaluator {
             evaluate: (self.create_evaluator)(),
-        })
+        }
     }
 }
 
 /// Calls a [`PivotFunction`] for the rows of a batch.
 #[verifier::external_body]
 pub struct FunctionEvaluator {
-    #[cfg(not(verus_only))]
     pub(crate) evaluate: ExprEvalFn,
 }
 
@@ -55,7 +51,6 @@ impl FunctionEvaluator {
 
 } // verus!
 
-#[cfg(not(verus_only))]
 impl PivotFunction {
     /// The function that `call` calls. The columns of `call` are the arguments.
     pub fn compile(call: &Expression) -> Result<Self, compile::Error> {

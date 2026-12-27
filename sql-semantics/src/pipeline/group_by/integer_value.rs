@@ -1,7 +1,7 @@
 //! Values that a `GROUP BY` reads and keeps as integers.
 
-use crate::pipeline::batch::{Days, Microseconds, Nanoseconds};
 use crate::pipeline::column_type::HasColumnType;
+use crate::pipeline::column_value::{Days, Microseconds, Nanoseconds};
 #[cfg(not(verus_only))]
 use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Int8Type, Int16Type, Int32Type, Int64Type,

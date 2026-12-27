@@ -18,6 +18,7 @@ use crate::query::rows_of_workers;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 use vstd::prelude::*;
 
 verus! {
@@ -25,17 +26,17 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// The rows of a batch that an operator has to take into account.
-pub open spec fn passing_rows_in<B: Batch>(passes: spec_fn(Row) -> bool) -> spec_fn(
-    B,
+pub open spec fn passing_rows_in(passes: spec_fn(Row) -> bool) -> spec_fn(
+    RecordBatch,
 ) -> Rows {
-    |batch: B| rows_in::<B>()(batch).filter(passes)
+    |batch: RecordBatch| rows_in()(batch).filter(passes)
 }
 
 /// If each worker took the passing rows of its batches into account, then together they did
 /// so for all passing rows, whichever worker got which batch.
-pub proof fn all_passing_rows_are_used<B: Batch, P>(
-    batches: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
+pub proof fn all_passing_rows_are_used<P>(
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     partials: Seq<Seq<P>>,
     rows_used: spec_fn(P) -> Rows,
     passes: spec_fn(Row) -> bool,
@@ -45,19 +46,19 @@ pub proof fn all_passing_rows_are_used<B: Batch, P>(
         partials.len() == received.len(),
         forall|w: int|
             0 <= w < partials.len() ==> rows_of_items(#[trigger] partials[w], rows_used)
-                == rows_of_items(received[w], passing_rows_in::<B>(passes)),
+                == rows_of_items(received[w], passing_rows_in(passes)),
     ensures
         rows_of_items(partials.flatten_alt(), rows_used) == rows_of_items(
             batches.flatten_alt(),
-            rows_in::<B>(),
+            rows_in(),
         ).filter(passes),
 {
-    let passing = passing_rows_in::<B>(passes);
+    let passing = passing_rows_in(passes);
     same_rows_of_each(
         partials,
         |items: Seq<P>| rows_of_items(items, rows_used),
         received,
-        |items: Seq<B>| rows_of_items(items, passing),
+        |items: Seq<RecordBatch>| rows_of_items(items, passing),
     );
     rows_of_lists(partials, rows_used);
     rows_of_lists(received, passing);
@@ -65,7 +66,7 @@ pub proof fn all_passing_rows_are_used<B: Batch, P>(
     fewer_items_have_fewer_rows(all, all_received, passing);
     fewer_items_have_fewer_rows(all_received, all, passing);
     assert(rows_of_items(all, passing) =~= rows_of_items(all_received, passing));
-    filtering_each_item_filters_all(all, rows_in::<B>(), passes);
+    filtering_each_item_filters_all(all, rows_in(), passes);
 }
 
 /// Whether a partial result only has groups that the worker it is for merges.
@@ -82,10 +83,10 @@ pub open spec fn is_for_its_worker<P: ReturnsToWorker>(
 
 /// If each worker merges the partial results that are for it, then together they return the
 /// groups of all rows.
-pub proof fn merged_results_are_the_groups<B: Batch, P: ReturnsToWorker>(
+pub proof fn merged_results_are_the_groups<P: ReturnsToWorker>(
     partials: Seq<Seq<P>>,
     received: Seq<Seq<P>>,
-    answer: Seq<Seq<B>>,
+    answer: Seq<Seq<RecordBatch>>,
     rows_used: spec_fn(P) -> Rows,
     worker_of_group: spec_fn(Row) -> int,
     groups: Seq<Expression>,
@@ -141,23 +142,23 @@ pub proof fn merged_results_are_the_groups<B: Batch, P: ReturnsToWorker>(
     rows_of_workers_are_rows_of_items(answer);
     same_rows_of_each(
         answer,
-        |batches: Seq<B>| all_rows(batches).to_multiset(),
+        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
         received,
         |items: Seq<P>| aggregate(rows_of_list(items), groups, functions),
     );
 }
 
 /// Every row that arrives is one of the rows that were scanned.
-pub proof fn received_rows_were_scanned<B: Batch>(
-    batches: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
+pub proof fn received_rows_were_scanned(
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     scanned: Rows,
     w: int,
     i: int,
 )
     requires
         arrives_at_any_worker(batches, received, false),
-        rows_of_items(batches.flatten_alt(), rows_in::<B>()).subset_of(scanned),
+        rows_of_items(batches.flatten_alt(), rows_in()).subset_of(scanned),
         0 <= w < received.len(),
         0 <= i < received[w].len(),
     ensures
@@ -170,7 +171,7 @@ pub proof fn received_rows_were_scanned<B: Batch>(
     let all = batches.flatten_alt();
     a_list_is_part_of_all(received, w, i);
     assert(all.to_multiset().contains(batch));
-    rows_of_one_item_are_among_all(all, all.index_of(batch), rows_in::<B>());
+    rows_of_one_item_are_among_all(all, all.index_of(batch), rows_in());
     let rows = batch.rows();
     assert forall|j: int| 0 <= j < rows.len() implies scanned.count(#[trigger] rows[j]) > 0 by {
         assert(rows.to_multiset().count(rows[j]) > 0);

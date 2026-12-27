@@ -1,51 +1,130 @@
-//! A batch of rows, as an operator sees it.
+//! What the functions of Arrow's `RecordBatch` do. All operators take and send such batches.
+//!
+//! What a function here `ensures` is a promise about the code of Arrow and pivot, which is
+//! trusted and not proved.
 
-#[cfg(not(verus_only))]
-use crate::pipeline::chain::Chain;
+use crate::pipeline::arrow_batch;
 use crate::pipeline::column::Column;
 #[cfg(verus_only)]
-use crate::pipeline::column_type::{
-    HasColumnType, can_be_cast, is_narrow_decimal, is_null_or_value,
-};
-use crate::pipeline::new_column::NewColumn;
+use crate::pipeline::column_type::{can_be_cast, is_null_or_value};
+use crate::pipeline::column_value::ColumnValue;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::value_or_null;
+#[cfg(verus_only)]
+use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
-#[cfg(not(verus_only))]
-use crate::pipeline::write_arrow::{WriteColumn, WriteDecimals, WriteElements, WriteTexts};
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
-use crate::sql::function::PivotFunction;
-#[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
-#[cfg(not(verus_only))]
-use arrow_array::types::{
-    Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
-    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
-};
-#[cfg(not(verus_only))]
-use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringViewArray,
-    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
-};
-#[cfg(not(verus_only))]
-use arrow_schema::DECIMAL128_MAX_PRECISION;
-#[cfg(not(verus_only))]
-use dispatch::RecordBatchOperatorSpec;
-#[cfg(not(verus_only))]
-use dispatch::arrays::{BooleanBuilder, PrimitiveBuilder};
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::ArrowError;
 use planner::types::Type;
-#[cfg(not(verus_only))]
-use std::sync::Arc;
+use std::fmt::Debug;
 use vstd::prelude::*;
 
 verus! {
 
-/// A batch of rows held column by column.
-///
-/// Pivot implements this over an Arrow `RecordBatch`. What each function
-/// `ensures` is a promise about that code, which is trusted and not proved.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExRecordBatch(RecordBatch);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExArrowError(ArrowError);
+
+#[verifier::external_trait_specification]
+pub trait ExArray: Debug + Send + Sync {
+    type ExternalTraitSpecificationFor: Array;
+}
+
+/// What proofs know about a column that is not part of a batch.
+pub trait ColumnValues {
+    spec fn values(&self) -> Seq<Value>;
+
+    spec fn column_type(&self) -> Type;
+}
+
+impl ColumnValues for ArrayRef {
+    uninterp spec fn values(&self) -> Seq<Value>;
+
+    uninterp spec fn column_type(&self) -> Type;
+}
+
+pub assume_specification[ RecordBatch::num_rows ](batch: &RecordBatch) -> (count: usize)
+    ensures
+        count == batch.rows().len(),
+;
+
+pub assume_specification[ RecordBatch::num_columns ](batch: &RecordBatch) -> (count: usize)
+    ensures
+        count == batch.column_types().len(),
+;
+
+pub assume_specification[ RecordBatch::column ](batch: &RecordBatch, column: usize) -> (values:
+    &ArrayRef)
+    requires
+        column < batch.column_types().len(),
+    ensures
+        values.column_type() == batch.column_types()[column as int],
+        values.values().len() == batch.rows().len(),
+        forall|row: int|
+            #![trigger values.values()[row]]
+            #![trigger batch.rows()[row][column as int]]
+            0 <= row < batch.rows().len() ==> values.values()[row]
+                == batch.rows()[row][column as int],
+;
+
+/// The columns at `columns`, in that order.
+pub assume_specification[ RecordBatch::project ](batch: &RecordBatch, columns: &[usize]) -> (result:
+    Result<RecordBatch, ArrowError>)
+    requires
+        has_columns(batch.column_types(), columns@),
+    ensures
+        result matches Ok(projected) && {
+            &&& projected.rows() == batch.rows().map_values(|row: Row| pick_columns(row, columns@))
+            &&& projected.column_types() == pick_columns(batch.column_types(), columns@)
+        },
+;
+
+pub assume_specification[ RecordBatch::slice ](
+    batch: &RecordBatch,
+    offset: usize,
+    length: usize,
+) -> (slice: RecordBatch)
+    requires
+        offset + length <= batch.rows().len(),
+    ensures
+        slice.rows() == batch.rows().subrange(offset as int, offset + length),
+        slice.column_types() == batch.column_types(),
+;
+
+pub assume_specification[ <RecordBatch as Clone>::clone ](batch: &RecordBatch) -> (copy:
+    RecordBatch)
+    ensures
+        copy == *batch,
+;
+
+/// The values at `positions`, in that order.
+pub assume_specification[ dispatch::arrays::take ](
+    allocator: &mut SlabAllocator,
+    column: &ArrayRef,
+    positions: &[u32],
+) -> (result: Result<ArrayRef, ArrowError>)
+    requires
+        positions.len() <= MAX_NEW_ROWS,
+        forall|i: int| 0 <= i < positions.len() ==> positions[i] < column.values().len(),
+    ensures
+        result matches Ok(taken) ==> {
+            &&& taken.values() == Seq::new(
+                positions.len() as nat,
+                |i: int| column.values()[positions[i] as int],
+            )
+            &&& taken.column_type() == column.column_type()
+        },
+;
+
+/// What proofs know about a batch, and functions on batches that Arrow has only in parts.
 pub trait Batch: Sized {
     /// The batch as rows. Only proofs use it.
     spec fn rows(&self) -> Seq<Row>;
@@ -67,6 +146,8 @@ pub trait Batch: Sized {
                 ),
     ;
 
+    /// The same as `num_rows`. Positions of rows only have 32 bits, so it panics if the batch has
+    /// too many rows for that.
     fn count_rows(&self) -> (count: u32)
         ensures
             count == self.rows().len(),
@@ -118,15 +199,6 @@ pub trait Batch: Sized {
             },
     ;
 
-    /// The columns at `columns`, in that order.
-    fn select_columns(&self, columns: &[usize]) -> (selected: Self)
-        requires
-            has_columns(self.column_types(), columns@),
-        ensures
-            selected.rows() == self.rows().map_values(|row: Row| pick_columns(row, columns@)),
-            selected.column_types() == pick_columns(self.column_types(), columns@),
-    ;
-
     /// This batch's columns, followed by those of `other`. Row `i` of one is put
     /// next to row `i` of the other, whether or not they belong together.
     fn join_columns(&self, other: &Self) -> (joined: Self)
@@ -143,7 +215,7 @@ pub trait Batch: Sized {
     /// What the function of `evaluator` returns for each row, whose columns are the arguments.
     /// Fails if the function does.
     fn call_function(&self, evaluator: &mut FunctionEvaluator) -> (results: Result<
-        NewColumn,
+        ArrayRef,
         OperatorError,
     >)
         requires
@@ -160,7 +232,7 @@ pub trait Batch: Sized {
     ;
 
     /// A batch with new values.
-    fn create(columns: Vec<NewColumn>) -> (created: Self)
+    fn create(columns: Vec<ArrayRef>) -> (created: Self)
         requires
             columns.len() > 0,
             columns[0].values().len() <= u32::MAX,
@@ -170,10 +242,10 @@ pub trait Batch: Sized {
         ensures
             created.rows() == Seq::new(
                 columns[0].values().len(),
-                |row: int| columns@.map_values(|column: NewColumn| column.values()[row]),
+                |row: int| columns@.map_values(|column: ArrayRef| column.values()[row]),
             ),
             created.column_types() == columns@.map_values(
-                |column: NewColumn| column.column_type(),
+                |column: ArrayRef| column.column_type(),
             ),
     ;
 
@@ -189,369 +261,58 @@ pub trait Batch: Sized {
             all.rows() == batches@.map_values(|batch: Self| batch.rows()).flatten_alt(),
             all.column_types() == batches[0].column_types(),
     ;
-
-    /// The same operators, for those of dispatch to take what they send.
-    #[cfg(not(verus_only))]
-    fn into_dispatch(chain: Chain<Self>) -> RecordBatchOperatorSpec;
-
-    #[cfg(not(verus_only))]
-    fn from_dispatch(batches: RecordBatchOperatorSpec) -> Chain<Self>;
-
-    #[cfg(not(verus_only))]
-    fn from_record_batch(batch: &RecordBatch) -> &Self;
 }
 
-pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {
-    match value {
-        Some(value) => value.sql_value(),
-        None => Value::Null,
-    }
-}
+impl Batch for RecordBatch {
+    uninterp spec fn rows(&self) -> Seq<Row>;
 
-/// A type of the values of a column, to read them from one and to create one.
-pub trait ColumnValue<'a>: Sized {
-    /// How Arrow holds a column of these values.
-    #[cfg(not(verus_only))]
-    type Values: Array + Clone + 'static;
+    uninterp spec fn column_types(&self) -> Seq<Type>;
 
-    /// Writes a new column of these values.
-    #[cfg(not(verus_only))]
-    type Writer: WriteColumn<Self>;
-
-    /// The SQL value this is.
-    spec fn sql_value(self) -> Value;
-
-    /// Whether these can be read from a column of this type.
-    spec fn can_read(column_type: Type) -> bool;
-
-    /// An array with this value only.
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef;
-
-    /// Reads a row that is not NULL.
-    ///
-    /// # Safety
-    ///
-    /// `values` has more than `row` rows.
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self;
-}
-
-impl<'a> ColumnValue<'a> for bool {
-    #[cfg(not(verus_only))]
-    type Values = BooleanArray;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<BooleanBuilder>;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Boolean(self)
+    #[verifier::external_body]
+    proof fn values_have_their_types(&self) {
     }
 
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type == Self::column_type()
+    #[verifier::external_body]
+    fn count_rows(&self) -> u32 {
+        u32::try_from(self.num_rows()).expect("a batch has less than 2^32 rows")
     }
 
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(BooleanArray::from(vec![self]))
+    fn read_column<'a, T: ColumnValue<'a>>(&self, column: usize) -> Column<'a, T> {
+        Column::new(self.column(column))
     }
 
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        unsafe { values.value_unchecked(row) }
-    }
-}
-
-} // verus!
-/// Integers of one width.
-macro_rules! read_integers {
-    ($(($integer:ident, $arrow_type:ident, $array:ident),)*) => {
-        $(verus! {
-
-        impl<'a> ColumnValue<'a> for $integer {
-            #[cfg(not(verus_only))]
-            type Values = $array;
-
-            #[cfg(not(verus_only))]
-            type Writer = WriteElements<PrimitiveBuilder<$arrow_type>>;
-
-            open spec fn sql_value(self) -> Value {
-                Value::Integer(self as int)
-            }
-
-            open spec fn can_read(column_type: Type) -> bool {
-                column_type == Self::column_type()
-            }
-
-            #[cfg(not(verus_only))]
-            fn into_array(self) -> ArrayRef {
-                Arc::new($array::from_value(self, 1))
-            }
-
-            #[cfg(not(verus_only))]
-            unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-                // SAFETY: the caller promises that there is such a row.
-                unsafe { values.value_unchecked(row) }
-            }
-        }
-
-        } // verus!
-        )*
-    };
-}
-
-read_integers! {
-    (i8, Int8Type, Int8Array),
-    (i16, Int16Type, Int16Array),
-    (i32, Int32Type, Int32Array),
-    (i64, Int64Type, Int64Array),
-    (u8, UInt8Type, UInt8Array),
-    (u16, UInt16Type, UInt16Array),
-    (u32, UInt32Type, UInt32Array),
-    (u64, UInt64Type, UInt64Array),
-}
-
-verus! {
-
-/// Integers of up to 38 digits, as `HUGEINT` is held.
-impl<'a> ColumnValue<'a> for i128 {
-    #[cfg(not(verus_only))]
-    type Values = Decimal128Array;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteDecimals;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Integer(self as int)
+    #[verifier::external_body]
+    fn cast_column(&self, column: usize, column_type: Type) -> Result<Self, OperatorError> {
+        arrow_batch::cast_column(self, column, &column_type)
     }
 
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type == Self::column_type()
+    #[verifier::external_body]
+    fn select_rows(&self, allocator: &mut SlabAllocator, positions: &[u32]) -> Result<
+        Self,
+        OperatorError,
+    > {
+        arrow_batch::select_rows(self, allocator, positions)
     }
 
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Decimal { digits: self, scale: 0 }.into_array()
+    #[verifier::external_body]
+    fn join_columns(&self, other: &Self) -> Self {
+        arrow_batch::join_columns(self, other)
     }
 
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        unsafe { values.value_unchecked(row) }
-    }
-}
-
-/// Text, as its UTF-8 bytes.
-impl<'a> ColumnValue<'a> for &'a [u8] {
-    #[cfg(not(verus_only))]
-    type Values = StringViewArray;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteTexts;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Text(self@)
+    #[verifier::external_body]
+    fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<ArrayRef, OperatorError> {
+        arrow_batch::call_function(self, evaluator)
     }
 
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type == Self::column_type()
+    #[verifier::external_body]
+    fn create(columns: Vec<ArrayRef>) -> Self {
+        arrow_batch::create(columns)
     }
 
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(BinaryViewArray::from_iter_values([self]))
+    #[verifier::external_body]
+    fn concat(batches: Vec<Self>) -> Self {
+        arrow_batch::concat(&batches)
     }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        unsafe { values.value_unchecked(row) }.as_bytes()
-    }
-}
-
-/// A point in time, as a column of type `TIMESTAMP` holds it, with a time zone or without: in
-/// microseconds since the start of 1970 in UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Microseconds(pub i64);
-
-impl<'a> ColumnValue<'a> for Microseconds {
-    #[cfg(not(verus_only))]
-    type Values = TimestampMicrosecondArray;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<PrimitiveBuilder<TimestampMicrosecondType>>;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Timestamp(self.0 * 1000)
-    }
-
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type is Timestamp || column_type is TimestampTz
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(TimestampMicrosecondArray::from_value(self.0, 1))
-    }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        Microseconds(unsafe { values.value_unchecked(row) })
-    }
-}
-
-/// A point in time, as a column of type `TIMESTAMP_NS` holds it: in nanoseconds since the
-/// start of 1970 in UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Nanoseconds(pub i64);
-
-impl<'a> ColumnValue<'a> for Nanoseconds {
-    #[cfg(not(verus_only))]
-    type Values = TimestampNanosecondArray;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<PrimitiveBuilder<TimestampNanosecondType>>;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Timestamp(self.0 as int)
-    }
-
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type is TimestampNs || column_type is TimestampTzNs
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(TimestampNanosecondArray::from_value(self.0, 1))
-    }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        Nanoseconds(unsafe { values.value_unchecked(row) })
-    }
-}
-
-/// A day, counted from the first of 1970.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Days(pub i32);
-
-impl<'a> ColumnValue<'a> for Days {
-    #[cfg(not(verus_only))]
-    type Values = Date32Array;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<PrimitiveBuilder<Date32Type>>;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Date(self.0 as int)
-    }
-
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type == Self::column_type()
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(Date32Array::from_value(self.0, 1))
-    }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        Days(unsafe { values.value_unchecked(row) })
-    }
-}
-
-/// `digits` divided by ten to the power of `scale`. A new column only holds decimals with one
-/// scale, and up to 38 digits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Decimal {
-    pub digits: i128,
-    pub scale: i8,
-}
-
-impl<'a> ColumnValue<'a> for Decimal {
-    #[cfg(not(verus_only))]
-    type Values = Decimal128Array;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteDecimals;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Decimal { digits: self.digits as int, scale: self.scale as int }
-    }
-
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type is Decimal && !is_narrow_decimal(column_type)
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        let digits = Decimal128Array::from_value(self.digits, 1);
-        let decimal = digits.with_precision_and_scale(DECIMAL128_MAX_PRECISION, self.scale);
-        Arc::new(decimal.expect("the scale of a decimal is at most 38"))
-    }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        Decimal { digits: unsafe { values.value_unchecked(row) }, scale: values.scale() }
-    }
-}
-
-impl<'a> ColumnValue<'a> for f64 {
-    #[cfg(not(verus_only))]
-    type Values = Float64Array;
-
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<PrimitiveBuilder<Float64Type>>;
-
-    open spec fn sql_value(self) -> Value {
-        Value::Float(self)
-    }
-
-    open spec fn can_read(column_type: Type) -> bool {
-        column_type == Self::column_type()
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_array(self) -> ArrayRef {
-        Arc::new(Float64Array::from_value(self, 1))
-    }
-
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        unsafe { values.value_unchecked(row) }
-    }
-}
-
-/// Whether `column` of `row` is NULL or a value of type `T`.
-pub open spec fn is_null_or<'a, T: ColumnValue<'a>>(row: Row, column: int) -> bool {
-    0 <= column < row.len() && (row[column] == Value::Null || exists|value: T| #[trigger]
-        value.sql_value() == row[column])
-}
-
-/// Whether `function` only returns NULL and values of type `T`.
-pub open spec fn only_returns<'a, T: ColumnValue<'a>>(function: PivotFunction) -> bool {
-    forall|arguments: Row| is_null_or::<T>(seq![#[trigger] function.call(arguments)], 0)
-}
-
-/// Whether `function` does not return a decimal with another scale.
-pub open spec fn only_returns_scale(function: PivotFunction, scale: int) -> bool {
-    forall|arguments: Row| has_scale(seq![#[trigger] function.call(arguments)], 0, scale)
-}
-
-/// Whether `column` of `row` is not a decimal with another scale.
-pub open spec fn has_scale(row: Row, column: int, scale: int) -> bool {
-    row[column] matches Value::Decimal { scale: other, .. } ==> other == scale
 }
 
 /// Whether `row` has all `columns`. It can also be the list of the types of all columns.

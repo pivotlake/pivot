@@ -24,6 +24,7 @@ use super::return_rows::turn_pages_into_rows;
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::has_columns;
@@ -47,6 +48,7 @@ use crate::scan::table_reads::{
 };
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -85,11 +87,11 @@ spec fn bags_of_first_workers(
 }
 
 /// What the workers send is what is owed for the requests handed to them.
-proof fn workers_send_what_is_owed<B: Batch>(
+proof fn workers_send_what_is_owed(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     worker_of: spec_fn(ReadFor) -> int,
-    sent: Seq<Seq<B>>,
+    sent: Seq<Seq<RecordBatch>>,
 )
     requires
         forall|info: ReadFor| #[trigger]
@@ -489,8 +491,8 @@ proof fn pending_requests_have_a_worker(
 }
 
 /// A batch that reached its worker is accepted, whatever came before it.
-proof fn received_batches_are_accepted<B: Batch>(
-    received: Seq<LocatedBatch<B>>,
+proof fn received_batches_are_accepted(
+    received: Seq<LocatedBatch>,
     requests: Seq<Request>,
     i: int,
 )
@@ -521,15 +523,15 @@ proof fn received_batches_are_accepted<B: Batch>(
 }
 
 /// What all workers send is the answer.
-proof fn workers_send_the_answer<B: Batch>(
+proof fn workers_send_the_answer(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     initial_requests: Seq<ReadRequest>,
     plan: RequestPlan,
     column_types: Seq<Type>,
     requests: Seq<Seq<Request>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
-    sent: Seq<Seq<B>>,
+    received: Seq<Seq<LocatedBatch>>,
+    sent: Seq<Seq<RecordBatch>>,
 )
     requires
         are_initial_requests(query, all, initial_requests, all.table.len() as int),
@@ -554,7 +556,7 @@ proof fn workers_send_the_answer<B: Batch>(
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
         == add_all(owed(query, requests_of_worker(all, worker_of, w))) by {
         assert(operator_can_send(definitions[w], received[w], sent[w], true));
-        let history = choose|history: Seq<Taken<LocatedBatch<B>, B>>|
+        let history = choose|history: Seq<Taken<LocatedBatch, RecordBatch>>|
             {
                 &&& #[trigger] definitions[w].allows(history, true)
                 &&& items_taken(history) == received[w]
@@ -572,12 +574,12 @@ proof fn workers_send_the_answer<B: Batch>(
 }
 
 /// Creates the operator that filters, on the worker that runs it.
-fn filter_on_worker<B: Batch + 'static>(
+fn filter_on_worker(
     query: IntegerEquals,
     requests: RequestSender,
     start: Ghost<TableReads<ReadFor>>,
     column_types: Ghost<Seq<Type>>,
-) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst<B>>)
+) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst>)
     requires
         can_start(
             FilterColumnsFirstDefinition {
@@ -600,7 +602,7 @@ fn filter_on_worker<B: Batch + 'static>(
             },
         ),
 {
-    let create = move || -> (operator: FilterColumnsFirst<B>)
+    let create = move || -> (operator: FilterColumnsFirst)
         requires
             can_start(
                 FilterColumnsFirstDefinition {
@@ -621,18 +623,18 @@ fn filter_on_worker<B: Batch + 'static>(
                 column_types: column_types@,
                 requests: requests.requests(),
             }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+            operator.history() == Seq::<Taken<LocatedBatch, RecordBatch>>::empty(),
         { FilterColumnsFirst::create(query, requests, start, column_types) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// The chain that answers `query`.
-pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<T::Batch>)
+pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<RecordBatch>)
     requires
         accepts_table(query, table.row_groups()),
         query.accepts_types(table.column_types()),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == query.expected_output(
                 table_rows(table.row_groups()),
             ),
@@ -654,7 +656,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         can_follow,
     };
     let ghost definitions = define_operators(query, all, column_types, requests);
-    let mut operators: Vec<VerifiedOperatorFactory<FilterColumnsFirst<T::Batch>>> = Vec::new();
+    let mut operators: Vec<VerifiedOperatorFactory<FilterColumnsFirst>> = Vec::new();
     for sender in iter: senders
         invariant
             iter.seq() == senders@,
@@ -721,16 +723,16 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
     let channels = rows.return_to_worker();
     proof {
         assert forall|
-            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            sent: Seq<Seq<LocatedBatch>>,
+            received: Seq<Seq<LocatedBatch>>,
             w: int,
             i: int,
         |
             sent.len() == rows.worker_count() && rows.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch<T::Batch>,
-            T::Batch,
+            LocatedBatch,
+            RecordBatch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_its_worker(sent, received, false));
             assert(rows_are_at_their_reader(requests, received, false));
@@ -744,13 +746,13 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
     }
     let answer = rows.chain(channels, operators, Ghost(definitions));
     proof {
-        assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies rows_of_workers(sent) == query.expected_output(
             table_rows(table.row_groups()),
         ) by {
             let (batches, received) = choose|
-                batches: Seq<Seq<LocatedBatch<T::Batch>>>,
-                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+                batches: Seq<Seq<LocatedBatch>>,
+                received: Seq<Seq<LocatedBatch>>,
             |
                 {
                     &&& batches.len() == rows.worker_count()

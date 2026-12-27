@@ -119,7 +119,6 @@ impl ParquetScan {
 impl Table for ParquetScan {
     type Page = DecompressedPage;
     type Range = parquet_engine::DecodeRange;
-    type Batch = RecordBatch;
     type RangeCutter = RangeCutter;
     type Decoder = Decoder;
 

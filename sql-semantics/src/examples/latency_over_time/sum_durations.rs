@@ -17,10 +17,13 @@ use crate::facts::group_bags::{
 };
 #[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, rows_of_one_item};
-use crate::pipeline::batch::{Batch, Microseconds};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
+use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::column_value::Microseconds;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
@@ -40,6 +43,7 @@ use crate::sql::expression::{CompareType, Expression, evaluate};
 #[cfg(verus_only)]
 use crate::sql::value::Value;
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -457,8 +461,8 @@ pub open spec fn rows_summed() -> spec_fn(PartialSummaries) -> Rows {
     |partial: PartialSummaries| partial.rows@
 }
 
-pub open spec fn rows_to_sum<B: Batch>(panel: Panel) -> spec_fn(B) -> Rows {
-    passing_rows_in::<B>(|row: Row| panel.range.contains_row(row))
+pub open spec fn rows_to_sum(panel: Panel) -> spec_fn(RecordBatch) -> Rows {
+    passing_rows_in(|row: Row| panel.range.contains_row(row))
 }
 
 /// Sends summaries of the rows it took in, with each row in one of them.
@@ -466,8 +470,8 @@ pub ghost struct SumDurationsDefinition {
     pub panel: Panel,
 }
 
-impl<B: Batch> OperatorDefinition<B, PartialSummaries> for SumDurationsDefinition {
-    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
+impl OperatorDefinition<RecordBatch, PartialSummaries> for SumDurationsDefinition {
+    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
         &&& item.column_types() == request_row_types()
         &&& forall|i: int|
             0 <= i < item.rows().len() ==> is_request_row(#[trigger] item.rows()[i])
@@ -475,24 +479,24 @@ impl<B: Batch> OperatorDefinition<B, PartialSummaries> for SumDurationsDefinitio
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<B, PartialSummaries>>,
+        history: Seq<Taken<RecordBatch, PartialSummaries>>,
         is_finished: bool,
     ) -> bool {
         let sent = items_sent(history);
         &&& forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).is_right(self.panel)
         &&& is_finished ==> rows_of_items(sent, rows_summed()) == rows_of_items(
             items_taken(history),
-            rows_to_sum::<B>(self.panel),
+            rows_to_sum(self.panel),
         )
     }
 }
 
-pub struct SumDurations<B: Batch> {
+pub struct SumDurations {
     panel: Panel,
     /// `None` until the first batch, and after the summaries were sent.
     summaries: Option<(Buckets, PartialSummaries)>,
     is_sent: bool,
-    history: Ghost<Seq<Taken<B, PartialSummaries>>>,
+    history: Ghost<Seq<Taken<RecordBatch, PartialSummaries>>>,
 }
 
 fn create_buckets(panel: Panel) -> (buckets: Result<Buckets, OperatorError>)
@@ -507,14 +511,14 @@ fn create_buckets(panel: Panel) -> (buckets: Result<Buckets, OperatorError>)
     }
 }
 
-impl<B: Batch> SumDurations<B> {
+impl SumDurations {
     pub fn create(panel: Panel) -> (operator: Self)
         requires
             panel.width > 0,
         ensures
             operator.invariant(),
             operator.definition() == (SumDurationsDefinition { panel }),
-            operator.history() == Seq::<Taken<B, PartialSummaries>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, PartialSummaries>>::empty(),
     {
         SumDurations { panel, summaries: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
@@ -536,7 +540,7 @@ spec fn are_values_of(
 }
 
 /// Adds the rows of a batch that are in the range.
-fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: &B) -> (result:
+fn add_rows(partial: &mut PartialSummaries, buckets: &Buckets, batch: &RecordBatch) -> (result:
     Result<(), OperatorError>)
     requires
         old(partial).is_right(buckets.panel()),
@@ -594,13 +598,13 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
     Ok(())
 }
 
-impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for SumDurations<B> {
+impl VerifiedOperator<RecordBatch, PartialSummaries, SumDurationsDefinition> for SumDurations {
     closed spec fn definition(&self) -> SumDurationsDefinition {
         SumDurationsDefinition { panel: self.panel }
     }
 
     closed spec fn invariant(&self) -> bool {
-        let taken = rows_of_items(items_taken(self.history@), rows_to_sum::<B>(self.panel));
+        let taken = rows_of_items(items_taken(self.history@), rows_to_sum(self.panel));
         &&& self.panel.width > 0
         &&& match self.summaries {
             Some((buckets, partial)) => {
@@ -614,7 +618,7 @@ impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for
             },
             None => {
                 &&& self.is_sent == (self.history@.len() > 0)
-                &&& self.is_sent ==> OperatorDefinition::<B, PartialSummaries>::allows(
+                &&& self.is_sent ==> OperatorDefinition::<RecordBatch, PartialSummaries>::allows(
                     &self.definition(),
                     self.history@,
                     true,
@@ -623,7 +627,7 @@ impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for
         }
     }
 
-    closed spec fn history(&self) -> Seq<Taken<B, PartialSummaries>> {
+    closed spec fn history(&self) -> Seq<Taken<RecordBatch, PartialSummaries>> {
         self.history@
     }
 
@@ -644,7 +648,7 @@ impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for
 
     fn consume<S: Sender<PartialSummaries>>(
         &mut self,
-        batch: B,
+        batch: RecordBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
@@ -665,14 +669,14 @@ impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for
                 (buckets, PartialSummaries::create(&buckets))
             },
         };
-        assert(partial.rows@ == rows_of_items(taken, rows_to_sum::<B>(self.panel)));
+        assert(partial.rows@ == rows_of_items(taken, rows_to_sum(self.panel)));
         add_rows(&mut partial, &buckets, &batch)?;
         self.summaries = Some((buckets, partial));
         self.history = Ghost(before.history@.push(Taken { item: batch, sent: Seq::empty() }));
         proof {
             assert(partial.rows@ == rows_of_items(
                 taken.push(batch),
-                rows_to_sum::<B>(self.panel),
+                rows_to_sum(self.panel),
             ));
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
         }
@@ -718,14 +722,14 @@ pub ghost struct MergeSummariesDefinition {
     pub panel: Panel,
 }
 
-impl<B: Batch> OperatorDefinition<PartialSummaries, B> for MergeSummariesDefinition {
+impl OperatorDefinition<PartialSummaries, RecordBatch> for MergeSummariesDefinition {
     open spec fn accepts(&self, earlier: Seq<PartialSummaries>, item: PartialSummaries) -> bool {
         item.is_right(self.panel)
     }
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<PartialSummaries, B>>,
+        history: Seq<Taken<PartialSummaries, RecordBatch>>,
         is_finished: bool,
     ) -> bool {
         is_finished ==> all_rows(items_sent(history)).to_multiset() == aggregate(
@@ -736,23 +740,23 @@ impl<B: Batch> OperatorDefinition<PartialSummaries, B> for MergeSummariesDefinit
     }
 }
 
-pub struct MergeSummaries<B: Batch> {
+pub struct MergeSummaries {
     allocator: SlabAllocator,
     panel: Panel,
     /// `None` until the first summaries, and after the answer was sent.
     merged: Option<PartialSummaries>,
     is_sent: bool,
-    history: Ghost<Seq<Taken<PartialSummaries, B>>>,
+    history: Ghost<Seq<Taken<PartialSummaries, RecordBatch>>>,
 }
 
-impl<B: Batch> MergeSummaries<B> {
+impl MergeSummaries {
     pub fn create(panel: Panel) -> (operator: Self)
         requires
             panel.width > 0,
         ensures
             operator.invariant(),
             operator.definition() == (MergeSummariesDefinition { panel }),
-            operator.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
+            operator.history() == Seq::<Taken<PartialSummaries, RecordBatch>>::empty(),
     {
         MergeSummaries { allocator: SlabAllocator::new(false), panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
@@ -940,11 +944,11 @@ impl AnswerColumns {
 }
 
 /// Creates a batch with a row for each bucket that has one.
-fn create_answer<B: Batch>(
+fn create_answer(
     allocator: &mut SlabAllocator,
     partial: PartialSummaries,
     buckets: &Buckets,
-) -> (answer: Result<B, OperatorError>)
+) -> (answer: Result<RecordBatch, OperatorError>)
     requires
         buckets.is_right(),
         partial.is_right(buckets.panel()),
@@ -1026,7 +1030,7 @@ fn create_answer<B: Batch>(
         maxs.finish(),
     ];
     let ghost created = new_columns@;
-    let answer = B::create(new_columns);
+    let answer = RecordBatch::create(new_columns);
     proof {
         let keys = shown.map_values(|i: int| panel.key_of(i));
         let expected = aggregate_each(keys, partial.rows@, panel.by_bucket(), summary_functions());
@@ -1055,7 +1059,7 @@ fn create_answer<B: Batch>(
     Ok(answer)
 }
 
-impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> for MergeSummaries<B> {
+impl VerifiedOperator<PartialSummaries, RecordBatch, MergeSummariesDefinition> for MergeSummaries {
     closed spec fn definition(&self) -> MergeSummariesDefinition {
         MergeSummariesDefinition { panel: self.panel }
     }
@@ -1068,11 +1072,11 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
                 &&& !self.is_sent
                 &&& merged.is_right(self.panel)
                 &&& merged.rows@ == rows_of_items(items_taken(self.history@), rows_summed())
-                &&& items_sent(self.history@) == Seq::<B>::empty()
+                &&& items_sent(self.history@) == Seq::<RecordBatch>::empty()
             },
             None => {
                 &&& self.is_sent == (self.history@.len() > 0)
-                &&& self.is_sent ==> OperatorDefinition::<PartialSummaries, B>::allows(
+                &&& self.is_sent ==> OperatorDefinition::<PartialSummaries, RecordBatch>::allows(
                     &self.definition(),
                     self.history@,
                     true,
@@ -1081,7 +1085,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         }
     }
 
-    closed spec fn history(&self) -> Seq<Taken<PartialSummaries, B>> {
+    closed spec fn history(&self) -> Seq<Taken<PartialSummaries, RecordBatch>> {
         self.history@
     }
 
@@ -1093,7 +1097,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         if self.history@.len() == 0 {
             assert(items_sent(self.history@) =~= Seq::empty());
             assert(items_taken(self.history@) =~= Seq::empty());
-            no_rows_have_no_groups::<B>(self.panel.by_bucket(), summary_functions());
+            no_rows_have_no_groups(self.panel.by_bucket(), summary_functions());
         }
     }
 
@@ -1101,7 +1105,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         !self.is_sent
     }
 
-    fn consume<S: Sender<B>>(
+    fn consume<S: Sender<RecordBatch>>(
         &mut self,
         partial: PartialSummaries,
         sender: &mut S,
@@ -1132,7 +1136,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         Ok(())
     }
 
-    fn run<S: Sender<B>>(
+    fn run<S: Sender<RecordBatch>>(
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
@@ -1143,7 +1147,7 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {
@@ -1153,14 +1157,14 @@ impl<B: Batch> VerifiedOperator<PartialSummaries, B, MergeSummariesDefinition> f
         let Some(merged) = self.merged.take() else {
             return Ok(true);
         };
-        let answer = create_answer::<B>(&mut self.allocator, merged, &create_buckets(self.panel)?)?;
+        let answer = create_answer(&mut self.allocator, merged, &create_buckets(self.panel)?)?;
         sender.send(answer)?;
         self.is_sent = true;
         self.history = Ghost(continue_history(before.history@, seq![answer]));
         proof {
             assert(sent_between(sent_before, sender.sent()) =~= seq![answer]);
             sending_goes_on(before.history@, seq![answer]);
-            assert(Seq::<B>::empty() + seq![answer] =~= seq![answer]);
+            assert(Seq::<RecordBatch>::empty() + seq![answer] =~= seq![answer]);
             rows_of_one(answer);
         }
         Ok(true)

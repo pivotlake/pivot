@@ -14,10 +14,10 @@ use crate::facts::group_bags::{
     have_key,
 };
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, value_or_null};
-#[cfg(verus_only)]
 use crate::pipeline::bytes::hash_of_bytes;
 use crate::pipeline::bytes::{are_same_bytes, hash_bytes};
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, value_or_null};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{OperatorError, create_error};
 #[cfg(verus_only)]

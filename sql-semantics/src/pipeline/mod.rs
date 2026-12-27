@@ -1,7 +1,8 @@
 //! What a chain of operators is built with, and what pivot promises about it.
 //!
-//! - `batch` says what the functions on a batch do, and `column` those on one of its columns.
-//!   `arrow_batch` is the code behind them, for Arrow batches.
+//! - `batch` says what Arrow's functions on a batch do, and adds some, whose code is in
+//!   `arrow_batch`. `column` reads the values of a column, and `column_value` lists the Rust
+//!   types that they can have.
 //! - `column_type` lists the types that a column can have.
 //! - `bytes` hashes and compares texts.
 //! - `verified_operator` is the interface of an operator.
@@ -15,7 +16,8 @@
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verus::trusted)]
+#[cfg_attr(verus_only, verifier::external)]
 pub(crate) mod arrow_batch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod batch;
@@ -29,6 +31,8 @@ pub mod chain_after;
 pub mod column;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column_type;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod column_value;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod group_by;
 #[cfg_attr(verus_only, verus::trusted)]

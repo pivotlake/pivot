@@ -34,14 +34,17 @@ use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,
     same_rows_of_each,
 };
-use crate::pipeline::batch::{Batch, Microseconds};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns};
+use crate::pipeline::batch::pick_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
     arrives_at_any_worker, have_types, operator_can_send, operators_can_send, sends_types,
 };
+use crate::pipeline::column_value::Microseconds;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or};
 use crate::pipeline::group_by::WithoutNulls;
 use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
 use crate::pipeline::group_by::slots::CountSlot;
@@ -66,6 +69,7 @@ use crate::sql::function::PivotFunction;
 use crate::sql::operator::{evaluate_each, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -85,18 +89,18 @@ spec fn services_in_range(table: Seq<Seq<Row>>, range: TimeRange) -> Rows {
 }
 
 /// What the workers send are services of rows in the range, and all of them in the end.
-proof fn kept_services_are_in_range<B: Batch>(
+proof fn kept_services_are_in_range(
     table: Seq<Seq<Row>>,
     range: TimeRange,
-    scanned: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
-    sent: Seq<Seq<B>>,
+    scanned: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
+    sent: Seq<Seq<RecordBatch>>,
     is_finished: bool,
 )
     requires
         arrives_at_any_worker(scanned, received, is_finished),
         ({
-            let all = rows_of_items(scanned.flatten_alt(), rows_in::<B>());
+            let all = rows_of_items(scanned.flatten_alt(), rows_in());
             &&& all.subset_of(rows_with_columns(table, scanned_columns()))
             &&& is_finished ==> all == rows_with_columns(table, scanned_columns())
         }),
@@ -110,9 +114,9 @@ proof fn kept_services_are_in_range<B: Batch>(
         rows_of_workers(sent).subset_of(services_in_range(table, range)),
         is_finished ==> rows_of_workers(sent) == services_in_range(table, range),
 {
-    let services = services_in::<B>(range);
+    let services = services_in(range);
     let passes = |row: Row| range.contains_row(row);
-    let passing = |batch: B| rows_in::<B>()(batch).filter(passes);
+    let passing = |batch: RecordBatch| rows_in()(batch).filter(passes);
     let definitions = Seq::new(received.len(), |w: int| KeepServicesDefinition { range });
     let all_received = received.flatten_alt();
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
@@ -122,20 +126,20 @@ proof fn kept_services_are_in_range<B: Batch>(
     rows_of_workers_are_rows_of_items(sent);
     same_rows_of_each(
         sent,
-        |batches: Seq<B>| all_rows(batches).to_multiset(),
+        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
         received,
-        |batches: Seq<B>| rows_of_items(batches, services),
+        |batches: Seq<RecordBatch>| rows_of_items(batches, services),
     );
     rows_of_lists(received, services);
-    assert(services =~= |batch: B| project(passing(batch), only_service()));
+    assert(services =~= |batch: RecordBatch| project(passing(batch), only_service()));
     projecting_each_item_projects_all(all_received, passing, only_service());
-    assert(passing =~= |batch: B| rows_in::<B>()(batch).filter(passes));
-    filtering_each_item_filters_all(all_received, rows_in::<B>(), passes);
-    fewer_items_have_fewer_rows(all_received, scanned.flatten_alt(), rows_in::<B>());
-    let kept = rows_of_items(all_received, rows_in::<B>()).filter(passes);
+    assert(passing =~= |batch: RecordBatch| rows_in()(batch).filter(passes));
+    filtering_each_item_filters_all(all_received, rows_in(), passes);
+    fewer_items_have_fewer_rows(all_received, scanned.flatten_alt(), rows_in());
+    let kept = rows_of_items(all_received, rows_in()).filter(passes);
     if is_finished {
-        fewer_items_have_fewer_rows(scanned.flatten_alt(), all_received, rows_in::<B>());
-        assert(rows_of_items(all_received, rows_in::<B>()) =~= rows_with_columns(
+        fewer_items_have_fewer_rows(scanned.flatten_alt(), all_received, rows_in());
+        assert(rows_of_items(all_received, rows_in()) =~= rows_with_columns(
             table,
             scanned_columns(),
         ));
@@ -182,30 +186,30 @@ proof fn services_are_counted_like_rows(rows: Rows, key: Seq<usize>)
 }
 
 /// Creates the operator that keeps services, on the worker that runs it.
-fn keep_on_worker<B: Batch + 'static>(range: TimeRange) -> (factory: VerifiedOperatorFactory<
-    KeepServices<B>,
+fn keep_on_worker(range: TimeRange) -> (factory: VerifiedOperatorFactory<
+    KeepServices,
 >)
     ensures
         factory.creates(KeepServicesDefinition { range }),
 {
-    let create = move || -> (operator: KeepServices<B>)
+    let create = move || -> (operator: KeepServices)
         ensures
             operator.invariant(),
             operator.definition() == (KeepServicesDefinition { range }),
-            operator.history() == Seq::<Taken<B, B>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
         { KeepServices::create(range) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// Reads the services of the log rows in `range`.
-fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::Batch>)
+fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<RecordBatch>)
     requires
         is_log_table(table.row_groups()),
         has_log_types(table.column_types()),
     ensures
         services.worker_count() == table.worker_count(),
         sends_types(services, seq![Type::Utf8]),
-        forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == services.worker_count() && #[trigger] services.can_send(sent, is_finished)
                 ==> {
                 &&& rows_of_workers(sent).subset_of(services_in_range(table.row_groups(), range))
@@ -224,7 +228,7 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
         worker_count as nat,
         |w: int| KeepServicesDefinition { range },
     );
-    let mut keepers: Vec<VerifiedOperatorFactory<KeepServices<T::Batch>>> = Vec::new();
+    let mut keepers: Vec<VerifiedOperatorFactory<KeepServices>> = Vec::new();
     for worker in 0..worker_count
         invariant
             keepers.len() == worker,
@@ -240,16 +244,16 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<T::Batch>>,
-            received: Seq<Seq<T::Batch>>,
+            sent: Seq<Seq<RecordBatch>>,
+            received: Seq<Seq<RecordBatch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            T::Batch,
-            T::Batch,
+            RecordBatch,
+            RecordBatch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
@@ -260,14 +264,14 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
     }
     let services = batches.chain(channels, keepers, Ghost(definitions));
     proof {
-        assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == worker_count && #[trigger] services.can_send(sent, is_finished) implies {
             &&& rows_of_workers(sent).subset_of(services_in_range(row_groups, range))
             &&& is_finished ==> rows_of_workers(sent) == services_in_range(row_groups, range)
         } by {
             let (scanned, received) = choose|
-                scanned: Seq<Seq<T::Batch>>,
-                received: Seq<Seq<T::Batch>>,
+                scanned: Seq<Seq<RecordBatch>>,
+                received: Seq<Seq<RecordBatch>>,
             |
                 {
                     &&& scanned.len() == worker_count
@@ -278,12 +282,12 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
             assert(arrives_at_any_worker(scanned, received, is_finished));
             kept_services_are_in_range(row_groups, range, scanned, received, sent, is_finished);
         }
-        assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool| #[trigger]
+        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
             services.can_send(sent, is_finished) implies have_types(
             sent,
             seq![Type::Utf8],
         ) by {
-            let received = choose|received: Seq<Seq<T::Batch>>| #[trigger]
+            let received = choose|received: Seq<Seq<RecordBatch>>| #[trigger]
                 operators_can_send(definitions, received, sent, is_finished);
             assert forall|w: int, i: int|
                 0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
@@ -296,10 +300,10 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
 }
 
 pub fn answer_plan<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<T::Batch>)
+) -> (answer: Chain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -318,7 +322,7 @@ pub fn answer_plan<T: Table>(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
@@ -352,7 +356,7 @@ pub fn answer_plan<T: Table>(
         assert(key_can_read(key, seq![Type::Utf8]));
         assert(count.can_read(seq![Type::Utf8]));
         assert(count.functions() =~= count_star());
-        assert forall|taken: Seq<Seq<T::Batch>>, row: Row|
+        assert forall|taken: Seq<Seq<RecordBatch>>, row: Row|
             taken.len() == services.worker_count() && #[trigger] services.can_send(taken, false)
                 && #[trigger] rows_of_workers(taken).count(row) > 0 implies key_can_hold(
             key,

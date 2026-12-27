@@ -9,6 +9,7 @@ use crate::pipeline::verified_operator::{
     Taken, all_rows, continue_history, items_sent, items_taken,
 };
 use crate::query::rows_of_workers;
+use arrow_array::RecordBatch;
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -155,11 +156,11 @@ pub proof fn taking_in_and_sending_goes_on<I, O>(
     assert(items_sent(continued) =~= items_sent(history) + sent);
 }
 
-pub proof fn rows_of_one<B: Batch>(batch: B)
+pub proof fn rows_of_one(batch: RecordBatch)
     ensures
         all_rows(seq![batch]) == batch.rows(),
 {
-    let lists = seq![batch].map_values(|batch: B| batch.rows());
+    let lists = seq![batch].map_values(|batch: RecordBatch| batch.rows());
     assert(lists.drop_last() =~= Seq::empty());
     assert(lists.last() == batch.rows());
     assert(lists.flatten_alt() =~= batch.rows()) by {
@@ -167,12 +168,12 @@ pub proof fn rows_of_one<B: Batch>(batch: B)
     }
 }
 
-pub proof fn rows_of_two_lists<B: Batch>(first: Seq<B>, second: Seq<B>)
+pub proof fn rows_of_two_lists(first: Seq<RecordBatch>, second: Seq<RecordBatch>)
     ensures
         all_rows(first + second) == all_rows(first) + all_rows(second),
     decreases second.len(),
 {
-    let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+    let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
     if second.len() == 0 {
         assert(first + second =~= first);
         assert(all_rows(first) =~= all_rows(first) + all_rows(second));
@@ -185,11 +186,11 @@ pub proof fn rows_of_two_lists<B: Batch>(first: Seq<B>, second: Seq<B>)
 }
 
 /// The rows all workers sent, as rows of a list of items.
-pub proof fn rows_of_workers_are_rows_of_items<B: Batch>(sent: Seq<Seq<B>>)
+pub proof fn rows_of_workers_are_rows_of_items(sent: Seq<Seq<RecordBatch>>)
     ensures
         rows_of_workers(sent) == rows_of_items(
             sent,
-            |batches: Seq<B>| all_rows(batches).to_multiset(),
+            |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
         ),
     decreases sent.len(),
 {
@@ -199,9 +200,9 @@ pub proof fn rows_of_workers_are_rows_of_items<B: Batch>(sent: Seq<Seq<B>>)
 }
 
 /// The columns of what arrives have the types of what was sent.
-pub proof fn received_batches_have_types<B: Batch>(
-    sent: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
+pub proof fn received_batches_have_types(
+    sent: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     types: Seq<Type>,
 )
     requires

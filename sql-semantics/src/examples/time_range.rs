@@ -1,8 +1,8 @@
 //! The range of time that a panel shows.
 
-use crate::pipeline::batch::Microseconds;
+use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::column_value::{ColumnValue, is_null_or};
 #[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression, evaluate};
 #[cfg(verus_only)]

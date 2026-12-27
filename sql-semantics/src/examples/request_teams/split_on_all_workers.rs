@@ -30,6 +30,8 @@ use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 #[cfg(verus_only)]
+use arrow_array::RecordBatch;
+#[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
@@ -68,9 +70,9 @@ spec fn splitting<R>(worker_count: nat) -> Seq<SplitByKeyDefinition<R>> {
     )
 }
 
-proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
-    batches: Seq<Seq<B>>,
-    received: Seq<Seq<B>>,
+proof fn all_rows_are_split<R: KeyedRow>(
+    batches: Seq<Seq<RecordBatch>>,
+    received: Seq<Seq<RecordBatch>>,
     items: Seq<Seq<RowsForWorker<R>>>,
     is_finished: bool,
 )
@@ -84,12 +86,12 @@ proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
             ),
         is_finished ==> rows_of_items(items.flatten_alt(), rows_in_item()) == rows_of_items(
             batches.flatten_alt(),
-            rows_in::<B>(),
+            rows_in(),
         ).filter(has_key()),
 {
     let worker_count = received.len() as int;
     let definitions = splitting::<R>(received.len());
-    let with_key = rows_with_key::<B>();
+    let with_key = rows_with_key();
     assert forall|w: int| 0 <= w < items.len() implies are_split_rows::<R>(
         #[trigger] items[w],
         rows_of_items(received[w], with_key),
@@ -106,7 +108,7 @@ proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
             items,
             |list: Seq<RowsForWorker<R>>| rows_of_items(list, rows_in_item()),
             received,
-            |list: Seq<B>| rows_of_items(list, with_key),
+            |list: Seq<RecordBatch>| rows_of_items(list, with_key),
         );
         rows_of_lists(items, rows_in_item());
         rows_of_lists(received, with_key);
@@ -114,7 +116,7 @@ proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
         fewer_items_have_fewer_rows(all, all_received, with_key);
         fewer_items_have_fewer_rows(all_received, all, with_key);
         assert(rows_of_items(all, with_key) =~= rows_of_items(all_received, with_key));
-        filtering_each_item_filters_all(all, rows_in::<B>(), has_key());
+        filtering_each_item_filters_all(all, rows_in(), has_key());
     }
 }
 
@@ -155,7 +157,7 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
     }
     let batches = scan_table(table, columns);
     let ghost definitions = splitting::<R>(worker_count as nat);
-    let mut splitters: Vec<VerifiedOperatorFactory<SplitByKey<T::Batch, R>>> = Vec::new();
+    let mut splitters: Vec<VerifiedOperatorFactory<SplitByKey<R>>> = Vec::new();
     for worker in 0..worker_count
         invariant
             worker_count > 0,
@@ -169,15 +171,15 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<T::Batch>>,
-            received: Seq<Seq<T::Batch>>,
+            sent: Seq<Seq<RecordBatch>>,
+            received: Seq<Seq<RecordBatch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            T::Batch,
+            RecordBatch,
             RowsForWorker<R>,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -196,8 +198,8 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
             &&& is_finished ==> rows_of_items(all, rows_in_item()) == scanned.filter(has_key())
         } by {
             let (batches_sent, received) = choose|
-                batches_sent: Seq<Seq<T::Batch>>,
-                received: Seq<Seq<T::Batch>>,
+                batches_sent: Seq<Seq<RecordBatch>>,
+                received: Seq<Seq<RecordBatch>>,
             |
                 {
                     &&& batches_sent.len() == worker_count
@@ -206,7 +208,7 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
                     &&& operators_can_send(definitions, received, sent, is_finished)
                 };
             assert(arrives_at_any_worker(batches_sent, received, is_finished));
-            all_rows_are_split::<T::Batch, R>(batches_sent, received, sent, is_finished);
+            all_rows_are_split::<R>(batches_sent, received, sent, is_finished);
         }
     }
     items

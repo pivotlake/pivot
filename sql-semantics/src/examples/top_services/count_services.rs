@@ -13,10 +13,11 @@ use super::service_counts::ServiceCounts;
 use crate::facts::arrivals::{sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{one_item_gets_more, rows_of_items};
-use crate::pipeline::batch::{Batch, Microseconds};
-#[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, value_or_null};
+use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::column_value::Microseconds;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, value_or_null};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
@@ -26,6 +27,7 @@ use crate::pipeline::verified_operator::{
     continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
 };
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -65,8 +67,8 @@ pub open spec fn rows_counted() -> spec_fn(PartialCounts) -> Rows {
     |partial: PartialCounts| partial.rows@
 }
 
-pub open spec fn rows_to_count<B: Batch>(range: TimeRange) -> spec_fn(B) -> Rows {
-    passing_rows_in::<B>(|row: Row| range.contains_row(row))
+pub open spec fn rows_to_count(range: TimeRange) -> spec_fn(RecordBatch) -> Rows {
+    passing_rows_in(|row: Row| range.contains_row(row))
 }
 
 /// Sends counts of the rows it took in, each row counted once.
@@ -75,28 +77,28 @@ pub ghost struct CountServicesDefinition {
     pub worker_count: int,
 }
 
-impl<B: Batch> OperatorDefinition<B, PartialCounts> for CountServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
+impl OperatorDefinition<RecordBatch, PartialCounts> for CountServicesDefinition {
+    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
         &&& item.column_types() == log_row_types()
         &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<B, PartialCounts>>,
+        history: Seq<Taken<RecordBatch, PartialCounts>>,
         is_finished: bool,
     ) -> bool {
         let sent = items_sent(history);
         &&& forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).is_right(self.worker_count)
         &&& is_finished ==> rows_of_items(sent, rows_counted()) == rows_of_items(
             items_taken(history),
-            rows_to_count::<B>(self.range),
+            rows_to_count(self.range),
         )
     }
 }
 
 /// Counts the rows of each service.
-pub struct CountServices<B: Batch> {
+pub struct CountServices {
     allocator: SlabAllocator,
     range: TimeRange,
     worker_count: usize,
@@ -104,21 +106,21 @@ pub struct CountServices<B: Batch> {
     /// last ones are taken out and sent.
     tables: Vec<CountTable>,
     has_taken_in: bool,
-    history: Ghost<Seq<Taken<B, PartialCounts>>>,
+    history: Ghost<Seq<Taken<RecordBatch, PartialCounts>>>,
 }
 
 spec fn rows_in_table() -> spec_fn(CountTable) -> Rows {
     |table: CountTable| table.rows()
 }
 
-impl<B: Batch> CountServices<B> {
+impl CountServices {
     pub fn create(range: TimeRange, worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
         ensures
             operator.invariant(),
             operator.definition() == (CountServicesDefinition { range, worker_count: worker_count as int }),
-            operator.history() == Seq::<Taken<B, PartialCounts>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, PartialCounts>>::empty(),
     {
         let mut allocator = SlabAllocator::new(false);
         let mut tables: Vec<CountTable> = Vec::with_capacity(worker_count);
@@ -224,7 +226,7 @@ impl<B: Batch> CountServices<B> {
     }
 }
 
-impl<B: Batch> VerifiedOperator<B, PartialCounts, CountServicesDefinition> for CountServices<B> {
+impl VerifiedOperator<RecordBatch, PartialCounts, CountServicesDefinition> for CountServices {
     closed spec fn definition(&self) -> CountServicesDefinition {
         CountServicesDefinition { range: self.range, worker_count: self.worker_count as int }
     }
@@ -235,12 +237,12 @@ impl<B: Batch> VerifiedOperator<B, PartialCounts, CountServicesDefinition> for C
         &&& forall|i: int|
             0 <= i < sent.len() ==> (#[trigger] sent[i]).is_right(self.worker_count as int)
         &&& rows_of_items(sent, rows_counted()).add(rows_of_items(self.tables@, rows_in_table()))
-            == rows_of_items(items_taken(self.history@), rows_to_count::<B>(self.range))
+            == rows_of_items(items_taken(self.history@), rows_to_count(self.range))
         &&& self.has_taken_in == (self.history@.len() > 0)
         &&& !self.has_taken_in ==> self.tables.len() == self.worker_count
     }
 
-    closed spec fn history(&self) -> Seq<Taken<B, PartialCounts>> {
+    closed spec fn history(&self) -> Seq<Taken<RecordBatch, PartialCounts>> {
         self.history@
     }
 
@@ -261,7 +263,7 @@ impl<B: Batch> VerifiedOperator<B, PartialCounts, CountServicesDefinition> for C
 
     fn consume<S: Sender<PartialCounts>>(
         &mut self,
-        batch: B,
+        batch: RecordBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
@@ -317,7 +319,7 @@ impl<B: Batch> VerifiedOperator<B, PartialCounts, CountServicesDefinition> for C
             let sent = rows_of_items(items_sent(before.history@), rows_counted());
             assert(sent.add(rows_of_items(self.tables@, rows_in_table())) =~= rows_of_items(
                 taken.push(batch),
-                rows_to_count::<B>(self.range),
+                rows_to_count(self.range),
             ));
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());
         }

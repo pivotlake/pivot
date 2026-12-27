@@ -2,8 +2,8 @@
 
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
-use crate::pipeline::batch::ColumnValue;
-use crate::pipeline::batch::Microseconds;
+use crate::pipeline::column_value::ColumnValue;
+use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::sql::aggregate::evaluate_group_key;
 #[cfg(verus_only)]

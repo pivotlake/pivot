@@ -9,6 +9,7 @@ use super::keyed_rows::{are_read_from, are_rows_for, is_row_for, rows_in_item, v
 use crate::facts::arrivals::taking_in_and_sending_goes_on;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
@@ -17,6 +18,7 @@ use crate::pipeline::verified_operator::{
 use crate::pipeline::verified_operator::{items_sent, items_taken, nothing_was_sent, sent_between};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+use arrow_array::RecordBatch;
 use std::marker::PhantomData;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -32,8 +34,8 @@ pub open spec fn has_key() -> spec_fn(Row) -> bool {
 }
 
 /// The rows of a batch that can have a match.
-pub open spec fn rows_with_key<B: Batch>() -> spec_fn(B) -> Rows {
-    |batch: B| rows_in::<B>()(batch).filter(has_key())
+pub open spec fn rows_with_key() -> spec_fn(RecordBatch) -> Rows {
+    |batch: RecordBatch| rows_in()(batch).filter(has_key())
 }
 
 /// Sends every row that has a key once.
@@ -42,8 +44,8 @@ pub ghost struct SplitByKeyDefinition<R> {
     pub table: PhantomData<R>,
 }
 
-impl<B: Batch, R: KeyedRow> OperatorDefinition<B, RowsForWorker<R>> for SplitByKeyDefinition<R> {
-    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
+impl<R: KeyedRow> OperatorDefinition<RecordBatch, RowsForWorker<R>> for SplitByKeyDefinition<R> {
+    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
         &&& item.column_types() == R::row_types()
         &&& forall|i: int|
             0 <= i < item.rows().len() ==> R::is_readable(#[trigger] item.rows()[i])
@@ -51,12 +53,12 @@ impl<B: Batch, R: KeyedRow> OperatorDefinition<B, RowsForWorker<R>> for SplitByK
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<B, RowsForWorker<R>>>,
+        history: Seq<Taken<RecordBatch, RowsForWorker<R>>>,
         is_finished: bool,
     ) -> bool {
         are_split_rows::<R>(
             items_sent(history),
-            rows_of_items(items_taken(history), rows_with_key::<B>()),
+            rows_of_items(items_taken(history), rows_with_key()),
             self.worker_count,
         )
     }
@@ -72,10 +74,10 @@ pub open spec fn are_split_rows<R: KeyedRow>(
     &&& rows_of_items(items, rows_in_item()) == rows
 }
 
-pub struct SplitByKey<B: Batch, R: KeyedRow> {
+pub struct SplitByKey<R: KeyedRow> {
     worker_count: usize,
     table: PhantomData<R>,
-    history: Ghost<Seq<Taken<B, RowsForWorker<R>>>>,
+    history: Ghost<Seq<Taken<RecordBatch, RowsForWorker<R>>>>,
 }
 
 spec fn rows_in_part<R: KeyedRow>() -> spec_fn(Vec<R>) -> Rows {
@@ -93,7 +95,7 @@ spec fn are_parts<R: KeyedRow>(parts: Seq<Vec<R>>, worker_count: int) -> bool {
 }
 
 /// Splits the rows of a batch into a part for each worker.
-fn split_rows<B: Batch, R: KeyedRow>(batch: &B, worker_count: usize) -> (parts: Vec<Vec<R>>)
+fn split_rows<R: KeyedRow>(batch: &RecordBatch, worker_count: usize) -> (parts: Vec<Vec<R>>)
     requires
         worker_count > 0,
         batch.column_types() == R::row_types(),
@@ -172,7 +174,7 @@ fn split_rows<B: Batch, R: KeyedRow>(batch: &B, worker_count: usize) -> (parts: 
     parts
 }
 
-impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
+impl<R: KeyedRow> SplitByKey<R> {
     pub fn create(worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
@@ -182,7 +184,7 @@ impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
                 worker_count: worker_count as int,
                 table: PhantomData,
             }),
-            operator.history() == Seq::<Taken<B, RowsForWorker<R>>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, RowsForWorker<R>>>::empty(),
     {
         let operator = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
         proof {
@@ -193,24 +195,21 @@ impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
     }
 }
 
-impl<B: Batch, R: KeyedRow> VerifiedOperator<B, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<
-    B,
-    R,
-> {
+impl<R: KeyedRow> VerifiedOperator<RecordBatch, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<R> {
     closed spec fn definition(&self) -> SplitByKeyDefinition<R> {
         SplitByKeyDefinition { worker_count: self.worker_count as int, table: PhantomData }
     }
 
     closed spec fn invariant(&self) -> bool {
         &&& self.worker_count > 0
-        &&& OperatorDefinition::<B, RowsForWorker<R>>::allows(
+        &&& OperatorDefinition::<RecordBatch, RowsForWorker<R>>::allows(
             &self.definition(),
             self.history@,
             true,
         )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<B, RowsForWorker<R>>> {
+    closed spec fn history(&self) -> Seq<Taken<RecordBatch, RowsForWorker<R>>> {
         self.history@
     }
 
@@ -227,15 +226,15 @@ impl<B: Batch, R: KeyedRow> VerifiedOperator<B, RowsForWorker<R>, SplitByKeyDefi
 
     fn consume<S: Sender<RowsForWorker<R>>>(
         &mut self,
-        batch: B,
+        batch: RecordBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         let ghost worker_count = self.worker_count as int;
-        let ghost rows = rows_with_key::<B>()(batch);
-        let mut parts = split_rows::<B, R>(&batch, self.worker_count);
+        let ghost rows = rows_with_key()(batch);
+        let mut parts = split_rows::<R>(&batch, self.worker_count);
         let ghost mut sent = Seq::<RowsForWorker<R>>::empty();
         assert(rows_of_items(sent, rows_in_item()).add(
             rows_of_items(parts@, rows_in_part::<R>()),
@@ -300,7 +299,7 @@ impl<B: Batch, R: KeyedRow> VerifiedOperator<B, RowsForWorker<R>, SplitByKeyDefi
             assert(taken.push(batch).drop_last() =~= taken);
             assert(rows_of_items(sent_earlier + sent, rows_in_item()) =~= rows_of_items(
                 taken.push(batch),
-                rows_with_key::<B>(),
+                rows_with_key(),
             ));
         }
         Ok(())

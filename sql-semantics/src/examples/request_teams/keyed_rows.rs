@@ -1,11 +1,12 @@
 //! The rows of the two tables, each with the key by which they are joined.
 
 use crate::pipeline::batch::Batch;
-#[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
 #[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -85,7 +86,7 @@ pub trait KeyedRow: Sized + Send + 'static {
     ;
 
     /// Reads the rows of `batch`, with `None` for those whose key is NULL.
-    fn read_all<B: Batch>(batch: &B) -> (read: Vec<Option<Self>>)
+    fn read_all(batch: &RecordBatch) -> (read: Vec<Option<Self>>)
         requires
             batch.column_types() == Self::row_types(),
             forall|i: int|
@@ -167,7 +168,7 @@ impl KeyedRow for Request {
         self.service
     }
 
-    fn read_all<B: Batch>(batch: &B) -> Vec<Option<Self>> {
+    fn read_all(batch: &RecordBatch) -> Vec<Option<Self>> {
         let services = batch.read_column::<i64>(0);
         let ids = batch.read_column::<i64>(1);
         let row_count = batch.count_rows();
@@ -230,7 +231,7 @@ impl KeyedRow for Service {
         self.id
     }
 
-    fn read_all<B: Batch>(batch: &B) -> Vec<Option<Self>> {
+    fn read_all(batch: &RecordBatch) -> Vec<Option<Self>> {
         let ids = batch.read_column::<i64>(0);
         let teams = batch.read_column::<&[u8]>(1);
         let row_count = batch.count_rows();

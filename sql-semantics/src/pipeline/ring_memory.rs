@@ -4,59 +4,39 @@
 //! the query fails, and the server goes on. Memory from the heap has no such limit.
 
 use crate::pipeline::verified_operator::OperatorError;
-#[cfg(not(verus_only))]
 use crate::pipeline::verified_operator::create_error;
-#[cfg(not(verus_only))]
 use arrow_array::builder::make_view;
-#[cfg(not(verus_only))]
 use arrow_buffer::Buffer;
-#[cfg(not(verus_only))]
 use dispatch::arrays::SlabColumn;
-#[cfg(not(verus_only))]
 pub use dispatch::memory::SlabAllocator;
-#[cfg(not(verus_only))]
 use dispatch::memory::{BUFFER_SIZE, SlabBuffer};
-#[cfg(verus_only)]
-use std::marker::PhantomData;
-#[cfg(not(verus_only))]
 use std::ptr;
 use vstd::prelude::*;
 
 verus! {
 
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExSlabAllocator(SlabAllocator);
+
 /// Gives out memory of the ring, which it takes 2 MB at a time. Those are free again once
 /// nothing is left that uses any of them, so what an operator keeps for long and what it sends
 /// each need an allocator.
-#[cfg(verus_only)]
-#[verifier::external_body]
-pub struct SlabAllocator {
-    phantom: PhantomData<()>,
-}
-
-#[cfg(verus_only)]
-impl SlabAllocator {
-    /// Only a worker can create one, any other thread panics. An operator is on its worker while
-    /// `VerifiedOperatorFactory::create_on_worker` or `Chain::chain_after` creates it, and from
-    /// then on.
-    #[verifier::external_body]
-    pub fn new(zeroed: bool) -> Self {
-        unimplemented!()
-    }
-}
+///
+/// Only a worker can create one, any other thread panics. An operator is on its worker while
+/// `VerifiedOperatorFactory::create_on_worker` or `Chain::chain_after` creates it, and from
+/// then on.
+pub assume_specification[ SlabAllocator::new ](zeroed: bool) -> SlabAllocator
+;
 
 /// A growing list of values.
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
 pub struct RingVec<T: Copy> {
-    #[cfg(verus_only)]
-    phantom: PhantomData<T>,
     /// Every chunk has room for `CHUNK_LEN` values, but the first can be smaller while it is
     /// the only one.
-    #[cfg(not(verus_only))]
     chunks: Vec<SlabBuffer<T>>,
-    #[cfg(not(verus_only))]
     capacity: usize,
-    #[cfg(not(verus_only))]
     len: usize,
 }
 
@@ -72,7 +52,7 @@ impl<T: Copy> RingVec<T> {
         ensures
             list@ == Seq::<T>::empty(),
     {
-        trusted_body!(RingVec { chunks: Vec::new(), capacity: 0, len: 0 })
+        RingVec { chunks: Vec::new(), capacity: 0, len: 0 }
     }
 
     /// A list with `value` `len` times.
@@ -81,7 +61,6 @@ impl<T: Copy> RingVec<T> {
         ensures
             list@ == Seq::new(len as nat, |i: int| value),
     {
-        trusted_body!({
             let mut list = RingVec::new();
             list.reserve_all(allocator, len);
             for (i, chunk) in list.chunks.iter().enumerate() {
@@ -91,7 +70,6 @@ impl<T: Copy> RingVec<T> {
             }
             list.len = len;
             list
-        })
     }
 
     #[verifier::external_body]
@@ -99,7 +77,7 @@ impl<T: Copy> RingVec<T> {
         ensures
             len == self@.len(),
     {
-        trusted_body!(self.len)
+        self.len
     }
 
     pub fn is_empty(&self) -> (is_empty: bool)
@@ -114,14 +92,12 @@ impl<T: Copy> RingVec<T> {
         ensures
             final(self)@ == old(self)@.push(value),
     {
-        trusted_body!({
             if self.len == self.capacity {
                 self.grow(allocator);
             }
             // SAFETY: there is room for one more value.
             unsafe { self.find_place(self.len).write(value) };
             self.len += 1;
-        })
     }
 
     #[verifier::external_body]
@@ -131,11 +107,9 @@ impl<T: Copy> RingVec<T> {
         ensures
             value == self@[i as int],
     {
-        trusted_body!({
             debug_assert!(i < self.len);
             // SAFETY: the list has this value, as every caller proves.
             unsafe { *self.find_place(i) }
-        })
     }
 
     #[verifier::external_body]
@@ -145,11 +119,9 @@ impl<T: Copy> RingVec<T> {
         ensures
             final(self)@ == old(self)@.update(i as int, value),
     {
-        trusted_body!({
             debug_assert!(i < self.len);
             // SAFETY: the list has this value, as every caller proves.
             unsafe { self.find_place(i).write(value) }
-        })
     }
 
     /// Takes all values out. The list keeps its memory for the next ones.
@@ -158,20 +130,16 @@ impl<T: Copy> RingVec<T> {
         ensures
             final(self)@ == Seq::<T>::empty(),
     {
-        trusted_body!(self.len = 0)
+        self.len = 0
     }
 }
 
 /// A growing list of texts, or of other bytes.
 #[verifier::external_body]
 pub struct RingTexts {
-    #[cfg(verus_only)]
-    phantom: PhantomData<()>,
     /// Each text the way Arrow refers to it: a short one as its bytes, and a longer one as where
     /// it is in the blocks.
-    #[cfg(not(verus_only))]
     views: RingVec<u128>,
-    #[cfg(not(verus_only))]
     blocks: TextBlocks,
 }
 
@@ -187,7 +155,7 @@ impl RingTexts {
         ensures
             texts@ == Seq::<Seq<u8>>::empty(),
     {
-        trusted_body!(RingTexts { views: RingVec::new(), blocks: TextBlocks::default() })
+        RingTexts { views: RingVec::new(), blocks: TextBlocks::default() }
     }
 
     #[verifier::external_body]
@@ -195,7 +163,7 @@ impl RingTexts {
         ensures
             len == self@.len(),
     {
-        trusted_body!(self.views.len())
+        self.views.len()
     }
 
     pub fn is_empty(&self) -> (is_empty: bool)
@@ -214,11 +182,9 @@ impl RingTexts {
         ensures
             result is Ok ==> final(self)@ == old(self)@.push(text@),
     {
-        trusted_body!({
             let view = self.blocks.store(allocator, text)?;
             self.views.push(allocator, view);
             Ok(())
-        })
     }
 
     #[verifier::external_body]
@@ -228,17 +194,14 @@ impl RingTexts {
         ensures
             text@ == self@[i as int],
     {
-        trusted_body!({
             debug_assert!(i < self.views.len);
             // SAFETY: the list has this text, as every caller proves, and nothing changes or
             // moves it while the list is borrowed.
             unsafe { self.blocks.read(&*self.views.find_place(i)) }
-        })
     }
 }
 
 } // verus!
-#[cfg(not(verus_only))]
 impl<T: Copy> RingVec<T> {
     /// A chunk has 64 KB, less what is left over by the size of a value. So that many lists can
     /// share a buffer of the ring, and a list does not have to move when it grows.
@@ -298,14 +261,12 @@ impl<T: Copy> RingVec<T> {
     }
 }
 
-#[cfg(not(verus_only))]
 impl<T: Copy> Default for RingVec<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(not(verus_only))]
 impl Default for RingTexts {
     fn default() -> Self {
         Self::new()
@@ -313,7 +274,6 @@ impl Default for RingTexts {
 }
 
 /// Memory with the bytes of texts, other than the short ones.
-#[cfg(not(verus_only))]
 #[derive(Default)]
 pub(crate) struct TextBlocks {
     blocks: Vec<SlabColumn<u8>>,
@@ -321,7 +281,6 @@ pub(crate) struct TextBlocks {
     bytes_left: usize,
 }
 
-#[cfg(not(verus_only))]
 impl TextBlocks {
     /// Texts are copied into blocks of this size, unless a single one needs more.
     const BLOCK_SIZE: usize = 64 * 1024;

@@ -11,6 +11,8 @@ use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
+use arrow_array::RecordBatch;
+#[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -40,7 +42,7 @@ pub open spec fn have_same_workers<T: Table>(tables: Seq<T>) -> bool {
 }
 
 /// The rows all workers sent.
-pub open spec fn rows_of_workers<B: Batch>(sent: Seq<Seq<B>>) -> Rows
+pub open spec fn rows_of_workers(sent: Seq<Seq<RecordBatch>>) -> Rows
     decreases sent.len(),
 {
     if sent.len() == 0 {
@@ -52,7 +54,7 @@ pub open spec fn rows_of_workers<B: Batch>(sent: Seq<Seq<B>>) -> Rows
 
 /// Whether the client gets the rows of `output`, in this order. Only the batches of one
 /// worker stay in the order in which they were sent, so that worker has to send all rows.
-pub open spec fn arrive_in_order<B: Batch>(sent: Seq<Seq<B>>, output: Seq<Row>) -> bool {
+pub open spec fn arrive_in_order(sent: Seq<Seq<RecordBatch>>, output: Seq<Row>) -> bool {
     exists|worker: int|
         0 <= worker < sent.len() && output == all_rows(#[trigger] sent[worker]) && forall|
             other: int,

@@ -14,10 +14,13 @@ use crate::facts::row_bags::{
     add_passing_position, are_passing_positions, passing_positions_select_filter, rows_at,
     rows_of_items,
 };
-use crate::pipeline::batch::{Batch, Microseconds};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns, value_or_null};
+use crate::pipeline::batch::pick_columns;
 use crate::pipeline::column::Column;
+use crate::pipeline::column_value::Microseconds;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
@@ -31,6 +34,7 @@ use crate::sql::operator::{evaluate_each, project};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -42,10 +46,10 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// The services of the rows of a batch in `range`.
-pub open spec fn services_in<B: Batch>(range: TimeRange) -> spec_fn(B) -> Rows {
-    |batch: B|
+pub open spec fn services_in(range: TimeRange) -> spec_fn(RecordBatch) -> Rows {
+    |batch: RecordBatch|
         project(
-            rows_in::<B>()(batch).filter(|row: Row| range.contains_row(row)),
+            rows_in()(batch).filter(|row: Row| range.contains_row(row)),
             only_service(),
         )
 }
@@ -55,16 +59,16 @@ pub ghost struct KeepServicesDefinition {
     pub range: TimeRange,
 }
 
-impl<B: Batch> OperatorDefinition<B, B> for KeepServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
+impl OperatorDefinition<RecordBatch, RecordBatch> for KeepServicesDefinition {
+    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
         &&& item.column_types() == log_row_types()
         &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
-    open spec fn allows(&self, history: Seq<Taken<B, B>>, is_finished: bool) -> bool {
+    open spec fn allows(&self, history: Seq<Taken<RecordBatch, RecordBatch>>, is_finished: bool) -> bool {
         &&& all_rows(items_sent(history)).to_multiset() == rows_of_items(
             items_taken(history),
-            services_in::<B>(self.range),
+            services_in(self.range),
         )
         &&& forall|i: int|
             0 <= i < items_sent(history).len() ==> (#[trigger] items_sent(
@@ -73,12 +77,12 @@ impl<B: Batch> OperatorDefinition<B, B> for KeepServicesDefinition {
     }
 }
 
-pub struct KeepServices<B: Batch> {
+pub struct KeepServices {
     allocator: SlabAllocator,
     range: TimeRange,
     /// The rows of one batch that are in the range. It is here to use its memory again.
     positions: Vec<u32>,
-    history: Ghost<Seq<Taken<B, B>>>,
+    history: Ghost<Seq<Taken<RecordBatch, RecordBatch>>>,
 }
 
 /// How many rows of a batch are in a range.
@@ -145,12 +149,12 @@ fn check_times(
     }
 }
 
-impl<B: Batch> KeepServices<B> {
+impl KeepServices {
     pub fn create(range: TimeRange) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (KeepServicesDefinition { range }),
-            operator.history() == Seq::<Taken<B, B>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
     {
         let operator = KeepServices {
             allocator: SlabAllocator::new(false),
@@ -203,7 +207,7 @@ impl<B: Batch> KeepServices<B> {
     }
 
     /// The services of the rows in the range, or nothing if there are none.
-    fn keep(&mut self, batch: &B) -> (result: Result<Option<B>, OperatorError>)
+    fn keep(&mut self, batch: &RecordBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
         requires
             batch.column_types() == log_row_types(),
             forall|i: int| 0 <= i < batch.rows().len() ==> is_log_row(#[trigger] batch.rows()[i]),
@@ -233,7 +237,7 @@ impl<B: Batch> KeepServices<B> {
             }
             return Ok(None);
         }
-        let services = batch.select_columns(&[1]);
+        let services = batch.project(&[1]).unwrap();
         assert([1usize]@ =~= seq![1usize]);
         assert(services.column_types() =~= seq![Type::Utf8]);
         if let RowsInRange::All = found {
@@ -298,20 +302,20 @@ proof fn nothing_passes(rows: Seq<Row>, passes: spec_fn(Row) -> bool)
     assert(rows.to_multiset().filter(passes) =~= Multiset::empty());
 }
 
-impl<B: Batch> VerifiedOperator<B, B, KeepServicesDefinition> for KeepServices<B> {
+impl VerifiedOperator<RecordBatch, RecordBatch, KeepServicesDefinition> for KeepServices {
     closed spec fn definition(&self) -> KeepServicesDefinition {
         KeepServicesDefinition { range: self.range }
     }
 
     closed spec fn invariant(&self) -> bool {
-        OperatorDefinition::<B, B>::allows(
+        OperatorDefinition::<RecordBatch, RecordBatch>::allows(
             &KeepServicesDefinition { range: self.range },
             self.history@,
             true,
         )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<B, B>> {
+    closed spec fn history(&self) -> Seq<Taken<RecordBatch, RecordBatch>> {
         self.history@
     }
 
@@ -326,15 +330,15 @@ impl<B: Batch> VerifiedOperator<B, B, KeepServicesDefinition> for KeepServices<B
         true
     }
 
-    fn consume<S: Sender<B>>(
+    fn consume<S: Sender<RecordBatch>>(
         &mut self,
-        batch: B,
+        batch: RecordBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let kept = self.keep(&batch)?;
-        let ghost mut sent: Seq<B> = Seq::empty();
+        let ghost mut sent: Seq<RecordBatch> = Seq::empty();
         assert(all_rows(sent).to_multiset() =~= Multiset::empty());
         if let Some(kept) = kept {
             proof {
@@ -356,7 +360,7 @@ impl<B: Batch> VerifiedOperator<B, B, KeepServicesDefinition> for KeepServices<B
         Ok(())
     }
 
-    fn run<S: Sender<B>>(&mut self, sender: &mut S, io: &mut OperatorIO) -> Result<
+    fn run<S: Sender<RecordBatch>>(&mut self, sender: &mut S, io: &mut OperatorIO) -> Result<
         bool,
         OperatorError,
     > {
@@ -366,7 +370,7 @@ impl<B: Batch> VerifiedOperator<B, B, KeepServicesDefinition> for KeepServices<B
         Ok(false)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

@@ -31,15 +31,18 @@ use super::split_on_all_workers::{has_rows_to_join, scanned_rows_are_readable};
 use crate::facts::arrivals::{a_list_is_part_of_all, rows_of_workers_are_rows_of_items};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, has_columns, is_null_or, pick_columns};
+use crate::pipeline::batch::{has_columns, pick_columns};
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
 use crate::pipeline::chain_after::AllSent;
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::{can_be_all_sent, creates_after};
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
@@ -56,6 +59,7 @@ use crate::sql::function::PivotFunction;
 use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -89,30 +93,30 @@ spec fn finding_teams(services: Rows, worker_count: nat) -> Seq<FindTeamsDefinit
 }
 
 /// Creates the operator that looks up services, once their tables are there.
-fn find_teams_in_tables<B: Batch + 'static>(definition: Ghost<FindTeamsDefinition>) -> (create: impl FnOnce(
+fn find_teams_in_tables(definition: Ghost<FindTeamsDefinition>) -> (create: impl FnOnce(
     AllSent<ServiceTable>,
-) -> FindTeams<B>)
+) -> FindTeams)
     ensures
         forall|tables: AllSent<ServiceTable>|
             are_tables_of(tables@, definition@.services, definition@.worker_count)
                 ==> #[trigger] creates_after(create, tables, definition@),
 {
-    move |tables: AllSent<ServiceTable>| -> (operator: FindTeams<B>)
+    move |tables: AllSent<ServiceTable>| -> (operator: FindTeams)
         requires
             are_tables_of(tables@, definition@.services, definition@.worker_count),
         ensures
             operator.invariant(),
             operator.definition() == definition@,
-            operator.history() == Seq::<Taken<RowsForWorker<Request>, B>>::empty(),
+            operator.history() == Seq::<Taken<RowsForWorker<Request>, RecordBatch>>::empty(),
         { FindTeams::create(tables, definition) }
 }
 
 /// Together the workers return the join of all rows.
-proof fn found_teams_are_the_answer<B: Batch>(
+proof fn found_teams_are_the_answer(
     items: Seq<Seq<RowsForWorker<Request>>>,
     received: Seq<Seq<RowsForWorker<Request>>>,
     services: Rows,
-    answer: Seq<Seq<B>>,
+    answer: Seq<Seq<RecordBatch>>,
 )
     requires
         arrives_at_any_worker(items, received, true),
@@ -135,7 +139,7 @@ proof fn found_teams_are_the_answer<B: Batch>(
     rows_of_workers_are_rows_of_items(answer);
     same_rows_of_each(
         answer,
-        |batches: Seq<B>| all_rows(batches).to_multiset(),
+        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
         received,
         joined,
     );
@@ -189,10 +193,10 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
 
 /// Returns the rows that the plan returns.
 pub fn answer_plan<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<T::Batch>)
+) -> (answer: Chain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -212,7 +216,7 @@ pub fn answer_plan<T: Table>(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
@@ -256,7 +260,7 @@ pub fn answer_plan<T: Table>(
                     definition@,
                 ),
     {
-        create.push(find_teams_in_tables::<T::Batch>(definition));
+        create.push(find_teams_in_tables(definition));
     }
     let channels = split_requests.stealable_fifo();
     proof {
@@ -274,7 +278,7 @@ pub fn answer_plan<T: Table>(
                 false,
             ) && 0 <= w < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             RowsForWorker<Request>,
-            T::Batch,
+            RecordBatch,
         >::accepts(&definitions(all)[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
             let (item, all_items) = (received[w][i], sent.flatten_alt());
@@ -291,7 +295,7 @@ pub fn answer_plan<T: Table>(
         Ghost(definitions),
     );
     proof {
-        assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies rows_of_workers(sent) == plan_output(
             rows_of_tables(tables@),
             constants.rows()[0],

@@ -1,15 +1,16 @@
 //! New columns, whose values are written one by one into the memory of the ring.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::value_or_null;
-use crate::pipeline::batch::{ColumnValue, Decimal};
+use crate::pipeline::batch::ColumnValues;
 use crate::pipeline::column_type::HasColumnType;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::value_or_null;
+use crate::pipeline::column_value::{ColumnValue, Decimal};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
 #[cfg(not(verus_only))]
 use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals};
 use crate::sql::value::Value;
-#[cfg(not(verus_only))]
 use arrow_array::ArrayRef;
 #[cfg(verus_only)]
 use planner::types::Type;
@@ -22,19 +23,6 @@ verus! {
 /// How many rows a new column can have. One buffer of the ring has to have room for them, and a
 /// value takes up to 16 bytes there. An operator with more rows to send creates several batches.
 pub const MAX_NEW_ROWS: usize = 131072;
-
-/// A column for `Batch::create`.
-#[verifier::external_body]
-pub struct NewColumn {
-    #[cfg(not(verus_only))]
-    pub(crate) array: ArrayRef,
-}
-
-impl NewColumn {
-    pub uninterp spec fn values(&self) -> Seq<Value>;
-
-    pub uninterp spec fn column_type(&self) -> Type;
-}
 
 /// A column that is being written.
 #[verifier::external_body]
@@ -93,12 +81,12 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
     }
 
     #[verifier::external_body]
-    pub fn finish(self) -> (column: NewColumn)
+    pub fn finish(self) -> (column: ArrayRef)
         ensures
             column.values() == self@,
             column.column_type() == self.column_type(),
     {
-        trusted_body!(NewColumn { array: self.writer.finish() })
+        trusted_body!(self.writer.finish())
     }
 }
 

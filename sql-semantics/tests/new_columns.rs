@@ -3,11 +3,12 @@
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
 use dispatch::memory::init_test_free_pool;
-use sql_semantics::pipeline::batch::{
-    Batch, ColumnValue, Days, Decimal, Microseconds, Nanoseconds,
-};
+use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_type::HasColumnType;
-use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS, NewColumn};
+use sql_semantics::pipeline::column_value::{
+    ColumnValue, Days, Decimal, Microseconds, Nanoseconds,
+};
+use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::pipeline::verified_operator::OperatorError;
 use std::sync::Arc;
@@ -35,8 +36,7 @@ fn write_batch<'a, T: ColumnValue<'a>>(
     for value in values {
         column.push(&mut allocator, value)?;
     }
-    let columns: Vec<NewColumn> = vec![column.finish()];
-    Ok(Batch::create(columns))
+    Ok(RecordBatch::create(vec![column.finish()]))
 }
 
 /// Writes a value and NULL as a `$type`, and reads both.

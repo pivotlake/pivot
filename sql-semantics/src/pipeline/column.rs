@@ -2,9 +2,14 @@
 
 #[cfg(not(verus_only))]
 use crate::pipeline::arrow_batch::wrap_integers;
-use crate::pipeline::batch::{ColumnValue, Days, Microseconds, Nanoseconds};
+#[cfg(verus_only)]
+use crate::pipeline::batch::ColumnValues;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::value_or_null;
+use crate::pipeline::column_value::{ColumnValue, Days, Microseconds, Nanoseconds};
 #[cfg(not(verus_only))]
 use arrow_array::Array;
+use arrow_array::ArrayRef;
 #[cfg(verus_only)]
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -29,6 +34,23 @@ impl<'a, T: ColumnValue<'a>> View for Column<'a, T> {
 }
 
 impl<'a, T: ColumnValue<'a>> Column<'a, T> {
+    #[verifier::external_body]
+    pub fn new(array: &ArrayRef) -> (column: Self)
+        requires
+            T::can_read(array.column_type()),
+        ensures
+            column@.len() == array.values().len(),
+            forall|row: int|
+                0 <= row < array.values().len() ==> #[trigger] array.values()[row]
+                    == value_or_null(column@[row]),
+    {
+        trusted_body!({
+            let values = array.as_any().downcast_ref::<T::Values>();
+            let values = values.expect("a column is only read as its own type");
+            Column { values: values.clone() }
+        })
+    }
+
     #[verifier::external_body]
     pub fn read(&'a self, row: u32) -> (value: Option<T>)
         requires

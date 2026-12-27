@@ -2,7 +2,7 @@
 //!
 //! Verus does not read this file.
 
-use crate::pipeline::batch::{Days, Decimal, Microseconds, Nanoseconds};
+use crate::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::{SlabAllocator, TextBlocks};
 use crate::pipeline::verified_operator::OperatorError;

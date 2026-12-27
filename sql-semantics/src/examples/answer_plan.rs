@@ -13,9 +13,9 @@ use super::query_definition::{QueryDefinition, accepts_table};
 #[cfg(verus_only)]
 use crate::facts::properties::project_adds_a_row;
 use crate::pipeline::batch::Batch;
-#[cfg(verus_only)]
-use crate::pipeline::batch::is_null_or;
 use crate::pipeline::chain::Chain;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::is_null_or;
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -30,6 +30,7 @@ use crate::sql::function::PivotFunction;
 use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -189,7 +190,7 @@ proof fn query_returns_the_rows_of_the_plan(
 
 /// The query that returns the rows of the plan, for the constants of the plan.
 fn read_query<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
 ) -> (query: IntegerEquals)
@@ -238,10 +239,10 @@ fn read_query<T: Table>(
 
 /// Returns the rows that the plan returns, and only reads the other columns of rows that pass.
 pub fn answer_plan<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<T::Batch>)
+) -> (answer: Chain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -260,7 +261,7 @@ pub fn answer_plan<T: Table>(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],
@@ -272,10 +273,10 @@ pub fn answer_plan<T: Table>(
 
 /// Returns the rows that the plan returns, with pivot's scan and a filter.
 pub fn scan_for_plan<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<T::Batch>)
+) -> (answer: Chain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -294,7 +295,7 @@ pub fn scan_for_plan<T: Table>(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
                 rows_of_tables(tables@),
                 constants.rows()[0],

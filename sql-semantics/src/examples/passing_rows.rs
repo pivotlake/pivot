@@ -13,6 +13,7 @@ use crate::sql::operator::passes_all;
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Value;
+use arrow_array::RecordBatch;
 use vstd::prelude::*;
 
 verus! {
@@ -39,9 +40,9 @@ pub proof fn passes_when_equal(definition: IntegerEquals, row: Row)
 /// The positions of the batch's rows that pass, where `column` of the batch holds
 /// the filtered column of `rows`.
 #[verifier::loop_isolation(false)]
-pub fn find_passing_positions<B: Batch>(
+pub fn find_passing_positions(
     definition: &IntegerEquals,
-    batch: &B,
+    batch: &RecordBatch,
     column: usize,
     rows: Ghost<Seq<Row>>,
 ) -> (positions: Vec<u32>)

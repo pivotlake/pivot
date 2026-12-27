@@ -27,14 +27,17 @@ use crate::facts::arrivals::each_item_is_in_a_list;
 use crate::facts::group_bags::no_rows_have_no_groups;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
-use crate::pipeline::batch::{Batch, Microseconds};
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns};
+use crate::pipeline::batch::pick_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
+use crate::pipeline::column_value::Microseconds;
+#[cfg(verus_only)]
+use crate::pipeline::column_value::{ColumnValue, is_null_or};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
@@ -53,6 +56,7 @@ use crate::sql::function::PivotFunction;
 use crate::sql::order::{Answers, take_rows};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
+use arrow_array::RecordBatch;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -68,7 +72,7 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// Whether the client gets one of `answers`.
-pub open spec fn is_an_answer<B: Batch>(sent: Seq<Seq<B>>, answers: Answers) -> bool {
+pub open spec fn is_an_answer(sent: Seq<Seq<RecordBatch>>, answers: Answers) -> bool {
     exists|output: Seq<Row>| #[trigger] arrive_in_order(sent, output) && answers(output)
 }
 
@@ -77,12 +81,12 @@ spec fn showing(page: Page, worker_count: nat) -> Seq<ShowTopServicesDefinition>
     Seq::new(worker_count, |w: int| ShowTopServicesDefinition { page })
 }
 
-proof fn the_first_worker_sends_the_answer<B: Batch>(
+proof fn the_first_worker_sends_the_answer(
     rows: Rows,
     page: Page,
     counts: Seq<Seq<PartialCounts>>,
     received: Seq<Seq<PartialCounts>>,
-    answer: Seq<Seq<B>>,
+    answer: Seq<Seq<RecordBatch>>,
 )
     requires
         counts.len() > 0,
@@ -115,34 +119,34 @@ proof fn the_first_worker_sends_the_answer<B: Batch>(
             }
         }
         assert(rows_of_items(received[other], rows_counted()) == Multiset::<Row>::empty());
-        no_rows_have_no_groups::<B>(by_service(), count_star());
+        no_rows_have_no_groups(by_service(), count_star());
         assert(aggregate(Multiset::empty(), by_service(), count_star()).len() == 0);
     }
     assert(arrive_in_order(answer, all_rows(answer[0])));
 }
 
 /// Creates the operator that shows the page, on the worker that runs it.
-fn show_on_worker<B: Batch + 'static>(page: Page) -> (factory: VerifiedOperatorFactory<
-    ShowTopServices<B>,
+fn show_on_worker(page: Page) -> (factory: VerifiedOperatorFactory<
+    ShowTopServices,
 >)
     ensures
         factory.creates(ShowTopServicesDefinition { page }),
 {
-    let create = move || -> (operator: ShowTopServices<B>)
+    let create = move || -> (operator: ShowTopServices)
         ensures
             operator.invariant(),
             operator.definition() == (ShowTopServicesDefinition { page }),
-            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
+            operator.history() == Seq::<Taken<PartialCounts, RecordBatch>>::empty(),
         { ShowTopServices::create(page) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// Returns rows that the plan may return, in an order that it may return them in.
 pub fn answer_plan<T: Table>(
-    constants: &T::Batch,
+    constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<T::Batch>)
+) -> (answer: Chain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -161,7 +165,7 @@ pub fn answer_plan<T: Table>(
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> is_an_answer(
                 sent,
                 plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),
@@ -194,7 +198,7 @@ pub fn answer_plan<T: Table>(
     let worker_count = table.count_workers();
     let counts = count_on_all_workers(table, range, 1);
     let ghost definitions = showing(page, worker_count as nat);
-    let mut shown: Vec<VerifiedOperatorFactory<ShowTopServices<T::Batch>>> = Vec::new();
+    let mut shown: Vec<VerifiedOperatorFactory<ShowTopServices>> = Vec::new();
     for worker in 0..worker_count
         invariant
             shown.len() == worker,
@@ -216,7 +220,7 @@ pub fn answer_plan<T: Table>(
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
             PartialCounts,
-            T::Batch,
+            RecordBatch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_its_worker(sent, received, false));
             received_counts_are_right(sent, received, rows, 1, w, i);
@@ -224,7 +228,7 @@ pub fn answer_plan<T: Table>(
     }
     let answer = counts.chain(channels, shown, Ghost(definitions));
     proof {
-        assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+        assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies is_an_answer(
             sent,
             plan_answers(rows_of_tables(tables@), constants.rows()[0], functions@),

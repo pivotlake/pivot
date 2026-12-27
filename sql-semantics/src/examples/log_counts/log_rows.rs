@@ -5,7 +5,8 @@ use super::super::scan_table::{
 };
 use super::super::time_range::{TimeRange, comparisons_select_the_range};
 use crate::facts::projected_rows::all_columns_are_the_row;
-use crate::pipeline::batch::{ColumnValue, Microseconds, has_columns, is_null_or, pick_columns};
+use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::column_value::{ColumnValue, Microseconds, is_null_or};
 use crate::query::table_rows;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;

@@ -2,9 +2,9 @@
 
 #[cfg(not(verus_only))]
 use crate::pipeline::arrow_batch::convert_to_type;
-use crate::pipeline::batch::ColumnValue;
+use crate::pipeline::column_value::ColumnValue;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{has_scale, is_null_or};
+use crate::pipeline::column_value::{has_scale, is_null_or};
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;

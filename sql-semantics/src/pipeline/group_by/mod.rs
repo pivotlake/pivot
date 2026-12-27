@@ -25,6 +25,7 @@ pub mod slot_list;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod slots;
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
@@ -44,6 +45,7 @@ use crate::sql::aggregate::{AggregateFunction, aggregate_to_any};
 use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 #[cfg(not(verus_only))]
 use dispatch::{AggregationSlot, AggregationValue, Distinct};
 #[cfg(verus_only)]
@@ -208,8 +210,8 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
 }
 
 /// Whether pivot's `GROUP BY` can take what `input` sends.
-pub open spec fn can_be_grouped<B: Batch + Send + 'static, Key: GroupKey, Values: GroupValues>(
-    input: Chain<B>,
+pub open spec fn can_be_grouped<Key: GroupKey, Values: GroupValues>(
+    input: Chain<RecordBatch>,
     key: Key,
     values: Values,
 ) -> bool {
@@ -218,23 +220,23 @@ pub open spec fn can_be_grouped<B: Batch + Send + 'static, Key: GroupKey, Values
     &&& values.is_supported()
     &&& exists|types: Seq<Type>| #[trigger]
         sends_types(input, types) && key_can_read(key, types) && values.can_read(types)
-    &&& forall|taken: Seq<Seq<B>>|
+    &&& forall|taken: Seq<Seq<RecordBatch>>|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
             ==> values.have_room(rows_of_workers(taken))
-    &&& forall|taken: Seq<Seq<B>>, row: Row|
+    &&& forall|taken: Seq<Seq<RecordBatch>>, row: Row|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
             && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key_can_hold(key, row)
             && values.can_hold(row)
 }
 
 /// Whether `all_groups` can be the groups of what `input` sends.
-pub open spec fn are_groups_of<B: Batch + Send + 'static, Key: GroupKey, Values: GroupValues>(
+pub open spec fn are_groups_of<Key: GroupKey, Values: GroupValues>(
     all_groups: Rows,
-    input: Chain<B>,
+    input: Chain<RecordBatch>,
     key: Key,
     values: Values,
 ) -> bool {
-    exists|taken: Seq<Seq<B>>|
+    exists|taken: Seq<Seq<RecordBatch>>|
         {
             &&& taken.len() == input.worker_count()
             &&& #[trigger] input.can_send(taken, true)
@@ -246,18 +248,18 @@ pub open spec fn are_groups_of<B: Batch + Send + 'static, Key: GroupKey, Values:
         }
 }
 
-impl<B: Batch + Send + 'static> Chain<B> {
+impl Chain<RecordBatch> {
     /// Adds pivot's `GROUP BY`. It returns the columns of `key` and then one for each
     /// function, and each group once, from any worker. It takes all batches before it sends one.
     #[verifier::external_body]
     pub fn group_by<Key: GroupKey, Values: GroupValues>(self, key: Key, values: Values) -> (groups:
-        Chain<B>)
+        Chain<RecordBatch>)
         requires
             can_be_grouped(self, key, values),
         ensures
             groups.worker_count() == self.worker_count(),
             sends_types(groups, types_of_key(key) + values.output_types()),
-            forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
                 groups.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
                     &&& {
@@ -271,8 +273,8 @@ impl<B: Batch + Send + 'static> Chain<B> {
                 },
     {
         trusted_body!({
-            let batches = B::into_dispatch(self);
-            B::from_dispatch(group_on_dispatch(batches, key, values, None))
+            let batches = Chain::into_batches(self);
+            Chain::from_batches(group_on_dispatch(batches, key, values, None))
         })
     }
 
@@ -283,7 +285,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
         key: Key,
         values: Values,
         needed: NeededGroups,
-    ) -> (groups: Chain<B>)
+    ) -> (groups: Chain<RecordBatch>)
         requires
             can_be_grouped(self, key, values),
             needed matches NeededGroups::Largest { slot, limit, .. } ==> {
@@ -294,7 +296,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
         ensures
             groups.worker_count() == self.worker_count(),
             sends_types(groups, types_of_key(key) + values.output_types()),
-            forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
                 groups.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
                     &&& {
@@ -312,9 +314,9 @@ impl<B: Batch + Send + 'static> Chain<B> {
                 },
     {
         trusted_body!({
-            let batches = B::into_dispatch(self);
+            let batches = Chain::into_batches(self);
             let needed = needed.into_dispatch();
-            B::from_dispatch(group_on_dispatch(batches, key, values, Some(needed)))
+            Chain::from_batches(group_on_dispatch(batches, key, values, Some(needed)))
         })
     }
 }

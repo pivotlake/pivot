@@ -3,9 +3,10 @@
 //! A join has two inputs. It first keeps all rows of the build input in memory. Then it looks up
 //! each row of the probe input in them, so the build input should be the smaller one.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::batch::{ColumnValues, has_columns, pick_columns};
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::sends_types;
@@ -13,7 +14,6 @@ use crate::pipeline::chain::sends_types;
 use crate::pipeline::column_type::{has_order, is_float};
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
-use crate::pipeline::new_column::NewColumn;
 use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]
 use crate::query::rows_of_workers;
@@ -27,9 +27,8 @@ use crate::sql::operator::{filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(not(verus_only))]
-use arrow_array::RecordBatch;
-#[cfg(not(verus_only))]
 use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, RecordBatch};
 #[cfg(not(verus_only))]
 use arrow_schema::{DataType, Field};
 #[cfg(not(verus_only))]
@@ -230,21 +229,21 @@ pub open spec fn output_types(kind: JoinKind, probe: JoinInput, build: JoinInput
 
 /// Whether `joined` is a join of what `probe_chain` and `build_chain` send, where rows match if
 /// they pass all `conditions`. It sends nothing before it has all rows of the build input.
-pub open spec fn sends_join<B: Batch + Send + 'static>(
-    joined: Chain<B>,
+pub open spec fn sends_join(
+    joined: Chain<RecordBatch>,
     kind: JoinKind,
-    (probe_chain, probe): (Chain<B>, JoinInput),
-    (build_chain, build): (Chain<B>, JoinInput),
+    (probe_chain, probe): (Chain<RecordBatch>, JoinInput),
+    (build_chain, build): (Chain<RecordBatch>, JoinInput),
     conditions: Seq<Expression>,
 ) -> bool {
     &&& joined.worker_count() == probe_chain.worker_count()
     &&& sends_types(joined, output_types(kind, probe, build))
-    &&& forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+    &&& forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
         joined.can_send(sent, is_finished) ==> {
             &&& sent.len() == joined.worker_count()
             &&& {
                 ||| !is_finished && rows_of_workers(sent).len() == 0
-                ||| exists|probe_sent: Seq<Seq<B>>, build_sent: Seq<Seq<B>>|
+                ||| exists|probe_sent: Seq<Seq<RecordBatch>>, build_sent: Seq<Seq<RecordBatch>>|
                     {
                         &&& probe_sent.len() == build_sent.len() == joined.worker_count()
                         &&& #[trigger] probe_chain.can_send(probe_sent, is_finished)
@@ -270,7 +269,7 @@ pub open spec fn sends_join<B: Batch + Send + 'static>(
 }
 
 /// Finds out which pairs of rows with equal keys match. Each worker has its own.
-pub trait PairFilter<B: Batch> {
+pub trait PairFilter {
     /// Whether a pair matches. It has the columns that the [`PairCondition`] lists.
     spec fn accepts(&self, pair: Row) -> bool;
 
@@ -279,7 +278,7 @@ pub trait PairFilter<B: Batch> {
 
     /// The value of the condition for each of `pairs`: true for those that match, and false or
     /// NULL for the others. If it fails, so does the query.
-    fn evaluate(&mut self, pairs: &B) -> (results: Result<NewColumn, OperatorError>)
+    fn evaluate(&mut self, pairs: &RecordBatch) -> (results: Result<ArrayRef, OperatorError>)
         requires
             pairs.column_types() == old(self).column_types(),
             pairs.rows().len() <= MAX_NEW_ROWS,
@@ -310,7 +309,7 @@ impl<F> PairCondition<F> {
     /// Whether the filters accept the pairs that pass `conditions`, which can read all columns of
     /// a pair of rows.
     #[verifier::prophetic]
-    pub open spec fn is_filter_for<B: Batch, P: PairFilter<B>>(
+    pub open spec fn is_filter_for<P: PairFilter>(
         self,
         conditions: Seq<Expression>,
         kind: JoinKind,
@@ -337,16 +336,16 @@ impl<F> PairCondition<F> {
     }
 }
 
-impl<B: Batch + Send + 'static> Chain<B> {
+impl Chain<RecordBatch> {
     /// Adds a join with `build_chain` on equal keys. This chain is the probe input.
     #[verifier::external_body]
     pub fn join(
         self,
-        build_chain: Chain<B>,
+        build_chain: Chain<RecordBatch>,
         kind: JoinKind,
         probe: JoinInput,
         build: JoinInput,
-    ) -> (joined: Chain<B>)
+    ) -> (joined: Chain<RecordBatch>)
         requires
             build_chain.worker_count() == self.worker_count(),
             sends_types(self, probe.column_types@),
@@ -367,14 +366,14 @@ impl<B: Batch + Send + 'static> Chain<B> {
     /// Adds a join with `build_chain` on equal keys and another condition. This chain is the
     /// probe input.
     #[verifier::external_body]
-    pub fn join_with_condition<P: PairFilter<B> + Send + 'static, F: Fn() -> P + Send + Sync + 'static>(
+    pub fn join_with_condition<P: PairFilter + Send + 'static, F: Fn() -> P + Send + Sync + 'static>(
         self,
-        build_chain: Chain<B>,
+        build_chain: Chain<RecordBatch>,
         kind: JoinKind,
         probe: JoinInput,
         build: JoinInput,
         condition: PairCondition<F>,
-    ) -> (joined: Chain<B>)
+    ) -> (joined: Chain<RecordBatch>)
         requires
             build_chain.worker_count() == self.worker_count(),
             sends_types(self, probe.column_types@),
@@ -382,10 +381,10 @@ impl<B: Batch + Send + 'static> Chain<B> {
             can_join(kind, probe, build),
             !(kind is ProbeMark),
             exists|conditions: Seq<Expression>| #[trigger]
-                condition.is_filter_for::<B, P>(conditions, kind, probe, build),
+                condition.is_filter_for::<P>(conditions, kind, probe, build),
         ensures
             forall|conditions: Seq<Expression>| #[trigger]
-                condition.is_filter_for::<B, P>(conditions, kind, probe, build) ==> sends_join(
+                condition.is_filter_for::<P>(conditions, kind, probe, build) ==> sends_join(
                     joined,
                     kind,
                     (self, probe),
@@ -404,11 +403,11 @@ impl<B: Batch + Send + 'static> Chain<B> {
     #[verifier::external_body]
     pub fn range_join(
         self,
-        build_chain: Chain<B>,
+        build_chain: Chain<RecordBatch>,
         probe: JoinInput,
         compare_type: CompareType,
         build: JoinInput,
-    ) -> (joined: Chain<B>)
+    ) -> (joined: Chain<RecordBatch>)
         requires
             build_chain.worker_count() == self.worker_count(),
             sends_types(self, probe.column_types@),
@@ -448,8 +447,8 @@ impl<B: Batch + Send + 'static> Chain<B> {
                 build_output_indices: build.output,
             };
             let key_type = physical_arrow_type(&probe.column_types[probe.keys[0]]);
-            let build_batches = B::into_dispatch(build_chain);
-            B::from_dispatch(B::into_dispatch(self).range_join(build_batches, &key_type, spec))
+            let build_batches = Chain::into_batches(build_chain);
+            Chain::from_batches(Chain::into_batches(self).range_join(build_batches, &key_type, spec))
         })
     }
 }
@@ -484,14 +483,14 @@ impl JoinInput {
 }
 
 #[cfg(not(verus_only))]
-fn join_on_dispatch<B: Batch + Send + 'static>(
-    probe_chain: Chain<B>,
-    build_chain: Chain<B>,
+fn join_on_dispatch(
+    probe_chain: Chain<RecordBatch>,
+    build_chain: Chain<RecordBatch>,
     kind: JoinKind,
     probe: JoinInput,
     build: JoinInput,
     condition: Option<JoinResidualSpec>,
-) -> Chain<B> {
+) -> Chain<RecordBatch> {
     let key_types = probe.list_key_types();
     let spec = JoinSpec {
         kind: kind.into(),
@@ -504,14 +503,14 @@ fn join_on_dispatch<B: Batch + Send + 'static>(
         residual_filters: condition,
         build_filters: Vec::new(),
     };
-    let build_batches = B::into_dispatch(build_chain);
-    B::from_dispatch(B::into_dispatch(probe_chain).join(build_batches, &key_types, spec))
+    let build_batches = Chain::into_batches(build_chain);
+    Chain::from_batches(Chain::into_batches(probe_chain).join(build_batches, &key_types, spec))
 }
 
 #[cfg(not(verus_only))]
-fn filter_on_dispatch<B: Batch, P, F>(condition: PairCondition<F>) -> JoinResidualSpec
+fn filter_on_dispatch<P, F>(condition: PairCondition<F>) -> JoinResidualSpec
 where
-    P: PairFilter<B> + Send + 'static,
+    P: PairFilter + Send + 'static,
     F: Fn() -> P + Send + Sync + 'static,
 {
     let PairCondition {
@@ -522,10 +521,10 @@ where
     let create_evaluator = move || -> JoinResidualFn {
         let mut filter = create();
         Box::new(move |pairs: &RecordBatch| {
-            let results = filter.evaluate(B::from_record_batch(pairs));
+            let results = filter.evaluate(pairs);
             // An evaluator cannot return an error. Those of pivot panic as well.
             let results = results.unwrap_or_else(|error| panic!("{error}"));
-            results.array.as_boolean().clone()
+            results.as_boolean().clone()
         })
     };
     JoinResidualSpec::new(Arc::new(create_evaluator), probe_columns, build_columns)

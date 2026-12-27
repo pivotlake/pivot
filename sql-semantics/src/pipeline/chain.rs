@@ -16,6 +16,8 @@ use crate::pipeline::run_on_dispatch::{CreateOperator, ReturningChannel, RunOper
 use crate::pipeline::verified_operator::{OperatorDefinition, VerifiedOperator};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
+#[cfg(verus_only)]
+use arrow_array::RecordBatch;
 #[cfg(not(verus_only))]
 use dispatch::{
     Built, ChannelFactory, OperatorFactory, OperatorSpec, StealableChannelFactory, stealable_fifo,
@@ -252,18 +254,18 @@ pub struct Chain<O> {
 }
 
 /// Whether the columns of all batches in `sent` have `types`.
-pub open spec fn have_types<B: Batch>(sent: Seq<Seq<B>>, types: Seq<Type>) -> bool {
+pub open spec fn have_types(sent: Seq<Seq<RecordBatch>>, types: Seq<Type>) -> bool {
     forall|w: int, i: int|
         0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).column_types()
             == types
 }
 
 /// Whether the columns of all batches that `chain` sends have `types`.
-pub open spec fn sends_types<B: Batch + Send + 'static>(
-    chain: Chain<B>,
+pub open spec fn sends_types(
+    chain: Chain<RecordBatch>,
     types: Seq<Type>,
 ) -> bool {
-    forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+    forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
         chain.can_send(sent, is_finished) ==> have_types(sent, types)
 }
 

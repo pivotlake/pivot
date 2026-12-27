@@ -5,7 +5,9 @@
 //! `Batch::cast_column` changes the type of a column.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::{Days, Decimal, Microseconds, Nanoseconds, has_scale, is_null_or};
+use crate::pipeline::column_value::{
+    Days, Decimal, Microseconds, Nanoseconds, has_scale, is_null_or,
+};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use planner::types::{StructField, Type};
@@ -168,8 +170,8 @@ define_column_types! {
     (u64, UInt64),
     (i128, Int128),
     (bool, Boolean),
-    (crate::pipeline::batch::Days, Date),
-    (crate::pipeline::batch::Microseconds, Timestamp),
-    (crate::pipeline::batch::Nanoseconds, TimestampNs),
+    (crate::pipeline::column_value::Days, Date),
+    (crate::pipeline::column_value::Microseconds, Timestamp),
+    (crate::pipeline::column_value::Nanoseconds, TimestampNs),
     (f64, Float64),
 }

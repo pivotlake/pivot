@@ -13,38 +13,39 @@ use crate::pipeline::verified_operator::{
 };
 #[cfg(verus_only)]
 use crate::sql::value::Row;
+use arrow_array::RecordBatch;
 use vstd::prelude::*;
 
 verus! {
 
 /// Sends each batch in pieces of at most `piece_rows` rows, one a turn.
-pub struct SplitRows<B: Batch> {
+pub struct SplitRows {
     allocator: SlabAllocator,
     piece_rows: u32,
     /// The batch being split, and how many of its rows were sent.
-    active: Option<(B, u32)>,
-    history: Ghost<Seq<Taken<B, B>>>,
+    active: Option<(RecordBatch, u32)>,
+    history: Ghost<Seq<Taken<RecordBatch, RecordBatch>>>,
 }
 
 /// Whether the columns of all `pieces` have the types of those of `batch`.
-spec fn have_the_types_of<B: Batch>(pieces: Seq<B>, batch: B) -> bool {
+spec fn have_the_types_of(pieces: Seq<RecordBatch>, batch: RecordBatch) -> bool {
     forall|j: int|
         0 <= j < pieces.len() ==> (#[trigger] pieces[j]).column_types() == batch.column_types()
 }
 
-impl<B: Batch> SplitRows<B> {
+impl SplitRows {
     pub fn create(piece_rows: u32) -> (operator: Self)
         requires
             piece_rows > 0,
         ensures
             operator.invariant(),
-            operator.history() == Seq::<Taken<B, B>>::empty(),
+            operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
     {
         SplitRows { allocator: SlabAllocator::new(false), piece_rows, active: None, history: Ghost(Seq::empty()) }
     }
 
     /// Sends the next piece of the active batch.
-    fn send_piece<S: Sender<B>>(&mut self, sender: &mut S) -> (result: Result<(), OperatorError>)
+    fn send_piece<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> (result: Result<(), OperatorError>)
         requires
             old(self).invariant(),
             old(self).active is Some,
@@ -84,7 +85,7 @@ impl<B: Batch> SplitRows<B> {
         sender.send(piece)?;
         self.history = Ghost(continue_history(self.history@, seq![piece]));
         proof {
-            let rows = |batches: Seq<B>| batches.map_values(|batch: B| batch.rows());
+            let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
             assert(sent_between(sent_before, sender.sent()) =~= seq![piece]);
             assert(before.sent + seq![piece] =~= before.sent.push(piece));
             assert(rows(before.sent.push(piece)).drop_last() =~= rows(before.sent));
@@ -99,12 +100,12 @@ impl<B: Batch> SplitRows<B> {
     }
 }
 
-impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
-    open spec fn definition(&self) -> SendsRows<B> {
+impl VerifiedOperator<RecordBatch, RecordBatch, SendsRows<RecordBatch>> for SplitRows {
+    open spec fn definition(&self) -> SendsRows<RecordBatch> {
         SendsRows {
-            domain: |batch: B| true,
-            rows_of: |batch: B| batch.rows(),
-            types_of: |batch: B| batch.column_types(),
+            domain: |batch: RecordBatch| true,
+            rows_of: |batch: RecordBatch| batch.rows(),
+            types_of: |batch: RecordBatch| batch.column_types(),
         }
     }
 
@@ -132,7 +133,7 @@ impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
         }
     }
 
-    closed spec fn history(&self) -> Seq<Taken<B, B>> {
+    closed spec fn history(&self) -> Seq<Taken<RecordBatch, RecordBatch>> {
         self.history@
     }
 
@@ -147,9 +148,9 @@ impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
         self.active.is_none()
     }
 
-    fn consume<S: Sender<B>>(
+    fn consume<S: Sender<RecordBatch>>(
         &mut self,
-        batch: B,
+        batch: RecordBatch,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
@@ -157,18 +158,18 @@ impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
         self.history = Ghost(earlier.push(Taken { item: batch, sent: Seq::empty() }));
         self.active = Some((batch, 0));
         proof {
-            assert(all_rows(Seq::<B>::empty()) =~= batch.rows().take(0));
+            assert(all_rows(Seq::<RecordBatch>::empty()) =~= batch.rows().take(0));
         }
         self.send_piece(sender)?;
         proof {
             let sent = sent_between(old(sender).sent(), sender.sent());
-            assert(Seq::<B>::empty() + sent =~= sent);
+            assert(Seq::<RecordBatch>::empty() + sent =~= sent);
             assert(self.history@ =~= earlier.push(Taken { item: batch, sent }));
         }
         Ok(())
     }
 
-    fn run<S: Sender<B>>(
+    fn run<S: Sender<RecordBatch>>(
         &mut self,
         sender: &mut S,
         io: &mut OperatorIO,
@@ -183,7 +184,7 @@ impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
         Ok(true)
     }
 
-    fn finish<S: Sender<B>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }

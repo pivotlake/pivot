@@ -6,10 +6,12 @@ use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, VerifiedOperator,
 };
+use arrow_array::RecordBatch;
 use dispatch::{
     Built, BuiltUnary, ChannelError, ChannelFactory, MpscReceiver, OperatorBuildContext,
-    OperatorFactory, OperatorSpec, Receiver, ReturnToWorkerMpscFactory, Unary, UnaryFactory,
-    UnaryResult, WorkStatus, WorkerAwareSender, WorkerIdOutput, return_to_worker_mpsc,
+    OperatorFactory, OperatorSpec, Receiver, RecordBatchOperatorSpec, ReturnToWorkerMpscFactory,
+    Unary, UnaryFactory, UnaryResult, WorkStatus, WorkerAwareSender, WorkerIdOutput,
+    return_to_worker_mpsc,
 };
 use std::marker::PhantomData;
 
@@ -253,5 +255,16 @@ impl<T> Receiver<T> for ReturningReceiver<T> {
 
     fn steal(&self) -> Option<T> {
         self.0.steal().map(|Returning(item)| item)
+    }
+}
+
+impl Chain<RecordBatch> {
+    pub(crate) fn into_batches(self) -> RecordBatchOperatorSpec {
+        RecordBatchOperatorSpec::from_spec(self.into_spec())
+    }
+
+    pub(crate) fn from_batches(batches: RecordBatchOperatorSpec) -> Self {
+        let (dispatcher, factories) = batches.into_parts();
+        Chain::from_spec(OperatorSpec::new(dispatcher, factories))
     }
 }

@@ -10,6 +10,7 @@ use crate::sql::aggregate::{
 use crate::sql::expression::Expression;
 use crate::sql::operator::{evaluate_each, project};
 use crate::sql::value::{Row, Rows};
+use arrow_array::RecordBatch;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -369,14 +370,14 @@ pub proof fn groups_of_workers_add_up<T>(
 }
 
 /// With `GROUP BY`, no rows give no rows.
-pub proof fn no_rows_have_no_groups<B: Batch>(
+pub proof fn no_rows_have_no_groups(
     groups: Seq<Expression>,
     functions: Seq<AggregateFunction>,
 )
     requires
         groups.len() > 0,
     ensures
-        all_rows(Seq::<B>::empty()).to_multiset() == aggregate(
+        all_rows(Seq::<RecordBatch>::empty()).to_multiset() == aggregate(
             Multiset::empty(),
             groups,
             functions,
@@ -384,7 +385,7 @@ pub proof fn no_rows_have_no_groups<B: Batch>(
 {
     let nothing = Multiset::<Row>::empty();
     let keys = Seq::<Row>::empty();
-    assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
+    assert(all_rows(Seq::<RecordBatch>::empty()) =~= Seq::empty());
     assert(aggregate_each(keys, nothing, groups, functions) =~= Seq::empty());
     a_row_for_each_key_is_the_aggregate(keys, nothing, groups, functions);
 }

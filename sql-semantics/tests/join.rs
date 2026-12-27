@@ -10,7 +10,7 @@ use planner::types::Type;
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::chain::Chain;
 use sql_semantics::pipeline::join::{JoinInput, JoinKind, PairCondition, PairFilter};
-use sql_semantics::pipeline::new_column::{ColumnBuilder, NewColumn};
+use sql_semantics::pipeline::new_column::ColumnBuilder;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::pipeline::verified_operator::OperatorError;
 use sql_semantics::sql::compare_type::CompareType;
@@ -268,10 +268,10 @@ struct FirstIsLess {
     allocator: SlabAllocator,
 }
 
-impl PairFilter<RecordBatch> for FirstIsLess {
-    fn evaluate(&mut self, pairs: &RecordBatch) -> Result<NewColumn, OperatorError> {
-        let first = Batch::read_column::<i64>(pairs, 0);
-        let second = Batch::read_column::<i64>(pairs, 1);
+impl PairFilter for FirstIsLess {
+    fn evaluate(&mut self, pairs: &RecordBatch) -> Result<ArrayRef, OperatorError> {
+        let first = pairs.read_column::<i64>(0);
+        let second = pairs.read_column::<i64>(1);
         let mut results = ColumnBuilder::new(&mut self.allocator, pairs.num_rows());
         for row in 0..pairs.num_rows() as u32 {
             let values = first.read(row).zip(second.read(row));
