@@ -41,7 +41,6 @@ use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, operator_can_send,
     operators_can_send,
 };
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
@@ -267,14 +266,14 @@ fn merge_on_worker<B: Batch + 'static>(panel: Panel) -> (factory: VerifiedOperat
     ensures
         factory.creates(MergeSummariesDefinition { panel }),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: MergeSummaries<B>)
+    let create = move || -> (operator: MergeSummaries<B>)
         requires
             panel.width > 0,
         ensures
             operator.invariant(),
             operator.definition() == (MergeSummariesDefinition { panel }),
             operator.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
-        { MergeSummaries::create(allocator, panel) };
+        { MergeSummaries::create(panel) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

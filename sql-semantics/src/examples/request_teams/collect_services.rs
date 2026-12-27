@@ -91,7 +91,7 @@ pub struct CollectServices {
 }
 
 impl CollectServices {
-    pub fn create(allocator: SlabAllocator, worker: usize, worker_count: Ghost<int>) -> (operator: Self)
+    pub fn create(worker: usize, worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (CollectServicesDefinition {
@@ -100,7 +100,7 @@ impl CollectServices {
             }),
             operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
     {
-        let mut allocator = allocator;
+        let mut allocator = SlabAllocator::new(false);
         let services = RowsByKey::new(&mut allocator);
         let operator = CollectServices {
             allocator,

@@ -28,7 +28,6 @@ use crate::pipeline::batch::has_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{
     OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
@@ -582,7 +581,7 @@ fn filter_on_worker<B: Batch + 'static>(
             FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
         ),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: FilterColumnsFirst<B>)
+    let create = move || -> (operator: FilterColumnsFirst<B>)
         requires
             can_start(
                 FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
@@ -598,7 +597,7 @@ fn filter_on_worker<B: Batch + 'static>(
                 requests: requests.requests(),
             }),
             operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
-        { FilterColumnsFirst::create(allocator, query, requests, start) };
+        { FilterColumnsFirst::create(query, requests, start) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

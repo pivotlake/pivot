@@ -22,7 +22,6 @@ use crate::pipeline::chain::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::can_be_all_sent;
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
 use crate::sql::value::Rows;
@@ -49,7 +48,7 @@ fn collect_on_worker(worker: usize, worker_count: Ghost<int>) -> (factory: Verif
             CollectServicesDefinition { worker: worker as int, worker_count: worker_count@ },
         ),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: CollectServices)
+    let create = move || -> (operator: CollectServices)
         ensures
             operator.invariant(),
             operator.definition() == (CollectServicesDefinition {
@@ -57,7 +56,7 @@ fn collect_on_worker(worker: usize, worker_count: Ghost<int>) -> (factory: Verif
                 worker_count: worker_count@,
             }),
             operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
-        { CollectServices::create(allocator, worker, worker_count) };
+        { CollectServices::create(worker, worker_count) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

@@ -207,7 +207,6 @@ fn send_pairs<B: Batch, S: Sender<B>>(
 
 impl<B: Batch> FindTeams<B> {
     pub fn create(
-        allocator: SlabAllocator,
         tables: AllSent<ServiceTable>,
         definition: Ghost<FindTeamsDefinition>,
     ) -> (operator: Self)
@@ -218,7 +217,7 @@ impl<B: Batch> FindTeams<B> {
             operator.definition() == definition@,
             operator.history() == Seq::<Taken<RowsForWorker<Request>, B>>::empty(),
     {
-        let operator = FindTeams { allocator, tables, definition, history: Ghost(Seq::empty()) };
+        let operator = FindTeams { allocator: SlabAllocator::new(false), tables, definition, history: Ghost(Seq::empty()) };
         proof {
             assert(items_sent(operator.history@) =~= Seq::empty());
             assert(items_taken(operator.history@) =~= Seq::empty());

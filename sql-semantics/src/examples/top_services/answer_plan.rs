@@ -34,7 +34,6 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
@@ -128,12 +127,12 @@ fn show_on_worker<B: Batch + 'static>(page: Page) -> (factory: VerifiedOperatorF
     ensures
         factory.creates(ShowTopServicesDefinition { page }),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: ShowTopServices<B>)
+    let create = move || -> (operator: ShowTopServices<B>)
         ensures
             operator.invariant(),
             operator.definition() == (ShowTopServicesDefinition { page }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
-        { ShowTopServices::create(allocator, page) };
+        { ShowTopServices::create(page) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

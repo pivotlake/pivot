@@ -28,7 +28,6 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
 #[cfg(verus_only)]
@@ -113,12 +112,12 @@ fn merge_on_worker<B: Batch + 'static>(worker_count: Ghost<int>) -> (factory:
     ensures
         factory.creates(MergeCountsDefinition { worker_count: worker_count@ }),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: MergeCounts<B>)
+    let create = move || -> (operator: MergeCounts<B>)
         ensures
             operator.invariant(),
             operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
-        { MergeCounts::create(allocator, worker_count) };
+        { MergeCounts::create(worker_count) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

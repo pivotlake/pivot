@@ -115,7 +115,6 @@ impl<B: Batch> OperatorDefinition<LocatedBatch<B>, PartialCounts> for CountServi
 
 /// Counts the rows of each service.
 pub struct CountServices<B: Batch> {
-    /// For the counts, which stay until all rows were counted.
     allocator: SlabAllocator,
     range: TimeRange,
     worker_count: usize,
@@ -131,7 +130,7 @@ spec fn rows_in_table() -> spec_fn(CountTable) -> Rows {
 }
 
 impl<B: Batch> CountServices<B> {
-    pub fn create(allocator: SlabAllocator, range: TimeRange, worker_count: usize) -> (operator: Self)
+    pub fn create(range: TimeRange, worker_count: usize) -> (operator: Self)
         requires
             worker_count > 0,
         ensures
@@ -139,7 +138,7 @@ impl<B: Batch> CountServices<B> {
             operator.definition() == (CountServicesDefinition { range, worker_count: worker_count as int }),
             operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
     {
-        let mut allocator = allocator;
+        let mut allocator = SlabAllocator::new(false);
         let mut tables: Vec<CountTable> = Vec::with_capacity(worker_count);
         for worker in 0..worker_count
             invariant
@@ -427,7 +426,8 @@ const ROWS_PER_BATCH: usize = 8192;
 
 /// Adds up the counts of all workers.
 pub struct MergeCounts<B: Batch> {
-    allocator: SlabAllocator,
+    table_allocator: SlabAllocator,
+    answer_allocator: SlabAllocator,
     worker_count: Ghost<int>,
     table: CountTable,
     is_sent: bool,
@@ -435,16 +435,17 @@ pub struct MergeCounts<B: Batch> {
 }
 
 impl<B: Batch> MergeCounts<B> {
-    pub fn create(allocator: SlabAllocator, worker_count: Ghost<int>) -> (operator: Self)
+    pub fn create(worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
-        let mut allocator = allocator;
-        let table = CountTable::new(&mut allocator);
+        let mut table_allocator = SlabAllocator::new(false);
+        let table = CountTable::new(&mut table_allocator);
         let operator = MergeCounts {
-            allocator,
+            table_allocator,
+            answer_allocator: SlabAllocator::new(false),
             worker_count,
             table,
             is_sent: false,
@@ -616,7 +617,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, MergeCountsDefinition> for Mer
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
-        self.table.add_all(&mut self.allocator, &partial.counts, Ghost(partial.rows@))?;
+        self.table.add_all(&mut self.table_allocator, &partial.counts, Ghost(partial.rows@))?;
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
         proof {
             taking_in_goes_on(before.history@, partial);
@@ -647,7 +648,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, MergeCountsDefinition> for Mer
         if self.is_sent {
             return Ok(true);
         }
-        let mut table = CountTable::new(&mut self.allocator);
+        let mut table = CountTable::new(&mut self.table_allocator);
         std::mem::swap(&mut table, &mut self.table);
         if table.is_empty() {
             proof {
@@ -667,7 +668,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, MergeCountsDefinition> for Mer
             }
         }
         let counts = table.into_counts();
-        send_counts(&mut self.allocator, &counts, Ghost(rows), sender)?;
+        send_counts(&mut self.answer_allocator, &counts, Ghost(rows), sender)?;
         self.is_sent = true;
         proof {
             let sent = sent_between(sent_before, sender.sent());

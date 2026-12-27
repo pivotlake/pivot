@@ -31,7 +31,6 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{
     arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
 #[cfg(verus_only)]
@@ -216,7 +215,7 @@ fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: u
             CountServicesDefinition { range, worker_count: merging_worker_count as int },
         ),
 {
-    let create = move |allocator: SlabAllocator| -> (operator: CountServices<B>)
+    let create = move || -> (operator: CountServices<B>)
         requires
             merging_worker_count > 0,
         ensures
@@ -226,7 +225,7 @@ fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: u
                 worker_count: merging_worker_count as int,
             }),
             operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
-        { CountServices::create(allocator, range, merging_worker_count) };
+        { CountServices::create(range, merging_worker_count) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 

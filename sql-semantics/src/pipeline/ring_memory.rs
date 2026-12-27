@@ -24,12 +24,24 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Gives out memory of the ring. Every operator that needs some has its own, see
-/// `VerifiedOperatorFactory::create_on_worker`.
+/// Gives out memory of the ring, which it takes 2 MB at a time. Those are free again once
+/// nothing is left that uses any of them, so what an operator keeps for long and what it sends
+/// each need an allocator.
 #[cfg(verus_only)]
 #[verifier::external_body]
 pub struct SlabAllocator {
     phantom: PhantomData<()>,
+}
+
+#[cfg(verus_only)]
+impl SlabAllocator {
+    /// Only a worker can create one, any other thread panics. An operator is on its worker while
+    /// `VerifiedOperatorFactory::create_on_worker` or `Chain::chain_after` creates it, and from
+    /// then on.
+    #[verifier::external_body]
+    pub fn new(zeroed: bool) -> Self {
+        unimplemented!()
+    }
 }
 
 /// A growing list of values.

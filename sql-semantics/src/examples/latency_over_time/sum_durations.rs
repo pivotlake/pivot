@@ -738,7 +738,7 @@ pub struct MergeSummaries<B: Batch> {
 }
 
 impl<B: Batch> MergeSummaries<B> {
-    pub fn create(allocator: SlabAllocator, panel: Panel) -> (operator: Self)
+    pub fn create(panel: Panel) -> (operator: Self)
         requires
             panel.width > 0,
         ensures
@@ -746,7 +746,7 @@ impl<B: Batch> MergeSummaries<B> {
             operator.definition() == (MergeSummariesDefinition { panel }),
             operator.history() == Seq::<Taken<PartialSummaries, B>>::empty(),
     {
-        MergeSummaries { allocator, panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
+        MergeSummaries { allocator: SlabAllocator::new(false), panel, merged: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
 }
 

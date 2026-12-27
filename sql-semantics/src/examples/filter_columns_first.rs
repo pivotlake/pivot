@@ -1957,7 +1957,6 @@ impl<B: Batch> FilterColumnsFirst<B> {
     }
 
     pub fn create(
-        allocator: SlabAllocator,
         query: IntegerEquals,
         requests: RequestSender,
         start: Ghost<TableReads<ReadFor>>,
@@ -1979,7 +1978,7 @@ impl<B: Batch> FilterColumnsFirst<B> {
             operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
     {
         let operator = FilterColumnsFirst {
-            allocator,
+            allocator: SlabAllocator::new(false),
             query,
             requests,
             gathered: HashMap::new(),

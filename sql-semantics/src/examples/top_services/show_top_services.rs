@@ -87,7 +87,8 @@ impl<B: Batch> OperatorDefinition<PartialCounts, B> for ShowTopServicesDefinitio
 }
 
 pub struct ShowTopServices<B: Batch> {
-    allocator: SlabAllocator,
+    table_allocator: SlabAllocator,
+    answer_allocator: SlabAllocator,
     page: Page,
     /// `None` until the first counts, and after the answer was sent.
     table: Option<CountTable>,
@@ -96,13 +97,13 @@ pub struct ShowTopServices<B: Batch> {
 }
 
 impl<B: Batch> ShowTopServices<B> {
-    pub fn create(allocator: SlabAllocator, page: Page) -> (operator: Self)
+    pub fn create(page: Page) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (ShowTopServicesDefinition { page }),
             operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
     {
-        ShowTopServices { allocator, page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
+        ShowTopServices { table_allocator: SlabAllocator::new(false), answer_allocator: SlabAllocator::new(false), page, table: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
 }
 
@@ -261,10 +262,10 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         }
         let mut table = match self.table.take() {
             Some(table) => table,
-            None => CountTable::new(&mut self.allocator),
+            None => CountTable::new(&mut self.table_allocator),
         };
         assert(table.rows() =~= rows_of_items(taken, rows_counted()));
-        table.add_all(&mut self.allocator, &partial.counts, Ghost(partial.rows@))?;
+        table.add_all(&mut self.table_allocator, &partial.counts, Ghost(partial.rows@))?;
         assert(table.rows() == rows_of_items(taken.push(partial), rows_counted()));
         self.table = Some(table);
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
@@ -295,7 +296,7 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         };
         let ghost rows = table.rows();
         let answer = create_answer::<B>(
-            &mut self.allocator,
+            &mut self.answer_allocator,
             table.into_counts(),
             self.page,
             Ghost(rows),
