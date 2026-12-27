@@ -16,6 +16,8 @@ use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
 use crate::scan::predicate::{ScanPredicate, conditions_of};
 #[cfg(verus_only)]
+use crate::scan::row_group_filter::{RowGroup, rows_to_read};
+#[cfg(verus_only)]
 use crate::sql::expression::Expression;
 #[cfg(verus_only)]
 use crate::sql::operator::{filter, project, read_columns};
@@ -26,10 +28,10 @@ use arrow_array::RecordBatch;
 use dispatch::Projection;
 #[cfg(verus_only)]
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec, VariantExtract};
-use parquet_engine::{ParquetTable, RowGroupFilter, RowGroupMetadata, ScanOrder};
+use parquet_engine::{ParquetTable, ScanOrder};
 #[cfg(verus_only)]
 use parquet_engine::{
-    PushedPredicate, ScanEqualityPredicate, equality_predicates,
+    PushedPredicate, RowGroupFilter, RowGroupMetadata, ScanEqualityPredicate, equality_predicates,
     table_input_with_filter_and_eq_predicates,
 };
 #[cfg(verus_only)]
@@ -49,12 +51,17 @@ pub trait Table {
     /// The rows of each row group.
     spec fn rows_by_row_group(&self) -> Seq<Seq<Row>>;
 
+    /// What pivot knows about the row group at `i`.
+    spec fn row_group(&self, i: int) -> RowGroupMetadata;
+
     /// The type of each column, the same in all row groups.
     spec fn column_types(&self) -> Seq<Type>;
 }
 
 impl Table for ParquetTable {
     uninterp spec fn rows_by_row_group(&self) -> Seq<Seq<Row>>;
+
+    uninterp spec fn row_group(&self, i: int) -> RowGroupMetadata;
 
     uninterp spec fn column_types(&self) -> Seq<Type>;
 }
@@ -77,15 +84,16 @@ pub open spec fn has_types(row: Row, types: Seq<Type>) -> bool {
         0 <= column < types.len() ==> is_null_or_value(row, column, #[trigger] types[column])
 }
 
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExRowGroupMetadata(RowGroupMetadata);
-
 pub assume_specification[ ParquetTable::row_groups ](table: &ParquetTable) -> (row_groups: &[Arc<
     RowGroupMetadata,
 >])
     ensures
         row_groups.len() == table.rows_by_row_group().len(),
+        forall|i: int|
+            0 <= i < row_groups.len() ==> {
+                &&& *(#[trigger] row_groups[i]) == table.row_group(i)
+                &&& row_groups[i].rows() == table.rows_by_row_group()[i]
+            },
 ;
 
 /// Leaves out row groups in which no row passes all of `predicates`, where the smallest and the
@@ -153,17 +161,13 @@ pub open spec fn can_be_projected(table: ParquetTable, projection: Projection) -
         })
 }
 
-/// Looks at the statistics of a row group when it is its turn to be read, and can leave it out.
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExRowGroupFilter(RowGroupFilter);
-
 /// Reads the row groups with the smallest values of a column first, or those with the largest.
 #[verifier::external_type_specification]
 pub struct ExScanOrder(ScanOrder);
 
-/// Pivot's own scan. It leaves out row groups in which no row passes all of `eq_predicates`,
-/// where the dictionary of a column is enough to tell.
+/// Pivot's own scan. It leaves out row groups that `filter` says it does not have to read, and
+/// those in which no row passes all of `eq_predicates`, where the dictionary of a column is enough
+/// to tell.
 pub assume_specification[ table_input_with_filter_and_eq_predicates ](
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -177,7 +181,6 @@ pub assume_specification[ table_input_with_filter_and_eq_predicates ](
         can_be_projected(**table, projection),
         // It would add two columns.
         !add_row_group_metadata,
-        filter is None,
         scan_order matches Some(order) ==> order.column_idx < table.column_types().len(),
     ensures
         batches.worker_count() == worker_count(*dispatcher),
@@ -186,7 +189,10 @@ pub assume_specification[ table_input_with_filter_and_eq_predicates ](
             batches.can_send(sent, is_finished) ==> {
                 let columns = projected_columns(projection);
                 let all = table_rows(table.rows_by_row_group());
-                let needed = crate::sql::operator::filter(all, conditions_of(eq_predicates@));
+                let needed = crate::sql::operator::filter(
+                    rows_to_read(&**table, filter),
+                    conditions_of(eq_predicates@),
+                );
                 &&& sent.len() == batches.worker_count()
                 &&& rows_of_workers(sent).subset_of(project(all, columns))
                 &&& is_finished ==> project(needed, columns).subset_of(rows_of_workers(sent))

@@ -14,9 +14,13 @@ use crate::pipeline::operator::{
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, read_types};
 #[cfg(verus_only)]
+use crate::scan::predicate::conditions_of;
+#[cfg(verus_only)]
 use crate::scan::table_reads::{
-    ReadRequest, Request, RequestedRow, arrive_once, can_be_read, number_rows,
+    ReadRequest, Request, RequestedRow, can_be_read, number_rows, passing_rows_arrive_once,
 };
+#[cfg(verus_only)]
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use arrow_array::RecordBatch;
@@ -182,8 +186,12 @@ pub struct ExRangeCutterFactory(RangeCutterFactory);
 #[verifier::external_body]
 pub struct ExRangeCutter(RangeCutter);
 
-/// What a range cutter does with the pages that one worker read.
-pub open spec fn cuts_requests() -> OperatorDefinition<DecompressedPage, DecodeRange> {
+/// What a range cutter does with the pages that one worker read. It can leave out a row group in
+/// which no row passes `conditions`.
+pub open spec fn cuts_requests(conditions: Seq<Expression>) -> OperatorDefinition<
+    DecompressedPage,
+    DecodeRange,
+> {
     OperatorDefinition {
         // No page comes twice.
         accepts: |earlier: Seq<DecompressedPage>, page: DecompressedPage|
@@ -196,9 +204,10 @@ pub open spec fn cuts_requests() -> OperatorDefinition<DecompressedPage, DecodeR
         allows: |history: Seq<Taken<DecompressedPage, DecodeRange>>, is_finished: bool|
             {
                 let pages = items_taken(history);
-                arrive_once(
+                passing_rows_arrive_once(
                     rows_of_ranges(items_sent(history)).to_multiset(),
                     requests_of_pages(pages),
+                    conditions,
                     is_finished && have_all_pages(pages),
                 )
             },
@@ -208,12 +217,12 @@ pub open spec fn cuts_requests() -> OperatorDefinition<DecompressedPage, DecodeR
 #[verifier::assume_external_impl]
 impl operator::UnaryFactorySpecImpl<DecompressedPage, DecodeRange> for RangeCutterFactory {
     open spec fn definition(&self) -> OperatorDefinition<DecompressedPage, DecodeRange> {
-        cuts_requests()
+        cuts_requests(conditions_of(self.eq_predicates@))
     }
 
-    /// Predicates would make it leave out rows, and a count is for a scan of pivot.
+    /// A count is for a scan of pivot.
     open spec fn can_build(&self) -> bool {
-        self.eq_predicates.len() == 0 && self.outstanding_row_groups is None
+        self.outstanding_row_groups is None
     }
 }
 

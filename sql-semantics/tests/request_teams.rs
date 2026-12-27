@@ -8,6 +8,7 @@ use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use planning::run_both_ways;
 use sql_semantics::examples::request_teams::answer_plan::PROVED_PLAN;
+use sql_semantics::examples::request_teams::skip_requests;
 use sql_semantics::proved_plan::Error;
 use std::sync::Arc;
 
@@ -58,12 +59,14 @@ fn returns_every_team_of_each_request() {
     let tables = [("requests", &requests), ("services", &services)];
 
     let (expected, answer) = run_both_ways(&PROVED_PLAN, &tables, FIND_TEAMS);
+    let (_, joined) = run_both_ways(&skip_requests::PROVED_PLAN, &tables, FIND_TEAMS);
 
     let expected = list_rows(&expected);
     assert!(expected.len() > 300_000);
     assert!(expected.iter().any(|(_, team)| team.is_none()));
     assert!(expected.windows(2).any(|rows| rows[0].0 == rows[1].0));
     assert!(list_rows(&answer.unwrap()) == expected);
+    assert!(list_rows(&joined.unwrap()) == expected);
 }
 
 #[test]
@@ -73,9 +76,11 @@ fn returns_nothing_if_no_service_matches() {
     let tables = [("requests", &requests), ("services", &services)];
 
     let (expected, answer) = run_both_ways(&PROVED_PLAN, &tables, FIND_TEAMS);
+    let (_, joined) = run_both_ways(&skip_requests::PROVED_PLAN, &tables, FIND_TEAMS);
 
     assert!(list_rows(&expected).is_empty());
     assert!(list_rows(&answer.unwrap()).is_empty());
+    assert!(list_rows(&joined.unwrap()).is_empty());
 }
 
 #[test]

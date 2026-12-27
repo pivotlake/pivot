@@ -44,13 +44,17 @@ use crate::pipeline::operator::{
     OperatorDefinition, Taken, builds, is_proved, items_sent, items_taken,
 };
 #[cfg(verus_only)]
+use crate::scan::predicate::conditions_of;
+#[cfg(verus_only)]
 use crate::scan::scan_operators::{
     PageOfRequest, are_pages_of, are_same_page, cuts_requests, decoder_is_proved, has_page,
     have_all_pages, range_cutter_is_proved, requests_of_pages, rows_of_range, rows_of_ranges,
 };
 use crate::scan::table_reads::Request;
 #[cfg(verus_only)]
-use crate::scan::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
+use crate::scan::table_reads::{RequestedRow, can_be_read, number_rows, passing_rows_arrive_once};
+#[cfg(verus_only)]
+use crate::sql::expression::Expression;
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
 #[cfg(verus_only)]
@@ -58,7 +62,9 @@ use dispatch::UnaryFactory;
 use dispatch::{WorkerIdOutput, return_to_worker_mpsc, stealable_fifo};
 #[cfg(verus_only)]
 use parquet_engine::{DecodeRange, Decoder, RangeCutter};
-use parquet_engine::{DecoderFactory, DecompressedPage, RangeCutterFactory, WorkerAllocator};
+use parquet_engine::{
+    DecoderFactory, DecompressedPage, RangeCutterFactory, ScanEqualityPredicate, WorkerAllocator,
+};
 use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -91,31 +97,34 @@ impl<T: 'static> WorkerIdOutput for WithInfo<Reader, T> {
 }
 
 /// Whether each worker received the rows of its own requests, each once, and knows which
-/// they are. Until the scan is finished some can be missing.
+/// they are. Until the scan is finished some can be missing, and rows that do not pass `conditions`
+/// can always be.
 pub open spec fn rows_are_at_their_reader(
     requests: Seq<Seq<Request>>,
     received: Seq<Seq<LocatedBatch>>,
+    conditions: Seq<Expression>,
     is_finished: bool,
 ) -> bool {
     forall|w: int|
         0 <= w < received.len() ==> {
             &&& are_located_for(#[trigger] received[w], w)
-            &&& arrive_once(
+            &&& passing_rows_arrive_once(
                 rows_of_batches(received[w]).to_multiset(),
                 requests[w],
+                conditions,
                 is_finished,
             )
         }
 }
 
 /// What the wrapped range cutters do, by worker.
-pub open spec fn cutter_definitions(worker_count: nat) -> Seq<
+pub open spec fn cutter_definitions(worker_count: nat, conditions: Seq<Expression>) -> Seq<
     OperatorDefinition<DecompressedPage, WithInfo<Reader, DecodeRange>>,
 > {
     Seq::new(
         worker_count,
         |w: int|
-            add_info(Reader { worker: w as usize }, cuts_requests()),
+            add_info(Reader { worker: w as usize }, cuts_requests(conditions)),
     )
 }
 
@@ -289,16 +298,17 @@ proof fn ranges_name_their_worker(
     pages: Seq<Seq<DecompressedPage>>,
     ranges: Seq<Seq<WithInfo<Reader, DecodeRange>>>,
     w: int,
+    conditions: Seq<Expression>,
     is_finished: bool,
 )
     requires
-        operators_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
+        operators_can_send(cutter_definitions(pages.len(), conditions), pages, ranges, is_finished),
         0 <= w < ranges.len(),
     ensures
         all_have_info(ranges[w], Reader { worker: w as usize }),
 {
     let reader = Reader { worker: w as usize };
-    let definition = cutter_definitions(pages.len())[w];
+    let definition = cutter_definitions(pages.len(), conditions)[w];
     assert(operator_can_send(definition, pages[w], ranges[w], is_finished));
     let history = choose|history: Seq<Taken<DecompressedPage, WithInfo<Reader, DecodeRange>>>|
         {
@@ -326,6 +336,7 @@ proof fn cutters_send_rows_for_their_worker(
     ranges: Seq<Seq<WithInfo<Reader, DecodeRange>>>,
     requests: Seq<Seq<Request>>,
     w: int,
+    conditions: Seq<Expression>,
     is_finished: bool,
 )
     requires
@@ -333,27 +344,28 @@ proof fn cutters_send_rows_for_their_worker(
         are_pages_of(sent.flatten_alt(), requests, is_finished),
         arrives_at_its_worker(sent, pages, is_finished),
         operators_can_send(
-            cutter_definitions(pages.len()),
+            cutter_definitions(pages.len(), conditions),
             pages,
             ranges,
             is_finished,
         ),
         0 <= w < pages.len(),
     ensures
-        arrive_once(
+        passing_rows_arrive_once(
             rows_of_items(ranges.flatten_alt(), range_rows_for(w)),
             requests[w],
+            conditions,
             is_finished,
         ),
 {
     let rows_of = range_rows_for(w);
-    let definition = cutter_definitions(pages.len())[w];
+    let definition = cutter_definitions(pages.len(), conditions)[w];
     rows_of_lists(ranges, rows_of);
     assert forall|sender: int| 0 <= sender < ranges.len() implies all_have_info(
         #[trigger] ranges[sender],
         Reader { worker: sender as usize },
     ) by {
-        ranges_name_their_worker(pages, ranges, sender, is_finished);
+        ranges_name_their_worker(pages, ranges, sender, conditions, is_finished);
     }
     assert(operator_can_send(definition, pages[w], ranges[w], is_finished));
     let history = choose|history: Seq<Taken<DecompressedPage, WithInfo<Reader, DecodeRange>>>|
@@ -373,7 +385,12 @@ proof fn cutters_send_rows_for_their_worker(
     pages_return(sent, pages, requests, w, is_finished);
     let rows = rows_of_ranges(without_info(ranges[w])).to_multiset();
     let arrived = requests_of_pages(pages[w]);
-    assert(arrive_once(rows, arrived, is_finished && have_all_pages(pages[w])));
+    assert(passing_rows_arrive_once(
+        rows,
+        arrived,
+        conditions,
+        is_finished && have_all_pages(pages[w]),
+    ));
     assert forall|request: Request| #[trigger] arrived.contains(request) implies requests[w].contains(
         request,
     ) by {
@@ -633,6 +650,7 @@ proof fn rows_return(
     batches: Seq<Seq<LocatedBatch>>,
     received: Seq<Seq<LocatedBatch>>,
     requests: Seq<Seq<Request>>,
+    conditions: Seq<Expression>,
     is_finished: bool,
 )
     requires
@@ -640,7 +658,7 @@ proof fn rows_return(
         are_pages_of(sent.flatten_alt(), requests, is_finished),
         arrives_at_its_worker(sent, pages, is_finished),
         operators_can_send(
-            cutter_definitions(pages.len()),
+            cutter_definitions(pages.len(), conditions),
             pages,
             ranges,
             is_finished,
@@ -649,15 +667,28 @@ proof fn rows_return(
         operators_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
         arrives_at_its_worker(batches, received, is_finished),
     ensures
-        rows_are_at_their_reader(requests, received, is_finished),
+        rows_are_at_their_reader(requests, received, conditions, is_finished),
 {
     assert forall|w: int| 0 <= w < received.len() implies {
         &&& are_located_for(#[trigger] received[w], w)
-        &&& arrive_once(rows_of_batches(received[w]).to_multiset(), requests[w], is_finished)
+        &&& passing_rows_arrive_once(
+            rows_of_batches(received[w]).to_multiset(),
+            requests[w],
+            conditions,
+            is_finished,
+        )
     } by {
         let all_ranges = ranges.flatten_alt();
         let all_batches = batches.flatten_alt();
-        cutters_send_rows_for_their_worker(sent, pages, ranges, requests, w, is_finished);
+        cutters_send_rows_for_their_worker(
+            sent,
+            pages,
+            ranges,
+            requests,
+            w,
+            conditions,
+            is_finished,
+        );
         fewer_items_have_fewer_rows(stolen.flatten_alt(), all_ranges, range_rows_for(w));
         if is_finished {
             fewer_items_have_fewer_rows(all_ranges, stolen.flatten_alt(), range_rows_for(w));
@@ -702,11 +733,12 @@ proof fn batches_have_a_reader(
     batches: Seq<Seq<LocatedBatch>>,
     v: int,
     i: int,
+    conditions: Seq<Expression>,
     is_finished: bool,
 )
     requires
         pages.len() <= usize::MAX,
-        operators_can_send(cutter_definitions(pages.len()), pages, ranges, is_finished),
+        operators_can_send(cutter_definitions(pages.len(), conditions), pages, ranges, is_finished),
         arrives_at_any_worker(ranges, stolen, is_finished),
         operators_can_send(decoder_definitions(pages.len()), stolen, batches, is_finished),
         0 <= v < batches.len(),
@@ -741,15 +773,17 @@ proof fn batches_have_a_reader(
     each_item_is_in_a_list(ranges, ranges.flatten_alt().index_of(range));
     let (w, k) = choose|w: int, k: int|
         0 <= w < ranges.len() && 0 <= k < ranges[w].len() && #[trigger] ranges[w][k] == range;
-    ranges_name_their_worker(pages, ranges, w, is_finished);
+    ranges_name_their_worker(pages, ranges, w, conditions, is_finished);
     assert(ranges[w][k].info == (Reader { worker: w as usize }));
 }
 
 /// Adds the operators that turn pages into rows. If what comes out is returned to the
-/// worker it names, the rows end up at the worker that read them.
+/// worker it names, the rows end up at the worker that read them. A row group can be left out if
+/// none of its rows passes all of `eq_predicates`.
 pub fn turn_pages_into_rows(
     pages: BoxedChain<DecompressedPage>,
     requests: Ghost<Seq<Seq<Request>>>,
+    eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
 ) -> (rows: BoxedChain<LocatedBatch>)
     requires
         requests@.len() == pages.worker_count(),
@@ -776,11 +810,17 @@ pub fn turn_pages_into_rows(
                 batches,
                 received,
                 is_finished,
-            ) ==> rows_are_at_their_reader(requests@, received, is_finished),
+            ) ==> rows_are_at_their_reader(
+                requests@,
+                received,
+                conditions_of(eq_predicates@),
+                is_finished,
+            ),
 {
     let worker_count = pages.dispatcher().worker_count();
     let ghost requests = requests@;
-    let ghost cutters = cutter_definitions(worker_count as nat);
+    let ghost conditions = conditions_of(eq_predicates@);
+    let ghost cutters = cutter_definitions(worker_count as nat, conditions);
     let ghost locating_decoders = decoder_definitions(worker_count as nat);
     let mut wrapped_cutters: Vec<AddInfoFactory<Reader, RangeCutterFactory>> = Vec::new();
     let mut wrapped_decoders: Vec<LocateRowsFactory<DecoderFactory>> = Vec::new();
@@ -788,7 +828,8 @@ pub fn turn_pages_into_rows(
         invariant
             wrapped_cutters.len() == iter.index(),
             wrapped_decoders.len() == iter.index(),
-            cutters == cutter_definitions(worker_count as nat),
+            cutters == cutter_definitions(worker_count as nat, conditions),
+            conditions == conditions_of(eq_predicates@),
             forall|w: int|
                 0 <= w < wrapped_cutters.len() ==> builds(
                     #[trigger] wrapped_cutters[w],
@@ -801,7 +842,7 @@ pub fn turn_pages_into_rows(
                 ),
     {
         let range_cutter = RangeCutterFactory {
-            eq_predicates: Arc::new(Vec::new()),
+            eq_predicates: eq_predicates.clone(),
             outstanding_row_groups: None,
             allocator: Arc::new(WorkerAllocator::new()),
         };
@@ -867,7 +908,7 @@ pub fn turn_pages_into_rows(
                 };
             let read = choose|read: Seq<Seq<DecompressedPage>>| #[trigger]
                 operators_can_send(cutters, read, cut, is_finished);
-            batches_have_a_reader(read, cut, stolen, batches, w, i, is_finished);
+            batches_have_a_reader(read, cut, stolen, batches, w, i, conditions, is_finished);
         }
         assert forall|
             batches: Seq<Seq<LocatedBatch>>,
@@ -878,7 +919,7 @@ pub fn turn_pages_into_rows(
                 batches,
                 received,
                 is_finished,
-            ) implies rows_are_at_their_reader(requests, received, is_finished) by {
+            ) implies rows_are_at_their_reader(requests, received, conditions, is_finished) by {
             let (cut, stolen) = choose|
                 cut: Seq<Seq<WithInfo<Reader, DecodeRange>>>,
                 stolen: Seq<Seq<WithInfo<Reader, DecodeRange>>>,
@@ -903,6 +944,7 @@ pub fn turn_pages_into_rows(
                 batches,
                 received,
                 requests,
+                conditions,
                 is_finished,
             );
         }

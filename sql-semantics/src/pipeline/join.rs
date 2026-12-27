@@ -12,11 +12,13 @@ use crate::pipeline::column_type::{field_types, has_order, is_float, pivot_type}
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 #[cfg(verus_only)]
+use crate::pipeline::slots::{KeySetSlot, ValueSlot};
+#[cfg(verus_only)]
 use crate::query::rows_of_workers;
 #[cfg(verus_only)]
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
-use crate::sql::expression::Expression;
+use crate::sql::expression::{Expression, compare};
 #[cfg(verus_only)]
 use crate::sql::join::{anti_join, left_join, mark_join, product, semi_join};
 #[cfg(verus_only)]
@@ -61,8 +63,9 @@ pub struct ExJoinSpec(JoinSpec);
 #[verifier::external_body]
 pub struct ExJoinResidualSpec(JoinResidualSpec);
 
+/// What a join publishes about a column of its build input, once it has all rows of that: the
+/// smallest value, the largest, and all of them as a set.
 #[verifier::external_type_specification]
-#[verifier::external_body]
 pub struct ExJoinBuildFilter(JoinBuildFilter);
 
 #[verifier::external_type_specification]
@@ -397,6 +400,54 @@ pub open spec fn build_input(spec: JoinSpec, types: Seq<Type>) -> JoinInput {
     }
 }
 
+/// Whether one of `rows` has `value` in `column`. NULL does not count.
+pub open spec fn has_value(rows: Rows, column: int, value: Value) -> bool {
+    value != Value::Null && exists|row: Row| #[trigger] rows.count(row) > 0 && row[column] == value
+}
+
+/// Whether `value` is the smallest or the largest in `column`: `compare_type` is `LessEqual` for the
+/// smallest, and `GreaterEqual` for the largest.
+pub open spec fn is_extreme(
+    rows: Rows,
+    column: int,
+    compare_type: CompareType,
+    value: Value,
+) -> bool {
+    &&& has_value(rows, column, value)
+    &&& forall|other: Value| #[trigger]
+        has_value(rows, column, other) ==> compare(value, compare_type, other) == Value::Boolean(
+            true,
+        )
+}
+
+/// Whether the slots of `filter` allow what the join publishes there.
+pub open spec fn can_publish(
+    filter: JoinBuildFilter,
+    build_chain: RecordBatchOperatorSpec,
+    types: Seq<Type>,
+) -> bool {
+    let JoinBuildFilter { build_column, min_slot, max_slot, key_bitset_slot } = filter;
+    let column = build_column as int;
+    &&& build_column < types.len()
+    &&& can_be_looked_up(types[column])
+    &&& min_slot.value_type() == types[column]
+    &&& max_slot.value_type() == types[column]
+    &&& key_bitset_slot.key_type() == types[column]
+    &&& forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
+        build_chain.can_send(sent, true) ==> {
+            let rows = rows_of_workers(sent);
+            &&& forall|value: Value|
+                is_extreme(rows, column, CompareType::LessEqual, value)
+                    ==> #[trigger] min_slot.allows(value)
+            &&& forall|value: Value|
+                is_extreme(rows, column, CompareType::GreaterEqual, value)
+                    ==> #[trigger] max_slot.allows(value)
+            &&& forall|has_key: spec_fn(Value) -> bool|
+                (forall|key: Value| #[trigger] has_key(key) == has_value(rows, column, key))
+                    ==> #[trigger] key_bitset_slot.allows(has_key)
+        }
+}
+
 /// Whether pivot can do the join of `spec` when the inputs have these types, and rows with equal
 /// keys match if they pass `conditions`.
 pub open spec fn can_join(
@@ -423,6 +474,12 @@ pub open spec fn can_join(
         }
     &&& spec.kind is ProbeMark ==> probe.keys.len() == 1
     &&& checks_conditions(spec.residual_filters, conditions, spec.kind, probe, build)
+    &&& forall|i: int|
+        0 <= i < spec.build_filters.len() ==> can_publish(
+            #[trigger] spec.build_filters[i],
+            build_chain,
+            build_types,
+        )
 }
 
 /// Whether `joined` sends the join of `probe_chain` with `build_chain` on equal keys.
@@ -469,7 +526,6 @@ pub assume_specification[ RecordBatchOperatorSpec::join ](
 ) -> (joined: RecordBatchOperatorSpec)
     requires
         build_chain.worker_count() == probe_chain.worker_count(),
-        spec.build_filters.len() == 0,
         !field_types(spec.build_fields@).contains(Type::Variant),
         exists|probe_types: Seq<Type>, build_types: Seq<Type>, conditions: Seq<Expression>|
          #[trigger]
@@ -494,7 +550,6 @@ pub assume_specification[ RecordBatchOperatorSpec::join_normalizing_build ](
 ) -> (joined: RecordBatchOperatorSpec)
     requires
         build_chain.worker_count() == probe_chain.worker_count(),
-        spec.build_filters.len() == 0,
         exists|probe_types: Seq<Type>, build_types: Seq<Type>, conditions: Seq<Expression>|
          #[trigger]
             can_join(

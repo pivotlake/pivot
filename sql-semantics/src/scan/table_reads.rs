@@ -7,7 +7,7 @@
 use crate::scan::parquet_table::{Table, can_be_projected, projected_columns};
 use crate::sql::expression::Expression;
 #[cfg(verus_only)]
-use crate::sql::operator::evaluate_each;
+use crate::sql::operator::{evaluate_each, passes_all};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use dispatch::Projection;
@@ -167,12 +167,29 @@ pub open spec fn arrive_once(
     requests: Seq<Request>,
     is_finished: bool,
 ) -> bool {
+    passing_rows_arrive_once(rows, requests, seq![], is_finished)
+}
+
+/// The same, but rows that do not pass `conditions` can be missing.
+pub open spec fn passing_rows_arrive_once(
+    rows: Multiset<RequestedRow>,
+    requests: Seq<Request>,
+    conditions: Seq<Expression>,
+    is_finished: bool,
+) -> bool {
     forall|row: RequestedRow|
         {
             let is_requested = requests.contains(row.request) && is_from_table(row);
             &&& #[trigger] rows.count(row) <= if is_requested { 1nat } else { 0 }
-            &&& is_finished && is_requested ==> rows.count(row) == 1
+            &&& is_finished && is_requested && passes_all(conditions, row_in_table(row))
+                ==> rows.count(row) == 1
         }
+}
+
+/// The whole row of the table that `requested` was read from.
+pub open spec fn row_in_table(requested: RequestedRow) -> Row {
+    let RequestedRow { request, index, .. } = requested;
+    request.row_group_rows()[request.positions[index]]
 }
 
 /// `rows` as the rows `first_row`, `first_row + 1`, and so on of a request.

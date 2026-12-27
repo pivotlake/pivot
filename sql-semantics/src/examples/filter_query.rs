@@ -45,6 +45,8 @@ use crate::pipeline::operator::{
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
 use crate::scan::parquet_table::{Table, can_be_projected, projected_columns};
+#[cfg(verus_only)]
+use crate::scan::predicate::conditions_of;
 use crate::scan::request_injector::RequestInjector;
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, are_handed_out};
@@ -562,7 +564,7 @@ proof fn workers_send_the_answer(
         plan.initial_requests == requests_of(initial_requests),
         are_handed_out(plan, requests),
         received.len() == requests.len(),
-        rows_are_at_their_reader(requests, received, true),
+        rows_are_at_their_reader(requests, received, seq![], true),
         operators_can_send(define_operators(query, all, requests), received, sent, true),
     ensures
         rows_of_workers(sent) == query.expected_output(table_rows(all.rows())),
@@ -690,7 +692,15 @@ pub fn answer_query(
             #[trigger] requests[w][i],
         ) by {}
     }
-    let rows = turn_pages_into_rows(injector.read_pages(dispatcher), Ghost(requests));
+    let no_conditions = Arc::new(Vec::new());
+    proof {
+        assert(conditions_of(no_conditions@) =~= seq![]);
+    }
+    let rows = turn_pages_into_rows(
+        injector.read_pages(dispatcher),
+        Ghost(requests),
+        no_conditions,
+    );
     let channels = return_to_worker_mpsc(rows.dispatcher().worker_count());
     proof {
         assert forall|
@@ -706,7 +716,7 @@ pub fn answer_query(
                     #[trigger] received[w][i],
                 ) by {
             assert(arrives_at_its_worker(sent, received, false));
-            assert(rows_are_at_their_reader(requests, received, false));
+            assert(rows_are_at_their_reader(requests, received, seq![], false));
             assert(are_located_for(received[w], w));
             received_batches_are_accepted(received[w], requests[w], i);
             let (batch, all) = (received[w][i], sent.flatten_alt());

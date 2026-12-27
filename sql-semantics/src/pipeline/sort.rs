@@ -16,9 +16,9 @@ use crate::sql::order::{Answers, SortKey, limit, sort};
 use crate::sql::value::{Row, Value};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
+use dispatch::OrderBy;
 #[cfg(verus_only)]
-use dispatch::RecordBatchOperatorSpec;
-use dispatch::{BoundarySlot, OrderBy};
+use dispatch::{BoundarySlot, RecordBatchOperatorSpec};
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -30,10 +30,6 @@ verus! {
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExOrderBy(OrderBy);
-
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExBoundarySlot(BoundarySlot);
 
 /// What `column` sorts rows by. It is always a column of the input.
 pub uninterp spec fn sort_key(column: OrderBy) -> SortKey;

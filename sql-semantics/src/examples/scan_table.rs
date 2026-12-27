@@ -149,9 +149,10 @@ pub fn scan_table(
     ensures
         rows.worker_count() == worker_count(*dispatcher),
         sends_types(rows, pick_columns(table.column_types(), columns@)),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
-            sent.len() == rows.worker_count() && #[trigger] rows.can_send(sent, is_finished) ==> {
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            rows.can_send(sent, is_finished) ==> {
                 let all = rows_of_items(sent.flatten_alt(), rows_in());
+                &&& sent.len() == rows.worker_count()
                 &&& all.subset_of(rows_with_columns(table.rows_by_row_group(), columns@))
                 &&& is_finished ==> all == rows_with_columns(table.rows_by_row_group(), columns@)
             },
@@ -178,12 +179,10 @@ pub fn scan_table(
         no_conditions,
     ).into_spec();
     proof {
-        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
-            sent.len() == rows.worker_count() && #[trigger] rows.can_send(
-                sent,
-                is_finished,
-            ) implies {
+        assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            rows.can_send(sent, is_finished) implies {
             let arrived = rows_of_items(sent.flatten_alt(), rows_in());
+            &&& sent.len() == rows.worker_count()
             &&& arrived.subset_of(expected)
             &&& is_finished ==> arrived == expected
         } by {

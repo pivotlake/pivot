@@ -16,6 +16,7 @@
 //!   between two operators go.
 //! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `group_by`,
 //!   `join` and `sort` say what these do.
+//! - `slots` have values that one operator publishes while the query runs, and another one reads.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
@@ -51,6 +52,8 @@ pub mod new_column;
 pub mod operator;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod ring_memory;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod slots;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod sort;
 #[cfg_attr(verus_only, verus::trusted)]

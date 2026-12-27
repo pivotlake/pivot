@@ -66,7 +66,7 @@ impl ParquetTable {
 pub struct RowGroupFilter(Arc<dyn Fn(&RowGroupMetadata) -> bool + Send + Sync>);
 
 impl RowGroupFilter {
-    pub fn new(keeps: impl Fn(&RowGroupMetadata) -> bool + Send + Sync + 'static) -> Self {
+    pub fn new<F: Fn(&RowGroupMetadata) -> bool + Send + Sync + 'static>(keeps: F) -> Self {
         Self(Arc::new(keeps))
     }
 

@@ -13,5 +13,6 @@ pub mod match_rows;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod pivot_plan;
+pub mod skip_requests;
 pub mod split_by_key;
 pub mod split_on_all_workers;
