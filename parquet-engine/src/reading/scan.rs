@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
 use crate::reading::deleted_positions::{
-    DecodingRowGroups, DeleteFileDecoding, DeletedPositionsCollectorFactory,
+    DecodingDeleteFiles, DeleteFileDecoding, DeletedPositionsCollectorFactory,
     DeletedPositionsOpenerFactory, FetchedPositions, count_delete_file_columns,
 };
 use crate::reading::empty_projection_scan::{
@@ -447,7 +447,7 @@ fn gather_deleted_positions(
 ) -> Vec<Box<dyn OperatorFactory<RowGroupBuffer>>> {
     let n = dispatcher.worker_count();
     let delete_file_column_count = count_delete_file_columns(table);
-    let decoding_row_groups = Arc::new(DecodingRowGroups::default());
+    let decoding_delete_files = Arc::new(DecodingDeleteFiles::default());
     let siblings = Arc::new(AtomicUsize::new(n));
     let openers = fetched_positions.into_iter().map(|fetched_positions| {
         RootUnaryOperatorFactory::new(
@@ -456,7 +456,7 @@ fn gather_deleted_positions(
                 delete_file_decoding: delete_file_column_count.map(|column_count| {
                     DeleteFileDecoding {
                         file_projection: Arc::new(Projection::all(column_count)),
-                        row_groups: decoding_row_groups.clone(),
+                        decoding_delete_files: decoding_delete_files.clone(),
                     }
                 }),
             },
@@ -483,7 +483,7 @@ fn gather_deleted_positions(
         // The row groups of these files skip the decompressed cache
         // themselves (see `QueryRowGroupMetadata::skip_decompressed_cache`).
         true,
-        // A batch names its row group to the stage that collects its
+        // A batch names its delete file to the stage that collects its
         // positions.
         true,
         Arc::new(Vec::new()),
@@ -496,7 +496,7 @@ fn gather_deleted_positions(
         (0..n)
             .map(|_| DeletedPositionsCollectorFactory {
                 delete_queues: delete_queues.clone(),
-                decoding_row_groups: decoding_row_groups.clone(),
+                decoding_delete_files: decoding_delete_files.clone(),
             })
             .collect(),
     );

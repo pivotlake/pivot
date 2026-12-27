@@ -70,7 +70,7 @@ mod parquet_files;
 
 pub(crate) use cache::{CachedDeletedRows, DeletedRowsKey};
 pub(crate) use parquet_files::{
-    DecodingRowGroups, DeletedPositionsCollectorFactory, count_delete_file_columns,
+    DecodingDeleteFiles, DeletedPositionsCollectorFactory, count_delete_file_columns,
 };
 
 use crate::reading::fetching::{
@@ -236,12 +236,12 @@ pub(crate) fn wrap_read_error(file: &DataFile, error: impl Into<DeleteError>) ->
 }
 
 /// What the stages of a scan that decode delete files share: the columns
-/// those delete files are read by, all of them, and the row groups of them
-/// being decoded.
+/// those delete files are read by, all of them, and the delete files being
+/// decoded.
 #[derive(Clone)]
 pub(crate) struct DeleteFileDecoding {
     pub(crate) file_projection: Arc<Projection>,
-    pub(crate) row_groups: Arc<DecodingRowGroups>,
+    pub(crate) decoding_delete_files: Arc<DecodingDeleteFiles>,
 }
 
 /// Builds each worker's [`DeletedPositionsOpener`].
