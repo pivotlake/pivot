@@ -371,6 +371,10 @@ pub trait RowGroupConsumer: Send + 'static {
     /// out the way the consumer reads it, which ends the scan with that
     /// error.
     fn consume(&mut self, row_group: &RowGroupPages) -> Result<(), Error>;
+
+    /// Called on the worker once it has no more row groups to take, before
+    /// the scan returns the consumer.
+    fn finish(&mut self) {}
 }
 
 struct ConsumerFactory<C> {
@@ -419,7 +423,8 @@ impl<C: RowGroupConsumer> Unary<RowGroupPages, C> for ConsumerUnary<C> {
     }
 
     fn finish(&mut self, output: &mut dyn Sender<C>) -> dispatch::UnaryResult<bool> {
-        if let Some(consumer) = self.consumer.take() {
+        if let Some(mut consumer) = self.consumer.take() {
+            consumer.finish();
             output.send(consumer)?;
         }
         Ok(true)

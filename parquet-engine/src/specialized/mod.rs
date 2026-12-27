@@ -12,10 +12,12 @@ pub mod ascending;
 pub mod bits;
 pub mod columns;
 pub mod delta;
+pub mod huge;
 pub mod hybrid;
 pub mod result;
 pub mod scan;
 
+mod idle_customers;
 mod large_orders;
 mod late_orders;
 mod pricing_summary;
@@ -261,7 +263,8 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 4] = [
+            let known: [(&str, RunStatement); 5] = [
+                (idle_customers::STATEMENT, idle_customers::run),
                 (late_orders::STATEMENT, late_orders::run),
                 (pricing_summary::STATEMENT, pricing_summary::run),
                 (large_orders::STATEMENT, large_orders::run),

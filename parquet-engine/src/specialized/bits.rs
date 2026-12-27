@@ -37,6 +37,23 @@ pub fn prefetch_range(bytes: &[u8], start: usize, len: usize) {
     }
 }
 
+/// Asks the processor to bring `values[index]` into its first-level cache.
+/// Does nothing for an index past the slice.
+#[inline(always)]
+pub fn prefetch_at<T>(values: &[T], index: usize) {
+    if index < values.len() {
+        // SAFETY: `index` is inside `values`, and a prefetch reads nothing.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{address}]",
+                address = in(reg) values.as_ptr().add(index),
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+}
+
 /// A value an unpacker writes.
 pub trait Unpacked: Copy + Default {
     fn from_word(word: u64) -> Self;

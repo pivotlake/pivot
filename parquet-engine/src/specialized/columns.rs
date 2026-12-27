@@ -332,6 +332,18 @@ impl ByteArrayChunk {
         Ok(Self { pages })
     }
 
+    /// Every value, in row order.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.pages.iter().flat_map(|page| {
+            let mut start = 0;
+            page.ends.iter().map(move |end| {
+                let value = &page.bytes[start..*end as usize];
+                start = *end as usize;
+                value
+            })
+        })
+    }
+
     /// The value of row `row`, which the chunk must hold.
     pub fn read_value(&self, row: usize) -> &[u8] {
         let page_index = self.pages.partition_point(|page| page.first_row <= row) - 1;
@@ -502,5 +514,7 @@ mod tests {
         assert_eq!(values.read_value(1), b"bbb");
         assert_eq!(values.read_value(2), b"cc");
         assert_eq!(values.read_value(3), b"zz");
+        let all: Vec<&[u8]> = values.iter().collect();
+        assert_eq!(all, [&b"a"[..], b"bbb", b"cc", b"zz"]);
     }
 }
