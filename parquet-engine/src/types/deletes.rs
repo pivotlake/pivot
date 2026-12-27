@@ -67,9 +67,8 @@ pub struct MiscountedDeletesError {
 pub struct DeletedPositionsBlob {
     pub slice: FileSlice,
     pub check: CheckDeletedPositions,
-    /// How many rows the blob deletes, when the table's metadata counts
-    /// them exactly.
-    pub deleted_row_count: Option<u64>,
+    /// How many rows the table's metadata counts the blob to delete.
+    pub deleted_row_count: u64,
 }
 
 impl DeletedPositionsBlob {
@@ -84,14 +83,14 @@ impl DeletedPositionsBlob {
     ) -> Result<CheckedRoaringBitmap, DeleteError> {
         let checked = (self.check)(bytes, file_row_count)?;
         let opened = checked.count_deleted();
-        match self.deleted_row_count {
-            Some(counted) if counted != opened => Err(Box::new(MiscountedDeletesError {
+        if self.deleted_row_count != opened {
+            return Err(Box::new(MiscountedDeletesError {
                 blob: self.slice.file.file.path.to_string(),
-                counted,
+                counted: self.deleted_row_count,
                 opened,
-            })),
-            _ => Ok(checked),
+            }));
         }
+        Ok(checked)
     }
 }
 
@@ -129,7 +128,7 @@ impl DataFileDeletes {
     /// delete files delete, which may hold a position more than once.
     pub fn count_deleted_rows(&self) -> Option<u64> {
         match self {
-            Self::Blob(blob) => blob.deleted_row_count,
+            Self::Blob(blob) => Some(blob.deleted_row_count),
             Self::DeleteFiles(_) => None,
         }
     }

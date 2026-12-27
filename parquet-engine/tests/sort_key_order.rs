@@ -586,7 +586,7 @@ fn rejects_deleted_rows() {
             let len = bytes.iter().map(bytes::Bytes::len).sum();
             Ok(CheckedRoaringBitmap::check(bytes, 0..len, row_count)?)
         }),
-        deleted_row_count: None,
+        deleted_row_count: 0,
     });
     input.mark_deletes(deleted_positions);
     let table = Arc::new(ParquetTable::new(input.row_groups));

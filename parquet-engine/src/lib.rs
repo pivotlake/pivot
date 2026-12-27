@@ -202,7 +202,7 @@ pub(crate) mod test_utils {
                     row_count,
                 )?)
             }),
-            deleted_row_count: None,
+            deleted_row_count: 0,
         };
         Arc::new(DataFileDeletes::Blob(blob))
     }

@@ -390,7 +390,7 @@ fn locate_deletion_vector(
             ),
         },
         check,
-        deleted_row_count: Some(deletion_vector.deleted_row_count),
+        deleted_row_count: deletion_vector.deleted_row_count,
     })
 }
 

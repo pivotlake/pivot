@@ -119,8 +119,9 @@ fn write_data_file(dir: &TempDir, name: &str, row_groups: &[Vec<i64>]) -> FileRo
 }
 
 /// The object at `path`, of `size` bytes, as a blob of deleted positions
-/// stored as a roaring bitmap.
-fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
+/// stored as a roaring bitmap, which the table's metadata counts as
+/// `deleted_row_count` rows.
+fn blob_of_positions_at(path: PathBuf, size: u64, deleted_row_count: u64) -> DeletedPositionsBlob {
     DeletedPositionsBlob {
         slice: FileSlice {
             file: DataFile::local(path, size),
@@ -130,7 +131,7 @@ fn blob_of_positions_at(path: PathBuf, size: u64) -> DeletedPositionsBlob {
             let len = bytes.iter().map(Bytes::len).sum();
             Ok(CheckedRoaringBitmap::check(bytes, 0..len, row_count)?)
         }),
-        deleted_row_count: None,
+        deleted_row_count,
     }
 }
 
@@ -187,7 +188,7 @@ fn write_blob_of_positions(dir: &TempDir, name: &str, positions: &[u64]) -> Dele
     positions.serialize_into(&mut bytes).unwrap();
     let path = dir.path().join(name);
     std::fs::write(&path, &bytes).unwrap();
-    blob_of_positions_at(path, bytes.len() as u64)
+    blob_of_positions_at(path, bytes.len() as u64, positions.len())
 }
 
 /// Whether the cache of deleted rows of `dispatcher`'s pool keeps nothing.
@@ -200,7 +201,7 @@ fn is_cache_of_deleted_rows_empty(dispatcher: &DataFlowDispatcher) -> bool {
 /// A blob of deleted positions whose object is not in the store: a scan
 /// that reads it fails.
 fn missing_blob_of_positions(dir: &TempDir) -> DeletedPositionsBlob {
-    blob_of_positions_at(dir.path().join("missing.bin"), 8)
+    blob_of_positions_at(dir.path().join("missing.bin"), 8, 0)
 }
 
 /// The object at `path`, of `size` bytes, as deleted positions stored as a
@@ -272,20 +273,20 @@ fn table_of(files: Vec<(FileRowGroups, Option<DataFileDeletes>)>) -> Arc<Parquet
     Arc::new(ParquetTable::new(row_groups))
 }
 
-/// The deletes of a file whose deleted positions are all in `blob`, which a
-/// scan is left to read.
+/// The deletes of a file whose deleted positions are all in `blob`.
 fn deletes_in_a_blob(blob: DeletedPositionsBlob) -> Option<DataFileDeletes> {
     Some(DataFileDeletes::Blob(blob))
 }
 
 /// The deletes of a file whose deleted positions are all in `blob`, which
-/// the table's metadata counts as `deleted_row_count` rows.
+/// the table's metadata counts as `deleted_row_count` rows, whatever the
+/// blob was built to count.
 fn counted_deletes_in_a_blob(
     blob: DeletedPositionsBlob,
     deleted_row_count: u64,
 ) -> DataFileDeletes {
     DataFileDeletes::Blob(DeletedPositionsBlob {
-        deleted_row_count: Some(deleted_row_count),
+        deleted_row_count,
         ..blob
     })
 }
@@ -1340,10 +1341,15 @@ fn a_scan_of_no_column_reads_the_deleted_positions_of_only_the_files_metadata_do
     let missing = missing_blob_of_positions(&dir);
     let counted_deletes = counted_deletes_in_a_blob(missing, 4);
     let uncounted = write_data_file(&dir, "uncounted.parquet", &[vec![6, 7], vec![8, 9]]);
-    let blob = write_blob_of_positions(&dir, "deleted.bin", &[1, 2, 3]);
+    let positions = write_parquet_file_of_positions(
+        &dir,
+        "deleted.parquet",
+        "uncounted.parquet",
+        &[&[1, 2, 3]],
+    );
     let table = table_of(vec![
         (counted, Some(counted_deletes)),
-        (uncounted, deletes_in_a_blob(blob)),
+        (uncounted, deletes_in_parquet_files(vec![positions])),
     ]);
 
     let batches = table_input(
@@ -2015,7 +2021,7 @@ fn a_scan_fails_on_a_blob_that_is_no_roaring_bitmap() {
     std::fs::write(&path, [0xFF; 40]).unwrap();
     let table = table_of(vec![(
         data,
-        deletes_in_a_blob(blob_of_positions_at(path, 40)),
+        deletes_in_a_blob(blob_of_positions_at(path, 40, 0)),
     )]);
 
     let scan = table_input(test_dispatcher(), &table, Projection::all(1), false).collect();
