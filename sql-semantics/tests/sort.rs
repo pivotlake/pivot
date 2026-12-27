@@ -6,7 +6,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Float64Array, Int64Array,
     RecordBatch, StringViewArray, TimestampMicrosecondArray,
 };
-use dispatch::{Dispatch, OrderBy, RecordBatchOperatorSpec, values_input};
+use dispatch::{BoundarySlot, Dispatch, OrderBy, RecordBatchOperatorSpec, values_input};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -172,4 +172,44 @@ fn sorts_no_rows() {
     });
 
     assert!(all.is_empty() && first.is_empty());
+}
+
+#[test]
+fn a_limit_publishes_a_value_that_enough_rows_come_up_to() {
+    let size = |row: i64| (row % 11 != 0).then_some(row * 7_919 % 1_000);
+    let sizes: Vec<Option<i64>> = (0..ROW_COUNT).map(size).collect();
+    for (is_descending, has_nulls_first, row_count, offset) in [
+        (false, false, 100, 20),
+        (true, false, 1, 0),
+        (true, false, 5_000, 0),
+        (false, true, 6_000, 100),
+        (true, true, 100, 0),
+    ] {
+        let column = OrderBy::new(0, is_descending, has_nulls_first);
+        let slot = Arc::new(BoundarySlot::new());
+        let sizes_column: ArrayRef = Arc::new(Int64Array::from(sizes.clone()));
+
+        sort_rows(vec![sizes_column], |chain| {
+            let slot = Some(slot.clone());
+            chain.order_by_limit_offset(vec![column.clone()], row_count, offset, slot)
+        });
+
+        let bound = slot.boundary().map(|bound| {
+            let bound = bound.into_inner();
+            assert!(bound.is_valid(0));
+            bound.as_primitive::<Int64Type>().value(0)
+        });
+        // More rows than the limit are NULL, and come first.
+        assert_eq!(
+            bound.is_none(),
+            has_nulls_first && row_count + offset < 1_000
+        );
+        if let Some(bound) = bound {
+            let up_to = sizes
+                .iter()
+                .filter(|size| compare(&column, **size, Some(bound)).is_le());
+            assert!(up_to.count() >= row_count + offset);
+            assert!(sizes.contains(&Some(bound)));
+        }
+    }
 }

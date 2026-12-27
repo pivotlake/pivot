@@ -6,6 +6,8 @@ use super::service_counts::ServiceCounts;
 #[cfg(verus_only)]
 use super::service_counts::{ServiceCount, text_value};
 #[cfg(verus_only)]
+use crate::facts::sorted_rows::{a_text_is_not_before_itself, texts_have_an_order};
+#[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::sql::order::{SortKey, comes_before};
@@ -72,32 +74,6 @@ proof fn is_before_is_the_order_of_the_plan(count: ServiceCount, other: ServiceC
         text_value(other.service),
     ) {
         a_text_is_not_before_itself(service);
-    }
-}
-
-proof fn a_text_is_not_before_itself(text: Seq<u8>)
-    ensures
-        !is_text_before(text, text),
-    decreases text.len(),
-{
-    if text.len() > 0 {
-        a_text_is_not_before_itself(text.drop_first());
-    }
-}
-
-/// If `first` is not after `second`, and `second` not after `third`, then `first` is not
-/// after `third`.
-proof fn texts_have_an_order(first: Seq<u8>, second: Seq<u8>, third: Seq<u8>)
-    requires
-        !is_text_before(second, first),
-        !is_text_before(third, second),
-    ensures
-        !is_text_before(third, first),
-    decreases first.len(),
-{
-    if first.len() > 0 && second.len() > 0 && third.len() > 0 && first[0] == second[0] && second[0]
-        == third[0] {
-        texts_have_an_order(first.drop_first(), second.drop_first(), third.drop_first());
     }
 }
 

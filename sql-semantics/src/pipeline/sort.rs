@@ -7,13 +7,15 @@ use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
 use crate::pipeline::column_type::has_order;
 #[cfg(verus_only)]
+use crate::pipeline::slots::ValueSlot;
+#[cfg(verus_only)]
 use crate::query::{arrive_in_order, rows_of_workers};
 #[cfg(verus_only)]
-use crate::sql::expression::Expression;
+use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
-use crate::sql::order::{Answers, SortKey, limit, sort};
+use crate::sql::order::{Answers, SortKey, has_value_before, limit, sort};
 #[cfg(verus_only)]
-use crate::sql::value::{Row, Value};
+use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
 use dispatch::OrderBy;
@@ -118,8 +120,49 @@ pub assume_specification[ RecordBatchOperatorSpec::order_by_normalizing ](
         sends_sorted(sorted, chain, order_by@),
 ;
 
+/// Whether the first `row_count` of `rows` are among those that `key` does not put after `value`,
+/// which one of the rows has. NULL does not count as a value here.
+pub open spec fn bounds_first_rows(
+    rows: Rows,
+    key: SortKey,
+    row_count: int,
+    value: Value,
+) -> bool {
+    &&& value != Value::Null
+    &&& exists|row: Row| #[trigger] rows.count(row) > 0 && evaluate(key.expression, row) == value
+    &&& rows.filter(
+        |row: Row|
+            {
+                let own = evaluate(key.expression, row);
+                own == value || has_value_before(key, own, value)
+            },
+    ).len() >= row_count
+}
+
+/// Whether the rule of `slot` allows all values that `ORDER BY columns` with a limit can publish
+/// there. Once it has `row_count` rows of `chain`, those are values of the first column that this
+/// many rows do not come after.
+pub open spec fn can_publish_bound(
+    slot: BoundarySlot,
+    chain: RecordBatchOperatorSpec,
+    types: Seq<Type>,
+    columns: Seq<OrderBy>,
+    row_count: int,
+) -> bool {
+    let key = sort_key(columns[0]);
+    &&& row_count > 0
+    &&& key.expression matches Expression::Column(column) && slot.value_type() == types[column]
+    &&& forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool, value: Value|
+        #[trigger] chain.can_send(sent, is_finished) && #[trigger] bounds_first_rows(
+            rows_of_workers(sent),
+            key,
+            row_count,
+            value,
+        ) ==> slot.allows(value)
+}
+
 /// It only keeps the rows that can still be among the first. One worker sends all rows, once it
-/// has all batches.
+/// has all batches. A scan can use what is published in `dynamic_filter`, to leave out row groups.
 pub assume_specification[ RecordBatchOperatorSpec::order_by_limit_offset ](
     chain: RecordBatchOperatorSpec,
     order_by: Vec<OrderBy>,
@@ -128,10 +171,19 @@ pub assume_specification[ RecordBatchOperatorSpec::order_by_limit_offset ](
     dynamic_filter: Option<Arc<BoundarySlot>>,
 ) -> (sorted: RecordBatchOperatorSpec)
     requires
-        exists|types: Seq<Type>| #[trigger]
-            sends_types(chain, types) && can_be_sorted(types, order_by@),
+        exists|types: Seq<Type>|
+            {
+                &&& #[trigger] sends_types(chain, types)
+                &&& can_be_sorted(types, order_by@)
+                &&& dynamic_filter matches Some(slot) ==> can_publish_bound(
+                    *slot,
+                    chain,
+                    types,
+                    order_by@,
+                    row_count + offset,
+                )
+            },
         row_count + offset <= usize::MAX,
-        dynamic_filter is None,
     ensures
         sorted.worker_count() == chain.worker_count(),
         forall|types: Seq<Type>| #[trigger]

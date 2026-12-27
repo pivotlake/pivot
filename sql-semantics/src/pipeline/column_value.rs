@@ -31,6 +31,9 @@ use vstd::prelude::*;
 
 verus! {
 
+// Pivot only runs where a `usize` has 64 bits. The Rust compiler checks this.
+global size_of usize == 8;
+
 pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {
     match value {
         Some(value) => value.sql_value(),

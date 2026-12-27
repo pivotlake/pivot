@@ -18,10 +18,11 @@
 //!
 //! The rest is not trusted. `facts` has what several proofs share. `examples` has whole
 //! queries written against the interfaces: `answer_plan` returns the rows that pass some
-//! conditions, in two ways, `log_counts` counts rows in groups, `latency_over_time` sums up a column for
-//! each bucket of time, `top_services` returns the largest groups in order, and
-//! `request_teams` joins two tables. An `answer_plan` builds the chain for a query, and
-//! ensures that the chain returns the rows of the plan.
+//! conditions, in two ways, `log_counts` counts rows in groups, `latency_over_time` sums up a
+//! column for each bucket of time, `top_services` returns the largest groups in order,
+//! `slowest_requests` the first rows in order, `document_rows` reads values at a path of a
+//! variant, and `request_teams` joins two tables. An `answer_plan` builds the chain for a query,
+//! and ensures that the chain returns the rows of the plan.
 //!
 //! Check everything, with the Verus release that `vstd` in `Cargo.toml` belongs to:
 //!
@@ -41,6 +42,7 @@
     allow(
         unused_variables,
         dead_code,
+        unused_braces,
         non_shorthand_field_patterns,
         clippy::collapsible_if,
         clippy::needless_range_loop,

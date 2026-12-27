@@ -24,6 +24,7 @@ pub mod query_definition;
 pub mod request_teams;
 pub mod return_rows;
 pub mod scan_table;
+pub mod slowest_requests;
 pub mod split_rows;
 pub mod time_range;
 pub mod top_services;

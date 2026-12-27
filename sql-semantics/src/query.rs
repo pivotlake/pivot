@@ -11,6 +11,8 @@ use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
 use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
+use crate::sql::order::Answers;
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
@@ -60,6 +62,11 @@ pub open spec fn arrive_in_order(sent: Seq<Seq<RecordBatch>>, output: Seq<Row>) 
         |
             0 <= other < sent.len() && other != worker ==> all_rows(#[trigger] sent[other]).len()
                 == 0
+}
+
+/// Whether the client gets one of `answers`.
+pub open spec fn is_an_answer(sent: Seq<Seq<RecordBatch>>, answers: Answers) -> bool {
+    exists|output: Seq<Row>| #[trigger] arrive_in_order(sent, output) && answers(output)
 }
 
 } // verus!

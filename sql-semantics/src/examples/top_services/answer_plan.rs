@@ -47,7 +47,7 @@ use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
-use crate::query::{arrive_in_order, rows_of_tables};
+use crate::query::{arrive_in_order, is_an_answer, rows_of_tables};
 #[cfg(verus_only)]
 use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
@@ -74,11 +74,6 @@ pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
-
-/// Whether the client gets one of `answers`.
-pub open spec fn is_an_answer(sent: Seq<Seq<RecordBatch>>, answers: Answers) -> bool {
-    exists|output: Seq<Row>| #[trigger] arrive_in_order(sent, output) && answers(output)
-}
 
 /// What the last operator of each worker does. Only the first worker gets any counts.
 spec fn showing(
