@@ -1,16 +1,15 @@
 //! The chain that runs in place of the plan in `pivot_plan`.
 
-use super::super::log_counts::count_on_all_workers::count_on_all_workers;
 #[cfg(verus_only)]
-use super::super::log_counts::count_on_all_workers::{
-    are_partial_counts_of, is_log_table, plan_counts_the_rows_in_range, received_counts_are_right,
-    rows_in_range,
+use super::super::log_counts::log_rows::{
+    by_service, count_star, is_log_table, plan_counts_the_rows_in_range, rows_in_range,
 };
-#[cfg(verus_only)]
-use super::super::log_counts::count_services::{PartialCounts, rows_counted};
-#[cfg(verus_only)]
-use super::super::log_counts::count_table::{by_service, count_star};
 use super::super::time_range::TimeRange;
+use super::count_on_all_workers::count_on_all_workers;
+#[cfg(verus_only)]
+use super::count_on_all_workers::{are_partial_counts_of, received_counts_are_right};
+#[cfg(verus_only)]
+use super::count_services::{PartialCounts, rows_counted};
 #[cfg(verus_only)]
 use super::pivot_plan::{
     accepts_constants, accepts_functions, accepts_row, plan_answers, table_count,

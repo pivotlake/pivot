@@ -1,37 +1,49 @@
 //! The chain that runs in place of the plan in `pivot_plan`.
 
 #[cfg(verus_only)]
-use super::super::partial_results::{is_for_its_worker, merged_results_are_the_groups};
+use super::super::locate_rows::LocatedBatch;
+#[cfg(verus_only)]
+use super::super::partial_results::received_rows_were_scanned;
+use super::super::scan_table::scan_table;
+#[cfg(verus_only)]
+use super::super::scan_table::{rows_in, rows_with_columns};
 use super::super::time_range::TimeRange;
-use super::count_on_all_workers::count_on_all_workers;
+use super::keep_services::KeepServices;
 #[cfg(verus_only)]
-use super::count_on_all_workers::{
-    are_partial_counts_of, is_log_table, plan_counts_the_rows_in_range, received_counts_are_right,
-    rows_in_range,
+use super::keep_services::{KeepServicesDefinition, services_in};
+#[cfg(verus_only)]
+use super::log_rows::{
+    by_service, count_star, is_log_row, is_log_table, only_service, plan_counts_the_rows_in_range,
+    rows_in_range, scanned_columns, scanned_rows_are_log_rows,
 };
-use super::count_services::MergeCounts;
-#[cfg(verus_only)]
-use super::count_services::{MergeCountsDefinition, PartialCounts, rows_counted};
-#[cfg(verus_only)]
-use super::count_table::{by_service, count_star, worker_of_group};
 #[cfg(verus_only)]
 use super::pivot_plan::{
     accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
 };
 #[cfg(verus_only)]
-use crate::facts::row_bags::rows_of_items;
+use crate::facts::arrivals::rows_of_workers_are_rows_of_items;
+#[cfg(verus_only)]
+use crate::facts::group_bags::projected_rows_have_the_same_counts;
+#[cfg(verus_only)]
+use crate::facts::projected_rows::{
+    fewer_rows_have_fewer_projected, projected_row_has_a_source, projecting_each_item_projects_all,
+};
+#[cfg(verus_only)]
+use crate::facts::row_bags::{
+    fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,
+    same_rows_of_each,
+};
 use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::pipeline::chain::{
-    ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
-};
+use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
+use crate::pipeline::group_by::{CountSlot, KeyColumn, KeyType, RowKey, WithoutNulls};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
+use crate::pipeline::group_by::{GroupKey, GroupValues, read_group_columns};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
+use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -40,8 +52,10 @@ use crate::query::{rows_of_tables, rows_of_workers};
 use crate::scan::parquet_scan::ParquetScan;
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
-use crate::sql::aggregate::aggregate;
+use crate::sql::aggregate::{aggregate, evaluate_group_key};
 use crate::sql::function::PivotFunction;
+#[cfg(verus_only)]
+use crate::sql::operator::{evaluate_each, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
@@ -54,74 +68,208 @@ pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
 
 verus! {
 
-/// What the merging operator of each worker does.
-spec fn merging(worker_count: nat) -> Seq<MergeCountsDefinition> {
-    Seq::new(worker_count, |w: int| MergeCountsDefinition { worker_count: worker_count as int })
+broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+
+/// The services of the log rows in `range`.
+spec fn services_in_range(table: Seq<Seq<Row>>, range: TimeRange) -> Rows {
+    project(rows_in_range(table, range), only_service())
 }
 
-/// The merged counts are those of all rows.
-proof fn merged_counts_are_the_answer<B: Batch>(
-    rows: Rows,
-    counts: Seq<Seq<PartialCounts>>,
-    received: Seq<Seq<PartialCounts>>,
-    answer: Seq<Seq<B>>,
+/// What the workers send are services of rows in the range, and all of them in the end.
+proof fn kept_services_are_in_range<B: Batch>(
+    table: Seq<Seq<Row>>,
+    range: TimeRange,
+    scanned: Seq<Seq<LocatedBatch<B>>>,
+    received: Seq<Seq<LocatedBatch<B>>>,
+    sent: Seq<Seq<B>>,
+    is_finished: bool,
 )
     requires
-        are_partial_counts_of(counts, rows, counts.len() as int, true),
-        arrives_at_its_worker(counts, received, true),
-        operators_can_send(merging(counts.len()), received, answer, true),
+        arrives_at_any_worker(scanned, received, is_finished),
+        ({
+            let all = rows_of_items(scanned.flatten_alt(), rows_in::<B>());
+            &&& all.subset_of(rows_with_columns(table, scanned_columns()))
+            &&& is_finished ==> all == rows_with_columns(table, scanned_columns())
+        }),
+        operators_can_send(
+            Seq::new(received.len(), |w: int| KeepServicesDefinition { range }),
+            received,
+            sent,
+            is_finished,
+        ),
     ensures
-        rows_of_workers(answer) == aggregate(rows, by_service(), count_star()),
+        rows_of_workers(sent).subset_of(services_in_range(table, range)),
+        is_finished ==> rows_of_workers(sent) == services_in_range(table, range),
 {
-    let worker_count = counts.len() as int;
-    assert forall|w: int, i: int| 0 <= w < counts.len() && 0 <= i < counts[w].len() implies {
-        &&& 0 <= (#[trigger] counts[w][i]).worker() < worker_count
-        &&& is_for_its_worker(
-            counts[w][i],
-            rows_counted(),
-            worker_of_group(worker_count),
-            by_service(),
-        )
-    } by {
-        assert(counts[w][i].is_right(worker_count));
+    let services = services_in::<B>(range);
+    let passes = |row: Row| range.contains_row(row);
+    let passing = |located: LocatedBatch<B>| rows_in::<B>()(located).filter(passes);
+    let definitions = Seq::new(received.len(), |w: int| KeepServicesDefinition { range });
+    let all_received = received.flatten_alt();
+    assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
+        == rows_of_items(received[w], services) by {
+        assert(operator_can_send(definitions[w], received[w], sent[w], is_finished));
     }
-    assert forall|w: int| 0 <= w < answer.len() implies all_rows(
-        #[trigger] answer[w],
-    ).to_multiset() == aggregate(
-        rows_of_items(received[w], rows_counted()),
-        by_service(),
-        count_star(),
-    ) by {
-        let definition = merging(counts.len())[w];
-        assert(operator_can_send(definition, received[w], answer[w], true));
-    }
-    merged_results_are_the_groups(
-        counts,
+    rows_of_workers_are_rows_of_items(sent);
+    same_rows_of_each(
+        sent,
+        |batches: Seq<B>| all_rows(batches).to_multiset(),
         received,
-        answer,
-        rows_counted(),
-        worker_of_group(worker_count),
-        by_service(),
-        count_star(),
+        |batches: Seq<LocatedBatch<B>>| rows_of_items(batches, services),
     );
+    rows_of_lists(received, services);
+    assert(services =~= |located: LocatedBatch<B>| project(passing(located), only_service()));
+    projecting_each_item_projects_all(all_received, passing, only_service());
+    assert(passing =~= |located: LocatedBatch<B>| rows_in::<B>()(located).filter(passes));
+    filtering_each_item_filters_all(all_received, rows_in::<B>(), passes);
+    fewer_items_have_fewer_rows(all_received, scanned.flatten_alt(), rows_in::<B>());
+    let kept = rows_of_items(all_received, rows_in::<B>()).filter(passes);
+    if is_finished {
+        fewer_items_have_fewer_rows(scanned.flatten_alt(), all_received, rows_in::<B>());
+        assert(rows_of_items(all_received, rows_in::<B>()) =~= rows_with_columns(
+            table,
+            scanned_columns(),
+        ));
+    }
+    fewer_rows_have_fewer_projected(kept, rows_in_range(table, range), only_service());
 }
 
-/// Creates the operator that merges counts, on the worker that runs it.
-fn merge_on_worker<B: Batch + 'static>(worker_count: Ghost<int>) -> (factory:
-    VerifiedOperatorFactory<MergeCounts<B>>)
+/// A service in the range is a text or NULL.
+proof fn a_service_is_a_text(table: Seq<Seq<Row>>, range: TimeRange, service: Row)
+    requires
+        is_log_table(table),
+        services_in_range(table, range).count(service) > 0,
     ensures
-        factory.creates(MergeCountsDefinition { worker_count: worker_count@ }),
+        is_null_or::<&[u8]>(service, 0),
 {
-    let create = move || -> (operator: MergeCounts<B>)
+    projected_row_has_a_source(rows_in_range(table, range), only_service(), service);
+    let row = choose|row: Row| #[trigger]
+        rows_in_range(table, range).count(row) > 0 && evaluate_each(only_service(), row)
+            == service;
+    scanned_rows_are_log_rows(table);
+    assert(rows_with_columns(table, scanned_columns()).count(row) > 0);
+    assert(is_log_row(row));
+    assert(service =~= seq![row[1]]);
+}
+
+/// Counting the services is the same as counting the rows by their service.
+proof fn services_are_counted_like_rows(rows: Rows, key: Seq<usize>)
+    requires
+        key == seq![0usize],
+    ensures
+        aggregate(project(rows, only_service()), read_group_columns(key), count_star())
+            == aggregate(rows, by_service(), count_star()),
+{
+    let groups = read_group_columns(key);
+    assert forall|row: Row| #[trigger] evaluate_group_key(by_service(), row) == evaluate_group_key(
+        groups,
+        evaluate_each(only_service(), row),
+    ) by {
+        assert(evaluate_each(only_service(), row) =~= seq![row[1]]);
+        assert(evaluate_group_key(by_service(), row) =~= seq![row[1]]);
+        assert(evaluate_group_key(groups, seq![row[1]]) =~= seq![row[1]]);
+    }
+    projected_rows_have_the_same_counts(rows, only_service(), by_service(), groups);
+}
+
+/// Creates the operator that keeps services, on the worker that runs it.
+fn keep_on_worker<B: Batch + 'static>(range: TimeRange) -> (factory: VerifiedOperatorFactory<
+    KeepServices<B>,
+>)
+    ensures
+        factory.creates(KeepServicesDefinition { range }),
+{
+    let create = move || -> (operator: KeepServices<B>)
         ensures
             operator.invariant(),
-            operator.definition() == (MergeCountsDefinition { worker_count: worker_count@ }),
-            operator.history() == Seq::<Taken<PartialCounts, B>>::empty(),
-        { MergeCounts::create(worker_count) };
+            operator.definition() == (KeepServicesDefinition { range }),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+        { KeepServices::create(range) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 
-/// Returns the rows that the plan returns.
+/// Reads the services of the log rows in `range`.
+fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::Batch>)
+    requires
+        is_log_table(table.row_groups()),
+    ensures
+        services.worker_count() == table.worker_count(),
+        forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+            sent.len() == services.worker_count() && #[trigger] services.can_send(sent, is_finished)
+                ==> {
+                &&& rows_of_workers(sent).subset_of(services_in_range(table.row_groups(), range))
+                &&& is_finished ==> rows_of_workers(sent) == services_in_range(
+                    table.row_groups(),
+                    range,
+                )
+            },
+{
+    let ghost row_groups = table.row_groups();
+    let columns = vec![2, 1];
+    assert(columns@ =~= scanned_columns());
+    let batches = scan_table(table, columns);
+    let worker_count = batches.count_workers();
+    let ghost definitions = Seq::new(
+        worker_count as nat,
+        |w: int| KeepServicesDefinition { range },
+    );
+    let mut keepers: Vec<VerifiedOperatorFactory<KeepServices<T::Batch>>> = Vec::new();
+    for worker in 0..worker_count
+        invariant
+            keepers.len() == worker,
+            definitions == Seq::new(
+                worker_count as nat,
+                |w: int| KeepServicesDefinition { range },
+            ),
+            forall|w: int|
+                0 <= w < keepers.len() ==> (#[trigger] keepers[w]).creates(definitions[w]),
+    {
+        keepers.push(keep_on_worker(range));
+    }
+    let channels = batches.stealable_fifo();
+    proof {
+        assert forall|
+            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
+            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            w: int,
+            i: int,
+        |
+            sent.len() == worker_count && batches.can_send(sent, false)
+                && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
+                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
+            LocatedBatch<T::Batch>,
+            T::Batch,
+        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+            assert(arrives_at_any_worker(sent, received, false));
+            let scanned = rows_with_columns(row_groups, scanned_columns());
+            received_rows_were_scanned(sent, received, scanned, w, i);
+            scanned_rows_are_log_rows(row_groups);
+        }
+    }
+    let services = batches.chain(channels, keepers, Ghost(definitions));
+    proof {
+        assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
+            sent.len() == worker_count && #[trigger] services.can_send(sent, is_finished) implies {
+            &&& rows_of_workers(sent).subset_of(services_in_range(row_groups, range))
+            &&& is_finished ==> rows_of_workers(sent) == services_in_range(row_groups, range)
+        } by {
+            let (scanned, received) = choose|
+                scanned: Seq<Seq<LocatedBatch<T::Batch>>>,
+                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            |
+                {
+                    &&& scanned.len() == worker_count
+                    &&& #[trigger] batches.can_send(scanned, is_finished)
+                    &&& #[trigger] channels.can_deliver(scanned, received, is_finished)
+                    &&& operators_can_send(definitions, received, sent, is_finished)
+                };
+            assert(arrives_at_any_worker(scanned, received, is_finished));
+            kept_services_are_in_range(row_groups, range, scanned, received, sent, is_finished);
+        }
+    }
+    services
+}
+
 pub fn answer_plan<T: Table>(
     constants: &T::Batch,
     tables: &[T],
@@ -151,7 +299,6 @@ pub fn answer_plan<T: Table>(
     let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
     let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let range = TimeRange { start, end };
-    let ghost rows = rows_in_range(row_groups, range);
     proof {
         assert forall|row_group: int, i: int|
             0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies {
@@ -163,60 +310,22 @@ pub fn answer_plan<T: Table>(
         }
         plan_counts_the_rows_in_range(row_groups, range);
     }
-    let worker_count = table.count_workers();
-    let counts = count_on_all_workers(table, range, worker_count);
-    let ghost definitions = merging(worker_count as nat);
-    let mut mergers: Vec<VerifiedOperatorFactory<MergeCounts<T::Batch>>> = Vec::new();
-    for worker in 0..worker_count
-        invariant
-            mergers.len() == worker,
-            definitions == merging(worker_count as nat),
-            forall|w: int|
-                0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(definitions[w]),
-    {
-        mergers.push(merge_on_worker(Ghost(worker_count as int)));
-    }
-    let channels = counts.return_to_worker();
+    let services = read_services(table, range);
+    let service = KeyColumn { column: 0, key_type: KeyType::Text, is_nullable: true };
+    let key = RowKey { columns: vec![service] };
+    let count = WithoutNulls { slots: (CountSlot {  },) };
     proof {
-        assert forall|
-            sent: Seq<Seq<PartialCounts>>,
-            received: Seq<Seq<PartialCounts>>,
-            w: int,
-            i: int,
-        |
-            sent.len() == worker_count && counts.can_send(sent, false)
-                && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            PartialCounts,
-            T::Batch,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
-            assert(arrives_at_its_worker(sent, received, false));
-            received_counts_are_right(sent, received, rows, worker_count as int, w, i);
+        assert(key.columns() =~= seq![0usize]);
+        assert(count.functions() =~= count_star());
+        assert forall|taken: Seq<Seq<T::Batch>>, row: Row|
+            taken.len() == services.worker_count() && #[trigger] services.can_send(taken, false)
+                && #[trigger] rows_of_workers(taken).count(row) > 0 implies key.can_hold(row)
+            && count.can_read(row) by {
+            a_service_is_a_text(row_groups, range, row);
         }
+        services_are_counted_like_rows(rows_in_range(row_groups, range), key.columns());
     }
-    let answer = counts.chain(channels, mergers, Ghost(definitions));
-    proof {
-        assert forall|sent: Seq<Seq<T::Batch>>| #[trigger]
-            answer.can_send(sent, true) implies rows_of_workers(sent) == plan_output(
-            rows_of_tables(tables@),
-            constants.rows()[0],
-            functions@,
-        ) by {
-            let (counted, received) = choose|
-                counted: Seq<Seq<PartialCounts>>,
-                received: Seq<Seq<PartialCounts>>,
-            |
-                {
-                    &&& counted.len() == worker_count
-                    &&& #[trigger] counts.can_send(counted, true)
-                    &&& #[trigger] channels.can_deliver(counted, received, true)
-                    &&& operators_can_send(definitions, received, sent, true)
-                };
-            assert(arrives_at_its_worker(counted, received, true));
-            merged_counts_are_the_answer(rows, counted, received, sent);
-        }
-    }
-    answer
+    services.group_by(key, count)
 }
 
 } // verus!

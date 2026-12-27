@@ -1,5 +1,6 @@
 //! Facts about the groups of `GROUP BY` that several proofs share.
 
+use crate::facts::properties::project_adds_a_row;
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
 use crate::pipeline::verified_operator::all_rows;
@@ -7,6 +8,7 @@ use crate::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };
 use crate::sql::expression::Expression;
+use crate::sql::operator::{evaluate_each, project};
 use crate::sql::value::{Row, Rows};
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -385,6 +387,122 @@ pub proof fn no_rows_have_no_groups<B: Batch>(
     assert(all_rows(Seq::<B>::empty()) =~= Seq::empty());
     assert(aggregate_each(keys, nothing, groups, functions) =~= Seq::empty());
     a_row_for_each_key_is_the_aggregate(keys, nothing, groups, functions);
+}
+
+/// The columns that a count does not need can be left out before.
+pub proof fn projected_rows_have_the_same_counts(
+    rows: Rows,
+    expressions: Seq<Expression>,
+    groups: Seq<Expression>,
+    projected_groups: Seq<Expression>,
+)
+    requires
+        groups.len() > 0,
+        projected_groups.len() > 0,
+        forall|row: Row| #[trigger]
+            evaluate_group_key(groups, row) == evaluate_group_key(
+                projected_groups,
+                evaluate_each(expressions, row),
+            ),
+    ensures
+        aggregate(rows, groups, seq![AggregateFunction::CountStar]) == aggregate(
+            project(rows, expressions),
+            projected_groups,
+            seq![AggregateFunction::CountStar],
+        ),
+{
+    let functions = seq![AggregateFunction::CountStar];
+    let projected = project(rows, expressions);
+    let keys = rows.dom().map(|row: Row| evaluate_group_key(groups, row));
+    let projected_keys = projected.dom().map(
+        |row: Row| evaluate_group_key(projected_groups, row),
+    );
+    let count = |key: Row| key + evaluate_aggregates(functions, select_group(rows, groups, key));
+    let count_projected = |key: Row|
+        key + evaluate_aggregates(functions, select_group(projected, projected_groups, key));
+    assert forall|key: Row| #[trigger] count(key) == count_projected(key) by {
+        projected_group_has_as_many_rows(rows, expressions, groups, projected_groups, key);
+        assert(count(key) =~= count_projected(key));
+    }
+    assert forall|key: Row| keys.contains(key) == #[trigger] projected_keys.contains(key) by {
+        projected_group_has_as_many_rows(rows, expressions, groups, projected_groups, key);
+        has_key_if_the_group_has_rows(rows, groups, key);
+        has_key_if_the_group_has_rows(projected, projected_groups, key);
+    }
+    assert(keys =~= projected_keys);
+    assert(count =~= count_projected);
+}
+
+proof fn has_key_if_the_group_has_rows(rows: Rows, groups: Seq<Expression>, key: Row)
+    ensures
+        rows.dom().map(|row: Row| evaluate_group_key(groups, row)).contains(key) == (select_group(
+            rows,
+            groups,
+            key,
+        ).len() > 0),
+{
+    let key_of = |row: Row| evaluate_group_key(groups, row);
+    let group = select_group(rows, groups, key);
+    if rows.dom().map(key_of).contains(key) {
+        let row = choose|row: Row| rows.dom().contains(row) && key_of(row) == key;
+        assert(group.count(row) > 0);
+    }
+    if group.len() > 0 {
+        let row = group.choose();
+        assert(group.count(row) > 0);
+        assert(rows.dom().contains(row));
+        assert(key_of(row) == key);
+    }
+}
+
+proof fn projected_group_has_as_many_rows(
+    rows: Rows,
+    expressions: Seq<Expression>,
+    groups: Seq<Expression>,
+    projected_groups: Seq<Expression>,
+    key: Row,
+)
+    requires
+        forall|row: Row| #[trigger]
+            evaluate_group_key(groups, row) == evaluate_group_key(
+                projected_groups,
+                evaluate_each(expressions, row),
+            ),
+    ensures
+        select_group(rows, groups, key).len() == select_group(
+            project(rows, expressions),
+            projected_groups,
+            key,
+        ).len(),
+    decreases rows.len(),
+{
+    let group = select_group(rows, groups, key);
+    let projected_group = select_group(project(rows, expressions), projected_groups, key);
+    if rows.len() == 0 {
+        assert(group =~= Multiset::empty());
+        assert(projected_group =~= Multiset::empty());
+    } else {
+        let row = rows.choose();
+        assert(rows.count(row) > 0);
+        let others = rows.remove(row);
+        projected_group_has_as_many_rows(others, expressions, groups, projected_groups, key);
+        let other_group = select_group(others, groups, key);
+        project_adds_a_row(others, expressions, row);
+        assert(rows =~= others.insert(row));
+        let projected_row = evaluate_each(expressions, row);
+        let other_projected = select_group(project(others, expressions), projected_groups, key);
+        assert(evaluate_group_key(groups, row) == evaluate_group_key(
+            projected_groups,
+            projected_row,
+        ));
+        if evaluate_group_key(groups, row) == key {
+            assert(group =~= other_group.insert(row));
+            assert(projected_group =~= other_projected.insert(projected_row));
+        } else {
+            assert(group =~= other_group);
+            assert(projected_group =~= other_projected);
+        }
+    }
 }
 
 } // verus!

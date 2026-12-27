@@ -3,29 +3,23 @@
 #[cfg(verus_only)]
 use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
+use super::super::log_counts::log_rows::{
+    is_log_table, rows_in_range, scanned_columns, scanned_rows_are_log_rows,
+};
+#[cfg(verus_only)]
 use super::super::partial_results::{all_passing_rows_are_used, received_rows_were_scanned};
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
-use super::super::scan_table::{
-    a_scan_is_a_projection, rows_in, rows_with_columns, scanned_rows_are_from_the_table,
-};
+use super::super::scan_table::{rows_in, rows_with_columns};
 use super::super::time_range::TimeRange;
-#[cfg(verus_only)]
-use super::super::time_range::comparisons_select_the_range;
 use super::count_services::{CountServices, PartialCounts};
 #[cfg(verus_only)]
-use super::count_services::{CountServicesDefinition, is_log_row, rows_counted, rows_to_count};
-#[cfg(verus_only)]
-use super::count_table::{by_service, count_star};
+use super::count_services::{CountServicesDefinition, rows_counted, rows_to_count};
 #[cfg(verus_only)]
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
-#[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
-#[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, Microseconds, is_null_or, pick_columns};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
@@ -33,15 +27,7 @@ use crate::pipeline::chain::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
-#[cfg(verus_only)]
-use crate::query::table_rows;
 use crate::scan::scan_operators::Table;
-#[cfg(verus_only)]
-use crate::sql::aggregate::aggregate;
-#[cfg(verus_only)]
-use crate::sql::expression::Expression;
-#[cfg(verus_only)]
-use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
@@ -49,93 +35,6 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
-
-/// Whether every row of the table has a service and a time in the columns that are read.
-pub open spec fn is_log_table(table: Seq<Seq<Row>>) -> bool {
-    forall|row_group: int, i: int|
-        0 <= row_group < table.len() && 0 <= i < table[row_group].len() ==> {
-            &&& (#[trigger] table[row_group][i]).len() == 3
-            &&& is_null_or::<Microseconds>(table[row_group][i], 2)
-            &&& is_null_or::<&[u8]>(table[row_group][i], 1)
-        }
-}
-
-/// The columns with the time and the service.
-pub open spec fn scanned_columns() -> Seq<usize> {
-    seq![2usize, 1]
-}
-
-proof fn scanned_rows_are_log_rows(table: Seq<Seq<Row>>)
-    requires
-        is_log_table(table),
-    ensures
-        forall|row: Row| #[trigger]
-            rows_with_columns(table, scanned_columns()).count(row) > 0 ==> is_log_row(row),
-{
-    assert forall|row: Row| #[trigger]
-        rows_with_columns(table, scanned_columns()).count(row) > 0 implies is_log_row(row) by {
-        scanned_rows_are_from_the_table(table, scanned_columns(), row);
-        let (row_group, i) = choose|row_group: int, i: int|
-            0 <= row_group < table.len() && 0 <= i < table[row_group].len() && row == pick_columns(
-                #[trigger] table[row_group][i],
-                scanned_columns(),
-            );
-        let whole = table[row_group][i];
-        assert(row[0] == whole[2]);
-        assert(row[1] == whole[1]);
-    }
-}
-
-/// The time and the service of the log rows in `range`.
-pub open spec fn rows_in_range(table: Seq<Seq<Row>>, range: TimeRange) -> Rows {
-    rows_with_columns(table, scanned_columns()).filter(|row: Row| range.contains_row(row))
-}
-
-/// Counting these rows is what a plan does.
-pub proof fn plan_counts_the_rows_in_range(
-    table: Seq<Seq<Row>>,
-    range: TimeRange,
-)
-    requires
-        is_log_table(table),
-    ensures
-        project(
-            aggregate(
-                filter(
-                    project(
-                        table_rows(table),
-                        seq![Expression::Column(2), Expression::Column(1)],
-                    ),
-                    range.conditions(),
-                ),
-                by_service(),
-                count_star(),
-            ),
-            seq![Expression::Column(0), Expression::Column(1)],
-        ) == aggregate(rows_in_range(table, range), by_service(), count_star()),
-{
-    let scanned = rows_with_columns(table, scanned_columns());
-    let conditions = range.conditions();
-    a_scan_is_a_projection(table, scanned_columns());
-    assert(read_columns(scanned_columns()) =~= seq![Expression::Column(2), Expression::Column(1)]);
-    scanned_rows_are_log_rows(table);
-    let counted = rows_in_range(table, range);
-    assert forall|row: Row| #[trigger] scanned.count(row) > 0 implies passes_all(conditions, row)
-        == range.contains_row(row) by {
-        assert(is_log_row(row));
-        comparisons_select_the_range(range, row);
-    }
-    assert(counted =~= filter(scanned, conditions));
-    let groups = by_service();
-    let output = aggregate(counted, groups, count_star());
-    let both = seq![Expression::Column(0), Expression::Column(1)];
-    assert forall|row: Row| #[trigger] output.count(row) > 0 implies evaluate_each(both, row)
-        == row by {
-        assert(row.len() == 2);
-        assert(evaluate_each(both, row) =~= row);
-    }
-    all_columns_are_the_row(output, both);
-}
 
 /// What the counting operator of each worker does.
 spec fn counting(range: TimeRange, worker_count: nat, merging_worker_count: usize) -> Seq<

@@ -1,10 +1,10 @@
 //! Sorts counts: the largest first, and services with the same count by name.
 
 #[cfg(verus_only)]
-use super::super::log_counts::count_table::row_of_count;
-use super::super::log_counts::service_counts::ServiceCounts;
+use super::count_table::row_of_count;
+use super::service_counts::ServiceCounts;
 #[cfg(verus_only)]
-use super::super::log_counts::service_counts::{ServiceCount, text_value};
+use super::service_counts::{ServiceCount, text_value};
 #[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]

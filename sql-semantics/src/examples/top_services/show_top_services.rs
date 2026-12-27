@@ -1,16 +1,16 @@
 //! The operator that adds up the counts of all workers and returns the first services.
 
-use super::super::log_counts::count_services::PartialCounts;
 #[cfg(verus_only)]
-use super::super::log_counts::count_services::rows_counted;
-use super::super::log_counts::count_table::CountTable;
+use super::super::log_counts::log_rows::{by_service, count_star};
+use super::count_services::PartialCounts;
 #[cfg(verus_only)]
-use super::super::log_counts::count_table::{
-    are_counts_of, by_service, count_star, counts_are_the_aggregate, row_of_count,
-};
-use super::super::log_counts::service_counts::ServiceCounts;
+use super::count_services::rows_counted;
+use super::count_table::CountTable;
 #[cfg(verus_only)]
-use super::super::log_counts::service_counts::text_value;
+use super::count_table::{are_counts_of, counts_are_the_aggregate, row_of_count};
+use super::service_counts::ServiceCounts;
+#[cfg(verus_only)]
+use super::service_counts::text_value;
 use super::sort_counts::sort_positions;
 #[cfg(verus_only)]
 use super::sort_counts::{largest_count_first, positions_between, sorted_counts_give_sorted_rows};

@@ -3,6 +3,8 @@
 use super::super::hash_index::HashIndex;
 #[cfg(verus_only)]
 use super::super::hash_index::is_last_with_hash;
+#[cfg(verus_only)]
+use super::super::log_counts::log_rows::{by_service, count_star, key_is_the_service};
 use super::service_counts::ServiceCounts;
 #[cfg(verus_only)]
 use super::service_counts::{ServiceCount, text_value, view_text};
@@ -19,11 +21,7 @@ use crate::pipeline::bytes::{are_same_bytes, hash_bytes};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{OperatorError, create_error};
 #[cfg(verus_only)]
-use crate::sql::aggregate::{
-    AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
-};
-#[cfg(verus_only)]
-use crate::sql::expression::Expression;
+use crate::sql::aggregate::{aggregate, evaluate_aggregates, evaluate_group_key, select_group};
 use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
@@ -34,23 +32,6 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
-
-/// `GROUP BY service`
-pub open spec fn by_service() -> Seq<Expression> {
-    seq![Expression::Column(1)]
-}
-
-/// `count(*)`
-pub open spec fn count_star() -> Seq<AggregateFunction> {
-    seq![AggregateFunction::CountStar]
-}
-
-pub proof fn key_is_the_service(row: Row)
-    ensures
-        evaluate_group_key(by_service(), row) == seq![row[1]],
-{
-    assert(evaluate_group_key(by_service(), row) =~= seq![row[1]]);
-}
 
 pub open spec fn keys_of(counts: Seq<ServiceCount>) -> Seq<Row> {
     counts.map_values(|count: ServiceCount| seq![text_value(count.service)])

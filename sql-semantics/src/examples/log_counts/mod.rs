@@ -5,10 +5,9 @@
 //! ```
 
 pub mod answer_plan;
-pub mod count_on_all_workers;
-pub mod count_services;
-pub mod count_table;
+pub mod keep_services;
+#[cfg(verus_only)]
+pub mod log_rows;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod pivot_plan;
-pub mod service_counts;
