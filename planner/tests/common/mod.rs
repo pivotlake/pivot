@@ -16,6 +16,7 @@ use parquet_engine::{ParquetTable, table_input_with_filter};
 use planner::catalog::{
     BoundTable, CatalogTransaction, Column, DynamicScanPredicate, TableReference, TableRevision,
 };
+use planner::expression::Expression;
 use planner::types::Type;
 use planner::{DEFAULT_DATASTORE_NAME, DEFAULT_SCHEMA_NAME, Planner};
 
@@ -132,6 +133,7 @@ impl BoundTable for TestTable {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> planner::catalog::Result<RecordBatchOperatorSpec> {
         Ok(table_input_with_filter(
             dispatcher,

@@ -457,6 +457,11 @@ pub trait BoundTable: Debug + Send + Sync {
     /// ignore it; the bridge only sets it on a late-materialized query's narrow
     /// scan.
     ///
+    /// `conditions` are what the query tests each emitted row with right above
+    /// the scan, in the order it tests them. They name a column by its position
+    /// in `projection`. A backend may use them to read less, or ignore them:
+    /// the query tests the rows either way.
+    ///
     /// The binding is self-contained: it captured its datastore snapshot at bind
     /// time, so it resolves its own file set here without a transaction handle.
     fn compile_scan(
@@ -465,6 +470,7 @@ pub trait BoundTable: Debug + Send + Sync {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec>;
 
     /// Whether a scan of this table applies the variant field extracts carried

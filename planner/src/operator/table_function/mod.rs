@@ -12,7 +12,9 @@ use crate::catalog::{BoundTable, CatalogTransaction};
 use crate::compile::{Error, RuntimeFilterSlots};
 use crate::dynamic_filter::DynamicFilter;
 use crate::expression::Expression;
-use crate::operator::input::{build_dynamic_scan_predicates, plan_scan_projection};
+use crate::operator::input::{
+    build_dynamic_scan_predicates, plan_scan_projection, select_scan_conditions,
+};
 use crate::types::{Type, logical_from_type};
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use duckdb_planner::ScalarValue;
@@ -132,9 +134,16 @@ impl TableFunctionScan {
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
+        conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
+        let conditions = select_scan_conditions(
+            conditions,
+            &self.columns,
+            &projection,
+            extract_projection.as_ref(),
+        );
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
         let scan = self
             .table
@@ -143,6 +152,7 @@ impl TableFunctionScan {
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
+                conditions,
             )
             .map_err(Error::TableScan)?;
         match extract_projection {

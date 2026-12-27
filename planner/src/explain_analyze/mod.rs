@@ -54,7 +54,7 @@ impl Plan {
         let mut slots = RuntimeFilterSlots::default();
         let compiled =
             self.explained_statement()
-                .compile(dispatcher, transaction, &mut slots, 0)?;
+                .compile(dispatcher, transaction, &mut slots, 0, &[])?;
         // What the caller adds to throw the rows away belongs to no plan node.
         Ok(compiled.for_plan_node(None))
     }

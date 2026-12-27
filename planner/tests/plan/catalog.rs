@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
+use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
 use insta::assert_snapshot;
 use planner::catalog::{BoundTable, CatalogTransaction, Column, TableReference, TableRevision};
 use planner::expression::Expression;
@@ -22,6 +22,8 @@ struct RecordingTable {
     /// clone (held by the catalog), so a test can inspect filters that were
     /// pushed into the clone.
     received: Arc<Mutex<Vec<Expression>>>,
+    /// The conditions its scan was compiled with, shared the same way.
+    scan_conditions: Arc<Mutex<Vec<Expression>>>,
 }
 
 impl RecordingTable {
@@ -35,6 +37,7 @@ impl RecordingTable {
             columns,
             accept_pushdown,
             received: Arc::new(Mutex::new(Vec::new())),
+            scan_conditions: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -61,8 +64,12 @@ impl BoundTable for RecordingTable {
         _projection: Projection,
         _dynamic_filters: Vec<planner::catalog::DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        conditions: &[Expression],
     ) -> planner::catalog::Result<RecordBatchOperatorSpec> {
-        unreachable!("plan-only test should not reach compile")
+        *self.scan_conditions.lock().unwrap() = conditions.to_vec();
+        Err(planner::catalog::Error::Other(
+            "a recording table holds no rows".into(),
+        ))
     }
 
     fn columns(&self) -> Vec<Column> {
@@ -250,6 +257,25 @@ fn pushdown_accepted_drops_filter_operator() {
     Projection(a:Int32)
       Input([a:Int32])
     ");
+}
+
+/// A scan is told what the filter above it tests, by position in the scan's
+/// output rather than in the table.
+#[test]
+fn a_scan_is_told_the_conditions_tested_right_above_it() {
+    let table = RecordingTable::new(two_int_cols(), false);
+    let (mut planner, catalog) = build_planner(table.clone());
+    let plan = plan_sql(&mut planner, &catalog, "SELECT b FROM t WHERE b <> 0").unwrap();
+    let dispatch = Dispatch::spin_up(1, 32, None);
+
+    let compiled = plan.compile(dispatch.dispatcher(), &*catalog.begin_transaction());
+
+    assert!(compiled.is_err());
+    let conditions = table.scan_conditions.lock().unwrap();
+    assert_snapshot!(pushdown_snapshot(&conditions), @"b:Int32 <> 0:Int32 -> Boolean");
+    let mut columns = Vec::new();
+    conditions[0].collect_column_refs(&mut columns);
+    assert_eq!(columns, [0]);
 }
 
 /// DuckDB's query-stable `now()` is folded to one TIMESTAMPTZ constant, so

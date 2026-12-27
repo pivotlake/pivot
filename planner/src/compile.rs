@@ -221,7 +221,9 @@ impl Plan {
         // snapshot. A cached plan reaches this compile only after the server
         // verifies that every recorded table revision matches this transaction.
         let mut slots = RuntimeFilterSlots::default();
-        let compiled = self.root.compile(dispatcher, transaction, &mut slots, 0)?;
+        let compiled = self
+            .root
+            .compile(dispatcher, transaction, &mut slots, 0, &[])?;
         // What the caller adds to take the result belongs to no plan node.
         Ok(stamp_output_names(compiled, &self.output_names).for_plan_node(None))
     }
@@ -301,13 +303,15 @@ pub(crate) fn stamp_output_names(
 impl PlanNode {
     /// Lower this node and the nodes below it. `plan_node_id` is this node's
     /// id (see [`Plan::compile`]); the operators this node adds are created
-    /// for it, and those of each input for that input's own id.
+    /// for it, and those of each input for that input's own id. `conditions`
+    /// are what a filter directly above tests this node's rows with.
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         transaction: &dyn CatalogTransaction,
         slots: &mut RuntimeFilterSlots,
         plan_node_id: usize,
+        conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec, Error> {
         // What this node creates from a dispatcher (a source, a statement
         // that runs as one operator) is created for this node. Only live
@@ -354,17 +358,26 @@ impl PlanNode {
         // adds on top of it is created for this node.
         let mut inputs = Vec::with_capacity(self.inputs.len());
         let mut input_plan_node_id = plan_node_id + 1;
+        let input_conditions = match &self.operator {
+            crate::Operator::Filter(filter) => filter.conditions.as_slice(),
+            _ => &[],
+        };
         for input in &self.inputs {
-            let compiled_input =
-                input.compile(dispatcher, transaction, slots, input_plan_node_id)?;
+            let compiled_input = input.compile(
+                dispatcher,
+                transaction,
+                slots,
+                input_plan_node_id,
+                input_conditions,
+            )?;
             inputs.push(compiled_input.for_plan_node(Some(plan_node_id)));
             input_plan_node_id += input.count_nodes();
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, conditions),
             crate::Operator::Values(o) => o.compile(dispatcher),
-            crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
+            crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots, conditions),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),
             crate::Operator::Filter(o) => o.compile(inputs.remove(0)),
             crate::Operator::Aggregate(o) => {

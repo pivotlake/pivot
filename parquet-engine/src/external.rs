@@ -103,6 +103,7 @@ impl BoundTable for ExternalParquetTable {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         let equality_predicates = crate::equality_predicates(&self.predicates);
         let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));

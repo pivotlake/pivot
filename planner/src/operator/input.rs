@@ -88,9 +88,16 @@ impl Input {
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
+        conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec, Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
+        let conditions = select_scan_conditions(
+            conditions,
+            &self.columns,
+            &projection,
+            extract_projection.as_ref(),
+        );
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
         let scan = self
             .table
@@ -99,6 +106,7 @@ impl Input {
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
+                conditions,
             )
             .map_err(Error::TableScan)?;
         let scan = self.attach_key_bitset_filters(scan, slots);
@@ -241,6 +249,23 @@ impl Input {
             });
         }
         scan
+    }
+}
+
+/// The `conditions` a table reading `columns` is told of. They name a column by
+/// its position in `columns`, so a table is told none when what it emits is
+/// laid out in any other way: a placeholder column is not emitted, and a
+/// variant extracted above the scan is emitted whole.
+pub(crate) fn select_scan_conditions<'conditions>(
+    conditions: &'conditions [Expression],
+    columns: &[Expression],
+    projection: &DispatchProjection,
+    extract_projection: Option<&Projection>,
+) -> &'conditions [Expression] {
+    if extract_projection.is_none() && projection.indices().len() == columns.len() {
+        conditions
+    } else {
+        &[]
     }
 }
 

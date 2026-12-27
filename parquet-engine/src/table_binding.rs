@@ -230,6 +230,7 @@ impl BoundTable for ParquetTableBinding {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         // The file set this query was bound against, less what the pushed
         // predicates rule out by partition, by file bounds and by row-group

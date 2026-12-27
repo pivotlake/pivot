@@ -30,6 +30,7 @@ use planner::catalog::{
     DynamicScanPredicate, Error as CatalogError, Result, SchemaCreation, SchemaQualifiedTableName,
     TableCreation, TableDrop, TableReference, TableRevision,
 };
+use planner::expression::Expression;
 use planner::types::{Type, UTC_TIMEZONE, physical_arrow_type, sql_type_name};
 
 pub const DATASTORE_NAME: &str = "system";
@@ -718,6 +719,7 @@ impl BoundTable for BoundRelation {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec> {
         let batch = RecordBatch::try_new(self.relation.schema.clone(), self.arrays.clone())
             .expect("system table columns have equal lengths and declared physical types");
@@ -784,6 +786,7 @@ impl BoundTable for ScannedRelation {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> Result<RecordBatchOperatorSpec> {
         Ok((self.compile_function)(
             dispatcher,

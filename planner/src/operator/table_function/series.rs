@@ -10,6 +10,7 @@ use crate::catalog::{
     BoundTable, CatalogTransaction, Column, DynamicScanPredicate, Result as CatalogResult,
     TableReference, TableRevision,
 };
+use crate::expression::Expression;
 use crate::types::Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -184,6 +185,7 @@ impl BoundTable for BoundSeries {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         if !projection
             .column_indices

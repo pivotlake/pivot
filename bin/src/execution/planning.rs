@@ -165,6 +165,7 @@ mod tests {
             _projection: dispatch::Projection,
             _dynamic_filters: Vec<planner::catalog::DynamicScanPredicate>,
             _emit_row_group_metadata: bool,
+            _conditions: &[planner::expression::Expression],
         ) -> planner::catalog::Result<dispatch::RecordBatchOperatorSpec> {
             unreachable!("cache tests do not compile plans")
         }

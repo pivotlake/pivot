@@ -31,6 +31,7 @@ use serde_json::Value;
 use crate::catalog::{
     BoundTable, CatalogTransaction, Column, DynamicScanPredicate, TableReference, TableRevision,
 };
+use crate::expression::Expression;
 use crate::types::{Type, physical_arrow_type};
 use crate::{DEFAULT_DATASTORE_NAME, Planner};
 use dispatch::{
@@ -143,6 +144,7 @@ impl BoundTable for TestTable {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
+        _conditions: &[Expression],
     ) -> crate::catalog::Result<RecordBatchOperatorSpec> {
         let projected = self
             .batch
