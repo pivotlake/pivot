@@ -1,71 +1,43 @@
-//! The source of a table scan's work: the queues its workers claim from.
+//! Shared work queues for a table scan.
 //!
-//! [`create_scan_source`] gives each worker's fetcher three sources of work.
+//! [`create_scan_source`] sets up two
+//! [sources of planned work](claim_queues::SourceQueues). The scan queues
+//! row groups individually unless they need their data file's deleted
+//! positions. Those row groups form one item with the file.
 //!
-//! 1. **Expected in memory**, claimed through an [`InMemoryInjector`], the
-//!    fetcher's input: taken on the worker's CPU turn, or when it is idle. A
-//!    row group is here when the decompressed cache holds pages of it as the
-//!    queues are filled. A data file whose deleted positions are still to be
-//!    read is here when one of its row groups is and the cache of deleted
-//!    rows seems to keep its deleted rows whole (see [`DeletedRowsKey`]).
-//! 2. **Cache misses**: what was taken from 1 and needs a read after all. A
-//!    row group with a projected page the decompressed cache does not hold
-//!    waits in a queue the fetchers hold. A data file whose deleted rows the
-//!    cache of deleted rows does not keep whole waits in a queue here. Every
-//!    worker's fetcher takes from both when it asks for a read, row groups
-//!    first, before 3.
-//! 3. **Expected reads**, claimed through a [`ReadInjector`] the fetcher
-//!    holds: taken when the fetcher asks for a read. Every other row group
-//!    is here, and every other data file whose deleted positions are still
-//!    to be read.
+//! - [`InMemoryInjector`] supplies work expected in memory. A single page
+//!   in the decompressed cache qualifies a row group, even if the scan
+//!   skips that column. A data file awaiting deletes needs at least one
+//!   such row group. The cache of deleted rows must also seem to keep its
+//!   deleted rows whole.
+//! - [`ReadInjector`] supplies the rest of the plan as expected reads.
 //!
-//! Before 2 and 3 a fetcher asks for the delete files it has still to read
-//! of a data file it already claimed (see [`super::fetcher`]).
+//! Dispatch calls `try_recv` on the in-memory injector during CPU work
+//! and `steal` when idle. The [fetcher](super::fetcher) checks the caches.
+//! Misses form a third source of work, split between two shared queues.
 //!
-//! What is in 1 is a prediction. Any page the cache holds counts, even of a
-//! column the scan does not read, and the pages may be evicted before the
-//! claim. A data file's deleted rows may be evicted by then too, or kept for
-//! another set of the objects its positions are stored in. Either ends in 2.
+//! The fetcher first requests any remaining delete files for a data file
+//! it already claimed. With room for read-ahead, it then looks for new
+//! work in this order.
 //!
-//! Sources 1 and 3 each have two queues for every NUMA node (see
-//! [`SourceQueues`]).
+//! 1. Row groups missing projected pages, from the fetchers' miss queue.
+//! 2. Data files whose deleted rows the cache of deleted rows does not keep
+//!    whole, from [`ScanDeleteQueues`].
+//! 3. Expected reads from the read injector (`try_recv` then `steal`).
 //!
-//! - The planned queue holds what the scan claims, in the scan's order, and
-//!   is filled before any worker claims. A row group that waits for no
-//!   deleted position is one item. The row groups of a data file whose
-//!   deleted positions are still to be read wait together as one item, in
-//!   the place and at the node of the first of them in the scan's order.
-//! - The queue of row groups with pinned deletes takes the row groups of
-//!   such a data file once its deleted rows are at hand, each holding them
-//!   when one falls in it, pinned while it waits: found in the cache of
-//!   deleted rows by the fetcher that took the data file, or gathered from
-//!   a read (see [`ScanDeleteQueues`] and
-//!   [`crate::reading::deleted_positions`]).
-//!   Each goes to that queue of 1 when the decompressed cache holds pages
-//!   of it, of 3 otherwise, at its own node whichever worker queued it. The
-//!   positions are held by row groups alone, so a scan holds the positions
-//!   of the data files it is reading and of no other.
+//! Top-N defers only expected reads while any node has in-memory work queued.
 //!
-//! An injector's `try_recv` makes one attempt at its worker's node: at the
-//! queue of row groups with pinned deletes when it is not empty, at the
-//! planned queue otherwise. Its `steal` goes through those queues of every
-//! node, then the planned queues of every node, its own node's first each
-//! time. A Top-N scan
-//! claims nothing of 3 while 1 has anything left at any node; 2 is not held
-//! back.
+//! When a worker claims a data file, the scan filters its row groups.
+//! If none survive, the scan skips the delete read. The fetcher can reuse
+//! deleted rows the cache keeps whole. Otherwise it reads the blob, or the
+//! delete files whose rows the cache does not keep, and hands the bytes on
+//! to [`crate::reading::deleted_positions`].
 //!
-//! A claim builds nothing: it hands out a [`ScanClaim`], and the fetcher
-//! that takes the claim builds the metadata a row group is read through.
-//! The scan's filter is asked at the claim, so no row group it rejects has
-//! metadata built, and none whose claim is dropped untaken. A claimed data
-//! file has its row groups offered to the filter first, and the deleted rows
-//! of a data file left with no row group are never asked for.
-//!
-//! The queues are filled when the scan's operators are built, by the first
-//! worker to build one of them (see [`LazyScanQueues`]): filling them asks
-//! the pool's caches what they hold, which a worker does. No worker waits
-//! for them: one that builds meanwhile finds nothing to claim until they are
-//! filled.
+//! Once the data file's deleted rows are at hand, the scan queues each
+//! surviving row group on its own node. It checks for cached pages again
+//! to choose the source. Both injectors prefer these row groups to planned
+//! items. A row group pins the data file's bitmap only if it contains
+//! deleted rows.
 //!
 //! Row groups are assigned to nodes by a stable hash of their identity (file +
 //! index within the file), so the *same* row group lands on the *same* node
@@ -77,16 +49,7 @@
 //! and decoded entirely on the claiming node; only its cached bytes end up
 //! remote for a later query).
 //!
-//! A read of a data file's deleted positions that has come back waits here as
-//! well, by the node of the worker that asked for it, until a fetcher hands
-//! it on to the stages that gather the positions (see
-//! [`ScanDeleteQueues::take_fetched_positions_to_hand_on`]).
-//!
-//! [`SourceQueues`]: claim_queues::SourceQueues
 //! [`ScanDeleteQueues`]: scan_queues::ScanDeleteQueues
-//! [`DeletedRowsKey`]: crate::reading::deleted_positions::DeletedRowsKey
-//! [`ScanDeleteQueues::take_fetched_positions_to_hand_on`]:
-//!     scan_queues::ScanDeleteQueues::take_fetched_positions_to_hand_on
 
 mod claim_queues;
 pub(super) mod claims;
