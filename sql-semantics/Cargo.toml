@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ahash = { workspace = true }
 dispatch = { workspace = true }
 parquet-engine = { workspace = true }
 planner = { workspace = true }

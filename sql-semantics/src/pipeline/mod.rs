@@ -2,6 +2,7 @@
 //!
 //! - `batch` says what the functions on a batch do, and `column` those on one of its columns.
 //!   `arrow_batch` is the code behind them, for Arrow batches.
+//! - `bytes` hashes and compares texts.
 //! - `verified_operator` is the interface of an operator.
 //! - `new_column` writes the columns of a new batch.
 //! - `ring_memory` has lists that an operator keeps in pivot's own memory.
@@ -15,6 +16,8 @@
 mod arrow_batch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod batch;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod bytes;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod chain;
 #[cfg_attr(verus_only, verus::trusted)]
