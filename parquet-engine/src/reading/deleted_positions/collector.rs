@@ -1,7 +1,7 @@
 //! The stage that takes the deleted positions out of each batch decoded of
 //! a delete file, into those of the data file they are deleted from.
 
-use super::decoding_delete_files::{DecodingDeleteFile, DecodingDeleteFiles};
+use super::decoding_delete_files::DecodingDeleteFiles;
 use crate::reading::fetching::{ScanDeleteQueues, ScanDeleteQueuesFactory};
 use crate::reading::record_batch_metadata::global_row_group;
 use crate::types::requests::RowGroupBuffer;
@@ -11,8 +11,8 @@ use arrow_array::types::UInt32Type;
 use dispatch::io::OperatorIO;
 use dispatch::memory::SlabAllocator;
 use dispatch::{Built, BuiltUnary, OperatorBuildContext, Sender, Unary, UnaryFactory};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 
 /// Builds one worker's [`DeletedPositionsCollector`].
 pub(crate) struct DeletedPositionsCollectorFactory {
@@ -25,7 +25,6 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(DeletedPositionsCollector {
-            latest_delete_file: None,
             delete_queues: self.delete_queues.build(),
             decoding_delete_files: self.decoding_delete_files,
             allocator: None,
@@ -39,44 +38,16 @@ impl UnaryFactory<RecordBatch, RowGroupBuffer> for DeletedPositionsCollectorFact
 /// delete file, by the id the scan's [`DecodingDeleteFiles`] gave it, in the
 /// column the decoder adds after the delete file's own (see
 /// [`global_row_group`]), and holds at least one row: a decoder sends no
-/// batch without one. It sends nothing on: the row groups of a data file
-/// whose positions are all gathered are queued for the scan's fetchers.
+/// batch without one. The delete file is looked up for each batch, and held
+/// only while the batch's positions are collected. It sends nothing on: the
+/// row groups of a data file whose positions are all gathered are queued for
+/// the scan's fetchers.
 pub(crate) struct DeletedPositionsCollector {
-    /// The delete file of the latest batch, with its id: a worker mostly
-    /// takes one delete file's batches one after another. `None` before the
-    /// first batch and once this worker collects the delete file's last
-    /// row.
-    ///
-    /// The reference is weak, so that a worker that collected an earlier
-    /// batch of a delete file keeps neither it nor the positions gathered
-    /// for its data file alive once another worker collects its last row.
-    latest_delete_file: Option<(usize, Weak<DecodingDeleteFile>)>,
     delete_queues: ScanDeleteQueues,
     decoding_delete_files: Arc<DecodingDeleteFiles>,
     /// Carves the ring memory each data file's deleted positions are held
     /// in.
     allocator: Option<SlabAllocator>,
-}
-
-impl DeletedPositionsCollector {
-    /// The delete file of `delete_file_id`, which a batch just named.
-    fn find_delete_file(&mut self, delete_file_id: usize) -> Arc<DecodingDeleteFile> {
-        match &self.latest_delete_file {
-            Some((latest_id, delete_file)) if *latest_id == delete_file_id => {
-                // A batch of the delete file is yet to be collected, so it
-                // has a row left and is still among the scan's decoding
-                // delete files.
-                delete_file
-                    .upgrade()
-                    .expect("a delete file with a row left to collect is still being decoded")
-            }
-            _ => {
-                let delete_file = self.decoding_delete_files.get(delete_file_id);
-                self.latest_delete_file = Some((delete_file_id, Arc::downgrade(&delete_file)));
-                delete_file
-            }
-        }
-    }
 }
 
 impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
@@ -90,7 +61,7 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
             .values()
             .as_primitive::<UInt32Type>()
             .value(0) as usize;
-        let delete_file = self.find_delete_file(delete_file_id);
+        let delete_file = self.decoding_delete_files.get(delete_file_id);
         let bitmap_builder = delete_file
             .shared_deleted_positions
             .get_or_create_bitmap_builder(&mut self.allocator)
@@ -102,7 +73,6 @@ impl Unary<RecordBatch, RowGroupBuffer> for DeletedPositionsCollector {
         // queues them.
         let rows = batch.num_rows();
         if delete_file.rows_left.fetch_sub(rows, Ordering::AcqRel) == rows {
-            self.latest_delete_file = None;
             self.decoding_delete_files.remove(delete_file_id);
             delete_file
                 .shared_deleted_positions

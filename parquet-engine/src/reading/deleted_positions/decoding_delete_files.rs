@@ -27,10 +27,10 @@ pub(super) struct DecodingDeleteFile {
 /// list. Every row group of a delete file goes through the decode stages
 /// under that id, so each batch decoded of the delete file names it.
 ///
-/// Every worker's collector looks a delete file up as it turns to a batch
-/// of it. Lookups share the lock; only taking a delete file in or letting go
-/// of one holds it alone. The place of a delete file whose rows are all
-/// collected is emptied, which frees what the list held of it.
+/// A worker's collector looks a delete file up for each batch of it.
+/// Lookups share the lock; only taking a delete file in or letting go of one
+/// holds it alone. The place of a delete file whose rows are all collected
+/// is emptied, which frees what the list held of it.
 #[derive(Default)]
 pub(crate) struct DecodingDeleteFiles {
     delete_files: RwLock<Vec<Option<Arc<DecodingDeleteFile>>>>,
