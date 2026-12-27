@@ -1,7 +1,8 @@
-//! The chain that runs in place of the plan in `pivot_plan`.
+//! Two chains that can run in place of the plan in `pivot_plan`.
 
 use super::filter_query::answer_query;
 use super::integer_equals::IntegerEquals;
+use super::keep_rows::scan_and_filter;
 #[cfg(verus_only)]
 use super::pivot_plan::{
     accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
@@ -36,6 +37,12 @@ use vstd::prelude::*;
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
     create_chain: answer_plan::<ParquetScan>,
+};
+
+#[cfg(not(verus_only))]
+pub const PROVED_SCAN: ProvedPlan = ProvedPlan {
+    output_definition: include_str!("pivot_plan.rs"),
+    create_chain: scan_for_plan::<ParquetScan>,
 };
 
 verus! {
@@ -179,7 +186,49 @@ proof fn query_returns_the_rows_of_the_plan(
     filter_does_not_need_swapped_columns(rows, query.conditions(), seq![on_swapped]);
 }
 
-/// Returns the rows that the plan returns.
+/// The query that returns the rows of the plan, for the constants of the plan.
+fn read_query<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (query: IntegerEquals)
+    requires
+        constants.rows().len() == 1,
+        accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
+                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+    ensures
+        query.column < query.column_count,
+        accepts_table(query, tables[0].row_groups()),
+        query.expected_output(table_rows(tables[0].row_groups())) == plan_output(
+            rows_of_tables(tables@),
+            constants.rows()[0],
+            functions@,
+        ),
+{
+    let table = &tables[0];
+    let constant = constants.read_column::<i64>(0).read(0).unwrap();
+    let query = IntegerEquals { column: 1, constant, column_count: 3 };
+    proof {
+        assert(accepts_table(query, table.row_groups()));
+        query_returns_the_rows_of_the_plan(
+            query,
+            table.row_groups(),
+            rows_of_tables(tables@),
+            constants.rows()[0],
+            functions@,
+        );
+    }
+    query
+}
+
+/// Returns the rows that the plan returns, and only reads the other columns of rows that pass.
 pub fn answer_plan<T: Table>(
     constants: &T::Batch,
     tables: &[T],
@@ -204,20 +253,35 @@ pub fn answer_plan<T: Table>(
                 functions@,
             ),
 {
-    let table = &tables[0];
-    let constant = constants.read_column::<i64>(0).read(0).unwrap();
-    let query = IntegerEquals { column: 1, constant, column_count: 3 };
-    proof {
-        assert(accepts_table(query, table.row_groups()));
-        query_returns_the_rows_of_the_plan(
-            query,
-            table.row_groups(),
-            rows_of_tables(tables@),
-            constants.rows()[0],
-            functions@,
-        );
-    }
-    answer_query(query, table)
+    answer_query(read_query(constants, tables, functions), &tables[0])
+}
+
+/// Returns the rows that the plan returns, with pivot's scan and a filter.
+pub fn scan_for_plan<T: Table>(
+    constants: &T::Batch,
+    tables: &[T],
+    functions: &[PivotFunction],
+) -> (answer: Chain<T::Batch>)
+    requires
+        constants.rows().len() == 1,
+        accepts_constants(constants.rows()[0]),
+        accepts_functions(functions@),
+        tables.len() == table_count(),
+        forall|table: int, row_group: int, row: int|
+            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
+                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+                table,
+                #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+    ensures
+        forall|sent: Seq<Seq<T::Batch>>| #[trigger]
+            answer.can_send(sent, true) ==> rows_of_workers(sent) == plan_output(
+                rows_of_tables(tables@),
+                constants.rows()[0],
+                functions@,
+            ),
+{
+    scan_and_filter(read_query(constants, tables, functions), &tables[0])
 }
 
 } // verus!

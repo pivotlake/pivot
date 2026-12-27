@@ -90,6 +90,21 @@ impl PushedPredicate {
         }
     }
 
+    /// `column <compare_type> value`, where `value` has the type of the column.
+    pub fn on_column(
+        column_idx: usize,
+        compare_type: CompareType,
+        value: Scalar<ArrayRef>,
+    ) -> Self {
+        Self {
+            column_idx,
+            path: JsonPath::default(),
+            as_type: None,
+            compare_type,
+            value,
+        }
+    }
+
     /// A single `column <compare_type> constant` bound, when the column side
     /// is one whose statistics can prune.
     fn from_bound(

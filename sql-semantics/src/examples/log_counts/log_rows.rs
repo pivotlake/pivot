@@ -4,12 +4,12 @@ use super::super::scan_table::{
     a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
 };
 use super::super::time_range::{TimeRange, comparisons_select_the_range};
-use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
+use crate::facts::projected_rows::all_columns_are_the_row;
 use crate::pipeline::batch::{ColumnValue, Microseconds, is_null_or, pick_columns};
 use crate::query::table_rows;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
-use crate::sql::operator::{evaluate_each, filter, passes_all, project};
+use crate::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
 

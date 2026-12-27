@@ -1,7 +1,6 @@
 //! Facts about a `GROUP BY` in two parts: every worker computes partial results from the rows
 //! it gets, and then the partial results for a group are merged on one worker.
 
-use super::locate_rows::LocatedBatch;
 use super::scan_table::rows_in;
 use crate::facts::arrivals::{
     a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
@@ -27,16 +26,16 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 
 /// The rows of a batch that an operator has to take into account.
 pub open spec fn passing_rows_in<B: Batch>(passes: spec_fn(Row) -> bool) -> spec_fn(
-    LocatedBatch<B>,
+    B,
 ) -> Rows {
-    |batch: LocatedBatch<B>| rows_in::<B>()(batch).filter(passes)
+    |batch: B| rows_in::<B>()(batch).filter(passes)
 }
 
 /// If each worker took the passing rows of its batches into account, then together they did
 /// so for all passing rows, whichever worker got which batch.
 pub proof fn all_passing_rows_are_used<B: Batch, P>(
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    batches: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
     partials: Seq<Seq<P>>,
     rows_used: spec_fn(P) -> Rows,
     passes: spec_fn(Row) -> bool,
@@ -58,7 +57,7 @@ pub proof fn all_passing_rows_are_used<B: Batch, P>(
         partials,
         |items: Seq<P>| rows_of_items(items, rows_used),
         received,
-        |items: Seq<LocatedBatch<B>>| rows_of_items(items, passing),
+        |items: Seq<B>| rows_of_items(items, passing),
     );
     rows_of_lists(partials, rows_used);
     rows_of_lists(received, passing);
@@ -150,8 +149,8 @@ pub proof fn merged_results_are_the_groups<B: Batch, P: ReturnsToWorker>(
 
 /// Every row that arrives is one of the rows that were scanned.
 pub proof fn received_rows_were_scanned<B: Batch>(
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    batches: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
     scanned: Rows,
     w: int,
     i: int,
@@ -163,16 +162,16 @@ pub proof fn received_rows_were_scanned<B: Batch>(
         0 <= i < received[w].len(),
     ensures
         forall|j: int|
-            0 <= j < received[w][i].batch.rows().len() ==> scanned.count(
-                #[trigger] received[w][i].batch.rows()[j],
+            0 <= j < received[w][i].rows().len() ==> scanned.count(
+                #[trigger] received[w][i].rows()[j],
             ) > 0,
 {
-    let located = received[w][i];
+    let batch = received[w][i];
     let all = batches.flatten_alt();
     a_list_is_part_of_all(received, w, i);
-    assert(all.to_multiset().contains(located));
-    rows_of_one_item_are_among_all(all, all.index_of(located), rows_in::<B>());
-    let rows = located.batch.rows();
+    assert(all.to_multiset().contains(batch));
+    rows_of_one_item_are_among_all(all, all.index_of(batch), rows_in::<B>());
+    let rows = batch.rows();
     assert forall|j: int| 0 <= j < rows.len() implies scanned.count(#[trigger] rows[j]) > 0 by {
         assert(rows.to_multiset().count(rows[j]) > 0);
     }

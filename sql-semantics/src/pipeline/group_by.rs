@@ -19,6 +19,8 @@ use crate::sql::aggregate::{AggregateFunction, aggregate};
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
 #[cfg(verus_only)]
+use crate::sql::operator::read_columns;
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(not(verus_only))]
 use arrow_array::types::{
@@ -90,10 +92,6 @@ impl SumWidth for i128 {
 pub trait SummedInteger: ColumnInteger {
     #[cfg(not(verus_only))]
     type Read: for <'b>Read<Val<'b> = i64>;
-}
-
-pub open spec fn read_group_columns(columns: Seq<usize>) -> Seq<Expression> {
-    columns.map_values(|column: usize| Expression::Column(column as int))
 }
 
 /// The columns that rows are grouped by, and how pivot keeps their values.
@@ -482,7 +480,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
                             {
                                 let all_groups = aggregate(
                                     rows_of_workers(taken),
-                                    read_group_columns(key.columns()),
+                                    read_columns(key.columns()),
                                     values.functions(),
                                 );
                                 &&& taken.len() == self.worker_count()

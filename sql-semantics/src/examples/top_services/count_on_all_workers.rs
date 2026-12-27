@@ -1,8 +1,6 @@
 //! The first half of a chain that counts log rows: every worker counts the rows it gets.
 
 #[cfg(verus_only)]
-use super::super::locate_rows::LocatedBatch;
-#[cfg(verus_only)]
 use super::super::log_counts::log_rows::{
     is_log_table, rows_in_range, scanned_columns, scanned_rows_are_log_rows,
 };
@@ -64,8 +62,8 @@ proof fn sent_counts_are_right<B: Batch>(
     table: Seq<Seq<Row>>,
     range: TimeRange,
     merging_worker_count: usize,
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    batches: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
     counts: Seq<Seq<PartialCounts>>,
     is_finished: bool,
 )
@@ -123,7 +121,7 @@ fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: u
                 range,
                 worker_count: merging_worker_count as int,
             }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
+            operator.history() == Seq::<Taken<B, PartialCounts>>::empty(),
         { CountServices::create(range, merging_worker_count) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
@@ -169,15 +167,15 @@ pub fn count_on_all_workers<T: Table>(
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            sent: Seq<Seq<T::Batch>>,
+            received: Seq<Seq<T::Batch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch<T::Batch>,
+            T::Batch,
             PartialCounts,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -199,8 +197,8 @@ pub fn count_on_all_workers<T: Table>(
             is_finished,
         ) by {
             let (scanned, received) = choose|
-                scanned: Seq<Seq<LocatedBatch<T::Batch>>>,
-                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+                scanned: Seq<Seq<T::Batch>>,
+                received: Seq<Seq<T::Batch>>,
             |
                 {
                     &&& scanned.len() == worker_count

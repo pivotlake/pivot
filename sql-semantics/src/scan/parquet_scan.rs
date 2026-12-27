@@ -6,6 +6,7 @@ use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::pipeline::run_on_dispatch::TrustedOperator;
 use crate::pipeline::verified_operator::SendsRows;
 use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
+use crate::scan::scan_condition::ScanCondition;
 use crate::scan::scan_operators::{CutRequestsDefinition, DecodeRange, Page, Table};
 use crate::scan::table_reads::{ReadRequest, Request, RowSelection};
 use arrow_array::RecordBatch;
@@ -15,7 +16,8 @@ use dispatch::{
 };
 use parquet_engine::{
     DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, ParquetTable,
-    QueryRowGroupMetadata, RangeCutterFactory, RowGroupFetcherFactory, WorkerAllocator,
+    PushedPredicate, QueryRowGroupMetadata, RangeCutterFactory, RowGroupFetcherFactory,
+    WorkerAllocator, equality_predicates, table_input_with_filter_and_eq_predicates,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -133,6 +135,24 @@ impl Table for ParquetScan {
         let count = self.dispatcher.worker_count();
         assert!(count > 0, "a query needs a worker to run on");
         count
+    }
+
+    fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> Chain<RecordBatch> {
+        let schema = self.table.schema();
+        let predicates: Vec<PushedPredicate> = conditions
+            .into_iter()
+            .filter_map(|condition| condition.into_predicate(&columns, schema))
+            .collect();
+        let batches = table_input_with_filter_and_eq_predicates(
+            &self.dispatcher,
+            &Arc::new(self.table.prune_row_groups(&predicates)),
+            Projection::columns(columns),
+            false, // add_row_group_metadata
+            None,
+            None,
+            Arc::new(equality_predicates(&predicates)),
+        );
+        Chain::from_batches(batches)
     }
 
     fn create_injector(

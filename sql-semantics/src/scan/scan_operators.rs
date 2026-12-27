@@ -1,22 +1,31 @@
-//! What pivot promises about a scan: the operators from the requests for rows of a table
-//! to the batches that hold them.
+//! What pivot promises about a scan.
 //!
-//! The scan has to leave out all it does to skip rows: it has no predicate that
-//! prunes a row group by its dictionary, and the table has no deleted rows.
+//! A chain can use pivot's whole scan, which takes conditions and leaves out rows that fail
+//! them. Or it sends its own requests for rows, and puts the scan together from the
+//! operators between a request and the batches. Those return every row that was requested.
 
 use crate::pipeline::batch::Batch;
+#[cfg(verus_only)]
+use crate::pipeline::batch::{has_columns, pick_columns};
 use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
 use crate::pipeline::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
+#[cfg(verus_only)]
+use crate::query::{rows_of_workers, table_rows};
 use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::scan_condition::ScanCondition;
+#[cfg(verus_only)]
+use crate::scan::scan_condition::condition_expressions;
 use crate::scan::table_reads::{ReadRequest, Request};
 #[cfg(verus_only)]
 use crate::scan::table_reads::{
     RequestedRow, arrive_once, can_be_read, number_rows, view_requests,
 };
+#[cfg(verus_only)]
+use crate::sql::operator::{filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use vstd::prelude::*;
@@ -188,6 +197,38 @@ pub trait Table: Sized {
         ensures
             count == self.worker_count(),
             count > 0,
+    ;
+
+    /// Reads `columns` of all rows, except that it may leave out rows that fail one of
+    /// `conditions`. It does so where it can tell without looking at each row, so an operator
+    /// after the scan still has to check them.
+    fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> (rows: Chain<
+        Self::Batch,
+    >)
+        requires
+            columns.len() > 0,
+            forall|row_group: int, row: int|
+                0 <= row_group < self.row_groups().len() && 0 <= row
+                    < self.row_groups()[row_group].len() ==> has_columns(
+                    #[trigger] self.row_groups()[row_group][row],
+                    columns@,
+                ),
+            forall|row_group: int, row: int, i: int|
+                0 <= row_group < self.row_groups().len() && 0 <= row
+                    < self.row_groups()[row_group].len() && 0 <= i < conditions.len()
+                    ==> #[trigger] conditions[i].can_compare(
+                    pick_columns(#[trigger] self.row_groups()[row_group][row], columns@),
+                ),
+        ensures
+            rows.worker_count() == self.worker_count(),
+            forall|sent: Seq<Seq<Self::Batch>>, is_finished: bool| #[trigger]
+                rows.can_send(sent, is_finished) ==> {
+                    let all = project(table_rows(self.row_groups()), read_columns(columns@));
+                    let needed = filter(all, condition_expressions(conditions@));
+                    &&& sent.len() == self.worker_count()
+                    &&& rows_of_workers(sent).subset_of(all)
+                    &&& is_finished ==> needed.subset_of(rows_of_workers(sent))
+                },
     ;
 
     /// The injector for a scan that begins with `initial_requests`, and what each worker

@@ -2,8 +2,6 @@
 //! by the worker of their key.
 
 #[cfg(verus_only)]
-use super::super::locate_rows::LocatedBatch;
-#[cfg(verus_only)]
 use super::super::partial_results::received_rows_were_scanned;
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
@@ -71,8 +69,8 @@ spec fn splitting<R>(worker_count: nat) -> Seq<SplitByKeyDefinition<R>> {
 }
 
 proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    batches: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
     items: Seq<Seq<RowsForWorker<R>>>,
     is_finished: bool,
 )
@@ -108,7 +106,7 @@ proof fn all_rows_are_split<B: Batch, R: KeyedRow>(
             items,
             |list: Seq<RowsForWorker<R>>| rows_of_items(list, rows_in_item()),
             received,
-            |list: Seq<LocatedBatch<B>>| rows_of_items(list, with_key),
+            |list: Seq<B>| rows_of_items(list, with_key),
         );
         rows_of_lists(items, rows_in_item());
         rows_of_lists(received, with_key);
@@ -169,15 +167,15 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            sent: Seq<Seq<T::Batch>>,
+            received: Seq<Seq<T::Batch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch<T::Batch>,
+            T::Batch,
             RowsForWorker<R>,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -195,8 +193,8 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
             &&& is_finished ==> rows_of_items(all, rows_in_item()) == scanned.filter(has_key())
         } by {
             let (batches_sent, received) = choose|
-                batches_sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+                batches_sent: Seq<Seq<T::Batch>>,
+                received: Seq<Seq<T::Batch>>,
             |
                 {
                     &&& batches_sent.len() == worker_count

@@ -1,7 +1,6 @@
 //! The two operators that sum up durations: every worker has a summary for each bucket and
 //! adds the rows it gets, and then one worker merges the summaries of all workers.
 
-use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
 use super::super::partial_results::passing_rows_in;
 use super::buckets::{Buckets, Panel};
@@ -451,7 +450,7 @@ pub open spec fn rows_summed() -> spec_fn(PartialSummaries) -> Rows {
     |partial: PartialSummaries| partial.rows@
 }
 
-pub open spec fn rows_to_sum<B: Batch>(panel: Panel) -> spec_fn(LocatedBatch<B>) -> Rows {
+pub open spec fn rows_to_sum<B: Batch>(panel: Panel) -> spec_fn(B) -> Rows {
     passing_rows_in::<B>(|row: Row| panel.range.contains_row(row))
 }
 
@@ -460,15 +459,15 @@ pub ghost struct SumDurationsDefinition {
     pub panel: Panel,
 }
 
-impl<B: Batch> OperatorDefinition<LocatedBatch<B>, PartialSummaries> for SumDurationsDefinition {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
+impl<B: Batch> OperatorDefinition<B, PartialSummaries> for SumDurationsDefinition {
+    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
         forall|i: int|
-            0 <= i < item.batch.rows().len() ==> is_request_row(#[trigger] item.batch.rows()[i])
+            0 <= i < item.rows().len() ==> is_request_row(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<LocatedBatch<B>, PartialSummaries>>,
+        history: Seq<Taken<B, PartialSummaries>>,
         is_finished: bool,
     ) -> bool {
         let sent = items_sent(history);
@@ -485,7 +484,7 @@ pub struct SumDurations<B: Batch> {
     /// `None` until the first batch, and after the summaries were sent.
     summaries: Option<(Buckets, PartialSummaries)>,
     is_sent: bool,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, PartialSummaries>>>,
+    history: Ghost<Seq<Taken<B, PartialSummaries>>>,
 }
 
 fn create_buckets(panel: Panel) -> (buckets: Result<Buckets, OperatorError>)
@@ -507,7 +506,7 @@ impl<B: Batch> SumDurations<B> {
         ensures
             operator.invariant(),
             operator.definition() == (SumDurationsDefinition { panel }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, PartialSummaries>>::empty(),
+            operator.history() == Seq::<Taken<B, PartialSummaries>>::empty(),
     {
         SumDurations { panel, summaries: None, is_sent: false, history: Ghost(Seq::empty()) }
     }
@@ -586,7 +585,7 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
     Ok(())
 }
 
-impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialSummaries, SumDurationsDefinition> for SumDurations<B> {
+impl<B: Batch> VerifiedOperator<B, PartialSummaries, SumDurationsDefinition> for SumDurations<B> {
     closed spec fn definition(&self) -> SumDurationsDefinition {
         SumDurationsDefinition { panel: self.panel }
     }
@@ -606,7 +605,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialSummaries, SumDurationsD
             },
             None => {
                 &&& self.is_sent == (self.history@.len() > 0)
-                &&& self.is_sent ==> OperatorDefinition::<LocatedBatch<B>, PartialSummaries>::allows(
+                &&& self.is_sent ==> OperatorDefinition::<B, PartialSummaries>::allows(
                     &self.definition(),
                     self.history@,
                     true,
@@ -615,7 +614,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialSummaries, SumDurationsD
         }
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, PartialSummaries>> {
+    closed spec fn history(&self) -> Seq<Taken<B, PartialSummaries>> {
         self.history@
     }
 
@@ -636,15 +635,15 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialSummaries, SumDurationsD
 
     fn consume<S: Sender<PartialSummaries>>(
         &mut self,
-        located: LocatedBatch<B>,
+        batch: B,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost taken = items_taken(before.history@);
         proof {
-            taking_in_goes_on(before.history@, located);
-            assert(taken.push(located).drop_last() =~= taken);
+            taking_in_goes_on(before.history@, batch);
+            assert(taken.push(batch).drop_last() =~= taken);
             if self.history@.len() == 0 {
                 assert(taken =~= Seq::empty());
                 assert(items_sent(self.history@) =~= Seq::empty());
@@ -658,12 +657,12 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialSummaries, SumDurationsD
             },
         };
         assert(partial.rows@ == rows_of_items(taken, rows_to_sum::<B>(self.panel)));
-        add_rows(&mut partial, &buckets, &located.batch)?;
+        add_rows(&mut partial, &buckets, &batch)?;
         self.summaries = Some((buckets, partial));
-        self.history = Ghost(before.history@.push(Taken { item: located, sent: Seq::empty() }));
+        self.history = Ghost(before.history@.push(Taken { item: batch, sent: Seq::empty() }));
         proof {
             assert(partial.rows@ == rows_of_items(
-                taken.push(located),
+                taken.push(batch),
                 rows_to_sum::<B>(self.panel),
             ));
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());

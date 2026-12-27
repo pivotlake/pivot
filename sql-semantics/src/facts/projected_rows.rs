@@ -12,10 +12,6 @@ verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
-pub open spec fn read_columns(columns: Seq<usize>) -> Seq<Expression> {
-    columns.map_values(|column: usize| Expression::Column(column as int))
-}
-
 pub proof fn project_both(first: Rows, second: Rows, expressions: Seq<Expression>)
     ensures
         project(first.add(second), expressions) == project(first, expressions).add(

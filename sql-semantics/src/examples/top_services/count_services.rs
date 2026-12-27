@@ -1,6 +1,5 @@
 //! The operator that counts the rows of each service that its worker gets.
 
-use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
 use super::super::log_counts::log_rows::{is_log_row, key_is_the_service};
 #[cfg(verus_only)]
@@ -66,7 +65,7 @@ pub open spec fn rows_counted() -> spec_fn(PartialCounts) -> Rows {
     |partial: PartialCounts| partial.rows@
 }
 
-pub open spec fn rows_to_count<B: Batch>(range: TimeRange) -> spec_fn(LocatedBatch<B>) -> Rows {
+pub open spec fn rows_to_count<B: Batch>(range: TimeRange) -> spec_fn(B) -> Rows {
     passing_rows_in::<B>(|row: Row| range.contains_row(row))
 }
 
@@ -76,14 +75,14 @@ pub ghost struct CountServicesDefinition {
     pub worker_count: int,
 }
 
-impl<B: Batch> OperatorDefinition<LocatedBatch<B>, PartialCounts> for CountServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
-        forall|i: int| 0 <= i < item.batch.rows().len() ==> is_log_row(#[trigger] item.batch.rows()[i])
+impl<B: Batch> OperatorDefinition<B, PartialCounts> for CountServicesDefinition {
+    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
+        forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<LocatedBatch<B>, PartialCounts>>,
+        history: Seq<Taken<B, PartialCounts>>,
         is_finished: bool,
     ) -> bool {
         let sent = items_sent(history);
@@ -104,7 +103,7 @@ pub struct CountServices<B: Batch> {
     /// last ones are taken out and sent.
     tables: Vec<CountTable>,
     has_taken_in: bool,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, PartialCounts>>>,
+    history: Ghost<Seq<Taken<B, PartialCounts>>>,
 }
 
 spec fn rows_in_table() -> spec_fn(CountTable) -> Rows {
@@ -118,7 +117,7 @@ impl<B: Batch> CountServices<B> {
         ensures
             operator.invariant(),
             operator.definition() == (CountServicesDefinition { range, worker_count: worker_count as int }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
+            operator.history() == Seq::<Taken<B, PartialCounts>>::empty(),
     {
         let mut allocator = SlabAllocator::new(false);
         let mut tables: Vec<CountTable> = Vec::with_capacity(worker_count);
@@ -224,7 +223,7 @@ impl<B: Batch> CountServices<B> {
     }
 }
 
-impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDefinition> for CountServices<B> {
+impl<B: Batch> VerifiedOperator<B, PartialCounts, CountServicesDefinition> for CountServices<B> {
     closed spec fn definition(&self) -> CountServicesDefinition {
         CountServicesDefinition { range: self.range, worker_count: self.worker_count as int }
     }
@@ -240,7 +239,7 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDef
         &&& !self.has_taken_in ==> self.tables.len() == self.worker_count
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, PartialCounts>> {
+    closed spec fn history(&self) -> Seq<Taken<B, PartialCounts>> {
         self.history@
     }
 
@@ -261,21 +260,21 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDef
 
     fn consume<S: Sender<PartialCounts>>(
         &mut self,
-        located: LocatedBatch<B>,
+        batch: B,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
-        let ghost rows = located.batch.rows();
+        let ghost rows = batch.rows();
         let ghost passes = |row: Row| self.range.contains_row(row);
         let ghost earlier = rows_of_items(before.tables@, rows_in_table());
         proof {
             assert(rows.take(0) =~= Seq::empty());
             assert(earlier.add(rows.take(0).to_multiset().filter(passes)) =~= earlier);
         }
-        let times = located.batch.read_column::<Microseconds>(0);
-        let services = located.batch.read_column::<&[u8]>(1);
-        let row_count = located.batch.count_rows();
+        let times = batch.read_column::<Microseconds>(0);
+        let services = batch.read_column::<&[u8]>(1);
+        let row_count = batch.count_rows();
         for i in 0..row_count
             invariant
                 row_count == rows.len(),
@@ -308,15 +307,15 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, PartialCounts, CountServicesDef
             }
         }
         self.has_taken_in = true;
-        self.history = Ghost(before.history@.push(Taken { item: located, sent: Seq::empty() }));
+        self.history = Ghost(before.history@.push(Taken { item: batch, sent: Seq::empty() }));
         proof {
             assert(rows.take(rows.len() as int) =~= rows);
-            taking_in_goes_on(before.history@, located);
+            taking_in_goes_on(before.history@, batch);
             let taken = items_taken(before.history@);
-            assert(taken.push(located).drop_last() =~= taken);
+            assert(taken.push(batch).drop_last() =~= taken);
             let sent = rows_of_items(items_sent(before.history@), rows_counted());
             assert(sent.add(rows_of_items(self.tables@, rows_in_table())) =~= rows_of_items(
-                taken.push(located),
+                taken.push(batch),
                 rows_to_count::<B>(self.range),
             ));
             assert(sent_between(old(sender).sent(), sender.sent()) =~= Seq::empty());

@@ -1,6 +1,5 @@
 //! The operator that keeps the services of the log rows in a range of time.
 
-use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
 use super::super::scan_table::rows_in;
 use super::super::time_range::TimeRange;
@@ -41,10 +40,10 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// The services of the rows of a batch in `range`.
-pub open spec fn services_in<B: Batch>(range: TimeRange) -> spec_fn(LocatedBatch<B>) -> Rows {
-    |located: LocatedBatch<B>|
+pub open spec fn services_in<B: Batch>(range: TimeRange) -> spec_fn(B) -> Rows {
+    |batch: B|
         project(
-            rows_in::<B>()(located).filter(|row: Row| range.contains_row(row)),
+            rows_in::<B>()(batch).filter(|row: Row| range.contains_row(row)),
             only_service(),
         )
 }
@@ -54,13 +53,13 @@ pub ghost struct KeepServicesDefinition {
     pub range: TimeRange,
 }
 
-impl<B: Batch> OperatorDefinition<LocatedBatch<B>, B> for KeepServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
+impl<B: Batch> OperatorDefinition<B, B> for KeepServicesDefinition {
+    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
         forall|i: int|
-            0 <= i < item.batch.rows().len() ==> is_log_row(#[trigger] item.batch.rows()[i])
+            0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
-    open spec fn allows(&self, history: Seq<Taken<LocatedBatch<B>, B>>, is_finished: bool) -> bool {
+    open spec fn allows(&self, history: Seq<Taken<B, B>>, is_finished: bool) -> bool {
         all_rows(items_sent(history)).to_multiset() == rows_of_items(
             items_taken(history),
             services_in::<B>(self.range),
@@ -73,7 +72,7 @@ pub struct KeepServices<B: Batch> {
     range: TimeRange,
     /// The rows of one batch that are in the range. It is here to use its memory again.
     positions: Vec<u32>,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, B>>>,
+    history: Ghost<Seq<Taken<B, B>>>,
 }
 
 /// How many rows of a batch are in a range.
@@ -145,7 +144,7 @@ impl<B: Batch> KeepServices<B> {
         ensures
             operator.invariant(),
             operator.definition() == (KeepServicesDefinition { range }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+            operator.history() == Seq::<Taken<B, B>>::empty(),
     {
         let operator = KeepServices {
             allocator: SlabAllocator::new(false),
@@ -288,20 +287,20 @@ proof fn nothing_passes(rows: Seq<Row>, passes: spec_fn(Row) -> bool)
     assert(rows.to_multiset().filter(passes) =~= Multiset::empty());
 }
 
-impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, KeepServicesDefinition> for KeepServices<B> {
+impl<B: Batch> VerifiedOperator<B, B, KeepServicesDefinition> for KeepServices<B> {
     closed spec fn definition(&self) -> KeepServicesDefinition {
         KeepServicesDefinition { range: self.range }
     }
 
     closed spec fn invariant(&self) -> bool {
-        OperatorDefinition::<LocatedBatch<B>, B>::allows(
+        OperatorDefinition::<B, B>::allows(
             &KeepServicesDefinition { range: self.range },
             self.history@,
             true,
         )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, B>> {
+    closed spec fn history(&self) -> Seq<Taken<B, B>> {
         self.history@
     }
 
@@ -318,12 +317,12 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, KeepServicesDefinition> for 
 
     fn consume<S: Sender<B>>(
         &mut self,
-        located: LocatedBatch<B>,
+        batch: B,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
-        let kept = self.keep(&located.batch)?;
+        let kept = self.keep(&batch)?;
         let ghost mut sent: Seq<B> = Seq::empty();
         assert(all_rows(sent).to_multiset() =~= Multiset::empty());
         if let Some(kept) = kept {
@@ -333,15 +332,15 @@ impl<B: Batch> VerifiedOperator<LocatedBatch<B>, B, KeepServicesDefinition> for 
             }
             sender.send(kept)?;
         }
-        self.history = Ghost(before.history@.push(Taken { item: located, sent }));
+        self.history = Ghost(before.history@.push(Taken { item: batch, sent }));
         proof {
             assert(sent_between(old(sender).sent(), sender.sent()) =~= sent);
-            taking_in_and_sending_goes_on(before.history@, located, sent);
+            taking_in_and_sending_goes_on(before.history@, batch, sent);
             let earlier = items_sent(before.history@);
             rows_of_two_lists(earlier, sent);
             vstd::seq_lib::lemma_multiset_commutative(all_rows(earlier), all_rows(sent));
             let taken = items_taken(before.history@);
-            assert(taken.push(located).drop_last() =~= taken);
+            assert(taken.push(batch).drop_last() =~= taken);
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ pub mod filter_columns_first;
 pub mod filter_query;
 pub mod hash_index;
 pub mod integer_equals;
+pub mod keep_rows;
 pub mod latency_over_time;
 pub mod locate_rows;
 pub mod log_counts;

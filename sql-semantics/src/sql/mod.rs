@@ -7,6 +7,8 @@
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod aggregate;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod compare_type;
 #[cfg(verus_only)]
 #[verus::trusted]
 pub mod expression;

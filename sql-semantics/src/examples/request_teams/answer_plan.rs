@@ -29,8 +29,6 @@ use super::split_on_all_workers::{has_rows_to_join, scanned_rows_are_readable};
 #[cfg(verus_only)]
 use crate::facts::arrivals::{a_list_is_part_of_all, rows_of_workers_are_rows_of_items};
 #[cfg(verus_only)]
-use crate::facts::projected_rows::read_columns;
-#[cfg(verus_only)]
 use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
@@ -53,6 +51,8 @@ use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
 use crate::sql::function::PivotFunction;
+#[cfg(verus_only)]
+use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]

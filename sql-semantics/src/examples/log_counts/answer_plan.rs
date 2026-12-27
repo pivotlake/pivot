@@ -1,8 +1,6 @@
 //! The chain that runs in place of the plan in `pivot_plan`.
 
 #[cfg(verus_only)]
-use super::super::locate_rows::LocatedBatch;
-#[cfg(verus_only)]
 use super::super::partial_results::received_rows_were_scanned;
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
@@ -41,7 +39,7 @@ use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
 use crate::pipeline::group_by::{CountSlot, KeyColumn, KeyType, RowKey, WithoutNulls};
 #[cfg(verus_only)]
-use crate::pipeline::group_by::{GroupKey, GroupValues, read_group_columns};
+use crate::pipeline::group_by::{GroupKey, GroupValues};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
@@ -55,7 +53,7 @@ use crate::scan::scan_operators::Table;
 use crate::sql::aggregate::{aggregate, evaluate_group_key};
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
-use crate::sql::operator::{evaluate_each, project};
+use crate::sql::operator::{evaluate_each, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
@@ -79,8 +77,8 @@ spec fn services_in_range(table: Seq<Seq<Row>>, range: TimeRange) -> Rows {
 proof fn kept_services_are_in_range<B: Batch>(
     table: Seq<Seq<Row>>,
     range: TimeRange,
-    scanned: Seq<Seq<LocatedBatch<B>>>,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    scanned: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
     sent: Seq<Seq<B>>,
     is_finished: bool,
 )
@@ -103,7 +101,7 @@ proof fn kept_services_are_in_range<B: Batch>(
 {
     let services = services_in::<B>(range);
     let passes = |row: Row| range.contains_row(row);
-    let passing = |located: LocatedBatch<B>| rows_in::<B>()(located).filter(passes);
+    let passing = |batch: B| rows_in::<B>()(batch).filter(passes);
     let definitions = Seq::new(received.len(), |w: int| KeepServicesDefinition { range });
     let all_received = received.flatten_alt();
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
@@ -115,12 +113,12 @@ proof fn kept_services_are_in_range<B: Batch>(
         sent,
         |batches: Seq<B>| all_rows(batches).to_multiset(),
         received,
-        |batches: Seq<LocatedBatch<B>>| rows_of_items(batches, services),
+        |batches: Seq<B>| rows_of_items(batches, services),
     );
     rows_of_lists(received, services);
-    assert(services =~= |located: LocatedBatch<B>| project(passing(located), only_service()));
+    assert(services =~= |batch: B| project(passing(batch), only_service()));
     projecting_each_item_projects_all(all_received, passing, only_service());
-    assert(passing =~= |located: LocatedBatch<B>| rows_in::<B>()(located).filter(passes));
+    assert(passing =~= |batch: B| rows_in::<B>()(batch).filter(passes));
     filtering_each_item_filters_all(all_received, rows_in::<B>(), passes);
     fewer_items_have_fewer_rows(all_received, scanned.flatten_alt(), rows_in::<B>());
     let kept = rows_of_items(all_received, rows_in::<B>()).filter(passes);
@@ -157,10 +155,10 @@ proof fn services_are_counted_like_rows(rows: Rows, key: Seq<usize>)
     requires
         key == seq![0usize],
     ensures
-        aggregate(project(rows, only_service()), read_group_columns(key), count_star())
+        aggregate(project(rows, only_service()), read_columns(key), count_star())
             == aggregate(rows, by_service(), count_star()),
 {
-    let groups = read_group_columns(key);
+    let groups = read_columns(key);
     assert forall|row: Row| #[trigger] evaluate_group_key(by_service(), row) == evaluate_group_key(
         groups,
         evaluate_each(only_service(), row),
@@ -183,7 +181,7 @@ fn keep_on_worker<B: Batch + 'static>(range: TimeRange) -> (factory: VerifiedOpe
         ensures
             operator.invariant(),
             operator.definition() == (KeepServicesDefinition { range }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
+            operator.history() == Seq::<Taken<B, B>>::empty(),
         { KeepServices::create(range) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
@@ -229,15 +227,15 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
     let channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            sent: Seq<Seq<T::Batch>>,
+            received: Seq<Seq<T::Batch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch<T::Batch>,
+            T::Batch,
             T::Batch,
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -254,8 +252,8 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
             &&& is_finished ==> rows_of_workers(sent) == services_in_range(row_groups, range)
         } by {
             let (scanned, received) = choose|
-                scanned: Seq<Seq<LocatedBatch<T::Batch>>>,
-                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+                scanned: Seq<Seq<T::Batch>>,
+                received: Seq<Seq<T::Batch>>,
             |
                 {
                     &&& scanned.len() == worker_count

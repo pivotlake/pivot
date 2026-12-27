@@ -32,6 +32,11 @@ pub open spec fn project(input: Rows, expressions: Seq<Expression>) -> Rows
     }
 }
 
+/// The values of `columns`, in that order.
+pub open spec fn read_columns(columns: Seq<usize>) -> Seq<Expression> {
+    columns.map_values(|column: usize| Expression::Column(column as int))
+}
+
 pub open spec fn evaluate_each(expressions: Seq<Expression>, row: Row) -> Row {
     expressions.map_values(|expression: Expression| evaluate(expression, row))
 }

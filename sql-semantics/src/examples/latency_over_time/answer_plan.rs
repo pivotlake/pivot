@@ -1,8 +1,6 @@
 //! The chain that runs in place of the plan in `pivot_plan`.
 
 #[cfg(verus_only)]
-use super::super::locate_rows::LocatedBatch;
-#[cfg(verus_only)]
 use super::super::partial_results::{
     all_passing_rows_are_used, is_for_its_worker, merged_results_are_the_groups,
     received_rows_were_scanned,
@@ -29,7 +27,7 @@ use super::sum_durations::{
 #[cfg(verus_only)]
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
-use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
+use crate::facts::projected_rows::all_columns_are_the_row;
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::{Batch, Microseconds};
@@ -58,7 +56,7 @@ use crate::sql::aggregate::aggregate;
 use crate::sql::expression::Expression;
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
-use crate::sql::operator::{evaluate_each, filter, passes_all};
+use crate::sql::operator::{evaluate_each, filter, passes_all, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use vstd::prelude::*;
@@ -174,7 +172,7 @@ spec fn merging(panel: Panel, worker_count: nat) -> Seq<MergeSummariesDefinition
 /// All summaries that are sent are right.
 proof fn sent_summaries_are_right<B: Batch>(
     panel: Panel,
-    received: Seq<Seq<LocatedBatch<B>>>,
+    received: Seq<Seq<B>>,
     sent: Seq<Seq<PartialSummaries>>,
     is_finished: bool,
 )
@@ -194,8 +192,8 @@ proof fn sent_summaries_are_right<B: Batch>(
 /// The merged summaries are those of all rows in the range.
 proof fn merged_summaries_are_the_answer<B: Batch>(
     panel: Panel,
-    batches: Seq<Seq<LocatedBatch<B>>>,
-    received_batches: Seq<Seq<LocatedBatch<B>>>,
+    batches: Seq<Seq<B>>,
+    received_batches: Seq<Seq<B>>,
     summaries: Seq<Seq<PartialSummaries>>,
     received_summaries: Seq<Seq<PartialSummaries>>,
     answer: Seq<Seq<B>>,
@@ -345,15 +343,15 @@ pub fn answer_plan<T: Table>(
     let batch_channels = batches.stealable_fifo();
     proof {
         assert forall|
-            sent: Seq<Seq<LocatedBatch<T::Batch>>>,
-            received: Seq<Seq<LocatedBatch<T::Batch>>>,
+            sent: Seq<Seq<T::Batch>>,
+            received: Seq<Seq<T::Batch>>,
             w: int,
             i: int,
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] batch_channels.can_deliver(sent, received, false) && 0 <= w
                 < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch<T::Batch>,
+            T::Batch,
             PartialSummaries,
         >::accepts(&sum_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
@@ -368,7 +366,7 @@ pub fn answer_plan<T: Table>(
         assert forall|sent: Seq<Seq<PartialSummaries>>, is_finished: bool, w: int, i: int|
             #[trigger] summaries.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i
                 < sent[w].len() implies (#[trigger] sent[w][i]).is_right(panel) by {
-            let received = choose|received: Seq<Seq<LocatedBatch<T::Batch>>>| #[trigger]
+            let received = choose|received: Seq<Seq<T::Batch>>| #[trigger]
                 operators_can_send(sum_definitions, received, sent, is_finished);
             sent_summaries_are_right(panel, received, sent, is_finished);
         }
@@ -411,8 +409,8 @@ pub fn answer_plan<T: Table>(
                     &&& operators_can_send(merge_definitions, merged, sent, true)
                 };
             let (scanned, received) = choose|
-                scanned: Seq<Seq<LocatedBatch<T::Batch>>>,
-                received: Seq<Seq<LocatedBatch<T::Batch>>>,
+                scanned: Seq<Seq<T::Batch>>,
+                received: Seq<Seq<T::Batch>>,
             |
                 {
                     &&& scanned.len() == worker_count

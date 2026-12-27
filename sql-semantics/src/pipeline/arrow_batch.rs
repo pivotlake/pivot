@@ -113,7 +113,13 @@ impl Batch for RecordBatch {
         add_operators: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
     ) -> Chain<Self> {
         let batches = RecordBatchOperatorSpec::from_spec(chain.into_spec());
-        let (dispatcher, factories) = add_operators(batches).into_parts();
+        Chain::from_batches(add_operators(batches))
+    }
+}
+
+impl Chain<RecordBatch> {
+    pub(crate) fn from_batches(batches: RecordBatchOperatorSpec) -> Self {
+        let (dispatcher, factories) = batches.into_parts();
         Chain::from_spec(OperatorSpec::new(dispatcher, factories))
     }
 }

@@ -15,7 +15,7 @@
 //!   `start_after` is the code behind it.
 
 #[cfg(not(verus_only))]
-mod arrow_batch;
+pub(crate) mod arrow_batch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod batch;
 #[cfg_attr(verus_only, verus::trusted)]

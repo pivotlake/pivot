@@ -1,5 +1,6 @@
 //! What an expression evaluates to on one row.
 
+pub use crate::sql::compare_type::CompareType;
 use crate::sql::function::PivotFunction;
 use crate::sql::number::{ArithmeticOperator, NumberType, calculate, cast};
 use crate::sql::text::{TextPlace, has_text, like};
@@ -8,15 +9,6 @@ use crate::sql::value::{Row, Value, find_place_of_float, is_text_before};
 use vstd::prelude::*;
 
 verus! {
-
-pub enum CompareType {
-    Equal,
-    NotEqual,
-    Less,
-    Greater,
-    LessEqual,
-    GreaterEqual,
-}
 
 pub enum Expression {
     /// The value of the column at this index.

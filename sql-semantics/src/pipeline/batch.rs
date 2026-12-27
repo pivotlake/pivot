@@ -24,16 +24,18 @@ use arrow_array::types::{
 };
 #[cfg(not(verus_only))]
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, StringViewArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 #[cfg(not(verus_only))]
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, TimeUnit};
 #[cfg(not(verus_only))]
 use dispatch::RecordBatchOperatorSpec;
 #[cfg(not(verus_only))]
 use dispatch::arrays::{BooleanBuilder, PrimitiveBuilder};
+#[cfg(not(verus_only))]
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -172,6 +174,10 @@ pub trait ColumnValue<'a>: Sized {
     #[cfg(not(verus_only))]
     fn read_all(column: &ArrayRef) -> Self::Values;
 
+    /// An array with this value only.
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef;
+
     /// Reads a row that is not NULL.
     ///
     /// # Safety
@@ -195,6 +201,11 @@ impl<'a> ColumnValue<'a> for bool {
     #[cfg(not(verus_only))]
     fn read_all(column: &ArrayRef) -> Self::Values {
         convert_column(column, &DataType::Boolean)
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(BooleanArray::from(vec![self]))
     }
 
     #[cfg(not(verus_only))]
@@ -224,6 +235,11 @@ macro_rules! read_integers {
             #[cfg(not(verus_only))]
             fn read_all(column: &ArrayRef) -> Self::Values {
                 convert_column(column, &DataType::$data_type)
+            }
+
+            #[cfg(not(verus_only))]
+            fn into_array(self) -> ArrayRef {
+                Arc::new($array::from_value(self, 1))
             }
 
             #[cfg(not(verus_only))]
@@ -270,6 +286,11 @@ impl<'a> ColumnValue<'a> for i128 {
     }
 
     #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Decimal { digits: self, scale: 0 }.into_array()
+    }
+
+    #[cfg(not(verus_only))]
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         unsafe { values.value_unchecked(row) }
@@ -291,6 +312,11 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     #[cfg(not(verus_only))]
     fn read_all(column: &ArrayRef) -> Self::Values {
         convert_column(column, &DataType::Utf8View)
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(BinaryViewArray::from_iter_values([self]))
     }
 
     #[cfg(not(verus_only))]
@@ -323,6 +349,11 @@ impl<'a> ColumnValue<'a> for Microseconds {
     }
 
     #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(TimestampMicrosecondArray::from_value(self.0, 1))
+    }
+
+    #[cfg(not(verus_only))]
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         Microseconds(unsafe { values.value_unchecked(row) })
@@ -352,6 +383,11 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
     }
 
     #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(TimestampNanosecondArray::from_value(self.0, 1))
+    }
+
+    #[cfg(not(verus_only))]
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         Nanoseconds(unsafe { values.value_unchecked(row) })
@@ -377,6 +413,11 @@ impl<'a> ColumnValue<'a> for Days {
     #[cfg(not(verus_only))]
     fn read_all(column: &ArrayRef) -> Self::Values {
         convert_column(column, &DataType::Date32)
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(Date32Array::from_value(self.0, 1))
     }
 
     #[cfg(not(verus_only))]
@@ -411,6 +452,13 @@ impl<'a> ColumnValue<'a> for Decimal {
     }
 
     #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        let digits = Decimal128Array::from_value(self.digits, 1);
+        let decimal = digits.with_precision_and_scale(DECIMAL128_MAX_PRECISION, self.scale);
+        Arc::new(decimal.expect("the scale of a decimal is at most 38"))
+    }
+
+    #[cfg(not(verus_only))]
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         Decimal { digits: unsafe { values.value_unchecked(row) }, scale: values.scale() }
@@ -432,6 +480,11 @@ impl<'a> ColumnValue<'a> for f64 {
     #[cfg(not(verus_only))]
     fn read_all(column: &ArrayRef) -> Self::Values {
         convert_column(column, &DataType::Float64)
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(Float64Array::from_value(self, 1))
     }
 
     #[cfg(not(verus_only))]

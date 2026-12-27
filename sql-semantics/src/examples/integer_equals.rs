@@ -14,6 +14,7 @@ use vstd::prelude::*;
 verus! {
 
 /// `WHERE column = constant`, over rows of `column_count` columns.
+#[derive(Clone, Copy)]
 pub struct IntegerEquals {
     pub column: usize,
     pub constant: i64,

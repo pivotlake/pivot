@@ -1,6 +1,5 @@
 //! The operator that sends the rows of a table to the workers of their keys.
 
-use super::super::locate_rows::LocatedBatch;
 #[cfg(verus_only)]
 use super::super::scan_table::rows_in;
 use super::keyed_rows::{KeyedRow, RowsForWorker};
@@ -33,8 +32,8 @@ pub open spec fn has_key() -> spec_fn(Row) -> bool {
 }
 
 /// The rows of a batch that can have a match.
-pub open spec fn rows_with_key<B: Batch>() -> spec_fn(LocatedBatch<B>) -> Rows {
-    |batch: LocatedBatch<B>| rows_in::<B>()(batch).filter(has_key())
+pub open spec fn rows_with_key<B: Batch>() -> spec_fn(B) -> Rows {
+    |batch: B| rows_in::<B>()(batch).filter(has_key())
 }
 
 /// Sends every row that has a key once.
@@ -43,15 +42,15 @@ pub ghost struct SplitByKeyDefinition<R> {
     pub table: PhantomData<R>,
 }
 
-impl<B: Batch, R: KeyedRow> OperatorDefinition<LocatedBatch<B>, RowsForWorker<R>> for SplitByKeyDefinition<R> {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch<B>>, item: LocatedBatch<B>) -> bool {
+impl<B: Batch, R: KeyedRow> OperatorDefinition<B, RowsForWorker<R>> for SplitByKeyDefinition<R> {
+    open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
         forall|i: int|
-            0 <= i < item.batch.rows().len() ==> R::is_readable(#[trigger] item.batch.rows()[i])
+            0 <= i < item.rows().len() ==> R::is_readable(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(
         &self,
-        history: Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>>,
+        history: Seq<Taken<B, RowsForWorker<R>>>,
         is_finished: bool,
     ) -> bool {
         are_split_rows::<R>(
@@ -75,7 +74,7 @@ pub open spec fn are_split_rows<R: KeyedRow>(
 pub struct SplitByKey<B: Batch, R: KeyedRow> {
     worker_count: usize,
     table: PhantomData<R>,
-    history: Ghost<Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>>>,
+    history: Ghost<Seq<Taken<B, RowsForWorker<R>>>>,
 }
 
 spec fn rows_in_part<R: KeyedRow>() -> spec_fn(Vec<R>) -> Rows {
@@ -181,7 +180,7 @@ impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
                 worker_count: worker_count as int,
                 table: PhantomData,
             }),
-            operator.history() == Seq::<Taken<LocatedBatch<B>, RowsForWorker<R>>>::empty(),
+            operator.history() == Seq::<Taken<B, RowsForWorker<R>>>::empty(),
     {
         let operator = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
         proof {
@@ -192,7 +191,7 @@ impl<B: Batch, R: KeyedRow> SplitByKey<B, R> {
     }
 }
 
-impl<B: Batch, R: KeyedRow> VerifiedOperator<LocatedBatch<B>, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<
+impl<B: Batch, R: KeyedRow> VerifiedOperator<B, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<
     B,
     R,
 > {
@@ -202,14 +201,14 @@ impl<B: Batch, R: KeyedRow> VerifiedOperator<LocatedBatch<B>, RowsForWorker<R>, 
 
     closed spec fn invariant(&self) -> bool {
         &&& self.worker_count > 0
-        &&& OperatorDefinition::<LocatedBatch<B>, RowsForWorker<R>>::allows(
+        &&& OperatorDefinition::<B, RowsForWorker<R>>::allows(
             &self.definition(),
             self.history@,
             true,
         )
     }
 
-    closed spec fn history(&self) -> Seq<Taken<LocatedBatch<B>, RowsForWorker<R>>> {
+    closed spec fn history(&self) -> Seq<Taken<B, RowsForWorker<R>>> {
         self.history@
     }
 
@@ -226,15 +225,15 @@ impl<B: Batch, R: KeyedRow> VerifiedOperator<LocatedBatch<B>, RowsForWorker<R>, 
 
     fn consume<S: Sender<RowsForWorker<R>>>(
         &mut self,
-        located: LocatedBatch<B>,
+        batch: B,
         sender: &mut S,
         io: &mut OperatorIO,
     ) -> Result<(), OperatorError> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         let ghost worker_count = self.worker_count as int;
-        let ghost rows = rows_with_key::<B>()(located);
-        let mut parts = split_rows::<B, R>(&located.batch, self.worker_count);
+        let ghost rows = rows_with_key::<B>()(batch);
+        let mut parts = split_rows::<B, R>(&batch, self.worker_count);
         let ghost mut sent = Seq::<RowsForWorker<R>>::empty();
         assert(rows_of_items(sent, rows_in_item()).add(
             rows_of_items(parts@, rows_in_part::<R>()),
@@ -288,17 +287,17 @@ impl<B: Batch, R: KeyedRow> VerifiedOperator<LocatedBatch<B>, RowsForWorker<R>, 
                 ) =~= rows);
             }
         }
-        self.history = Ghost(before.history@.push(Taken { item: located, sent }));
+        self.history = Ghost(before.history@.push(Taken { item: batch, sent }));
         proof {
             assert(rows_of_items(parts@, rows_in_part::<R>()) == Multiset::<Row>::empty());
             assert(rows_of_items(sent, rows_in_item()) =~= rows);
             assert(sent_between(old(sender).sent(), sender.sent()) =~= sent);
-            taking_in_and_sending_goes_on(before.history@, located, sent);
+            taking_in_and_sending_goes_on(before.history@, batch, sent);
             let (taken, sent_earlier) = (items_taken(before.history@), items_sent(before.history@));
             rows_of_both(sent_earlier, sent, rows_in_item());
-            assert(taken.push(located).drop_last() =~= taken);
+            assert(taken.push(batch).drop_last() =~= taken);
             assert(rows_of_items(sent_earlier + sent, rows_in_item()) =~= rows_of_items(
-                taken.push(located),
+                taken.push(batch),
                 rows_with_key::<B>(),
             ));
         }

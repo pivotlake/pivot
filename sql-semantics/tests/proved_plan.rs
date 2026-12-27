@@ -7,16 +7,21 @@ use common::{create_rows, sort_rows};
 use dispatch::Dispatch;
 use parquet_engine::load_scanned_row_groups;
 use planning::{plan, run_both_ways};
-use sql_semantics::examples::answer_plan::PROVED_PLAN;
+use sql_semantics::examples::answer_plan::{PROVED_PLAN, PROVED_SCAN};
 use sql_semantics::proved_plan::Error;
 
 #[test]
 fn returns_the_rows_of_the_plan_for_any_constant() {
-    for constant in [7, 4_321] {
+    let rows = create_rows(500_000);
+    for (proved_plan, constant) in [
+        (&PROVED_PLAN, 7),
+        (&PROVED_PLAN, 4_321),
+        (&PROVED_SCAN, 7),
+        (&PROVED_SCAN, 4_321),
+    ] {
         let sql = format!("SELECT * FROM test_table WHERE hundreds = {constant}");
 
-        let (expected, answer) =
-            run_both_ways(&PROVED_PLAN, &[("test_table", &create_rows(500_000))], &sql);
+        let (expected, answer) = run_both_ways(proved_plan, &[("test_table", &rows)], &sql);
 
         let expected = sort_rows(&expected);
         assert!(expected.num_rows() > 0);
