@@ -59,9 +59,8 @@ use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers};
-#[cfg(not(verus_only))]
-use crate::scan::parquet_scan::ParquetScan;
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::aggregate::{aggregate, evaluate_group_key};
 use crate::sql::function::PivotFunction;
@@ -71,18 +70,20 @@ use crate::sql::operator::{evaluate_each, project, read_columns};
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 #[cfg(verus_only)]
-use dispatch::NoSeenMask;
 use dispatch::{
     AggregationKind, AggregationSlot, Compiled, CountSlot, RecordBatchOperatorSpec,
     RowKeyExtractor, stealable_fifo,
 };
+use dispatch::{DataFlowDispatcher, NoSeenMask};
+use parquet_engine::ParquetTable;
 use planner::types::{Type, physical_arrow_type};
+use std::sync::Arc;
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: answer_plan::<ParquetScan>,
+    create_chain: answer_plan,
 };
 
 verus! {
@@ -196,27 +197,31 @@ proof fn services_are_counted_like_rows(rows: Rows, key: Seq<usize>)
 }
 
 /// Reads the services of the log rows in `range`.
-fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: BoxedChain<RecordBatch>)
+fn read_services(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    range: TimeRange,
+) -> (services: BoxedChain<RecordBatch>)
     requires
-        is_log_table(table.row_groups()),
+        is_log_table(table.rows_by_row_group()),
         has_log_types(table.column_types()),
     ensures
-        services.worker_count() == table.worker_count(),
+        services.worker_count() == worker_count(*dispatcher),
         sends_types(services, seq![Type::Utf8]),
         forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == services.worker_count() && #[trigger] services.can_send(sent, is_finished)
                 ==> {
-                &&& rows_of_workers(sent).subset_of(services_in_range(table.row_groups(), range))
+                &&& rows_of_workers(sent).subset_of(services_in_range(table.rows_by_row_group(), range))
                 &&& is_finished ==> rows_of_workers(sent) == services_in_range(
-                    table.row_groups(),
+                    table.rows_by_row_group(),
                     range,
                 )
             },
 {
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let columns = vec![2, 1];
     assert(columns@ =~= scanned_columns());
-    let batches = scan_table(table, columns);
+    let batches = scan_table(dispatcher, table, columns);
     let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = Seq::new(
         worker_count as nat,
@@ -297,9 +302,10 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: BoxedChain
     services
 }
 
-pub fn answer_plan<T: Table>(
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -309,10 +315,10 @@ pub fn answer_plan<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -328,7 +334,7 @@ pub fn answer_plan<T: Table>(
             ),
 {
     let table = &tables[0];
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
     let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let range = TimeRange { start, end };
@@ -345,7 +351,7 @@ pub fn answer_plan<T: Table>(
         assert(accepts_table_types(0, table.column_types()));
         assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
-    let services = RecordBatchOperatorSpec::from_spec(read_services(table, range));
+    let services = RecordBatchOperatorSpec::from_spec(read_services(dispatcher, table, range));
     let count_type = physical_arrow_type(&Type::Int64);
     let count = AggregationSlot::new(AggregationKind::CountStar, 0, count_type);
     let schema = create_row_key_schema(vec![physical_arrow_type(&Type::Utf8)], vec![true]);

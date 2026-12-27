@@ -9,11 +9,15 @@ use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
-use crate::scan::scan_operators::Table;
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
+#[cfg(verus_only)]
+use parquet_engine::ParquetTable;
+#[cfg(verus_only)]
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -32,15 +36,8 @@ pub open spec fn table_rows(table: Seq<Seq<Row>>) -> Rows
 }
 
 /// The rows of each table.
-pub open spec fn rows_of_tables<T: Table>(tables: Seq<T>) -> Seq<Rows> {
-    tables.map_values(|table: T| table_rows(table.row_groups()))
-}
-
-/// Whether the same workers scan all tables.
-pub open spec fn have_same_workers<T: Table>(tables: Seq<T>) -> bool {
-    forall|table: int|
-        0 <= table < tables.len() ==> (#[trigger] tables[table]).worker_count()
-            == tables[0].worker_count()
+pub open spec fn rows_of_tables(tables: Seq<Arc<ParquetTable>>) -> Seq<Rows> {
+    tables.map_values(|table: Arc<ParquetTable>| table_rows(table.rows_by_row_group()))
 }
 
 /// The rows all workers sent.

@@ -55,9 +55,8 @@ use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
-#[cfg(not(verus_only))]
-use crate::scan::parquet_scan::ParquetScan;
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::aggregate::aggregate;
 #[cfg(verus_only)]
@@ -68,13 +67,15 @@ use crate::sql::operator::{evaluate_each, filter, passes_all, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
-use dispatch::{return_to_worker_mpsc, stealable_fifo};
+use dispatch::{DataFlowDispatcher, return_to_worker_mpsc, stealable_fifo};
+use parquet_engine::ParquetTable;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: answer_plan::<ParquetScan>,
+    create_chain: answer_plan,
 };
 
 verus! {
@@ -272,9 +273,10 @@ proof fn merged_summaries_are_the_answer(
 }
 
 /// Returns the rows that the plan returns.
-pub fn answer_plan<T: Table>(
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -284,10 +286,10 @@ pub fn answer_plan<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -303,7 +305,7 @@ pub fn answer_plan<T: Table>(
             ),
 {
     let table = &tables[0];
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
     let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let width = constants.read_column::<i64>(2).read(0).unwrap();
@@ -323,7 +325,7 @@ pub fn answer_plan<T: Table>(
             panel,
         );
     }
-    let batches = scan_table(table, columns);
+    let batches = scan_table(dispatcher, table, columns);
     let worker_count = batches.dispatcher().worker_count();
     let ghost sum_definitions = summing(panel, worker_count as nat);
     let ghost merge_definitions = merging(panel, worker_count as nat);

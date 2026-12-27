@@ -4,12 +4,10 @@ mod common;
 
 use arrow_array::RecordBatch;
 use common::{ROWS_PER_ROW_GROUP, create_rows, sort_rows, write_table};
-use dispatch::{Dispatch, copy_out};
-use parquet_engine::ParquetTable;
+use dispatch::{Dispatch, Projection, copy_out};
+use parquet_engine::{ParquetTable, QueryRowGroupMetadata, RowSelection};
 use sql_semantics::examples::return_rows::turn_pages_into_rows;
-use sql_semantics::scan::parquet_scan::ParquetScan;
-use sql_semantics::scan::scan_operators::Table;
-use sql_semantics::scan::table_reads::{ReadRequest, RowSelection};
+use sql_semantics::scan::request_injector::RequestInjector;
 use std::ops::Range;
 use std::sync::Arc;
 use vstd::prelude::Ghost;
@@ -19,38 +17,38 @@ use vstd::prelude::Ghost;
 fn scan(
     dispatch: &Dispatch,
     table: &Arc<ParquetTable>,
-    first: Vec<ReadRequest>,
-    sent: Vec<ReadRequest>,
+    first: Vec<QueryRowGroupMetadata>,
+    sent: Vec<QueryRowGroupMetadata>,
 ) -> Vec<(Vec<usize>, RecordBatch)> {
-    let scan = ParquetScan::new(dispatch.dispatcher(), table.clone()).unwrap();
-    let (injector, mut senders) = scan.create_injector(first, Ghost::assume_new());
+    let dispatcher = dispatch.dispatcher();
+    let (injector, mut senders) =
+        RequestInjector::create(dispatcher, table, first, Ghost::assume_new());
     for request in sent {
         senders[0].send(request);
     }
     for sender in &mut senders {
         sender.close();
     }
-    let batches = turn_pages_into_rows(
-        scan.read_pages(injector),
-        scan.create_range_cutters(),
-        scan.create_decoders(),
-        Ghost::assume_new(),
-        Ghost::assume_new(),
-    );
+    let batches = turn_pages_into_rows(injector.read_pages(dispatcher), Ghost::assume_new());
     let batches = batches.map_each(|located| {
-        let columns = located.location.request.columns().to_vec();
-        Ok((columns, copy_out(&located.batch)?))
+        let columns = &located.location.request.projection().column_indices;
+        Ok((columns.clone(), copy_out(&located.batch)?))
     });
     batches.collect().unwrap()
 }
 
-fn request_row_groups(row_groups: Range<usize>) -> Vec<ReadRequest> {
-    let requests = row_groups.map(|row_group| ReadRequest {
-        row_group,
-        columns: vec![0, 1, 2],
-        selection: RowSelection::All,
-    });
-    requests.collect()
+/// Requests `columns` of all rows of each row group.
+fn request_row_groups(
+    table: &ParquetTable,
+    row_groups: Range<usize>,
+    columns: Vec<usize>,
+) -> Vec<QueryRowGroupMetadata> {
+    let columns = Arc::new(Projection::columns(columns));
+    row_groups
+        .map(|row_group| {
+            QueryRowGroupMetadata::new(table, row_group, RowSelection::All, columns.clone())
+        })
+        .collect()
 }
 
 #[test]
@@ -58,8 +56,9 @@ fn reads_the_initial_requests_after_closing() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(3 * ROWS_PER_ROW_GROUP);
     let (_directory, table) = write_table(&dispatch, &rows);
+    let requests = request_row_groups(&table, 0..3, vec![0, 1, 2]);
 
-    let batches = scan(&dispatch, &table, request_row_groups(0..3), vec![]);
+    let batches = scan(&dispatch, &table, requests, vec![]);
     dispatch.exit();
 
     let batches: Vec<_> = batches.into_iter().map(|(_, batch)| batch).collect();
@@ -71,8 +70,9 @@ fn reads_what_a_worker_sent_before_closing() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(12 * ROWS_PER_ROW_GROUP);
     let (_directory, table) = write_table(&dispatch, &rows);
+    let requests = request_row_groups(&table, 0..12, vec![0, 1, 2]);
 
-    let batches = scan(&dispatch, &table, vec![], request_row_groups(0..12));
+    let batches = scan(&dispatch, &table, vec![], requests);
     dispatch.exit();
 
     let batches: Vec<_> = batches.into_iter().map(|(_, batch)| batch).collect();
@@ -84,13 +84,10 @@ fn a_batch_has_its_request_when_two_begin_with_the_same_column() {
     let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = create_rows(20_000);
     let (_directory, table) = write_table(&dispatch, &rows);
-    let requests = [vec![0, 1], vec![0, 2]].map(|columns| ReadRequest {
-        row_group: 0,
-        columns,
-        selection: RowSelection::All,
-    });
+    let requests =
+        [vec![0, 1], vec![0, 2]].map(|columns| request_row_groups(&table, 0..1, columns));
 
-    let batches = scan(&dispatch, &table, requests.into(), vec![]);
+    let batches = scan(&dispatch, &table, requests.concat(), vec![]);
     dispatch.exit();
 
     for columns in [vec![0, 1], vec![0, 2]] {

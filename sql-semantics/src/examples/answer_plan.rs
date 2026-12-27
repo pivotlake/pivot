@@ -22,9 +22,8 @@ use crate::pipeline::column_value::is_null_or;
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{rows_of_tables, rows_of_workers, table_rows};
-#[cfg(not(verus_only))]
-use crate::scan::parquet_scan::ParquetScan;
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression, evaluate};
 use crate::sql::function::PivotFunction;
@@ -33,6 +32,9 @@ use crate::sql::operator::{evaluate_each, filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
+use dispatch::DataFlowDispatcher;
+use parquet_engine::ParquetTable;
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -40,13 +42,13 @@ use vstd::prelude::*;
 #[cfg(not(verus_only))]
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: answer_plan::<ParquetScan>,
+    create_chain: answer_plan,
 };
 
 #[cfg(not(verus_only))]
 pub const PROVED_SCAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: scan_for_plan::<ParquetScan>,
+    create_chain: scan_for_plan,
 };
 
 verus! {
@@ -191,9 +193,9 @@ proof fn query_returns_the_rows_of_the_plan(
 }
 
 /// The query that returns the rows of the plan, for the constants of the plan.
-fn read_query<T: Table>(
+fn read_query(
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (query: IntegerEquals)
     requires
@@ -203,10 +205,10 @@ fn read_query<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -215,8 +217,8 @@ fn read_query<T: Table>(
             ),
     ensures
         query.accepts_types(tables[0].column_types()),
-        accepts_table(query, tables[0].row_groups()),
-        query.expected_output(table_rows(tables[0].row_groups())) == plan_output(
+        accepts_table(query, tables[0].rows_by_row_group()),
+        query.expected_output(table_rows(tables[0].rows_by_row_group())) == plan_output(
             rows_of_tables(tables@),
             constants.rows()[0],
             functions@,
@@ -227,10 +229,10 @@ fn read_query<T: Table>(
     let query = IntegerEquals { column: 1, constant, column_count: 3 };
     proof {
         assert(accepts_table_types(0, tables[0].column_types()));
-        assert(accepts_table(query, table.row_groups()));
+        assert(accepts_table(query, table.rows_by_row_group()));
         query_returns_the_rows_of_the_plan(
             query,
-            table.row_groups(),
+            table.rows_by_row_group(),
             rows_of_tables(tables@),
             constants.rows()[0],
             functions@,
@@ -240,9 +242,10 @@ fn read_query<T: Table>(
 }
 
 /// Returns the rows that the plan returns, and only reads the other columns of rows that pass.
-pub fn answer_plan<T: Table>(
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -252,10 +255,10 @@ pub fn answer_plan<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -270,13 +273,14 @@ pub fn answer_plan<T: Table>(
                 functions@,
             ),
 {
-    answer_query(read_query(constants, tables, functions), &tables[0])
+    answer_query(dispatcher, read_query(constants, tables, functions), &tables[0])
 }
 
 /// Returns the rows that the plan returns, with pivot's scan and a filter.
-pub fn scan_for_plan<T: Table>(
+pub fn scan_for_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -286,10 +290,10 @@ pub fn scan_for_plan<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -304,7 +308,7 @@ pub fn scan_for_plan<T: Table>(
                 functions@,
             ),
 {
-    scan_and_filter(read_query(constants, tables, functions), &tables[0])
+    scan_and_filter(dispatcher, read_query(constants, tables, functions), &tables[0])
 }
 
 } // verus!

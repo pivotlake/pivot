@@ -31,12 +31,15 @@ use crate::pipeline::chain::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, Taken, builds};
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
-use dispatch::stealable_fifo;
+use dispatch::{DataFlowDispatcher, stealable_fifo};
+use parquet_engine::ParquetTable;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -113,30 +116,31 @@ proof fn sent_counts_are_right(
 
 /// Counts the log rows in `range`. The counts of a service are for the same one of the first
 /// `merging_worker_count` workers.
-pub fn count_on_all_workers<T: Table>(
-    table: &T,
+pub fn count_on_all_workers(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
     range: TimeRange,
     merging_worker_count: usize,
 ) -> (counts: BoxedChain<PartialCounts>)
     requires
-        is_log_table(table.row_groups()),
+        is_log_table(table.rows_by_row_group()),
         has_log_types(table.column_types()),
         merging_worker_count > 0,
     ensures
-        counts.worker_count() == table.worker_count(),
+        counts.worker_count() == worker_count(*dispatcher),
         forall|sent: Seq<Seq<PartialCounts>>, is_finished: bool|
             sent.len() == counts.worker_count() && #[trigger] counts.can_send(sent, is_finished)
                 ==> are_partial_counts_of(
                 sent,
-                rows_in_range(table.row_groups(), range),
+                rows_in_range(table.rows_by_row_group(), range),
                 merging_worker_count as int,
                 is_finished,
             ),
 {
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let columns = vec![2, 1];
     assert(columns@ =~= scanned_columns());
-    let batches = scan_table(table, columns);
+    let batches = scan_table(dispatcher, table, columns);
     let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = counting(range, worker_count as nat, merging_worker_count);
     let mut counters: Vec<CountServicesFactory> = Vec::new();

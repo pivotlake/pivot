@@ -46,20 +46,27 @@ use crate::pipeline::operator::{
 use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
-use crate::scan::scan_condition::ScanCondition;
 #[cfg(verus_only)]
-use crate::scan::scan_condition::condition_expressions;
-use crate::scan::scan_operators::Table;
+use crate::scan::parquet_table::Table;
+use crate::scan::predicate::create_predicate;
+#[cfg(verus_only)]
+use crate::scan::predicate::{ScanPredicate, conditions_of};
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
-use crate::sql::operator::{evaluate_each, filter, passes_all, read_columns};
+use crate::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 use dispatch::{
-    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
-    stealable_fifo,
+    Built, DataFlowDispatcher, OperatorBuildContext, OperatorIO, Projection, Sender, Unary,
+    UnaryFactory, UnaryResult, stealable_fifo,
 };
+#[cfg(verus_only)]
+use parquet_engine::ScanEqualityPredicate;
+use parquet_engine::{
+    ParquetTable, PushedPredicate, equality_predicates, table_input_with_filter_and_eq_predicates,
+};
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -266,41 +273,59 @@ proof fn kept_rows_are_the_passing_rows(
 }
 
 /// Reading all columns gives the rows as they are.
-proof fn all_columns_are_read(query: IntegerEquals, table: Seq<Seq<Row>>, columns: Seq<usize>)
+proof fn all_columns_are_read(query: IntegerEquals, rows: Rows, columns: Seq<usize>)
     requires
-        accepts_table(query, table),
+        forall|row: Row| #[trigger] rows.count(row) > 0 ==> query.accepts(row),
         columns == Seq::new(query.column_count as nat, |column: int| column as usize),
     ensures
-        rows_with_columns(table, columns) == table_rows(table),
-        forall|row: Row| #[trigger]
-            rows_with_columns(table, columns).count(row) > 0 ==> query.accepts(row),
-        forall|row_group: int, i: int|
-            0 <= row_group < table.len() && 0 <= i < table[row_group].len() ==> pick_columns(
-                #[trigger] table[row_group][i],
-                columns,
-            ) == table[row_group][i],
+        project(rows, read_columns(columns)) == rows,
 {
-    assert forall|row_group: int, i: int|
-        0 <= row_group < table.len() && 0 <= i < table[row_group].len() implies pick_columns(
-        #[trigger] table[row_group][i],
-        columns,
-    ) == table[row_group][i] by {
-        assert(query.accepts(table[row_group][i]));
-        assert(pick_columns(table[row_group][i], columns) =~= table[row_group][i]);
-    }
-    let rows = rows_with_columns(table, columns);
-    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies query.accepts(row) by {
-        scanned_rows_are_from_the_table(table, columns, row);
-    }
-    a_scan_is_a_projection(table, columns);
-    every_row_is_accepted(query, table);
-    assert forall|row: Row| #[trigger] table_rows(table).count(row) > 0 implies evaluate_each(
+    assert forall|row: Row| #[trigger] rows.count(row) > 0 implies evaluate_each(
         read_columns(columns),
         row,
     ) == row by {
         assert(evaluate_each(read_columns(columns), row) =~= row);
     }
-    all_columns_are_the_row(table_rows(table), read_columns(columns));
+    all_columns_are_the_row(rows, read_columns(columns));
+}
+
+/// The rows that pass are all among those that a scan with `predicates` has to return.
+proof fn passing_rows_are_needed(
+    query: IntegerEquals,
+    all: Rows,
+    left: Rows,
+    predicates: Seq<PushedPredicate>,
+    equal: Seq<ScanEqualityPredicate>,
+)
+    requires
+        forall|i: int|
+            0 <= i < predicates.len() ==> (#[trigger] predicates[i]).condition()
+                == query.conditions()[0],
+        forall|i: int|
+            0 <= i < equal.len() ==> conditions_of(predicates).contains(
+                (#[trigger] equal[i]).condition(),
+            ),
+        filter(all, conditions_of(predicates)).subset_of(left),
+    ensures
+        filter(all, query.conditions()).subset_of(filter(left, conditions_of(equal))),
+{
+    let passing = filter(all, query.conditions());
+    assert forall|row: Row| #[trigger] passing.count(row) <= filter(
+        left,
+        conditions_of(equal),
+    ).count(row) by {
+        if passes_all(query.conditions(), row) {
+            assert(passes_all(conditions_of(predicates), row));
+            assert(filter(all, conditions_of(predicates)).count(row) <= left.count(row));
+            assert forall|i: int| 0 <= i < equal.len() implies conditions_of(equal)[i]
+                == query.conditions()[0] by {
+                let given = conditions_of(predicates);
+                assert(given.contains(equal[i].condition()));
+                assert(given[given.index_of(equal[i].condition())] == equal[i].condition());
+            }
+            assert(passes_all(conditions_of(equal), row));
+        }
+    }
 }
 
 proof fn every_row_is_accepted(query: IntegerEquals, table: Seq<Seq<Row>>)
@@ -349,40 +374,56 @@ fn list_columns(column_count: usize) -> (columns: Vec<usize>)
 }
 
 /// The chain that answers `query`.
-pub fn scan_and_filter<T: Table>(
+pub fn scan_and_filter(
+    dispatcher: &DataFlowDispatcher,
     query: IntegerEquals,
-    table: &T,
+    table: &Arc<ParquetTable>,
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
-        accepts_table(query, table.row_groups()),
+        accepts_table(query, table.rows_by_row_group()),
         query.accepts_types(table.column_types()),
     ensures
         forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == query.expected_output(
-                table_rows(table.row_groups()),
+                table_rows(table.rows_by_row_group()),
             ),
 {
-    let ghost row_groups = table.row_groups();
-    let ghost all = table_rows(row_groups);
+    let ghost all = table_rows(table.rows_by_row_group());
     let columns = list_columns(query.column_count);
-    let equals = ScanCondition::new(query.column, CompareType::Equal, query.constant);
-    let conditions = vec![equals];
     let ghost read = columns@;
-    let ghost given = condition_expressions(conditions@);
-    proof {
-        all_columns_are_read(query, row_groups, read);
-        a_scan_is_a_projection(row_groups, read);
-        assert(given =~= query.conditions());
-        assert(pick_columns(table.column_types(), read) =~= table.column_types());
-        assert forall|row_group: int, i: int|
-            0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies {
-            &&& has_columns(#[trigger] row_groups[row_group][i], read)
-            &&& equals.can_compare(pick_columns(row_groups[row_group][i], read))
-        } by {
-            assert(query.accepts(row_groups[row_group][i]));
-        }
+    let mut predicates: Vec<PushedPredicate> = Vec::new();
+    if let Some(equals) = create_predicate(
+        table,
+        query.column,
+        CompareType::Equal,
+        query.constant,
+    ) {
+        predicates.push(equals);
     }
-    let batches = table.scan(columns, conditions);
+    let pruned = Arc::new(table.prune_row_groups(&predicates));
+    let equal = Arc::new(equality_predicates(&predicates));
+    let ghost left = table_rows(pruned.rows_by_row_group());
+    let ghost needed = filter(left, conditions_of(equal@));
+    proof {
+        every_row_is_accepted(query, table.rows_by_row_group());
+        assert forall|row: Row| #[trigger] left.count(row) > 0 implies query.accepts(row) by {
+            assert(all.count(row) > 0);
+        }
+        all_columns_are_read(query, left, read);
+        all_columns_are_read(query, needed, read);
+        passing_rows_are_needed(query, all, left, predicates@, equal@);
+        assert(pick_columns(table.column_types(), read) =~= table.column_types());
+    }
+    let projection = Projection { column_indices: columns, extracts: Vec::new() };
+    let batches = table_input_with_filter_and_eq_predicates(
+        dispatcher,
+        &pruned,
+        projection,
+        false,  // add_row_group_metadata
+        None,
+        None,
+        equal,
+    ).into_spec();
     let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = Seq::new(worker_count as nat, |w: int| keeps_rows(query));
     let mut filters: Vec<KeepRowsFactory> = Vec::new();
@@ -437,7 +478,7 @@ pub fn scan_and_filter<T: Table>(
                 };
             assert(arrives_at_any_worker(scanned, received, true));
             kept_rows_are_the_passing_rows(query, scanned, received, sent);
-            assert(filter(all, given) == all.filter(passes_query(query)));
+            assert(filter(all, query.conditions()) == all.filter(passes_query(query)));
             filter_does_not_need_failing_rows(
                 rows_of_workers(scanned),
                 all,

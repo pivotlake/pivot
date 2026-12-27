@@ -51,10 +51,9 @@ use crate::pipeline::operator::{OperatorDefinition, Taken, UnarySpec, all_rows};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
-use crate::query::{have_same_workers, rows_of_tables, rows_of_workers, table_rows};
-#[cfg(not(verus_only))]
-use crate::scan::parquet_scan::ParquetScan;
-use crate::scan::scan_operators::Table;
+use crate::query::{rows_of_tables, rows_of_workers, table_rows};
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
 use crate::sql::function::PivotFunction;
@@ -64,7 +63,9 @@ use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_array::RecordBatch;
-use dispatch::stealable_fifo;
+use dispatch::{DataFlowDispatcher, stealable_fifo};
+use parquet_engine::ParquetTable;
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -72,7 +73,7 @@ use vstd::prelude::*;
 #[cfg(not(verus_only))]
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: answer_plan::<ParquetScan>,
+    create_chain: answer_plan,
 };
 
 verus! {
@@ -156,14 +157,14 @@ proof fn found_teams_are_the_answer(
     have_the_same_rows(received.flatten_alt(), items.flatten_alt(), rows_in_item());
 }
 
-proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
+proof fn tables_can_be_read(tables: Seq<Arc<ParquetTable>>)
     requires
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -171,17 +172,17 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
                 (#[trigger] tables[table]).column_types(),
             ),
     ensures
-        has_rows_to_join::<Request>(tables[0].row_groups(), request_columns()),
-        has_rows_to_join::<Service>(tables[1].row_groups(), service_columns()),
+        has_rows_to_join::<Request>(tables[0].rows_by_row_group(), request_columns()),
+        has_rows_to_join::<Service>(tables[1].rows_by_row_group(), service_columns()),
 {
-    let (requests, services) = (tables[0].row_groups(), tables[1].row_groups());
+    let (requests, services) = (tables[0].rows_by_row_group(), tables[1].rows_by_row_group());
     assert forall|row_group: int, i: int|
         0 <= row_group < requests.len() && 0 <= i < requests[row_group].len() implies {
         let row = #[trigger] requests[row_group][i];
         &&& has_columns(row, request_columns())
         &&& Request::is_readable(pick_columns(row, request_columns()))
     } by {
-        let row = tables[0].row_groups()[row_group][i];
+        let row = tables[0].rows_by_row_group()[row_group][i];
         assert(accepts_row(0, row));
         let picked = pick_columns(row, request_columns());
         assert(picked[0] == row[1] && picked[1] == row[0]);
@@ -192,7 +193,7 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
         &&& has_columns(row, service_columns())
         &&& Service::is_readable(pick_columns(row, service_columns()))
     } by {
-        let row = tables[1].row_groups()[row_group][i];
+        let row = tables[1].rows_by_row_group()[row_group][i];
         assert(accepts_row(1, row));
         let picked = pick_columns(row, service_columns());
         assert(picked[0] == row[0] && picked[1] == row[1]);
@@ -200,9 +201,10 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
 }
 
 /// Returns the rows that the plan returns.
-pub fn answer_plan<T: Table>(
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -211,12 +213,11 @@ pub fn answer_plan<T: Table>(
         accepts_constant_types(constants.column_types()),
         accepts_functions(functions@),
         tables.len() == table_count(),
-        have_same_workers(tables@),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -231,8 +232,8 @@ pub fn answer_plan<T: Table>(
                 functions@,
             ),
 {
-    let ghost all_requests = rows_with_columns(tables[0].row_groups(), request_columns());
-    let ghost all_services = rows_with_columns(tables[1].row_groups(), service_columns());
+    let ghost all_requests = rows_with_columns(tables[0].rows_by_row_group(), request_columns());
+    let ghost all_services = rows_with_columns(tables[1].rows_by_row_group(), service_columns());
     let ghost (requests, services) = (
         all_requests.filter(has_key()),
         all_services.filter(has_key()),
@@ -244,15 +245,15 @@ pub fn answer_plan<T: Table>(
         assert(pick_columns(requested, request_columns()) =~= Request::row_types());
         assert(pick_columns(serviced, service_columns()) =~= Service::row_types());
     }
-    let worker_count = tables[0].count_workers();
+    let worker_count = dispatcher.worker_count();
     let columns = vec![0, 1];
     assert(columns@ =~= service_columns());
-    let split_services = split_on_all_workers::<T, Service>(&tables[1], columns);
+    let split_services = split_on_all_workers::<Service>(dispatcher, &tables[1], columns);
     let service_tables = collect_on_all_workers(split_services, Ghost(services));
 
     let columns = vec![1, 0];
     assert(columns@ =~= request_columns());
-    let split_requests = split_on_all_workers::<T, Request>(&tables[0], columns);
+    let split_requests = split_on_all_workers::<Request>(dispatcher, &tables[0], columns);
     let ghost definitions = |all: Seq<ServiceTable>|
         finding_teams(services, worker_count as nat);
     let mut create = Vec::new();
@@ -327,11 +328,11 @@ pub fn answer_plan<T: Table>(
                 };
             assert(arrives_at_any_worker(split, received, true));
             found_teams_are_the_answer(split, received, services, sent);
-            scanned_rows_are_readable::<Request>(tables[0].row_groups(), request_columns());
-            scanned_rows_are_readable::<Service>(tables[1].row_groups(), service_columns());
+            scanned_rows_are_readable::<Request>(tables[0].rows_by_row_group(), request_columns());
+            scanned_rows_are_readable::<Service>(tables[1].rows_by_row_group(), service_columns());
             rows_without_key_do_not_matter(all_requests, all_services);
-            a_scan_is_a_projection(tables[0].row_groups(), request_columns());
-            a_scan_is_a_projection(tables[1].row_groups(), service_columns());
+            a_scan_is_a_projection(tables[0].rows_by_row_group(), request_columns());
+            a_scan_is_a_projection(tables[1].rows_by_row_group(), service_columns());
             assert(read_columns(request_columns()) =~= seq![
                 Expression::Column(1),
                 Expression::Column(0),

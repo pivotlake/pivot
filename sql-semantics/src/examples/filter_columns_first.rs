@@ -40,13 +40,15 @@ use crate::pipeline::operator::{
 };
 use crate::pipeline::operator::{Taken, create_error};
 use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 use crate::scan::request_injector::RequestSender;
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, select_initial_requests};
-use crate::scan::table_reads::{ReadRequest, Request, RowSelection};
+use crate::scan::table_reads::Request;
 #[cfg(verus_only)]
 use crate::scan::table_reads::{
-    RequestedRow, arrive_once, can_be_read, is_from_table, number_rows,
+    ReadRequest, RequestedRow, arrive_once, can_be_read, is_from_table, number_rows,
 };
 #[cfg(verus_only)]
 use crate::sql::operator::{filter, passes_all};
@@ -55,11 +57,14 @@ use crate::sql::value::Row;
 use crate::sql::value::Rows;
 use arrow_array::RecordBatch;
 use dispatch::{
-    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
-    WorkStatus,
+    Built, OperatorBuildContext, OperatorIO, Projection, Sender, Unary, UnaryError, UnaryFactory,
+    UnaryResult, WorkStatus,
 };
+use parquet_engine::{ParquetTable, QueryRowGroupMetadata, RowSelection};
+#[cfg(verus_only)]
 use planner::types::Type;
 use std::collections::HashMap;
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -84,6 +89,7 @@ pub ghost enum ReadFor {
 pub struct FilterColumnsFirst {
     allocator: SlabAllocator,
     query: IntegerEquals,
+    table: Arc<ParquetTable>,
     requests: RequestSender,
     /// What passed so far of the filtered column, by row group. Row groups nothing
     /// arrived of are not in it.
@@ -95,8 +101,6 @@ pub struct FilterColumnsFirst {
     arrived_count: usize,
     /// What was pending at the start.
     start: Ghost<TableReads<ReadFor>>,
-    /// The types of the columns of the table.
-    column_types: Ghost<Seq<Type>>,
     /// What is pending now.
     now: Ghost<TableReads<ReadFor>>,
     history: Ghost<Seq<Taken<LocatedBatch, RecordBatch>>>,
@@ -583,7 +587,7 @@ pub open spec fn owed_by(
 pub open spec fn owed(query: IntegerEquals, reads: TableReads<ReadFor>) -> Map<ReadFor, Rows> {
     Map::new(
         reads.pending.dom(),
-        |info: ReadFor| owed_by(query, reads.table, info, reads.pending[info]),
+        |info: ReadFor| owed_by(query, reads.rows(), info, reads.pending[info]),
     )
 }
 
@@ -606,7 +610,7 @@ pub open spec fn is_initial_request(
 /// Whether a request is for the other columns of exactly the rows of a row group that
 /// pass. The operator sends no other requests.
 pub open spec fn is_second_request(query: IntegerEquals, request: Request) -> bool {
-    let rows = request.table[request.row_group];
+    let rows = request.row_group_rows();
     let positions = request.positions;
     &&& query.column_count > 1
     &&& request.columns == other_columns(query)
@@ -625,8 +629,6 @@ pub open spec fn is_second_request(query: IntegerEquals, request: Request) -> bo
 pub ghost struct FilterColumnsFirstDefinition {
     pub query: IntegerEquals,
     pub start: TableReads<ReadFor>,
-    /// The types of the columns of the table.
-    pub column_types: Seq<Type>,
     /// All that the worker reads until the query ends.
     pub requests: Seq<Request>,
 }
@@ -638,7 +640,7 @@ impl FilterColumnsFirstDefinition {
             self.requests,
             false,
         )
-        &&& has_requested_types(batch, self.column_types)
+        &&& has_requested_types(batch)
     }
 
     pub open spec fn allows(
@@ -664,9 +666,9 @@ impl FilterColumnsFirstDefinition {
 /// Whether the worker reads what is pending at the start, and otherwise only requests
 /// the operator sends.
 pub open spec fn can_start(definition: FilterColumnsFirstDefinition, plan: RequestPlan) -> bool {
-    let FilterColumnsFirstDefinition { query, start, column_types, requests } = definition;
-    &&& accepts_table(query, start.table)
-    &&& query.accepts_types(column_types)
+    let FilterColumnsFirstDefinition { query, start, requests } = definition;
+    &&& accepts_table(query, start.rows())
+    &&& query.accepts_types(start.table.column_types())
     &&& plan.table == start.table
     &&& plan.can_follow == (|request: Request| is_second_request(query, request))
     &&& plan.initial_requests.len() <= usize::MAX
@@ -674,7 +676,7 @@ pub open spec fn can_start(definition: FilterColumnsFirstDefinition, plan: Reque
         plan.initial_requests.contains(request) ==> request.columns == seq![query.column]
     &&& forall|info: ReadFor| #[trigger]
         start.pending.contains_key(info) ==> {
-            &&& is_initial_request(query, start.table, info, start.pending[info])
+            &&& is_initial_request(query, start.rows(), info, start.pending[info])
             &&& plan.initial_requests.contains(start.request(info))
             &&& requests.contains(start.request(info))
         }
@@ -706,8 +708,8 @@ proof fn initial_requests_are_taken(definition: FilterColumnsFirstDefinition, pl
     assert forall|info: ReadFor, other: ReadFor|
         pending.contains(info) && pending.contains(other) && #[trigger] request_of(info)
             == #[trigger] request_of(other) implies info == other by {
-        assert(is_initial_request(query, start.table, info, start.pending[info]));
-        assert(is_initial_request(query, start.table, other, start.pending[other]));
+        assert(is_initial_request(query, start.rows(), info, start.pending[info]));
+        assert(is_initial_request(query, start.rows(), other, start.pending[other]));
     }
     vstd::set_lib::lemma_map_size(pending, pending.map(request_of), request_of);
     assert(pending.map(request_of).subset_of(taken)) by {
@@ -729,7 +731,7 @@ spec fn requested_row(request: Request, i: int) -> RequestedRow {
     RequestedRow {
         request,
         index: i,
-        row: pick_columns(request.table[request.row_group][request.positions[i]], request.columns),
+        row: pick_columns(request.row_group_rows()[request.positions[i]], request.columns),
     }
 }
 
@@ -791,6 +793,20 @@ proof fn second_requests_are_unique(query: IntegerEquals, first: Request, second
     ensures
         first == second,
 {
+    assert forall|i: int| 0 <= i < first.positions.len() implies second.positions.contains(
+        #[trigger] first.positions[i],
+    ) by {
+        let position = first.positions[i];
+        assert(passes(query)(first.row_group_rows()[position]));
+        assert(passes(query)(second.row_group_rows()[position]));
+    }
+    assert forall|i: int| 0 <= i < second.positions.len() implies first.positions.contains(
+        #[trigger] second.positions[i],
+    ) by {
+        let position = second.positions[i];
+        assert(passes(query)(second.row_group_rows()[position]));
+        assert(passes(query)(first.row_group_rows()[position]));
+    }
     ascending_positions_are_unique(first.positions, second.positions);
 }
 
@@ -846,38 +862,33 @@ proof fn second_request_reads_other_columns(query: IntegerEquals, request: Reque
 proof fn other_columns_can_be_requested(
     query: IntegerEquals,
     now: TableReads<ReadFor>,
-    request: WithInfo<ReadFor, ReadRequest>,
+    request: WithInfo<ReadFor, QueryRowGroupMetadata>,
     positions: Seq<u32>,
 )
     requires
-        accepts_table(query, now.table),
+        query.accepts_types(now.table.column_types()),
         query.column_count > 1,
-        request.item.row_group < now.table.len(),
+        request.item.request().table == now.table,
+        0 <= request.item.request().row_group < now.rows().len(),
         !now.pending.contains_key(request.info),
-        request.item.columns@ == other_columns(query),
-        request.item.view_in(now.table).positions == positions.map_values(
+        request.item.request().columns == other_columns(query),
+        request.item.request().positions == positions.map_values(
             |position: u32| position as int,
         ),
         positions.len() > 0,
         ({
-            let rows = now.table[request.item.row_group as int];
+            let rows = now.rows()[request.item.request().row_group as int];
             &&& rows.len() <= u32::MAX
             &&& are_passing_positions(positions, rows, passes(query), rows.len() as int)
         }),
     ensures
         now.can_read(request),
-        is_second_request(query, request.item.view_in(now.table)),
-        can_be_read(request.item.view_in(now.table)),
-        request.item.view_in(now.table).columns != seq![query.column],
+        is_second_request(query, request.item.request()),
+        can_be_read(request.item.request()),
+        request.item.request().columns != seq![query.column],
 {
-    let viewed = request.item.view_in(now.table);
-    let rows = now.table[viewed.row_group];
-    assert forall|row: int| 0 <= row < rows.len() implies has_columns(
-        #[trigger] rows[row],
-        viewed.columns,
-    ) by {
-        assert(query.accepts(rows[row]));
-    }
+    let viewed = request.item.request();
+    let rows = now.rows()[viewed.row_group];
     assert forall|position: int|
         0 <= position < rows.len() && #[trigger] passes(query)(
             rows[position],
@@ -893,7 +904,7 @@ proof fn other_columns_can_be_requested(
 proof fn request_adds_owed_rows(
     query: IntegerEquals,
     now: TableReads<ReadFor>,
-    request: WithInfo<ReadFor, ReadRequest>,
+    request: WithInfo<ReadFor, QueryRowGroupMetadata>,
     passing: Seq<Row>,
 )
     requires
@@ -901,7 +912,7 @@ proof fn request_adds_owed_rows(
         !now.pending.contains_key(request.info),
         ({
             let requested = now.after_read_requested(request);
-            passing == requested_rows(requested.table, requested.pending[request.info])
+            passing == requested_rows(requested.rows(), requested.pending[request.info])
         }),
         query.expected_output(passing.to_multiset()) == passing.to_multiset(),
     ensures
@@ -952,12 +963,12 @@ proof fn accepted_rows_are_new(
             0 <= k < batch.batch.rows().len() ==> is_new_row(
                 requests,
                 rows_of_batches(earlier).to_multiset(),
-                batch.location.request@,
+                batch.location.request.request(),
                 batch.location.first_row + k,
                 #[trigger] batch.batch.rows()[k],
             ),
 {
-    let request = batch.location.request@;
+    let request = batch.location.request.request();
     let new = rows_of_batch(batch);
     let arrived = rows_of_batches(earlier).to_multiset();
     let after = rows_of_batches(earlier.push(batch)).to_multiset();
@@ -1106,14 +1117,14 @@ proof fn link_after_request(
     now: TableReads<ReadFor>,
     sent: Seq<Request>,
     arrived: Multiset<RequestedRow>,
-    request: WithInfo<ReadFor, ReadRequest>,
+    request: WithInfo<ReadFor, QueryRowGroupMetadata>,
 )
     requires
         is_linked(definition, now, sent, arrived),
         now.can_read(request),
         ({
-            let row_group = request.item.row_group;
-            let viewed = request.item.view_in(now.table);
+            let row_group = request.item.request().row_group as usize;
+            let viewed = request.item.request();
             &&& request.info == ReadFor::OtherColumns { row_group }
             &&& is_second_request(definition.query, viewed)
             &&& definition.requests.contains(viewed)
@@ -1126,13 +1137,13 @@ proof fn link_after_request(
         is_linked(
             definition,
             now.after_read_requested(request),
-            sent.push(request.item.view_in(now.table)),
+            sent.push(request.item.request()),
             arrived,
         ),
 {
     broadcast use vstd::set_lib::range_set_properties;
 
-    let viewed = request.item.view_in(now.table);
+    let viewed = request.item.request();
     let after = now.after_read_requested(request);
     let all = sent.push(viewed);
     assert(all[sent.len() as int] == viewed);
@@ -1251,23 +1262,23 @@ proof fn arrival_reduces_owed(
         ({
             let pending = reads.pending[info];
             let missing = reads.missing_after(info, first_row, row_count);
-            let arrived = requested_rows(reads.table, pending).skip(first_row).take(
+            let arrived = requested_rows(reads.rows(), pending).skip(first_row).take(
                 row_count as int,
             );
             let left = owed_by(
                 definition,
-                reads.table,
+                reads.rows(),
                 info,
                 PendingRead { missing, ..pending },
             );
-            &&& owed_by(definition, reads.table, info, pending) == left.add(
+            &&& owed_by(definition, reads.rows(), info, pending) == left.add(
                 definition.expected_output(arrived.to_multiset()),
             )
             &&& missing.is_empty() ==> left == Multiset::<Row>::empty()
         }),
 {
     let pending = reads.pending[info];
-    let rows = requested_rows(reads.table, pending);
+    let rows = requested_rows(reads.rows(), pending);
     let arrived = rows.skip(first_row).take(row_count as int);
     let missing = reads.missing_after(info, first_row, row_count);
     assert(pending.missing.contains(first_row + (row_count - 1)));
@@ -1280,7 +1291,7 @@ proof fn arrival_reduces_owed(
         =~= definition.expected_output(missing_rows(rows, missing)).add(
         definition.expected_output(arrived.to_multiset()),
     ));
-    assert(requested_rows(reads.table, PendingRead { missing, ..pending }) =~= rows);
+    assert(requested_rows(reads.rows(), PendingRead { missing, ..pending }) =~= rows);
     if missing.is_empty() {
         missing_no_rows(rows, missing);
         assert(definition.expected_output(Multiset::empty()) =~= Multiset::empty());
@@ -1416,7 +1427,7 @@ fn add_to_positions(positions: &[u32], offset: u32) -> (moved: Vec<u32>)
 
 /// What the request a batch is for was sent for.
 spec fn info_of_batch(query: IntegerEquals, located: LocatedBatch) -> ReadFor {
-    let request = located.location.request@;
+    let request = located.location.request.request();
     let row_group = request.row_group as usize;
     if request.columns == seq![query.column] {
         ReadFor::FilteredColumn { row_group }
@@ -1445,9 +1456,9 @@ impl FilterColumnsFirst {
     closed spec fn knows(&self, reads: TableReads<ReadFor>, info: ReadFor) -> bool {
         let query = self.query;
         let pending = reads.pending[info];
-        let table_rows = reads.table[pending.row_group];
-        let requested = requested_rows(reads.table, pending);
-        &&& 0 <= pending.row_group < reads.table.len()
+        let table_rows = reads.rows()[pending.row_group];
+        let requested = requested_rows(reads.rows(), pending);
+        &&& 0 <= pending.row_group < reads.rows().len()
         &&& forall|i: int|
             0 <= i < pending.positions.len() ==> 0 <= #[trigger] pending.positions[i]
                 < table_rows.len()
@@ -1487,7 +1498,7 @@ impl FilterColumnsFirst {
     closed spec fn knows_all(&self, reads: TableReads<ReadFor>) -> bool {
         &&& hash_map_wf(&self.kept)
         &&& hash_map_wf(&self.gathered)
-        &&& accepts_table(self.query, reads.table)
+        &&& accepts_table(self.query, reads.rows())
         &&& forall|row_group: usize| #[trigger]
             self.kept@.contains_key(row_group) ==> reads.pending.contains_key(
                 ReadFor::OtherColumns { row_group },
@@ -1529,6 +1540,8 @@ impl FilterColumnsFirst {
         let query = self.query;
         let plan = self.requests.plan();
         &&& plan.table == self.now@.table
+        &&& *self.table == self.now@.table
+        &&& query.accepts_types(self.table.column_types())
         &&& plan.can_follow == (|request: Request| is_second_request(query, request))
         &&& forall|request: Request| #[trigger]
             plan.initial_requests.contains(request) ==> request.columns == seq![query.column]
@@ -1542,18 +1555,18 @@ impl FilterColumnsFirst {
         &self,
         before: Self,
         arrived: TableReads<ReadFor>,
-        request: Option<WithInfo<ReadFor, ReadRequest>>,
+        request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>,
     ) -> bool {
         &&& self.query == before.query
+        &&& self.table == before.table
         &&& self.start == before.start
-        &&& self.column_types == before.column_types
         &&& self.history == before.history
         &&& self.requests.plan() == before.requests.plan()
         &&& self.requests.requests() == before.requests.requests()
         &&& match request {
             Some(request) => {
-                let row_group = request.item.row_group;
-                let viewed = request.item.view_in(arrived.table);
+                let row_group = request.item.request().row_group as usize;
+                let viewed = request.item.request();
                 &&& arrived.can_read(request)
                 &&& request.info == ReadFor::OtherColumns { row_group }
                 &&& is_second_request(self.query, viewed)
@@ -1592,7 +1605,7 @@ impl FilterColumnsFirst {
         ensures
             result matches Ok(passed) ==> {
                 &&& final(self).is_consistent_with(sent_after(sent@, passed))
-                &&& exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+                &&& exists|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
                     final(self).went_on_from(
                         *old(self),
                         old(self).now@.after_arrival(
@@ -1609,7 +1622,7 @@ impl FilterColumnsFirst {
         let ghost arrived = before.after_arrival(info, first_row as int, batch.rows().len());
         let ghost query = self.query;
         let ghost pending = before.pending[info];
-        let ghost table_rows = before.table[row_group as int];
+        let ghost table_rows = before.rows()[row_group as int];
         let ghost missing = before.missing_after(info, first_row as int, batch.rows().len());
         let ghost owed_before = owed(query, before);
         let row_count = batch.count_rows();
@@ -1617,7 +1630,7 @@ impl FilterColumnsFirst {
             broadcast use vstd::set_lib::range_set_properties;
 
             assert(self.knows(before, info));
-            assert(requested_rows(before.table, pending) =~= table_rows);
+            assert(requested_rows(before.rows(), pending) =~= table_rows);
             take_one_out(owed_before, info);
             count_missing(before, info, first_row as int, batch.rows().len());
             if !self.gathered@.contains_key(row_group) {
@@ -1634,14 +1647,14 @@ impl FilterColumnsFirst {
                 assert(pending.missing.contains(row));
                 assert(pending.positions[row] == row);
                 assert(batch.rows()[i] == pick_columns(
-                    before.table[pending.row_group][pending.positions[row]],
+                    before.rows()[pending.row_group][pending.positions[row]],
                     pending.columns,
                 ));
             }
             assert forall|row: int| 0 <= row < table_rows.len() implies query.accepts(
                 #[trigger] table_rows[row],
             ) by {
-                assert(query.accepts(before.table[pending.row_group][row]));
+                assert(query.accepts(before.rows()[pending.row_group][row]));
             }
         }
         let mut gathered = match self.gathered.remove(&row_group) {
@@ -1683,7 +1696,7 @@ impl FilterColumnsFirst {
             let ghost waiting = *self;
             let passed = self.request_other_columns(row_group, gathered, sent);
             proof {
-                let request = choose|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+                let request = choose|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
                     self.went_on_from(waiting, arrived, request);
                 assert(self.went_on_from(*old(self), arrived, request));
             }
@@ -1696,7 +1709,7 @@ impl FilterColumnsFirst {
                         assert(missing =~= Set::empty());
                     }
                 }
-                assert(requested_rows(arrived.table, arrived.pending[info]) =~= table_rows);
+                assert(requested_rows(arrived.rows(), arrived.pending[info]) =~= table_rows);
                 assert(owed(query, arrived) =~= owed_before);
                 assert(arrived.pending.dom() =~= before.pending.dom());
                 assert(self.knows(arrived, info));
@@ -1725,13 +1738,13 @@ impl FilterColumnsFirst {
             old(self).counts_row_groups(),
             !old(self).requests.closed(),
             old(self).can_request_other_columns(row_group),
-            row_group < old(self).now@.table.len(),
+            row_group < old(self).now@.rows().len(),
             !old(self).now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
             !old(self).now@.pending.contains_key(ReadFor::OtherColumns { row_group }),
             ({
                 let query = old(self).query;
                 let now = old(self).now@;
-                let rows = now.table[row_group as int];
+                let rows = now.rows()[row_group as int];
                 &&& rows.len() <= u32::MAX
                 &&& gathered.is_right(query, rows, Set::empty())
                 &&& all_rows(sent@).to_multiset().add(
@@ -1740,7 +1753,7 @@ impl FilterColumnsFirst {
             }),
         ensures
             final(self).is_consistent_with(sent_after(sent@, passed)),
-            exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+            exists|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
                 final(self).went_on_from(*old(self), old(self).now@, request),
     {
         hide(passes_all);
@@ -1748,7 +1761,7 @@ impl FilterColumnsFirst {
 
         let ghost query = self.query;
         let ghost now = self.now@;
-        let ghost table_rows = now.table[row_group as int];
+        let ghost table_rows = now.rows()[row_group as int];
         let ghost owed_now = owed(query, now);
         if gathered.pieces.is_empty() {
             proof {
@@ -1767,7 +1780,7 @@ impl FilterColumnsFirst {
                 &&& query.accepts(#[trigger] passing[i])
                 &&& passes(query)(passing[i])
             } by {
-                assert(query.accepts(now.table[row_group as int][positions[i] as int]));
+                assert(query.accepts(now.rows()[row_group as int][positions[i] as int]));
             }
             assert(query.accepts(passing[0]));
         }
@@ -1803,7 +1816,7 @@ impl FilterColumnsFirst {
             old(self).can_request_other_columns(row_group),
             old(self).query.column < old(self).query.column_count,
             old(self).query.column_count > 1,
-            row_group < old(self).now@.table.len(),
+            row_group < old(self).now@.rows().len(),
             !old(self).now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
             !old(self).now@.pending.contains_key(ReadFor::OtherColumns { row_group }),
             positions.len() > 0,
@@ -1811,7 +1824,7 @@ impl FilterColumnsFirst {
             ({
                 let query = old(self).query;
                 let now = old(self).now@;
-                let rows = now.table[row_group as int];
+                let rows = now.rows()[row_group as int];
                 let passing = rows_at(rows, positions@);
                 &&& rows.len() <= u32::MAX
                 &&& are_passing_positions(positions@, rows, passes(query), rows.len() as int)
@@ -1823,7 +1836,7 @@ impl FilterColumnsFirst {
             }),
         ensures
             final(self).is_consistent_with(sent@),
-            exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+            exists|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
                 final(self).went_on_from(*old(self), old(self).now@, request),
     {
         hide(passes_all);
@@ -1831,20 +1844,21 @@ impl FilterColumnsFirst {
 
         let ghost query = self.query;
         let ghost now = self.now@;
-        let ghost passing = rows_at(now.table[row_group as int], positions@);
+        let ghost passing = rows_at(now.rows()[row_group as int], positions@);
         let columns = list_other_columns(&self.query);
         let _ = kept.count_rows();
         let rows_left = positions.len() as u32;
-        let request = ReadRequest {
+        let request = QueryRowGroupMetadata::new(
+            &self.table,
             row_group,
-            columns,
-            selection: RowSelection::Positions(positions),
-        };
+            RowSelection::Indices(positions.into()),
+            Arc::new(Projection { column_indices: columns, extracts: Vec::new() }),
+        );
         let ghost info = ReadFor::OtherColumns { row_group };
         let ghost request_with_info = WithInfo { info, item: request };
         let ghost requested = now.after_read_requested(request_with_info);
         proof {
-            let viewed = request.view_in(now.table);
+            let viewed = request.request();
             assert(viewed.positions =~= positions@.map_values(|position: u32| position as int));
             other_columns_can_be_requested(query, now, request_with_info, positions@);
         }
@@ -1854,7 +1868,7 @@ impl FilterColumnsFirst {
         proof {
             broadcast use vstd::set_lib::range_set_properties;
 
-            let rows = requested_rows(requested.table, requested.pending[info]);
+            let rows = requested_rows(requested.rows(), requested.pending[info]);
             assert(rows =~= passing);
             let start = self.start@.pending.dom();
             assert(start.difference(requested.pending.dom()) =~= start.difference(
@@ -1882,9 +1896,9 @@ impl FilterColumnsFirst {
     ) -> (result: Result<RecordBatch, UnaryError>)
         requires
             old(self).is_consistent_with(sent@),
-            old(self).query.accepts_types(old(self).column_types@),
+            old(self).query.accepts_types(old(self).now@.table.column_types()),
             batch.column_types() == pick_columns(
-                old(self).column_types@,
+                old(self).now@.table.column_types(),
                 other_columns(old(self).query),
             ),
             old(self).now@.can_arrive(
@@ -1912,7 +1926,7 @@ impl FilterColumnsFirst {
         let ghost missing = before.missing_after(info, first_row as int, batch.rows().len());
         let ghost query = self.query;
         let ghost pending = before.pending[info];
-        let ghost requested = requested_rows(before.table, pending);
+        let ghost requested = requested_rows(before.rows(), pending);
         let ghost rows = requested.skip(first_row as int).take(batch.rows().len() as int);
         let ghost owed_before = owed(query, before);
         assert(self.knows(before, info));
@@ -1938,7 +1952,7 @@ impl FilterColumnsFirst {
             } by {
                 assert(pending.missing.contains(first_row + i));
                 let position = pending.positions[first_row + i];
-                assert(query.accepts(before.table[pending.row_group][position]));
+                assert(query.accepts(before.rows()[pending.row_group][position]));
                 assert(passes(query)(requested[first_row + i]));
             }
         }
@@ -2005,7 +2019,7 @@ impl FilterColumnsFirst {
                 arrived.pending.contains_key(other) implies self.knows(arrived, other) by {
                 assert(old(self).knows(before, other));
                 if other == info {
-                    assert(requested_rows(arrived.table, arrived.pending[info]) =~= requested);
+                    assert(requested_rows(arrived.rows(), arrived.pending[info]) =~= requested);
                 }
             }
         }
@@ -2016,27 +2030,26 @@ impl FilterColumnsFirst {
         FilterColumnsFirstDefinition {
             query: self.query,
             start: self.start@,
-            column_types: self.column_types@,
             requests: self.requests.requests(),
         }
     }
 
     pub fn create(
         query: IntegerEquals,
+        table: Arc<ParquetTable>,
         requests: RequestSender,
         start: Ghost<TableReads<ReadFor>>,
-        column_types: Ghost<Seq<Type>>,
     ) -> (operator: Self)
         requires
             can_start(
                 FilterColumnsFirstDefinition {
                     query,
                     start: start@,
-                    column_types: column_types@,
                     requests: requests.requests(),
                 },
                 requests.plan(),
             ),
+            *table == start@.table,
             requests.sent().len() == 0,
             !requests.closed(),
         ensures
@@ -2044,7 +2057,6 @@ impl FilterColumnsFirst {
             operator.definition() == (FilterColumnsFirstDefinition {
                 query,
                 start: start@,
-                column_types: column_types@,
                 requests: requests.requests(),
             }).definition(),
             operator.history() == Seq::<Taken<LocatedBatch, RecordBatch>>::empty(),
@@ -2052,12 +2064,12 @@ impl FilterColumnsFirst {
         let operator = FilterColumnsFirst {
             allocator: SlabAllocator::new(false),
             query,
+            table,
             requests,
             gathered: HashMap::new(),
             kept: HashMap::new(),
             arrived_count: 0,
             start,
-            column_types,
             now: start,
             history: Ghost(Seq::empty()),
         };
@@ -2070,7 +2082,7 @@ impl FilterColumnsFirst {
             assert(start.pending.dom().difference(start.pending.dom()) =~= Set::empty());
             assert forall|info: ReadFor| #[trigger]
                 start.pending.contains_key(info) implies operator.knows(start, info) by {
-                assert(is_initial_request(query, start.table, info, start.pending[info]));
+                assert(is_initial_request(query, start.rows(), info, start.pending[info]));
             }
             assert(items_sent(history) =~= Seq::empty());
             assert(all_rows(Seq::<RecordBatch>::empty()) =~= Seq::empty());
@@ -2090,7 +2102,7 @@ impl FilterColumnsFirst {
                         i,
                     ))
             } by {
-                assert(is_initial_request(query, start.table, info, start.pending[info]));
+                assert(is_initial_request(query, start.rows(), info, start.pending[info]));
                 assert(can_be_read(start.request(info)));
                 assert(start.pending[info].missing.contains(0));
             }
@@ -2164,10 +2176,10 @@ impl FilterColumnsFirst {
             self.invariant(),
             (self.definition().accepts)(items_taken(self.history()), located),
             located.batch.rows().len() > 0,
-            located.location.request@.row_group <= usize::MAX,
+            located.location.request.request().row_group <= usize::MAX,
             info == info_of_batch(self.query, located),
             info is OtherColumns ==> self.kept@.contains_key(
-                located.location.request@.row_group as usize,
+                located.location.request.request().row_group as usize,
             ),
         ensures
             self.now@.can_arrive(
@@ -2175,13 +2187,13 @@ impl FilterColumnsFirst {
                 located.location.first_row as int,
                 located.batch.rows(),
             ),
-            self.now@.request(info) == located.location.request@,
+            self.now@.request(info) == located.location.request.request(),
             info is FilteredColumn ==> !is_second_request(self.query, self.now@.request(info)),
     {
         let earlier = items_taken(self.history@);
         let requests = self.requests.requests();
         let arrived = rows_of_batches(earlier).to_multiset();
-        let request = located.location.request@;
+        let request = located.location.request.request();
         let first_row = located.location.first_row;
         let rows = located.batch.rows();
         let (start, now) = (self.start@, self.now@);
@@ -2194,7 +2206,7 @@ impl FilterColumnsFirst {
             }
             let first = choose|info: ReadFor| #[trigger]
                 start.pending.contains_key(info) && start.request(info) == request;
-            assert(is_initial_request(self.query, start.table, first, start.pending[first]));
+            assert(is_initial_request(self.query, start.rows(), first, start.pending[first]));
             assert(first == info);
             if !now.pending.contains_key(info) {
                 assert(has_arrived(arrived, start.request(info), first_row + 0));
@@ -2205,14 +2217,14 @@ impl FilterColumnsFirst {
             if !is_second_request(self.query, request) {
                 let first = choose|info: ReadFor| #[trigger]
                     start.pending.contains_key(info) && start.request(info) == request;
-                assert(is_initial_request(self.query, start.table, first, start.pending[first]));
+                assert(is_initial_request(self.query, start.rows(), first, start.pending[first]));
             }
             let pending = now.request(info);
             assert(requests.contains(pending));
             if !is_second_request(self.query, pending) {
                 let first = choose|info: ReadFor| #[trigger]
                     start.pending.contains_key(info) && start.request(info) == pending;
-                assert(is_initial_request(self.query, start.table, first, start.pending[first]));
+                assert(is_initial_request(self.query, start.rows(), first, start.pending[first]));
                 assert(pending.columns[0] == self.query.column);
                 assert(other_columns(self.query)[0] != self.query.column);
             }
@@ -2222,7 +2234,7 @@ impl FilterColumnsFirst {
         assert forall|k: int| 0 <= k < rows.len() implies {
             &&& #[trigger] now.pending[info].missing.contains(first_row + k)
             &&& rows[k] == pick_columns(
-                now.table[now.pending[info].row_group][now.pending[info].positions[first_row + k]],
+                now.rows()[now.pending[info].row_group][now.pending[info].positions[first_row + k]],
                 now.pending[info].columns,
             )
         } by {
@@ -2276,12 +2288,12 @@ impl FilterColumnsFirst {
                 )
             },
     {
-        let columns = located.location.request.columns();
+        let columns = located.location.request.projection().column_indices.as_slice();
         if columns.len() == 1 && columns[0] == self.query.column {
             assert(columns@ =~= seq![self.query.column]);
             return self.handle_filtered_column(located);
         }
-        let row_group = located.location.request.row_group();
+        let row_group = located.location.request.index();
         if !self.kept.contains_key(&row_group) {
             return Err(create_error("rows came back that were not asked for"));
         }
@@ -2296,7 +2308,7 @@ impl FilterColumnsFirst {
             old(self).invariant(),
             located.batch.rows().len() > 0,
             (old(self).definition().accepts)(items_taken(old(self).history()), located),
-            located.location.request@.columns == seq![old(self).query.column],
+            located.location.request.request().columns == seq![old(self).query.column],
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
@@ -2311,8 +2323,9 @@ impl FilterColumnsFirst {
         let ghost sent = items_sent(self.history@);
         let LocatedBatch { location, batch } = located;
         let Location { request, first_row, .. } = location;
-        let row_group = request.row_group();
-        let requested_count = request.count_rows();
+        let row_group = request.index();
+        // The filtered column is requested of all rows.
+        let requested_count = request.num_rows() as u32;
         proof {
             self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
             self.nothing_was_requested_for(row_group);
@@ -2341,8 +2354,8 @@ impl FilterColumnsFirst {
             old(self).invariant(),
             located.batch.rows().len() > 0,
             (old(self).definition().accepts)(items_taken(old(self).history()), located),
-            located.location.request@.columns != seq![old(self).query.column],
-            old(self).kept@.contains_key(located.location.request@.row_group as usize),
+            located.location.request.request().columns != seq![old(self).query.column],
+            old(self).kept@.contains_key(located.location.request.request().row_group as usize),
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
@@ -2357,7 +2370,7 @@ impl FilterColumnsFirst {
         let ghost sent = items_sent(self.history@);
         let LocatedBatch { location, batch } = located;
         let Location { request, first_row, .. } = location;
-        let row_group = request.row_group();
+        let row_group = request.index();
         proof {
             self.accepted_rows_can_arrive(taken_in, info_of_batch(self.query, taken_in));
         }
@@ -2438,12 +2451,12 @@ impl FilterColumnsFirst {
     /// Whether both are the same but for their history.
     spec fn differs_only_in_history(&self, other: Self) -> bool {
         &&& self.query == other.query
+        &&& self.table == other.table
         &&& self.requests == other.requests
         &&& self.gathered == other.gathered
         &&& self.kept == other.kept
         &&& self.arrived_count == other.arrived_count
         &&& self.start == other.start
-        &&& self.column_types == other.column_types
         &&& self.now == other.now
     }
 
@@ -2497,12 +2510,12 @@ impl FilterColumnsFirst {
                 let first_row = located.location.first_row as int;
                 let rows = located.batch.rows();
                 &&& before.now@.can_arrive(info, first_row, rows)
-                &&& before.now@.request(info) == located.location.request@
+                &&& before.now@.request(info) == located.location.request.request()
                 &&& info is FilteredColumn ==> !is_second_request(
                     before.query,
                     before.now@.request(info),
                 )
-                &&& exists|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+                &&& exists|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
                     waiting.went_on_from(
                         before,
                         before.now@.after_arrival(info, first_row, rows.len()),
@@ -2528,14 +2541,14 @@ impl FilterColumnsFirst {
         let rows = located.batch.rows();
         let start = before.start@;
         let now = before.now@.after_arrival(info, first_row, rows.len());
-        let request = choose|request: Option<WithInfo<ReadFor, ReadRequest>>| #[trigger]
+        let request = choose|request: Option<WithInfo<ReadFor, QueryRowGroupMetadata>>| #[trigger]
             waiting.went_on_from(before, now, request);
         accepted_rows_are_new(earlier, located, before.requests.requests());
         before.requests_differ(info);
         assert(before.knows(before.now@, info));
         assert forall|other: ReadFor| #[trigger]
             start.pending.contains_key(other) implies other is FilteredColumn by {
-            assert(is_initial_request(before.query, start.table, other, start.pending[other]));
+            assert(is_initial_request(before.query, start.rows(), other, start.pending[other]));
         }
         link_after_arrival(
             before.defined_as(),
@@ -2587,7 +2600,7 @@ impl FilterColumnsFirst {
         assert forall|other: ReadFor| #[trigger]
             start.pending.contains_key(other) && other != info implies start.request(other)
             != now.request(info) by {
-            assert(is_initial_request(self.query, start.table, other, start.pending[other]));
+            assert(is_initial_request(self.query, start.rows(), other, start.pending[other]));
             if start.request(other) == now.request(info) {
                 assert(seq![self.query.column][0] == self.query.column);
                 assert(other_columns(self.query).len() > 0 ==> other_columns(self.query)[0]
@@ -2606,6 +2619,7 @@ impl operator::UnarySpecImpl<LocatedBatch, RecordBatch> for FilterColumnsFirst {
     closed spec fn invariant(&self) -> bool {
         let arrived = rows_of_batches(items_taken(self.history@)).to_multiset();
         &&& can_start(self.defined_as(), self.requests.plan())
+        &&& *self.table == self.start@.table
         &&& self.is_consistent_with(items_sent(self.history@))
         &&& is_linked(self.defined_as(), self.now@, self.requests.sent(), arrived)
     }
@@ -2683,9 +2697,9 @@ impl Unary<LocatedBatch, RecordBatch> for FilterColumnsFirst {
 /// Creates the operator that filters, on the worker that runs it.
 pub struct FilterColumnsFirstFactory {
     pub query: IntegerEquals,
+    pub table: Arc<ParquetTable>,
     pub requests: RequestSender,
     pub start: Ghost<TableReads<ReadFor>>,
-    pub column_types: Ghost<Seq<Type>>,
 }
 
 impl FilterColumnsFirstFactory {
@@ -2693,7 +2707,6 @@ impl FilterColumnsFirstFactory {
         FilterColumnsFirstDefinition {
             query: self.query,
             start: self.start@,
-            column_types: self.column_types@,
             requests: self.requests.requests(),
         }
     }
@@ -2707,6 +2720,7 @@ impl operator::UnaryFactorySpecImpl<LocatedBatch, RecordBatch> for FilterColumns
 
     open spec fn can_build(&self) -> bool {
         &&& can_start(self.defined_as(), self.requests.plan())
+        &&& *self.table == self.start@.table
         &&& self.requests.sent().len() == 0
         &&& !self.requests.closed()
     }
@@ -2716,8 +2730,8 @@ impl UnaryFactory<LocatedBatch, RecordBatch> for FilterColumnsFirstFactory {
     type Unary = FilterColumnsFirst;
 
     fn build_unary(self, context: &OperatorBuildContext) -> Built<FilterColumnsFirst> {
-        let FilterColumnsFirstFactory { query, requests, start, column_types } = self;
-        Built::new(FilterColumnsFirst::create(query, requests, start, column_types))
+        let FilterColumnsFirstFactory { query, table, requests, start } = self;
+        Built::new(FilterColumnsFirst::create(query, table, requests, start))
     }
 }
 

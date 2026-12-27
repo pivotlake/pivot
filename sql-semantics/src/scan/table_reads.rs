@@ -3,10 +3,12 @@
 //! A request says which rows and columns of a row group to read. Its rows come back
 //! in batches, in any order, and a batch can have the rows of only a part of it.
 
-#[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::scan::parquet_table::{Table, can_be_projected};
 use crate::sql::value::Row;
-#[cfg(verus_only)]
+use dispatch::Projection;
+use parquet_engine::{ParquetTable, QueryRowGroupMetadata, RowSelection};
+use std::sync::Arc;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
@@ -14,63 +16,128 @@ verus! {
 
 broadcast use vstd::multiset::group_multiset_axioms;
 
-/// The rows of a row group to read.
-pub enum RowSelection {
-    All,
-    /// The rows at these positions, in ascending order.
-    Positions(Vec<u32>),
-}
+/// The rows of a row group to read. Those of `Indices` are in ascending order.
+#[verifier::external_type_specification]
+pub struct ExRowSelection(RowSelection);
 
-pub struct ReadRequest {
-    pub row_group: usize,
-    pub columns: Vec<usize>,
-    pub selection: RowSelection,
+/// The positions in a row group of `row_count` rows that `selection` selects.
+pub open spec fn selected_positions(selection: RowSelection, row_count: nat) -> Seq<int> {
+    match selection {
+        RowSelection::All => Seq::new(row_count, |position: int| position),
+        RowSelection::Range(rows) => Seq::new(
+            if rows.start < rows.end {
+                (rows.end - rows.start) as nat
+            } else {
+                0
+            },
+            |i: int| rows.start + i,
+        ),
+        RowSelection::Indices(positions) => positions@.map_values(
+            |position: u32| position as int,
+        ),
+    }
 }
 
 /// A request as proofs see it.
 pub ghost struct Request {
-    /// The rows of each row group of the table to read.
-    pub table: Seq<Seq<Row>>,
+    pub table: ParquetTable,
     pub row_group: int,
     pub columns: Seq<usize>,
     /// The row at `positions[i]` of the row group is the `i`th requested row.
     pub positions: Seq<int>,
 }
 
-impl ReadRequest {
-    pub open spec fn view_in(&self, table: Seq<Seq<Row>>) -> Request {
-        Request {
-            table,
-            row_group: self.row_group as int,
-            columns: self.columns@,
-            positions: match self.selection {
-                RowSelection::All => Seq::new(
-                    table[self.row_group as int].len(),
-                    |position: int| position,
-                ),
-                RowSelection::Positions(positions) => positions@.map_values(
-                    |position: u32| position as int,
-                ),
-            },
-        }
+impl Request {
+    /// All rows of its row group.
+    pub open spec fn row_group_rows(self) -> Seq<Row> {
+        self.table.rows_by_row_group()[self.row_group]
     }
 }
 
-pub open spec fn view_requests(requests: Seq<ReadRequest>, table: Seq<Seq<Row>>) -> Seq<Request> {
-    requests.map_values(|request: ReadRequest| request.view_in(table))
+/// Pivot's request for rows of a row group. Pages and rows that come back have a clone of it.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExQueryRowGroupMetadata(QueryRowGroupMetadata);
+
+pub trait ReadRequest {
+    spec fn request(&self) -> Request;
+}
+
+impl ReadRequest for QueryRowGroupMetadata {
+    uninterp spec fn request(&self) -> Request;
+}
+
+pub assume_specification[ QueryRowGroupMetadata::new ](
+    table: &ParquetTable,
+    index: usize,
+    selection: RowSelection,
+    projection: Arc<Projection>,
+) -> (read: QueryRowGroupMetadata)
+    requires
+        index < table.rows_by_row_group().len(),
+        can_be_projected(*table, *projection),
+    ensures
+        read.request() == (Request {
+            table: *table,
+            row_group: index as int,
+            columns: projection.column_indices@,
+            positions: selected_positions(
+                selection,
+                table.rows_by_row_group()[index as int].len(),
+            ),
+        }),
+;
+
+/// Which row group it reads.
+pub assume_specification[ QueryRowGroupMetadata::index ](read: &QueryRowGroupMetadata) -> (index:
+    usize)
+    ensures
+        index == read.request().row_group,
+;
+
+/// How many rows the row group has. Pivot counts them with 32 bits.
+pub assume_specification[ QueryRowGroupMetadata::num_rows ](read: &QueryRowGroupMetadata) -> (count:
+    i64)
+    ensures
+        count == read.request().row_group_rows().len(),
+        count <= u32::MAX,
+;
+
+pub assume_specification[ QueryRowGroupMetadata::selection ](read: &QueryRowGroupMetadata) -> (selection:
+    &RowSelection)
+    ensures
+        selected_positions(*selection, read.request().row_group_rows().len())
+            == read.request().positions,
+;
+
+pub assume_specification[ QueryRowGroupMetadata::projection ](
+    read: &QueryRowGroupMetadata,
+) -> (projection: &Arc<Projection>)
+    ensures
+        projection.column_indices@ == read.request().columns,
+;
+
+pub assume_specification[ <QueryRowGroupMetadata as Clone>::clone ](
+    read: &QueryRowGroupMetadata,
+) -> (copy: QueryRowGroupMetadata)
+    ensures
+        copy.request() == read.request(),
+;
+
+pub open spec fn requests_of(reads: Seq<QueryRowGroupMetadata>) -> Seq<Request> {
+    reads.map_values(|read: QueryRowGroupMetadata| read.request())
 }
 
 /// Whether `request` is for rows and columns the table has.
 pub open spec fn can_be_read(request: Request) -> bool {
-    let rows = request.table[request.row_group];
     let positions = request.positions;
-    &&& 0 <= request.row_group < request.table.len()
+    &&& 0 <= request.row_group < request.table.rows_by_row_group().len()
     &&& request.columns.len() > 0
+    &&& has_columns(request.table.column_types(), request.columns)
     &&& positions.len() > 0
-    &&& forall|i: int| 0 <= i < positions.len() ==> 0 <= #[trigger] positions[i] < rows.len()
+    &&& forall|i: int|
+        0 <= i < positions.len() ==> 0 <= #[trigger] positions[i] < request.row_group_rows().len()
     &&& forall|i: int, j: int| 0 <= i < j < positions.len() ==> positions[i] < positions[j]
-    &&& forall|row: int|
-        0 <= row < rows.len() ==> has_columns(#[trigger] rows[row], request.columns)
 }
 
 /// A row that came back, and which one it is.
@@ -84,10 +151,7 @@ pub ghost struct RequestedRow {
 pub open spec fn is_from_table(requested: RequestedRow) -> bool {
     let RequestedRow { request, index, row } = requested;
     &&& 0 <= index < request.positions.len()
-    &&& row == pick_columns(
-        request.table[request.row_group][request.positions[index]],
-        request.columns,
-    )
+    &&& row == pick_columns(request.row_group_rows()[request.positions[index]], request.columns)
 }
 
 /// Whether `rows` are rows of `requests`, each at most once: all of them when

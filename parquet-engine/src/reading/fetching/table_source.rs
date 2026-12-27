@@ -481,7 +481,7 @@ impl RowGroupInjector {
             gate.note_claimed();
         }
         if let Some(filter) = &self.filter
-            && !filter(row_group.get_metadata())
+            && !filter.keeps(row_group.get_metadata())
         {
             self.custom_stat_sender
                 .report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {

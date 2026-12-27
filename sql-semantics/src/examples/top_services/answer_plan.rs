@@ -48,9 +48,8 @@ use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
 use crate::query::{arrive_in_order, rows_of_tables};
-#[cfg(not(verus_only))]
-use crate::scan::parquet_scan::ParquetScan;
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::aggregate::aggregate;
 use crate::sql::function::PivotFunction;
@@ -59,7 +58,9 @@ use crate::sql::order::{Answers, take_rows};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
-use dispatch::return_to_worker_mpsc;
+use dispatch::{DataFlowDispatcher, return_to_worker_mpsc};
+use parquet_engine::ParquetTable;
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -67,7 +68,7 @@ use vstd::prelude::*;
 #[cfg(not(verus_only))]
 pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
     output_definition: include_str!("pivot_plan.rs"),
-    create_chain: answer_plan::<ParquetScan>,
+    create_chain: answer_plan,
 };
 
 verus! {
@@ -132,9 +133,10 @@ proof fn the_first_worker_sends_the_answer(
 }
 
 /// Returns rows that the plan may return, in an order that it may return them in.
-pub fn answer_plan<T: Table>(
+pub fn answer_plan(
+    dispatcher: &DataFlowDispatcher,
     constants: &RecordBatch,
-    tables: &[T],
+    tables: &[Arc<ParquetTable>],
     functions: &[PivotFunction],
 ) -> (answer: BoxedChain<RecordBatch>)
     requires
@@ -144,10 +146,10 @@ pub fn answer_plan<T: Table>(
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
-            0 <= table < tables.len() && 0 <= row_group < tables[table].row_groups().len() && 0
-                <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
+            0 <= table < tables.len() && 0 <= row_group < tables[table].rows_by_row_group().len() && 0
+                <= row < tables[table].rows_by_row_group()[row_group].len() ==> accepts_row(
                 table,
-                #[trigger] tables[table].row_groups()[row_group][row],
+                #[trigger] tables[table].rows_by_row_group()[row_group][row],
             ),
         forall|table: int|
             0 <= table < tables.len() ==> accepts_table_types(
@@ -162,7 +164,7 @@ pub fn answer_plan<T: Table>(
             ),
 {
     let table = &tables[0];
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let start = constants.read_column::<Microseconds>(0).read(0).unwrap();
     let end = constants.read_column::<Microseconds>(1).read(0).unwrap();
     let range = TimeRange { start, end };
@@ -185,8 +187,8 @@ pub fn answer_plan<T: Table>(
         assert(accepts_table_types(0, table.column_types()));
         assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
-    let worker_count = table.count_workers();
-    let counts = count_on_all_workers(table, range, 1);
+    let worker_count = dispatcher.worker_count();
+    let counts = count_on_all_workers(dispatcher, table, range, 1);
     let ghost definitions = showing(page, worker_count as nat);
     let mut shown: Vec<ShowTopServicesFactory> = Vec::new();
     for worker in 0..worker_count

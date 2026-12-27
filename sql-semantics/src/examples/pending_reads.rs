@@ -3,10 +3,15 @@
 #[cfg(verus_only)]
 use super::carry_info::WithInfo;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::batch::pick_columns;
 #[cfg(verus_only)]
-use crate::scan::table_reads::{ReadRequest, Request};
+use crate::scan::parquet_table::Table;
+#[cfg(verus_only)]
+use crate::scan::table_reads::{ReadRequest, Request, can_be_read};
 use crate::sql::value::Row;
+use parquet_engine::ParquetTable;
+#[cfg(verus_only)]
+use parquet_engine::QueryRowGroupMetadata;
 use vstd::prelude::*;
 
 verus! {
@@ -26,47 +31,41 @@ pub ghost struct PendingRead {
 
 /// The requests whose answers are still on their way.
 pub ghost struct TableReads<Info> {
-    /// The rows of each row group of the table. This never changes.
-    pub table: Seq<Seq<Row>>,
+    /// The table that is read. This never changes.
+    pub table: ParquetTable,
     /// By the info the request was sent with. A batch says only that much about
     /// where it is from, so no two pending requests can have the same.
     pub pending: Map<Info, PendingRead>,
 }
 
 impl<Info> TableReads<Info> {
-    pub open spec fn none(table: Seq<Seq<Row>>) -> Self {
+    pub open spec fn none(table: ParquetTable) -> Self {
         TableReads { table, pending: Map::empty() }
     }
 
-    pub open spec fn can_read(self, request: WithInfo<Info, ReadRequest>) -> bool {
-        let ReadRequest { row_group, columns, selection } = request.item;
-        let rows = self.table[row_group as int];
-        let positions = request.item.view_in(self.table).positions;
-        &&& !self.pending.contains_key(request.info)
-        &&& row_group < self.table.len()
-        &&& columns.len() > 0
-        &&& positions.len() > 0
-        &&& forall|i: int|
-            0 <= i < positions.len() ==> 0 <= #[trigger] positions[i] < rows.len()
-        &&& forall|i: int, j: int| 0 <= i < j < positions.len() ==> positions[i] < positions[j]
-        &&& forall|row: int|
-            0 <= row < rows.len() ==> has_columns(#[trigger] rows[row], columns@)
+    /// The rows of each row group.
+    pub open spec fn rows(self) -> Seq<Seq<Row>> {
+        self.table.rows_by_row_group()
     }
 
-    pub open spec fn after_read_requested(self, request: WithInfo<Info, ReadRequest>) -> Self {
-        let ReadRequest { row_group, columns, selection } = request.item;
-        let positions = request.item.view_in(self.table).positions;
-        let pending = PendingRead {
-            row_group: row_group as int,
-            columns: columns@,
-            positions,
-            missing: Set::range(0, positions.len() as int),
-        };
-        TableReads { pending: self.pending.insert(request.info, pending), ..self }
+    pub open spec fn can_read(self, read: WithInfo<Info, QueryRowGroupMetadata>) -> bool {
+        &&& !self.pending.contains_key(read.info)
+        &&& read.item.request().table == self.table
+        &&& can_be_read(read.item.request())
+    }
+
+    pub open spec fn after_read_requested(
+        self,
+        read: WithInfo<Info, QueryRowGroupMetadata>,
+    ) -> Self {
+        let Request { row_group, columns, positions, .. } = read.item.request();
+        let missing = Set::range(0, positions.len() as int);
+        let pending = PendingRead { row_group, columns, positions, missing };
+        TableReads { pending: self.pending.insert(read.info, pending), ..self }
     }
 
     /// Whether each request can be sent after those before it.
-    pub open spec fn can_read_all(self, requests: Seq<WithInfo<Info, ReadRequest>>) -> bool
+    pub open spec fn can_read_all(self, requests: Seq<WithInfo<Info, QueryRowGroupMetadata>>) -> bool
         decreases requests.len(),
     {
         requests.len() == 0 || {
@@ -78,7 +77,7 @@ impl<Info> TableReads<Info> {
 
     pub open spec fn after_all_requested(
         self,
-        requests: Seq<WithInfo<Info, ReadRequest>>,
+        requests: Seq<WithInfo<Info, QueryRowGroupMetadata>>,
     ) -> Self
         decreases requests.len(),
     {
@@ -104,7 +103,7 @@ impl<Info> TableReads<Info> {
             0 <= i < rows.len() ==> {
                 &&& #[trigger] pending.missing.contains(first_row + i)
                 &&& rows[i] == pick_columns(
-                    self.table[pending.row_group][pending.positions[first_row + i]],
+                    self.rows()[pending.row_group][pending.positions[first_row + i]],
                     pending.columns,
                 )
             }

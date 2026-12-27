@@ -31,13 +31,16 @@ use crate::pipeline::chain::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, builds};
-use crate::scan::scan_operators::Table;
+#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
-use dispatch::stealable_fifo;
+use dispatch::{DataFlowDispatcher, stealable_fifo};
+use parquet_engine::ParquetTable;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -128,31 +131,35 @@ proof fn all_rows_are_split<R: KeyedRow>(
 }
 
 /// Returns the rows of `table` that have a key, split by the worker of it.
-pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize>) -> (items:
+pub fn split_on_all_workers<R: KeyedRow>(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    columns: Vec<usize>,
+) -> (items:
     BoxedChain<RowsForWorker<R>>)
     requires
         columns.len() > 0,
-        has_rows_to_join::<R>(table.row_groups(), columns@),
+        has_rows_to_join::<R>(table.rows_by_row_group(), columns@),
         has_columns(table.column_types(), columns@),
         pick_columns(table.column_types(), columns@) == R::row_types(),
     ensures
-        items.worker_count() == table.worker_count(),
+        items.worker_count() == worker_count(*dispatcher),
         forall|sent: Seq<Seq<RowsForWorker<R>>>, is_finished: bool|
             sent.len() == items.worker_count() && #[trigger] items.can_send(sent, is_finished) ==> {
                 let all = sent.flatten_alt();
                 &&& forall|i: int|
                     0 <= i < all.len() ==> (#[trigger] all[i]).is_right(
-                        table.worker_count() as int,
+                        worker_count(*dispatcher) as int,
                     )
                 &&& is_finished ==> rows_of_items(all, rows_in_item()) == rows_with_columns(
-                    table.row_groups(),
+                    table.rows_by_row_group(),
                     columns@,
                 ).filter(has_key())
             },
 {
-    let ghost row_groups = table.row_groups();
+    let ghost row_groups = table.rows_by_row_group();
     let ghost scanned = rows_with_columns(row_groups, columns@);
-    let worker_count = table.count_workers();
+    let worker_count = dispatcher.worker_count();
     proof {
         assert forall|row_group: int, i: int|
             0 <= row_group < row_groups.len() && 0 <= i
@@ -162,7 +169,7 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
         ) by {
         }
     }
-    let batches = scan_table(table, columns);
+    let batches = scan_table(dispatcher, table, columns);
     let ghost definitions = splitting::<R>(worker_count as nat);
     let mut splitters: Vec<SplitByKeyFactory<R>> = Vec::new();
     for worker in 0..worker_count

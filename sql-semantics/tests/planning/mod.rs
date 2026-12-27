@@ -53,11 +53,20 @@ pub fn plan(
         bound_tables.insert(name.to_string(), table.unwrap());
         directories.push(directory);
     }
+    let (catalog, plan) = plan_over(bound_tables, sql);
+    (directories, catalog, plan)
+}
+
+/// Plans `sql` over `tables`, which are given by their names.
+pub fn plan_over(
+    tables: HashMap<String, Box<dyn BoundTable>>,
+    sql: &str,
+) -> (Arc<TestCatalog>, Plan) {
     let datastore = DEFAULT_DATASTORE_NAME.to_string();
     let mut planner = Planner::from_datastore_names(vec![datastore.clone()], datastore).unwrap();
-    let catalog = Arc::new(TestCatalog(bound_tables));
+    let catalog = Arc::new(TestCatalog(tables));
     let plan = planner.plan(sql, catalog.clone()).unwrap();
-    (directories, catalog, plan)
+    (catalog, plan)
 }
 
 /// Runs `sql` over `tables` with the plan of pivot, and with the proved chain in its place.

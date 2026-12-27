@@ -10,19 +10,23 @@ use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{Chain, sends_types};
+use crate::pipeline::chain::{Chain, sends_types, worker_count};
 #[cfg(verus_only)]
 use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
-use crate::scan::scan_condition::condition_expressions;
-use crate::scan::scan_operators::Table;
+use crate::scan::parquet_table::Table;
+#[cfg(verus_only)]
+use crate::scan::predicate::conditions_of;
 #[cfg(verus_only)]
 use crate::sql::operator::{evaluate_each, filter, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::{DataFlowDispatcher, Projection};
+use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
+use std::sync::Arc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -133,34 +137,39 @@ pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
 }
 
 /// Reads `columns` of all rows of `table`.
-pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: BoxedChain<RecordBatch>)
+pub fn scan_table(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    columns: Vec<usize>,
+) -> (rows: BoxedChain<RecordBatch>)
     requires
-        columns.len() > 0,
-        forall|row_group: int, row: int|
-            0 <= row_group < table.row_groups().len() && 0 <= row
-                < table.row_groups()[row_group].len() ==> has_columns(
-                #[trigger] table.row_groups()[row_group][row],
-                columns@,
-            ),
         has_columns(table.column_types(), columns@),
     ensures
-        rows.worker_count() == table.worker_count(),
+        rows.worker_count() == worker_count(*dispatcher),
         sends_types(rows, pick_columns(table.column_types(), columns@)),
         forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == rows.worker_count() && #[trigger] rows.can_send(sent, is_finished) ==> {
                 let all = rows_of_items(sent.flatten_alt(), rows_in());
-                &&& all.subset_of(rows_with_columns(table.row_groups(), columns@))
-                &&& is_finished ==> all == rows_with_columns(table.row_groups(), columns@)
+                &&& all.subset_of(rows_with_columns(table.rows_by_row_group(), columns@))
+                &&& is_finished ==> all == rows_with_columns(table.rows_by_row_group(), columns@)
             },
 {
-    let conditions = Vec::new();
-    let ghost all = project(table_rows(table.row_groups()), read_columns(columns@));
-    let ghost no_conditions = condition_expressions(conditions@);
+    let ghost all = table_rows(table.rows_by_row_group());
+    let ghost expected = project(all, read_columns(columns@));
+    let no_conditions = Arc::new(Vec::new());
     proof {
-        a_scan_is_a_projection(table.row_groups(), columns@);
-        assert(filter(all, no_conditions) =~= all);
+        a_scan_is_a_projection(table.rows_by_row_group(), columns@);
+        assert(filter(all, conditions_of(no_conditions@)) =~= all);
     }
-    let rows = table.scan(columns, conditions);
+    let rows = table_input_with_filter_and_eq_predicates(
+        dispatcher,
+        table,
+        Projection { column_indices: columns, extracts: Vec::new() },
+        false,  // add_row_group_metadata
+        None,
+        None,
+        no_conditions,
+    ).into_spec();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == rows.worker_count() && #[trigger] rows.can_send(
@@ -168,12 +177,12 @@ pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: BoxedChain
                 is_finished,
             ) implies {
             let arrived = rows_of_items(sent.flatten_alt(), rows_in());
-            &&& arrived.subset_of(all)
-            &&& is_finished ==> arrived == all
+            &&& arrived.subset_of(expected)
+            &&& is_finished ==> arrived == expected
         } by {
             rows_of_workers_are_rows_of_batches(sent);
             if is_finished {
-                assert(rows_of_workers(sent) =~= all);
+                assert(rows_of_workers(sent) =~= expected);
             }
         }
     }

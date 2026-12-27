@@ -13,9 +13,8 @@
 //!   groups. Which ones it gets, pivot takes from the plan: a proof cannot tell whether
 //!   the row groups that a plan leaves out have no row for it.
 //!
-//! Verus does not read `arrow_batch`, `run_on_dispatch`, `parquet_scan` and
-//! `proved_plan`, nor the parts of the other modules that are marked
-//! `#[cfg(not(verus_only))]`.
+//! Verus does not read `arrow_batch`, `run_on_dispatch` and `proved_plan`, nor the parts of
+//! the other modules that are marked `#[cfg(not(verus_only))]`.
 //!
 //! The rest is not trusted. `facts` has what several proofs share. `examples` has whole
 //! queries written against the interfaces: `answer_plan` returns the rows that pass some

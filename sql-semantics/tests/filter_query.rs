@@ -9,8 +9,6 @@ use parquet_engine::table_input;
 use sql_semantics::examples::filter_query::answer_query;
 use sql_semantics::examples::integer_equals::IntegerEquals;
 use sql_semantics::pipeline::batch::Batch;
-use sql_semantics::scan::parquet_scan::{ParquetScan, UnsupportedScan};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Checks the rows whose `column` is `constant` against a scan of the whole table, which
@@ -34,8 +32,8 @@ fn check_query(row_count: usize, column: usize, constant: i64, in_memory: &[usiz
         );
     }
 
-    let scan = ParquetScan::new(dispatch.dispatcher(), table.clone()).unwrap();
-    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan))
+    let answer = answer_query(dispatch.dispatcher(), query, &table);
+    let answer = RecordBatchOperatorSpec::from_spec(answer)
         .collect()
         .unwrap();
     let all = table_input(dispatch.dispatcher(), &table, Projection::all(3), false)
@@ -71,27 +69,13 @@ fn returns_nothing_if_no_row_passes() {
         column_count: 3,
     };
 
-    let scan = ParquetScan::new(dispatch.dispatcher(), table).unwrap();
-    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan))
+    let answer = answer_query(dispatch.dispatcher(), query, &table);
+    let answer = RecordBatchOperatorSpec::from_spec(answer)
         .collect()
         .unwrap();
     dispatch.exit();
 
     assert!(answer.iter().all(|batch| batch.num_rows() == 0));
-}
-
-#[test]
-fn a_table_with_deleted_rows_is_refused() {
-    let dispatch = Dispatch::spin_up(1, 64, None);
-    let (_directory, table) = write_table(&dispatch, &create_rows(10));
-    let mut table = Arc::unwrap_or_clone(table);
-    let row_group = Arc::make_mut(&mut table.row_groups_mut()[0]);
-    row_group.deleted_rows = Some(Arc::new([row_group.file_row_offset].into_iter().collect()));
-
-    let scan = ParquetScan::new(dispatch.dispatcher(), Arc::new(table));
-
-    assert_eq!(scan.err(), Some(UnsupportedScan::DeletedRows));
-    dispatch.exit();
 }
 
 #[test]

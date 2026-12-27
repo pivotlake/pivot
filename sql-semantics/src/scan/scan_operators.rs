@@ -1,45 +1,39 @@
-//! What pivot promises about a scan.
+//! What pivot promises about the operators of a scan.
 //!
-//! A chain can use pivot's whole scan, which takes conditions and leaves out rows that fail
-//! them. Or it sends its own requests for rows, and puts the scan together from the
-//! operators between a request and the batches. Those return every row that was requested.
+//! A chain that sends its own requests for rows puts its scan together from these. They return
+//! every row that was requested.
 
-#[cfg(verus_only)]
-use crate::pipeline::batch::{Batch, has_columns, pick_columns};
-use crate::pipeline::chain::BoxedChain;
-#[cfg(verus_only)]
-use crate::pipeline::chain::{Chain, WorkerIdOutputSpec, sends_types, worker_count};
-#[cfg(verus_only)]
+use crate::pipeline::batch::pick_columns;
+use crate::pipeline::chain::{self, WorkerIdOutputSpec};
 use crate::pipeline::operator::{
-    OperatorDefinition, Taken, builds, is_proved, items_sent, items_taken, sends_rows,
+    self, OperatorDefinition, Taken, is_proved, items_sent, items_taken, sends_rows,
 };
-#[cfg(verus_only)]
-use crate::query::{rows_of_workers, table_rows};
-use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
-#[cfg(verus_only)]
-use crate::scan::request_injector::{RequestPlan, are_handed_out};
-use crate::scan::scan_condition::ScanCondition;
-#[cfg(verus_only)]
-use crate::scan::scan_condition::condition_expressions;
-use crate::scan::table_reads::{ReadRequest, Request};
-#[cfg(verus_only)]
+use crate::scan::parquet_table::Table;
 use crate::scan::table_reads::{
-    RequestedRow, arrive_once, can_be_read, number_rows, view_requests,
+    ReadRequest, Request, RequestedRow, arrive_once, can_be_read, number_rows,
 };
-#[cfg(verus_only)]
-use crate::sql::operator::{filter, project, read_columns};
-#[cfg(verus_only)]
 use crate::sql::value::Row;
 use arrow_array::RecordBatch;
-use dispatch::{UnaryFactory, WorkerIdOutput};
-#[cfg(verus_only)]
-use planner::types::Type;
+use parquet_engine::{
+    DecodeRange, Decoder, DecoderFactory, DecompressedPage, QueryRowGroupMetadata, RangeCutter,
+    RangeCutterFactory, WorkerAllocator,
+};
+use std::ops::Range;
 use vstd::prelude::*;
 
 verus! {
 
 /// A decompressed page. It names the worker that read it.
-pub trait Page: WorkerIdOutput {
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExDecompressedPage(DecompressedPage);
+
+#[verifier::assume_external_impl]
+impl chain::WorkerIdOutputSpecImpl for DecompressedPage {
+    uninterp spec fn worker(&self) -> int;
+}
+
+pub trait PageOfRequest {
     spec fn request(&self) -> Request;
 
     /// Which of the pages read for the request this is.
@@ -49,48 +43,71 @@ pub trait Page: WorkerIdOutput {
     spec fn page_count(&self) -> nat;
 }
 
+impl PageOfRequest for DecompressedPage {
+    uninterp spec fn request(&self) -> Request;
+
+    uninterp spec fn index(&self) -> int;
+
+    uninterp spec fn page_count(&self) -> nat;
+}
+
 /// Some rows of a request, with the pages they are in.
-pub trait DecodeRange: Sized + 'static {
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExDecodeRange(DecodeRange);
+
+pub trait RowsToDecode {
     spec fn request(&self) -> Request;
 
     /// Which of the requested rows the first one is.
     spec fn first_row(&self) -> int;
 
-    spec fn rows(&self) -> Seq<Row>;
-
-    fn read_request(&self) -> (request: AnsweredRequest)
-        ensures
-            request@ == self.request(),
-    ;
-
-    fn read_first_row(&self) -> (first_row: u32)
-        ensures
-            first_row == self.first_row(),
-    ;
+    spec fn requested_rows(&self) -> Seq<Row>;
 }
 
-pub open spec fn rows_of_range<R: DecodeRange>(range: R) -> Seq<RequestedRow> {
-    number_rows(range.request(), range.first_row(), range.rows())
+impl RowsToDecode for DecodeRange {
+    uninterp spec fn request(&self) -> Request;
+
+    uninterp spec fn first_row(&self) -> int;
+
+    uninterp spec fn requested_rows(&self) -> Seq<Row>;
 }
 
-pub open spec fn rows_of_ranges<R: DecodeRange>(ranges: Seq<R>) -> Seq<RequestedRow> {
-    ranges.map_values(|range: R| rows_of_range(range)).flatten_alt()
+pub assume_specification[ DecodeRange::metadata ](range: &DecodeRange) -> (read:
+    &QueryRowGroupMetadata)
+    ensures
+        read.request() == range.request(),
+;
+
+/// Which of the requested rows these are.
+pub assume_specification[ DecodeRange::rows ](range: &DecodeRange) -> (rows: Range<u32>)
+    ensures
+        rows.start == range.first_row(),
+        rows.end == range.first_row() + range.requested_rows().len(),
+;
+
+pub open spec fn rows_of_range(range: DecodeRange) -> Seq<RequestedRow> {
+    number_rows(range.request(), range.first_row(), range.requested_rows())
+}
+
+pub open spec fn rows_of_ranges(ranges: Seq<DecodeRange>) -> Seq<RequestedRow> {
+    ranges.map_values(|range: DecodeRange| rows_of_range(range)).flatten_alt()
 }
 
 /// The requests at least one page arrived of.
-pub open spec fn requests_of_pages<P: Page>(pages: Seq<P>) -> Seq<Request> {
-    pages.map_values(|page: P| page.request())
+pub open spec fn requests_of_pages(pages: Seq<DecompressedPage>) -> Seq<Request> {
+    pages.map_values(|page: DecompressedPage| page.request())
 }
 
-pub open spec fn are_same_page<P: Page>(first: P, second: P) -> bool {
+pub open spec fn are_same_page(first: DecompressedPage, second: DecompressedPage) -> bool {
     &&& first.worker() == second.worker()
     &&& first.request() == second.request()
     &&& first.index() == second.index()
 }
 
 /// Whether the page `index` of what `worker` read for `request` is there.
-pub open spec fn has_page<P: Page>(
-    pages: Seq<P>,
+pub open spec fn has_page(
+    pages: Seq<DecompressedPage>,
     worker: int,
     request: Request,
     index: int,
@@ -101,7 +118,7 @@ pub open spec fn has_page<P: Page>(
 }
 
 /// Whether no page is missing of a request another page arrived of.
-pub open spec fn have_all_pages<P: Page>(pages: Seq<P>) -> bool {
+pub open spec fn have_all_pages(pages: Seq<DecompressedPage>) -> bool {
     forall|i: int, index: int|
         0 <= i < pages.len() && 0 <= index < pages[i].page_count() ==> #[trigger] has_page(
             pages,
@@ -113,8 +130,8 @@ pub open spec fn have_all_pages<P: Page>(pages: Seq<P>) -> bool {
 
 /// Whether `pages` are pages read for `requests`, where `requests[w]` are those of
 /// worker `w`. Each is there at most once, and all are when `is_finished`.
-pub open spec fn are_pages_of<P: Page>(
-    pages: Seq<P>,
+pub open spec fn are_pages_of(
+    pages: Seq<DecompressedPage>,
     requests: Seq<Seq<Request>>,
     is_finished: bool,
 ) -> bool {
@@ -139,19 +156,35 @@ pub open spec fn are_pages_of<P: Page>(
     }
 }
 
-/// What the range cutter of one worker does: it cuts the rows of each request into
-/// ranges. A range is sent once all pages it needs have arrived.
-pub open spec fn cuts_requests<P: Page, R: DecodeRange>(worker: int) -> OperatorDefinition<P, R> {
+/// The slabs of pivot's memory that an operator of a scan writes to.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExWorkerAllocator(WorkerAllocator);
+
+pub assume_specification[ WorkerAllocator::new ]() -> WorkerAllocator
+;
+
+/// Cuts the rows of each request into ranges. A range is sent once all pages it needs have
+/// arrived.
+#[verifier::external_type_specification]
+pub struct ExRangeCutterFactory(RangeCutterFactory);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExRangeCutter(RangeCutter);
+
+/// What a range cutter does with the pages that one worker read.
+pub open spec fn cuts_requests() -> OperatorDefinition<DecompressedPage, DecodeRange> {
     OperatorDefinition {
         // No page comes twice.
-        accepts: |earlier: Seq<P>, page: P|
+        accepts: |earlier: Seq<DecompressedPage>, page: DecompressedPage|
             {
-                &&& page.worker() == worker
                 &&& can_be_read(page.request())
                 &&& forall|i: int|
-                    0 <= i < earlier.len() ==> !are_same_page(#[trigger] earlier[i], page)
+                    0 <= i < earlier.len() ==> (#[trigger] earlier[i]).worker() == page.worker()
+                        && !are_same_page(earlier[i], page)
             },
-        allows: |history: Seq<Taken<P, R>>, is_finished: bool|
+        allows: |history: Seq<Taken<DecompressedPage, DecodeRange>>, is_finished: bool|
             {
                 let pages = items_taken(history);
                 arrive_once(
@@ -163,167 +196,56 @@ pub open spec fn cuts_requests<P: Page, R: DecodeRange>(worker: int) -> Operator
     }
 }
 
-/// What the page decoder does: it sends the rows of each range. The columns of the table have
-/// `column_types`.
-pub open spec fn decodes_ranges<R: DecodeRange>(column_types: Seq<Type>) -> OperatorDefinition<
-    R,
-    RecordBatch,
-> {
+#[verifier::assume_external_impl]
+impl operator::UnaryFactorySpecImpl<DecompressedPage, DecodeRange> for RangeCutterFactory {
+    open spec fn definition(&self) -> OperatorDefinition<DecompressedPage, DecodeRange> {
+        cuts_requests()
+    }
+
+    /// Predicates would make it leave out rows, and a count is for a scan of pivot.
+    open spec fn can_build(&self) -> bool {
+        self.eq_predicates.len() == 0 && self.outstanding_row_groups is None
+    }
+}
+
+pub axiom fn range_cutter_is_proved()
+    ensures
+        is_proved::<DecompressedPage, DecodeRange, RangeCutter>(),
+;
+
+/// Decodes the rows of each range.
+#[verifier::external_type_specification]
+pub struct ExDecoderFactory(DecoderFactory);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExDecoder(Decoder);
+
+/// What a decoder does: it sends the rows of each range.
+pub open spec fn decodes_ranges() -> OperatorDefinition<DecodeRange, RecordBatch> {
     sends_rows(
-        |range: R| true,
-        |range: R| range.rows(),
-        |range: R| pick_columns(column_types, range.request().columns),
+        |range: DecodeRange| true,
+        |range: DecodeRange| range.requested_rows(),
+        |range: DecodeRange|
+            pick_columns(range.request().table.column_types(), range.request().columns),
     )
 }
 
-/// A table that can be scanned, and the operators of its scan.
-pub trait Table: Sized {
-    type Page: Page + Send + 'static;
+#[verifier::assume_external_impl]
+impl operator::UnaryFactorySpecImpl<DecodeRange, RecordBatch> for DecoderFactory {
+    open spec fn definition(&self) -> OperatorDefinition<DecodeRange, RecordBatch> {
+        decodes_ranges()
+    }
 
-    type Range: DecodeRange + Send + 'static;
-
-    type RangeCutterFactory: UnaryFactory<Self::Page, Self::Range>;
-
-    type DecoderFactory: UnaryFactory<Self::Range, RecordBatch>;
-
-    /// The rows of each row group. Only proofs use it.
-    spec fn row_groups(&self) -> Seq<Seq<Row>>;
-
-    /// The type of each column, the same in all row groups. Only proofs use it.
-    spec fn column_types(&self) -> Seq<Type>;
-
-    /// How many workers scan the table.
-    spec fn worker_count(&self) -> nat;
-
-    fn count_row_groups(&self) -> (count: usize)
-        ensures
-            count == self.row_groups().len(),
-    ;
-
-    fn count_rows(&self, row_group: usize) -> (count: u32)
-        requires
-            row_group < self.row_groups().len(),
-        ensures
-            count == self.row_groups()[row_group as int].len(),
-    ;
-
-    fn count_workers(&self) -> (count: usize)
-        ensures
-            count == self.worker_count(),
-            count > 0,
-    ;
-
-    /// Reads `columns` of all rows, except that it may leave out rows that fail one of
-    /// `conditions`. It does so where it can tell without looking at each row, so an operator
-    /// after the scan still has to check them.
-    fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> (rows: BoxedChain<
-        RecordBatch,
-    >)
-        requires
-            columns.len() > 0,
-            has_columns(self.column_types(), columns@),
-            forall|row_group: int, row: int|
-                0 <= row_group < self.row_groups().len() && 0 <= row
-                    < self.row_groups()[row_group].len() ==> has_columns(
-                    #[trigger] self.row_groups()[row_group][row],
-                    columns@,
-                ),
-            forall|row_group: int, row: int, i: int|
-                0 <= row_group < self.row_groups().len() && 0 <= row
-                    < self.row_groups()[row_group].len() && 0 <= i < conditions.len()
-                    ==> #[trigger] conditions[i].can_compare(
-                    pick_columns(#[trigger] self.row_groups()[row_group][row], columns@),
-                ),
-        ensures
-            rows.worker_count() == self.worker_count(),
-            sends_types(rows, pick_columns(self.column_types(), columns@)),
-            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-                rows.can_send(sent, is_finished) ==> {
-                    let all = project(table_rows(self.row_groups()), read_columns(columns@));
-                    let needed = filter(all, condition_expressions(conditions@));
-                    &&& sent.len() == self.worker_count()
-                    &&& rows_of_workers(sent).subset_of(all)
-                    &&& is_finished ==> needed.subset_of(rows_of_workers(sent))
-                },
-    ;
-
-    /// The injector for a scan that begins with `initial_requests`, and what each worker
-    /// sends its own requests into. `can_follow` says which those can be.
-    fn create_injector(
-        &self,
-        initial_requests: Vec<ReadRequest>,
-        can_follow: Ghost<spec_fn(Request) -> bool>,
-    ) -> (created: (RequestInjector, Vec<RequestSender>))
-        requires
-            forall|i: int|
-                0 <= i < initial_requests.len() ==> can_be_read(
-                    #[trigger] view_requests(initial_requests@, self.row_groups())[i],
-                ),
-            view_requests(initial_requests@, self.row_groups()).no_duplicates(),
-        ensures
-            ({
-                let (injector, senders) = created;
-                let plan = RequestPlan {
-                    table: self.row_groups(),
-                    initial_requests: view_requests(initial_requests@, self.row_groups()),
-                    can_follow: can_follow@,
-                };
-                &&& injector.requests().len() == self.worker_count()
-                &&& are_handed_out(plan, injector.requests())
-                &&& senders.len() == self.worker_count()
-                &&& forall|w: int|
-                    0 <= w < senders.len() ==> {
-                        let sender = #[trigger] senders[w];
-                        &&& sender.plan() == plan
-                        &&& sender.requests() == injector.requests()[w]
-                        &&& sender.sent() == Seq::<Request>::empty()
-                        &&& !sender.closed()
-                    }
-            }),
-    ;
-
-    /// Reads what the requests ask for, up to the decompressed pages.
-    fn read_pages(&self, injector: RequestInjector) -> (pages: BoxedChain<Self::Page>)
-        requires
-            injector.requests().len() == self.worker_count(),
-        ensures
-            pages.worker_count() == self.worker_count(),
-            forall|sent: Seq<Seq<Self::Page>>, is_finished: bool| #[trigger]
-                pages.can_send(sent, is_finished) ==> are_pages_of(
-                    sent.flatten_alt(),
-                    injector.requests(),
-                    is_finished,
-                ),
-    ;
-
-    /// The range cutter of each worker.
-    fn create_range_cutters(&self) -> (factories: Vec<Self::RangeCutterFactory>)
-        ensures
-            is_proved::<
-                Self::Page,
-                Self::Range,
-                <Self::RangeCutterFactory as UnaryFactory<Self::Page, Self::Range>>::Unary,
-            >(),
-            factories.len() == self.worker_count(),
-            forall|w: int|
-                0 <= w < factories.len() ==> builds(#[trigger] factories[w], cuts_requests(w)),
-    ;
-
-    /// The page decoder of each worker.
-    fn create_decoders(&self) -> (factories: Vec<Self::DecoderFactory>)
-        ensures
-            is_proved::<
-                Self::Range,
-                RecordBatch,
-                <Self::DecoderFactory as UnaryFactory<Self::Range, RecordBatch>>::Unary,
-            >(),
-            factories.len() == self.worker_count(),
-            forall|w: int|
-                0 <= w < factories.len() ==> builds(
-                    #[trigger] factories[w],
-                    decodes_ranges(self.column_types()),
-                ),
-    ;
+    /// The metadata would add two columns.
+    open spec fn can_build(&self) -> bool {
+        self.batch_size > 0 && !self.add_row_group_metadata
+    }
 }
+
+pub axiom fn decoder_is_proved()
+    ensures
+        is_proved::<DecodeRange, RecordBatch, Decoder>(),
+;
 
 } // verus!

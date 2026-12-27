@@ -3,13 +3,12 @@
 //! Verus does not read this file.
 
 use crate::pipeline::chain::BoxedChain;
-use crate::scan::parquet_scan::{ParquetScan, UnsupportedScan};
 use crate::sql::function::PivotFunction;
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
-use parquet_engine::load_scanned_row_groups;
+use parquet_engine::{ParquetTable, load_scanned_row_groups};
 use planner::Plan;
 use planner::catalog::{self, TableReference};
 use planner::compile::stamp_output_names;
@@ -28,8 +27,10 @@ pub enum Error {
     NotParquet(TableReference),
     #[error(transparent)]
     Table(#[from] catalog::Error),
-    #[error(transparent)]
-    UnsupportedScan(#[from] UnsupportedScan),
+    /// The decoder gathers what is left of several requests into one batch then, so a batch
+    /// would not be for one request.
+    #[error("the table {0:?} has deleted rows")]
+    DeletedRows(TableReference),
     #[error(transparent)]
     Constants(#[from] ArrowError),
 }
@@ -39,9 +40,16 @@ pub struct ProvedPlan {
     /// The module the proof is about, as pivot wrote it for the plan.
     pub output_definition: &'static str,
     /// Creates the chain for a batch with one row, which holds the constants, and for the
-    /// tables and functions that the definition takes. The same workers scan all tables.
-    pub create_chain: fn(&RecordBatch, &[ParquetScan], &[PivotFunction]) -> BoxedChain<RecordBatch>,
+    /// tables and functions that the definition takes.
+    pub create_chain: CreateChain,
 }
+
+type CreateChain = fn(
+    &DataFlowDispatcher,
+    &RecordBatch,
+    &[Arc<ParquetTable>],
+    &[PivotFunction],
+) -> BoxedChain<RecordBatch>;
 
 impl ProvedPlan {
     /// The chain, to run in place of `plan`. It reads the same row groups as `plan`: those
@@ -61,12 +69,19 @@ impl ProvedPlan {
         if module != self.output_definition {
             return Err(Error::OtherOutput);
         }
-        let scans = tables
+        let tables = tables
             .iter()
             .map(|table| {
                 let row_groups = load_scanned_row_groups(table.as_ref())?
                     .ok_or_else(|| Error::NotParquet(table.table_reference()))?;
-                Ok(ParquetScan::new(dispatcher, row_groups)?)
+                let mut deleted_rows = row_groups
+                    .row_groups()
+                    .iter()
+                    .map(|row_group| &row_group.deleted_rows);
+                if deleted_rows.any(Option::is_some) {
+                    return Err(Error::DeletedRows(table.table_reference()));
+                }
+                Ok(row_groups)
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let constants = constants.into_iter().map(|constant| constant.into_inner());
@@ -76,7 +91,7 @@ impl ProvedPlan {
             .map(PivotFunction::compile)
             .collect::<Result<Vec<_>, _>>()
             .map_err(output_definition::Error::from)?;
-        let chain = (self.create_chain)(&constants, &scans, &functions);
+        let chain = (self.create_chain)(dispatcher, &constants, &tables, &functions);
         let types = plan
             .root
             .output_types()

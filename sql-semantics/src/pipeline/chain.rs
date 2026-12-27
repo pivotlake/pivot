@@ -46,6 +46,7 @@ pub assume_specification[ DataFlowDispatcher::worker_count ](
 ) -> (count: usize)
     ensures
         count == worker_count(*dispatcher),
+        count > 0,
 ;
 
 pub assume_specification[ DataFlowDispatcher::topology ](
