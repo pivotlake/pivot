@@ -4,8 +4,8 @@
 
 use crate::pipeline::column_value::{Days, Microseconds, Nanoseconds};
 use crate::pipeline::new_column::MAX_NEW_ROWS;
+use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{OperatorError, create_error};
 use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
@@ -13,6 +13,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
+use dispatch::UnaryError;
 use dispatch::arrays::take;
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
@@ -22,11 +23,11 @@ pub(crate) fn cast_column(
     batch: &RecordBatch,
     column: usize,
     column_type: &Type,
-) -> Result<RecordBatch, OperatorError> {
+) -> Result<RecordBatch, UnaryError> {
     let data_type = physical_arrow_type(column_type);
     let mut columns = batch.columns().to_vec();
     columns[column] = convert_to_type(&columns[column], &data_type)
-        .map_err(|error| OperatorError::Operator(error.into()))?;
+        .map_err(|error| UnaryError::Operator(error.into()))?;
     let schema = batch.schema();
     let fields = schema.fields().iter().enumerate().map(|(i, field)| {
         if i == column {
@@ -36,14 +37,14 @@ pub(crate) fn cast_column(
         }
     });
     let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
-    RecordBatch::try_new(schema, columns).map_err(|error| OperatorError::Operator(error.into()))
+    RecordBatch::try_new(schema, columns).map_err(|error| UnaryError::Operator(error.into()))
 }
 
 pub(crate) fn select_rows(
     batch: &RecordBatch,
     allocator: &mut SlabAllocator,
     positions: &[u32],
-) -> Result<RecordBatch, OperatorError> {
+) -> Result<RecordBatch, UnaryError> {
     if positions.len() > MAX_NEW_ROWS {
         return Err(create_error(
             "more rows are selected than a new batch can have",
@@ -53,11 +54,11 @@ pub(crate) fn select_rows(
     let columns = columns
         .map(|column| take(allocator, column, positions))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| OperatorError::Operator(error.into()))?;
+        .map_err(|error| UnaryError::Operator(error.into()))?;
     // A batch without columns still has rows.
     let options = RecordBatchOptions::new().with_row_count(Some(positions.len()));
     RecordBatch::try_new_with_options(batch.schema(), columns, &options)
-        .map_err(|error| OperatorError::Operator(error.into()))
+        .map_err(|error| UnaryError::Operator(error.into()))
 }
 
 pub(crate) fn join_columns(batch: &RecordBatch, other: &RecordBatch) -> RecordBatch {
@@ -78,7 +79,7 @@ pub(crate) fn join_columns(batch: &RecordBatch, other: &RecordBatch) -> RecordBa
 pub(crate) fn call_function(
     batch: &RecordBatch,
     evaluator: &mut FunctionEvaluator,
-) -> Result<ArrayRef, OperatorError> {
+) -> Result<ArrayRef, UnaryError> {
     let results = (evaluator.evaluate)(batch);
     Ok(results.into_array(batch.num_rows()))
 }

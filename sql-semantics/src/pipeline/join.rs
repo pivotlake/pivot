@@ -4,17 +4,14 @@
 //! each row of the probe input in them, so the build input should be the smaller one.
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::Batch;
+use crate::pipeline::batch::{Batch, ColumnValues, has_columns, pick_columns};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValues, has_columns, pick_columns};
-use crate::pipeline::chain::Chain;
-#[cfg(verus_only)]
-use crate::pipeline::chain::sends_types;
+use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
 use crate::pipeline::column_type::{has_order, is_float};
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
-use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]
 use crate::query::rows_of_workers;
 use crate::sql::compare_type::CompareType;
@@ -26,17 +23,14 @@ use crate::sql::join::{anti_join, left_join, mark_join, product, semi_join};
 use crate::sql::operator::{filter, passes_all, project};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
-#[cfg(not(verus_only))]
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch};
-#[cfg(not(verus_only))]
 use arrow_schema::{DataType, Field};
-#[cfg(not(verus_only))]
-use dispatch::{JoinResidualFn, JoinResidualSpec, JoinSpec, RangeCompare, RangeJoinSpec};
-use planner::types::Type;
-#[cfg(not(verus_only))]
-use planner::types::physical_arrow_type;
-#[cfg(not(verus_only))]
+use dispatch::{
+    JoinResidualFn, JoinResidualSpec, JoinSpec, RangeCompare, RangeJoinSpec,
+    RecordBatchOperatorSpec, UnaryError,
+};
+use planner::types::{Type, physical_arrow_type};
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -230,10 +224,10 @@ pub open spec fn output_types(kind: JoinKind, probe: JoinInput, build: JoinInput
 /// Whether `joined` is a join of what `probe_chain` and `build_chain` send, where rows match if
 /// they pass all `conditions`. It sends nothing before it has all rows of the build input.
 pub open spec fn sends_join(
-    joined: Chain<RecordBatch>,
+    joined: BoxedChain<RecordBatch>,
     kind: JoinKind,
-    (probe_chain, probe): (Chain<RecordBatch>, JoinInput),
-    (build_chain, build): (Chain<RecordBatch>, JoinInput),
+    (probe_chain, probe): (BoxedChain<RecordBatch>, JoinInput),
+    (build_chain, build): (BoxedChain<RecordBatch>, JoinInput),
     conditions: Seq<Expression>,
 ) -> bool {
     &&& joined.worker_count() == probe_chain.worker_count()
@@ -278,7 +272,7 @@ pub trait PairFilter {
 
     /// The value of the condition for each of `pairs`: true for those that match, and false or
     /// NULL for the others. If it fails, so does the query.
-    fn evaluate(&mut self, pairs: &RecordBatch) -> (results: Result<ArrayRef, OperatorError>)
+    fn evaluate(&mut self, pairs: &RecordBatch) -> (results: Result<ArrayRef, UnaryError>)
         requires
             pairs.column_types() == old(self).column_types(),
             pairs.rows().len() <= MAX_NEW_ROWS,
@@ -336,121 +330,115 @@ impl<F> PairCondition<F> {
     }
 }
 
-impl Chain<RecordBatch> {
-    /// Adds a join with `build_chain` on equal keys. This chain is the probe input.
-    #[verifier::external_body]
-    pub fn join(
-        self,
-        build_chain: Chain<RecordBatch>,
-        kind: JoinKind,
-        probe: JoinInput,
-        build: JoinInput,
-    ) -> (joined: Chain<RecordBatch>)
-        requires
-            build_chain.worker_count() == self.worker_count(),
-            sends_types(self, probe.column_types@),
-            sends_types(build_chain, build.column_types@),
-            can_join(kind, probe, build),
-        ensures
-            sends_join(
+/// Adds a join of `probe_chain` with `build_chain` on equal keys.
+#[verifier::external_body]
+pub fn join(
+    probe_chain: BoxedChain<RecordBatch>,
+    build_chain: BoxedChain<RecordBatch>,
+    kind: JoinKind,
+    probe: JoinInput,
+    build: JoinInput,
+) -> (joined: BoxedChain<RecordBatch>)
+    requires
+        build_chain.worker_count() == probe_chain.worker_count(),
+        sends_types(probe_chain, probe.column_types@),
+        sends_types(build_chain, build.column_types@),
+        can_join(kind, probe, build),
+    ensures
+        sends_join(
+            joined,
+            kind,
+            (probe_chain, probe),
+            (build_chain, build),
+            compare_keys(kind, probe, CompareType::Equal, build),
+        ),
+{
+    join_on_dispatch(probe_chain, build_chain, kind, probe, build, None)
+}
+
+/// Adds a join of `probe_chain` with `build_chain` on equal keys and another condition.
+#[verifier::external_body]
+pub fn join_with_condition<P: PairFilter + Send + 'static, F: Fn() -> P + Send + Sync + 'static>(
+    probe_chain: BoxedChain<RecordBatch>,
+    build_chain: BoxedChain<RecordBatch>,
+    kind: JoinKind,
+    probe: JoinInput,
+    build: JoinInput,
+    condition: PairCondition<F>,
+) -> (joined: BoxedChain<RecordBatch>)
+    requires
+        build_chain.worker_count() == probe_chain.worker_count(),
+        sends_types(probe_chain, probe.column_types@),
+        sends_types(build_chain, build.column_types@),
+        can_join(kind, probe, build),
+        !(kind is ProbeMark),
+        exists|conditions: Seq<Expression>| #[trigger]
+            condition.is_filter_for::<P>(conditions, kind, probe, build),
+    ensures
+        forall|conditions: Seq<Expression>| #[trigger]
+            condition.is_filter_for::<P>(conditions, kind, probe, build) ==> sends_join(
                 joined,
                 kind,
-                (self, probe),
+                (probe_chain, probe),
                 (build_chain, build),
-                compare_keys(kind, probe, CompareType::Equal, build),
+                compare_keys(kind, probe, CompareType::Equal, build) + conditions,
             ),
-    {
-        trusted_body!(join_on_dispatch(self, build_chain, kind, probe, build, None))
-    }
+{
+    let condition = filter_on_dispatch(condition);
+    join_on_dispatch(probe_chain, build_chain, kind, probe, build, Some(condition))
+}
 
-    /// Adds a join with `build_chain` on equal keys and another condition. This chain is the
-    /// probe input.
-    #[verifier::external_body]
-    pub fn join_with_condition<P: PairFilter + Send + 'static, F: Fn() -> P + Send + Sync + 'static>(
-        self,
-        build_chain: Chain<RecordBatch>,
-        kind: JoinKind,
-        probe: JoinInput,
-        build: JoinInput,
-        condition: PairCondition<F>,
-    ) -> (joined: Chain<RecordBatch>)
-        requires
-            build_chain.worker_count() == self.worker_count(),
-            sends_types(self, probe.column_types@),
-            sends_types(build_chain, build.column_types@),
-            can_join(kind, probe, build),
-            !(kind is ProbeMark),
-            exists|conditions: Seq<Expression>| #[trigger]
-                condition.is_filter_for::<P>(conditions, kind, probe, build),
-        ensures
-            forall|conditions: Seq<Expression>| #[trigger]
-                condition.is_filter_for::<P>(conditions, kind, probe, build) ==> sends_join(
-                    joined,
-                    kind,
-                    (self, probe),
-                    (build_chain, build),
-                    compare_keys(kind, probe, CompareType::Equal, build) + conditions,
-                ),
-    {
-        trusted_body!({
-            let condition = filter_on_dispatch(condition);
-            join_on_dispatch(self, build_chain, kind, probe, build, Some(condition))
-        })
-    }
-
-    /// Adds a join with `build_chain`, where a probe key has to be less or greater than a build
-    /// key: `probe key < build key` for `CompareType::Less`. This chain is the probe input.
-    #[verifier::external_body]
-    pub fn range_join(
-        self,
-        build_chain: Chain<RecordBatch>,
-        probe: JoinInput,
-        compare_type: CompareType,
-        build: JoinInput,
-    ) -> (joined: Chain<RecordBatch>)
-        requires
-            build_chain.worker_count() == self.worker_count(),
-            sends_types(self, probe.column_types@),
-            sends_types(build_chain, build.column_types@),
-            probe.can_be_read() && build.can_be_read(),
-            JoinKind::Inner.can_send_columns(probe, build),
-            have_same_keys(probe, build),
-            probe.keys.len() == 1,
-            has_ranges(probe.key_type(0)),
-            !(compare_type is Equal || compare_type is NotEqual),
-        ensures
-            sends_join(
-                joined,
-                JoinKind::Inner,
-                (self, probe),
-                (build_chain, build),
-                compare_keys(JoinKind::Inner, probe, compare_type, build),
-            ),
-    {
-        trusted_body!({
-            let compare = match compare_type {
-                CompareType::Less => RangeCompare::Less,
-                CompareType::LessEqual => RangeCompare::LessEq,
-                CompareType::Greater => RangeCompare::Greater,
-                CompareType::GreaterEqual => RangeCompare::GreaterEq,
-                CompareType::Equal | CompareType::NotEqual => {
-                    panic!("a range join does not find keys that are {compare_type:?}")
-                },
-            };
-            let spec = RangeJoinSpec {
-                probe_key_index: probe.keys[0],
-                build_key_index: build.keys[0],
-                compare,
-                probe_fields: probe.create_output_fields("probe"),
-                build_fields: build.create_output_fields("build"),
-                probe_output_indices: probe.output,
-                build_output_indices: build.output,
-            };
-            let key_type = physical_arrow_type(&probe.column_types[probe.keys[0]]);
-            let build_batches = Chain::into_batches(build_chain);
-            Chain::from_batches(Chain::into_batches(self).range_join(build_batches, &key_type, spec))
-        })
-    }
+/// Adds a join of `probe_chain` with `build_chain`, where a probe key has to be less or greater
+/// than a build key: `probe key < build key` for `CompareType::Less`.
+#[verifier::external_body]
+pub fn range_join(
+    probe_chain: BoxedChain<RecordBatch>,
+    build_chain: BoxedChain<RecordBatch>,
+    probe: JoinInput,
+    compare_type: CompareType,
+    build: JoinInput,
+) -> (joined: BoxedChain<RecordBatch>)
+    requires
+        build_chain.worker_count() == probe_chain.worker_count(),
+        sends_types(probe_chain, probe.column_types@),
+        sends_types(build_chain, build.column_types@),
+        probe.can_be_read() && build.can_be_read(),
+        JoinKind::Inner.can_send_columns(probe, build),
+        have_same_keys(probe, build),
+        probe.keys.len() == 1,
+        has_ranges(probe.key_type(0)),
+        !(compare_type is Equal || compare_type is NotEqual),
+    ensures
+        sends_join(
+            joined,
+            JoinKind::Inner,
+            (probe_chain, probe),
+            (build_chain, build),
+            compare_keys(JoinKind::Inner, probe, compare_type, build),
+        ),
+{
+    let compare = match compare_type {
+        CompareType::Less => RangeCompare::Less,
+        CompareType::LessEqual => RangeCompare::LessEq,
+        CompareType::Greater => RangeCompare::Greater,
+        CompareType::GreaterEqual => RangeCompare::GreaterEq,
+        CompareType::Equal | CompareType::NotEqual => {
+            panic!("a range join does not find keys that are {compare_type:?}")
+        },
+    };
+    let spec = RangeJoinSpec {
+        probe_key_index: probe.keys[0],
+        build_key_index: build.keys[0],
+        compare,
+        probe_fields: probe.create_output_fields("probe"),
+        build_fields: build.create_output_fields("build"),
+        probe_output_indices: probe.output,
+        build_output_indices: build.output,
+    };
+    let key_type = physical_arrow_type(&probe.column_types[probe.keys[0]]);
+    let probe_batches = RecordBatchOperatorSpec::from_spec(probe_chain);
+    let build_batches = RecordBatchOperatorSpec::from_spec(build_chain);
+    probe_batches.range_join(build_batches, &key_type, spec).into_spec()
 }
 
 /// Whether pivot can join the inputs on equal keys.
@@ -464,7 +452,7 @@ pub open spec fn can_join(kind: JoinKind, probe: JoinInput, build: JoinInput) ->
 
 } // verus!
 
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verifier::external)]
 impl JoinInput {
     fn list_key_types(&self) -> Vec<DataType> {
         let keys = self.keys.iter();
@@ -482,15 +470,15 @@ impl JoinInput {
     }
 }
 
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verifier::external)]
 fn join_on_dispatch(
-    probe_chain: Chain<RecordBatch>,
-    build_chain: Chain<RecordBatch>,
+    probe_chain: BoxedChain<RecordBatch>,
+    build_chain: BoxedChain<RecordBatch>,
     kind: JoinKind,
     probe: JoinInput,
     build: JoinInput,
     condition: Option<JoinResidualSpec>,
-) -> Chain<RecordBatch> {
+) -> BoxedChain<RecordBatch> {
     let key_types = probe.list_key_types();
     let spec = JoinSpec {
         kind: kind.into(),
@@ -503,11 +491,14 @@ fn join_on_dispatch(
         residual_filters: condition,
         build_filters: Vec::new(),
     };
-    let build_batches = Chain::into_batches(build_chain);
-    Chain::from_batches(Chain::into_batches(probe_chain).join(build_batches, &key_types, spec))
+    let probe_batches = RecordBatchOperatorSpec::from_spec(probe_chain);
+    let build_batches = RecordBatchOperatorSpec::from_spec(build_chain);
+    probe_batches
+        .join(build_batches, &key_types, spec)
+        .into_spec()
 }
 
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verifier::external)]
 fn filter_on_dispatch<P, F>(condition: PairCondition<F>) -> JoinResidualSpec
 where
     P: PairFilter + Send + 'static,
@@ -530,7 +521,7 @@ where
     JoinResidualSpec::new(Arc::new(create_evaluator), probe_columns, build_columns)
 }
 
-#[cfg(not(verus_only))]
+#[cfg_attr(verus_only, verifier::external)]
 impl From<JoinKind> for dispatch::JoinKind {
     fn from(kind: JoinKind) -> Self {
         match kind {

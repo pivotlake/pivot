@@ -1,30 +1,35 @@
 //! The chain that collects all services into a table on each worker.
 
-use super::collect_services::{CollectServices, ServiceTable};
+use super::collect_services::ServiceTable;
 #[cfg(verus_only)]
-use super::collect_services::{CollectServicesDefinition, are_tables_of, rows_in_table};
+use super::collect_services::{CollectServices, are_tables_of, collects_services, rows_in_table};
 #[cfg(verus_only)]
 use super::keyed_rows::rows_in_item;
 use super::keyed_rows::{RowsForWorker, Service};
+use crate::examples::request_teams::collect_services::CollectServicesFactory;
+#[cfg(verus_only)]
+use crate::examples::request_teams::collect_services::collect_services_is_proved;
 #[cfg(verus_only)]
 use crate::facts::arrivals::{
     a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
     received_items_are_for_the_worker,
 };
 #[cfg(verus_only)]
-use crate::facts::row_bags::same_rows_of_each;
-#[cfg(verus_only)]
-use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items, rows_of_lists};
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::facts::row_bags::{
+    fewer_items_have_fewer_rows, rows_of_items, rows_of_lists, same_rows_of_each,
+};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
+    Chain, Channels, WorkerIdOutputSpec, arrives_at_its_worker, definitions_of, operator_can_send,
+    operators_can_send, worker_count,
 };
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::can_be_all_sent;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
+use crate::pipeline::operator::{OperatorDefinition, Taken, builds};
 use crate::sql::value::Rows;
+use dispatch::return_to_worker_mpsc;
 use vstd::prelude::*;
 
 verus! {
@@ -32,32 +37,13 @@ verus! {
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 
 /// What the collecting operator of each worker does.
-spec fn collecting(worker_count: nat) -> Seq<CollectServicesDefinition> {
+spec fn collecting(
+    worker_count: nat,
+) -> Seq<OperatorDefinition<RowsForWorker<Service>, ServiceTable>> {
     Seq::new(
         worker_count,
-        |w: int| CollectServicesDefinition { worker: w, worker_count: worker_count as int },
+        |w: int| collects_services(w, worker_count as int),
     )
-}
-
-/// Creates the operator that collects services, on the worker that runs it.
-fn collect_on_worker(worker: usize, worker_count: Ghost<int>) -> (factory: VerifiedOperatorFactory<
-    CollectServices,
->)
-    ensures
-        factory.creates(
-            CollectServicesDefinition { worker: worker as int, worker_count: worker_count@ },
-        ),
-{
-    let create = move || -> (operator: CollectServices)
-        ensures
-            operator.invariant(),
-            operator.definition() == (CollectServicesDefinition {
-                worker: worker as int,
-                worker_count: worker_count@,
-            }),
-            operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
-        { CollectServices::create(worker, worker_count) };
-    VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// The workers take in only what they accept.
@@ -153,9 +139,9 @@ pub proof fn have_the_same_rows<T>(first: Seq<T>, second: Seq<T>, rows_of: spec_
 
 /// Returns tables with the services `services`, which are what `items` have in the end.
 pub fn collect_on_all_workers(
-    items: Chain<RowsForWorker<Service>>,
+    items: BoxedChain<RowsForWorker<Service>>,
     services: Ghost<Rows>,
-) -> (tables: Chain<ServiceTable>)
+) -> (tables: BoxedChain<ServiceTable>)
     requires
         forall|sent: Seq<Seq<RowsForWorker<Service>>>, is_finished: bool|
             sent.len() == items.worker_count() && #[trigger] items.can_send(sent, is_finished) ==> {
@@ -173,19 +159,21 @@ pub fn collect_on_all_workers(
                 items.worker_count() as int,
             ),
 {
-    let worker_count = items.count_workers();
+    let worker_count = items.dispatcher().worker_count();
     let ghost definitions = collecting(worker_count as nat);
-    let mut collectors: Vec<VerifiedOperatorFactory<CollectServices>> = Vec::new();
+    let mut collectors: Vec<CollectServicesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             collectors.len() == worker,
             definitions == collecting(worker_count as nat),
             forall|w: int|
-                0 <= w < collectors.len() ==> (#[trigger] collectors[w]).creates(definitions[w]),
+                0 <= w < collectors.len() ==> builds(#[trigger] collectors[w], definitions[w]),
     {
-        collectors.push(collect_on_worker(worker, Ghost(worker_count as int)));
+        collectors.push(
+            CollectServicesFactory { worker, worker_count: Ghost(worker_count as int) },
+        );
     }
-    let channels = items.return_to_worker();
+    let channels = return_to_worker_mpsc(items.dispatcher().worker_count());
     proof {
         assert forall|sent: Seq<Seq<RowsForWorker<Service>>>, w: int, i: int|
             sent.len() == worker_count && items.can_send(sent, false) && 0 <= w < sent.len() && 0
@@ -202,7 +190,7 @@ pub fn collect_on_all_workers(
         |
             sent.len() == worker_count && items.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies definitions[w].accepts(
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
             received[w].take(i),
             #[trigger] received[w][i],
         ) by {
@@ -210,7 +198,11 @@ pub fn collect_on_all_workers(
             received_services_are_accepted(sent, received, w, i, false);
         }
     }
-    let tables = items.chain(channels, collectors, Ghost(definitions));
+    proof {
+        collect_services_is_proved();
+        assert(definitions_of(collectors@) =~= definitions);
+    }
+    let tables = items.chain(channels, collectors).boxed();
     proof {
         assert forall|all: Seq<ServiceTable>| #[trigger]
             can_be_all_sent(tables, all) implies are_tables_of(

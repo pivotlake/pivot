@@ -14,20 +14,26 @@ use crate::facts::arrivals::{sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{one_item_gets_more, rows_of_items};
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::ReturnsToWorker;
+#[cfg(verus_only)]
+use crate::pipeline::chain::worker_count;
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, value_or_null};
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
-};
+use crate::pipeline::operator::Taken;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, continue_history, is_proved, items_sent,
+    items_taken, nothing_was_sent, sent_between,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::pipeline::{chain, operator};
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::{
+    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
+    WorkerIdOutput,
+};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -53,11 +59,14 @@ impl PartialCounts {
     }
 }
 
-impl ReturnsToWorker for PartialCounts {
+#[cfg(verus_only)]
+impl chain::WorkerIdOutputSpecImpl for PartialCounts {
     open spec fn worker(&self) -> int {
         self.worker as int
     }
+}
 
+impl WorkerIdOutput for PartialCounts {
     fn worker_id(&self) -> usize {
         self.worker
     }
@@ -72,28 +81,27 @@ pub open spec fn rows_to_count(range: TimeRange) -> spec_fn(RecordBatch) -> Rows
 }
 
 /// Sends counts of the rows it took in, each row counted once.
-pub ghost struct CountServicesDefinition {
-    pub range: TimeRange,
-    pub worker_count: int,
-}
-
-impl OperatorDefinition<RecordBatch, PartialCounts> for CountServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
-        &&& item.column_types() == log_row_types()
-        &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<RecordBatch, PartialCounts>>,
-        is_finished: bool,
-    ) -> bool {
-        let sent = items_sent(history);
-        &&& forall|i: int| 0 <= i < sent.len() ==> (#[trigger] sent[i]).is_right(self.worker_count)
-        &&& is_finished ==> rows_of_items(sent, rows_counted()) == rows_of_items(
-            items_taken(history),
-            rows_to_count(self.range),
-        )
+pub open spec fn counts_services(
+    range: TimeRange,
+    worker_count: int,
+) -> OperatorDefinition<RecordBatch, PartialCounts> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RecordBatch>, item: RecordBatch|
+            {
+                &&& item.column_types() == log_row_types()
+                &&& forall|i: int| 0 <= i < item.rows().len() ==>
+                    is_log_row(#[trigger] item.rows()[i])
+            },
+        allows: |history: Seq<Taken<RecordBatch, PartialCounts>>, is_finished: bool|
+            {
+                let sent = items_sent(history);
+                &&& forall|i: int| 0 <= i < sent.len() ==>
+                    (#[trigger] sent[i]).is_right(worker_count)
+                &&& is_finished ==> rows_of_items(sent, rows_counted()) == rows_of_items(
+                    items_taken(history),
+                    rows_to_count(range),
+                )
+            },
     }
 }
 
@@ -119,7 +127,7 @@ impl CountServices {
             worker_count > 0,
         ensures
             operator.invariant(),
-            operator.definition() == (CountServicesDefinition { range, worker_count: worker_count as int }),
+            operator.definition() == counts_services(range, worker_count as int),
             operator.history() == Seq::<Taken<RecordBatch, PartialCounts>>::empty(),
     {
         let mut allocator = SlabAllocator::new(false);
@@ -170,7 +178,7 @@ impl CountServices {
 
     /// Counts one row.
     fn count_row(&mut self, time: Option<Microseconds>, service: Option<&[u8]>, row: Ghost<Row>) -> (result:
-        Result<(), OperatorError>)
+        Result<(), UnaryError>)
         requires
             old(self).tables_are_right(),
             old(self).tables.len() == old(self).worker_count,
@@ -226,9 +234,25 @@ impl CountServices {
     }
 }
 
-impl VerifiedOperator<RecordBatch, PartialCounts, CountServicesDefinition> for CountServices {
-    closed spec fn definition(&self) -> CountServicesDefinition {
-        CountServicesDefinition { range: self.range, worker_count: self.worker_count as int }
+impl CountServices {
+    proof fn sends_what_is_defined(&self)
+        requires
+            self.invariant(),
+        ensures
+            (self.definition().allows)(self.history(), false),
+            self.history().len() == 0 ==> (self.definition().allows)(self.history(), true),
+    {
+        if self.history@.len() == 0 {
+            assert(items_sent(self.history@) =~= Seq::empty());
+            assert(items_taken(self.history@) =~= Seq::empty());
+        }
+    }
+}
+
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RecordBatch, PartialCounts> for CountServices {
+    closed spec fn definition(&self) -> OperatorDefinition<RecordBatch, PartialCounts> {
+        counts_services(self.range, self.worker_count as int)
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -249,24 +273,22 @@ impl VerifiedOperator<RecordBatch, PartialCounts, CountServicesDefinition> for C
     closed spec fn is_ready(&self) -> bool {
         self.tables.len() == self.worker_count
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-        if self.history@.len() == 0 {
-            assert(items_sent(self.history@) =~= Seq::empty());
-            assert(items_taken(self.history@) =~= Seq::empty());
-        }
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
+impl Unary<RecordBatch, PartialCounts> for CountServices {
+    fn ready_for_more_work(&mut self) -> (is_ready: bool)
+        ensures
+            is_ready ==> final(self).is_ready(),
+    {
         self.tables.len() == self.worker_count
     }
 
-    fn consume<S: Sender<PartialCounts>>(
+    fn consume(
         &mut self,
         batch: RecordBatch,
-        sender: &mut S,
+        sender: &mut dyn Sender<PartialCounts>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost before = *self;
         let ghost rows = batch.rows();
         let ghost passes = |row: Row| self.range.contains_row(row);
@@ -326,19 +348,12 @@ impl VerifiedOperator<RecordBatch, PartialCounts, CountServicesDefinition> for C
         Ok(())
     }
 
-    fn run<S: Sender<PartialCounts>>(
-        &mut self,
-        sender: &mut S,
-        io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
-    }
-
     /// Sends the counts for one worker.
-    fn finish<S: Sender<PartialCounts>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<PartialCounts>) -> (result: UnaryResult<bool>)
+        ensures
+            result == Ok::<bool, UnaryError>(true) ==>
+                (final(self).definition().allows)(final(self).history(), true),
+    {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         proof {
@@ -379,6 +394,44 @@ impl VerifiedOperator<RecordBatch, PartialCounts, CountServicesDefinition> for C
             }
         }
         Ok(false)
+    }
+}
+
+/// Creates the operator that counts, on the worker that runs it.
+pub struct CountServicesFactory {
+    pub range: TimeRange,
+    pub merging_worker_count: usize,
+}
+
+#[cfg(verus_only)]
+impl operator::UnaryFactorySpecImpl<RecordBatch, PartialCounts> for CountServicesFactory {
+    open spec fn definition(&self) -> OperatorDefinition<RecordBatch, PartialCounts> {
+        counts_services(self.range, self.merging_worker_count as int)
+    }
+
+    open spec fn can_build(&self) -> bool {
+        self.merging_worker_count > 0
+    }
+}
+
+impl UnaryFactory<RecordBatch, PartialCounts> for CountServicesFactory {
+    type Unary = CountServices;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<CountServices> {
+        Built::new(CountServices::create(self.range, self.merging_worker_count))
+    }
+}
+
+pub proof fn count_services_is_proved()
+    ensures
+        is_proved::<RecordBatch, PartialCounts, CountServices>(),
+{
+    assert forall|operator: CountServices| #![trigger operator.definition()]
+        operator.invariant() implies (operator.definition().allows)(
+        operator.history(),
+        false,
+    ) by {
+        operator.sends_what_is_defined();
     }
 }
 

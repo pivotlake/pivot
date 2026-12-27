@@ -1,12 +1,16 @@
 //! The rows of the two tables, each with the key by which they are joined.
 
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::ReturnsToWorker;
+#[cfg(verus_only)]
+use crate::pipeline::chain;
+#[cfg(verus_only)]
+use crate::pipeline::chain::worker_count;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
+use dispatch::WorkerIdOutput;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -52,11 +56,14 @@ pub struct RowsForWorker<R> {
     pub rows: Vec<R>,
 }
 
-impl<R> ReturnsToWorker for RowsForWorker<R> {
+#[cfg(verus_only)]
+impl<R: 'static> chain::WorkerIdOutputSpecImpl for RowsForWorker<R> {
     open spec fn worker(&self) -> int {
         self.worker as int
     }
+}
 
+impl<R: 'static> WorkerIdOutput for RowsForWorker<R> {
     fn worker_id(&self) -> usize {
         self.worker
     }

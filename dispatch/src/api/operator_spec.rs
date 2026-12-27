@@ -57,6 +57,17 @@ impl<O, OF: OperatorFactory<O>> OperatorSpec<O, OF> {
     pub fn factories(self) -> VecDeque<OF> {
         self.factories
     }
+
+    /// The same spec with a type that does not list its stages, so that specs
+    /// built from different stages can be used in one place.
+    pub fn boxed(self) -> OperatorSpec<O, Box<dyn OperatorFactory<O>>>
+    where
+        OF: 'static,
+    {
+        let factories = self.factories.into_iter();
+        let factories = factories.map(|factory| Box::new(factory) as Box<dyn OperatorFactory<O>>);
+        OperatorSpec::new(self.dispatcher, factories)
+    }
 }
 
 impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O, OF> {

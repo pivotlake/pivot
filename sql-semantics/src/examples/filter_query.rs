@@ -1,13 +1,13 @@
-//! The whole query around [`FilterColumnsFirst`]: `SELECT * FROM table WHERE
+//! The whole query around `FilterColumnsFirst`: `SELECT * FROM table WHERE
 //! column = constant`, as a chain of operators.
 
 #[cfg(verus_only)]
 use super::carry_info::WithInfo;
-use super::filter_columns_first::{FilterColumnsFirst, ReadFor};
+use super::filter_columns_first::ReadFor;
 #[cfg(verus_only)]
 use super::filter_columns_first::{
-    FilterColumnsFirstDefinition, can_start, is_initial_request, is_second_request, owed,
-    requested_rows,
+    FilterColumnsFirst, FilterColumnsFirstDefinition, can_start, is_initial_request,
+    is_second_request, owed, requested_rows,
 };
 use super::integer_equals::IntegerEquals;
 #[cfg(verus_only)]
@@ -20,26 +20,29 @@ use super::query_definition::{QueryDefinition, accepts_table};
 #[cfg(verus_only)]
 use super::return_rows::rows_are_at_their_reader;
 use super::return_rows::turn_pages_into_rows;
+use crate::examples::filter_columns_first::FilterColumnsFirstFactory;
+#[cfg(verus_only)]
+use crate::examples::filter_columns_first::filter_columns_first_is_proved;
 #[cfg(verus_only)]
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
 #[cfg(verus_only)]
-use crate::pipeline::batch::Batch;
+use crate::pipeline::batch::{Batch, has_columns};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::batch::has_columns;
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::{
+    Chain, Channels, arrives_at_its_worker, definitions_of, operator_can_send, operators_can_send,
+    worker_count,
+};
 #[cfg(verus_only)]
-use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
-#[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
+use crate::pipeline::operator::{
+    OperatorDefinition, Taken, all_rows, builds, items_sent, items_taken,
 };
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
-use crate::scan::request_injector::RequestSender;
 #[cfg(verus_only)]
-use crate::scan::request_injector::{RequestPlan, are_handed_out};
+use crate::scan::request_injector::{RequestPlan, RequestSender, are_handed_out};
 use crate::scan::scan_operators::Table;
 use crate::scan::table_reads::{ReadRequest, RowSelection};
 #[cfg(verus_only)]
@@ -49,6 +52,8 @@ use crate::scan::table_reads::{
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::return_to_worker_mpsc;
+#[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -364,22 +369,32 @@ spec fn find_worker(all: TableReads<ReadFor>, requests: Seq<Seq<Request>>) -> sp
             0 <= w < requests.len() && #[trigger] requests[w].contains(all.request(info))
 }
 
-/// What the operator of each worker does.
+/// What the operator of worker `w` does.
+spec fn define_operator(
+    query: IntegerEquals,
+    all: TableReads<ReadFor>,
+    column_types: Seq<Type>,
+    requests: Seq<Seq<Request>>,
+    w: int,
+) -> FilterColumnsFirstDefinition {
+    FilterColumnsFirstDefinition {
+        query,
+        start: requests_of_worker(all, find_worker(all, requests), w),
+        column_types,
+        requests: requests[w],
+    }
+}
+
+/// What the operator of each worker has to send.
 spec fn define_operators(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
     column_types: Seq<Type>,
     requests: Seq<Seq<Request>>,
-) -> Seq<FilterColumnsFirstDefinition> {
+) -> Seq<OperatorDefinition<LocatedBatch, RecordBatch>> {
     Seq::new(
         requests.len(),
-        |w: int|
-            FilterColumnsFirstDefinition {
-                query,
-                start: requests_of_worker(all, find_worker(all, requests), w),
-                column_types,
-                requests: requests[w],
-            },
+        |w: int| define_operator(query, all, column_types, requests, w).definition(),
     )
 }
 
@@ -406,10 +421,10 @@ proof fn every_worker_can_start(
         are_handed_out(plan, requests),
         0 <= w < requests.len(),
     ensures
-        can_start(define_operators(query, all, column_types, requests)[w], plan),
+        can_start(define_operator(query, all, column_types, requests, w), plan),
 {
     let worker_of = find_worker(all, requests);
-    let definition = define_operators(query, all, column_types, requests)[w];
+    let definition = define_operator(query, all, column_types, requests, w);
     let start = definition.start;
     let first = plan.initial_requests;
     pending_requests_have_a_worker(query, all, initial_requests, row_group_count, plan, requests);
@@ -558,7 +573,7 @@ proof fn workers_send_the_answer(
         assert(operator_can_send(definitions[w], received[w], sent[w], true));
         let history = choose|history: Seq<Taken<LocatedBatch, RecordBatch>>|
             {
-                &&& #[trigger] definitions[w].allows(history, true)
+                &&& #[trigger] (definitions[w].allows)(history, true)
                 &&& items_taken(history) == received[w]
                 &&& items_sent(history) == sent[w]
             };
@@ -573,63 +588,8 @@ proof fn workers_send_the_answer(
     assert(all.table.take(all.table.len() as int) =~= all.table);
 }
 
-/// Creates the operator that filters, on the worker that runs it.
-fn filter_on_worker(
-    query: IntegerEquals,
-    requests: RequestSender,
-    start: Ghost<TableReads<ReadFor>>,
-    column_types: Ghost<Seq<Type>>,
-) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst>)
-    requires
-        can_start(
-            FilterColumnsFirstDefinition {
-                query,
-                start: start@,
-                column_types: column_types@,
-                requests: requests.requests(),
-            },
-            requests.plan(),
-        ),
-        requests.sent().len() == 0,
-        !requests.closed(),
-    ensures
-        factory.creates(
-            FilterColumnsFirstDefinition {
-                query,
-                start: start@,
-                column_types: column_types@,
-                requests: requests.requests(),
-            },
-        ),
-{
-    let create = move || -> (operator: FilterColumnsFirst)
-        requires
-            can_start(
-                FilterColumnsFirstDefinition {
-                query,
-                start: start@,
-                column_types: column_types@,
-                requests: requests.requests(),
-            },
-                requests.plan(),
-            ),
-            requests.sent().len() == 0,
-            !requests.closed(),
-        ensures
-            operator.invariant(),
-            operator.definition() == (FilterColumnsFirstDefinition {
-                query,
-                start: start@,
-                column_types: column_types@,
-                requests: requests.requests(),
-            }),
-            operator.history() == Seq::<Taken<LocatedBatch, RecordBatch>>::empty(),
-        { FilterColumnsFirst::create(query, requests, start, column_types) };
-    VerifiedOperatorFactory::create_on_worker(create)
-}
-
 /// The chain that answers `query`.
-pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<RecordBatch>)
+pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: BoxedChain<RecordBatch>)
     requires
         accepts_table(query, table.row_groups()),
         query.accepts_types(table.column_types()),
@@ -656,7 +616,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         can_follow,
     };
     let ghost definitions = define_operators(query, all, column_types, requests);
-    let mut operators: Vec<VerifiedOperatorFactory<FilterColumnsFirst>> = Vec::new();
+    let mut operators: Vec<FilterColumnsFirstFactory> = Vec::new();
     for sender in iter: senders
         invariant
             iter.seq() == senders@,
@@ -681,7 +641,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                     &&& !sender.closed()
                 },
             forall|w: int|
-                0 <= w < operators.len() ==> (#[trigger] operators[w]).creates(definitions[w]),
+                0 <= w < operators.len() ==> builds(#[trigger] operators[w], definitions[w]),
     {
         let ghost w = operators.len() as int;
         proof {
@@ -699,12 +659,12 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         }
         let IntegerEquals { column, constant, column_count } = query;
         operators.push(
-            filter_on_worker(
-                IntegerEquals { column, constant, column_count },
-                sender,
-                Ghost(definitions[w].start),
-                Ghost(column_types),
-            ),
+            FilterColumnsFirstFactory {
+                query: IntegerEquals { column, constant, column_count },
+                requests: sender,
+                start: Ghost(define_operator(query, all, column_types, requests, w).start),
+                column_types: Ghost(column_types),
+            },
         );
     }
     proof {
@@ -720,7 +680,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         Ghost(requests),
         Ghost(column_types),
     );
-    let channels = rows.return_to_worker();
+    let channels = return_to_worker_mpsc(rows.dispatcher().worker_count());
     proof {
         assert forall|
             sent: Seq<Seq<LocatedBatch>>,
@@ -730,10 +690,10 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         |
             sent.len() == rows.worker_count() && rows.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            LocatedBatch,
-            RecordBatch,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_its_worker(sent, received, false));
             assert(rows_are_at_their_reader(requests, received, false));
             assert(are_located_for(received[w], w));
@@ -744,7 +704,11 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             each_item_is_in_a_list(sent, all.index_of(batch));
         }
     }
-    let answer = rows.chain(channels, operators, Ghost(definitions));
+    proof {
+        filter_columns_first_is_proved();
+        assert(definitions_of(operators@) =~= definitions);
+    }
+    let answer = rows.chain(channels, operators).boxed();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies rows_of_workers(sent) == query.expected_output(

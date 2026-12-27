@@ -7,11 +7,11 @@ use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::column_value::{ColumnValue, Decimal};
 use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::OperatorError;
 #[cfg(not(verus_only))]
 use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals};
 use crate::sql::value::Value;
 use arrow_array::ArrayRef;
+use dispatch::UnaryError;
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -66,7 +66,7 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
     #[verifier::external_body]
     pub fn push(&mut self, allocator: &mut SlabAllocator, value: Option<T>) -> (result: Result<
         (),
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self)@.len() < old(self).capacity(),

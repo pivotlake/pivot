@@ -37,7 +37,7 @@ fn scan(
         Ghost::assume_new(),
         Ghost::assume_new(),
     );
-    let batches = batches.into_spec().map_each(|located| {
+    let batches = batches.map_each(|located| {
         let columns = located.location.request.columns().to_vec();
         Ok((columns, copy_out(&located.batch)?))
     });

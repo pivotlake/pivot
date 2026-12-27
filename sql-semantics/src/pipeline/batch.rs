@@ -13,12 +13,12 @@ use crate::pipeline::column_value::value_or_null;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::OperatorError;
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::ArrowError;
+use dispatch::UnaryError;
 use planner::types::Type;
 use std::fmt::Debug;
 use vstd::prelude::*;
@@ -169,7 +169,7 @@ pub trait Batch: Sized {
     /// of them, like an integer that needs more bits.
     fn cast_column(&self, column: usize, column_type: Type) -> (result: Result<
         Self,
-        OperatorError,
+        UnaryError,
     >)
         requires
             column < self.column_types().len(),
@@ -185,7 +185,7 @@ pub trait Batch: Sized {
     /// have, see `MAX_NEW_ROWS`.
     fn select_rows(&self, allocator: &mut SlabAllocator, positions: &[u32]) -> (result: Result<
         Self,
-        OperatorError,
+        UnaryError,
     >)
         requires
             forall|i: int| 0 <= i < positions.len() ==> positions[i] < self.rows().len(),
@@ -216,7 +216,7 @@ pub trait Batch: Sized {
     /// Fails if the function does.
     fn call_function(&self, evaluator: &mut FunctionEvaluator) -> (results: Result<
         ArrayRef,
-        OperatorError,
+        UnaryError,
     >)
         requires
             self.column_types() == old(evaluator).function().argument_types(),
@@ -282,14 +282,14 @@ impl Batch for RecordBatch {
     }
 
     #[verifier::external_body]
-    fn cast_column(&self, column: usize, column_type: Type) -> Result<Self, OperatorError> {
+    fn cast_column(&self, column: usize, column_type: Type) -> Result<Self, UnaryError> {
         arrow_batch::cast_column(self, column, &column_type)
     }
 
     #[verifier::external_body]
     fn select_rows(&self, allocator: &mut SlabAllocator, positions: &[u32]) -> Result<
         Self,
-        OperatorError,
+        UnaryError,
     > {
         arrow_batch::select_rows(self, allocator, positions)
     }
@@ -300,7 +300,7 @@ impl Batch for RecordBatch {
     }
 
     #[verifier::external_body]
-    fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<ArrayRef, OperatorError> {
+    fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<ArrayRef, UnaryError> {
         arrow_batch::call_function(self, evaluator)
     }
 

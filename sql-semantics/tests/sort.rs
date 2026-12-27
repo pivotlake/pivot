@@ -7,8 +7,8 @@ use arrow_array::{
     RecordBatch, StringViewArray, TimestampMicrosecondArray,
 };
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
-use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::sort::SortColumn;
+use sql_semantics::pipeline::chain::BoxedChain;
+use sql_semantics::pipeline::sort::{self, SortColumn};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ const BATCH_ROWS: usize = 10_000;
 /// Runs `add_sort` on a table of `columns` and the number of each row. Returns the numbers.
 fn sort_rows(
     columns: Vec<ArrayRef>,
-    add_sort: impl FnOnce(Chain<RecordBatch>) -> Chain<RecordBatch>,
+    add_sort: impl FnOnce(BoxedChain<RecordBatch>) -> BoxedChain<RecordBatch>,
 ) -> Vec<i64> {
     let dispatch = Dispatch::spin_up(4, 512, None);
     let row_count = columns[0].len();
@@ -28,12 +28,10 @@ fn sort_rows(
     let rows = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
     let starts = (0..row_count).step_by(BATCH_ROWS);
     let batches = starts.map(|start| rows.slice(start, BATCH_ROWS.min(row_count - start)));
-    let chain = Chain::from_spec(values_input(
-        dispatch.dispatcher(),
-        batches.collect::<Vec<_>>(),
-    ));
+    let batches: Vec<_> = batches.collect();
+    let chain = values_input(dispatch.dispatcher(), batches).boxed();
 
-    let sorted = RecordBatchOperatorSpec::from_spec(add_sort(chain).into_spec());
+    let sorted = RecordBatchOperatorSpec::from_spec(add_sort(chain));
     let sorted = sorted.keep_order().collect().unwrap();
 
     dispatch.exit();
@@ -84,8 +82,12 @@ fn sorts_by_several_columns_with_nulls() {
         // No two rows have the same number, so there is one right order.
         let keys = vec![by_team, by_size, sort_column(2, true, false)];
 
-        let all = sort_rows(columns.clone(), |chain| chain.sort(keys.clone()));
-        let page = sort_rows(columns, |chain| chain.sort_with_limit(keys, 100, 8_500));
+        let all = sort_rows(columns.clone(), |chain| {
+            sort::sort_rows(chain, keys.clone())
+        });
+        let page = sort_rows(columns, |chain| {
+            sort::sort_with_limit(chain, keys, 100, 8_500)
+        });
 
         let mut expected: Vec<i64> = numbers.clone().collect();
         expected.sort_by(|&left, &right| {
@@ -116,8 +118,12 @@ fn sorts_values_of_each_type() {
             false => [1, 2, 0],
         };
 
-        let all = sort_rows(vec![column.clone()], |chain| chain.sort(by_column.clone()));
-        let first = sort_rows(vec![column], |chain| chain.sort_with_limit(by_column, 2, 0));
+        let all = sort_rows(vec![column.clone()], |chain| {
+            sort::sort_rows(chain, by_column.clone())
+        });
+        let first = sort_rows(vec![column], |chain| {
+            sort::sort_with_limit(chain, by_column, 2, 0)
+        });
 
         assert_eq!(all, expected);
         assert_eq!(first, expected[..2]);
@@ -134,7 +140,7 @@ fn returns_as_many_of_the_equal_rows_as_the_limit_says() {
     let by_value = || vec![sort_column(0, true, false)];
 
     let rows = sort_rows(columns(), |chain| {
-        chain.sort_with_limit(by_value(), 200, ROW_COUNT as usize / 3 - 50)
+        sort::sort_with_limit(chain, by_value(), 200, ROW_COUNT as usize / 3 - 50)
     });
 
     let values: Vec<i64> = rows.iter().map(|&row| value(row)).collect();
@@ -146,7 +152,12 @@ fn a_page_can_be_empty_or_end_early() {
     let columns = || -> Vec<ArrayRef> { vec![Arc::new(Int64Array::from(vec![5, 4, 3]))] };
     let sort = |row_count, skipped| {
         sort_rows(columns(), |chain| {
-            chain.sort_with_limit(vec![sort_column(0, false, false)], row_count, skipped)
+            sort::sort_with_limit(
+                chain,
+                vec![sort_column(0, false, false)],
+                row_count,
+                skipped,
+            )
         })
     };
 
@@ -164,8 +175,10 @@ fn sorts_no_rows() {
     let columns = || -> Vec<ArrayRef> { vec![Arc::new(Int64Array::from(Vec::<i64>::new()))] };
     let by_column = || vec![sort_column(0, false, false)];
 
-    let all = sort_rows(columns(), |chain| chain.sort(by_column()));
-    let first = sort_rows(columns(), |chain| chain.sort_with_limit(by_column(), 1, 0));
+    let all = sort_rows(columns(), |chain| sort::sort_rows(chain, by_column()));
+    let first = sort_rows(columns(), |chain| {
+        sort::sort_with_limit(chain, by_column(), 1, 0)
+    });
 
     assert!(all.is_empty() && first.is_empty());
 }

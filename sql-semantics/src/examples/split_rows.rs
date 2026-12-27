@@ -3,17 +3,19 @@
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_at;
 use crate::pipeline::batch::Batch;
-use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, all_rows, continue_history, nothing_was_sent, sent_between,
+use crate::pipeline::operator;
+use crate::pipeline::operator::Taken;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, continue_history, is_proved,
+    nothing_was_sent, sends_rows, sent_between,
 };
-use crate::pipeline::verified_operator::{
-    OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
-};
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use arrow_array::RecordBatch;
+use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult, WorkStatus};
 use vstd::prelude::*;
 
 verus! {
@@ -45,14 +47,16 @@ impl SplitRows {
     }
 
     /// Sends the next piece of the active batch.
-    fn send_piece<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> (result: Result<(), OperatorError>)
+    fn send_piece(
+        &mut self,
+        sender: &mut dyn Sender<RecordBatch>,
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).invariant(),
             old(self).active is Some,
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
-                &&& final(sender).identity() == old(sender).identity()
                 &&& final(sender).sent().len() == old(sender).sent().len() + 1
                 &&& old(sender).sent().is_prefix_of(final(sender).sent())
                 &&& final(self).history() == continue_history(
@@ -100,13 +104,14 @@ impl SplitRows {
     }
 }
 
-impl VerifiedOperator<RecordBatch, RecordBatch, SendsRows<RecordBatch>> for SplitRows {
-    open spec fn definition(&self) -> SendsRows<RecordBatch> {
-        SendsRows {
-            domain: |batch: RecordBatch| true,
-            rows_of: |batch: RecordBatch| batch.rows(),
-            types_of: |batch: RecordBatch| batch.column_types(),
-        }
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RecordBatch, RecordBatch> for SplitRows {
+    open spec fn definition(&self) -> OperatorDefinition<RecordBatch, RecordBatch> {
+        sends_rows(
+            |batch: RecordBatch| true,
+            |batch: RecordBatch| batch.rows(),
+            |batch: RecordBatch| batch.column_types(),
+        )
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -140,20 +145,22 @@ impl VerifiedOperator<RecordBatch, RecordBatch, SendsRows<RecordBatch>> for Spli
     closed spec fn is_ready(&self) -> bool {
         self.active is None
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
+impl Unary<RecordBatch, RecordBatch> for SplitRows {
+    fn ready_for_more_work(&mut self) -> (is_ready: bool)
+        ensures
+            is_ready ==> final(self).is_ready(),
+    {
         self.active.is_none()
     }
 
-    fn consume<S: Sender<RecordBatch>>(
+    fn consume(
         &mut self,
         batch: RecordBatch,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost earlier = self.history@;
         self.history = Ghost(earlier.push(Taken { item: batch, sent: Seq::empty() }));
         self.active = Some((batch, 0));
@@ -169,27 +176,37 @@ impl VerifiedOperator<RecordBatch, RecordBatch, SendsRows<RecordBatch>> for Spli
         Ok(())
     }
 
-    fn run<S: Sender<RecordBatch>>(
+    fn run(
         &mut self,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
+    ) -> UnaryResult<WorkStatus> {
         if self.active.is_none() {
             proof {
                 nothing_was_sent(self.history@, sender.sent());
             }
-            return Ok(false);
+            return Ok(WorkStatus::Pending);
         }
         self.send_piece(sender)?;
-        Ok(true)
+        Ok(WorkStatus::Ran)
     }
 
-    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<RecordBatch>) -> (result: UnaryResult<bool>)
+        ensures
+            result == Ok::<bool, UnaryError>(true) ==>
+                (final(self).definition().allows)(final(self).history(), true),
+    {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         Ok(self.active.is_none())
     }
+}
+
+pub proof fn split_rows_is_proved()
+    ensures
+        is_proved::<RecordBatch, RecordBatch, SplitRows>(),
+{
 }
 
 } // verus!

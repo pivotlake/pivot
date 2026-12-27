@@ -3,10 +3,12 @@
 //! That memory has a fixed size, and pivot counts it. When a worker finds nothing left of it,
 //! the query fails, and the server goes on. Memory from the heap has no such limit.
 
-use crate::pipeline::verified_operator::OperatorError;
-use crate::pipeline::verified_operator::create_error;
+#[cfg(verus_only)]
+use crate::pipeline::chain::Chain;
+use crate::pipeline::operator::create_error;
 use arrow_array::builder::make_view;
 use arrow_buffer::Buffer;
+use dispatch::UnaryError;
 use dispatch::arrays::SlabColumn;
 pub use dispatch::memory::SlabAllocator;
 use dispatch::memory::{BUFFER_SIZE, SlabBuffer};
@@ -177,7 +179,7 @@ impl RingTexts {
     #[verifier::external_body]
     pub fn push(&mut self, allocator: &mut SlabAllocator, text: &[u8]) -> (result: Result<
         (),
-        OperatorError,
+        UnaryError,
     >)
         ensures
             result is Ok ==> final(self)@ == old(self)@.push(text@),
@@ -292,7 +294,7 @@ impl TextBlocks {
         &mut self,
         allocator: &mut SlabAllocator,
         text: &[u8],
-    ) -> Result<u128, OperatorError> {
+    ) -> Result<u128, UnaryError> {
         if text.len() <= Self::MAX_INLINE_LEN {
             return Ok(make_view(text, 0, 0));
         }

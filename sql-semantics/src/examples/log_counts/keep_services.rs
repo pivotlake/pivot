@@ -21,20 +21,24 @@ use crate::pipeline::column::Column;
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or, value_or_null};
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    all_rows, items_sent, items_taken, nothing_was_sent, sent_between,
+use crate::pipeline::operator;
+use crate::pipeline::operator::Taken;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, is_proved, items_sent, items_taken,
+    sent_between,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::sql::operator::{evaluate_each, project};
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
 use arrow_array::RecordBatch;
+use dispatch::{
+    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
+};
 #[cfg(verus_only)]
 use planner::types::Type;
 #[cfg(verus_only)]
@@ -55,25 +59,25 @@ pub open spec fn services_in(range: TimeRange) -> spec_fn(RecordBatch) -> Rows {
 }
 
 /// Sends the service of each row in the range.
-pub ghost struct KeepServicesDefinition {
-    pub range: TimeRange,
-}
-
-impl OperatorDefinition<RecordBatch, RecordBatch> for KeepServicesDefinition {
-    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
-        &&& item.column_types() == log_row_types()
-        &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
-    }
-
-    open spec fn allows(&self, history: Seq<Taken<RecordBatch, RecordBatch>>, is_finished: bool) -> bool {
-        &&& all_rows(items_sent(history)).to_multiset() == rows_of_items(
-            items_taken(history),
-            services_in(self.range),
-        )
-        &&& forall|i: int|
-            0 <= i < items_sent(history).len() ==> (#[trigger] items_sent(
-                history,
-            )[i]).column_types() == seq![Type::Utf8]
+pub open spec fn keeps_services(range: TimeRange) -> OperatorDefinition<RecordBatch, RecordBatch> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RecordBatch>, item: RecordBatch|
+            {
+                &&& item.column_types() == log_row_types()
+                &&& forall|i: int| 0 <= i < item.rows().len() ==>
+                    is_log_row(#[trigger] item.rows()[i])
+            },
+        allows: |history: Seq<Taken<RecordBatch, RecordBatch>>, is_finished: bool|
+            {
+                &&& all_rows(items_sent(history)).to_multiset() == rows_of_items(
+                    items_taken(history),
+                    services_in(range),
+                )
+                &&& forall|i: int|
+                    0 <= i < items_sent(history).len() ==> (#[trigger] items_sent(
+                        history,
+                    )[i]).column_types() == seq![Type::Utf8]
+            },
     }
 }
 
@@ -153,7 +157,7 @@ impl KeepServices {
     pub fn create(range: TimeRange) -> (operator: Self)
         ensures
             operator.invariant(),
-            operator.definition() == (KeepServicesDefinition { range }),
+            operator.definition() == keeps_services(range),
             operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
     {
         let operator = KeepServices {
@@ -207,7 +211,7 @@ impl KeepServices {
     }
 
     /// The services of the rows in the range, or nothing if there are none.
-    fn keep(&mut self, batch: &RecordBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
+    fn keep(&mut self, batch: &RecordBatch) -> (result: Result<Option<RecordBatch>, UnaryError>)
         requires
             batch.column_types() == log_row_types(),
             forall|i: int| 0 <= i < batch.rows().len() ==> is_log_row(#[trigger] batch.rows()[i]),
@@ -302,17 +306,14 @@ proof fn nothing_passes(rows: Seq<Row>, passes: spec_fn(Row) -> bool)
     assert(rows.to_multiset().filter(passes) =~= Multiset::empty());
 }
 
-impl VerifiedOperator<RecordBatch, RecordBatch, KeepServicesDefinition> for KeepServices {
-    closed spec fn definition(&self) -> KeepServicesDefinition {
-        KeepServicesDefinition { range: self.range }
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RecordBatch, RecordBatch> for KeepServices {
+    closed spec fn definition(&self) -> OperatorDefinition<RecordBatch, RecordBatch> {
+        keeps_services(self.range)
     }
 
     closed spec fn invariant(&self) -> bool {
-        OperatorDefinition::<RecordBatch, RecordBatch>::allows(
-            &KeepServicesDefinition { range: self.range },
-            self.history@,
-            true,
-        )
+        (keeps_services(self.range).allows)(self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RecordBatch, RecordBatch>> {
@@ -322,20 +323,15 @@ impl VerifiedOperator<RecordBatch, RecordBatch, KeepServicesDefinition> for Keep
     closed spec fn is_ready(&self) -> bool {
         true
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        true
-    }
-
-    fn consume<S: Sender<RecordBatch>>(
+impl Unary<RecordBatch, RecordBatch> for KeepServices {
+    fn consume(
         &mut self,
         batch: RecordBatch,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost before = *self;
         let kept = self.keep(&batch)?;
         let ghost mut sent: Seq<RecordBatch> = Seq::empty();
@@ -359,23 +355,36 @@ impl VerifiedOperator<RecordBatch, RecordBatch, KeepServicesDefinition> for Keep
         }
         Ok(())
     }
+}
 
-    fn run<S: Sender<RecordBatch>>(&mut self, sender: &mut S, io: &mut OperatorIO) -> Result<
-        bool,
-        OperatorError,
-    > {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
+/// Creates the filter on the worker that runs it.
+pub struct KeepServicesFactory {
+    pub range: TimeRange,
+}
+
+#[cfg(verus_only)]
+impl operator::UnaryFactorySpecImpl<RecordBatch, RecordBatch> for KeepServicesFactory {
+    open spec fn definition(&self) -> OperatorDefinition<RecordBatch, RecordBatch> {
+        keeps_services(self.range)
     }
 
-    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(true)
+    open spec fn can_build(&self) -> bool {
+        true
     }
+}
+
+impl UnaryFactory<RecordBatch, RecordBatch> for KeepServicesFactory {
+    type Unary = KeepServices;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<KeepServices> {
+        Built::new(KeepServices::create(self.range))
+    }
+}
+
+pub proof fn keep_services_is_proved()
+    ensures
+        is_proved::<RecordBatch, RecordBatch, KeepServices>(),
+{
 }
 
 } // verus!

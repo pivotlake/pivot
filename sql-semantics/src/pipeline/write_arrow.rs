@@ -5,10 +5,10 @@
 use crate::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::{SlabAllocator, TextBlocks};
-use crate::pipeline::verified_operator::OperatorError;
 use arrow_array::types::{Decimal128Type, DecimalType, StringViewType};
 use arrow_array::{ArrayRef, Decimal128Array};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
+use dispatch::UnaryError;
 use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, ValidityBuilder, ViewBuilder};
 use dispatch::memory::BUFFER_SIZE;
 use std::sync::Arc;
@@ -23,11 +23,7 @@ pub trait CreateWriter {
 /// Writes a column of `T`s.
 pub trait WriteColumn<T>: CreateWriter {
     /// Writes a value for which there is still room.
-    fn write(
-        &mut self,
-        allocator: &mut SlabAllocator,
-        value: Option<T>,
-    ) -> Result<(), OperatorError>;
+    fn write(&mut self, allocator: &mut SlabAllocator, value: Option<T>) -> Result<(), UnaryError>;
 
     fn finish(self) -> ArrayRef;
 }
@@ -79,7 +75,7 @@ impl<B: ArrayBuilder> CreateWriter for WriteElements<B> {
 
 impl<B: ArrayBuilder, T: Into<B::Element>> WriteColumn<T> for WriteElements<B> {
     #[inline]
-    fn write(&mut self, _: &mut SlabAllocator, value: Option<T>) -> Result<(), OperatorError> {
+    fn write(&mut self, _: &mut SlabAllocator, value: Option<T>) -> Result<(), UnaryError> {
         self.write_element(value.map(T::into));
         Ok(())
     }
@@ -123,11 +119,7 @@ impl WriteDecimals {
 }
 
 impl WriteColumn<Decimal> for WriteDecimals {
-    fn write(
-        &mut self,
-        _: &mut SlabAllocator,
-        value: Option<Decimal>,
-    ) -> Result<(), OperatorError> {
+    fn write(&mut self, _: &mut SlabAllocator, value: Option<Decimal>) -> Result<(), UnaryError> {
         if let Some(Decimal { digits, scale }) = value {
             if scale != self.scale {
                 let message = "the decimals of a column have different scales".to_string();
@@ -157,7 +149,7 @@ impl WriteColumn<i128> for WriteDecimals {
         &mut self,
         allocator: &mut SlabAllocator,
         value: Option<i128>,
-    ) -> Result<(), OperatorError> {
+    ) -> Result<(), UnaryError> {
         self.write(allocator, value.map(|digits| Decimal { digits, scale: 0 }))
     }
 
@@ -192,10 +184,10 @@ impl<'a> WriteColumn<&'a [u8]> for WriteTexts {
         &mut self,
         allocator: &mut SlabAllocator,
         text: Option<&'a [u8]>,
-    ) -> Result<(), OperatorError> {
+    ) -> Result<(), UnaryError> {
         let view = match text {
             Some(text) => {
-                str::from_utf8(text).map_err(|error| OperatorError::Operator(error.into()))?;
+                str::from_utf8(text).map_err(|error| UnaryError::Operator(error.into()))?;
                 Some(self.blocks.store(allocator, text)?)
             }
             None => None,
@@ -210,6 +202,6 @@ impl<'a> WriteColumn<&'a [u8]> for WriteTexts {
     }
 }
 
-fn fail(error: ArrowError) -> OperatorError {
-    OperatorError::Operator(error.into())
+fn fail(error: ArrowError) -> UnaryError {
+    UnaryError::Operator(error.into())
 }

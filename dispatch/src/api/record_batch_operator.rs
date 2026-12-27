@@ -209,15 +209,17 @@ impl RecordBatchOperatorSpec {
     pub fn from_spec<OF: OperatorFactory<RecordBatch> + 'static>(
         spec: OperatorSpec<RecordBatch, OF>,
     ) -> Self {
-        let (dispatcher, factories) = spec.into_parts();
+        let (dispatcher, factories) = spec.boxed().into_parts();
         Self {
             dispatcher,
-            factories: factories
-                .into_iter()
-                .map(|f| Box::new(f) as Box<dyn OperatorFactory<RecordBatch>>)
-                .collect(),
+            factories,
             stream_ordered: false,
         }
+    }
+
+    /// The batches as an [`OperatorSpec`], to chain stages that do not emit record batches.
+    pub fn into_spec(self) -> OperatorSpec<RecordBatch, Box<dyn OperatorFactory<RecordBatch>>> {
+        OperatorSpec::new(self.dispatcher, self.factories)
     }
 
     /// Say that the batches are in an order that matters, as they are after

@@ -23,7 +23,7 @@ fn scan(rows: &RecordBatch, columns: Vec<usize>, conditions: Vec<ScanCondition>)
     let dispatch = Dispatch::spin_up(4, 256, None);
     let (_directory, table) = write_table(&dispatch, rows);
     let scan = ParquetScan::new(dispatch.dispatcher(), table).unwrap();
-    let batches = scan.scan(columns.clone(), conditions).into_spec();
+    let batches = scan.scan(columns.clone(), conditions);
     let mut batches = batches
         .map_each(|batch| copy_out(&batch))
         .collect()

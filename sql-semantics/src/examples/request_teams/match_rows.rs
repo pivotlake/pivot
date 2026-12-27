@@ -5,7 +5,7 @@ use super::super::hash_index::HashIndex;
 use super::super::hash_index::is_last_with_hash;
 use super::keyed_rows::KeyedRow;
 use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::OperatorError;
+use dispatch::UnaryError;
 use vstd::prelude::*;
 
 verus! {
@@ -67,7 +67,7 @@ impl<R: KeyedRow> RowsByKey<R> {
 
     pub fn add(&mut self, allocator: &mut SlabAllocator, row: R) -> (result: Result<
         (),
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self).is_right(),
@@ -88,7 +88,7 @@ impl<R: KeyedRow> RowsByKey<R> {
     /// Adds all of `rows` after those that are there.
     pub fn add_all(&mut self, allocator: &mut SlabAllocator, rows: Vec<R>) -> (result: Result<
         (),
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self).is_right(),

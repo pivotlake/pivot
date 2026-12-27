@@ -5,12 +5,13 @@
 //!   types that they can have.
 //! - `column_type` lists the types that a column can have.
 //! - `bytes` hashes and compares texts.
-//! - `verified_operator` is the interface of an operator.
+//! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
+//!   for an operator that uses another one.
 //! - `new_column` writes the columns of a new batch.
 //! - `ring_memory` has lists that an operator keeps in pivot's own memory.
-//! - `chain` says what pivot promises about running a chain of operators on several
+//! - `chain` says what dispatch promises about running a chain of operators on several
 //!   workers: which worker runs which operator, and where the items in the channels
-//!   between two operators go. `run_on_dispatch` is the code behind it.
+//!   between two operators go.
 //! - `group_by` is pivot's own `GROUP BY` as a part of a chain.
 //! - `join` and `sort` are pivot's own joins and `ORDER BY`, in the same way.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
@@ -27,6 +28,7 @@ pub mod bytes;
 pub mod chain;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod chain_after;
+pub mod collected_items;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -40,14 +42,13 @@ pub mod join;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod new_column;
 #[cfg_attr(verus_only, verus::trusted)]
+pub mod operator;
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod ring_memory;
-#[cfg(not(verus_only))]
-pub mod run_on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod sort;
-#[cfg(not(verus_only))]
-mod start_after;
 #[cfg_attr(verus_only, verus::trusted)]
-pub mod verified_operator;
+#[cfg_attr(verus_only, verifier::external)]
+mod start_after;
 #[cfg(not(verus_only))]
 mod write_arrow;

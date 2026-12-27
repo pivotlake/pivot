@@ -3,13 +3,12 @@
 use crate::facts::row_bags::{item_is_only_in_its_list, rows_of_items};
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::{
-    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, have_types,
+    WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker, have_types,
 };
-use crate::pipeline::verified_operator::{
-    Taken, all_rows, continue_history, items_sent, items_taken,
-};
+use crate::pipeline::operator::{Taken, all_rows, continue_history, items_sent, items_taken};
 use crate::query::rows_of_workers;
 use arrow_array::RecordBatch;
+use dispatch::WorkerIdOutput;
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -60,7 +59,7 @@ pub proof fn a_list_is_part_of_all<T>(lists: Seq<Seq<T>>, l: int, j: int)
     }
 }
 
-pub proof fn received_items_are_for_the_worker<T: ReturnsToWorker>(
+pub proof fn received_items_are_for_the_worker<T: WorkerIdOutput>(
     sent: Seq<Seq<T>>,
     received: Seq<Seq<T>>,
     w: int,
@@ -81,7 +80,7 @@ pub proof fn received_items_are_for_the_worker<T: ReturnsToWorker>(
 }
 
 /// If every item names one of the workers, then all items arrive.
-pub proof fn all_items_arrive<T: ReturnsToWorker>(sent: Seq<Seq<T>>, received: Seq<Seq<T>>)
+pub proof fn all_items_arrive<T: WorkerIdOutput>(sent: Seq<Seq<T>>, received: Seq<Seq<T>>)
     requires
         arrives_at_its_worker(sent, received, true),
         forall|i: int|

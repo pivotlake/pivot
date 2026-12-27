@@ -2,7 +2,7 @@
 //!
 //! Verus does not read this file.
 
-use crate::pipeline::chain::Chain;
+use crate::pipeline::chain::BoxedChain;
 use crate::scan::parquet_scan::{ParquetScan, UnsupportedScan};
 use crate::sql::function::PivotFunction;
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
@@ -40,7 +40,7 @@ pub struct ProvedPlan {
     pub output_definition: &'static str,
     /// Creates the chain for a batch with one row, which holds the constants, and for the
     /// tables and functions that the definition takes. The same workers scan all tables.
-    pub create_chain: fn(&RecordBatch, &[ParquetScan], &[PivotFunction]) -> Chain<RecordBatch>,
+    pub create_chain: fn(&RecordBatch, &[ParquetScan], &[PivotFunction]) -> BoxedChain<RecordBatch>,
 }
 
 impl ProvedPlan {
@@ -76,7 +76,7 @@ impl ProvedPlan {
             .map(PivotFunction::compile)
             .collect::<Result<Vec<_>, _>>()
             .map_err(output_definition::Error::from)?;
-        let chain = (self.create_chain)(&constants, &scans, &functions).into_spec();
+        let chain = (self.create_chain)(&constants, &scans, &functions);
         let types = plan
             .root
             .output_types()

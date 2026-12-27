@@ -11,27 +11,32 @@ use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{rows_in, rows_with_columns};
 use super::super::time_range::TimeRange;
-use super::count_services::{CountServices, PartialCounts};
+use super::count_services::PartialCounts;
 #[cfg(verus_only)]
-use super::count_services::{CountServicesDefinition, rows_counted, rows_to_count};
+use super::count_services::{CountServices, counts_services, rows_counted, rows_to_count};
+use crate::examples::top_services::count_services::CountServicesFactory;
+#[cfg(verus_only)]
+use crate::examples::top_services::count_services::count_services_is_proved;
 #[cfg(verus_only)]
 use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
+    Chain, Channels, arrives_at_any_worker, arrives_at_its_worker, definitions_of,
+    operator_can_send, operators_can_send, worker_count,
 };
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
+use crate::pipeline::operator::{OperatorDefinition, Taken, builds};
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
+use dispatch::stealable_fifo;
 use vstd::prelude::*;
 
 verus! {
@@ -40,11 +45,11 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 
 /// What the counting operator of each worker does.
 spec fn counting(range: TimeRange, worker_count: nat, merging_worker_count: usize) -> Seq<
-    CountServicesDefinition,
+    OperatorDefinition<RecordBatch, PartialCounts>,
 > {
     Seq::new(
         worker_count,
-        |w: int| CountServicesDefinition { range, worker_count: merging_worker_count as int },
+        |w: int| counts_services(range, merging_worker_count as int),
     )
 }
 
@@ -106,37 +111,13 @@ proof fn sent_counts_are_right(
     }
 }
 
-/// Creates the operator that counts, on the worker that runs it.
-fn count_on_worker(range: TimeRange, merging_worker_count: usize) -> (factory:
-    VerifiedOperatorFactory<CountServices>)
-    requires
-        merging_worker_count > 0,
-    ensures
-        factory.creates(
-            CountServicesDefinition { range, worker_count: merging_worker_count as int },
-        ),
-{
-    let create = move || -> (operator: CountServices)
-        requires
-            merging_worker_count > 0,
-        ensures
-            operator.invariant(),
-            operator.definition() == (CountServicesDefinition {
-                range,
-                worker_count: merging_worker_count as int,
-            }),
-            operator.history() == Seq::<Taken<RecordBatch, PartialCounts>>::empty(),
-        { CountServices::create(range, merging_worker_count) };
-    VerifiedOperatorFactory::create_on_worker(create)
-}
-
 /// Counts the log rows in `range`. The counts of a service are for the same one of the first
 /// `merging_worker_count` workers.
 pub fn count_on_all_workers<T: Table>(
     table: &T,
     range: TimeRange,
     merging_worker_count: usize,
-) -> (counts: Chain<PartialCounts>)
+) -> (counts: BoxedChain<PartialCounts>)
     requires
         is_log_table(table.row_groups()),
         has_log_types(table.column_types()),
@@ -156,20 +137,20 @@ pub fn count_on_all_workers<T: Table>(
     let columns = vec![2, 1];
     assert(columns@ =~= scanned_columns());
     let batches = scan_table(table, columns);
-    let worker_count = batches.count_workers();
+    let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = counting(range, worker_count as nat, merging_worker_count);
-    let mut counters: Vec<VerifiedOperatorFactory<CountServices>> = Vec::new();
+    let mut counters: Vec<CountServicesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             merging_worker_count > 0,
             counters.len() == worker,
             definitions == counting(range, worker_count as nat, merging_worker_count),
             forall|w: int|
-                0 <= w < counters.len() ==> (#[trigger] counters[w]).creates(definitions[w]),
+                0 <= w < counters.len() ==> builds(#[trigger] counters[w], definitions[w]),
     {
-        counters.push(count_on_worker(range, merging_worker_count));
+        counters.push(CountServicesFactory { range, merging_worker_count });
     }
-    let channels = batches.stealable_fifo();
+    let channels = stealable_fifo(batches.dispatcher().topology());
     proof {
         assert forall|
             sent: Seq<Seq<RecordBatch>>,
@@ -179,10 +160,10 @@ pub fn count_on_all_workers<T: Table>(
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            RecordBatch,
-            PartialCounts,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
@@ -190,7 +171,11 @@ pub fn count_on_all_workers<T: Table>(
             scanned_rows_are_log_rows(row_groups);
         }
     }
-    let counts = batches.chain(channels, counters, Ghost(definitions));
+    proof {
+        count_services_is_proved();
+        assert(definitions_of(counters@) =~= definitions);
+    }
+    let counts = batches.chain(channels, counters).boxed();
     proof {
         assert forall|sent: Seq<Seq<PartialCounts>>, is_finished: bool|
             sent.len() == worker_count && #[trigger] counts.can_send(

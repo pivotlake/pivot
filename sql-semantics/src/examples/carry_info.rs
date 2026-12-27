@@ -1,11 +1,18 @@
 //! A wrapper that puts the same info on everything an operator sends, for any operator.
 
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, VerifiedOperator,
-};
+use crate::pipeline::collected_items::CollectedItems;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    Taken, continue_history, is_continued, items_taken, sent_between,
+use crate::pipeline::collected_items::all_was_collected;
+#[cfg(verus_only)]
+use crate::pipeline::operator;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, Taken, UnaryFactorySpec, UnarySpec, can_finish, can_say_ready,
+    continue_history, is_proved, items_taken, sent_between,
+};
+use dispatch::{
+    Built, ChannelError, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory,
+    UnaryResult, WorkStatus,
 };
 use vstd::prelude::*;
 
@@ -31,155 +38,64 @@ pub open spec fn all_have_info<Info, T>(items: Seq<WithInfo<Info, T>>, info: Inf
 }
 
 /// Sends what `definition` says, each with `info`.
-pub ghost struct AddInfoDefinition<Info, D> {
-    pub info: Info,
-    pub definition: D,
+pub open spec fn add_info<Info, I, O>(
+    info: Info,
+    definition: OperatorDefinition<I, O>,
+) -> OperatorDefinition<I, WithInfo<Info, O>> {
+    OperatorDefinition {
+        accepts: definition.accepts,
+        allows: |history: Seq<Taken<I, WithInfo<Info, O>>>, is_finished: bool|
+            {
+                &&& (definition.allows)(take_info_off(history), is_finished)
+                &&& forall|i: int|
+                    0 <= i < history.len() ==> all_have_info((#[trigger] history[i]).sent, info)
+            },
+    }
 }
 
-impl<Info, I, O, D: OperatorDefinition<I, O>> OperatorDefinition<I, WithInfo<Info, O>> for AddInfoDefinition<
-    Info,
-    D,
+pub open spec fn take_info_off<Info, I, O>(history: Seq<Taken<I, WithInfo<Info, O>>>) -> Seq<
+    Taken<I, O>,
 > {
-    open spec fn accepts(&self, earlier: Seq<I>, item: I) -> bool {
-        self.definition.accepts(earlier, item)
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<I, WithInfo<Info, O>>>,
-        is_finished: bool,
-    ) -> bool {
-        &&& self.definition.allows(
-            history.map_values(
-                |taken: Taken<I, WithInfo<Info, O>>|
-                    Taken { item: taken.item, sent: without_info(taken.sent) },
-            ),
-            is_finished,
-        )
-        &&& forall|i: int|
-            0 <= i < history.len() ==> all_have_info((#[trigger] history[i]).sent, self.info)
-    }
+    history.map_values(
+        |taken: Taken<I, WithInfo<Info, O>>|
+            Taken { item: taken.item, sent: without_info(taken.sent) },
+    )
 }
 
-/// Sends each item on through `sender`, with `info`.
-struct InfoSender<'a, Info, O, S: Sender<WithInfo<Info, O>>> {
+/// Sends `items` on, each with `info`.
+fn send_with_info<Info: Copy, O>(
     info: Info,
-    sender: &'a mut S,
-    /// What `sender` had sent when this one was created.
-    sent_before: Ghost<Seq<WithInfo<Info, O>>>,
-    /// What was sent through this one.
-    plain: Ghost<Seq<O>>,
-}
-
-#[verifier::reject_recursive_types(S)]
-ghost struct InfoSenderIdentity<Info, O, S: Sender<WithInfo<Info, O>>> {
-    info: Info,
-    sent_before: Seq<WithInfo<Info, O>>,
-    sender: S::Identity,
-    sender_afterwards: S,
-    /// Whether everything sent since has the info, and nothing sent before it was
-    /// lost.
-    all_have_info: bool,
-}
-
-impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> Sender<O> for InfoSender<'a, Info, O, S> {
-    type Identity = InfoSenderIdentity<Info, O, S>;
-
-    closed spec fn sent(&self) -> Seq<O> {
-        self.plain@
-    }
-
-    #[verifier::prophetic]
-    closed spec fn identity(&self) -> InfoSenderIdentity<Info, O, S> {
-        InfoSenderIdentity {
-            info: self.info,
-            sent_before: self.sent_before@,
-            sender: self.sender.identity(),
-            sender_afterwards: *final(self.sender),
-            all_have_info: self.sender.sent() == self.sent_before@ + with_info(
-                self.info,
-                self.sent(),
-            ),
-        }
-    }
-
-    fn send(&mut self, item: O) -> Result<(), OperatorError> {
-        let info = self.info;
-        let ghost before = self.sender.sent();
-        let ghost plain = self.plain@;
-        self.sender.send(WithInfo { info, item })?;
-        self.plain = Ghost(plain.push(item));
-        proof {
-            let start = self.sent_before@;
-            assert(start + with_info(info, plain.push(item)) =~= (start + with_info(
-                info,
-                plain,
-            )).push(WithInfo { info, item }));
-            assert(before == start + with_info(info, plain) || self.sender.sent() != start
-                + with_info(info, plain.push(item))) by {
-                assert(self.sender.sent().drop_last() =~= before);
-                assert((start + with_info(info, plain.push(item))).drop_last() =~= start
-                    + with_info(info, plain));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<'a, Info: Copy, O, S: Sender<WithInfo<Info, O>>> InfoSender<'a, Info, O, S> {
-    fn new(info: Info, sender: &'a mut S) -> (created: Self)
-        ensures
-            created.info == info,
-            created.sent_before@ == old(sender).sent(),
-            *created.sender == *old(sender),
-            *final(created.sender) == *final(sender),
-            created.sent() == Seq::<O>::empty(),
-            created.identity().all_have_info,
-    {
-        let ghost sent_before = sender.sent();
-        let created = InfoSender {
-            info,
-            sender,
-            sent_before: Ghost(sent_before),
-            plain: Ghost(Seq::empty()),
-        };
-        proof {
-            assert(sent_before =~= sent_before + with_info(info, Seq::<O>::empty()));
-        }
-        created
-    }
-}
-
-/// What an operator sent through an [`InfoSender`] arrived with the info on it.
-proof fn arrives_with_info<Info, O>(
-    info: Info,
-    sent_before: Seq<WithInfo<Info, O>>,
-    plain: Seq<O>,
-)
+    items: Vec<O>,
+    sender: &mut dyn Sender<WithInfo<Info, O>>,
+) -> (result: Result<(), ChannelError>)
     ensures
-        sent_between(sent_before, sent_before + with_info(info, plain)) == with_info(info, plain),
-        sent_between(Seq::<O>::empty(), plain) == plain,
-        sent_before.is_prefix_of(sent_before + with_info(info, plain)),
-        plain.len() == 0 ==> sent_before + with_info(info, plain) == sent_before,
-        forall|earlier: Seq<O>| #[trigger]
-            with_info(info, earlier + plain) == with_info(info, earlier) + with_info(info, plain),
+        result is Ok ==> final(sender).sent() == old(sender).sent() + with_info(info, items@),
 {
-    let sent = sent_before + with_info(info, plain);
-    assert(sent_between(sent_before, sent) =~= with_info(info, plain));
-    assert(sent_between(Seq::<O>::empty(), plain) =~= plain);
-    if plain.len() == 0 {
-        assert(sent =~= sent_before);
+    let ghost sent_before = sender.sent();
+    proof {
+        assert(sent_before =~= sent_before + with_info(info, items@.take(0)));
     }
-    assert forall|earlier: Seq<O>| #[trigger]
-        with_info(info, earlier + plain) == with_info(info, earlier) + with_info(
-            info,
-            plain,
-        ) by {
-        assert(with_info(info, earlier + plain) =~= with_info(info, earlier) + with_info(
-            info,
-            plain,
-        ));
+    for item in iter: items
+        invariant
+            iter.seq() == items@,
+            sender.sent() == sent_before + with_info(info, items@.take(iter.index() as int)),
+    {
+        sender.send(WithInfo { info, item })?;
+        proof {
+            let count = iter.index() as int;
+            assert(with_info(info, items@.take(count + 1)) =~= with_info(
+                info,
+                items@.take(count),
+            ).push(WithInfo { info, item }));
+            assert((sent_before + with_info(info, items@.take(count))).push(
+                WithInfo { info, item },
+            ) =~= sent_before + with_info(info, items@.take(count + 1)));
+        }
     }
+    proof {
+        assert(items@.take(items@.len() as int) =~= items@);
+    }
+    Ok(())
 }
 
 /// What an operator has done, with `info` on everything it sent.
@@ -193,32 +109,37 @@ spec fn put_info<Info, I, O>(info: Info, history: Seq<Taken<I, O>>) -> Seq<
 
 proof fn putting_info_can_be_undone<Info, I, O>(info: Info, history: Seq<Taken<I, O>>)
     ensures
-        put_info(info, history).map_values(
-            |taken: Taken<I, WithInfo<Info, O>>|
-                Taken { item: taken.item, sent: without_info(taken.sent) },
-        ) == history,
+        take_info_off(put_info(info, history)) == history,
 {
-    let undone = put_info(info, history).map_values(
-        |taken: Taken<I, WithInfo<Info, O>>|
-            Taken { item: taken.item, sent: without_info(taken.sent) },
-    );
+    let undone = take_info_off(put_info(info, history));
     assert forall|i: int| 0 <= i < history.len() implies #[trigger] undone[i] == history[i] by {
         assert(without_info(with_info(info, history[i].sent)) =~= history[i].sent);
     }
     assert(undone =~= history);
 }
 
+/// Sending `sent` with the info on it continues the history with the info on it.
 proof fn info_is_put_on_what_is_sent_next<Info, I, O>(
     info: Info,
     history: Seq<Taken<I, O>>,
+    sent_before: Seq<WithInfo<Info, O>>,
     sent: Seq<O>,
 )
     ensures
+        sent_between(sent_before, sent_before + with_info(info, sent)) == with_info(info, sent),
+        sent.len() == 0 ==> sent_before + with_info(info, sent) == sent_before,
         put_info(info, continue_history(history, sent)) == continue_history(
             put_info(info, history),
             with_info(info, sent),
         ),
 {
+    assert(sent_between(sent_before, sent_before + with_info(info, sent)) =~= with_info(
+        info,
+        sent,
+    ));
+    if sent.len() == 0 {
+        assert(sent_before + with_info(info, sent) =~= sent_before);
+    }
     if history.len() > 0 {
         assert(with_info(info, history.last().sent + sent) =~= with_info(info, history.last().sent)
             + with_info(info, sent));
@@ -231,42 +152,15 @@ proof fn info_is_put_on_what_is_sent_next<Info, I, O>(
 
 /// Puts `info` on everything `operator` sends.
 pub struct AddInfo<Info, U> {
-    operator: U,
-    info: Info,
+    pub operator: U,
+    pub info: Info,
 }
 
-impl<Info: Copy, U> AddInfo<Info, U> {
-    pub fn wrap<I, O, D: OperatorDefinition<I, O>>(operator: U, info: Info) -> (wrapped: Self) where
-        U: VerifiedOperator<I, O, D>,
-
-        requires
-            operator.invariant(),
-            operator.history() == Seq::<Taken<I, O>>::empty(),
-        ensures
-            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::invariant(&wrapped),
-            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::definition(&wrapped) == (AddInfoDefinition {
-                info,
-                definition: operator.definition(),
-            }),
-            VerifiedOperator::<I, WithInfo<Info, O>, AddInfoDefinition<Info, D>>::history(&wrapped) == Seq::<
-                Taken<I, WithInfo<Info, O>>,
-            >::empty(),
-    {
-        let wrapped = AddInfo { operator, info };
-        proof {
-            assert(put_info(info, operator.history()) =~= Seq::empty());
-        }
-        wrapped
-    }
-}
-
-impl<Info: Copy, I, O, D: OperatorDefinition<I, O>, U: VerifiedOperator<I, O, D>> VerifiedOperator<
-    I,
-    WithInfo<Info, O>,
-    AddInfoDefinition<Info, D>,
-> for AddInfo<Info, U> {
-    closed spec fn definition(&self) -> AddInfoDefinition<Info, D> {
-        AddInfoDefinition { info: self.info, definition: self.operator.definition() }
+#[cfg(verus_only)]
+impl<Info: Copy, I, O, U: Unary<I, O>> operator::UnarySpecImpl<I, WithInfo<Info, O>>
+for AddInfo<Info, U> {
+    closed spec fn definition(&self) -> OperatorDefinition<I, WithInfo<Info, O>> {
+        add_info(self.info, self.operator.definition())
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -280,64 +174,135 @@ impl<Info: Copy, I, O, D: OperatorDefinition<I, O>, U: VerifiedOperator<I, O, D>
     closed spec fn is_ready(&self) -> bool {
         self.operator.is_ready()
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-        self.operator.sends_what_is_defined();
-        putting_info_can_be_undone(self.info, self.operator.history());
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
+impl<Info: Copy, I, O, U: Unary<I, O>> Unary<I, WithInfo<Info, O>> for AddInfo<Info, U> {
+    fn ready_for_more_work(&mut self) -> (is_ready: bool)
+        ensures
+            can_say_ready::<I, O, U>(old(self).operator, is_ready, final(self).operator),
+    {
         self.operator.ready_for_more_work()
     }
 
-    fn consume<S: Sender<WithInfo<Info, O>>>(
+    fn consume(
         &mut self,
         item: I,
-        sender: &mut S,
+        sender: &mut dyn Sender<WithInfo<Info, O>>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost history = self.operator.history();
+        let ghost sent_before = sender.sent();
         proof {
             assert(items_taken(put_info(self.info, history)) =~= items_taken(history));
         }
-        let mut info_sender = InfoSender::new(self.info, sender);
-        self.operator.consume(item, &mut info_sender, io)?;
+        let mut collected = CollectedItems { items: Vec::new() };
+        self.operator.consume(item, &mut collected, io)?;
+        let ghost sent = collected.items@;
+        send_with_info(self.info, collected.items, sender)?;
         proof {
-            let plain = info_sender.sent();
-            arrives_with_info(self.info, info_sender.sent_before@, plain);
-            assert(put_info(self.info, history.push(Taken { item, sent: plain })) =~= put_info(
+            all_was_collected(sent);
+            info_is_put_on_what_is_sent_next(self.info, history, sent_before, sent);
+            assert(put_info(self.info, history.push(Taken { item, sent })) =~= put_info(
                 self.info,
                 history,
-            ).push(Taken { item, sent: with_info(self.info, plain) }));
+            ).push(Taken { item, sent: with_info(self.info, sent) }));
         }
         Ok(())
     }
 
-    fn run<S: Sender<WithInfo<Info, O>>>(
+    fn run(
         &mut self,
-        sender: &mut S,
+        sender: &mut dyn Sender<WithInfo<Info, O>>,
         io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
+    ) -> UnaryResult<WorkStatus> {
         let ghost history = self.operator.history();
-        let mut info_sender = InfoSender::new(self.info, sender);
-        let did_work = self.operator.run(&mut info_sender, io)?;
+        let ghost sent_before = sender.sent();
+        let mut collected = CollectedItems { items: Vec::new() };
+        let status = self.operator.run(&mut collected, io)?;
+        let ghost sent = collected.items@;
+        send_with_info(self.info, collected.items, sender)?;
         proof {
-            arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
-            info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
+            all_was_collected(sent);
+            info_is_put_on_what_is_sent_next(self.info, history, sent_before, sent);
         }
-        Ok(did_work)
+        Ok(status)
     }
 
-    fn finish<S: Sender<WithInfo<Info, O>>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<WithInfo<Info, O>>) -> (result: UnaryResult<bool>)
+        ensures
+            result is Ok ==> can_finish::<I, O, U>(
+                old(self).operator,
+                result,
+                final(self).operator,
+            ),
+    {
         let ghost history = self.operator.history();
-        let mut info_sender = InfoSender::new(self.info, sender);
-        let is_done = self.operator.finish(&mut info_sender)?;
+        let ghost sent_before = sender.sent();
+        let mut collected = CollectedItems { items: Vec::new() };
+        let is_done = self.operator.finish(&mut collected)?;
+        let ghost sent = collected.items@;
+        send_with_info(self.info, collected.items, sender)?;
         proof {
-            arrives_with_info(self.info, info_sender.sent_before@, info_sender.sent());
-            info_is_put_on_what_is_sent_next(self.info, history, info_sender.sent());
-            putting_info_can_be_undone(self.info, self.operator.history());
+            all_was_collected(sent);
+            info_is_put_on_what_is_sent_next(self.info, history, sent_before, sent);
         }
         Ok(is_done)
+    }
+}
+
+pub proof fn add_info_is_proved<Info: Copy, I, O, U: Unary<I, O>>()
+    requires
+        is_proved::<I, O, U>(),
+    ensures
+        is_proved::<I, WithInfo<Info, O>, AddInfo<Info, U>>(),
+{
+    assert forall|operator: AddInfo<Info, U>| true implies take_info_off(
+        #[trigger] put_info(operator.info, operator.operator.history()),
+    ) == operator.operator.history() by {
+        putting_info_can_be_undone(operator.info, operator.operator.history());
+    }
+}
+
+/// Creates what `factory` creates, to put `info` on everything it sends.
+pub struct AddInfoFactory<Info, F> {
+    pub factory: F,
+    pub info: Info,
+}
+
+#[cfg(verus_only)]
+impl<
+    Info: Copy + Send + 'static,
+    I: 'static,
+    O: 'static,
+    F: UnaryFactory<I, O>,
+> operator::UnaryFactorySpecImpl<I, WithInfo<Info, O>> for AddInfoFactory<Info, F> {
+    open spec fn definition(&self) -> OperatorDefinition<I, WithInfo<Info, O>> {
+        add_info(self.info, self.factory.definition())
+    }
+
+    #[verifier::prophetic]
+    open spec fn can_build(&self) -> bool {
+        self.factory.can_build()
+    }
+}
+
+impl<
+    Info: Copy + Send + 'static,
+    I: 'static,
+    O: 'static,
+    F: UnaryFactory<I, O>,
+> UnaryFactory<I, WithInfo<Info, O>> for AddInfoFactory<Info, F> {
+    type Unary = AddInfo<Info, F::Unary>;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<Self::Unary> {
+        let Built { inner, evictor } = self.factory.build_unary(context);
+        proof {
+            assert(put_info(self.info, inner.history()) =~= Seq::empty());
+        }
+        Built {
+            inner: AddInfo { operator: inner, info: self.info },
+            evictor,
+        }
     }
 }
 

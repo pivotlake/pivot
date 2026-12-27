@@ -35,7 +35,7 @@ fn check_query(row_count: usize, column: usize, constant: i64, in_memory: &[usiz
     }
 
     let scan = ParquetScan::new(dispatch.dispatcher(), table.clone()).unwrap();
-    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan).into_spec())
+    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan))
         .collect()
         .unwrap();
     let all = table_input(dispatch.dispatcher(), &table, Projection::all(3), false)
@@ -72,7 +72,7 @@ fn returns_nothing_if_no_row_passes() {
     };
 
     let scan = ParquetScan::new(dispatch.dispatcher(), table).unwrap();
-    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan).into_spec())
+    let answer = RecordBatchOperatorSpec::from_spec(answer_query(query, &scan))
         .collect()
         .unwrap();
     dispatch.exit();

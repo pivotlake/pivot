@@ -2,17 +2,21 @@
 //!
 //! Verus does not read this file. It has to do what `scan_operators` says.
 
-use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
-use crate::pipeline::run_on_dispatch::TrustedOperator;
-use crate::pipeline::verified_operator::SendsRows;
+use crate::pipeline::chain::BoxedChain;
+#[cfg(verus_only)]
+use crate::pipeline::chain::{Chain, worker_count};
 use crate::scan::request_injector::{AnsweredRequest, RequestInjector, RequestSender};
 use crate::scan::scan_condition::ScanCondition;
-use crate::scan::scan_operators::{CutRequestsDefinition, DecodeRange, Page, Table};
+#[cfg(verus_only)]
+use crate::scan::scan_operators::cuts_requests;
+use crate::scan::scan_operators::{DecodeRange, Page, Table};
 use crate::scan::table_reads::{ReadRequest, Request, RowSelection};
 use arrow_array::RecordBatch;
+#[cfg(verus_only)]
+use dispatch::UnaryFactory;
 use dispatch::{
     DataFlowDispatcher, OperatorSpec, Projection, RECORD_BATCH_SIZE, RootUnaryOperatorFactory,
-    UnaryFactory, shared_work_queue, stealable,
+    shared_work_queue, stealable,
 };
 use parquet_engine::{
     DecoderFactory, DecompressedPage, DecompressorFactory, IndexerFactory, ParquetTable,
@@ -22,12 +26,6 @@ use parquet_engine::{
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use vstd::prelude::{FnSpec, Ghost};
-
-impl ReturnsToWorker for DecompressedPage {
-    fn worker_id(&self) -> usize {
-        self.worker_id
-    }
-}
 
 impl Page for DecompressedPage {}
 
@@ -73,18 +71,6 @@ pub(crate) fn create_read(table: &ParquetTable, request: ReadRequest) -> QueryRo
     read
 }
 
-/// The range cutter of pivot's scan.
-pub type RangeCutter = TrustedOperator<
-    <RangeCutterFactory as UnaryFactory<DecompressedPage, parquet_engine::DecodeRange>>::Unary,
-    CutRequestsDefinition,
->;
-
-/// The page decoder of pivot's scan.
-pub type Decoder = TrustedOperator<
-    <DecoderFactory as UnaryFactory<parquet_engine::DecodeRange, RecordBatch>>::Unary,
-    SendsRows<parquet_engine::DecodeRange>,
->;
-
 /// Why proved code cannot scan a table.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum UnsupportedScan {
@@ -119,8 +105,8 @@ impl ParquetScan {
 impl Table for ParquetScan {
     type Page = DecompressedPage;
     type Range = parquet_engine::DecodeRange;
-    type RangeCutter = RangeCutter;
-    type Decoder = Decoder;
+    type RangeCutterFactory = RangeCutterFactory;
+    type DecoderFactory = DecoderFactory;
 
     fn count_row_groups(&self) -> usize {
         self.table.row_groups().len()
@@ -136,7 +122,7 @@ impl Table for ParquetScan {
         count
     }
 
-    fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> Chain<RecordBatch> {
+    fn scan(&self, columns: Vec<usize>, conditions: Vec<ScanCondition>) -> BoxedChain<RecordBatch> {
         let schema = self.table.schema();
         let predicates: Vec<PushedPredicate> = conditions
             .into_iter()
@@ -151,7 +137,7 @@ impl Table for ParquetScan {
             None,
             Arc::new(equality_predicates(&predicates)),
         );
-        Chain::from_batches(batches)
+        batches.into_spec()
     }
 
     fn create_injector(
@@ -167,7 +153,7 @@ impl Table for ParquetScan {
         )
     }
 
-    fn read_pages(&self, injector: RequestInjector) -> Chain<DecompressedPage> {
+    fn read_pages(&self, injector: RequestInjector) -> BoxedChain<DecompressedPage> {
         let worker_count = self.count_workers();
         let topology = self.dispatcher.topology();
         let workers_left = Arc::new(AtomicUsize::new(worker_count));
@@ -199,29 +185,25 @@ impl Table for ParquetScan {
                 stealable(topology).into_iter().collect(),
                 decompressors.collect(),
             );
-        Chain::from_spec(pages)
+        pages.boxed()
     }
 
-    fn create_range_cutters(&self) -> Vec<VerifiedOperatorFactory<RangeCutter>> {
+    fn create_range_cutters(&self) -> Vec<RangeCutterFactory> {
         let factories = (0..self.count_workers()).map(|_| RangeCutterFactory {
             // Predicates make it leave out row groups.
             eq_predicates: Arc::default(),
             outstanding_row_groups: None,
             allocator: Arc::new(WorkerAllocator::new()),
         });
-        factories
-            .map(VerifiedOperatorFactory::from_dispatch)
-            .collect()
+        factories.collect()
     }
 
-    fn create_decoders(&self) -> Vec<VerifiedOperatorFactory<Decoder>> {
+    fn create_decoders(&self) -> Vec<DecoderFactory> {
         let factories = (0..self.count_workers()).map(|_| DecoderFactory {
             batch_size: RECORD_BATCH_SIZE,
             add_row_group_metadata: false,
             allocator: Arc::new(WorkerAllocator::new()),
         });
-        factories
-            .map(VerifiedOperatorFactory::from_dispatch)
-            .collect()
+        factories.collect()
     }
 }

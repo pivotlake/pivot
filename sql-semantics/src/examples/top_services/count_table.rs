@@ -17,14 +17,17 @@ use crate::facts::group_bags::{
 use crate::pipeline::bytes::hash_of_bytes;
 use crate::pipeline::bytes::{are_same_bytes, hash_bytes};
 #[cfg(verus_only)]
+use crate::pipeline::chain::worker_count;
+#[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, value_or_null};
+use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{OperatorError, create_error};
 #[cfg(verus_only)]
 use crate::sql::aggregate::{aggregate, evaluate_aggregates, evaluate_group_key, select_group};
 use crate::sql::value::Rows;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
+use dispatch::UnaryError;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -188,7 +191,7 @@ impl CountTable {
         hash: u64,
         count: i64,
         more: Ghost<Rows>,
-    ) -> (result: Result<(), OperatorError>)
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_right(),
             hash == hash_of_service(value_or_null(service)),
@@ -285,7 +288,7 @@ impl CountTable {
         allocator: &mut SlabAllocator,
         counts: &ServiceCounts,
         rows: Ghost<Rows>,
-    ) -> (result: Result<(), OperatorError>)
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_right(),
             counts.is_consistent(),

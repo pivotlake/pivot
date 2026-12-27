@@ -8,7 +8,7 @@ use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
 use planner::types::Type;
 use sql_semantics::pipeline::batch::Batch;
-use sql_semantics::pipeline::chain::Chain;
+use sql_semantics::pipeline::chain::BoxedChain;
 use sql_semantics::pipeline::column_value::{Days, Microseconds};
 use sql_semantics::pipeline::group_by::keys::{
     Decimal64Key, Decimal128Key, GroupKey, IntKey, IntPairKey, IntStringKey, KeyColumn, RowKey,
@@ -19,7 +19,9 @@ use sql_semantics::pipeline::group_by::slot_list::{ListedSlot, SlotList};
 use sql_semantics::pipeline::group_by::slots::{
     CountSlot, CountValuesSlot, MaxSlot, MinSlot, SumSlot,
 };
-use sql_semantics::pipeline::group_by::{NoValues, WithNulls, WithoutNulls};
+use sql_semantics::pipeline::group_by::{
+    NoValues, WithNulls, WithoutNulls, group_by, group_by_with_limit,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use vstd::prelude::Ghost;
@@ -27,7 +29,7 @@ use vstd::prelude::Ghost;
 const ROW_COUNT: i64 = 60_000;
 const BATCH_ROWS: usize = 10_000;
 
-fn create_chain(dispatch: &Dispatch, columns: Vec<ArrayRef>) -> Chain<RecordBatch> {
+fn create_chain(dispatch: &Dispatch, columns: Vec<ArrayRef>) -> BoxedChain<RecordBatch> {
     let columns = columns.into_iter().enumerate();
     let columns = columns.map(|(i, column)| (i.to_string(), column));
     let rows = RecordBatch::try_from_iter(columns).unwrap();
@@ -35,12 +37,12 @@ fn create_chain(dispatch: &Dispatch, columns: Vec<ArrayRef>) -> Chain<RecordBatc
     let batches: Vec<_> = starts
         .map(|start| rows.slice(start, BATCH_ROWS.min(rows.num_rows() - start)))
         .collect();
-    Chain::from_spec(values_input(dispatch.dispatcher(), batches))
+    values_input(dispatch.dispatcher(), batches).boxed()
 }
 
 /// The values of each row as text, in the order of the texts.
-fn collect_rows(chain: Chain<RecordBatch>) -> Vec<String> {
-    let batches = RecordBatchOperatorSpec::from_spec(chain.into_spec());
+fn collect_rows(chain: BoxedChain<RecordBatch>) -> Vec<String> {
+    let batches = RecordBatchOperatorSpec::from_spec(chain);
     let batches = batches.collect().unwrap();
     let mut rows = Vec::new();
     for batch in &batches {
@@ -79,7 +81,7 @@ fn check_counts<Key: GroupKey>(key: Key, columns: Vec<ArrayRef>) {
         let key = values.collect::<Vec<_>>().join(",");
         *expected.entry(key).or_insert(0) += 1;
     }
-    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, count));
+    let groups = collect_rows(group_by(create_chain(&dispatch, columns), key, count));
 
     let expected = expected.iter().map(|(key, count)| format!("{key},{count}"));
     assert_eq!(groups, sort_texts(expected));
@@ -115,7 +117,7 @@ fn groups_by_columns_with_nulls() {
         ),
     };
 
-    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, values));
+    let groups = collect_rows(group_by(create_chain(&dispatch, columns), key, values));
 
     let mut expected = BTreeMap::new();
     for row in rows {
@@ -156,7 +158,7 @@ fn adds_up_values_that_were_cast() {
     let values = WithoutNulls {
         slots: (SumSlot::<i32, i64>::new(0, Ghost::assume_new()),),
     };
-    let groups = collect_rows(create_chain(&dispatch, vec![keys]).group_by(key, values));
+    let groups = collect_rows(group_by(create_chain(&dispatch, vec![keys]), key, values));
 
     let expected = (0..300).map(|key| format!("{key},{}", key * ROW_COUNT / 300));
     assert_eq!(groups, sort_texts(expected));
@@ -174,7 +176,7 @@ fn adds_up_more_than_64_bits_have_room_for() {
     let values = WithoutNulls {
         slots: (SumSlot::<i64, i128>::new(1, Ghost::assume_new()),),
     };
-    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, values));
+    let groups = collect_rows(group_by(create_chain(&dispatch, columns), key, values));
 
     let double = |value: i64| i128::from(value) * 2;
     let expected = [
@@ -211,9 +213,8 @@ fn can_group_the_groups_of_another_one() {
             SumSlot::<i64, i64>::new(2, Ghost::assume_new()),
         ),
     };
-    let groups = create_chain(&dispatch, columns)
-        .group_by(both, count)
-        .group_by(IntKey::<i64>::new(0), count_and_add_up);
+    let groups = group_by(create_chain(&dispatch, columns), both, count);
+    let groups = group_by(groups, IntKey::<i64>::new(0), count_and_add_up);
 
     let expected = (0..10).map(|key| format!("{key},100,{}", ROW_COUNT / 10));
     assert_eq!(collect_rows(groups), sort_texts(expected));
@@ -228,7 +229,11 @@ fn has_no_groups_without_rows() {
     let count = WithoutNulls {
         slots: (CountSlot {},),
     };
-    let groups = create_chain(&dispatch, vec![keys]).group_by(IntKey::<i64>::new(0), count);
+    let groups = group_by(
+        create_chain(&dispatch, vec![keys]),
+        IntKey::<i64>::new(0),
+        count,
+    );
 
     assert!(collect_rows(groups).is_empty());
     dispatch.exit();
@@ -257,7 +262,11 @@ fn finds_the_smallest_and_largest_value_of_each_minute() {
             CountValuesSlot { column: 1 },
         ),
     };
-    let groups = create_chain(&dispatch, columns).group_by(IntKey::<Microseconds>::new(0), values);
+    let groups = group_by(
+        create_chain(&dispatch, columns),
+        IntKey::<Microseconds>::new(0),
+        values,
+    );
     let groups = collect_rows(groups);
 
     let time = |minute: i64| write_value(TimestampMicrosecondArray::from(vec![minute * MINUTE]));
@@ -386,7 +395,11 @@ fn computes_any_number_of_functions_over_any_types() {
     let values = WithNulls {
         slots: SlotList::<i128, false>::new(slots),
     };
-    let groups = create_chain(&dispatch, columns).group_by(IntKey::<i64>::new(0), values);
+    let groups = group_by(
+        create_chain(&dispatch, columns),
+        IntKey::<i64>::new(0),
+        values,
+    );
     let groups = collect_rows(groups);
 
     let time = write_value(TimestampMicrosecondArray::from(vec![59]));
@@ -440,12 +453,15 @@ fn keeps_a_list_of_values_in_64_bits() {
     let only_sums = WithoutNulls {
         slots: SlotList::<i64, true>::new(sums()),
     };
-    let only_sums =
-        create_chain(&dispatch, columns.clone()).group_by(IntKey::<i64>::new(0), only_sums);
+    let only_sums = group_by(
+        create_chain(&dispatch, columns.clone()),
+        IntKey::<i64>::new(0),
+        only_sums,
+    );
     let all = WithoutNulls {
         slots: SlotList::<i64, false>::new(sums_and_extremes),
     };
-    let all = create_chain(&dispatch, columns).group_by(IntKey::<i64>::new(0), all);
+    let all = group_by(create_chain(&dispatch, columns), IntKey::<i64>::new(0), all);
 
     let time = write_value(TimestampMicrosecondArray::from(vec![599]));
     let expected = (0..100).map(|key| format!("{key},600,{0},179700,600", key * 600));
@@ -461,8 +477,11 @@ fn returns_each_key_once_without_functions() {
     let texts = (0..ROW_COUNT).map(|row| format!("text {}", row % 500));
     let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(texts));
 
-    let groups =
-        create_chain(&dispatch, vec![texts]).group_by(StringKey { column: 0 }, NoValues {});
+    let groups = group_by(
+        create_chain(&dispatch, vec![texts]),
+        StringKey { column: 0 },
+        NoValues {},
+    );
 
     let expected = (0..500).map(|key| format!("text {key}"));
     assert_eq!(collect_rows(groups), sort_texts(expected));
@@ -526,7 +545,7 @@ fn count_with_limit(needed: NeededGroups) -> Vec<i64> {
         slots: (CountSlot {},),
     };
     let groups = create_chain(&dispatch, vec![keys]);
-    let groups = groups.group_by_with_limit(IntKey::<i64>::new(0), count, needed);
+    let groups = group_by_with_limit(groups, IntKey::<i64>::new(0), count, needed);
     let groups = collect_rows(groups);
 
     dispatch.exit();

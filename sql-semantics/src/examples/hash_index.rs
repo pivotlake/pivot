@@ -1,7 +1,8 @@
 //! Finds the groups that can have a key, by the hash of the key.
 
+use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
-use crate::pipeline::verified_operator::{OperatorError, create_error};
+use dispatch::UnaryError;
 use vstd::prelude::*;
 
 verus! {
@@ -185,7 +186,7 @@ impl HashIndex {
     /// Adds the next item. Fails if there are too many to number them.
     pub fn add(&mut self, allocator: &mut SlabAllocator, hash: u64) -> (result: Result<
         (),
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self).is_consistent(),

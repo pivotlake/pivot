@@ -2,16 +2,14 @@
 //!
 //! Verus does not read this file. It has to do what `chain_after` says.
 
-use crate::pipeline::chain::{Chain, ChannelKind, Channels};
+use crate::pipeline::chain::BoxedChain;
 use crate::pipeline::chain_after::AllSent;
-use crate::pipeline::run_on_dispatch::RunOperator;
-use crate::pipeline::verified_operator::{OperatorDefinition, OperatorIO, VerifiedOperator};
 use dispatch::waker::waker_set;
 use dispatch::{
-    BuildContext, Built, BuiltUnary, ChannelError, OperatorBuildContext, OperatorFactory,
-    OperatorGraphBuilder, Sender, Unary, UnaryFactory, UnaryResult, WorkStatus, stealable_fifo,
+    BuildContext, Built, BuiltUnary, ChannelError, ChannelFactory, OperatorBuildContext,
+    OperatorFactory, OperatorGraphBuilder, OperatorIO, OperatorSpec, Sender, Unary, UnaryFactory,
+    UnaryResult, WorkStatus, stealable_fifo,
 };
-use std::marker::PhantomData;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -131,28 +129,28 @@ impl Sender<()> for NoSender {
     }
 }
 
-/// A proved operator that is created when the chain it needs has finished.
-struct RunAfter<T, U, F, D> {
+/// An operator that is created when the chain it needs has finished.
+struct RunAfter<T, U, F> {
     all: Arc<AllItems<T>>,
-    state: State<U, F, D>,
+    state: State<U, F>,
 }
 
-enum State<U, F, D> {
+enum State<U, F> {
     Waiting(F),
-    Running(RunOperator<U, D>),
+    Running(U),
     /// Only while the operator is being created.
     Starting,
 }
 
-impl<T, U, F: FnOnce(AllSent<T>) -> U, D> RunAfter<T, U, F, D> {
+impl<T, U, F: FnOnce(AllSent<T>) -> U> RunAfter<T, U, F> {
     /// The operator, or `None` while the other chain still runs.
-    fn start_if_ready(&mut self) -> Option<&mut RunOperator<U, D>> {
+    fn start_if_ready(&mut self) -> Option<&mut U> {
         if matches!(self.state, State::Waiting(_)) && self.all.all.get().is_some() {
             let State::Waiting(create) = mem::replace(&mut self.state, State::Starting) else {
                 unreachable!("the state was just checked")
             };
             let items = self.all.clone();
-            self.state = State::Running(RunOperator::new(create(AllSent { items })));
+            self.state = State::Running(create(AllSent { items }));
         }
         match &mut self.state {
             State::Running(operator) => Some(operator),
@@ -162,12 +160,7 @@ impl<T, U, F: FnOnce(AllSent<T>) -> U, D> RunAfter<T, U, F, D> {
     }
 }
 
-impl<T, I, O, D, U, F> Unary<I, O> for RunAfter<T, U, F, D>
-where
-    D: OperatorDefinition<I, O>,
-    U: VerifiedOperator<I, O, D>,
-    F: FnOnce(AllSent<T>) -> U,
-{
+impl<T, I, O, U: Unary<I, O>, F: FnOnce(AllSent<T>) -> U> Unary<I, O> for RunAfter<T, U, F> {
     fn name(&self) -> &'static str {
         std::any::type_name::<U>()
     }
@@ -203,20 +196,18 @@ where
     }
 }
 
-struct RunAfterFactory<T, F, D> {
+struct RunAfterFactory<T, F> {
     all: Arc<AllItems<T>>,
     create: F,
-    definition: PhantomData<fn() -> D>,
 }
 
-impl<T, I, O, D, U, F> UnaryFactory<I, O> for RunAfterFactory<T, F, D>
+impl<T, I, O, U, F> UnaryFactory<I, O> for RunAfterFactory<T, F>
 where
     T: Send + Sync + 'static,
-    D: OperatorDefinition<I, O> + 'static,
-    U: VerifiedOperator<I, O, D> + 'static,
+    U: Unary<I, O> + 'static,
     F: FnOnce(AllSent<T>) -> U + Send + 'static,
 {
-    type Unary = RunAfter<T, U, F, D>;
+    type Unary = RunAfter<T, U, F>;
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
         Built::new(RunAfter {
@@ -226,43 +217,38 @@ where
     }
 }
 
-pub(crate) fn start_after<T, O, Next, Kind, D, U, F>(
-    waiting: Chain<O>,
-    first: Chain<T>,
-    channels: Channels<O, Kind>,
+pub(crate) fn start_after<T, O, Next, C, U, F>(
+    waiting: BoxedChain<O>,
+    first: BoxedChain<T>,
+    channels: Vec<C>,
     create: Vec<F>,
-) -> Chain<Next>
+) -> BoxedChain<Next>
 where
     T: Send + Sync + 'static,
     O: Send + 'static,
     Next: Send + 'static,
-    Kind: ChannelKind<O>,
-    D: OperatorDefinition<O, Next> + 'static,
-    U: VerifiedOperator<O, Next, D> + 'static,
+    C: ChannelFactory<O> + 'static,
+    U: Unary<O, Next> + 'static,
     F: FnOnce(AllSent<T>) -> U + Send + 'static,
 {
-    let worker_count = first.spec.dispatcher().worker_count();
+    let worker_count = first.dispatcher().worker_count();
     let all = Arc::new(AllItems::new(worker_count));
     let collectors = (0..worker_count).map(|_| CollectItemsFactory(all.clone()));
-    let first_channels = stealable_fifo(first.spec.dispatcher().topology());
-    let first = first
-        .spec
-        .chain(first_channels.into_iter().collect(), collectors.collect());
+    let first_channels = stealable_fifo(first.dispatcher().topology());
+    let first = first.chain(first_channels, collectors.collect());
 
-    let (dispatcher, waiting) = waiting.spec.into_parts();
-    let (_, first) = first.into_parts();
-    let factories = waiting.into_iter().zip(first);
+    let (dispatcher, waiting) = waiting.into_parts();
+    let factories = waiting.into_iter().zip(first.factories());
     let factories = factories.map(|(waiting, first)| WaitingFactory {
         waiting,
         first: Box::new(first),
         is_first_finished: all.is_finished.clone(),
     });
-    let waiting = dispatch::OperatorSpec::new(dispatcher, factories);
+    let waiting = OperatorSpec::new(dispatcher, factories);
 
     let operators = create.into_iter().map(|create| RunAfterFactory {
         all: all.clone(),
         create,
-        definition: PhantomData::<fn() -> D>,
     });
-    Chain::from_spec(waiting.chain(channels.by_worker, operators.collect()))
+    waiting.chain(channels, operators.collect()).boxed()
 }

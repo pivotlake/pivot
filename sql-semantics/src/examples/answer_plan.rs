@@ -13,6 +13,8 @@ use super::query_definition::{QueryDefinition, accepts_table};
 #[cfg(verus_only)]
 use crate::facts::properties::project_adds_a_row;
 use crate::pipeline::batch::Batch;
+use crate::pipeline::chain::BoxedChain;
+#[cfg(verus_only)]
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::is_null_or;
@@ -242,7 +244,7 @@ pub fn answer_plan<T: Table>(
     constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<RecordBatch>)
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -276,7 +278,7 @@ pub fn scan_for_plan<T: Table>(
     constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<RecordBatch>)
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),

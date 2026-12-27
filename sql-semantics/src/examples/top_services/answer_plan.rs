@@ -16,11 +16,14 @@ use super::pivot_plan::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_answers, table_count,
 };
-use super::show_top_services::{Page, ShowTopServices};
+use super::show_top_services::Page;
 #[cfg(verus_only)]
 use super::show_top_services::{
-    ShowTopServicesDefinition, no_rows_have_no_top_services, top_services,
+    ShowTopServices, no_rows_have_no_top_services, shows_top_services, top_services,
 };
+use crate::examples::top_services::show_top_services::ShowTopServicesFactory;
+#[cfg(verus_only)]
+use crate::examples::top_services::show_top_services::show_top_services_is_proved;
 #[cfg(verus_only)]
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
@@ -30,18 +33,17 @@ use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    ReturnsToWorker, arrives_at_its_worker, operator_can_send, operators_can_send,
+    Chain, Channels, WorkerIdOutputSpec, arrives_at_its_worker, definitions_of, operator_can_send,
+    operators_can_send, worker_count,
 };
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
-#[cfg(verus_only)]
-use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
+use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -57,6 +59,7 @@ use crate::sql::order::{Answers, take_rows};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
+use dispatch::return_to_worker_mpsc;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -77,8 +80,11 @@ pub open spec fn is_an_answer(sent: Seq<Seq<RecordBatch>>, answers: Answers) -> 
 }
 
 /// What the last operator of each worker does. Only the first worker gets any counts.
-spec fn showing(page: Page, worker_count: nat) -> Seq<ShowTopServicesDefinition> {
-    Seq::new(worker_count, |w: int| ShowTopServicesDefinition { page })
+spec fn showing(
+    page: Page,
+    worker_count: nat,
+) -> Seq<OperatorDefinition<PartialCounts, RecordBatch>> {
+    Seq::new(worker_count, |w: int| shows_top_services(page))
 }
 
 proof fn the_first_worker_sends_the_answer(
@@ -125,28 +131,12 @@ proof fn the_first_worker_sends_the_answer(
     assert(arrive_in_order(answer, all_rows(answer[0])));
 }
 
-/// Creates the operator that shows the page, on the worker that runs it.
-fn show_on_worker(page: Page) -> (factory: VerifiedOperatorFactory<
-    ShowTopServices,
->)
-    ensures
-        factory.creates(ShowTopServicesDefinition { page }),
-{
-    let create = move || -> (operator: ShowTopServices)
-        ensures
-            operator.invariant(),
-            operator.definition() == (ShowTopServicesDefinition { page }),
-            operator.history() == Seq::<Taken<PartialCounts, RecordBatch>>::empty(),
-        { ShowTopServices::create(page) };
-    VerifiedOperatorFactory::create_on_worker(create)
-}
-
 /// Returns rows that the plan may return, in an order that it may return them in.
 pub fn answer_plan<T: Table>(
     constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<RecordBatch>)
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -198,17 +188,17 @@ pub fn answer_plan<T: Table>(
     let worker_count = table.count_workers();
     let counts = count_on_all_workers(table, range, 1);
     let ghost definitions = showing(page, worker_count as nat);
-    let mut shown: Vec<VerifiedOperatorFactory<ShowTopServices>> = Vec::new();
+    let mut shown: Vec<ShowTopServicesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             shown.len() == worker,
             definitions == showing(page, worker_count as nat),
             forall|w: int|
-                0 <= w < shown.len() ==> (#[trigger] shown[w]).creates(definitions[w]),
+                0 <= w < shown.len() ==> builds(#[trigger] shown[w], definitions[w]),
     {
-        shown.push(show_on_worker(page));
+        shown.push(ShowTopServicesFactory { page });
     }
-    let channels = counts.return_to_worker();
+    let channels = return_to_worker_mpsc(counts.dispatcher().worker_count());
     proof {
         assert forall|
             sent: Seq<Seq<PartialCounts>>,
@@ -218,15 +208,19 @@ pub fn answer_plan<T: Table>(
         |
             sent.len() == worker_count && counts.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            PartialCounts,
-            RecordBatch,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_its_worker(sent, received, false));
             received_counts_are_right(sent, received, rows, 1, w, i);
         }
     }
-    let answer = counts.chain(channels, shown, Ghost(definitions));
+    proof {
+        show_top_services_is_proved();
+        assert(definitions_of(shown@) =~= definitions);
+    }
+    let answer = counts.chain(channels, shown).boxed();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies is_an_answer(

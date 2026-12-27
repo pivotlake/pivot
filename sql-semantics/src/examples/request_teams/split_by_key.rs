@@ -11,14 +11,19 @@ use crate::facts::arrivals::taking_in_and_sending_goes_on;
 use crate::facts::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{items_sent, items_taken, nothing_was_sent, sent_between};
+use crate::pipeline::chain::worker_count;
+#[cfg(verus_only)]
+use crate::pipeline::operator;
+use crate::pipeline::operator::Taken;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, is_proved, items_sent, items_taken, sent_between,
+};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 use arrow_array::RecordBatch;
+use dispatch::{Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult};
 use std::marker::PhantomData;
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -39,28 +44,22 @@ pub open spec fn rows_with_key() -> spec_fn(RecordBatch) -> Rows {
 }
 
 /// Sends every row that has a key once.
-pub ghost struct SplitByKeyDefinition<R> {
-    pub worker_count: int,
-    pub table: PhantomData<R>,
-}
-
-impl<R: KeyedRow> OperatorDefinition<RecordBatch, RowsForWorker<R>> for SplitByKeyDefinition<R> {
-    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
-        &&& item.column_types() == R::row_types()
-        &&& forall|i: int|
-            0 <= i < item.rows().len() ==> R::is_readable(#[trigger] item.rows()[i])
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<RecordBatch, RowsForWorker<R>>>,
-        is_finished: bool,
-    ) -> bool {
-        are_split_rows::<R>(
-            items_sent(history),
-            rows_of_items(items_taken(history), rows_with_key()),
-            self.worker_count,
-        )
+pub open spec fn splits_by_key<R: KeyedRow>(
+    worker_count: int,
+) -> OperatorDefinition<RecordBatch, RowsForWorker<R>> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RecordBatch>, item: RecordBatch|
+            {
+                &&& item.column_types() == R::row_types()
+                &&& forall|i: int|
+                    0 <= i < item.rows().len() ==> R::is_readable(#[trigger] item.rows()[i])
+            },
+        allows: |history: Seq<Taken<RecordBatch, RowsForWorker<R>>>, is_finished: bool|
+            are_split_rows::<R>(
+                items_sent(history),
+                rows_of_items(items_taken(history), rows_with_key()),
+                worker_count,
+            ),
     }
 }
 
@@ -180,10 +179,7 @@ impl<R: KeyedRow> SplitByKey<R> {
             worker_count > 0,
         ensures
             operator.invariant(),
-            operator.definition() == (SplitByKeyDefinition::<R> {
-                worker_count: worker_count as int,
-                table: PhantomData,
-            }),
+            operator.definition() == splits_by_key::<R>(worker_count as int),
             operator.history() == Seq::<Taken<RecordBatch, RowsForWorker<R>>>::empty(),
     {
         let operator = SplitByKey { worker_count, table: PhantomData, history: Ghost(Seq::empty()) };
@@ -195,18 +191,15 @@ impl<R: KeyedRow> SplitByKey<R> {
     }
 }
 
-impl<R: KeyedRow> VerifiedOperator<RecordBatch, RowsForWorker<R>, SplitByKeyDefinition<R>> for SplitByKey<R> {
-    closed spec fn definition(&self) -> SplitByKeyDefinition<R> {
-        SplitByKeyDefinition { worker_count: self.worker_count as int, table: PhantomData }
+#[cfg(verus_only)]
+impl<R: KeyedRow> operator::UnarySpecImpl<RecordBatch, RowsForWorker<R>> for SplitByKey<R> {
+    closed spec fn definition(&self) -> OperatorDefinition<RecordBatch, RowsForWorker<R>> {
+        splits_by_key(self.worker_count as int)
     }
 
     closed spec fn invariant(&self) -> bool {
         &&& self.worker_count > 0
-        &&& OperatorDefinition::<RecordBatch, RowsForWorker<R>>::allows(
-            &self.definition(),
-            self.history@,
-            true,
-        )
+        &&& (splits_by_key::<R>(self.worker_count as int).allows)(self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RecordBatch, RowsForWorker<R>>> {
@@ -216,20 +209,15 @@ impl<R: KeyedRow> VerifiedOperator<RecordBatch, RowsForWorker<R>, SplitByKeyDefi
     closed spec fn is_ready(&self) -> bool {
         true
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        true
-    }
-
-    fn consume<S: Sender<RowsForWorker<R>>>(
+impl<R: KeyedRow> Unary<RecordBatch, RowsForWorker<R>> for SplitByKey<R> {
+    fn consume(
         &mut self,
         batch: RecordBatch,
-        sender: &mut S,
+        sender: &mut dyn Sender<RowsForWorker<R>>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost before = *self;
         let ghost sent_before = sender.sent();
         let ghost worker_count = self.worker_count as int;
@@ -245,7 +233,6 @@ impl<R: KeyedRow> VerifiedOperator<RecordBatch, RowsForWorker<R>, SplitByKeyDefi
                 *self == before,
                 parts.len() <= worker_count,
                 are_parts(parts@, worker_count),
-                sender.identity() == old(sender).identity(),
                 sender.sent() == sent_before + sent,
                 are_split_rows::<R>(sent, rows_of_items(sent, rows_in_item()), worker_count),
                 rows_of_items(sent, rows_in_item()).add(rows_of_items(parts@, rows_in_part::<R>()))
@@ -304,24 +291,38 @@ impl<R: KeyedRow> VerifiedOperator<RecordBatch, RowsForWorker<R>, SplitByKeyDefi
         }
         Ok(())
     }
+}
 
-    fn run<S: Sender<RowsForWorker<R>>>(
-        &mut self,
-        sender: &mut S,
-        io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
+/// Creates the operator that splits, on the worker that runs it.
+pub struct SplitByKeyFactory<R> {
+    pub worker_count: usize,
+    pub table: PhantomData<R>,
+}
+
+#[cfg(verus_only)]
+impl<R: KeyedRow> operator::UnaryFactorySpecImpl<RecordBatch, RowsForWorker<R>>
+for SplitByKeyFactory<R> {
+    open spec fn definition(&self) -> OperatorDefinition<RecordBatch, RowsForWorker<R>> {
+        splits_by_key(self.worker_count as int)
     }
 
-    fn finish<S: Sender<RowsForWorker<R>>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(true)
+    open spec fn can_build(&self) -> bool {
+        self.worker_count > 0
     }
+}
+
+impl<R: KeyedRow> UnaryFactory<RecordBatch, RowsForWorker<R>> for SplitByKeyFactory<R> {
+    type Unary = SplitByKey<R>;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<SplitByKey<R>> {
+        Built::new(SplitByKey::create(self.worker_count))
+    }
+}
+
+pub proof fn split_by_key_is_proved<R: KeyedRow>()
+    ensures
+        is_proved::<RecordBatch, RowsForWorker<R>, SplitByKey<R>>(),
+{
 }
 
 } // verus!

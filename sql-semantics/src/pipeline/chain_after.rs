@@ -3,17 +3,14 @@
 //!
 //! As in `chain`, what the function here `ensures` is what dispatch does, and not proved.
 
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::operators_can_send;
-use crate::pipeline::chain::{Chain, ChannelKind, Channels};
-#[cfg(not(verus_only))]
+use crate::pipeline::chain::{Chain, Channels, operators_can_send};
+use crate::pipeline::operator::OperatorDefinition;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{Taken, UnarySpec, is_proved};
 use crate::pipeline::start_after::{AllItems, start_after};
-#[cfg(verus_only)]
-use crate::pipeline::verified_operator::Taken;
-use crate::pipeline::verified_operator::{OperatorDefinition, VerifiedOperator};
-#[cfg(verus_only)]
-use std::marker::PhantomData;
-#[cfg(not(verus_only))]
+use dispatch::{ChannelFactory, Unary};
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -24,9 +21,6 @@ verus! {
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]
 pub struct AllSent<T> {
-    #[cfg(verus_only)]
-    phantom: PhantomData<T>,
-    #[cfg(not(verus_only))]
     pub(crate) items: Arc<AllItems<T>>,
 }
 
@@ -42,12 +36,12 @@ impl<T> AllSent<T> {
         ensures
             items@ == self@,
     {
-        trusted_body!(self.items.as_slice())
+        self.items.as_slice()
     }
 }
 
 /// Whether `items` can be everything that `chain` sent once it has finished.
-pub open spec fn can_be_all_sent<T: Send + 'static>(chain: Chain<T>, items: Seq<T>) -> bool {
+pub open spec fn can_be_all_sent<T, C: Chain<T>>(chain: C, items: Seq<T>) -> bool {
     exists|sent: Seq<Seq<T>>|
         {
             &&& sent.len() == chain.worker_count()
@@ -58,14 +52,11 @@ pub open spec fn can_be_all_sent<T: Send + 'static>(chain: Chain<T>, items: Seq<
 
 /// Whether `create` returns an operator that does what `definition` says, given `all_sent`.
 #[verifier::prophetic]
-pub open spec fn creates_after<
-    T,
-    I,
-    O,
-    D: OperatorDefinition<I, O>,
-    U: VerifiedOperator<I, O, D>,
-    F: FnOnce(AllSent<T>) -> U,
->(create: F, all_sent: AllSent<T>, definition: D) -> bool {
+pub open spec fn creates_after<T, I, O, U: Unary<I, O>, F: FnOnce(AllSent<T>) -> U>(
+    create: F,
+    all_sent: AllSent<T>,
+    definition: OperatorDefinition<I, O>,
+) -> bool {
     &&& create.requires((all_sent,))
     &&& forall|operator: U| #[trigger]
         create.ensures((all_sent,), operator) ==> {
@@ -75,73 +66,74 @@ pub open spec fn creates_after<
         }
 }
 
-impl<O: Send + 'static> Chain<O> {
-    /// Adds an operator that starts when `first` has finished. Until then, this chain waits as
-    /// well. The operator of worker `w` is the one that `create[w]` returns for everything that
-    /// `first` sent, so what it has to do, `definitions`, can depend on that too. It is created on
-    /// its worker, where it can get memory of the ring.
-    #[verifier::external_body]
-    pub fn chain_after<
-        T: Send + Sync + 'static,
-        Next: Send + 'static,
-        Kind: ChannelKind<O>,
-        D: OperatorDefinition<O, Next> + 'static,
-        U: VerifiedOperator<O, Next, D> + 'static,
-        F: FnOnce(AllSent<T>) -> U + Send + 'static,
-    >(
-        self,
-        first: Chain<T>,
-        channels: Channels<O, Kind>,
-        create: Vec<F>,
-        definitions: Ghost<spec_fn(Seq<T>) -> Seq<D>>,
-    ) -> (chain: Chain<Next>)
-        requires
-            first.worker_count() == self.worker_count(),
-            channels.worker_count() == self.worker_count(),
-            create.len() == self.worker_count(),
-            forall|items: Seq<T>| #[trigger]
-                can_be_all_sent(first, items) ==> definitions@(items).len() == self.worker_count(),
-            forall|all_sent: AllSent<T>, w: int|
-                can_be_all_sent(first, all_sent@) && 0 <= w < create.len()
-                    ==> #[trigger] creates_after(create[w], all_sent, definitions@(all_sent@)[w]),
-            forall|sent: Seq<Seq<O>>, w: int, i: int|
-                sent.len() == self.worker_count() && self.can_send(sent, false) && 0 <= w
-                    < sent.len() && 0 <= i < sent[w].len() ==> channels.can_carry(
-                    #[trigger] sent[w][i],
-                ),
-            forall|items: Seq<T>, sent: Seq<Seq<O>>, received: Seq<Seq<O>>, w: int, i: int|
-                #[trigger] can_be_all_sent(first, items) && sent.len() == self.worker_count()
-                    && self.can_send(sent, false) && #[trigger] channels.can_deliver(
-                    sent,
-                    received,
-                    false,
-                ) && 0 <= w < received.len() && 0 <= i < received[w].len()
-                    ==> definitions@(items)[w].accepts(
-                    received[w].take(i),
-                    #[trigger] received[w][i],
-                ),
-        ensures
-            chain.worker_count() == self.worker_count(),
-            forall|next: Seq<Seq<Next>>, is_finished: bool| #[trigger]
-                chain.can_send(next, is_finished) ==> {
-                    ||| is_before_start(next, is_finished)
-                    ||| exists|items: Seq<T>, sent: Seq<Seq<O>>, received: Seq<Seq<O>>|
-                        {
-                            &&& #[trigger] can_be_all_sent(first, items)
-                            &&& sent.len() == self.worker_count()
-                            &&& #[trigger] self.can_send(sent, is_finished)
-                            &&& #[trigger] channels.can_deliver(sent, received, is_finished)
-                            &&& operators_can_send(
-                                definitions@(items),
-                                received,
-                                next,
-                                is_finished,
-                            )
-                        }
-                },
-    {
-        trusted_body!(start_after(self, first, channels, create))
-    }
+/// What the operators have to do that take in items of type `O`, for each list of items of type
+/// `T` that a chain can have sent before they start.
+pub type DefinitionsAfter<T, O, Next> = Ghost<spec_fn(Seq<T>) -> Seq<OperatorDefinition<O, Next>>>;
+
+/// Adds an operator to `chain` that starts when `first` has finished. Until then, `chain` waits as
+/// well. The operator of worker `w` is the one that `create[w]` returns for everything that
+/// `first` sent, so what it has to do, `definitions`, can depend on that too. It is created on
+/// its worker, where it can get memory of the ring.
+#[verifier::external_body]
+pub fn chain_after<
+    T: Send + Sync + 'static,
+    O: Send + 'static,
+    Next: Send + 'static,
+    C: ChannelFactory<O> + 'static,
+    U: Unary<O, Next> + 'static,
+    F: FnOnce(AllSent<T>) -> U + Send + 'static,
+>(
+    chain: BoxedChain<O>,
+    first: BoxedChain<T>,
+    channels: Vec<C>,
+    create: Vec<F>,
+    definitions: DefinitionsAfter<T, O, Next>,
+) -> (next: BoxedChain<Next>)
+    requires
+        is_proved::<O, Next, U>(),
+        first.worker_count() == chain.worker_count(),
+        channels.are_connected(),
+        channels.len() == chain.worker_count(),
+        create.len() == chain.worker_count(),
+        forall|items: Seq<T>| #[trigger]
+            can_be_all_sent(first, items) ==> definitions@(items).len() == chain.worker_count(),
+        forall|all_sent: AllSent<T>, w: int|
+            can_be_all_sent(first, all_sent@) && 0 <= w < create.len()
+                ==> #[trigger] creates_after(create[w], all_sent, definitions@(all_sent@)[w]),
+        forall|sent: Seq<Seq<O>>, w: int, i: int|
+            sent.len() == chain.worker_count() && chain.can_send(sent, false) && 0 <= w
+                < sent.len() && 0 <= i < sent[w].len() ==> channels.can_carry(
+                #[trigger] sent[w][i],
+            ),
+        forall|items: Seq<T>, sent: Seq<Seq<O>>, received: Seq<Seq<O>>, w: int, i: int|
+            #[trigger] can_be_all_sent(first, items) && sent.len() == chain.worker_count()
+                && chain.can_send(sent, false) && #[trigger] channels.can_deliver(
+                sent,
+                received,
+                false,
+            ) && 0 <= w < received.len() && 0 <= i < received[w].len() ==> (
+            definitions@(items)[w].accepts)(received[w].take(i), #[trigger] received[w][i]),
+    ensures
+        next.worker_count() == chain.worker_count(),
+        forall|next_sent: Seq<Seq<Next>>, is_finished: bool| #[trigger]
+            next.can_send(next_sent, is_finished) ==> {
+                ||| is_before_start(next_sent, is_finished)
+                ||| exists|items: Seq<T>, sent: Seq<Seq<O>>, received: Seq<Seq<O>>|
+                    {
+                        &&& #[trigger] can_be_all_sent(first, items)
+                        &&& sent.len() == chain.worker_count()
+                        &&& #[trigger] chain.can_send(sent, is_finished)
+                        &&& #[trigger] channels.can_deliver(sent, received, is_finished)
+                        &&& operators_can_send(
+                            definitions@(items),
+                            received,
+                            next_sent,
+                            is_finished,
+                        )
+                    }
+            },
+{
+    start_after(chain, first, channels, create)
 }
 
 /// While an operator waits for another chain, it has sent nothing.

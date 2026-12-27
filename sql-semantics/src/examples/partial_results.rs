@@ -12,13 +12,14 @@ use crate::facts::row_bags::{
     rows_of_items, rows_of_lists, rows_of_one_item_are_among_all, same_rows_of_each,
 };
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::{ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker};
-use crate::pipeline::verified_operator::all_rows;
+use crate::pipeline::chain::{WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker};
+use crate::pipeline::operator::all_rows;
 use crate::query::rows_of_workers;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::WorkerIdOutput;
 use vstd::prelude::*;
 
 verus! {
@@ -70,7 +71,7 @@ pub proof fn all_passing_rows_are_used<P>(
 }
 
 /// Whether a partial result only has groups that the worker it is for merges.
-pub open spec fn is_for_its_worker<P: ReturnsToWorker>(
+pub open spec fn is_for_its_worker<P: WorkerIdOutput>(
     partial: P,
     rows_used: spec_fn(P) -> Rows,
     worker_of_group: spec_fn(Row) -> int,
@@ -83,7 +84,7 @@ pub open spec fn is_for_its_worker<P: ReturnsToWorker>(
 
 /// If each worker merges the partial results that are for it, then together they return the
 /// groups of all rows.
-pub proof fn merged_results_are_the_groups<P: ReturnsToWorker>(
+pub proof fn merged_results_are_the_groups<P: WorkerIdOutput>(
     partials: Seq<Seq<P>>,
     received: Seq<Seq<P>>,
     answer: Seq<Seq<RecordBatch>>,

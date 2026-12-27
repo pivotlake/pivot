@@ -10,15 +10,19 @@ use crate::facts::arrivals::rows_of_two_lists;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
-use crate::pipeline::chain::ReturnsToWorker;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
-    create_error,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    all_rows, continue_history, is_continued, items_taken, sent_between,
+use crate::pipeline::chain::WorkerIdOutputSpec;
+use crate::pipeline::collected_items::CollectedItems;
+#[cfg(verus_only)]
+use crate::pipeline::collected_items::all_was_collected;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, builds, can_finish, can_say_ready,
+    continue_history, is_proved, sent_between,
 };
+use crate::pipeline::operator::{Taken, create_error};
+#[cfg(verus_only)]
+use crate::pipeline::{chain, operator};
 use crate::scan::request_injector::AnsweredRequest;
 use crate::scan::scan_operators::DecodeRange;
 #[cfg(verus_only)]
@@ -28,6 +32,12 @@ use crate::scan::table_reads::{RequestedRow, number_rows};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use arrow_array::RecordBatch;
+#[cfg(verus_only)]
+use dispatch::UnaryError;
+use dispatch::{
+    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult, WorkStatus,
+    WorkerIdOutput,
+};
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -55,11 +65,14 @@ impl Location {
     }
 }
 
-impl ReturnsToWorker for LocatedBatch {
+#[cfg(verus_only)]
+impl chain::WorkerIdOutputSpecImpl for LocatedBatch {
     open spec fn worker(&self) -> int {
         self.location.worker as int
     }
+}
 
+impl WorkerIdOutput for LocatedBatch {
     fn worker_id(&self) -> usize {
         self.location.worker
     }
@@ -93,42 +106,26 @@ pub open spec fn has_requested_types(
 }
 
 /// Sends the rows of each range, and says which they are.
-pub ghost struct LocateRowsDefinition {
-    /// The types of the columns of the table.
-    pub column_types: Seq<Type>,
-}
-
-impl<R: DecodeRange> OperatorDefinition<
-    WithInfo<Reader, R>,
-    LocatedBatch,
-> for LocateRowsDefinition {
-    open spec fn accepts(
-        &self,
-        earlier: Seq<WithInfo<Reader, R>>,
-        range: WithInfo<Reader, R>,
-    ) -> bool {
-        true
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<WithInfo<Reader, R>, LocatedBatch>>,
-        is_finished: bool,
-    ) -> bool {
-        forall|i: int|
-            0 <= i < history.len() ==> {
-                let Taken { item: range, sent } = #[trigger] history[i];
-                let rows = rows_of_batches(sent);
-                &&& are_located_for(sent, range.worker())
-                &&& forall|j: int|
-                    0 <= j < sent.len() ==> has_requested_types(
-                        #[trigger] sent[j],
-                        self.column_types,
-                    )
-                &&& rows == rows_of_range(range.item) || rows.is_prefix_of(
-                    rows_of_range(range.item),
-                ) && i == history.len() - 1 && !is_finished
-            }
+pub open spec fn locates_rows<R: DecodeRange>(
+    column_types: Seq<Type>,
+) -> OperatorDefinition<WithInfo<Reader, R>, LocatedBatch> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<WithInfo<Reader, R>>, range: WithInfo<Reader, R>| true,
+        allows: |history: Seq<Taken<WithInfo<Reader, R>, LocatedBatch>>, is_finished: bool|
+            forall|i: int|
+                0 <= i < history.len() ==> {
+                    let Taken { item: range, sent } = #[trigger] history[i];
+                    let rows = rows_of_batches(sent);
+                    &&& are_located_for(sent, range.worker())
+                    &&& forall|j: int|
+                        0 <= j < sent.len() ==> has_requested_types(
+                            #[trigger] sent[j],
+                            column_types,
+                        )
+                    &&& rows == rows_of_range(range.item) || rows.is_prefix_of(
+                        rows_of_range(range.item),
+                    ) && i == history.len() - 1 && !is_finished
+                },
     }
 }
 
@@ -233,130 +230,81 @@ proof fn locations_continue(
     }
 }
 
-/// Sends each batch on through `sender`, with its location.
-struct LocatingSender<'a, S: Sender<LocatedBatch>> {
-    next: Location,
-    sender: &'a mut S,
-    /// The location when this was created.
-    start: Ghost<Location>,
-    /// What `sender` had sent when this was created.
-    sent_before: Ghost<Seq<LocatedBatch>>,
-    /// What was sent through this one.
-    plain: Ghost<Seq<RecordBatch>>,
-    /// Whether the locations went wrong. They never do.
-    is_broken: Ghost<bool>,
-}
-
-#[verifier::reject_recursive_types(S)]
-ghost struct LocatingSenderIdentity<S: Sender<LocatedBatch>> {
+/// Sends `batches` on with their locations, and returns the location of what comes next. `start` is
+/// the location of the first row.
+fn send_located(
     start: Location,
-    sent_before: Seq<LocatedBatch>,
-    sender: S::Identity,
-    sender_afterwards: S,
-    is_right: bool,
-}
-
-impl<'a, S: Sender<LocatedBatch>> LocatingSender<'a, S> {
-    spec fn is_right(&self) -> bool {
-        let before = self.sent_before@;
-        let start = self.start@;
-        let sent = sent_between(before, self.sender.sent());
-        &&& !self.is_broken@
-        &&& before.is_prefix_of(self.sender.sent())
-        &&& is_located(sent, self.plain@, start)
-        &&& self.next.has_same_request(start)
-        &&& self.next.first_row == start.first_row + all_rows(self.plain@).len()
+    batches: Vec<RecordBatch>,
+    sender: &mut dyn Sender<LocatedBatch>,
+) -> (result: UnaryResult<Location>)
+    ensures
+        result matches Ok(next) ==> {
+            &&& old(sender).sent().is_prefix_of(final(sender).sent())
+            &&& batches.len() == 0 ==> final(sender).sent() == old(sender).sent()
+            &&& is_located(
+                sent_between(old(sender).sent(), final(sender).sent()),
+                batches@,
+                start,
+            )
+            &&& next.has_same_request(start)
+            &&& next.first_row == start.first_row + all_rows(batches@).len()
+        },
+{
+    let ghost first = start;
+    let ghost sent_before = sender.sent();
+    let ghost mut located: Seq<LocatedBatch> = Seq::empty();
+    let mut next = start;
+    proof {
+        no_batches_are_located(first);
+        assert(batches@.take(0) =~= Seq::empty());
+        assert(sent_before + located =~= sent_before);
     }
-
-    fn new(next: Location, sender: &'a mut S) -> (created: Self)
-        ensures
-            created.start@ == next,
-            created.sent_before@ == old(sender).sent(),
-            *created.sender == *old(sender),
-            *final(created.sender) == *final(sender),
-            created.sent() == Seq::<RecordBatch>::empty(),
-            created.is_right(),
+    for batch in iter: batches
+        invariant
+            iter.seq() == batches@,
+            sender.sent() == sent_before + located,
+            batches.len() == 0 ==> located.len() == 0,
+            is_located(located, batches@.take(iter.index() as int), first),
+            next.has_same_request(first),
+            next.first_row == first.first_row + all_rows(
+                batches@.take(iter.index() as int),
+            ).len(),
     {
-        let ghost sent_before = sender.sent();
-        let ghost start = next;
-        proof {
-            assert(sent_between(sent_before, sent_before) =~= Seq::empty());
-            no_batches_are_located(start);
-        }
-        LocatingSender {
-            next,
-            sender,
-            start: Ghost(start),
-            sent_before: Ghost(sent_before),
-            plain: Ghost(Seq::empty()),
-            is_broken: Ghost(false),
-        }
-    }
-}
-
-impl<'a, S: Sender<LocatedBatch>> Sender<RecordBatch> for LocatingSender<'a, S> {
-    type Identity = LocatingSenderIdentity<S>;
-
-    closed spec fn sent(&self) -> Seq<RecordBatch> {
-        self.plain@
-    }
-
-    #[verifier::prophetic]
-    closed spec fn identity(&self) -> LocatingSenderIdentity<S> {
-        LocatingSenderIdentity {
-            start: self.start@,
-            sent_before: self.sent_before@,
-            sender: self.sender.identity(),
-            sender_afterwards: *final(self.sender),
-            is_right: self.is_right(),
-        }
-    }
-
-    fn send(&mut self, batch: RecordBatch) -> Result<(), OperatorError> {
-        let ghost was_right = self.is_right();
-        let ghost sent_before = sent_between(self.sent_before@, self.sender.sent());
-        let ghost plain = self.plain@;
-        let ghost middle = self.next;
-        let first_row = self.next.first_row;
+        let ghost middle = next;
+        let ghost plain = batches@.take(iter.index() as int);
+        let first_row = next.first_row;
         let row_count = batch.count_rows();
         let Some(next_row) = first_row.checked_add(row_count) else {
             return Err(create_error("a range has more rows than its row group"));
         };
         let location = Location {
-            worker: self.next.worker,
-            request: self.next.request.clone(),
+            worker: next.worker,
+            request: next.request.clone(),
             first_row,
         };
-        let ghost located = LocatedBatch { location, batch };
-        self.sender.send(LocatedBatch { location, batch })?;
-        self.next.first_row = next_row;
-        self.plain = Ghost(plain.push(batch));
-        self.is_broken = Ghost(!was_right);
+        let ghost sent = LocatedBatch { location, batch };
+        sender.send(LocatedBatch { location, batch })?;
+        next.first_row = next_row;
         proof {
-            if was_right {
-                rows_of_one_batch(located);
-                let rows = seq![batch].map_values(|batch: RecordBatch| batch.rows());
-                assert(rows.drop_last() =~= Seq::empty());
-                reveal_with_fuel(Seq::flatten_alt, 2);
-                assert(all_rows(seq![batch]) =~= batch.rows());
-                assert(without_locations(seq![located]) =~= seq![batch]);
-                assert(is_located(seq![located], seq![batch], middle));
-                locations_continue(
-                    sent_before,
-                    plain,
-                    seq![located],
-                    seq![batch],
-                    self.start@,
-                    middle,
-                );
-                assert(plain.push(batch) =~= plain + seq![batch]);
-                rows_of_two_lists(plain, seq![batch]);
-                assert(sent_between(self.sent_before@, self.sender.sent()) =~= sent_before
-                    + seq![located]);
-            }
+            rows_of_one_batch(sent);
+            let rows = seq![batch].map_values(|batch: RecordBatch| batch.rows());
+            assert(rows.drop_last() =~= Seq::empty());
+            reveal_with_fuel(Seq::flatten_alt, 2);
+            assert(all_rows(seq![batch]) =~= batch.rows());
+            assert(without_locations(seq![sent]) =~= seq![batch]);
+            assert(is_located(seq![sent], seq![batch], middle));
+            locations_continue(located, plain, seq![sent], seq![batch], first, middle);
+            assert(batches@.take(iter.index() as int + 1) =~= plain + seq![batch]);
+            rows_of_two_lists(plain, seq![batch]);
+            assert((sent_before + located).push(sent) =~= sent_before + (located + seq![sent]));
+            located = located + seq![sent];
         }
-        Ok(())
     }
+    proof {
+        assert(batches@.take(batches@.len() as int) =~= batches@);
+        assert(sent_between(sent_before, sent_before + located) =~= located);
+    }
+    Ok(next)
 }
 
 type LocatedHistory<R> = Seq<Taken<WithInfo<Reader, R>, LocatedBatch>>;
@@ -396,7 +344,11 @@ pub struct LocateRows<R, Decoder> {
     history: Ghost<LocatedHistory<R>>,
 }
 
-impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> LocateRows<R, Decoder> {
+impl<R: DecodeRange, Decoder: Unary<R, RecordBatch>> LocateRows<R, Decoder> {
+    pub closed spec fn wrapped(&self) -> Decoder {
+        self.decoder
+    }
+
     pub fn wrap(decoder: Decoder, column_types: Ghost<Seq<Type>>) -> (wrapped: Self)
         requires
             decoder.invariant(),
@@ -404,7 +356,7 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Lo
             decoder.history() == Seq::<Taken<R, RecordBatch>>::empty(),
         ensures
             wrapped.invariant(),
-            wrapped.definition() == (LocateRowsDefinition { column_types: column_types@ }),
+            wrapped.definition() == locates_rows(column_types@),
             wrapped.history() == Seq::<Taken<WithInfo<Reader, R>, LocatedBatch>>::empty(),
     {
         let wrapped = LocateRows {
@@ -477,10 +429,10 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Lo
         is_finished: bool,
     )
         requires
-            decodes_ranges::<R>(column_types).allows(hide_locations(history), is_finished),
+            (decodes_ranges::<R>(column_types).allows)(hide_locations(history), is_finished),
             forall|i: int| 0 <= i < history.len() ==> is_located_history(#[trigger] history[i]),
         ensures
-            (LocateRowsDefinition { column_types }).allows(history, is_finished),
+            (locates_rows::<R>(column_types).allows)(history, is_finished),
     {
         let hidden = hide_locations(history);
         assert forall|i: int| 0 <= i < history.len() implies {
@@ -519,13 +471,13 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Lo
     }
 }
 
-impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> VerifiedOperator<
+#[cfg(verus_only)]
+impl<R: DecodeRange, Decoder: Unary<R, RecordBatch>> operator::UnarySpecImpl<
     WithInfo<Reader, R>,
     LocatedBatch,
-    LocateRowsDefinition,
 > for LocateRows<R, Decoder> {
-    closed spec fn definition(&self) -> LocateRowsDefinition {
-        LocateRowsDefinition { column_types: self.column_types@ }
+    closed spec fn definition(&self) -> OperatorDefinition<WithInfo<Reader, R>, LocatedBatch> {
+        locates_rows(self.column_types@)
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -555,46 +507,51 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Ve
     closed spec fn is_ready(&self) -> bool {
         self.decoder.is_ready()
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-        self.decoder.sends_what_is_defined();
-        Self::located_rows_are_right(self.history@, self.column_types@, false);
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
+impl<R: DecodeRange, Decoder: Unary<R, RecordBatch>> Unary<WithInfo<Reader, R>, LocatedBatch>
+for LocateRows<R, Decoder> {
+    fn ready_for_more_work(&mut self) -> (is_ready: bool)
+        ensures
+            can_say_ready::<R, RecordBatch, Decoder>(
+                old(self).wrapped(),
+                is_ready,
+                final(self).wrapped(),
+            ),
+    {
         self.decoder.ready_for_more_work()
     }
 
-    fn consume<S: Sender<LocatedBatch>>(
+    fn consume(
         &mut self,
         range: WithInfo<Reader, R>,
-        sender: &mut S,
+        sender: &mut dyn Sender<LocatedBatch>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost earlier = self.history@;
+        let ghost sent_before = sender.sent();
         let ghost taken_in = range;
         let WithInfo { info: Reader { worker }, item: range } = range;
-        let next = Location {
+        let start = Location {
             worker,
             request: range.read_request(),
             first_row: range.read_first_row(),
         };
-        let ghost start = next;
-        let mut locating_sender = LocatingSender::new(next, sender);
-        self.decoder.consume(range, &mut locating_sender, io)?;
+        let ghost first = start;
+        let mut collected = CollectedItems { items: Vec::new() };
+        self.decoder.consume(range, &mut collected, io)?;
+        let ghost plain = collected.items@;
+        self.next = Some(send_located(start, collected.items, sender)?);
         proof {
-            let plain = locating_sender.sent();
-            let sent = sent_between(locating_sender.sent_before@, locating_sender.sender.sent());
-            assert(sent_between(Seq::<RecordBatch>::empty(), plain) =~= plain);
+            all_was_collected(plain);
+            let sent = sent_between(sent_before, sender.sent());
             let taken = Taken { item: taken_in, sent };
-            self.start@ = start;
+            self.start@ = first;
             self.history@ = earlier.push(taken);
-            assert(is_start_of(start, taken_in));
-            assert(locating_sender.is_right());
-            assert(is_start_of(start, taken.item) && is_located(
+            assert(is_start_of(first, taken.item) && is_located(
                 taken.sent,
                 without_locations(taken.sent),
-                start,
+                first,
             ));
             assert(is_located_history::<R>(taken));
             assert(hide_locations(self.history@) =~= hide_locations(earlier).push(
@@ -608,38 +565,45 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Ve
                 }
             }
         }
-        self.next = Some(locating_sender.next);
         Ok(())
     }
 
-    fn run<S: Sender<LocatedBatch>>(
+    fn run(
         &mut self,
-        sender: &mut S,
+        sender: &mut dyn Sender<LocatedBatch>,
         io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
+    ) -> UnaryResult<WorkStatus> {
         // Before the first range there is nothing to go on with.
         let Some(next) = self.next.take() else {
             proof {
                 assert(self.history@ =~= Seq::empty());
             }
-            return Ok(false);
+            return Ok(WorkStatus::Pending);
         };
         let ghost earlier = self.history@;
+        let ghost sent_before = sender.sent();
         let ghost middle = next;
-        let mut locating_sender = LocatingSender::new(next, sender);
-        let did_work = self.decoder.run(&mut locating_sender, io)?;
+        let mut collected = CollectedItems { items: Vec::new() };
+        let status = self.decoder.run(&mut collected, io)?;
+        let ghost plain = collected.items@;
+        self.next = Some(send_located(next, collected.items, sender)?);
         proof {
-            let plain = locating_sender.sent();
-            let sent = sent_between(locating_sender.sent_before@, locating_sender.sender.sent());
-            assert(sent_between(Seq::<RecordBatch>::empty(), plain) =~= plain);
+            all_was_collected(plain);
+            let sent = sent_between(sent_before, sender.sent());
             Self::continue_locations(earlier, self.start@, middle, sent, plain);
             self.history@ = continue_history(earlier, sent);
         }
-        self.next = Some(locating_sender.next);
-        Ok(did_work)
+        Ok(status)
     }
 
-    fn finish<S: Sender<LocatedBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<LocatedBatch>) -> (result: UnaryResult<bool>)
+        ensures
+            result is Ok ==> final(self).history().len() == 0 || can_finish::<
+                R,
+                RecordBatch,
+                Decoder,
+            >(old(self).wrapped(), result, final(self).wrapped()),
+    {
         let Some(next) = self.next.take() else {
             proof {
                 assert(self.history@ =~= Seq::empty());
@@ -647,21 +611,73 @@ impl<R: DecodeRange, Decoder: VerifiedOperator<R, RecordBatch, SendsRows<R>>> Ve
             return Ok(true);
         };
         let ghost earlier = self.history@;
+        let ghost sent_before = sender.sent();
         let ghost middle = next;
-        let mut locating_sender = LocatingSender::new(next, sender);
-        let is_done = self.decoder.finish(&mut locating_sender)?;
+        let mut collected = CollectedItems { items: Vec::new() };
+        let is_done = self.decoder.finish(&mut collected)?;
+        let ghost plain = collected.items@;
+        self.next = Some(send_located(next, collected.items, sender)?);
         proof {
-            let plain = locating_sender.sent();
-            let sent = sent_between(locating_sender.sent_before@, locating_sender.sender.sent());
-            assert(sent_between(Seq::<RecordBatch>::empty(), plain) =~= plain);
+            all_was_collected(plain);
+            let sent = sent_between(sent_before, sender.sent());
             Self::continue_locations(earlier, self.start@, middle, sent, plain);
             self.history@ = continue_history(earlier, sent);
-            if is_done {
-                Self::located_rows_are_right(self.history@, self.column_types@, true);
-            }
         }
-        self.next = Some(locating_sender.next);
         Ok(is_done)
+    }
+}
+
+pub proof fn locate_rows_is_proved<R: DecodeRange, Decoder: Unary<R, RecordBatch>>()
+    requires
+        is_proved::<R, RecordBatch, Decoder>(),
+    ensures
+        is_proved::<WithInfo<Reader, R>, LocatedBatch, LocateRows<R, Decoder>>(),
+{
+    assert forall|operator: LocateRows<R, Decoder>, is_finished: bool|
+        #![trigger (operator.definition().allows)(operator.history(), is_finished)]
+        operator.invariant() && (operator.decoder.definition().allows)(
+            operator.decoder.history(),
+            is_finished,
+        ) implies (operator.definition().allows)(operator.history(), is_finished) by {
+        LocateRows::<R, Decoder>::located_rows_are_right(
+            operator.history@,
+            operator.column_types@,
+            is_finished,
+        );
+    }
+}
+
+/// Creates what `decoder` creates, to say which rows are in each batch it sends.
+pub struct LocateRowsFactory<F> {
+    pub decoder: F,
+    /// The types of the columns of the table.
+    pub column_types: Ghost<Seq<Type>>,
+}
+
+#[cfg(verus_only)]
+impl<
+    R: DecodeRange + 'static,
+    F: UnaryFactory<R, RecordBatch>,
+> operator::UnaryFactorySpecImpl<WithInfo<Reader, R>, LocatedBatch> for LocateRowsFactory<F> {
+    open spec fn definition(&self) -> OperatorDefinition<WithInfo<Reader, R>, LocatedBatch> {
+        locates_rows(self.column_types@)
+    }
+
+    #[verifier::prophetic]
+    open spec fn can_build(&self) -> bool {
+        builds(self.decoder, decodes_ranges::<R>(self.column_types@))
+    }
+}
+
+impl<
+    R: DecodeRange + 'static,
+    F: UnaryFactory<R, RecordBatch>,
+> UnaryFactory<WithInfo<Reader, R>, LocatedBatch> for LocateRowsFactory<F> {
+    type Unary = LocateRows<R, F::Unary>;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<Self::Unary> {
+        let Built { inner, evictor } = self.decoder.build_unary(context);
+        Built { inner: LocateRows::wrap(inner, self.column_types), evictor }
     }
 }
 

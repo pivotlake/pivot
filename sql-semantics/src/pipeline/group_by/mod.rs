@@ -27,9 +27,9 @@ pub mod slots;
 
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::Chain;
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::sends_types;
+use crate::pipeline::chain::{Chain, sends_types};
 use crate::pipeline::group_by::keys::GroupKey;
 #[cfg(verus_only)]
 use crate::pipeline::group_by::keys::{columns_of_key, key_can_hold, key_can_read, types_of_key};
@@ -46,6 +46,7 @@ use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::RecordBatchOperatorSpec;
 #[cfg(not(verus_only))]
 use dispatch::{AggregationSlot, AggregationValue, Distinct};
 #[cfg(verus_only)]
@@ -211,7 +212,7 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
 
 /// Whether pivot's `GROUP BY` can take what `input` sends.
 pub open spec fn can_be_grouped<Key: GroupKey, Values: GroupValues>(
-    input: Chain<RecordBatch>,
+    input: BoxedChain<RecordBatch>,
     key: Key,
     values: Values,
 ) -> bool {
@@ -232,7 +233,7 @@ pub open spec fn can_be_grouped<Key: GroupKey, Values: GroupValues>(
 /// Whether `all_groups` can be the groups of what `input` sends.
 pub open spec fn are_groups_of<Key: GroupKey, Values: GroupValues>(
     all_groups: Rows,
-    input: Chain<RecordBatch>,
+    input: BoxedChain<RecordBatch>,
     key: Key,
     values: Values,
 ) -> bool {
@@ -248,77 +249,76 @@ pub open spec fn are_groups_of<Key: GroupKey, Values: GroupValues>(
         }
 }
 
-impl Chain<RecordBatch> {
-    /// Adds pivot's `GROUP BY`. It returns the columns of `key` and then one for each
-    /// function, and each group once, from any worker. It takes all batches before it sends one.
-    #[verifier::external_body]
-    pub fn group_by<Key: GroupKey, Values: GroupValues>(self, key: Key, values: Values) -> (groups:
-        Chain<RecordBatch>)
-        requires
-            can_be_grouped(self, key, values),
-        ensures
-            groups.worker_count() == self.worker_count(),
-            sends_types(groups, types_of_key(key) + values.output_types()),
-            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-                groups.can_send(sent, is_finished) ==> {
-                    &&& sent.len() == self.worker_count()
-                    &&& {
-                        ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|all_groups: Rows| #[trigger]
-                            are_groups_of(all_groups, self, key, values) && {
-                                &&& rows_of_workers(sent).subset_of(all_groups)
-                                &&& is_finished ==> rows_of_workers(sent) == all_groups
-                            }
-                    }
-                },
-    {
-        trusted_body!({
-            let batches = Chain::into_batches(self);
-            Chain::from_batches(group_on_dispatch(batches, key, values, None))
-        })
-    }
-
-    /// The same, but it leaves out groups that are not `needed`.
-    #[verifier::external_body]
-    pub fn group_by_with_limit<Key: GroupKey, Values: GroupValues>(
-        self,
-        key: Key,
-        values: Values,
-        needed: NeededGroups,
-    ) -> (groups: Chain<RecordBatch>)
-        requires
-            can_be_grouped(self, key, values),
-            needed matches NeededGroups::Largest { slot, limit, .. } ==> {
-                &&& limit > 0
-                &&& slot < values.functions().len()
-                &&& values.can_find_largest(slot as int)
+/// Adds pivot's `GROUP BY`. It returns the columns of `key` and then one for each
+/// function, and each group once, from any worker. It takes all batches before it sends one.
+#[verifier::external_body]
+pub fn group_by<Key: GroupKey, Values: GroupValues>(
+    chain: BoxedChain<RecordBatch>,
+    key: Key,
+    values: Values,
+) -> (groups:
+    BoxedChain<RecordBatch>)
+    requires
+        can_be_grouped(chain, key, values),
+    ensures
+        groups.worker_count() == chain.worker_count(),
+        sends_types(groups, types_of_key(key) + values.output_types()),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            groups.can_send(sent, is_finished) ==> {
+                &&& sent.len() == chain.worker_count()
+                &&& {
+                    ||| !is_finished && rows_of_workers(sent).len() == 0
+                    ||| exists|all_groups: Rows| #[trigger]
+                        are_groups_of(all_groups, chain, key, values) && {
+                            &&& rows_of_workers(sent).subset_of(all_groups)
+                            &&& is_finished ==> rows_of_workers(sent) == all_groups
+                        }
+                }
             },
-        ensures
-            groups.worker_count() == self.worker_count(),
-            sends_types(groups, types_of_key(key) + values.output_types()),
-            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-                groups.can_send(sent, is_finished) ==> {
-                    &&& sent.len() == self.worker_count()
-                    &&& {
-                        ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|all_groups: Rows| #[trigger]
-                            are_groups_of(all_groups, self, key, values) && {
-                                &&& rows_of_workers(sent).subset_of(all_groups)
-                                &&& is_finished ==> needed.are_in(
-                                    rows_of_workers(sent),
-                                    all_groups,
-                                    key.key_columns().len(),
-                                )
-                            }
-                    }
-                },
-    {
-        trusted_body!({
-            let batches = Chain::into_batches(self);
-            let needed = needed.into_dispatch();
-            Chain::from_batches(group_on_dispatch(batches, key, values, Some(needed)))
-        })
-    }
+{
+    trusted_body!(group_on_dispatch(RecordBatchOperatorSpec::from_spec(chain), key, values, None).into_spec())
+}
+
+/// The same, but it leaves out groups that are not `needed`.
+#[verifier::external_body]
+pub fn group_by_with_limit<Key: GroupKey, Values: GroupValues>(
+    chain: BoxedChain<RecordBatch>,
+    key: Key,
+    values: Values,
+    needed: NeededGroups,
+) -> (groups: BoxedChain<RecordBatch>)
+    requires
+        can_be_grouped(chain, key, values),
+        needed matches NeededGroups::Largest { slot, limit, .. } ==> {
+            &&& limit > 0
+            &&& slot < values.functions().len()
+            &&& values.can_find_largest(slot as int)
+        },
+    ensures
+        groups.worker_count() == chain.worker_count(),
+        sends_types(groups, types_of_key(key) + values.output_types()),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            groups.can_send(sent, is_finished) ==> {
+                &&& sent.len() == chain.worker_count()
+                &&& {
+                    ||| !is_finished && rows_of_workers(sent).len() == 0
+                    ||| exists|all_groups: Rows| #[trigger]
+                        are_groups_of(all_groups, chain, key, values) && {
+                            &&& rows_of_workers(sent).subset_of(all_groups)
+                            &&& is_finished ==> needed.are_in(
+                                rows_of_workers(sent),
+                                all_groups,
+                                key.key_columns().len(),
+                            )
+                        }
+                }
+            },
+{
+    trusted_body!({
+        let batches = RecordBatchOperatorSpec::from_spec(chain);
+        let needed = needed.into_dispatch();
+        group_on_dispatch(batches, key, values, Some(needed)).into_spec()
+    })
 }
 
 } // verus!

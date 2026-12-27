@@ -3,7 +3,7 @@
 use crate::facts::properties::project_adds_a_row;
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
-use crate::pipeline::verified_operator::all_rows;
+use crate::pipeline::operator::all_rows;
 use crate::sql::aggregate::{
     AggregateFunction, aggregate, evaluate_aggregates, evaluate_group_key, select_group,
 };

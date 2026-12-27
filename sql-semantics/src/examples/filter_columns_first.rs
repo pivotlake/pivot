@@ -31,15 +31,15 @@ use crate::facts::row_bags::{
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    all_rows, continue_history, is_continued, items_sent, items_taken, nothing_was_sent,
-    sent_between,
+use crate::pipeline::operator;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, is_proved, items_sent, items_taken,
+    nothing_was_sent, sent_between,
 };
+use crate::pipeline::operator::{Taken, create_error};
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::scan::request_injector::RequestSender;
 #[cfg(verus_only)]
 use crate::scan::request_injector::{RequestPlan, select_initial_requests};
@@ -54,6 +54,10 @@ use crate::sql::value::Row;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
 use arrow_array::RecordBatch;
+use dispatch::{
+    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryError, UnaryFactory, UnaryResult,
+    WorkStatus,
+};
 use planner::types::Type;
 use std::collections::HashMap;
 #[cfg(verus_only)]
@@ -213,7 +217,7 @@ impl GatheredValues {
         table_rows: Ghost<Seq<Row>>,
         before: Ghost<Set<int>>,
         after: Ghost<Set<int>>,
-    ) -> (result: Result<(), OperatorError>)
+    ) -> (result: Result<(), UnaryError>)
         requires
             old(self).is_right(*definition, table_rows@, before@),
             table_rows@.len() <= u32::MAX,
@@ -627,8 +631,8 @@ pub ghost struct FilterColumnsFirstDefinition {
     pub requests: Seq<Request>,
 }
 
-impl OperatorDefinition<LocatedBatch, RecordBatch> for FilterColumnsFirstDefinition {
-    open spec fn accepts(&self, earlier: Seq<LocatedBatch>, batch: LocatedBatch) -> bool {
+impl FilterColumnsFirstDefinition {
+    pub open spec fn accepts(&self, earlier: Seq<LocatedBatch>, batch: LocatedBatch) -> bool {
         &&& arrive_once(
             rows_of_batches(earlier.push(batch)).to_multiset(),
             self.requests,
@@ -637,7 +641,7 @@ impl OperatorDefinition<LocatedBatch, RecordBatch> for FilterColumnsFirstDefinit
         &&& has_requested_types(batch, self.column_types)
     }
 
-    open spec fn allows(
+    pub open spec fn allows(
         &self,
         history: Seq<Taken<LocatedBatch, RecordBatch>>,
         is_finished: bool,
@@ -646,6 +650,14 @@ impl OperatorDefinition<LocatedBatch, RecordBatch> for FilterColumnsFirstDefinit
         is_finished && arrive_once(arrived, self.requests, true) ==> all_rows(
             items_sent(history),
         ).to_multiset() == add_all(owed(self.query, self.start))
+    }
+
+    pub open spec fn definition(self) -> OperatorDefinition<LocatedBatch, RecordBatch> {
+        OperatorDefinition {
+            accepts: |earlier: Seq<LocatedBatch>, item: LocatedBatch| self.accepts(earlier, item),
+            allows: |history: Seq<Taken<LocatedBatch, RecordBatch>>, is_finished: bool|
+                self.allows(history, is_finished),
+        }
     }
 }
 
@@ -1527,7 +1539,7 @@ impl FilterColumnsFirst {
         requested_count: u32,
         batch: RecordBatch,
         sent: Ghost<Seq<RecordBatch>>,
-    ) -> (result: Result<Option<RecordBatch>, OperatorError>)
+    ) -> (result: Result<Option<RecordBatch>, UnaryError>)
         requires
             old(self).is_consistent_with(sent@),
             batch.column_types() == seq![Type::Int64],
@@ -1840,7 +1852,7 @@ impl FilterColumnsFirst {
         first_row: u32,
         batch: RecordBatch,
         sent: Ghost<Seq<RecordBatch>>,
-    ) -> (result: Result<RecordBatch, OperatorError>)
+    ) -> (result: Result<RecordBatch, UnaryError>)
         requires
             old(self).is_consistent_with(sent@),
             old(self).query.accepts_types(old(self).column_types@),
@@ -2007,7 +2019,7 @@ impl FilterColumnsFirst {
                 start: start@,
                 column_types: column_types@,
                 requests: requests.requests(),
-            }),
+            }).definition(),
             operator.history() == Seq::<Taken<LocatedBatch, RecordBatch>>::empty(),
     {
         let operator = FilterColumnsFirst {
@@ -2070,7 +2082,7 @@ impl FilterColumnsFirst {
         requires
             self.invariant(),
         ensures
-            self.definition().allows(self.history(), true),
+            (self.definition().allows)(self.history(), true),
     {
         let arrived = rows_of_batches(items_taken(self.history@)).to_multiset();
         let requests = self.requests.requests();
@@ -2123,11 +2135,7 @@ impl FilterColumnsFirst {
     proof fn accepted_rows_can_arrive(&self, located: LocatedBatch, info: ReadFor)
         requires
             self.invariant(),
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &self.definition(),
-                items_taken(self.history()),
-                located,
-            ),
+            (self.definition().accepts)(items_taken(self.history()), located),
             located.batch.rows().len() > 0,
             located.location.request@.row_group <= usize::MAX,
             info == info_of_batch(self.query, located),
@@ -2196,14 +2204,13 @@ impl FilterColumnsFirst {
     }
 
     /// Takes in a batch. Returns the rows to send, if there are any.
-    fn handle_batch(&mut self, located: LocatedBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
+    fn handle_batch(
+        &mut self,
+        located: LocatedBatch,
+    ) -> (result: Result<Option<RecordBatch>, UnaryError>)
         requires
             old(self).invariant(),
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &old(self).definition(),
-                items_taken(old(self).history()),
-                located,
-            ),
+            (old(self).definition().accepts)(items_taken(old(self).history()), located),
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
@@ -2225,15 +2232,14 @@ impl FilterColumnsFirst {
     }
 
     /// Handles a batch that has rows.
-    fn handle_rows(&mut self, located: LocatedBatch) -> (result: Result<Option<RecordBatch>, OperatorError>)
+    fn handle_rows(
+        &mut self,
+        located: LocatedBatch,
+    ) -> (result: Result<Option<RecordBatch>, UnaryError>)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &old(self).definition(),
-                items_taken(old(self).history()),
-                located,
-            ),
+            (old(self).definition().accepts)(items_taken(old(self).history()), located),
         ensures
             result is Ok ==> {
                 &&& final(self).invariant()
@@ -2257,16 +2263,12 @@ impl FilterColumnsFirst {
 
     fn handle_filtered_column(&mut self, located: LocatedBatch) -> (result: Result<
         Option<RecordBatch>,
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &old(self).definition(),
-                items_taken(old(self).history()),
-                located,
-            ),
+            (old(self).definition().accepts)(items_taken(old(self).history()), located),
             located.location.request@.columns == seq![old(self).query.column],
         ensures
             result is Ok ==> {
@@ -2306,16 +2308,12 @@ impl FilterColumnsFirst {
 
     fn handle_other_columns(&mut self, located: LocatedBatch) -> (result: Result<
         Option<RecordBatch>,
-        OperatorError,
+        UnaryError,
     >)
         requires
             old(self).invariant(),
             located.batch.rows().len() > 0,
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &old(self).definition(),
-                items_taken(old(self).history()),
-                located,
-            ),
+            (old(self).definition().accepts)(items_taken(old(self).history()), located),
             located.location.request@.columns != seq![old(self).query.column],
             old(self).kept@.contains_key(located.location.request@.row_group as usize),
         ensures
@@ -2466,11 +2464,7 @@ impl FilterColumnsFirst {
     )
         requires
             before.invariant(),
-            OperatorDefinition::<LocatedBatch, RecordBatch>::accepts(
-                &before.definition(),
-                items_taken(before.history()),
-                located,
-            ),
+            (before.definition().accepts)(items_taken(before.history()), located),
             ({
                 let info = info_of_batch(before.query, located);
                 let first_row = located.location.first_row as int;
@@ -2576,9 +2570,10 @@ impl FilterColumnsFirst {
     }
 }
 
-impl VerifiedOperator<LocatedBatch, RecordBatch, FilterColumnsFirstDefinition> for FilterColumnsFirst {
-    closed spec fn definition(&self) -> FilterColumnsFirstDefinition {
-        self.defined_as()
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<LocatedBatch, RecordBatch> for FilterColumnsFirst {
+    closed spec fn definition(&self) -> OperatorDefinition<LocatedBatch, RecordBatch> {
+        self.defined_as().definition()
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -2595,21 +2590,15 @@ impl VerifiedOperator<LocatedBatch, RecordBatch, FilterColumnsFirstDefinition> f
     closed spec fn is_ready(&self) -> bool {
         true
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-        self.all_is_sent_at_the_end();
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        true
-    }
-
-    fn consume<S: Sender<RecordBatch>>(
+impl Unary<LocatedBatch, RecordBatch> for FilterColumnsFirst {
+    fn consume(
         &mut self,
         located: LocatedBatch,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost sent_before = sender.sent();
         let passed = self.handle_batch(located)?;
         proof {
@@ -2623,16 +2612,16 @@ impl VerifiedOperator<LocatedBatch, RecordBatch, FilterColumnsFirstDefinition> f
         Ok(())
     }
 
-    fn run<S: Sender<RecordBatch>>(
+    fn run(
         &mut self,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
+    ) -> UnaryResult<WorkStatus> {
         proof {
             nothing_was_sent(self.history@, sender.sent());
         }
         if self.requests.is_closed() {
-            return Ok(false);
+            return Ok(WorkStatus::Pending);
         }
         // The operator only sends a request when the filtered column of a row group
         // arrived.
@@ -2648,15 +2637,73 @@ impl VerifiedOperator<LocatedBatch, RecordBatch, FilterColumnsFirstDefinition> f
                 before.knows_the_same_once_closed(*self);
             }
         }
-        Ok(has_all)
+        Ok(if has_all { WorkStatus::Ran } else { WorkStatus::Pending })
     }
 
-    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<RecordBatch>) -> (result: UnaryResult<bool>)
+        ensures
+            result == Ok::<bool, UnaryError>(true) ==>
+                (final(self).definition().allows)(final(self).history(), true),
+    {
         proof {
             nothing_was_sent(self.history@, sender.sent());
             self.all_is_sent_at_the_end();
         }
         Ok(true)
+    }
+}
+
+/// Creates the operator that filters, on the worker that runs it.
+pub struct FilterColumnsFirstFactory {
+    pub query: IntegerEquals,
+    pub requests: RequestSender,
+    pub start: Ghost<TableReads<ReadFor>>,
+    pub column_types: Ghost<Seq<Type>>,
+}
+
+impl FilterColumnsFirstFactory {
+    pub open spec fn defined_as(&self) -> FilterColumnsFirstDefinition {
+        FilterColumnsFirstDefinition {
+            query: self.query,
+            start: self.start@,
+            column_types: self.column_types@,
+            requests: self.requests.requests(),
+        }
+    }
+}
+
+#[cfg(verus_only)]
+impl operator::UnaryFactorySpecImpl<LocatedBatch, RecordBatch> for FilterColumnsFirstFactory {
+    open spec fn definition(&self) -> OperatorDefinition<LocatedBatch, RecordBatch> {
+        self.defined_as().definition()
+    }
+
+    open spec fn can_build(&self) -> bool {
+        &&& can_start(self.defined_as(), self.requests.plan())
+        &&& self.requests.sent().len() == 0
+        &&& !self.requests.closed()
+    }
+}
+
+impl UnaryFactory<LocatedBatch, RecordBatch> for FilterColumnsFirstFactory {
+    type Unary = FilterColumnsFirst;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<FilterColumnsFirst> {
+        let FilterColumnsFirstFactory { query, requests, start, column_types } = self;
+        Built::new(FilterColumnsFirst::create(query, requests, start, column_types))
+    }
+}
+
+pub proof fn filter_columns_first_is_proved()
+    ensures
+        is_proved::<LocatedBatch, RecordBatch, FilterColumnsFirst>(),
+{
+    assert forall|operator: FilterColumnsFirst| #![trigger operator.definition()]
+        operator.invariant() implies (operator.definition().allows)(
+        operator.history(),
+        false,
+    ) by {
+        operator.all_is_sent_at_the_end();
     }
 }
 

@@ -3,9 +3,9 @@
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, value_or_null};
 use crate::pipeline::ring_memory::{RingTexts, RingVec, SlabAllocator};
-use crate::pipeline::verified_operator::OperatorError;
 #[cfg(verus_only)]
 use crate::sql::value::Value;
+use dispatch::UnaryError;
 use vstd::prelude::*;
 
 verus! {
@@ -131,7 +131,7 @@ impl ServiceCounts {
     }
 
     pub fn push(&mut self, allocator: &mut SlabAllocator, service: Option<&[u8]>, count: i64) -> (result:
-        Result<(), OperatorError>)
+        Result<(), UnaryError>)
         requires
             old(self).is_consistent(),
         ensures

@@ -19,11 +19,17 @@ use super::pivot_plan::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
-use super::sum_durations::{MergeSummaries, SumDurations};
 #[cfg(verus_only)]
 use super::sum_durations::{
-    MergeSummariesDefinition, PartialSummaries, SumDurationsDefinition, is_request_row,
-    request_row_types, rows_summed, rows_to_sum, summary_functions,
+    MergeSummaries, PartialSummaries, SumDurations, is_request_row, merges_summaries,
+    request_row_types, rows_summed, rows_to_sum, summary_functions, sums_durations,
+};
+use crate::examples::latency_over_time::sum_durations::{
+    MergeSummariesFactory, SumDurationsFactory,
+};
+#[cfg(verus_only)]
+use crate::examples::latency_over_time::sum_durations::{
+    merge_summaries_is_proved, sum_durations_is_proved,
 };
 #[cfg(verus_only)]
 use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
@@ -34,19 +40,17 @@ use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, operator_can_send,
-    operators_can_send,
+    Chain, Channels, WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker,
+    definitions_of, operator_can_send, operators_can_send, worker_count,
 };
 #[cfg(verus_only)]
 use crate::pipeline::column_value::ColumnValue;
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, all_rows};
-#[cfg(verus_only)]
-use crate::pipeline::verified_operator::{Taken, VerifiedOperator};
+use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -64,6 +68,7 @@ use crate::sql::operator::{evaluate_each, filter, passes_all, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::{return_to_worker_mpsc, stealable_fifo};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -165,13 +170,19 @@ proof fn plan_sums_up_the_panel(
 }
 
 /// What the summing operator of each worker does.
-spec fn summing(panel: Panel, worker_count: nat) -> Seq<SumDurationsDefinition> {
-    Seq::new(worker_count, |w: int| SumDurationsDefinition { panel })
+spec fn summing(
+    panel: Panel,
+    worker_count: nat,
+) -> Seq<OperatorDefinition<RecordBatch, PartialSummaries>> {
+    Seq::new(worker_count, |w: int| sums_durations(panel))
 }
 
 /// What the merging operator of each worker does.
-spec fn merging(panel: Panel, worker_count: nat) -> Seq<MergeSummariesDefinition> {
-    Seq::new(worker_count, |w: int| MergeSummariesDefinition { panel })
+spec fn merging(
+    panel: Panel,
+    worker_count: nat,
+) -> Seq<OperatorDefinition<PartialSummaries, RecordBatch>> {
+    Seq::new(worker_count, |w: int| merges_summaries(panel))
 }
 
 /// All summaries that are sent are right.
@@ -260,32 +271,12 @@ proof fn merged_summaries_are_the_answer(
     );
 }
 
-/// Creates the operator that merges summaries, on the worker that runs it.
-fn merge_on_worker(panel: Panel) -> (factory: VerifiedOperatorFactory<
-    MergeSummaries,
->)
-    requires
-        panel.width > 0,
-    ensures
-        factory.creates(MergeSummariesDefinition { panel }),
-{
-    let create = move || -> (operator: MergeSummaries)
-        requires
-            panel.width > 0,
-        ensures
-            operator.invariant(),
-            operator.definition() == (MergeSummariesDefinition { panel }),
-            operator.history() == Seq::<Taken<PartialSummaries, RecordBatch>>::empty(),
-        { MergeSummaries::create(panel) };
-    VerifiedOperatorFactory::create_on_worker(create)
-}
-
 /// Returns the rows that the plan returns.
 pub fn answer_plan<T: Table>(
     constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<RecordBatch>)
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -333,11 +324,11 @@ pub fn answer_plan<T: Table>(
         );
     }
     let batches = scan_table(table, columns);
-    let worker_count = batches.count_workers();
+    let worker_count = batches.dispatcher().worker_count();
     let ghost sum_definitions = summing(panel, worker_count as nat);
     let ghost merge_definitions = merging(panel, worker_count as nat);
-    let mut summers: Vec<VerifiedOperatorFactory<SumDurations>> = Vec::new();
-    let mut mergers: Vec<VerifiedOperatorFactory<MergeSummaries>> = Vec::new();
+    let mut summers: Vec<SumDurationsFactory> = Vec::new();
+    let mut mergers: Vec<MergeSummariesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             panel.width > 0,
@@ -346,14 +337,14 @@ pub fn answer_plan<T: Table>(
             sum_definitions == summing(panel, worker_count as nat),
             merge_definitions == merging(panel, worker_count as nat),
             forall|w: int|
-                0 <= w < summers.len() ==> (#[trigger] summers[w]).creates(sum_definitions[w]),
+                0 <= w < summers.len() ==> builds(#[trigger] summers[w], sum_definitions[w]),
             forall|w: int|
-                0 <= w < mergers.len() ==> (#[trigger] mergers[w]).creates(merge_definitions[w]),
+                0 <= w < mergers.len() ==> builds(#[trigger] mergers[w], merge_definitions[w]),
     {
-        summers.push(VerifiedOperatorFactory::from_operator(SumDurations::create(panel)));
-        mergers.push(merge_on_worker(panel));
+        summers.push(SumDurationsFactory { panel });
+        mergers.push(MergeSummariesFactory { panel });
     }
-    let batch_channels = batches.stealable_fifo();
+    let batch_channels = stealable_fifo(batches.dispatcher().topology());
     proof {
         assert forall|
             sent: Seq<Seq<RecordBatch>>,
@@ -363,10 +354,10 @@ pub fn answer_plan<T: Table>(
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] batch_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            RecordBatch,
-            PartialSummaries,
-        >::accepts(&sum_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (sum_definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
@@ -374,8 +365,12 @@ pub fn answer_plan<T: Table>(
             scanned_rows_are_request_rows(row_groups);
         }
     }
-    let summaries = batches.chain(batch_channels, summers, Ghost(sum_definitions));
-    let summary_channels = summaries.return_to_worker();
+    proof {
+        sum_durations_is_proved();
+        assert(definitions_of(summers@) =~= sum_definitions);
+    }
+    let summaries = batches.chain(batch_channels, summers).boxed();
+    let summary_channels = return_to_worker_mpsc(summaries.dispatcher().worker_count());
     proof {
         assert forall|sent: Seq<Seq<PartialSummaries>>, is_finished: bool, w: int, i: int|
             #[trigger] summaries.can_send(sent, is_finished) && 0 <= w < sent.len() && 0 <= i
@@ -392,10 +387,10 @@ pub fn answer_plan<T: Table>(
         |
             sent.len() == worker_count && summaries.can_send(sent, false)
                 && #[trigger] summary_channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            PartialSummaries,
-            RecordBatch,
-        >::accepts(&merge_definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (merge_definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_its_worker(sent, received, false));
             let partial = received[w][i];
             assert(received[w].to_multiset().contains(partial));
@@ -404,7 +399,11 @@ pub fn answer_plan<T: Table>(
             each_item_is_in_a_list(sent, all.index_of(partial));
         }
     }
-    let answer = summaries.chain(summary_channels, mergers, Ghost(merge_definitions));
+    proof {
+        merge_summaries_is_proved();
+        assert(definitions_of(mergers@) =~= merge_definitions);
+    }
+    let answer = summaries.chain(summary_channels, mergers).boxed();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies rows_of_workers(sent) == plan_output(

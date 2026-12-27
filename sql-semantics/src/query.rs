@@ -5,7 +5,9 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::all_rows;
+use crate::pipeline::chain::Chain;
+#[cfg(verus_only)]
+use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]

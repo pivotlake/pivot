@@ -9,9 +9,11 @@ use super::super::scan_table::{rows_in, rows_with_columns, scanned_rows_are_from
 #[cfg(verus_only)]
 use super::keyed_rows::rows_in_item;
 use super::keyed_rows::{KeyedRow, RowsForWorker};
-use super::split_by_key::SplitByKey;
 #[cfg(verus_only)]
-use super::split_by_key::{SplitByKeyDefinition, are_split_rows, has_key, rows_with_key};
+use super::split_by_key::{SplitByKey, are_split_rows, has_key, rows_with_key, splits_by_key};
+use crate::examples::request_teams::split_by_key::SplitByKeyFactory;
+#[cfg(verus_only)]
+use crate::examples::request_teams::split_by_key::split_by_key_is_proved;
 #[cfg(verus_only)]
 use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
@@ -21,17 +23,20 @@ use crate::facts::row_bags::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
+use crate::pipeline::chain::{
+    Chain, Channels, arrives_at_any_worker, definitions_of, operator_can_send, operators_can_send,
+    worker_count,
+};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::OperatorDefinition;
+use crate::pipeline::operator::{OperatorDefinition, builds};
 use crate::scan::scan_operators::Table;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 #[cfg(verus_only)]
 use arrow_array::RecordBatch;
-#[cfg(verus_only)]
+use dispatch::stealable_fifo;
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
@@ -63,10 +68,12 @@ pub proof fn scanned_rows_are_readable<R: KeyedRow>(table: Seq<Seq<Row>>, column
 }
 
 /// What the splitting operator of each worker does.
-spec fn splitting<R>(worker_count: nat) -> Seq<SplitByKeyDefinition<R>> {
+spec fn splitting<R: KeyedRow>(
+    worker_count: nat,
+) -> Seq<OperatorDefinition<RecordBatch, RowsForWorker<R>>> {
     Seq::new(
         worker_count,
-        |w: int| SplitByKeyDefinition { worker_count: worker_count as int, table: PhantomData },
+        |w: int| splits_by_key(worker_count as int),
     )
 }
 
@@ -122,7 +129,7 @@ proof fn all_rows_are_split<R: KeyedRow>(
 
 /// Returns the rows of `table` that have a key, split by the worker of it.
 pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize>) -> (items:
-    Chain<RowsForWorker<R>>)
+    BoxedChain<RowsForWorker<R>>)
     requires
         columns.len() > 0,
         has_rows_to_join::<R>(table.row_groups(), columns@),
@@ -157,18 +164,18 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
     }
     let batches = scan_table(table, columns);
     let ghost definitions = splitting::<R>(worker_count as nat);
-    let mut splitters: Vec<VerifiedOperatorFactory<SplitByKey<R>>> = Vec::new();
+    let mut splitters: Vec<SplitByKeyFactory<R>> = Vec::new();
     for worker in 0..worker_count
         invariant
             worker_count > 0,
             splitters.len() == worker,
             definitions == splitting::<R>(worker_count as nat),
             forall|w: int|
-                0 <= w < splitters.len() ==> (#[trigger] splitters[w]).creates(definitions[w]),
+                0 <= w < splitters.len() ==> builds(#[trigger] splitters[w], definitions[w]),
     {
-        splitters.push(VerifiedOperatorFactory::from_operator(SplitByKey::create(worker_count)));
+        splitters.push(SplitByKeyFactory { worker_count, table: PhantomData });
     }
-    let channels = batches.stealable_fifo();
+    let channels = stealable_fifo(batches.dispatcher().topology());
     proof {
         assert forall|
             sent: Seq<Seq<RecordBatch>>,
@@ -178,17 +185,21 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            RecordBatch,
-            RowsForWorker<R>,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_any_worker(sent, received, false));
             received_rows_were_scanned(sent, received, scanned, w, i);
             received_batches_have_types(sent, received, R::row_types());
             scanned_rows_are_readable::<R>(row_groups, columns@);
         }
     }
-    let items = batches.chain(channels, splitters, Ghost(definitions));
+    proof {
+        split_by_key_is_proved::<R>();
+        assert(definitions_of(splitters@) =~= definitions);
+    }
+    let items = batches.chain(channels, splitters).boxed();
     proof {
         assert forall|sent: Seq<Seq<RowsForWorker<R>>>, is_finished: bool|
             sent.len() == worker_count && #[trigger] items.can_send(sent, is_finished) implies {

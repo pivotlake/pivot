@@ -8,11 +8,11 @@ use crate::facts::projected_rows::{project_both, project_each};
 use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
-use crate::pipeline::chain::Chain;
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::sends_types;
+use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::all_rows;
+use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
@@ -133,7 +133,7 @@ pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
 }
 
 /// Reads `columns` of all rows of `table`.
-pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<RecordBatch>)
+pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: BoxedChain<RecordBatch>)
     requires
         columns.len() > 0,
         forall|row_group: int, row: int|

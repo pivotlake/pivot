@@ -2,6 +2,7 @@
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
+use dispatch::UnaryError;
 use dispatch::memory::init_test_free_pool;
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_type::HasColumnType;
@@ -10,19 +11,18 @@ use sql_semantics::pipeline::column_value::{
 };
 use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
-use sql_semantics::pipeline::verified_operator::OperatorError;
 use std::sync::Arc;
 
 /// A batch with one column.
 fn create_batch<'a, T: ColumnValue<'a> + HasColumnType>(
     values: impl ExactSizeIterator<Item = Option<T>>,
-) -> Result<RecordBatch, OperatorError> {
+) -> Result<RecordBatch, UnaryError> {
     let mut allocator = SlabAllocator::new(false);
     let column = ColumnBuilder::new(&mut allocator, values.len());
     write_batch(allocator, column, values)
 }
 
-fn create_decimals(values: &[Option<Decimal>], scale: i8) -> Result<RecordBatch, OperatorError> {
+fn create_decimals(values: &[Option<Decimal>], scale: i8) -> Result<RecordBatch, UnaryError> {
     let mut allocator = SlabAllocator::new(false);
     let column = ColumnBuilder::with_scale(&mut allocator, values.len(), scale);
     write_batch(allocator, column, values.iter().copied())
@@ -32,7 +32,7 @@ fn write_batch<'a, T: ColumnValue<'a>>(
     mut allocator: SlabAllocator,
     mut column: ColumnBuilder<'a, T>,
     values: impl Iterator<Item = Option<T>>,
-) -> Result<RecordBatch, OperatorError> {
+) -> Result<RecordBatch, UnaryError> {
     for value in values {
         column.push(&mut allocator, value)?;
     }

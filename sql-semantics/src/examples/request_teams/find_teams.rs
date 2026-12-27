@@ -8,10 +8,9 @@ use super::join_pairs::{
     all_matches_are_the_join, more_requests, more_services, no_match_returns_nothing,
     requests_with_teams, row_of_pair, rows_for_other_workers_do_not_match,
 };
-use super::keyed_rows::as_slice;
 #[cfg(verus_only)]
 use super::keyed_rows::{KeyedRow, rows_in_item, view_rows};
-use super::keyed_rows::{Request, RowsForWorker, Service};
+use super::keyed_rows::{Request, RowsForWorker, Service, as_slice};
 #[cfg(verus_only)]
 use super::match_rows::are_all_matches;
 #[cfg(verus_only)]
@@ -25,18 +24,20 @@ use crate::pipeline::chain_after::AllSent;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
 use crate::pipeline::new_column::ColumnBuilder;
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    all_rows, items_sent, items_taken, nothing_was_sent, sent_between,
+use crate::pipeline::operator;
+use crate::pipeline::operator::Taken;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, is_proved, items_sent, items_taken,
+    sent_between,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 use crate::sql::value::Rows;
 use arrow_array::RecordBatch;
+use dispatch::{OperatorIO, Sender, Unary, UnaryError, UnaryResult};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -49,29 +50,18 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 const ROWS_PER_BATCH: usize = 8192;
 
 /// Returns the id and the team for each request and each of `services` with the same key.
-pub ghost struct FindTeamsDefinition {
-    pub services: Rows,
-    pub worker_count: int,
-}
-
-impl OperatorDefinition<RowsForWorker<Request>, RecordBatch> for FindTeamsDefinition {
-    open spec fn accepts(
-        &self,
-        earlier: Seq<RowsForWorker<Request>>,
-        item: RowsForWorker<Request>,
-    ) -> bool {
-        item.is_right(self.worker_count)
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<RowsForWorker<Request>, RecordBatch>>,
-        is_finished: bool,
-    ) -> bool {
-        all_rows(items_sent(history)).to_multiset() == requests_with_teams(
-            rows_of_items(items_taken(history), rows_in_item()),
-            self.services,
-        )
+pub open spec fn finds_teams(
+    services: Rows,
+    worker_count: int,
+) -> OperatorDefinition<RowsForWorker<Request>, RecordBatch> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RowsForWorker<Request>>, item: RowsForWorker<Request>|
+            item.is_right(worker_count),
+        allows: |history: Seq<Taken<RowsForWorker<Request>, RecordBatch>>, is_finished: bool|
+            all_rows(items_sent(history)).to_multiset() == requests_with_teams(
+                rows_of_items(items_taken(history), rows_in_item()),
+                services,
+            ),
     }
 }
 
@@ -79,7 +69,8 @@ impl OperatorDefinition<RowsForWorker<Request>, RecordBatch> for FindTeamsDefini
 pub struct FindTeams {
     allocator: SlabAllocator,
     tables: AllSent<ServiceTable>,
-    definition: Ghost<FindTeamsDefinition>,
+    services: Ghost<Rows>,
+    worker_count: Ghost<int>,
     history: Ghost<Seq<Taken<RowsForWorker<Request>, RecordBatch>>>,
 }
 
@@ -91,7 +82,7 @@ fn create_answer(
     pairs: &Vec<(usize, usize)>,
     from: usize,
     to: usize,
-) -> (answer: Result<RecordBatch, OperatorError>)
+) -> (answer: Result<RecordBatch, UnaryError>)
     requires
         from <= to <= pairs.len(),
         to - from <= ROWS_PER_BATCH,
@@ -145,18 +136,17 @@ fn create_answer(
 }
 
 /// Sends the rows of all pairs.
-fn send_pairs<S: Sender<RecordBatch>>(
+fn send_pairs(
     allocator: &mut SlabAllocator,
     requests: &Vec<Request>,
     services: &Vec<Service>,
     pairs: &Vec<(usize, usize)>,
-    sender: &mut S,
-) -> (result: Result<(), OperatorError>)
+    sender: &mut dyn Sender<RecordBatch>,
+) -> (result: Result<(), UnaryError>)
     requires
         are_all_matches(pairs@, requests@, services@),
     ensures
         result is Ok ==> {
-            &&& final(sender).identity() == old(sender).identity()
             &&& old(sender).sent().is_prefix_of(final(sender).sent())
             &&& all_rows(
                 sent_between(old(sender).sent(), final(sender).sent()),
@@ -176,7 +166,6 @@ fn send_pairs<S: Sender<RecordBatch>>(
             from <= pairs.len(),
             are_all_matches(pairs@, requests@, services@),
             row_of == row_of_pair(requests@, services@),
-            sender.identity() == old(sender).identity(),
             sender.sent() == sent_before + sent,
             all_rows(sent) == pairs@.take(from as int).map_values(row_of),
         decreases pairs.len() - from,
@@ -211,39 +200,42 @@ fn send_pairs<S: Sender<RecordBatch>>(
 impl FindTeams {
     pub fn create(
         tables: AllSent<ServiceTable>,
-        definition: Ghost<FindTeamsDefinition>,
+        services: Ghost<Rows>,
+        worker_count: Ghost<int>,
     ) -> (operator: Self)
         requires
-            are_tables_of(tables@, definition@.services, definition@.worker_count),
+            are_tables_of(tables@, services@, worker_count@),
         ensures
             operator.invariant(),
-            operator.definition() == definition@,
+            operator.definition() == finds_teams(services@, worker_count@),
             operator.history() == Seq::<Taken<RowsForWorker<Request>, RecordBatch>>::empty(),
     {
-        let operator = FindTeams { allocator: SlabAllocator::new(false), tables, definition, history: Ghost(Seq::empty()) };
+        let operator = FindTeams {
+            allocator: SlabAllocator::new(false),
+            tables,
+            services,
+            worker_count,
+            history: Ghost(Seq::empty()),
+        };
         proof {
             assert(items_sent(operator.history@) =~= Seq::empty());
             assert(items_taken(operator.history@) =~= Seq::empty());
-            no_match_returns_nothing(Multiset::empty(), definition@.services);
+            no_match_returns_nothing(Multiset::empty(), services@);
             assert(all_rows(items_sent(operator.history@)).to_multiset() =~= Multiset::empty());
         }
         operator
     }
 }
 
-impl VerifiedOperator<RowsForWorker<Request>, RecordBatch, FindTeamsDefinition> for FindTeams {
-    closed spec fn definition(&self) -> FindTeamsDefinition {
-        self.definition@
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RowsForWorker<Request>, RecordBatch> for FindTeams {
+    closed spec fn definition(&self) -> OperatorDefinition<RowsForWorker<Request>, RecordBatch> {
+        finds_teams(self.services@, self.worker_count@)
     }
 
     closed spec fn invariant(&self) -> bool {
-        let definition = self.definition@;
-        &&& are_tables_of(self.tables@, definition.services, definition.worker_count)
-        &&& OperatorDefinition::<RowsForWorker<Request>, RecordBatch>::allows(
-            &definition,
-            self.history@,
-            true,
-        )
+        &&& are_tables_of(self.tables@, self.services@, self.worker_count@)
+        &&& (finds_teams(self.services@, self.worker_count@).allows)(self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RowsForWorker<Request>, RecordBatch>> {
@@ -253,23 +245,18 @@ impl VerifiedOperator<RowsForWorker<Request>, RecordBatch, FindTeamsDefinition> 
     closed spec fn is_ready(&self) -> bool {
         true
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        true
-    }
-
-    fn consume<S: Sender<RecordBatch>>(
+impl Unary<RowsForWorker<Request>, RecordBatch> for FindTeams {
+    fn consume(
         &mut self,
         item: RowsForWorker<Request>,
-        sender: &mut S,
+        sender: &mut dyn Sender<RecordBatch>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost before = self.history@;
         let ghost sent_before = sender.sent();
-        let ghost definition = self.definition@;
+        let ghost (services, worker_count) = (self.services@, self.worker_count@);
         let ghost requests = rows_in_item()(item);
         let ghost mut sent = Seq::<RecordBatch>::empty();
         let tables = self.tables.as_slice();
@@ -281,12 +268,12 @@ impl VerifiedOperator<RowsForWorker<Request>, RecordBatch, FindTeamsDefinition> 
         for t in 0..tables.len()
             invariant
                 tables@ == self.tables@,
-                self.definition@ == definition,
+                self.services@ == services,
+                self.worker_count@ == worker_count,
                 self.history@ == before,
-                are_tables_of(tables@, definition.services, definition.worker_count),
-                item.is_right(definition.worker_count),
+                are_tables_of(tables@, services, worker_count),
+                item.is_right(worker_count),
                 requests == rows_in_item()(item),
-                sender.identity() == old(sender).identity(),
                 sender.sent() == sent_before + sent,
                 all_rows(sent).to_multiset() == requests_with_teams(
                     requests,
@@ -323,7 +310,7 @@ impl VerifiedOperator<RowsForWorker<Request>, RecordBatch, FindTeamsDefinition> 
                         services,
                         item.worker as int,
                         table.worker as int,
-                        definition.worker_count,
+                        worker_count,
                     );
                     assert(all_rows(sent).to_multiset() =~= requests_with_teams(
                         requests,
@@ -339,30 +326,18 @@ impl VerifiedOperator<RowsForWorker<Request>, RecordBatch, FindTeamsDefinition> 
             taking_in_and_sending_goes_on(before, item, sent);
             let items = items_taken(before);
             assert(items.push(item).drop_last() =~= items);
-            more_requests(rows_of_items(items, rows_in_item()), requests, definition.services);
+            more_requests(rows_of_items(items, rows_in_item()), requests, services);
             rows_of_two_lists(items_sent(before), sent);
             add_bags(all_rows(items_sent(before)), all_rows(sent));
         }
         Ok(())
     }
+}
 
-    fn run<S: Sender<RecordBatch>>(
-        &mut self,
-        sender: &mut S,
-        io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
-    }
-
-    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(true)
-    }
+pub proof fn find_teams_is_proved()
+    ensures
+        is_proved::<RowsForWorker<Request>, RecordBatch, FindTeams>(),
+{
 }
 
 proof fn add_bags(first: Seq<Row>, second: Seq<Row>)

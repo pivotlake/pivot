@@ -3,9 +3,9 @@
 
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::Chain;
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::sends_types;
+use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
 use crate::pipeline::column_type::has_order;
 #[cfg(verus_only)]
@@ -17,8 +17,7 @@ use crate::sql::order::{Answers, SortKey, limit, sort};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 use arrow_array::RecordBatch;
-#[cfg(not(verus_only))]
-use dispatch::OrderBy;
+use dispatch::{OrderBy, RecordBatchOperatorSpec};
 #[cfg(verus_only)]
 use planner::types::Type;
 use vstd::prelude::*;
@@ -57,7 +56,7 @@ pub open spec fn can_be_sorted(types: Seq<Type>, columns: Seq<SortColumn>) -> bo
             && has_order(types[columns[i].column as int])
 }
 
-#[cfg(not(verus_only))]
+#[verifier::external]
 fn list_order(columns: Vec<SortColumn>) -> Vec<OrderBy> {
     let columns = columns.into_iter();
     let columns =
@@ -65,83 +64,83 @@ fn list_order(columns: Vec<SortColumn>) -> Vec<OrderBy> {
     columns.collect()
 }
 
-impl Chain<RecordBatch> {
-    /// Adds pivot's `ORDER BY columns`. One worker sends all rows, once it has all batches. The
-    /// rows cannot have a variant, as batches can hold those in different ways.
-    #[verifier::external_body]
-    pub fn sort(self, columns: Vec<SortColumn>) -> (sorted: Chain<RecordBatch>)
-        requires
-            exists|types: Seq<Type>| #[trigger]
-                sends_types(self, types) && can_be_sorted(types, columns@) && !types.contains(Type::Variant),
-        ensures
-            sorted.worker_count() == self.worker_count(),
-            forall|types: Seq<Type>| #[trigger]
-                sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
-            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-                sorted.can_send(sent, is_finished) ==> {
-                    &&& sent.len() == self.worker_count()
-                    &&& {
-                        ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>, sent_rows: Seq<Row>|
-                            {
-                                &&& taken.len() == self.worker_count()
-                                &&& #[trigger] self.can_send(taken, true)
-                                &&& sort_all(taken, columns@)(output)
-                                &&& #[trigger] sent_rows.is_prefix_of(output)
-                                &&& is_finished ==> sent_rows == output
-                                &&& #[trigger] arrive_in_order(sent, sent_rows)
-                            }
-                    }
-                },
-    {
-        trusted_body!({
-            let batches = Chain::into_batches(self).order_by(list_order(columns));
-            Chain::from_batches(batches)
-        })
-    }
+/// Adds pivot's `ORDER BY columns`. One worker sends all rows, once it has all batches. The
+/// rows cannot have a variant, as batches can hold those in different ways.
+#[verifier::external_body]
+pub fn sort_rows(
+    chain: BoxedChain<RecordBatch>,
+    columns: Vec<SortColumn>,
+) -> (sorted: BoxedChain<RecordBatch>)
+    requires
+        exists|types: Seq<Type>| #[trigger]
+            sends_types(
+                chain,
+                types) && can_be_sorted(types,
+                columns@) && !types.contains(Type::Variant,
+            ),
+    ensures
+        sorted.worker_count() == chain.worker_count(),
+        forall|types: Seq<Type>| #[trigger]
+            sends_types(chain, types) ==> #[trigger] sends_types(sorted, types),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            sorted.can_send(sent, is_finished) ==> {
+                &&& sent.len() == chain.worker_count()
+                &&& {
+                    ||| !is_finished && rows_of_workers(sent).len() == 0
+                    ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>, sent_rows: Seq<Row>|
+                        {
+                            &&& taken.len() == chain.worker_count()
+                            &&& #[trigger] chain.can_send(taken, true)
+                            &&& sort_all(taken, columns@)(output)
+                            &&& #[trigger] sent_rows.is_prefix_of(output)
+                            &&& is_finished ==> sent_rows == output
+                            &&& #[trigger] arrive_in_order(sent, sent_rows)
+                        }
+                }
+            },
+{
+    RecordBatchOperatorSpec::from_spec(chain).order_by(list_order(columns)).into_spec()
+}
 
-    /// Adds pivot's `ORDER BY columns LIMIT row_count OFFSET skipped`, which only keeps the rows
-    /// that can still be among the first. One worker sends all rows, once it has all batches.
-    #[verifier::external_body]
-    pub fn sort_with_limit(
-        self,
-        columns: Vec<SortColumn>,
-        row_count: usize,
-        skipped: usize,
-    ) -> (sorted: Chain<RecordBatch>)
-        requires
-            exists|types: Seq<Type>| #[trigger]
-                sends_types(self, types) && can_be_sorted(types, columns@),
-            row_count + skipped <= usize::MAX,
-        ensures
-            sorted.worker_count() == self.worker_count(),
-            forall|types: Seq<Type>| #[trigger]
-                sends_types(self, types) ==> #[trigger] sends_types(sorted, types),
-            forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-                sorted.can_send(sent, is_finished) ==> {
-                    &&& sent.len() == self.worker_count()
-                    &&& {
-                        ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
-                            {
-                                &&& taken.len() == self.worker_count()
-                                &&& #[trigger] self.can_send(taken, true)
-                                &&& limit(
-                                    sort_all(taken, columns@),
-                                    Value::Integer(row_count as int),
-                                    Value::Integer(skipped as int),
-                                )(output)
-                                &&& #[trigger] arrive_in_order(sent, output)
-                            }
-                    }
-                },
-    {
-        trusted_body!({
-            let order = list_order(columns);
-            let batches = Chain::into_batches(self);
-            Chain::from_batches(batches.order_by_limit_offset(order, row_count, skipped, None))
-        })
-    }
+/// Adds pivot's `ORDER BY columns LIMIT row_count OFFSET skipped`, which only keeps the rows
+/// that can still be among the first. One worker sends all rows, once it has all batches.
+#[verifier::external_body]
+pub fn sort_with_limit(
+    chain: BoxedChain<RecordBatch>,
+    columns: Vec<SortColumn>,
+    row_count: usize,
+    skipped: usize,
+) -> (sorted: BoxedChain<RecordBatch>)
+    requires
+        exists|types: Seq<Type>| #[trigger]
+            sends_types(chain, types) && can_be_sorted(types, columns@),
+        row_count + skipped <= usize::MAX,
+    ensures
+        sorted.worker_count() == chain.worker_count(),
+        forall|types: Seq<Type>| #[trigger]
+            sends_types(chain, types) ==> #[trigger] sends_types(sorted, types),
+        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+            sorted.can_send(sent, is_finished) ==> {
+                &&& sent.len() == chain.worker_count()
+                &&& {
+                    ||| !is_finished && rows_of_workers(sent).len() == 0
+                    ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
+                        {
+                            &&& taken.len() == chain.worker_count()
+                            &&& #[trigger] chain.can_send(taken, true)
+                            &&& limit(
+                                sort_all(taken, columns@),
+                                Value::Integer(row_count as int),
+                                Value::Integer(skipped as int),
+                            )(output)
+                            &&& #[trigger] arrive_in_order(sent, output)
+                        }
+                }
+            },
+{
+    let order = list_order(columns);
+    let batches = RecordBatchOperatorSpec::from_spec(chain);
+    batches.order_by_limit_offset(order, row_count, skipped, None).into_spec()
 }
 
 } // verus!

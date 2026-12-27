@@ -5,14 +5,15 @@ use arrow_array::{
     StringViewArray, TimestampMicrosecondArray, UInt8Array,
 };
 use arrow_cast::display::array_value_to_string;
-use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
+use dispatch::{Dispatch, RecordBatchOperatorSpec, UnaryError, values_input};
 use planner::types::Type;
 use sql_semantics::pipeline::batch::Batch;
-use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::join::{JoinInput, JoinKind, PairCondition, PairFilter};
+use sql_semantics::pipeline::chain::BoxedChain;
+use sql_semantics::pipeline::join::{
+    JoinInput, JoinKind, PairCondition, PairFilter, join, join_with_condition, range_join,
+};
 use sql_semantics::pipeline::new_column::ColumnBuilder;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
-use sql_semantics::pipeline::verified_operator::OperatorError;
 use sql_semantics::sql::compare_type::CompareType;
 use std::slice;
 use std::sync::Arc;
@@ -30,28 +31,28 @@ const KINDS: [JoinKind; 8] = [
     JoinKind::ProbeMark,
 ];
 
-fn create_chain(dispatch: &Dispatch, columns: &[ArrayRef]) -> Chain<RecordBatch> {
+fn create_chain(dispatch: &Dispatch, columns: &[ArrayRef]) -> BoxedChain<RecordBatch> {
     let columns = columns.iter().cloned().enumerate();
     let columns = columns.map(|(i, column)| (i.to_string(), column, true));
     let rows = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
     let starts = (0..rows.num_rows()).step_by(BATCH_ROWS);
     let batches = starts.map(|start| rows.slice(start, BATCH_ROWS.min(rows.num_rows() - start)));
     let batches: Vec<_> = batches.collect();
-    Chain::from_spec(values_input(dispatch.dispatcher(), batches))
+    values_input(dispatch.dispatcher(), batches).boxed()
 }
 
 /// Joins two tables. Returns the values of each row as text, in the order of the texts.
 fn join_tables(
     probe: &[ArrayRef],
     build: &[ArrayRef],
-    join: impl FnOnce(Chain<RecordBatch>, Chain<RecordBatch>) -> Chain<RecordBatch>,
+    add_join: impl FnOnce(BoxedChain<RecordBatch>, BoxedChain<RecordBatch>) -> BoxedChain<RecordBatch>,
 ) -> Vec<String> {
     let dispatch = Dispatch::spin_up(4, 512, None);
-    let joined = join(
+    let joined = add_join(
         create_chain(&dispatch, probe),
         create_chain(&dispatch, build),
     );
-    let batches = RecordBatchOperatorSpec::from_spec(joined.into_spec());
+    let batches = RecordBatchOperatorSpec::from_spec(joined);
     let batches = batches.collect().unwrap();
     let mut rows = Vec::new();
     for batch in &batches {
@@ -175,7 +176,7 @@ fn joins_on_a_key_with_nulls() {
             let (probe_input, build_input) = create_inputs(kind, &[Type::Int64]);
 
             let rows = join_tables(&probe, &build, |probe, build| {
-                probe.join(build, kind, probe_input, build_input)
+                join(probe, build, kind, probe_input, build_input)
             });
 
             let expected = find_expected(kind, 3_000, build_count, |probe, build| {
@@ -204,7 +205,7 @@ fn joins_on_several_keys() {
         let (probe_input, build_input) = create_inputs(kind, &[Type::Utf8, Type::Int32]);
 
         let rows = join_tables(&create_table(2_500), &create_table(120), |probe, build| {
-            probe.join(build, kind, probe_input, build_input)
+            join(probe, build, kind, probe_input, build_input)
         });
 
         let expected = find_expected(kind, 2_500, 120, |probe, build| {
@@ -255,7 +256,7 @@ fn joins_on_keys_of_each_type() {
         let (probe_input, build_input) = create_inputs(JoinKind::Inner, slice::from_ref(&key_type));
 
         let rows = join_tables(&table, &table, |probe, build| {
-            probe.join(build, JoinKind::Inner, probe_input, build_input)
+            join(probe, build, JoinKind::Inner, probe_input, build_input)
         });
 
         assert_eq!(rows, ["0,0", "1,1", "1,2", "2,1", "2,2"], "{key_type:?}");
@@ -269,7 +270,7 @@ struct FirstIsLess {
 }
 
 impl PairFilter for FirstIsLess {
-    fn evaluate(&mut self, pairs: &RecordBatch) -> Result<ArrayRef, OperatorError> {
+    fn evaluate(&mut self, pairs: &RecordBatch) -> Result<ArrayRef, UnaryError> {
         let first = pairs.read_column::<i64>(0);
         let second = pairs.read_column::<i64>(1);
         let mut results = ColumnBuilder::new(&mut self.allocator, pairs.num_rows());
@@ -309,7 +310,7 @@ fn joins_on_a_key_and_another_condition() {
         };
 
         let rows = join_tables(&create_table(2_500), &create_table(60), |probe, build| {
-            probe.join_with_condition(build, kind, probe_input, build_input, condition)
+            join_with_condition(probe, build, kind, probe_input, build_input, condition)
         });
 
         let expected = find_expected(kind, 2_500, 60, |probe, build| {
@@ -337,7 +338,7 @@ fn joins_on_keys_that_are_less_or_greater() {
         let (probe_input, build_input) = create_inputs(JoinKind::Inner, &[Type::Int64]);
 
         let rows = join_tables(&probe, &build, |probe, build| {
-            probe.range_join(build, probe_input, compare_type, build_input)
+            range_join(probe, build, probe_input, compare_type, build_input)
         });
 
         let expected = find_expected(JoinKind::Inner, 2_000, 30, |probe, build| {

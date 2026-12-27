@@ -8,16 +8,22 @@ use super::match_rows::RowsByKey;
 use crate::facts::arrivals::{sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    continue_history, items_sent, items_taken, nothing_was_sent, sent_between,
+use crate::pipeline::chain::worker_count;
+#[cfg(verus_only)]
+use crate::pipeline::operator;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, continue_history, is_proved, items_sent,
+    items_taken, nothing_was_sent, sent_between,
 };
+use crate::pipeline::operator::{Taken, create_error};
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::sql::value::Rows;
+#[cfg(verus_only)]
+use dispatch::UnaryError;
+use dispatch::{Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -54,30 +60,19 @@ pub open spec fn are_tables_of(
 }
 
 /// Sends the rows it took in as tables, by the end.
-pub ghost struct CollectServicesDefinition {
-    pub worker: int,
-    pub worker_count: int,
-}
-
-impl OperatorDefinition<RowsForWorker<Service>, ServiceTable> for CollectServicesDefinition {
-    open spec fn accepts(
-        &self,
-        earlier: Seq<RowsForWorker<Service>>,
-        item: RowsForWorker<Service>,
-    ) -> bool {
-        item.is_right(self.worker_count) && item.worker == self.worker
-    }
-
-    open spec fn allows(
-        &self,
-        history: Seq<Taken<RowsForWorker<Service>, ServiceTable>>,
-        is_finished: bool,
-    ) -> bool {
-        is_finished ==> are_tables_of(
-            items_sent(history),
-            rows_of_items(items_taken(history), rows_in_item()),
-            self.worker_count,
-        )
+pub open spec fn collects_services(
+    worker: int,
+    worker_count: int,
+) -> OperatorDefinition<RowsForWorker<Service>, ServiceTable> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RowsForWorker<Service>>, item: RowsForWorker<Service>|
+            item.is_right(worker_count) && item.worker == worker,
+        allows: |history: Seq<Taken<RowsForWorker<Service>, ServiceTable>>, is_finished: bool|
+            is_finished ==> are_tables_of(
+                items_sent(history),
+                rows_of_items(items_taken(history), rows_in_item()),
+                worker_count,
+            ),
     }
 }
 
@@ -94,10 +89,7 @@ impl CollectServices {
     pub fn create(worker: usize, worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
-            operator.definition() == (CollectServicesDefinition {
-                worker: worker as int,
-                worker_count: worker_count@,
-            }),
+            operator.definition() == collects_services(worker as int, worker_count@),
             operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
     {
         let mut allocator = SlabAllocator::new(false);
@@ -119,13 +111,10 @@ impl CollectServices {
     }
 }
 
-impl VerifiedOperator<
-    RowsForWorker<Service>,
-    ServiceTable,
-    CollectServicesDefinition,
-> for CollectServices {
-    closed spec fn definition(&self) -> CollectServicesDefinition {
-        CollectServicesDefinition { worker: self.worker as int, worker_count: self.worker_count@ }
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RowsForWorker<Service>, ServiceTable> for CollectServices {
+    closed spec fn definition(&self) -> OperatorDefinition<RowsForWorker<Service>, ServiceTable> {
+        collects_services(self.worker as int, self.worker_count@)
     }
 
     closed spec fn invariant(&self) -> bool {
@@ -137,7 +126,10 @@ impl VerifiedOperator<
                 &&& view_rows(services.rows@).to_multiset() == taken
                 &&& are_rows_for(taken, self.worker as int, self.worker_count@)
             },
-            None => self.history@.len() > 0 && self.definition().allows(self.history@, true),
+            None => {
+                let definition = collects_services(self.worker as int, self.worker_count@);
+                self.history@.len() > 0 && (definition.allows)(self.history@, true)
+            },
         }
     }
 
@@ -148,23 +140,22 @@ impl VerifiedOperator<
     closed spec fn is_ready(&self) -> bool {
         self.services is Some
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-        if self.history@.len() == 0 {
-            assert(items_taken(self.history@) =~= Seq::empty());
-        }
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
+impl Unary<RowsForWorker<Service>, ServiceTable> for CollectServices {
+    fn ready_for_more_work(&mut self) -> (is_ready: bool)
+        ensures
+            is_ready ==> final(self).is_ready(),
+    {
         self.services.is_some()
     }
 
-    fn consume<S: Sender<ServiceTable>>(
+    fn consume(
         &mut self,
         item: RowsForWorker<Service>,
-        sender: &mut S,
+        sender: &mut dyn Sender<ServiceTable>,
         io: &mut OperatorIO,
-    ) -> Result<(), OperatorError> {
+    ) -> UnaryResult<()> {
         let ghost before = self.history@;
         let ghost taken = item;
         let Some(mut services) = self.services.take() else {
@@ -185,18 +176,11 @@ impl VerifiedOperator<
         Ok(())
     }
 
-    fn run<S: Sender<ServiceTable>>(
-        &mut self,
-        sender: &mut S,
-        io: &mut OperatorIO,
-    ) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
-    }
-
-    fn finish<S: Sender<ServiceTable>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
+    fn finish(&mut self, sender: &mut dyn Sender<ServiceTable>) -> (result: UnaryResult<bool>)
+        ensures
+            result == Ok::<bool, UnaryError>(true) ==>
+                (final(self).definition().allows)(final(self).history(), true),
+    {
         let ghost before = self.history@;
         proof {
             nothing_was_sent(before, sender.sent());
@@ -241,6 +225,47 @@ impl VerifiedOperator<
             }
         }
         Ok(true)
+    }
+}
+
+/// Creates the operator that collects services, on the worker that runs it.
+pub struct CollectServicesFactory {
+    pub worker: usize,
+    pub worker_count: Ghost<int>,
+}
+
+#[cfg(verus_only)]
+impl operator::UnaryFactorySpecImpl<RowsForWorker<Service>, ServiceTable>
+for CollectServicesFactory {
+    open spec fn definition(&self) -> OperatorDefinition<RowsForWorker<Service>, ServiceTable> {
+        collects_services(self.worker as int, self.worker_count@)
+    }
+
+    open spec fn can_build(&self) -> bool {
+        true
+    }
+}
+
+impl UnaryFactory<RowsForWorker<Service>, ServiceTable> for CollectServicesFactory {
+    type Unary = CollectServices;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<CollectServices> {
+        Built::new(CollectServices::create(self.worker, self.worker_count))
+    }
+}
+
+pub proof fn collect_services_is_proved()
+    ensures
+        is_proved::<RowsForWorker<Service>, ServiceTable, CollectServices>(),
+{
+    assert forall|operator: CollectServices| #![trigger operator.definition()]
+        operator.invariant() implies (operator.definition().allows)(
+        operator.history(),
+        false,
+    ) by {
+        if operator.history@.len() == 0 {
+            assert(items_taken(operator.history@) =~= Seq::empty());
+        }
     }
 }
 

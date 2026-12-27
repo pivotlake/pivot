@@ -6,9 +6,8 @@ use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{rows_in, rows_with_columns};
 use super::super::time_range::TimeRange;
-use super::keep_services::KeepServices;
 #[cfg(verus_only)]
-use super::keep_services::{KeepServicesDefinition, services_in};
+use super::keep_services::{KeepServices, keeps_services, services_in};
 #[cfg(verus_only)]
 use super::log_rows::{
     by_service, count_star, has_log_types, is_log_row, is_log_table, log_row_types, only_service,
@@ -19,6 +18,9 @@ use super::pivot_plan::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
+use crate::examples::log_counts::keep_services::KeepServicesFactory;
+#[cfg(verus_only)]
+use crate::examples::log_counts::keep_services::keep_services_is_proved;
 #[cfg(verus_only)]
 use crate::facts::aggregated_values::one_right_value_makes_one_right_output;
 #[cfg(verus_only)]
@@ -37,24 +39,24 @@ use crate::facts::row_bags::{
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
-    arrives_at_any_worker, have_types, operator_can_send, operators_can_send, sends_types,
+    Chain, Channels, arrives_at_any_worker, definitions_of, have_types, operator_can_send,
+    operators_can_send, sends_types, worker_count,
 };
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or};
-use crate::pipeline::group_by::WithoutNulls;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::GroupValues;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::keys::{GroupKey, columns_of_key, key_can_hold, key_can_read};
 use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
 use crate::pipeline::group_by::slots::CountSlot;
+use crate::pipeline::group_by::{WithoutNulls, group_by};
 #[cfg(verus_only)]
-use crate::pipeline::group_by::{
-    GroupValues,
-    keys::{GroupKey, columns_of_key, key_can_hold, key_can_read},
-};
-#[cfg(verus_only)]
-use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
+use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 #[cfg(not(verus_only))]
 use crate::proved_plan::ProvedPlan;
 #[cfg(verus_only)]
@@ -70,6 +72,7 @@ use crate::sql::operator::{evaluate_each, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::stealable_fifo;
 use planner::types::Type;
 use vstd::prelude::*;
 
@@ -105,7 +108,7 @@ proof fn kept_services_are_in_range(
             &&& is_finished ==> all == rows_with_columns(table, scanned_columns())
         }),
         operators_can_send(
-            Seq::new(received.len(), |w: int| KeepServicesDefinition { range }),
+            Seq::new(received.len(), |w: int| keeps_services(range)),
             received,
             sent,
             is_finished,
@@ -117,7 +120,7 @@ proof fn kept_services_are_in_range(
     let services = services_in(range);
     let passes = |row: Row| range.contains_row(row);
     let passing = |batch: RecordBatch| rows_in()(batch).filter(passes);
-    let definitions = Seq::new(received.len(), |w: int| KeepServicesDefinition { range });
+    let definitions = Seq::new(received.len(), |w: int| keeps_services(range));
     let all_received = received.flatten_alt();
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
         == rows_of_items(received[w], services) by {
@@ -185,24 +188,8 @@ proof fn services_are_counted_like_rows(rows: Rows, key: Seq<usize>)
     projected_rows_have_the_same_counts(rows, only_service(), by_service(), groups);
 }
 
-/// Creates the operator that keeps services, on the worker that runs it.
-fn keep_on_worker(range: TimeRange) -> (factory: VerifiedOperatorFactory<
-    KeepServices,
->)
-    ensures
-        factory.creates(KeepServicesDefinition { range }),
-{
-    let create = move || -> (operator: KeepServices)
-        ensures
-            operator.invariant(),
-            operator.definition() == (KeepServicesDefinition { range }),
-            operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
-        { KeepServices::create(range) };
-    VerifiedOperatorFactory::create_on_worker(create)
-}
-
 /// Reads the services of the log rows in `range`.
-fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<RecordBatch>)
+fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: BoxedChain<RecordBatch>)
     requires
         is_log_table(table.row_groups()),
         has_log_types(table.column_types()),
@@ -223,25 +210,25 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<Reco
     let columns = vec![2, 1];
     assert(columns@ =~= scanned_columns());
     let batches = scan_table(table, columns);
-    let worker_count = batches.count_workers();
+    let worker_count = batches.dispatcher().worker_count();
     let ghost definitions = Seq::new(
         worker_count as nat,
-        |w: int| KeepServicesDefinition { range },
+        |w: int| keeps_services(range),
     );
-    let mut keepers: Vec<VerifiedOperatorFactory<KeepServices>> = Vec::new();
+    let mut keepers: Vec<KeepServicesFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             keepers.len() == worker,
             definitions == Seq::new(
                 worker_count as nat,
-                |w: int| KeepServicesDefinition { range },
+                |w: int| keeps_services(range),
             ),
             forall|w: int|
-                0 <= w < keepers.len() ==> (#[trigger] keepers[w]).creates(definitions[w]),
+                0 <= w < keepers.len() ==> builds(#[trigger] keepers[w], definitions[w]),
     {
-        keepers.push(keep_on_worker(range));
+        keepers.push(KeepServicesFactory { range });
     }
-    let channels = batches.stealable_fifo();
+    let channels = stealable_fifo(batches.dispatcher().topology());
     proof {
         assert forall|
             sent: Seq<Seq<RecordBatch>>,
@@ -251,10 +238,10 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<Reco
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            RecordBatch,
-            RecordBatch,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
@@ -262,7 +249,11 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<Reco
             scanned_rows_are_log_rows(row_groups);
         }
     }
-    let services = batches.chain(channels, keepers, Ghost(definitions));
+    proof {
+        keep_services_is_proved();
+        assert(definitions_of(keepers@) =~= definitions);
+    }
+    let services = batches.chain(channels, keepers).boxed();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool|
             sent.len() == worker_count && #[trigger] services.can_send(sent, is_finished) implies {
@@ -303,7 +294,7 @@ pub fn answer_plan<T: Table>(
     constants: &RecordBatch,
     tables: &[T],
     functions: &[PivotFunction],
-) -> (answer: Chain<RecordBatch>)
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
@@ -371,7 +362,7 @@ pub fn answer_plan<T: Table>(
             count.functions(),
         );
     }
-    services.group_by(key, count)
+    group_by(services, key, count)
 }
 
 } // verus!

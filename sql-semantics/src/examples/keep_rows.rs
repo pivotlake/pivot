@@ -27,19 +27,23 @@ use crate::facts::row_bags::{
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
-use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
+use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
-use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
+use crate::pipeline::chain::{
+    Chain, Channels, arrives_at_any_worker, definitions_of, operator_can_send, operators_can_send,
+    worker_count,
+};
 #[cfg(verus_only)]
 use crate::pipeline::column_value::is_null_or;
-use crate::pipeline::ring_memory::SlabAllocator;
-use crate::pipeline::verified_operator::{
-    OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
-};
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::{
-    all_rows, items_sent, items_taken, nothing_was_sent, sent_between,
+use crate::pipeline::operator;
+use crate::pipeline::operator::Taken;
+#[cfg(verus_only)]
+use crate::pipeline::operator::{
+    OperatorDefinition, SenderSpec, UnarySpec, all_rows, builds, is_proved, items_sent,
+    items_taken, sent_between,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 use crate::scan::scan_condition::ScanCondition;
@@ -52,6 +56,10 @@ use crate::sql::operator::{evaluate_each, filter, passes_all, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
+use dispatch::{
+    Built, OperatorBuildContext, OperatorIO, Sender, Unary, UnaryFactory, UnaryResult,
+    stealable_fifo,
+};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
@@ -65,22 +73,19 @@ pub open spec fn passes_query(query: IntegerEquals) -> spec_fn(Row) -> bool {
 }
 
 /// Sends the rows that pass the condition of `query`.
-pub ghost struct KeepRowsDefinition {
-    pub query: IntegerEquals,
-}
-
-impl OperatorDefinition<RecordBatch, RecordBatch> for KeepRowsDefinition {
-    open spec fn accepts(&self, earlier: Seq<RecordBatch>, item: RecordBatch) -> bool {
-        &&& self.query.accepts_types(item.column_types())
-        &&& forall|i: int|
-            0 <= i < item.rows().len() ==> self.query.accepts(#[trigger] item.rows()[i])
-    }
-
-    open spec fn allows(&self, history: Seq<Taken<RecordBatch, RecordBatch>>, is_finished: bool) -> bool {
-        all_rows(items_sent(history)).to_multiset() == rows_of_items(
-            items_taken(history),
-            passing_rows_in(passes_query(self.query)),
-        )
+pub open spec fn keeps_rows(query: IntegerEquals) -> OperatorDefinition<RecordBatch, RecordBatch> {
+    OperatorDefinition {
+        accepts: |earlier: Seq<RecordBatch>, item: RecordBatch|
+            {
+                &&& query.accepts_types(item.column_types())
+                &&& forall|i: int|
+                    0 <= i < item.rows().len() ==> query.accepts(#[trigger] item.rows()[i])
+            },
+        allows: |history: Seq<Taken<RecordBatch, RecordBatch>>, is_finished: bool|
+            all_rows(items_sent(history)).to_multiset() == rows_of_items(
+                items_taken(history),
+                passing_rows_in(passes_query(query)),
+            ),
     }
 }
 
@@ -94,7 +99,7 @@ impl KeepRows {
     pub fn create(query: IntegerEquals) -> (operator: Self)
         ensures
             operator.invariant(),
-            operator.definition() == (KeepRowsDefinition { query }),
+            operator.definition() == keeps_rows(query),
             operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
     {
         let operator = KeepRows {
@@ -112,17 +117,14 @@ impl KeepRows {
     }
 }
 
-impl VerifiedOperator<RecordBatch, RecordBatch, KeepRowsDefinition> for KeepRows {
-    closed spec fn definition(&self) -> KeepRowsDefinition {
-        KeepRowsDefinition { query: self.query }
+#[cfg(verus_only)]
+impl operator::UnarySpecImpl<RecordBatch, RecordBatch> for KeepRows {
+    closed spec fn definition(&self) -> OperatorDefinition<RecordBatch, RecordBatch> {
+        keeps_rows(self.query)
     }
 
     closed spec fn invariant(&self) -> bool {
-        OperatorDefinition::<RecordBatch, RecordBatch>::allows(
-            &KeepRowsDefinition { query: self.query },
-            self.history@,
-            true,
-        )
+        (keeps_rows(self.query).allows)(self.history@, true)
     }
 
     closed spec fn history(&self) -> Seq<Taken<RecordBatch, RecordBatch>> {
@@ -132,18 +134,15 @@ impl VerifiedOperator<RecordBatch, RecordBatch, KeepRowsDefinition> for KeepRows
     closed spec fn is_ready(&self) -> bool {
         true
     }
+}
 
-    proof fn sends_what_is_defined(&self) {
-    }
-
-    fn ready_for_more_work(&mut self) -> bool {
-        true
-    }
-
-    fn consume<S: Sender<RecordBatch>>(&mut self, batch: RecordBatch, sender: &mut S, io: &mut OperatorIO) -> Result<
-        (),
-        OperatorError,
-    > {
+impl Unary<RecordBatch, RecordBatch> for KeepRows {
+    fn consume(
+        &mut self,
+        batch: RecordBatch,
+        sender: &mut dyn Sender<RecordBatch>,
+        io: &mut OperatorIO,
+    ) -> UnaryResult<()> {
         let ghost before = *self;
         let ghost rows = batch.rows();
         let ghost passes = passes_query(self.query);
@@ -176,23 +175,36 @@ impl VerifiedOperator<RecordBatch, RecordBatch, KeepRowsDefinition> for KeepRows
         }
         Ok(())
     }
+}
 
-    fn run<S: Sender<RecordBatch>>(&mut self, sender: &mut S, io: &mut OperatorIO) -> Result<
-        bool,
-        OperatorError,
-    > {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(false)
+/// Creates the filter on the worker that runs it.
+pub struct KeepRowsFactory {
+    pub query: IntegerEquals,
+}
+
+#[cfg(verus_only)]
+impl operator::UnaryFactorySpecImpl<RecordBatch, RecordBatch> for KeepRowsFactory {
+    open spec fn definition(&self) -> OperatorDefinition<RecordBatch, RecordBatch> {
+        keeps_rows(self.query)
     }
 
-    fn finish<S: Sender<RecordBatch>>(&mut self, sender: &mut S) -> Result<bool, OperatorError> {
-        proof {
-            nothing_was_sent(self.history@, sender.sent());
-        }
-        Ok(true)
+    open spec fn can_build(&self) -> bool {
+        true
     }
+}
+
+impl UnaryFactory<RecordBatch, RecordBatch> for KeepRowsFactory {
+    type Unary = KeepRows;
+
+    fn build_unary(self, context: &OperatorBuildContext) -> Built<KeepRows> {
+        Built::new(KeepRows::create(self.query))
+    }
+}
+
+pub proof fn keep_rows_is_proved()
+    ensures
+        is_proved::<RecordBatch, RecordBatch, KeepRows>(),
+{
 }
 
 /// Dropping some rows that fail before the filter changes nothing.
@@ -222,7 +234,7 @@ proof fn kept_rows_are_the_passing_rows(
     requires
         arrives_at_any_worker(scanned, received, true),
         operators_can_send(
-            Seq::new(received.len(), |w: int| KeepRowsDefinition { query }),
+            Seq::new(received.len(), |w: int| keeps_rows(query)),
             received,
             sent,
             true,
@@ -232,7 +244,7 @@ proof fn kept_rows_are_the_passing_rows(
 {
     let passes = passes_query(query);
     let passing = passing_rows_in(passes);
-    let definitions = Seq::new(received.len(), |w: int| KeepRowsDefinition { query });
+    let definitions = Seq::new(received.len(), |w: int| keeps_rows(query));
     assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
         == rows_of_items(received[w], passing) by {
         assert(operator_can_send(definitions[w], received[w], sent[w], true));
@@ -251,22 +263,6 @@ proof fn kept_rows_are_the_passing_rows(
     assert(rows_of_items(all, passing) =~= rows_of_items(all_received, passing));
     filtering_each_item_filters_all(all, rows_in(), passes);
     rows_of_workers_are_rows_of_batches(scanned);
-}
-
-/// Creates the filter on the worker that runs it.
-fn keep_on_worker(query: IntegerEquals) -> (factory: VerifiedOperatorFactory<
-    KeepRows,
->)
-    ensures
-        factory.creates(KeepRowsDefinition { query }),
-{
-    let create = move || -> (operator: KeepRows)
-        ensures
-            operator.invariant(),
-            operator.definition() == (KeepRowsDefinition { query }),
-            operator.history() == Seq::<Taken<RecordBatch, RecordBatch>>::empty(),
-        { KeepRows::create(query) };
-    VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// Reading all columns gives the rows as they are.
@@ -353,7 +349,10 @@ fn list_columns(column_count: usize) -> (columns: Vec<usize>)
 }
 
 /// The chain that answers `query`.
-pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<RecordBatch>)
+pub fn scan_and_filter<T: Table>(
+    query: IntegerEquals,
+    table: &T,
+) -> (answer: BoxedChain<RecordBatch>)
     requires
         accepts_table(query, table.row_groups()),
         query.accepts_types(table.column_types()),
@@ -384,19 +383,19 @@ pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Ch
         }
     }
     let batches = table.scan(columns, conditions);
-    let worker_count = batches.count_workers();
-    let ghost definitions = Seq::new(worker_count as nat, |w: int| KeepRowsDefinition { query });
-    let mut filters: Vec<VerifiedOperatorFactory<KeepRows>> = Vec::new();
+    let worker_count = batches.dispatcher().worker_count();
+    let ghost definitions = Seq::new(worker_count as nat, |w: int| keeps_rows(query));
+    let mut filters: Vec<KeepRowsFactory> = Vec::new();
     for worker in 0..worker_count
         invariant
             filters.len() == worker,
-            definitions == Seq::new(worker_count as nat, |w: int| KeepRowsDefinition { query }),
+            definitions == Seq::new(worker_count as nat, |w: int| keeps_rows(query)),
             forall|w: int|
-                0 <= w < filters.len() ==> (#[trigger] filters[w]).creates(definitions[w]),
+                0 <= w < filters.len() ==> builds(#[trigger] filters[w], definitions[w]),
     {
-        filters.push(keep_on_worker(query));
+        filters.push(KeepRowsFactory { query });
     }
-    let channels = batches.stealable_fifo();
+    let channels = stealable_fifo(batches.dispatcher().topology());
     proof {
         assert forall|
             sent: Seq<Seq<RecordBatch>>,
@@ -406,17 +405,21 @@ pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Ch
         |
             sent.len() == worker_count && batches.can_send(sent, false)
                 && #[trigger] channels.can_deliver(sent, received, false) && 0 <= w
-                < received.len() && 0 <= i < received[w].len() implies OperatorDefinition::<
-            RecordBatch,
-            RecordBatch,
-        >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
+                < received.len() && 0 <= i < received[w].len() implies (definitions[w].accepts)(
+                    received[w].take(i),
+                    #[trigger] received[w][i],
+                ) by {
             assert(arrives_at_any_worker(sent, received, false));
             rows_of_workers_are_rows_of_batches(sent);
             received_rows_were_scanned(sent, received, all, w, i);
             received_batches_have_types(sent, received, table.column_types());
         }
     }
-    let answer = batches.chain(channels, filters, Ghost(definitions));
+    proof {
+        keep_rows_is_proved();
+        assert(definitions_of(filters@) =~= definitions);
+    }
+    let answer = batches.chain(channels, filters).boxed();
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             answer.can_send(sent, true) implies rows_of_workers(sent) == query.expected_output(
