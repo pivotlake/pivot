@@ -117,6 +117,9 @@ impl IndexReader<'_> {
     }
 }
 
+/// How many indices a bit-packed run mostly holds: 63 groups of eight.
+const USUAL_RUN_LEN: usize = 504;
+
 /// Reads the dictionary index of any row of a dictionary-encoded column
 /// chunk without decoding the rows around it. Cheapest when rows are asked
 /// for in ascending order.
@@ -133,7 +136,13 @@ impl IndexPicker {
     pub fn new(chunk: &ColumnChunkPages) -> Result<Self, Error> {
         IndexReader::new(chunk, 32)?;
         let mut pages = Vec::with_capacity(chunk.pages.len());
-        let mut runs = Vec::new();
+        // A run mostly holds as many indices as a header of one byte counts.
+        let value_count: usize = chunk
+            .pages
+            .iter()
+            .map(|page| page.header.num_values as usize)
+            .sum();
+        let mut runs = Vec::with_capacity(value_count / USUAL_RUN_LEN + chunk.pages.len() + 1);
         let mut first_row = 0;
         for (index, page) in chunk.pages.iter().enumerate() {
             let body = chunk.slice_page_values(page);

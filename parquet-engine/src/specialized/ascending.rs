@@ -12,13 +12,18 @@ use bytes::Bytes;
 
 use super::Error;
 use super::bits::{
-    MAX_WORD_WIDTH, read_bits, read_uvarint, read_zigzag_varint, sum_running_sixteen, sum_sixteens,
+    MAX_WORD_WIDTH, mark_nonzero, read_bits, read_uvarint, read_zigzag_varint, sum_running_sixteen,
+    sum_sixteens,
 };
 use super::scan::ColumnChunkPages;
 use crate::thrift::general::Encoding;
 
 /// The most miniblocks a block is cut into.
 const MAX_MINIBLOCKS: usize = 64;
+
+/// The most values a miniblock holds for a [`KeyDirectory`] to add them up
+/// by sixteens.
+const MAX_SUMMED_LEN: usize = 1024;
 
 pub struct AscendingKeys {
     pages: std::vec::IntoIter<(Bytes, usize)>,
@@ -48,8 +53,8 @@ pub struct AscendingKeys {
     /// Whether the current miniblock's distances fit 16 bits and are kept
     /// by sixteens, not in `wide`.
     is_narrow: bool,
-    /// Where a narrow miniblock's differences are packed, how wide, and
-    /// what each is raised by.
+    /// Where the current miniblock's differences are packed and how wide,
+    /// and what each of a narrow miniblock's is raised by.
     packed_bit: usize,
     width: u32,
     raise: u16,
@@ -83,7 +88,24 @@ impl AscendingKeys {
                 page.header.num_values as usize,
             ));
         }
-        Ok(Self {
+        Ok(Self::from_pages(pages, origin))
+    }
+
+    /// The pages of `chunk` as [`from_pages`](Self::from_pages) takes them,
+    /// copied, so that they can be kept once the scan that handed the chunk
+    /// out has moved on. Fails for a chunk with a page in another encoding.
+    pub fn copy_pages(chunk: &ColumnChunkPages) -> Result<Vec<(Bytes, usize)>, Error> {
+        let pages = Self::new(chunk, 0)?.pages;
+        Ok(pages
+            .map(|(bytes, value_count)| (Bytes::copy_from_slice(&bytes), value_count))
+            .collect())
+    }
+
+    /// A cursor before the first key of `pages`, each the encoded values of
+    /// a delta-packed page with their count. `origin` is as for
+    /// [`new`](Self::new).
+    pub fn from_pages(pages: Vec<(Bytes, usize)>, origin: i64) -> Self {
+        Self {
             pages: pages.into_iter(),
             origin: origin as u32,
             bytes: Bytes::new(),
@@ -107,7 +129,7 @@ impl AscendingKeys {
             expanded: [u16::MAX; 16],
             wide: Vec::new(),
             is_done: false,
-        })
+        }
     }
 
     fn fail_descending() -> Error {
@@ -121,6 +143,13 @@ impl AscendingKeys {
     /// Makes the next miniblock the current one. `false` once the chunk has
     /// no more.
     fn advance(&mut self) -> Result<bool, Error> {
+        self.advance_summing(true)
+    }
+
+    /// [`advance`](Self::advance) that, when `wants_sums` is not set, leaves
+    /// out the distances of a narrow miniblock's values and with them the
+    /// miniblock's last key: only where its differences are packed is known.
+    fn advance_summing(&mut self, wants_sums: bool) -> Result<bool, Error> {
         self.first_row += self.len;
         while self.left_in_page == 0 {
             let Some((bytes, _)) = self.pages.next() else {
@@ -195,11 +224,14 @@ impl AscendingKeys {
             && self.min_delta >= 0
             && largest_delta <= 255
             && largest_delta * self.values_per_miniblock as i64 <= i64::from(u16::MAX);
+        self.packed_bit = first_bit;
+        self.width = width;
         let sum = if self.is_narrow {
-            self.packed_bit = first_bit;
-            self.width = width;
             self.raise = self.min_delta as u16;
             self.expanded_sixteen = usize::MAX;
+            if !wants_sums {
+                return Ok(true);
+            }
             let sixteens = len.div_ceil(16);
             let sum = sum_sixteens(
                 &self.bytes,
@@ -402,6 +434,286 @@ impl AscendingKeys {
     }
 }
 
+/// One miniblock of a [`KeyDirectory`].
+struct PlacedKeys {
+    first_row: u32,
+    len: u32,
+    /// The key before the miniblock's first. A page's first key stands as
+    /// a miniblock of its own, with no differences: there, that key.
+    base: u32,
+    /// The miniblock's last key.
+    last: u32,
+    /// Where in its page the miniblock's differences are packed.
+    packed_byte: u32,
+    page: u16,
+    width: u8,
+    /// Whether the differences are added up by sixteens: they fit a byte,
+    /// their sum 16 bits, and there are `MAX_SUMMED_LEN` at most.
+    is_summed_by_sixteens: bool,
+    min_delta: i64,
+}
+
+/// Where the keys of an ascending `DELTA_BINARY_PACKED` column chunk lie:
+/// any row's key is read, and any key's row found, without walking the keys
+/// before it. Keys are handled as their distance from an origin, as an
+/// [`AscendingKeys`] handles them.
+pub struct KeyDirectory {
+    pages: Vec<Bytes>,
+    miniblocks: Vec<PlacedKeys>,
+    row_count: usize,
+}
+
+impl KeyDirectory {
+    /// The directory of the pages a cursor over them would walk: `pages`
+    /// and `origin` are as for [`AscendingKeys::from_pages`].
+    pub fn from_pages(pages: Vec<(Bytes, usize)>, origin: i64) -> Result<Self, Error> {
+        Self::place(AscendingKeys::from_pages(pages, origin), None)
+    }
+
+    /// The directory of `chunk`, which also writes to `starts` which rows
+    /// hold a key that differs from the key of the row before them. The
+    /// chunk's first row is such a row. Bit `row % 64` of word `row / 64`
+    /// is the row's; `starts` holds a word for every 64 rows begun, and the
+    /// bits past the last row are zero. `origin` is as for
+    /// [`AscendingKeys::new`].
+    pub fn new_marking_starts(
+        chunk: &ColumnChunkPages,
+        origin: i64,
+        starts: &mut [u64],
+    ) -> Result<Self, Error> {
+        Self::place(AscendingKeys::new(chunk, origin)?, Some(starts))
+    }
+
+    fn place(mut keys: AscendingKeys, mut starts: Option<&mut [u64]>) -> Result<Self, Error> {
+        let pages: Vec<Bytes> = keys
+            .pages
+            .as_slice()
+            .iter()
+            .map(|(bytes, _)| bytes.clone())
+            .collect();
+        let mut miniblocks = Vec::new();
+        // The row after a page's first is the first of a miniblock, so the
+        // marks are gathered by sixteens of the rows from the second on.
+        let mut masks = match &starts {
+            Some(starts) => vec![0u16; starts.len() * 4 + 1],
+            None => Vec::new(),
+        };
+        let mut miniblock_masks = Vec::new();
+        loop {
+            let key_before = keys.last;
+            let is_chunk_start = keys.first_row + keys.len == 0;
+            let is_page_start = keys.left_in_page == 0;
+            if !keys.advance_summing(false)? {
+                break;
+            }
+            let mut placed = PlacedKeys {
+                first_row: keys.first_row as u32,
+                len: keys.len as u32,
+                base: keys.base,
+                last: keys.last,
+                packed_byte: 0,
+                page: u16::try_from(pages.len() - keys.pages.len() - 1)
+                    .map_err(|_| Error::Unsupported("a column chunk of too many pages".into()))?,
+                width: 0,
+                is_summed_by_sixteens: false,
+                min_delta: 0,
+            };
+            if is_page_start {
+                miniblocks.reserve(keys.left_in_page / keys.values_per_miniblock + 2);
+                if starts.is_some() && !is_chunk_start && keys.base != key_before {
+                    let place = keys.first_row - 1;
+                    masks[place / 16] |= 1 << (place % 16);
+                }
+                miniblocks.push(placed);
+                continue;
+            }
+            placed.packed_byte = u32::try_from(keys.packed_bit / 8)
+                .map_err(|_| Error::Unsupported("a page of more than 4 GiB".into()))?;
+            placed.width = keys.width as u8;
+            placed.min_delta = keys.min_delta;
+            let place = keys.first_row - 1;
+            if keys.is_narrow {
+                // The walk left the differences alone: they are added up
+                // here, in the pass that tells which of them are zero.
+                let is_aligned = starts.is_some() && place % 16 == 0;
+                let sum = if keys.width == 0 {
+                    0
+                } else if is_aligned {
+                    let masks = &mut masks[place / 16..];
+                    mark_nonzero(&keys.bytes, keys.packed_bit, keys.width, keys.len, masks)
+                } else {
+                    miniblock_masks.clear();
+                    miniblock_masks.resize(keys.len.div_ceil(16), 0u16);
+                    let sum = mark_nonzero(
+                        &keys.bytes,
+                        keys.packed_bit,
+                        keys.width,
+                        keys.len,
+                        &mut miniblock_masks,
+                    );
+                    if starts.is_some() {
+                        for index in 0..keys.len {
+                            let differs = miniblock_masks[index / 16] >> (index % 16) & 1;
+                            masks[(place + index) / 16] |= differs << ((place + index) % 16);
+                        }
+                    }
+                    sum
+                };
+                if starts.is_some() && keys.raise > 0 {
+                    for place in place..place + keys.len {
+                        masks[place / 16] |= 1 << (place % 16);
+                    }
+                }
+                keys.last = (keys.len as u32)
+                    .checked_mul(u32::from(keys.raise))
+                    .and_then(|raised| raised.checked_add(sum))
+                    .and_then(|sum| keys.base.checked_add(sum))
+                    .filter(|last| *last < 1 << 31)
+                    .ok_or_else(AscendingKeys::fail_wide)?;
+                placed.last = keys.last;
+                placed.is_summed_by_sixteens = keys.width > 0 && keys.len <= MAX_SUMMED_LEN;
+            } else if starts.is_some() {
+                let mut previous = 0;
+                for (index, distance) in keys.wide[..keys.len].iter().enumerate() {
+                    let place = place + index;
+                    masks[place / 16] |= u16::from(*distance != previous) << (place % 16);
+                    previous = *distance;
+                }
+            }
+            miniblocks.push(placed);
+        }
+        if let Some(starts) = starts.as_deref_mut() {
+            let mut carried = u64::from(keys.first_row > 0);
+            for (word, masks) in starts.iter_mut().zip(masks.chunks_exact(4)) {
+                let later = u64::from(masks[0])
+                    | u64::from(masks[1]) << 16
+                    | u64::from(masks[2]) << 32
+                    | u64::from(masks[3]) << 48;
+                *word = later << 1 | carried;
+                carried = later >> 63;
+            }
+        }
+        Ok(Self {
+            pages,
+            miniblocks,
+            row_count: keys.first_row,
+        })
+    }
+
+    /// The distance of the value `count` places into `placed` from its
+    /// base: the sum of its first `count` differences.
+    #[inline]
+    fn sum_differences(&self, placed: &PlacedKeys, count: usize) -> u32 {
+        let bytes = &self.pages[usize::from(placed.page)];
+        let first_bit = placed.packed_byte as usize * 8;
+        let width = u32::from(placed.width);
+        if placed.is_summed_by_sixteens {
+            let mut sums = [0u16; MAX_SUMMED_LEN / 16];
+            let raise = placed.min_delta as u16;
+            return u32::from(sum_sixteens(
+                bytes, first_bit, width, raise, count, &mut sums,
+            ));
+        }
+        let mut sum = 0u32;
+        for index in 0..count {
+            let packed = match width {
+                0 => 0,
+                _ => read_bits(bytes, first_bit + index * width as usize, width),
+            };
+            sum = sum.wrapping_add(placed.min_delta.wrapping_add(packed as i64) as u32);
+        }
+        sum
+    }
+
+    /// The key at `row`, as its distance from the origin. The chunk must
+    /// hold the row.
+    #[inline]
+    pub fn read_at(&self, row: usize) -> u32 {
+        // Miniblocks hold much the same number of rows each.
+        let mut index = row * self.miniblocks.len() / self.row_count;
+        while self.miniblocks[index].first_row as usize > row {
+            index -= 1;
+        }
+        while (self.miniblocks[index].first_row + self.miniblocks[index].len) as usize <= row {
+            index += 1;
+        }
+        let placed = &self.miniblocks[index];
+        placed.base + self.sum_differences(placed, row + 1 - placed.first_row as usize)
+    }
+
+    /// The first row whose key is at least `key`, given as its distance
+    /// from the origin, and how many rows hold exactly `key`. Past the last
+    /// key, the row is the chunk's row count.
+    #[inline]
+    pub fn find_rows(&self, key: u32) -> (usize, usize) {
+        let (Some(first), Some(last)) = (self.miniblocks.first(), self.miniblocks.last()) else {
+            return (0, 0);
+        };
+        if key > last.last {
+            return (self.row_count, 0);
+        }
+        // Keys lie much the same distance apart.
+        let span = u64::from(last.last - first.base).max(1);
+        let ahead = u64::from(key.saturating_sub(first.base));
+        let mut index = (ahead * (self.miniblocks.len() - 1) as u64 / span) as usize;
+        while index > 0 && self.miniblocks[index - 1].last >= key {
+            index -= 1;
+        }
+        while self.miniblocks[index].last < key {
+            index += 1;
+        }
+        let placed = &self.miniblocks[index];
+        if key < placed.base {
+            return (placed.first_row as usize, 0);
+        }
+        let distance = key - placed.base;
+        let len = placed.len as usize;
+        let (below, is_found) = if placed.is_summed_by_sixteens {
+            let bytes = &self.pages[usize::from(placed.page)];
+            let first_bit = placed.packed_byte as usize * 8;
+            let width = u32::from(placed.width);
+            let raise = placed.min_delta as u16;
+            // The miniblock's last key is not below `key`, so the distance
+            // fits the 16 bits the miniblock's distances do.
+            let distance = distance as u16;
+            let mut sums = [u16::MAX; MAX_SUMMED_LEN / 16];
+            sum_sixteens(bytes, first_bit, width, raise, len, &mut sums);
+            let sixteen = AscendingKeys::count_values_below(&sums, distance);
+            let carry = match sixteen.checked_sub(1) {
+                Some(before) => sums[before],
+                None => 0,
+            };
+            let mut distances = [u16::MAX; 16];
+            sum_running_sixteen(
+                bytes,
+                first_bit + sixteen * 16 * width as usize,
+                width,
+                raise,
+                carry,
+                (len - sixteen * 16).min(16),
+                &mut distances,
+            );
+            let below = AscendingKeys::count_values_below(&distances, distance);
+            (sixteen * 16 + below, distances[below] == distance)
+        } else {
+            let mut below = 0;
+            while self.sum_differences(placed, below + 1) < distance {
+                below += 1;
+            }
+            (below, self.sum_differences(placed, below + 1) == distance)
+        };
+        let row = placed.first_row as usize + below;
+        if !is_found {
+            return (row, 0);
+        }
+        let mut rows = 1;
+        while row + rows < self.row_count && self.read_at(row + rows) == key {
+            rows += 1;
+        }
+        (row, rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +793,74 @@ mod tests {
         let read = [0, 4, 33, 39].map(|row| keys.read_at(row).unwrap());
 
         assert_eq!(read, [0, 16, 1089, 1521]);
+    }
+
+    fn place(values: &[i64], width: u32) -> KeyDirectory {
+        let pages = vec![(Bytes::from(encode(values, width)), values.len())];
+        KeyDirectory::from_pages(pages, values[0]).unwrap()
+    }
+
+    #[test]
+    fn a_directory_marks_the_rows_that_start_a_new_key() {
+        // Rows 0, 2, 3, 73 and 74 hold a key the row before them does not.
+        let values = [vec![100, 100, 103], vec![107; 70], vec![110, 135]].concat();
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(
+            Encoding::DELTA_BINARY_PACKED,
+            values.len(),
+            encode(&values, 5),
+        )]);
+        let mut starts = [0u64; 2];
+
+        KeyDirectory::new_marking_starts(&chunk, 100, &mut starts).unwrap();
+
+        assert_eq!(starts, [0b1101, 0b11 << 9]);
+    }
+
+    #[test]
+    fn a_directory_finds_a_key_with_every_row_that_holds_it() {
+        // Key 107 fills rows 3 to 72, which lie in three miniblocks.
+        let values = [vec![100, 100, 103], vec![107; 70], vec![110, 135]].concat();
+        let keys = place(&values, 5);
+
+        let found = [36, 7, 0, 35, 3, 8].map(|key| keys.find_rows(key));
+
+        assert_eq!(found, [(75, 0), (3, 70), (0, 2), (74, 1), (2, 1), (73, 0)]);
+    }
+
+    #[test]
+    fn a_directory_finds_keys_far_apart() {
+        let values = [5, 70_000, 70_001, 9_000_000, 9_000_000, 9_500_000];
+        let keys = place(&values, 24);
+
+        let found = [9_499_996, 69_995, 8_999_995].map(|key| keys.find_rows(key));
+
+        assert_eq!(found, [(6, 0), (1, 1), (3, 2)]);
+    }
+
+    #[test]
+    fn a_directory_reads_the_key_of_any_row() {
+        let values: Vec<i64> = (0..40).map(|index| 1000 + index * index).collect();
+        let keys = place(&values, 7);
+
+        let read = [39, 0, 33, 4].map(|row| keys.read_at(row));
+
+        assert_eq!(read, [1521, 0, 1089, 16]);
+    }
+
+    #[test]
+    fn copied_pages_hold_the_same_keys() {
+        let values: Vec<i64> = (0..40).map(|index| 1000 + index * index).collect();
+        let page = encode(&values, 7);
+        let chunk = ColumnChunkPages::from_page_bodies(vec![(
+            Encoding::DELTA_BINARY_PACKED,
+            values.len(),
+            page,
+        )]);
+
+        let pages = AscendingKeys::copy_pages(&chunk).unwrap();
+
+        let mut keys = AscendingKeys::from_pages(pages, 1000);
+        assert_eq!(keys.read_at(39).unwrap(), 1521);
     }
 
     #[test]

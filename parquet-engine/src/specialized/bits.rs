@@ -371,6 +371,107 @@ mod vector {
         (sixteens, total)
     }
 
+    /// For as many whole sixteens of values of 1 to 8 bits, packed from
+    /// byte `first_byte`, as `masks` has places and `bytes` lets load: writes
+    /// a mask whose bit `place` says the sixteen's value at `place` is not
+    /// zero. Returns how many sixteens that was and the sum of their values.
+    #[inline]
+    pub fn mark_nonzero_sixteens(
+        bytes: &[u8],
+        first_byte: usize,
+        width: usize,
+        masks: &mut [u16],
+    ) -> (usize, u32) {
+        const BIT_OF_PLACE: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        // Sixteen lanes of 8-bit values a sixteen fit a 16-bit lane sum for
+        // this many sixteens.
+        const SIXTEENS_PER_SUM: usize = 64;
+        let lanes = &BYTE_LANES[width];
+        let loadable = match bytes.len().checked_sub(first_byte + 16) {
+            Some(spare) => spare / (2 * width) + 1,
+            None => 0,
+        };
+        let sixteens = masks.len().min(loadable);
+        let mut total = 0u32;
+        // SAFETY: sixteen `sixteen` loads 16 bytes at `first_byte + sixteen *
+        // 2 * width`, and `loadable` counts the sixteens for which those
+        // lie inside `bytes`.
+        unsafe {
+            let low_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr());
+            let high_bytes = vld1q_u8(lanes.byte_of_lane.as_ptr().add(16));
+            let low_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr());
+            let high_shifts = vld1q_s16(lanes.shift_of_lane.as_ptr().add(8));
+            let mask = vdupq_n_u16((1u16 << width) - 1);
+            let bit_of_place = vld1q_u8(BIT_OF_PLACE.as_ptr());
+            let mut source = bytes.as_ptr().add(first_byte);
+            for masks in masks[..sixteens].chunks_mut(SIXTEENS_PER_SUM) {
+                let mut sums = vdupq_n_u16(0);
+                for nonzero in masks {
+                    let packed = vld1q_u8(source);
+                    let low = vreinterpretq_u16_u8(vqtbl1q_u8(packed, low_bytes));
+                    let high = vreinterpretq_u16_u8(vqtbl1q_u8(packed, high_bytes));
+                    let low = vandq_u16(vshlq_u16(low, low_shifts), mask);
+                    let high = vandq_u16(vshlq_u16(high, high_shifts), mask);
+                    sums = vaddq_u16(sums, vaddq_u16(low, high));
+                    let lanes = vuzp1q_u8(
+                        vreinterpretq_u8_u16(vtstq_u16(low, low)),
+                        vreinterpretq_u8_u16(vtstq_u16(high, high)),
+                    );
+                    let bits = vandq_u8(lanes, bit_of_place);
+                    let low_bits = u16::from(vaddv_u8(vget_low_u8(bits)));
+                    let high_bits = u16::from(vaddv_u8(vget_high_u8(bits)));
+                    *nonzero = low_bits | high_bits << 8;
+                    source = source.add(2 * width);
+                }
+                total += vaddlvq_u16(sums);
+            }
+        }
+        (sixteens, total)
+    }
+
+    /// [`mark_heavy_pairs`](super::mark_heavy_pairs) for as many whole
+    /// blocks as `marks` has places and `values` holds with `HEAVY_SPAN`
+    /// places after them; returns how many those are.
+    #[inline]
+    pub fn mark_heavy_pairs(values: &[u32], limit: u32, marks: &mut [u32]) -> usize {
+        const BIT_OF_LANE: [u32; 4] = [1, 2, 4, 8];
+        let whole_blocks = values.len().saturating_sub(super::HEAVY_SPAN) / super::HEAVY_BLOCK;
+        let whole_blocks = whole_blocks.min(marks.len());
+        if whole_blocks == 0 {
+            return 0;
+        }
+        // SAFETY: the last load of block `block` reads the 8 values from
+        // `64 * (block + 1)`, and `whole_blocks` counts no block without
+        // that many values after it.
+        unsafe {
+            let limit = vdupq_n_u32(limit);
+            let mut place = values.as_ptr();
+            // The sums of the pairs of values from every even place: four
+            // pairs in a row are the eight values from the first one's place.
+            let mut pairs_here = vpaddq_u32(vld1q_u32(place), vld1q_u32(place.add(4)));
+            for mark in &mut marks[..whole_blocks] {
+                let mut heavy = vdupq_n_u32(0);
+                let mut bit_of_lane = vld1q_u32(BIT_OF_LANE.as_ptr());
+                for _ in 0..super::HEAVY_BLOCK / 8 {
+                    place = place.add(8);
+                    let pairs_ahead = vpaddq_u32(vld1q_u32(place), vld1q_u32(place.add(4)));
+                    let two_pairs = vaddq_u32(pairs_here, vextq_u32::<1>(pairs_here, pairs_ahead));
+                    let later_pairs = vaddq_u32(
+                        vextq_u32::<2>(pairs_here, pairs_ahead),
+                        vextq_u32::<3>(pairs_here, pairs_ahead),
+                    );
+                    let is_heavy = vcgeq_u32(vaddq_u32(two_pairs, later_pairs), limit);
+                    heavy = vorrq_u32(heavy, vandq_u32(is_heavy, bit_of_lane));
+                    bit_of_lane = vshlq_n_u32::<4>(bit_of_lane);
+                    pairs_here = pairs_ahead;
+                }
+                let halves = vorr_u32(vget_low_u32(heavy), vget_high_u32(heavy));
+                *mark = vget_lane_u32::<0>(halves) | vget_lane_u32::<1>(halves);
+            }
+        }
+        whole_blocks
+    }
+
     /// Writes the running totals of the sixteen values of 1 to 8 bits
     /// packed from byte `first_byte`, every value raised by `raise`,
     /// starting from `carry`. `bytes` holds 16 bytes from `first_byte` on.
@@ -460,6 +561,78 @@ pub fn sum_sixteens(
         *sum = total;
     }
     total
+}
+
+/// Writes to `masks` which of `count` values of `width` bits (8 at most)
+/// packed from bit `first_bit` are not zero: bit `place % 16` of mask
+/// `place / 16` is the value's at `place`. `masks` holds a mask per sixteen
+/// values begun; bits past `count` are zero. Returns the sum of the values.
+#[inline]
+pub fn mark_nonzero(
+    bytes: &[u8],
+    first_bit: usize,
+    width: u32,
+    count: usize,
+    masks: &mut [u16],
+) -> u32 {
+    let masks = &mut masks[..count.div_ceil(16)];
+    let mut marked = 0;
+    let mut total = 0u32;
+    #[cfg(target_arch = "aarch64")]
+    if (1..=8).contains(&width) && first_bit & 7 == 0 {
+        (marked, total) = vector::mark_nonzero_sixteens(
+            bytes,
+            first_bit >> 3,
+            width as usize,
+            &mut masks[..count / 16],
+        );
+    }
+    let mut values = [0u8; 16];
+    for (sixteen, mask) in masks.iter_mut().enumerate().skip(marked) {
+        let values = &mut values[..(count - sixteen * 16).min(16)];
+        unpack(
+            bytes,
+            first_bit + sixteen * 16 * width as usize,
+            width,
+            values,
+        );
+        *mask = 0;
+        for (place, value) in values.iter().enumerate() {
+            *mask |= u16::from(*value != 0) << place;
+            total += u32::from(*value);
+        }
+    }
+    total
+}
+
+/// How many values in a row [`mark_heavy_pairs`] adds up.
+pub const HEAVY_SPAN: usize = 8;
+
+/// How many places a mark of [`mark_heavy_pairs`] answers for.
+pub const HEAVY_BLOCK: usize = 64;
+
+/// Writes to `marks` from which even places of `values` on `HEAVY_SPAN`
+/// values in a row add up to `limit` or more: bit `pair` of mark `block`
+/// answers for place `HEAVY_BLOCK * block + 2 * pair`. The sums wrap at 32
+/// bits. `values` holds `HEAVY_SPAN` places after the last one answered
+/// for.
+#[inline]
+pub fn mark_heavy_pairs(values: &[u32], limit: u32, marks: &mut [u32]) {
+    #[cfg(target_arch = "aarch64")]
+    let marked = vector::mark_heavy_pairs(values, limit, marks);
+    #[cfg(not(target_arch = "aarch64"))]
+    let marked = 0;
+    for (block, mark) in marks.iter_mut().enumerate().skip(marked) {
+        *mark = 0;
+        for pair in 0..HEAVY_BLOCK / 2 {
+            let place = block * HEAVY_BLOCK + 2 * pair;
+            let eight = &values[place..place + HEAVY_SPAN];
+            let sum = eight
+                .iter()
+                .fold(0u32, |sum, value| sum.wrapping_add(*value));
+            *mark |= u32::from(sum >= limit) << pair;
+        }
+    }
 }
 
 /// Writes to `sums` the running totals of the `count` values (16 at most) of
@@ -603,6 +776,37 @@ pub fn read_zigzag_varint(bytes: &[u8], position: &mut usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_places_eight_heavy_values_in_a_row_start_at_are_marked() {
+        // Ones, but for a 50 at place 71 and one at place 135.
+        let values: Vec<u32> = (0..3 * HEAVY_BLOCK + HEAVY_SPAN)
+            .map(|place| if [71, 135].contains(&place) { 50 } else { 1 })
+            .collect();
+        let mut marks = [u32::MAX; 3];
+
+        mark_heavy_pairs(&values, 50, &mut marks);
+
+        // Places 64 to 70 and 128 to 134, the even ones.
+        assert_eq!(marks, [0, 0b1111, 0b1111]);
+    }
+
+    #[test]
+    fn the_values_that_are_not_zero_are_marked() {
+        let values: Vec<u64> = (0..37)
+            .map(|place| u64::from(place % 3 == 0) * 21)
+            .collect();
+        let bytes = pack(&values, 5);
+        let mut masks = [0u16; 3];
+
+        let sum = mark_nonzero(&bytes, 0, 5, 37, &mut masks);
+
+        assert_eq!(
+            masks,
+            [0b1001_0010_0100_1001, 0b0100_1001_0010_0100, 0b1_0010]
+        );
+        assert_eq!(sum, 13 * 21);
+    }
 
     fn pack(values: &[u64], width: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; (values.len() * width as usize).div_ceil(8)];

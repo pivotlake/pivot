@@ -22,6 +22,7 @@ mod idle_customers;
 mod large_orders;
 mod late_orders;
 mod pricing_summary;
+mod unshipped_orders;
 mod waiting_suppliers;
 
 use std::sync::{Arc, LazyLock};
@@ -264,7 +265,8 @@ impl SpecializedQuery {
     /// literals, whitespace and letter case set aside.
     pub fn find(sql: &str) -> Option<Self> {
         static KNOWN: LazyLock<Vec<(String, RunStatement)>> = LazyLock::new(|| {
-            let known: [(&str, RunStatement); 5] = [
+            let known: [(&str, RunStatement); 6] = [
+                (unshipped_orders::STATEMENT, unshipped_orders::run),
                 (idle_customers::STATEMENT, idle_customers::run),
                 (late_orders::STATEMENT, late_orders::run),
                 (pricing_summary::STATEMENT, pricing_summary::run),
