@@ -16,7 +16,7 @@
 //! - A position-delete file that may name several data files is read once
 //!   for each of them the scan reads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -151,12 +151,16 @@ pub(crate) struct CachedPartitionDeletes {
 
 impl CachedPartitionDeletes {
     /// The part of `deletion_vectors` and `position_deletes`, each in the
-    /// manifest's order.
+    /// manifest's order. Two deletion vectors of one data file are refused.
     pub(crate) fn new(
         mut deletion_vectors: Vec<DeletionVector>,
         position_deletes: Vec<PositionDeletes>,
-    ) -> Self {
+    ) -> Result<Self> {
         deletion_vectors.sort_unstable_by(|left, right| left.data_file.cmp(&right.data_file));
+        let mut neighbours = deletion_vectors.windows(2);
+        if let Some(repeated) = neighbours.find(|pair| pair[0].data_file == pair[1].data_file) {
+            return Err(report_second_deletion_vector(&repeated[0].data_file));
+        }
         let (mut of_one_data_file, mut shared) = (Vec::new(), Vec::new());
         for deletes in position_deletes {
             match deletes {
@@ -195,12 +199,12 @@ impl CachedPartitionDeletes {
                             .sum::<usize>()
                 })
                 .sum::<usize>();
-        Self {
+        Ok(Self {
             deletion_vectors,
             of_one_data_file,
             shared,
             heap_bytes: heap_bytes as u64,
-        }
+        })
     }
 
     /// The deletion vector of the data file a scan reads at `scan_uri`.
@@ -249,11 +253,22 @@ impl CachedPartitionDeletes {
     }
 }
 
+/// The error of a data file, read at `data_file`, that two live deletion
+/// vectors reference: the format allows one in a snapshot, and with two
+/// neither the rows to delete nor their count is known.
+fn report_second_deletion_vector(data_file: &str) -> Error {
+    Error::DeletionVector {
+        file: data_file.to_string(),
+        message: "two live deletion vectors reference it".to_string(),
+    }
+}
+
 /// The part of `entries`, the live entries of one partition in a delete
 /// manifest that `listed` names in the manifest list of a table of
 /// `format_version` at `location`. An entry that is neither a deletion
-/// vector nor a Parquet position-delete file is refused, and so is one that
-/// does not record what applying it reads.
+/// vector nor a Parquet position-delete file is refused, and so are one that
+/// does not record what applying it reads and a second deletion vector of
+/// one data file.
 pub(crate) fn build_partition_deletes(
     entries: &PartitionEntries,
     listed: &ManifestFile,
@@ -279,10 +294,7 @@ pub(crate) fn build_partition_deletes(
             }
         }
     }
-    Ok(CachedPartitionDeletes::new(
-        deletion_vectors,
-        position_deletes,
-    ))
+    CachedPartitionDeletes::new(deletion_vectors, position_deletes)
 }
 
 /// The live delete files of a table's partitions: what each delete manifest
@@ -321,15 +333,20 @@ pub(crate) fn locate_data_file_deletes(
 /// files are `deletes`, one part to each delete manifest that holds one. A
 /// deletion vector is all that deletes from its file, and comes with the
 /// count of rows its entry records; position-delete files come with none,
-/// in the order of the partition's delete manifests.
+/// in the order of the partition's delete manifests. Two delete manifests
+/// that each hold a deletion vector of the file are refused.
 fn locate_deletes_of_file(
     file: &SelectedDataFile,
     deletes: &[Arc<CachedPartitionDeletes>],
     location: &TableLocation,
 ) -> Result<Option<DataFileDeletes>> {
-    // The format allows one deletion vector per data file in a snapshot.
-    let mut parts = deletes.iter();
-    let deletion_vector = parts.find_map(|part| part.find_deletion_vector(file.scan_uri()));
+    let mut deletion_vectors = deletes
+        .iter()
+        .filter_map(|part| part.find_deletion_vector(file.scan_uri()));
+    let deletion_vector = deletion_vectors.next();
+    if deletion_vectors.next().is_some() {
+        return Err(report_second_deletion_vector(file.scan_uri()));
+    }
     if let Some(deletion_vector) = deletion_vector {
         let blob = locate_deletion_vector(deletion_vector, location)?;
         return Ok(Some(DataFileDeletes::Blob(blob)));
@@ -475,22 +492,36 @@ fn build_position_delete_columns() -> TableColumns {
     )
 }
 
+/// Refuse `deletes`, every part of the snapshot's delete manifests, when
+/// two of them each hold a deletion vector of one data file.
+pub(crate) fn refuse_repeated_deletion_vectors<'d>(
+    deletes: impl Iterator<Item = &'d CachedPartitionDeletes>,
+) -> Result<()> {
+    let mut data_files: HashSet<&str> = HashSet::new();
+    for deletion_vector in deletes.flat_map(|deletes| &deletes.deletion_vectors) {
+        if !data_files.insert(&deletion_vector.data_file) {
+            return Err(report_second_deletion_vector(&deletion_vector.data_file));
+        }
+    }
+    Ok(())
+}
+
 /// How many rows the delete files of `deletes` delete in all, from their
 /// entries alone: the sum of the deletion vectors' counts. `None` with a
 /// position-delete file among them: an entry counts its file's rows, and a
-/// position may be in more than one file.
+/// position may be in more than one file. `None` too when the counts add up
+/// to more than a `u64` holds.
 pub(crate) fn count_deleted_rows<'d>(
     deletes: impl Iterator<Item = &'d CachedPartitionDeletes>,
 ) -> Option<u64> {
-    let mut total = 0;
+    let mut total: u64 = 0;
     for deletes in deletes {
         if deletes.has_position_deletes() {
             return None;
         }
-        let deletion_vectors = deletes.deletion_vectors.iter();
-        total += deletion_vectors
-            .map(|deletion_vector| deletion_vector.deleted_row_count)
-            .sum::<u64>();
+        for deletion_vector in &deletes.deletion_vectors {
+            total = total.checked_add(deletion_vector.deleted_row_count)?;
+        }
     }
     Some(total)
 }
@@ -758,6 +789,25 @@ mod tests {
             4
         );
         assert!(vector_of("file:///t/c.parquet").is_none());
+    }
+
+    #[test]
+    fn a_second_vector_for_the_same_file_is_refused_even_under_an_alias() {
+        for second in ["file:///t/a.parquet", "file:/t/a.parquet"] {
+            let files = vec![
+                deletion_vector("dv-1.puffin", "file:///t/a.parquet", 3)
+                    .build()
+                    .unwrap(),
+                deletion_vector("dv-2.puffin", second, 5).build().unwrap(),
+            ];
+
+            let error = group(files, 2).unwrap_err();
+
+            assert!(
+                error.to_string().contains("two live deletion vectors"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

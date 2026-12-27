@@ -98,6 +98,7 @@ use uuid::Uuid;
 
 use crate::files::deletes::{
     DeletesByPartition, SelectedDataFile, count_deleted_rows, locate_data_file_deletes,
+    refuse_repeated_deletion_vectors,
 };
 use crate::files::manifest_list::{ListedManifest, ManifestList};
 use crate::files::partition::Partition;
@@ -645,10 +646,11 @@ impl Table {
     /// alone, through the parts the cache holds of the delete manifests.
     ///
     /// Older writers may omit counts, no manifest counts the rows a
-    /// position-delete file deletes, and a manifest may fail to read or hold
-    /// a delete file that is not applied; planning then has no statistic and
-    /// COUNT uses the ordinary scan, which applies the deletes or reports
-    /// what is wrong.
+    /// position-delete file deletes, a manifest may fail to read or hold a
+    /// delete file that is not applied, and two deletion vectors may
+    /// reference one data file; planning then has no statistic and COUNT
+    /// uses the ordinary scan, which applies the deletes or reports what is
+    /// wrong.
     pub fn count_live_rows(&self) -> Option<i64> {
         let rows = self.manifest_list.count_rows()?;
         let delete_manifests = Vec::from_iter(self.manifest_list.list_delete_manifests());
@@ -656,7 +658,9 @@ impl Table {
         let deletes = self
             .load_partition_deletes(&delete_manifests, None, &mut read_parts)
             .ok()?;
-        let deleted = count_deleted_rows(deletes.values().flatten().map(|deletes| &**deletes));
+        let list_deletes = || deletes.values().flatten().map(|deletes| &**deletes);
+        refuse_repeated_deletion_vectors(list_deletes()).ok()?;
+        let deleted = count_deleted_rows(list_deletes());
         self.cache_slot.cache.mark_manifest_parts_used(
             self.cache_slot.table_id,
             self.format_version(),
