@@ -148,9 +148,8 @@ fn cut_into_row_groups(
     shared_deleted_positions: &Arc<DataFileDeletesInProgress>,
 ) -> Result<Vec<RowGroupBuffer>, DeleteError> {
     let wrap_table_error = |error: TableError| wrap_read_error(&delete_file.file, error);
-    let bytes = Bytes::from(bytes);
-    let row_groups =
-        parse_row_groups(&bytes, open_delete_file, delete_file).map_err(wrap_table_error)?;
+    let (row_groups, bytes) =
+        parse_row_groups(bytes, open_delete_file, delete_file).map_err(wrap_table_error)?;
     let delete_file_table = ParquetTable::new(row_groups);
     let indices_in_file: Vec<usize> = (0..delete_file_table.row_groups().len())
         .filter(|&index| delete_file_table.row_groups()[index].num_rows > 0)
@@ -186,13 +185,14 @@ fn cut_into_row_groups(
 }
 
 /// The row groups of `delete_file`, whose whole content is `bytes`, read
-/// from `open_delete_file`.
+/// from `open_delete_file`, with that content for their pages to be taken
+/// out of.
 fn parse_row_groups(
-    bytes: &Bytes,
+    bytes: Vec<u8>,
     open_delete_file: OpenFile,
     delete_file: &DeleteFile,
-) -> Result<Vec<Arc<RowGroupMetadata>>, TableError> {
-    let footer_length = footer_len_from_tail(bytes)?;
+) -> Result<(Vec<Arc<RowGroupMetadata>>, Bytes), TableError> {
+    let footer_length = footer_len_from_tail(&bytes)?;
     let Some(footer_start) = bytes.len().checked_sub(8 + footer_length) else {
         return Err(TableError::InvalidFooter(format!(
             "footer length {footer_length} exceeds file size {}",
@@ -200,16 +200,18 @@ fn parse_row_groups(
         )));
     };
     let footer = parse_footer_thrift(&bytes[footer_start..bytes.len() - 8])?;
-    // Every row of the delete file is read, so its offset indexes are left
-    // unread.
-    let page_locations = FilePageLocations::without_offset_indexes(&footer);
+    // The whole file is the one region its offset indexes are read from.
+    let regions = [(0, bytes)];
+    let page_locations = FilePageLocations::parse(&footer, &regions)?;
+    let [(_, bytes)] = regions;
     let row_groups = row_groups_from_metadata(
         footer,
         page_locations,
         open_delete_file,
         &delete_file.columns,
     )?;
-    Ok(row_groups.into_iter().map(Arc::new).collect())
+    let row_groups = row_groups.into_iter().map(Arc::new).collect();
+    Ok((row_groups, Bytes::from(bytes)))
 }
 
 /// `row_group`, of the delete file whose whole content is `file_bytes`, as a
