@@ -10,8 +10,8 @@ use arrow_schema::DataType;
 
 use common::*;
 use dispatch::{
-    AggregationKind, AggregationSlot, Compiled, Contains, CountSlot, OrderBy, StringKeyExtractor,
-    values_input,
+    AggregationKind, AggregationSlot, Compiled, Contains, CountSlot, NoKeyConfig, OrderBy,
+    StringKeyExtractor, values_input,
 };
 
 #[test]
@@ -130,7 +130,7 @@ fn filter_then_group_by_then_order_by() {
                 DataType::Int64,
             )],
             None,
-            (),
+            NoKeyConfig,
         )
         .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         .collect()

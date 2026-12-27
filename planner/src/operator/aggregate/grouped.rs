@@ -33,8 +33,8 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use dispatch::{
     AggregationKind, AggregationSlot, Compiled, CountSlot, CountValidSlot, Distinct, Dynamic,
-    GroupLimit, IntKeyExtractor, IntPairKeyExtractor, IntStrKeyExtractor, RecordBatchOperatorSpec,
-    RowKeyExtractor, StringKeyExtractor, SumSlot,
+    GroupLimit, IntKeyExtractor, IntPairKeyExtractor, IntStrKeyExtractor, NoKeyConfig,
+    RecordBatchOperatorSpec, RowKeyExtractor, StringKeyExtractor, SumSlot,
 };
 use std::sync::Arc;
 
@@ -613,20 +613,20 @@ macro_rules! select_key_extractor {
             // Use native extractors for supported single-column keys.
             if let [(_, ty)] = $keys {
                 match ty {
-                    Type::Int8 => return $with_key!(IntKeyExtractor<Int8Type>, ()),
-                    Type::Int16 => return $with_key!(IntKeyExtractor<Int16Type>, ()),
-                    Type::Int32 => return $with_key!(IntKeyExtractor<Int32Type>, ()),
-                    Type::Int64 => return $with_key!(IntKeyExtractor<Int64Type>, ()),
+                    Type::Int8 => return $with_key!(IntKeyExtractor<Int8Type>, NoKeyConfig),
+                    Type::Int16 => return $with_key!(IntKeyExtractor<Int16Type>, NoKeyConfig),
+                    Type::Int32 => return $with_key!(IntKeyExtractor<Int32Type>, NoKeyConfig),
+                    Type::Int64 => return $with_key!(IntKeyExtractor<Int64Type>, NoKeyConfig),
                     // A decimal keys on its raw unscaled integer at its carrier
                     // width (equal values share a scale, so raw equality is value
                     // equality); the emitted key column gets its declared
                     // precision/scale restamped on by the aggregate's output
                     // restore.
                     Type::Decimal { precision, .. } if *precision <= MAX_DECIMAL64_PRECISION => {
-                        return $with_key!(IntKeyExtractor<Decimal64Type>, ());
+                        return $with_key!(IntKeyExtractor<Decimal64Type>, NoKeyConfig);
                     }
-                    Type::Decimal { .. } => return $with_key!(IntKeyExtractor<Decimal128Type>, ()),
-                    Type::Utf8 => return $with_key!(StringKeyExtractor, ()),
+                    Type::Decimal { .. } => return $with_key!(IntKeyExtractor<Decimal128Type>, NoKeyConfig),
+                    Type::Utf8 => return $with_key!(StringKeyExtractor, NoKeyConfig),
                     // Other single-key types fall through to the row encoder below.
                     _ => {}
                 }
@@ -635,12 +635,12 @@ macro_rules! select_key_extractor {
             // Pack supported integer pairs into one u128 key.
             if let Some(pair) = int_pair_keys($keys) {
                 return match pair {
-                    (Type::Int64, Type::Int32) => $with_key!(IntPairKeyExtractor<Int64Type, Int32Type>, ()),
-                    (Type::Int32, Type::Int32) => $with_key!(IntPairKeyExtractor<Int32Type, Int32Type>, ()),
-                    (Type::Int16, Type::Int32) => $with_key!(IntPairKeyExtractor<Int16Type, Int32Type>, ()),
-                    (Type::Int16, Type::Int16) => $with_key!(IntPairKeyExtractor<Int16Type, Int16Type>, ()),
-                    (Type::Int64, Type::Int64) => $with_key!(IntPairKeyExtractor<Int64Type, Int64Type>, ()),
-                    (Type::Int32, Type::Int64) => $with_key!(IntPairKeyExtractor<Int32Type, Int64Type>, ()),
+                    (Type::Int64, Type::Int32) => $with_key!(IntPairKeyExtractor<Int64Type, Int32Type>, NoKeyConfig),
+                    (Type::Int32, Type::Int32) => $with_key!(IntPairKeyExtractor<Int32Type, Int32Type>, NoKeyConfig),
+                    (Type::Int16, Type::Int32) => $with_key!(IntPairKeyExtractor<Int16Type, Int32Type>, NoKeyConfig),
+                    (Type::Int16, Type::Int16) => $with_key!(IntPairKeyExtractor<Int16Type, Int16Type>, NoKeyConfig),
+                    (Type::Int64, Type::Int64) => $with_key!(IntPairKeyExtractor<Int64Type, Int64Type>, NoKeyConfig),
+                    (Type::Int32, Type::Int64) => $with_key!(IntPairKeyExtractor<Int32Type, Int64Type>, NoKeyConfig),
                     _ => unreachable!("int_pair_keys only returns the arms above"),
                 };
             }
@@ -651,10 +651,10 @@ macro_rules! select_key_extractor {
             // cascade runs.
             if let [(_, int_ty), (_, Type::Utf8)] = $keys {
                 match int_ty {
-                    Type::Int8 => return $with_key!(IntStrKeyExtractor<Int8Type>, ()),
-                    Type::Int16 => return $with_key!(IntStrKeyExtractor<Int16Type>, ()),
-                    Type::Int32 => return $with_key!(IntStrKeyExtractor<Int32Type>, ()),
-                    Type::Int64 => return $with_key!(IntStrKeyExtractor<Int64Type>, ()),
+                    Type::Int8 => return $with_key!(IntStrKeyExtractor<Int8Type>, NoKeyConfig),
+                    Type::Int16 => return $with_key!(IntStrKeyExtractor<Int16Type>, NoKeyConfig),
+                    Type::Int32 => return $with_key!(IntStrKeyExtractor<Int32Type>, NoKeyConfig),
+                    Type::Int64 => return $with_key!(IntStrKeyExtractor<Int64Type>, NoKeyConfig),
                     // Any other pairing falls through to the row encoder below.
                     _ => {}
                 }

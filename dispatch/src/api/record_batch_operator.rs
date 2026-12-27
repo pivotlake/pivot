@@ -878,8 +878,9 @@ impl RecordBatchOperatorSpec {
     /// GROUP BY one or more key columns computing one or more aggregate value
     /// slots (`COUNT(*)`/`SUM`/`COUNT(col)`) per group. `K` selects the key shape,
     /// `V` the aggregate shape (e.g. its arity). `key_config` configures the key
-    /// extractor (e.g. a [`RowKeySchema`](crate::RowKeySchema)); pass `()` for the
-    /// extractors whose key shape is fully determined by their type.
+    /// extractor (e.g. a [`RowKeySchema`](crate::RowKeySchema)); pass
+    /// [`NoKeyConfig`](crate::NoKeyConfig) for the extractors whose key shape is fully
+    /// determined by their type.
     pub fn group_by_aggregate<K: KeyExtractor, V: AggregationValue + ?Sized>(
         self,
         key_cols: Vec<usize>,

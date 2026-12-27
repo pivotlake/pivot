@@ -5,7 +5,7 @@
 //!
 //! Both are generic over a [`SeenMask`], the per-group record of which slots
 //! have folded a non-NULL value. The planner instantiates `u8` when an
-//! aggregated column can hold NULLs and the zero-sized `()` when every one is
+//! aggregated column can hold NULLs and the zero-sized [`NoSeenMask`] when every one is
 //! provably NULL-free, so a NULL-free query's entries and fold loops are
 //! bit-identical to a mask-less build.
 
@@ -25,7 +25,7 @@ use arrow_buffer::{BooleanBuffer, NullBuffer};
 /// slot whose bit never sets renders as SQL NULL; its cell holds the fold's
 /// identity, so the numeric fold loops stay branch-free.
 ///
-/// The `()` form is zero-sized and reports [`TRACKING`](Self::TRACKING)
+/// [`NoSeenMask`] is zero-sized and reports [`TRACKING`](Self::TRACKING)
 /// `false`, which const-folds every per-row validity check away and keeps the
 /// group entry layout identical to a mask-less build, so a NULL-free query pays
 /// nothing. `false` is a planner promise that no aggregated column holds NULLs.
@@ -43,7 +43,11 @@ pub trait SeenMask: Copy + Default + Send + Sync + 'static {
     fn as_bits(&self) -> u8;
 }
 
-impl SeenMask for () {
+/// Records nothing, for a query whose aggregated columns hold no NULLs.
+#[derive(Clone, Copy, Default)]
+pub struct NoSeenMask;
+
+impl SeenMask for NoSeenMask {
     const TRACKING: bool = false;
     #[inline(always)]
     fn record(&mut self, _slot: usize, _seen: bool) {}
@@ -52,7 +56,9 @@ impl SeenMask for () {
         true
     }
     #[inline(always)]
-    fn union(self, _other: Self) -> Self {}
+    fn union(self, _other: Self) -> Self {
+        self
+    }
     #[inline(always)]
     fn as_bits(&self) -> u8 {
         u8::MAX
@@ -81,7 +87,7 @@ impl SeenMask for u8 {
 
 /// The output-side companion to a [`SeenMask`]: buffers each pushed group's
 /// mask so `finish` can build per-slot null buffers, tracking the AND of all
-/// masks to skip the pass for slots no group left NULL. The `()` mask stores
+/// masks to skip the pass for slots no group left NULL. [`NoSeenMask`] stores
 /// nothing and its column allocates nothing.
 pub struct SeenMaskColumn<S: SeenMask> {
     masks: Option<SlabColumn<u8>>,

@@ -6,7 +6,7 @@
 //! for specialization use [`Dynamic`](super::Dynamic).
 //!
 //! The [`SeenMask`] parameter records which slots folded a non-NULL value.
-//! With the `()` mask every validity check const-folds away and the container
+//! With [`NoSeenMask`] every validity check const-folds away and the container
 //! is byte-identical to a mask-less build; with `u8` each row checks its
 //! column's validity and a never-seen slot renders as SQL NULL.
 //!
@@ -18,7 +18,7 @@ use super::super::cell::Cell;
 use super::super::fold::{Count, Fold, Max, Min, Sum};
 use super::super::read::{IntRead, NoRead, Read, ValidRead};
 use super::super::{AggregationSlot, AggregationValue, ArityBody, StoredValue, ValueColumnBuilder};
-use super::{SeenMask, SeenMaskColumn};
+use super::{NoSeenMask, SeenMask, SeenMaskColumn};
 use crate::arrays::SlabColumn;
 use crate::memory::SlabAllocator;
 use arrow_array::{ArrayRef, RecordBatch};
@@ -52,7 +52,7 @@ pub trait OpTuple: Send + Sync + 'static {
 
 /// Accumulator cells for a fixed aggregation signature, plus the group's
 /// per-slot seen bits (zero-sized when `S` is untracked).
-pub struct Compiled<Ops: OpTuple, S: SeenMask = ()> {
+pub struct Compiled<Ops: OpTuple, S: SeenMask = NoSeenMask> {
     accs: Ops::Accs,
     seen: S,
 }

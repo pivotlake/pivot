@@ -1,5 +1,7 @@
 //! Reads values of every type out of an Arrow batch.
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Decimal64Type;
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Float32Array,
     Float64Array, Int32Array, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
@@ -149,4 +151,32 @@ fn casts_a_column_to_a_type_that_has_its_values() {
     let expected = [Some(Nanoseconds(7_000))];
     assert_eq!(read_all!(nanoseconds, 2, Nanoseconds), expected);
     assert_eq!(read_all!(doubles, 3, f64), [Some(0.5)]);
+}
+
+#[test]
+fn reads_the_integers_of_a_column_as_another_type() {
+    let batch = RecordBatch::try_from_iter([
+        ("kept", Arc::new(Int64Array::from(vec![3, 3])) as ArrayRef),
+        ("days", Arc::new(Int32Array::from(vec![Some(-4), None]))),
+        ("flags", Arc::new(BooleanArray::from(vec![true, false]))),
+        ("digits", Arc::new(Int64Array::from(vec![12_345, 6]))),
+    ])
+    .unwrap();
+    let decimal = |precision| Type::Decimal {
+        precision,
+        scale: 2,
+    };
+
+    let days = batch.reinterpret_column(1, Type::Date).unwrap();
+    let flags = batch.reinterpret_column(2, Type::Int8).unwrap();
+    let decimals = batch.reinterpret_column(3, decimal(5)).unwrap();
+    let too_narrow = batch.reinterpret_column(3, decimal(4));
+
+    assert_eq!(read_all!(days, 0, i64), [Some(3), Some(3)]);
+    assert_eq!(read_all!(days, 1, Days), [Some(Days(-4)), None]);
+    assert_eq!(read_all!(flags, 2, i8), [Some(1), Some(0)]);
+    let decimals = decimals.column(3).as_primitive::<Decimal64Type>();
+    assert_eq!(decimals.values(), &[12_345, 6]);
+    assert_eq!((decimals.precision(), decimals.scale()), (5, 2));
+    assert!(too_narrow.is_err());
 }

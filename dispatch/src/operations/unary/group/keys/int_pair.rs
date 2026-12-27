@@ -10,7 +10,9 @@
 use crate::arrays::{ArrayBuilder, IntBits, PrimitiveBuilder};
 use crate::memory::SlabAllocator;
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
-use crate::operations::unary::group::keys::{InlineKey, KeyColumnBuilder, KeyExtractor};
+use crate::operations::unary::group::keys::{
+    InlineKey, KeyColumnBuilder, KeyExtractor, NoKeyConfig,
+};
 use ahash::RandomState;
 use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowPrimitiveType;
@@ -56,7 +58,7 @@ where
     A::Native: IntBits,
     B::Native: IntBits,
 {
-    type Config = ();
+    type Config = NoKeyConfig;
     type Persisted = u128;
     type LiveKey<'a, 'b> = u128;
     type Stored = InlineKey<u128>;
@@ -67,7 +69,7 @@ where
     fn make_reader<'b>(
         batch: &'b RecordBatch,
         key_cols: &[usize],
-        _config: &(),
+        _config: &NoKeyConfig,
         _scratch: &'b mut (),
     ) -> Self::Reader<'b> {
         let a = batch.column(key_cols[0]).as_primitive::<A>();
@@ -109,9 +111,9 @@ where
     B::Native: IntBits,
 {
     type Key = u128;
-    type Config = ();
+    type Config = NoKeyConfig;
 
-    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &()) -> Self {
+    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &NoKeyConfig) -> Self {
         Self {
             a: PrimitiveBuilder::<A>::with_capacity(allocator, rows),
             b: PrimitiveBuilder::<B>::with_capacity(allocator, rows),

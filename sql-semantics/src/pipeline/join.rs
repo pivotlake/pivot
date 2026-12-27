@@ -8,7 +8,7 @@ use crate::pipeline::batch::{Batch, ColumnValues, has_columns, pick_columns};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
-use crate::pipeline::column_type::{arrow_type, field_types, has_order, is_float};
+use crate::pipeline::column_type::{field_types, has_order, is_float, pivot_type};
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 #[cfg(verus_only)]
@@ -420,7 +420,7 @@ pub open spec fn can_join(
     &&& forall|i: int|
         0 <= i < probe.keys.len() ==> {
             &&& can_be_looked_up(#[trigger] probe.key_type(i))
-            &&& key_types[i] == arrow_type(probe.key_type(i))
+            &&& pivot_type(key_types[i]) == probe.key_type(i)
         }
     &&& spec.kind is ProbeMark ==> probe.keys.len() == 1
     &&& checks_conditions(spec.residual_filters, conditions, spec.kind, probe, build)
@@ -508,7 +508,7 @@ pub open spec fn can_join_ranges(
     &&& can_send_columns(JoinKind::Inner, probe, build)
     &&& have_same_keys(probe, build)
     &&& has_ranges(probe.key_type(0))
-    &&& key_type == arrow_type(probe.key_type(0))
+    &&& pivot_type(key_type) == probe.key_type(0)
 }
 
 /// Joins `probe_chain` with `build_chain`, where a probe key has to be less or greater than a

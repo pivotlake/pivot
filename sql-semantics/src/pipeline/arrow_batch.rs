@@ -9,7 +9,7 @@ use crate::pipeline::ring_memory::SlabAllocator;
 use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
@@ -28,6 +28,16 @@ pub(crate) fn cast_column(
     let mut columns = batch.columns().to_vec();
     columns[column] = convert_to_type(&columns[column], &data_type)
         .map_err(|error| UnaryError::Operator(error.into()))?;
+    create_with_type(batch, columns, column, data_type)
+}
+
+/// The batch with new `columns`, of which `column` has a new type.
+fn create_with_type(
+    batch: &RecordBatch,
+    columns: Vec<ArrayRef>,
+    column: usize,
+    data_type: DataType,
+) -> Result<RecordBatch, UnaryError> {
     let schema = batch.schema();
     let fields = schema.fields().iter().enumerate().map(|(i, field)| {
         if i == column {
@@ -38,6 +48,40 @@ pub(crate) fn cast_column(
     });
     let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
     RecordBatch::try_new(schema, columns).map_err(|error| UnaryError::Operator(error.into()))
+}
+
+pub(crate) fn reinterpret_column(
+    batch: &RecordBatch,
+    column: usize,
+    column_type: &Type,
+) -> Result<RecordBatch, UnaryError> {
+    let data_type = physical_arrow_type(column_type);
+    let mut columns = batch.columns().to_vec();
+    columns[column] = reinterpret_as_type(&columns[column], &data_type)
+        .map_err(|error| UnaryError::Operator(error.into()))?;
+    create_with_type(batch, columns, column, data_type)
+}
+
+/// The integers that Arrow holds for `column`, as values of a `data_type`.
+fn reinterpret_as_type(column: &ArrayRef, data_type: &DataType) -> Result<ArrayRef, ArrowError> {
+    // Arrow holds a boolean as a bit, so these need a new column.
+    if column.data_type() != data_type
+        && (*column.data_type() == DataType::Boolean || *data_type == DataType::Boolean)
+    {
+        return convert_to_type(column, data_type);
+    }
+    let data = column.to_data().into_builder().data_type(data_type.clone());
+    let column = make_array(data.build()?);
+    match data_type {
+        DataType::Decimal64(precision, _) => column
+            .as_primitive::<Decimal64Type>()
+            .validate_decimal_precision(*precision)?,
+        DataType::Decimal128(precision, _) => column
+            .as_primitive::<Decimal128Type>()
+            .validate_decimal_precision(*precision)?,
+        _ => {}
+    }
+    Ok(column)
 }
 
 pub(crate) fn select_rows(

@@ -19,7 +19,7 @@ use arrow_schema::{DataType, Field, Schema};
 use common::*;
 use dispatch::{
     AggregationKind, AggregationSlot, Built, BuiltNullary, Compiled, Contains, CountSlot, Dynamic,
-    IntKeyExtractor, Nullary, NullaryFactory, NullaryResult, OperatorIO, OrderBy,
+    IntKeyExtractor, NoKeyConfig, Nullary, NullaryFactory, NullaryResult, OperatorIO, OrderBy,
     RecordBatchOperatorSpec, RowKeyExtractor, RowKeySchema, Sender, StringKeyExtractor, WorkStatus,
     values_input,
 };
@@ -310,7 +310,7 @@ fn group_by_count_string_keys() {
                 DataType::Int64,
             )],
             None,
-            (),
+            NoKeyConfig,
         )
         .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         .collect()
@@ -339,7 +339,7 @@ fn group_by_count_int_keys() {
                 DataType::Int64,
             )],
             None,
-            (),
+            NoKeyConfig,
         )
         .order_by_limit(vec![OrderBy::new(1, true, false)], 10)
         .collect()
@@ -373,7 +373,7 @@ fn group_by_sum_float_values() {
                 DataType::Float64,
             )],
             None,
-            (),
+            NoKeyConfig,
         )
         .order_by_limit(vec![OrderBy::new(0, false, false)], 10)
         .collect()
@@ -411,7 +411,7 @@ fn group_by_sum_decimal128_does_not_clip_to_i64() {
                 DataType::Decimal128(38, 0),
             )],
             None,
-            (),
+            NoKeyConfig,
         )
         .collect()
         .unwrap();

@@ -13,6 +13,8 @@ use crate::pipeline::column_value::value_or_null;
 #[cfg(verus_only)]
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::SlabAllocator;
+#[cfg(verus_only)]
+use crate::pipeline::stored_integer::{can_be_reinterpreted, reinterpret};
 use crate::sql::function::FunctionEvaluator;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
@@ -181,6 +183,32 @@ pub trait Batch: Sized {
             },
     ;
 
+    /// The batch when the integers that Arrow holds for `column` are read as values of another
+    /// type. Fails if that does not have one of them, like a decimal with more digits.
+    fn reinterpret_column(&self, column: usize, column_type: Type) -> (result: Result<
+        Self,
+        UnaryError,
+    >)
+        requires
+            column < self.column_types().len(),
+            can_be_reinterpreted(self.column_types()[column as int], column_type),
+        ensures
+            result matches Ok(changed) ==> {
+                let own_type = self.column_types()[column as int];
+                &&& changed.rows() == self.rows().map_values(
+                    |row: Row|
+                        row.update(
+                            column as int,
+                            reinterpret(row[column as int], own_type, column_type),
+                        ),
+                )
+                &&& changed.column_types() == self.column_types().update(
+                    column as int,
+                    column_type,
+                )
+            },
+    ;
+
     /// The rows at `positions`, in that order. Fails if there are more than a new column can
     /// have, see `MAX_NEW_ROWS`.
     fn select_rows(&self, allocator: &mut SlabAllocator, positions: &[u32]) -> (result: Result<
@@ -284,6 +312,11 @@ impl Batch for RecordBatch {
     #[verifier::external_body]
     fn cast_column(&self, column: usize, column_type: Type) -> Result<Self, UnaryError> {
         arrow_batch::cast_column(self, column, &column_type)
+    }
+
+    #[verifier::external_body]
+    fn reinterpret_column(&self, column: usize, column_type: Type) -> Result<Self, UnaryError> {
+        arrow_batch::reinterpret_column(self, column, &column_type)
     }
 
     #[verifier::external_body]

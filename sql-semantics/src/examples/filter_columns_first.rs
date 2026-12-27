@@ -1190,6 +1190,46 @@ proof fn passing_rows_are_expected(
     filter_keeps_all(rows_at(rows, positions), passes(definition));
 }
 
+/// If nothing was gathered from a row group, none of its rows passes.
+proof fn nothing_gathered_is_expected(
+    query: IntegerEquals,
+    rows: Seq<Row>,
+    gathered: GatheredValues,
+)
+    requires
+        rows.len() <= u32::MAX,
+        gathered.is_right(query, rows, Set::empty()),
+        gathered.pieces.len() == 0,
+    ensures
+        query.expected_output(rows.to_multiset()) == Multiset::<Row>::empty(),
+{
+    let nothing = Seq::<u32>::empty();
+    assert forall|position: u32|
+        position < rows.len() && #[trigger] passes(query)(
+            rows[position as int],
+        ) implies nothing.contains(position) by {
+        assert(is_in_pieces(gathered.pieces@, position));
+    }
+    passing_rows_are_expected(query, rows, nothing);
+    assert(rows_at(rows, nothing).to_multiset() =~= Multiset::empty());
+}
+
+/// Rows whose only column is the filtered one are what was kept of them.
+proof fn kept_values_are_whole_rows(query: IntegerEquals, kept: Seq<Row>, rows: Seq<Row>)
+    requires
+        query.column_count == 1,
+        are_filtered_values(query, kept, rows),
+        forall|i: int| 0 <= i < rows.len() ==> query.accepts(#[trigger] rows[i]),
+    ensures
+        kept == rows,
+{
+    assert forall|i: int| 0 <= i < rows.len() implies #[trigger] kept[i] == rows[i] by {
+        assert(query.accepts(rows[i]));
+        assert(kept[i] =~= rows[i]);
+    }
+    assert(kept =~= rows);
+}
+
 /// Arriving rows are no longer missing, so less is owed.
 proof fn arrival_reduces_owed(
     definition: IntegerEquals,
@@ -1712,15 +1752,7 @@ impl FilterColumnsFirst {
         let ghost owed_now = owed(query, now);
         if gathered.pieces.is_empty() {
             proof {
-                let nothing = Seq::<u32>::empty();
-                assert forall|position: u32|
-                    position < table_rows.len() && #[trigger] passes(query)(
-                        table_rows[position as int],
-                    ) implies nothing.contains(position) by {
-                    assert(is_in_pieces(gathered.pieces@, position));
-                }
-                passing_rows_are_expected(query, table_rows, nothing);
-                assert(rows_at(table_rows, nothing).to_multiset() =~= Multiset::empty());
+                nothing_gathered_is_expected(query, table_rows, gathered);
                 assert(query.expected_output(table_rows.to_multiset()).add(add_all(owed_now))
                     =~= add_all(owed_now));
                 assert(self.went_on_from(*old(self), now, None));
@@ -1741,12 +1773,7 @@ impl FilterColumnsFirst {
         }
         if self.query.column_count == 1 {
             proof {
-                assert forall|i: int| 0 <= i < passing.len() implies #[trigger] kept.rows()[i]
-                    == passing[i] by {
-                    assert(query.accepts(passing[i]));
-                    assert(kept.rows()[i] =~= passing[i]);
-                }
-                assert(kept.rows() =~= passing);
+                kept_values_are_whole_rows(query, kept.rows(), passing);
                 sent_rows_grow(sent@, kept);
                 let sent = all_rows(sent@).to_multiset();
                 assert(sent.add(passing.to_multiset()).add(add_all(owed_now)) =~= sent.add(

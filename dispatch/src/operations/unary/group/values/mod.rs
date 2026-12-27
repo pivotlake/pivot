@@ -28,9 +28,10 @@ pub mod distinct;
 pub mod fold;
 pub mod read;
 
-pub use cell::{Cell, F64Cell, IntCell, WideCell};
+pub use cell::{Cell, F64Cell, IntCell, StringCell, WideCell};
 pub use container::{
-    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, OpTuple, Pair, SumSlot,
+    Compiled, CountSlot, CountValidSlot, Dynamic, MaxSlot, MinSlot, NoSeenMask, OpTuple, Pair,
+    SeenMask, SumSlot,
 };
 pub use distinct::Distinct;
 pub use fold::{

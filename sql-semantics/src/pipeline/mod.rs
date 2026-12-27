@@ -3,7 +3,8 @@
 //! - `batch` says what Arrow's functions on a batch do, and adds some, whose code is in
 //!   `arrow_batch`. `column` reads the values of a column, and `column_value` lists the Rust
 //!   types that they can have.
-//! - `column_type` lists the types that a column can have.
+//! - `column_type` says which values the columns of each type can have, and `stored_integer`
+//!   which integers Arrow holds for them.
 //! - `bytes` hashes and compares texts.
 //! - `operator` says what an operator of dispatch has to do to be proved. `collected_items` is
 //!   for an operator that uses another one.
@@ -12,9 +13,8 @@
 //! - `chain` says what dispatch promises about running a chain of operators on several
 //!   workers: which worker runs which operator, and where the items in the channels
 //!   between two operators go.
-//! - `group_by` is pivot's own `GROUP BY` as a part of a chain.
-//! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `join` and
-//!   `sort` say what its joins and its `ORDER BY` do.
+//! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `group_by`,
+//!   `join` and `sort` say what these do.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
@@ -53,5 +53,7 @@ pub mod sort;
 #[cfg_attr(verus_only, verus::trusted)]
 #[cfg_attr(verus_only, verifier::external)]
 mod start_after;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod stored_integer;
 #[cfg(not(verus_only))]
 mod write_arrow;

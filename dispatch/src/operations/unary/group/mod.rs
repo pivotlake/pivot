@@ -109,15 +109,16 @@ pub(crate) use hashtables::{DEFAULT_CAPACITY, HashTable};
 pub(crate) use keys::RowScratch;
 pub use keys::{
     ArenaKey, HashOnlyIntKeyExtractor, IntKeyExtractor, IntPairKeyExtractor, IntStrKeyExtractor,
-    KeyExtractor, RowKeyExtractor, RowKeySchema, StringKeyExtractor,
+    KeyExtractor, NoKeyConfig, RowKeyExtractor, RowKeySchema, StringKeyExtractor,
 };
 pub(crate) use values::StoredValue;
 pub(crate) use values::cast_value_column;
 pub use values::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
     CountValidSlot, Distinct, Dynamic, F64Cell, F64Max, F64Min, F64Sum, Fold, IntCell, IntRead,
-    Max, MaxSlot, Min, MinSlot, NoRead, OpTuple, Pair, Read, SharedContext, StrMax, StrMin,
-    StrRead, Sum, SumSlot, U128Max, U128Min, U128Sum, ValidRead, WideCell, WideSum, WorkerContext,
+    Max, MaxSlot, Min, MinSlot, NoRead, NoSeenMask, OpTuple, Pair, Read, SeenMask, SharedContext,
+    StrMax, StrMin, StrRead, StringCell, Sum, SumSlot, U128Max, U128Min, U128Sum, ValidRead,
+    WideCell, WideSum, WorkerContext,
 };
 
 use crate::gather_barrier::GatherBarrier;

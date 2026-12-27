@@ -2,7 +2,9 @@ use crate::arrays::{ArrayBuilder, PrimitiveBuilder};
 use crate::memory::SlabAllocator;
 use crate::operations::unary::group::arena::{SharedArena, WorkerArena};
 use crate::operations::unary::group::hashtables::PersistedKey;
-use crate::operations::unary::group::keys::{InlineKey, KeyColumnBuilder, KeyExtractor};
+use crate::operations::unary::group::keys::{
+    InlineKey, KeyColumnBuilder, KeyExtractor, NoKeyConfig,
+};
 use ahash::RandomState;
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{Array, ArrayRef, PrimitiveArray, RecordBatch};
@@ -33,7 +35,7 @@ impl<T: ArrowPrimitiveType + Send + 'static> KeyExtractor for IntKeyExtractor<T>
 where
     T::Native: PersistedKey + Hash + Eq,
 {
-    type Config = ();
+    type Config = NoKeyConfig;
     type Persisted = T::Native;
     type LiveKey<'a, 'b> = T::Native;
     type Stored = InlineKey<T::Native>;
@@ -44,7 +46,7 @@ where
     fn make_reader<'b>(
         batch: &'b RecordBatch,
         key_cols: &[usize],
-        _config: &(),
+        _config: &NoKeyConfig,
         _scratch: &'b mut (),
     ) -> Self::Reader<'b> {
         batch
@@ -76,9 +78,9 @@ pub struct IntKeyColumnBuilder<T: ArrowPrimitiveType>(PrimitiveBuilder<T>);
 
 impl<T: ArrowPrimitiveType> KeyColumnBuilder for IntKeyColumnBuilder<T> {
     type Key = T::Native;
-    type Config = ();
+    type Config = NoKeyConfig;
 
-    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &()) -> Self {
+    fn with_capacity(allocator: &mut SlabAllocator, rows: usize, _config: &NoKeyConfig) -> Self {
         Self(PrimitiveBuilder::<T>::with_capacity(allocator, rows))
     }
 

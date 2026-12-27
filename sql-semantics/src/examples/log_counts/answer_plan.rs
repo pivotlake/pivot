@@ -48,13 +48,11 @@ use crate::pipeline::chain::{
 use crate::pipeline::column_value::Microseconds;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{ColumnValue, is_null_or};
+use crate::pipeline::group_by::keys::create_row_key_schema;
 #[cfg(verus_only)]
-use crate::pipeline::group_by::GroupValues;
+use crate::pipeline::group_by::values::compiled_keeps_its_functions;
 #[cfg(verus_only)]
-use crate::pipeline::group_by::keys::{GroupKey, columns_of_key, key_can_hold, key_can_read};
-use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
-use crate::pipeline::group_by::slots::CountSlot;
-use crate::pipeline::group_by::{WithoutNulls, group_by};
+use crate::pipeline::group_by::{can_be_grouped, grouping_of, promises_of_types};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, Taken, all_rows, builds};
 #[cfg(not(verus_only))]
@@ -72,8 +70,13 @@ use crate::sql::operator::{evaluate_each, project, read_columns};
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
-use dispatch::stealable_fifo;
-use planner::types::Type;
+#[cfg(verus_only)]
+use dispatch::NoSeenMask;
+use dispatch::{
+    AggregationKind, AggregationSlot, Compiled, CountSlot, RecordBatchOperatorSpec,
+    RowKeyExtractor, stealable_fifo,
+};
+use planner::types::{Type, physical_arrow_type};
 use vstd::prelude::*;
 
 #[cfg(not(verus_only))]
@@ -84,7 +87,11 @@ pub const PROVED_PLAN: ProvedPlan = ProvedPlan {
 
 verus! {
 
-broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
+broadcast use {
+    promises_of_types,
+    vstd::multiset::group_multiset_axioms,
+    vstd::seq_lib::group_to_multiset_ensures,
+};
 
 /// The services of the log rows in `range`.
 spec fn services_in_range(table: Seq<Seq<Row>>, range: TimeRange) -> Rows {
@@ -338,31 +345,37 @@ pub fn answer_plan<T: Table>(
         assert(accepts_table_types(0, table.column_types()));
         assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
-    let services = read_services(table, range);
-    let service = KeyColumn { column: 0, column_type: Type::Utf8, is_nullable: true };
-    let key = RowKey { columns: vec![service] };
-    let count = WithoutNulls { slots: (CountSlot {  },) };
+    let services = RecordBatchOperatorSpec::from_spec(read_services(table, range));
+    let count_type = physical_arrow_type(&Type::Int64);
+    let count = AggregationSlot::new(AggregationKind::CountStar, 0, count_type);
+    let schema = create_row_key_schema(vec![physical_arrow_type(&Type::Utf8)], vec![true]);
+    let key = vec![0];
+    let slots = vec![count];
     proof {
-        assert(columns_of_key(key) =~= seq![0usize]);
-        assert(key_can_read(key, seq![Type::Utf8]));
-        assert(count.can_read(seq![Type::Utf8]));
-        assert(count.functions() =~= count_star());
-        assert forall|taken: Seq<Seq<RecordBatch>>, row: Row|
-            taken.len() == services.worker_count() && #[trigger] services.can_send(taken, false)
-                && #[trigger] rows_of_workers(taken).count(row) > 0 implies key_can_hold(
-            key,
-            row,
-        ) && count.can_hold(row) by {
-            a_service_is_a_text(row_groups, range, row);
-        }
-        services_are_counted_like_rows(rows_in_range(row_groups, range), columns_of_key(key));
+        let types = seq![Type::Utf8];
+        let grouping = grouping_of::<RowKeyExtractor, Compiled<(CountSlot,)>>(
+            key@,
+            slots@,
+            schema,
+        );
+        compiled_keeps_its_functions::<(CountSlot,), NoSeenMask>();
+        assert(key@ =~= seq![0usize]);
+        assert(pick_columns(types, key@) =~= grouping.returned_key_types());
+        assert(grouping.functions(types) =~= count_star());
+        assert(can_be_grouped(services, types, grouping, None));
+        services_are_counted_like_rows(rows_in_range(row_groups, range), key@);
         one_right_value_makes_one_right_output(
             services_in_range(row_groups, range),
-            read_columns(columns_of_key(key)),
-            count.functions(),
+            read_columns(key@),
+            count_star(),
         );
     }
-    group_by(services, key, count)
+    services.group_by_aggregate::<RowKeyExtractor, Compiled<(CountSlot,)>>(
+        key,
+        slots,
+        None,
+        schema,
+    ).into_spec()
 }
 
 } // verus!

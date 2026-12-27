@@ -1,324 +1,243 @@
-//! Pivot's own `GROUP BY`, for a chain to use like any other operator.
+//! What dispatch promises about its `GROUP BY`.
 //!
-//! It is faster the more it knows: which type a key has, that a column has no NULL, or that a
-//! sum fits 64 bits. A chain picks what it wants by the types it passes, and has to prove what
-//! they need. What `GROUP BY` returns is what `aggregate_to_any` says, for any of them.
+//! It is faster the more its types say: which type a key has, that a column has no NULL, or that
+//! a sum fits 64 bits. A chain has to prove that this is right. What `GROUP BY` returns is what
+//! `aggregate_to_any` says, for any of them.
 //!
-//! - `keys` has what rows can be grouped by, and `slots` which functions there are.
-//!   `slot_list` has the same for a list of functions, over columns of any type.
-//! - `limit` says which groups are needed if a `LIMIT` comes after it.
-//! - `integer_value` has the values that it keeps as integers.
-//! - `on_dispatch` is the code behind it.
+//! - `keys` has what rows can be grouped by, and `values` what can be computed for each group.
+//! - `limit` says which groups are returned if a `LIMIT` comes after it.
 //!
-//! A count always fits its 64 bits, and a sum an `i128`: no query has 2^60 rows.
+//! A proof has to name `promises_of_types` to use what dispatch promises about a type, and to
+//! call `compiled_keeps_its_functions` for a `Compiled`.
 
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod integer_value;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod keys;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod limit;
-#[cfg(not(verus_only))]
-mod on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
-pub mod slot_list;
-#[cfg_attr(verus_only, verus::trusted)]
-pub mod slots;
+pub mod values;
 
 #[cfg(verus_only)]
-use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::BoxedChain;
+use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types};
-use crate::pipeline::group_by::keys::GroupKey;
 #[cfg(verus_only)]
-use crate::pipeline::group_by::keys::{columns_of_key, key_can_hold, key_can_read, types_of_key};
-use crate::pipeline::group_by::limit::NeededGroups;
-#[cfg(not(verus_only))]
-use crate::pipeline::group_by::on_dispatch::group_on_dispatch;
-use crate::pipeline::group_by::slots::AggregateSlots;
+use crate::pipeline::column_type::pivot_type;
+use crate::pipeline::group_by::keys::KeyColumn;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::keys::key_columns;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::limit::has_needed_groups;
+use crate::pipeline::group_by::values::KeptValues;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::values::{function_of, kept_values};
+#[cfg(verus_only)]
+use crate::pipeline::stored_integer::reinterpret_first;
 #[cfg(verus_only)]
 use crate::query::rows_of_workers;
 #[cfg(verus_only)]
 use crate::sql::aggregate::{AggregateFunction, aggregate_to_any};
 #[cfg(verus_only)]
-use crate::sql::operator::read_columns;
+use crate::sql::operator::{for_each_row, read_columns};
 #[cfg(verus_only)]
-use crate::sql::value::{Row, Rows};
+use crate::sql::value::{Row, Rows, Value};
+#[cfg(verus_only)]
 use arrow_array::RecordBatch;
-use dispatch::RecordBatchOperatorSpec;
-#[cfg(not(verus_only))]
-use dispatch::{AggregationSlot, AggregationValue, Distinct};
+use dispatch::AggregationSlot;
+#[cfg(verus_only)]
+use dispatch::{AggregationValue, GroupLimit, KeyExtractor, RecordBatchOperatorSpec};
 #[cfg(verus_only)]
 use planner::types::Type;
+#[cfg(verus_only)]
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
 
-/// What is computed for each group.
-pub trait GroupValues: Sized {
-    #[cfg(not(verus_only))]
-    type Values: AggregationValue + ?Sized;
-
-    spec fn functions(&self) -> Seq<AggregateFunction>;
-
-    /// Whether pivot has all of these functions.
-    spec fn is_supported(&self) -> bool;
-
-    /// Whether the functions can read batches whose columns have `types`.
-    spec fn can_read(&self, types: Seq<Type>) -> bool;
-
-    /// The types of the columns with their results.
-    spec fn output_types(&self) -> Seq<Type>;
-
-    /// Whether the values they read from `row` are ones that they were told to expect.
-    spec fn can_hold(&self, row: Row) -> bool;
-
-    spec fn have_room(&self, rows: Rows) -> bool;
-
-    /// Whether pivot can tell which groups have the largest results of function `slot`.
-    spec fn can_find_largest(&self, slot: int) -> bool;
-
-    #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<AggregationSlot>;
+pub broadcast group promises_of_types {
+    keys::int_key_reads_integers,
+    keys::string_key_reads_texts,
+    keys::int_pair_key_reads_integers,
+    keys::int_string_key_reads_both,
+    keys::row_key_reads_its_schema,
+    values::no_mask_allows_no_nulls,
+    values::mask_allows_nulls,
+    values::dynamic_keeps_64_bits,
+    values::dynamic_keeps_128_bits,
+    values::distinct_keeps_nothing,
 }
 
-/// No function at all: each group is just its key, as `SELECT DISTINCT` returns it.
-pub struct NoValues {}
-
-impl GroupValues for NoValues {
-    #[cfg(not(verus_only))]
-    type Values = Distinct;
-
-    open spec fn functions(&self) -> Seq<AggregateFunction> {
-        seq![]
-    }
-
-    open spec fn is_supported(&self) -> bool {
-        true
-    }
-
-    open spec fn can_read(&self, types: Seq<Type>) -> bool {
-        true
-    }
-
-    open spec fn output_types(&self) -> Seq<Type> {
-        seq![]
-    }
-
-    open spec fn can_hold(&self, row: Row) -> bool {
-        true
-    }
-
-    open spec fn have_room(&self, rows: Rows) -> bool {
-        true
-    }
-
-    open spec fn can_find_largest(&self, slot: int) -> bool {
-        false
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<AggregationSlot> {
-        vec![]
-    }
+/// What a `GROUP BY` groups by and computes.
+pub ghost struct Grouping {
+    /// The columns of the input that are the key.
+    pub keys: Seq<usize>,
+    /// How each of them is read.
+    pub key_columns: Seq<KeyColumn>,
+    pub slots: Seq<AggregationSlot>,
+    pub kept_values: KeptValues,
 }
 
-/// The functions of `slots`, over columns that have no NULL.
-pub struct WithoutNulls<Slots> {
-    pub slots: Slots,
-}
-
-impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
-    #[cfg(not(verus_only))]
-    type Values = Slots::WithoutNulls;
-
-    open spec fn functions(&self) -> Seq<AggregateFunction> {
-        self.slots.functions()
+impl Grouping {
+    /// Whether it can read batches whose columns have `types`.
+    pub open spec fn can_read(self, types: Seq<Type>) -> bool {
+        &&& self.keys.len() == self.key_columns.len() > 0
+        &&& has_columns(types, self.keys)
+        &&& forall|i: int|
+            0 <= i < self.keys.len() ==> (#[trigger] self.key_columns[i]).can_read(
+                types[self.keys[i] as int],
+            )
+        &&& self.kept_values.can_compute(self.slots, types)
     }
 
-    open spec fn is_supported(&self) -> bool {
-        self.slots.is_supported()
+    /// Whether `rows` only have the values that its types allow.
+    pub open spec fn can_hold(self, types: Seq<Type>, rows: Rows) -> bool {
+        &&& forall|row: Row, i: int|
+            #![trigger rows.count(row), self.key_columns[i]]
+            rows.count(row) > 0 && 0 <= i < self.keys.len()
+                && !self.key_columns[i].can_hold_nulls() ==> row[self.keys[i] as int]
+                != Value::Null
+        &&& forall|i: int|
+            0 <= i < self.slots.len() ==> self.kept_values.can_hold(
+                i,
+                #[trigger] self.slots[i],
+                types,
+                rows,
+            )
     }
 
-    open spec fn can_read(&self, types: Seq<Type>) -> bool {
-        self.slots.can_read(types)
+    pub open spec fn functions(self, types: Seq<Type>) -> Seq<AggregateFunction> {
+        self.slots.map_values(|slot: AggregationSlot| function_of(slot, types))
     }
 
-    open spec fn output_types(&self) -> Seq<Type> {
-        self.slots.output_types()
+    /// The types of the first columns of the groups.
+    pub open spec fn returned_key_types(self) -> Seq<Type> {
+        self.key_columns.map_values(|column: KeyColumn| column.returned_type())
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        self.slots.can_hold(row) && self.slots.read_no_null(row)
+    pub open spec fn output_types(self) -> Seq<Type> {
+        self.returned_key_types() + self.slots.map_values(
+            |slot: AggregationSlot| pivot_type(slot.output_type),
+        )
     }
 
-    open spec fn have_room(&self, rows: Rows) -> bool {
-        self.slots.have_room(rows)
-    }
-
-    open spec fn can_find_largest(&self, slot: int) -> bool {
-        self.slots.can_find_largest(slot, false)
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<AggregationSlot> {
-        self.slots.into_dispatch()
+    /// Whether `groups` are right for an input of `rows`: first the columns of the key, and then
+    /// one for each function.
+    pub open spec fn are_groups_of(self, groups: Rows, types: Seq<Type>, rows: Rows) -> bool {
+        exists|right_groups: Rows| #[trigger]
+            aggregate_to_any(rows, read_columns(self.keys), self.functions(types))(right_groups)
+                && groups == return_keys_as(
+                right_groups,
+                pick_columns(types, self.keys),
+                self.returned_key_types(),
+            )
     }
 }
 
-/// The functions of `slots`, over columns that can have NULLs.
-pub struct WithNulls<Slots> {
-    pub slots: Slots,
-}
-
-impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
-    #[cfg(not(verus_only))]
-    type Values = Slots::WithNulls;
-
-    open spec fn functions(&self) -> Seq<AggregateFunction> {
-        self.slots.functions()
-    }
-
-    open spec fn is_supported(&self) -> bool {
-        self.slots.is_supported()
-    }
-
-    open spec fn can_read(&self, types: Seq<Type>) -> bool {
-        self.slots.can_read(types)
-    }
-
-    open spec fn output_types(&self) -> Seq<Type> {
-        self.slots.output_types()
-    }
-
-    open spec fn can_hold(&self, row: Row) -> bool {
-        self.slots.can_hold(row)
-    }
-
-    open spec fn have_room(&self, rows: Rows) -> bool {
-        self.slots.have_room(rows)
-    }
-
-    open spec fn can_find_largest(&self, slot: int) -> bool {
-        self.slots.can_find_largest(slot, true)
-    }
-
-    #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<AggregationSlot> {
-        self.slots.into_dispatch()
+/// `groups` when the integers of their keys, which had the types `from`, are read as types `to`.
+pub open spec fn return_keys_as(groups: Rows, from: Seq<Type>, to: Seq<Type>) -> Rows {
+    if from == to {
+        groups
+    } else {
+        for_each_row(groups, |group: Row| Multiset::singleton(reinterpret_first(group, from, to)))
     }
 }
 
-/// Whether pivot's `GROUP BY` can take what `input` sends.
-pub open spec fn can_be_grouped<Key: GroupKey, Values: GroupValues>(
-    input: BoxedChain<RecordBatch>,
-    key: Key,
-    values: Values,
+/// What a call of `group_by_aggregate` with these arguments groups by and computes.
+pub open spec fn grouping_of<Key: KeyExtractor, Values: AggregationValue + ?Sized>(
+    keys: Seq<usize>,
+    slots: Seq<AggregationSlot>,
+    key_config: Key::Config,
+) -> Grouping {
+    Grouping {
+        keys,
+        key_columns: key_columns::<Key>(key_config),
+        slots,
+        kept_values: kept_values::<Values>(),
+    }
+}
+
+/// Whether dispatch can do `grouping` for what `input` sends, whose columns have `types`.
+pub open spec fn can_be_grouped(
+    input: RecordBatchOperatorSpec,
+    types: Seq<Type>,
+    grouping: Grouping,
+    limit: Option<GroupLimit>,
 ) -> bool {
-    &&& key.key_columns().len() > 0
-    &&& key.is_supported()
-    &&& values.is_supported()
-    &&& exists|types: Seq<Type>| #[trigger]
-        sends_types(input, types) && key_can_read(key, types) && values.can_read(types)
+    &&& sends_types(input, types)
+    &&& grouping.can_read(types)
     &&& forall|taken: Seq<Seq<RecordBatch>>|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
-            ==> values.have_room(rows_of_workers(taken))
-    &&& forall|taken: Seq<Seq<RecordBatch>>, row: Row|
-        taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
-            && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key_can_hold(key, row)
-            && values.can_hold(row)
+            ==> grouping.can_hold(types, rows_of_workers(taken))
+    &&& limit matches Some(GroupLimit::TopK { slot, limit, .. }) ==> {
+        &&& limit > 0
+        &&& slot < grouping.slots.len()
+        &&& grouping.kept_values.can_find_largest(grouping.slots[slot as int], types)
+    }
 }
 
-/// Whether `all_groups` can be the groups of what `input` sends.
-pub open spec fn are_groups_of<Key: GroupKey, Values: GroupValues>(
-    all_groups: Rows,
-    input: BoxedChain<RecordBatch>,
-    key: Key,
-    values: Values,
+/// Whether `groups` sends the groups of what `input` sends, from any worker. It takes all
+/// batches before it sends one.
+pub open spec fn sends_groups(
+    groups: RecordBatchOperatorSpec,
+    input: RecordBatchOperatorSpec,
+    types: Seq<Type>,
+    grouping: Grouping,
+    limit: Option<GroupLimit>,
 ) -> bool {
-    exists|taken: Seq<Seq<RecordBatch>>|
-        {
-            &&& taken.len() == input.worker_count()
-            &&& #[trigger] input.can_send(taken, true)
-            &&& aggregate_to_any(
-                rows_of_workers(taken),
-                read_columns(columns_of_key(key)),
-                values.functions(),
-            )(all_groups)
+    forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+        groups.can_send(sent, is_finished) ==> {
+            &&& sent.len() == input.worker_count()
+            &&& {
+                ||| !is_finished && rows_of_workers(sent).len() == 0
+                ||| exists|taken: Seq<Seq<RecordBatch>>, all: Rows|
+                    {
+                        &&& taken.len() == input.worker_count()
+                        &&& #[trigger] input.can_send(taken, true)
+                        &&& #[trigger] grouping.are_groups_of(all, types, rows_of_workers(taken))
+                        &&& rows_of_workers(sent).subset_of(all)
+                        &&& is_finished ==> has_needed_groups(
+                            rows_of_workers(sent),
+                            all,
+                            limit,
+                            grouping.keys.len(),
+                        )
+                    }
+            }
         }
 }
 
-/// Adds pivot's `GROUP BY`. It returns the columns of `key` and then one for each
-/// function, and each group once, from any worker. It takes all batches before it sends one.
-#[verifier::external_body]
-pub fn group_by<Key: GroupKey, Values: GroupValues>(
-    chain: BoxedChain<RecordBatch>,
-    key: Key,
-    values: Values,
-) -> (groups:
-    BoxedChain<RecordBatch>)
+pub assume_specification<
+    Key: KeyExtractor,
+    Values: AggregationValue + ?Sized,
+>[ RecordBatchOperatorSpec::group_by_aggregate::<Key, Values> ](
+    input: RecordBatchOperatorSpec,
+    key_cols: Vec<usize>,
+    value_slots: Vec<AggregationSlot>,
+    output_limit: Option<GroupLimit>,
+    key_config: Key::Config,
+) -> (groups: RecordBatchOperatorSpec)
     requires
-        can_be_grouped(chain, key, values),
+        exists|types: Seq<Type>| #[trigger]
+            can_be_grouped(
+                input,
+                types,
+                grouping_of::<Key, Values>(key_cols@, value_slots@, key_config),
+                output_limit,
+            ),
     ensures
-        groups.worker_count() == chain.worker_count(),
-        sends_types(groups, types_of_key(key) + values.output_types()),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            groups.can_send(sent, is_finished) ==> {
-                &&& sent.len() == chain.worker_count()
-                &&& {
-                    ||| !is_finished && rows_of_workers(sent).len() == 0
-                    ||| exists|all_groups: Rows| #[trigger]
-                        are_groups_of(all_groups, chain, key, values) && {
-                            &&& rows_of_workers(sent).subset_of(all_groups)
-                            &&& is_finished ==> rows_of_workers(sent) == all_groups
-                        }
-                }
-            },
-{
-    trusted_body!(group_on_dispatch(RecordBatchOperatorSpec::from_spec(chain), key, values, None).into_spec())
-}
-
-/// The same, but it leaves out groups that are not `needed`.
-#[verifier::external_body]
-pub fn group_by_with_limit<Key: GroupKey, Values: GroupValues>(
-    chain: BoxedChain<RecordBatch>,
-    key: Key,
-    values: Values,
-    needed: NeededGroups,
-) -> (groups: BoxedChain<RecordBatch>)
-    requires
-        can_be_grouped(chain, key, values),
-        needed matches NeededGroups::Largest { slot, limit, .. } ==> {
-            &&& limit > 0
-            &&& slot < values.functions().len()
-            &&& values.can_find_largest(slot as int)
-        },
-    ensures
-        groups.worker_count() == chain.worker_count(),
-        sends_types(groups, types_of_key(key) + values.output_types()),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            groups.can_send(sent, is_finished) ==> {
-                &&& sent.len() == chain.worker_count()
-                &&& {
-                    ||| !is_finished && rows_of_workers(sent).len() == 0
-                    ||| exists|all_groups: Rows| #[trigger]
-                        are_groups_of(all_groups, chain, key, values) && {
-                            &&& rows_of_workers(sent).subset_of(all_groups)
-                            &&& is_finished ==> needed.are_in(
-                                rows_of_workers(sent),
-                                all_groups,
-                                key.key_columns().len(),
-                            )
-                        }
-                }
-            },
-{
-    trusted_body!({
-        let batches = RecordBatchOperatorSpec::from_spec(chain);
-        let needed = needed.into_dispatch();
-        group_on_dispatch(batches, key, values, Some(needed)).into_spec()
-    })
-}
+        groups.worker_count() == input.worker_count(),
+        ({
+            let grouping = grouping_of::<Key, Values>(key_cols@, value_slots@, key_config);
+            &&& sends_types(groups, grouping.output_types())
+            &&& forall|types: Seq<Type>| #[trigger]
+                can_be_grouped(input, types, grouping, output_limit) ==> sends_groups(
+                    groups,
+                    input,
+                    types,
+                    grouping,
+                    output_limit,
+                )
+        }),
+;
 
 } // verus!

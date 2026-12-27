@@ -33,12 +33,13 @@ pub assume_specification[ <Type as Clone>::clone ](column_type: &Type) -> (copy:
 #[verifier::external_body]
 pub struct ExDataType(DataType);
 
-/// The type that Arrow has for the columns of a `column_type`.
-pub uninterp spec fn arrow_type(column_type: Type) -> DataType;
+/// The type that `physical_arrow_type` was called with to get `data_type`. Arrow has the same
+/// type for some of them.
+pub uninterp spec fn pivot_type(data_type: DataType) -> Type;
 
 pub assume_specification[ physical_arrow_type ](column_type: &Type) -> (data_type: DataType)
     ensures
-        data_type == arrow_type(*column_type),
+        pivot_type(data_type) == *column_type,
 ;
 
 #[verifier::external_type_specification]

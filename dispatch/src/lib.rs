@@ -148,11 +148,12 @@ pub use operations::unary::{
 pub use operations::unary::{WindowFunction, WindowRowLimit, WindowSpec};
 pub use operations::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
-    CountValidSlot, Distinct, Dynamic, Fold, GroupLimit, HashOnlyIntKeyExtractor, IntCell,
+    CountValidSlot, Distinct, Dynamic, F64Cell, Fold, GroupLimit, HashOnlyIntKeyExtractor, IntCell,
     IntKeyExtractor, IntPairKeyExtractor, IntRead, IntStrKeyExtractor, KeyExtractor, Max, MaxSlot,
-    Min, MinSlot, NoRead, Nullary, NullaryFactory, NullaryOperatorFactory, OneShotNullaryFactory,
-    OpTuple, Operator, OrderBy, Pair, Read, Result as OperatorResult, RowKeyExtractor,
-    RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, ValidRead, WideSum,
+    Min, MinSlot, NoKeyConfig, NoRead, NoSeenMask, Nullary, NullaryFactory, NullaryOperatorFactory,
+    OneShotNullaryFactory, OpTuple, Operator, OrderBy, Pair, Read, Result as OperatorResult,
+    RowKeyExtractor, RowKeySchema, SeenMask, StrMax, StrMin, StrRead, StringCell,
+    StringKeyExtractor, Sum, SumSlot, ValidRead, WideCell, WideSum,
 };
 pub use operations::{
     ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,
@@ -703,7 +704,7 @@ mod tests {
                     arrow_schema::DataType::Int64,
                 )],
                 None,
-                (),
+                NoKeyConfig,
             )
             .collect()
             .unwrap();
