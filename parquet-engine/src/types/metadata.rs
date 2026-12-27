@@ -396,7 +396,8 @@ pub struct QueryRowGroupMetadata {
     deleted_rows: DeletedRows,
     /// The row group's global index — its position in the table's flat
     /// `row_groups` list, which is how the materializer addresses it back.
-    /// The stages of a scan tell its row groups apart by it.
+    /// A row group of a delete file holds the delete file's id here, which
+    /// the stage that collects its positions looks the delete file up by.
     pub row_group_index: usize,
     /// Position in the producer's request queue when reads share a release order.
     /// Ordinary scans have no release order and ignore this field.
