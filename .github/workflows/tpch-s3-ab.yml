@@ -237,9 +237,27 @@ jobs:
           echo "launched A/B run on the box"
           sleep 10
 
+          # The log's last lines, then the box's memory and load, then the
+          # commands holding the most resident memory, each with how many
+          # processes of it run.
+          show_box_progress() {
+            ssh box bash -s <<'PROGRESS' 2>/dev/null || true
+          tail -n 2 /tmp/ab.log
+          echo "box $(date -u +%H:%M:%S) UTC: $(free -m | sed -n 2p | tr -s ' ') load $(cut -d' ' -f1-4 /proc/loadavg)"
+          ps -eo rss=,comm= | awk '{mib[$2] += $1 / 1024; count[$2]++} END {for (command in mib) printf "%d MiB in %d %s\n", mib[command], count[command], command}' | sort -rn | head -4 | paste -sd';'
+          PROGRESS
+          }
+          # The processes the box's kernel killed for want of memory.
+          show_box_kills() {
+            ssh box 'sudo dmesg | grep -i -E "out of memory|oom-kill|killed process" | tail -20' || true
+          }
+
           # Poll: liveness first, then the sentinel; the EXIT trap writes the
           # sentinel before the process dies, so "pid gone + no sentinel" only
-          # means an untrappable kill.
+          # means an untrappable kill. A box that does not answer a poll is
+          # unreachable for that poll, and the run goes on until it has
+          # answered none of 30 polls in a row.
+          unreachable_polls=0
           while true; do
             state=$(ssh box '
               if kill -0 "$(cat /tmp/bench-tpch-s3-ab.pid 2>/dev/null)" 2>/dev/null; then
@@ -248,15 +266,26 @@ jobs:
                 echo done
               else
                 echo dead
-              fi')
+              fi') || state=unreachable
             case "$state" in
               done) break ;;
               dead)
                 echo "::error::A/B process vanished without a sentinel (likely OOM/kill)."
                 ssh box 'tail -n 60 /tmp/ab.log' || true
+                show_box_kills
                 exit 1 ;;
+              alive)
+                unreachable_polls=0
+                show_box_progress
+                sleep 20 ;;
               *)
-                ssh box 'tail -n 2 /tmp/ab.log' 2>/dev/null || true
+                unreachable_polls=$((unreachable_polls + 1))
+                echo "$(date -u +%H:%M:%S) UTC: the box did not answer a poll, $unreachable_polls in a row"
+                if [ "$unreachable_polls" -ge 30 ]; then
+                  echo "::error::The box answered none of 30 polls in a row."
+                  show_box_kills
+                  exit 1
+                fi
                 sleep 20 ;;
             esac
           done
