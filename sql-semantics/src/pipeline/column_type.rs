@@ -10,7 +10,8 @@ use crate::pipeline::column_value::{
 };
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
-use planner::types::{StructField, Type};
+use arrow_schema::{DataType, Field};
+use planner::types::{StructField, Type, physical_arrow_type};
 #[cfg(verus_only)]
 use vstd::arithmetic::power::pow;
 use vstd::prelude::*;
@@ -27,6 +28,38 @@ pub assume_specification[ <Type as Clone>::clone ](column_type: &Type) -> (copy:
     ensures
         copy == *column_type,
 ;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExDataType(DataType);
+
+/// The type that Arrow has for the columns of a `column_type`.
+pub uninterp spec fn arrow_type(column_type: Type) -> DataType;
+
+pub assume_specification[ physical_arrow_type ](column_type: &Type) -> (data_type: DataType)
+    ensures
+        data_type == arrow_type(*column_type),
+;
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExField(Field);
+
+/// The type of the column that `field` describes.
+pub uninterp spec fn field_type(field: Field) -> Type;
+
+pub open spec fn field_types(fields: Seq<Field>) -> Seq<Type> {
+    fields.map_values(|field: Field| field_type(field))
+}
+
+/// Describes a column that can have NULLs.
+#[verifier::external_body]
+pub fn create_field(name: &str, column_type: &Type) -> (field: Field)
+    ensures
+        field_type(field) == *column_type,
+{
+    Field::new(name, physical_arrow_type(column_type), true)
+}
 
 /// Whether `column` of `row` is NULL or a value of `column_type`.
 pub open spec fn is_null_or_value(row: Row, column: int, column_type: Type) -> bool {

@@ -1,4 +1,4 @@
-//! Sorts rows with pivot's own `ORDER BY`, called from a chain.
+//! What the proofs take for granted about pivot's own `ORDER BY`.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
@@ -6,9 +6,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Float64Array, Int64Array,
     RecordBatch, StringViewArray, TimestampMicrosecondArray,
 };
-use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
-use sql_semantics::pipeline::chain::BoxedChain;
-use sql_semantics::pipeline::sort::{self, SortColumn};
+use dispatch::{Dispatch, OrderBy, RecordBatchOperatorSpec, values_input};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -18,7 +16,7 @@ const BATCH_ROWS: usize = 10_000;
 /// Runs `add_sort` on a table of `columns` and the number of each row. Returns the numbers.
 fn sort_rows(
     columns: Vec<ArrayRef>,
-    add_sort: impl FnOnce(BoxedChain<RecordBatch>) -> BoxedChain<RecordBatch>,
+    add_sort: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
 ) -> Vec<i64> {
     let dispatch = Dispatch::spin_up(4, 512, None);
     let row_count = columns[0].len();
@@ -29,10 +27,9 @@ fn sort_rows(
     let starts = (0..row_count).step_by(BATCH_ROWS);
     let batches = starts.map(|start| rows.slice(start, BATCH_ROWS.min(row_count - start)));
     let batches: Vec<_> = batches.collect();
-    let chain = values_input(dispatch.dispatcher(), batches).boxed();
+    let chain = RecordBatchOperatorSpec::from_spec(values_input(dispatch.dispatcher(), batches));
 
-    let sorted = RecordBatchOperatorSpec::from_spec(add_sort(chain));
-    let sorted = sorted.keep_order().collect().unwrap();
+    let sorted = add_sort(chain).collect().unwrap();
 
     dispatch.exit();
     let numbers = sorted.iter().flat_map(|batch| {
@@ -42,17 +39,9 @@ fn sort_rows(
     numbers.collect()
 }
 
-fn sort_column(column: usize, is_descending: bool, has_nulls_first: bool) -> SortColumn {
-    SortColumn {
-        column,
-        is_descending,
-        has_nulls_first,
-    }
-}
-
 /// How two values that can be NULL compare for a `column`.
-fn compare<T: Ord>(column: SortColumn, left: Option<T>, right: Option<T>) -> Ordering {
-    let null_order = match column.has_nulls_first {
+fn compare<T: Ord>(column: &OrderBy, left: Option<T>, right: Option<T>) -> Ordering {
+    let null_order = match column.nulls_first() {
         true => Ordering::Less,
         false => Ordering::Greater,
     };
@@ -60,7 +49,7 @@ fn compare<T: Ord>(column: SortColumn, left: Option<T>, right: Option<T>) -> Ord
         (None, None) => Ordering::Equal,
         (None, Some(_)) => null_order,
         (Some(_), None) => null_order.reverse(),
-        (Some(left), Some(right)) if column.is_descending => right.cmp(&left),
+        (Some(left), Some(right)) if column.descending() => right.cmp(&left),
         (Some(left), Some(right)) => left.cmp(&right),
     }
 }
@@ -77,22 +66,24 @@ fn sorts_by_several_columns_with_nulls() {
             Arc::new(StringViewArray::from_iter(numbers.clone().map(team))),
             Arc::new(Int64Array::from_iter(numbers.clone().map(size))),
         ];
-        let by_team = sort_column(0, is_descending, has_nulls_first);
-        let by_size = sort_column(1, !is_descending, has_nulls_first);
+        let by_team = OrderBy::new(0, is_descending, has_nulls_first);
+        let by_size = OrderBy::new(1, !is_descending, has_nulls_first);
         // No two rows have the same number, so there is one right order.
-        let keys = vec![by_team, by_size, sort_column(2, true, false)];
+        let keys = vec![
+            by_team.clone(),
+            by_size.clone(),
+            OrderBy::new(2, true, false),
+        ];
 
-        let all = sort_rows(columns.clone(), |chain| {
-            sort::sort_rows(chain, keys.clone())
-        });
+        let all = sort_rows(columns.clone(), |chain| chain.order_by(keys.clone()));
         let page = sort_rows(columns, |chain| {
-            sort::sort_with_limit(chain, keys, 100, 8_500)
+            chain.order_by_limit_offset(keys, 100, 8_500, None)
         });
 
         let mut expected: Vec<i64> = numbers.clone().collect();
         expected.sort_by(|&left, &right| {
-            compare(by_team, team(left), team(right))
-                .then(compare(by_size, size(left), size(right)))
+            compare(&by_team, team(left), team(right))
+                .then(compare(&by_size, size(left), size(right)))
                 .then(right.cmp(&left))
         });
         assert_eq!(page, expected[8_500..8_600]);
@@ -112,17 +103,17 @@ fn sorts_values_of_each_type() {
     ];
 
     for column in columns {
-        let by_column = vec![sort_column(0, false, false)];
+        let by_column = vec![OrderBy::new(0, false, false)];
         let expected = match column.null_count() > 0 {
             true => [1, 0, 2],
             false => [1, 2, 0],
         };
 
         let all = sort_rows(vec![column.clone()], |chain| {
-            sort::sort_rows(chain, by_column.clone())
+            chain.order_by(by_column.clone())
         });
         let first = sort_rows(vec![column], |chain| {
-            sort::sort_with_limit(chain, by_column, 2, 0)
+            chain.order_by_limit_offset(by_column, 2, 0, None)
         });
 
         assert_eq!(all, expected);
@@ -137,10 +128,10 @@ fn returns_as_many_of_the_equal_rows_as_the_limit_says() {
         let values = (0..ROW_COUNT).map(value);
         vec![Arc::new(Int64Array::from_iter_values(values))]
     };
-    let by_value = || vec![sort_column(0, true, false)];
+    let by_value = || vec![OrderBy::new(0, true, false)];
 
     let rows = sort_rows(columns(), |chain| {
-        sort::sort_with_limit(chain, by_value(), 200, ROW_COUNT as usize / 3 - 50)
+        chain.order_by_limit_offset(by_value(), 200, ROW_COUNT as usize / 3 - 50, None)
     });
 
     let values: Vec<i64> = rows.iter().map(|&row| value(row)).collect();
@@ -152,11 +143,11 @@ fn a_page_can_be_empty_or_end_early() {
     let columns = || -> Vec<ArrayRef> { vec![Arc::new(Int64Array::from(vec![5, 4, 3]))] };
     let sort = |row_count, skipped| {
         sort_rows(columns(), |chain| {
-            sort::sort_with_limit(
-                chain,
-                vec![sort_column(0, false, false)],
+            chain.order_by_limit_offset(
+                vec![OrderBy::new(0, false, false)],
                 row_count,
                 skipped,
+                None,
             )
         })
     };
@@ -173,11 +164,11 @@ fn a_page_can_be_empty_or_end_early() {
 #[test]
 fn sorts_no_rows() {
     let columns = || -> Vec<ArrayRef> { vec![Arc::new(Int64Array::from(Vec::<i64>::new()))] };
-    let by_column = || vec![sort_column(0, false, false)];
+    let by_column = || vec![OrderBy::new(0, false, false)];
 
-    let all = sort_rows(columns(), |chain| sort::sort_rows(chain, by_column()));
+    let all = sort_rows(columns(), |chain| chain.order_by(by_column()));
     let first = sort_rows(columns(), |chain| {
-        sort::sort_with_limit(chain, by_column(), 1, 0)
+        chain.order_by_limit_offset(by_column(), 1, 0, None)
     });
 
     assert!(all.is_empty() && first.is_empty());

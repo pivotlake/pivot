@@ -1,22 +1,24 @@
-//! Joins rows with pivot's own joins, called from a chain.
+//! What the proofs take for granted about pivot's own joins.
 
 use arrow_array::{
     ArrayRef, Date32Array, Decimal64Array, Decimal128Array, Int32Array, Int64Array, RecordBatch,
     StringViewArray, TimestampMicrosecondArray, UInt8Array,
 };
 use arrow_cast::display::array_value_to_string;
-use dispatch::{Dispatch, RecordBatchOperatorSpec, UnaryError, values_input};
-use planner::types::Type;
-use sql_semantics::pipeline::batch::Batch;
-use sql_semantics::pipeline::chain::BoxedChain;
-use sql_semantics::pipeline::join::{
-    JoinInput, JoinKind, PairCondition, PairFilter, join, join_with_condition, range_join,
+use arrow_schema::{DataType, Field};
+use dispatch::{
+    Dispatch, JoinKind, JoinSpec, RangeCompare, RangeJoinSpec, RecordBatchOperatorSpec, UnaryError,
+    values_input,
 };
+use planner::types::{Type, physical_arrow_type};
+use sql_semantics::pipeline::batch::Batch;
+use sql_semantics::pipeline::column_type::create_field;
+use sql_semantics::pipeline::join::{PairFilter, create_residual};
 use sql_semantics::pipeline::new_column::ColumnBuilder;
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
-use sql_semantics::sql::compare_type::CompareType;
 use std::slice;
 use std::sync::Arc;
+use vstd::prelude::Ghost;
 
 const BATCH_ROWS: usize = 1_000;
 
@@ -31,29 +33,28 @@ const KINDS: [JoinKind; 8] = [
     JoinKind::ProbeMark,
 ];
 
-fn create_chain(dispatch: &Dispatch, columns: &[ArrayRef]) -> BoxedChain<RecordBatch> {
+fn create_chain(dispatch: &Dispatch, columns: &[ArrayRef]) -> RecordBatchOperatorSpec {
     let columns = columns.iter().cloned().enumerate();
     let columns = columns.map(|(i, column)| (i.to_string(), column, true));
     let rows = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
     let starts = (0..rows.num_rows()).step_by(BATCH_ROWS);
     let batches = starts.map(|start| rows.slice(start, BATCH_ROWS.min(rows.num_rows() - start)));
     let batches: Vec<_> = batches.collect();
-    values_input(dispatch.dispatcher(), batches).boxed()
+    RecordBatchOperatorSpec::from_spec(values_input(dispatch.dispatcher(), batches))
 }
 
 /// Joins two tables. Returns the values of each row as text, in the order of the texts.
 fn join_tables(
     probe: &[ArrayRef],
     build: &[ArrayRef],
-    add_join: impl FnOnce(BoxedChain<RecordBatch>, BoxedChain<RecordBatch>) -> BoxedChain<RecordBatch>,
+    add_join: impl FnOnce(RecordBatchOperatorSpec, RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
 ) -> Vec<String> {
     let dispatch = Dispatch::spin_up(4, 512, None);
     let joined = add_join(
         create_chain(&dispatch, probe),
         create_chain(&dispatch, build),
     );
-    let batches = RecordBatchOperatorSpec::from_spec(joined);
-    let batches = batches.collect().unwrap();
+    let batches = joined.collect().unwrap();
     let mut rows = Vec::new();
     for batch in &batches {
         for row in 0..batch.num_rows() {
@@ -70,7 +71,7 @@ fn join_tables(
 /// The rows of a join of two tables that have `probe_count` and `build_count` rows, as the
 /// numbers of the rows. `matches` says whether two rows match, or `None` if that is NULL.
 fn find_expected(
-    kind: JoinKind,
+    kind: &JoinKind,
     probe_count: i64,
     build_count: i64,
     matches: impl Fn(i64, i64) -> Option<bool>,
@@ -135,13 +136,9 @@ fn find_expected(
     rows
 }
 
-/// The numbers of the rows are in column 0. A join sends those of the inputs that it can send.
-fn create_inputs(kind: JoinKind, key_types: &[Type]) -> (JoinInput, JoinInput) {
-    let create_input = |is_sent: bool| JoinInput {
-        column_types: [&[Type::Int64], key_types].concat(),
-        keys: (1..=key_types.len()).collect(),
-        output: if is_sent { vec![0] } else { Vec::new() },
-    };
+/// A join on columns 1 and up. The numbers of the rows are in column 0, and a join sends those of
+/// the inputs that it can send.
+fn create_spec(kind: &JoinKind, key_count: usize) -> JoinSpec {
     let sends_probe = !matches!(kind, JoinKind::BuildSemi | JoinKind::BuildAnti);
     let sends_build = matches!(
         kind,
@@ -151,7 +148,27 @@ fn create_inputs(kind: JoinKind, key_types: &[Type]) -> (JoinInput, JoinInput) {
             | JoinKind::BuildSemi
             | JoinKind::BuildAnti
     );
-    (create_input(sends_probe), create_input(sends_build))
+    let list_columns = |is_sent: bool| if is_sent { vec![0] } else { Vec::new() };
+    JoinSpec {
+        kind: kind.clone(),
+        probe_key_indices: (1..=key_count).collect(),
+        build_key_indices: (1..=key_count).collect(),
+        probe_output_indices: list_columns(sends_probe),
+        build_output_indices: list_columns(sends_build),
+        probe_fields: create_number_fields(sends_probe),
+        build_fields: create_number_fields(sends_build),
+        residual_filters: None,
+        build_filters: Vec::new(),
+    }
+}
+
+fn create_number_fields(is_sent: bool) -> Vec<Field> {
+    let field = is_sent.then(|| create_field("number", &Type::Int64));
+    field.into_iter().collect()
+}
+
+fn list_data_types(key_types: &[Type]) -> Vec<DataType> {
+    key_types.iter().map(physical_arrow_type).collect()
 }
 
 fn number_rows(row_count: i64) -> ArrayRef {
@@ -173,13 +190,13 @@ fn joins_on_a_key_with_nulls() {
         let keys = Int64Array::from_iter((0..build_count).map(build_key));
         let build: Vec<ArrayRef> = vec![number_rows(build_count), Arc::new(keys)];
         for kind in KINDS {
-            let (probe_input, build_input) = create_inputs(kind, &[Type::Int64]);
+            let spec = create_spec(&kind, 1);
 
             let rows = join_tables(&probe, &build, |probe, build| {
-                join(probe, build, kind, probe_input, build_input)
+                probe.join(build, &[DataType::Int64], spec)
             });
 
-            let expected = find_expected(kind, 3_000, build_count, |probe, build| {
+            let expected = find_expected(&kind, 3_000, build_count, |probe, build| {
                 are_equal(probe_key(probe), build_key(build))
             });
             assert_eq!(rows, expected, "{kind:?} with {build_count} build rows");
@@ -199,16 +216,17 @@ fn joins_on_several_keys() {
         ]
     };
     for kind in KINDS {
-        if kind == JoinKind::ProbeMark {
+        if matches!(kind, JoinKind::ProbeMark) {
             continue;
         }
-        let (probe_input, build_input) = create_inputs(kind, &[Type::Utf8, Type::Int32]);
+        let key_types = list_data_types(&[Type::Utf8, Type::Int32]);
+        let spec = create_spec(&kind, 2);
 
         let rows = join_tables(&create_table(2_500), &create_table(120), |probe, build| {
-            join(probe, build, kind, probe_input, build_input)
+            probe.join(build, &key_types, spec)
         });
 
-        let expected = find_expected(kind, 2_500, 120, |probe, build| {
+        let expected = find_expected(&kind, 2_500, 120, |probe, build| {
             let is_same_team = are_equal(team(probe), team(build))?;
             Some(is_same_team && are_equal(size(probe), size(build))?)
         });
@@ -253,10 +271,11 @@ fn joins_on_keys_of_each_type() {
     ];
     for (key, key_type) in keys {
         let table = [number_rows(3), key];
-        let (probe_input, build_input) = create_inputs(JoinKind::Inner, slice::from_ref(&key_type));
+        let key_types = list_data_types(slice::from_ref(&key_type));
+        let spec = create_spec(&JoinKind::Inner, 1);
 
         let rows = join_tables(&table, &table, |probe, build| {
-            join(probe, build, JoinKind::Inner, probe_input, build_input)
+            probe.join(build, &key_types, spec)
         });
 
         assert_eq!(rows, ["0,0", "1,1", "1,2", "2,1", "2,2"], "{key_type:?}");
@@ -295,25 +314,26 @@ fn joins_on_a_key_and_another_condition() {
         ]
     };
     for kind in KINDS {
-        if kind == JoinKind::ProbeMark {
+        if matches!(kind, JoinKind::ProbeMark) {
             continue;
         }
-        let (mut probe_input, mut build_input) = create_inputs(kind, &[Type::Int64]);
-        probe_input.column_types.push(Type::Int64);
-        build_input.column_types.push(Type::Int64);
-        let condition = PairCondition {
-            create: || FirstIsLess {
-                allocator: SlabAllocator::new(false),
-            },
-            probe_columns: vec![2],
-            build_columns: vec![2],
+        let create_filter = || FirstIsLess {
+            allocator: SlabAllocator::new(false),
         };
+        let mut spec = create_spec(&kind, 1);
+        spec.residual_filters = Some(create_residual(
+            create_filter,
+            vec![2],
+            vec![2],
+            Ghost::assume_new(),
+            Ghost::assume_new(),
+        ));
 
         let rows = join_tables(&create_table(2_500), &create_table(60), |probe, build| {
-            join_with_condition(probe, build, kind, probe_input, build_input, condition)
+            probe.join(build, &[DataType::Int64], spec)
         });
 
-        let expected = find_expected(kind, 2_500, 60, |probe, build| {
+        let expected = find_expected(&kind, 2_500, 60, |probe, build| {
             Some(key(probe) == key(build) && start(probe)? < start(build)?)
         });
         assert_eq!(rows, expected, "{kind:?}");
@@ -329,19 +349,27 @@ fn joins_on_keys_that_are_less_or_greater() {
     let keys = Int64Array::from_iter((0..30).map(build_key));
     let build: Vec<ArrayRef> = vec![number_rows(30), Arc::new(keys)];
     let comparisons = [
-        (CompareType::Less, i64::lt as fn(&i64, &i64) -> bool),
-        (CompareType::LessEqual, i64::le),
-        (CompareType::Greater, i64::gt),
-        (CompareType::GreaterEqual, i64::ge),
+        (RangeCompare::Less, i64::lt as fn(&i64, &i64) -> bool),
+        (RangeCompare::LessEq, i64::le),
+        (RangeCompare::Greater, i64::gt),
+        (RangeCompare::GreaterEq, i64::ge),
     ];
     for (compare_type, compare) in comparisons {
-        let (probe_input, build_input) = create_inputs(JoinKind::Inner, &[Type::Int64]);
+        let spec = RangeJoinSpec {
+            probe_key_index: 1,
+            build_key_index: 1,
+            compare: compare_type,
+            probe_output_indices: vec![0],
+            build_output_indices: vec![0],
+            probe_fields: create_number_fields(true),
+            build_fields: create_number_fields(true),
+        };
 
         let rows = join_tables(&probe, &build, |probe, build| {
-            range_join(probe, build, probe_input, compare_type, build_input)
+            probe.range_join(build, &DataType::Int64, spec)
         });
 
-        let expected = find_expected(JoinKind::Inner, 2_000, 30, |probe, build| {
+        let expected = find_expected(&JoinKind::Inner, 2_000, 30, |probe, build| {
             Some(compare(&probe_key(probe)?, &build_key(build)?))
         });
         assert_eq!(rows, expected, "{compare_type:?}");
