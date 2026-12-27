@@ -7,7 +7,11 @@
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
+#[cfg(verus_only)]
+use crate::pipeline::chain::sends_types;
 use crate::pipeline::chain::{Chain, ReturnsToWorker, VerifiedOperatorFactory};
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{OperatorDefinition, SendsRows, VerifiedOperator};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{Taken, items_sent, items_taken};
@@ -158,9 +162,14 @@ impl<P: Page, R: DecodeRange> OperatorDefinition<P, R> for CutRequestsDefinition
     }
 }
 
-/// What the page decoder does: it sends the rows of each range.
-pub open spec fn decodes_ranges<R: DecodeRange>() -> SendsRows<R> {
-    SendsRows { domain: |range: R| true, rows_of: |range: R| range.rows() }
+/// What the page decoder does: it sends the rows of each range. The columns of the table have
+/// `column_types`.
+pub open spec fn decodes_ranges<R: DecodeRange>(column_types: Seq<ColumnType>) -> SendsRows<R> {
+    SendsRows {
+        domain: |range: R| true,
+        rows_of: |range: R| range.rows(),
+        types_of: |range: R| pick_columns(column_types, range.request().columns),
+    }
 }
 
 /// A table that can be scanned, and the operators of its scan.
@@ -177,6 +186,9 @@ pub trait Table: Sized {
 
     /// The rows of each row group. Only proofs use it.
     spec fn row_groups(&self) -> Seq<Seq<Row>>;
+
+    /// The type of each column, the same in all row groups. Only proofs use it.
+    spec fn column_types(&self) -> Seq<ColumnType>;
 
     /// How many workers scan the table.
     spec fn worker_count(&self) -> nat;
@@ -207,6 +219,7 @@ pub trait Table: Sized {
     >)
         requires
             columns.len() > 0,
+            has_columns(self.column_types(), columns@),
             forall|row_group: int, row: int|
                 0 <= row_group < self.row_groups().len() && 0 <= row
                     < self.row_groups()[row_group].len() ==> has_columns(
@@ -221,6 +234,7 @@ pub trait Table: Sized {
                 ),
         ensures
             rows.worker_count() == self.worker_count(),
+            sends_types(rows, pick_columns(self.column_types(), columns@)),
             forall|sent: Seq<Seq<Self::Batch>>, is_finished: bool| #[trigger]
                 rows.can_send(sent, is_finished) ==> {
                     let all = project(table_rows(self.row_groups()), read_columns(columns@));
@@ -296,7 +310,7 @@ pub trait Table: Sized {
             factories.len() == self.worker_count(),
             forall|w: int|
                 0 <= w < factories.len() ==> (#[trigger] factories[w]).creates(
-                    decodes_ranges::<Self::Range>(),
+                    decodes_ranges::<Self::Range>(self.column_types()),
                 ),
     ;
 }

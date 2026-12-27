@@ -1,19 +1,19 @@
 //! Pivot's own `GROUP BY`, for a chain to use like any other operator.
 //!
-//! It is faster the more it knows: how wide a key is, that a column has no NULL, or that a
+//! It is faster the more it knows: which type a key has, that a column has no NULL, or that a
 //! sum fits 64 bits. A chain picks what it wants by the types it passes, and has to prove what
 //! they need. What `GROUP BY` returns is what `aggregate_to_any` says, for any of them.
 //!
 //! - `keys` has what rows can be grouped by, and `slots` which functions there are.
 //!   `slot_list` has the same for a list of functions, over columns of any type.
 //! - `limit` says which groups are needed if a `LIMIT` comes after it.
-//! - `column_type` says what the columns hold that they read.
+//! - `integer_value` has the values that it keeps as integers.
 //! - `on_dispatch` is the code behind it.
 //!
 //! A count always fits its 64 bits, and a sum an `i128`: no query has 2^60 rows.
 
 #[cfg_attr(verus_only, verus::trusted)]
-pub mod column_type;
+pub mod integer_value;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod keys;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -27,10 +27,16 @@ pub mod slots;
 
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::Chain;
+#[cfg(verus_only)]
+use crate::pipeline::chain::sends_types;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::group_by::keys::GroupKey;
+#[cfg(verus_only)]
+use crate::pipeline::group_by::keys::{columns_of_key, key_can_hold, key_can_read, types_of_key};
 use crate::pipeline::group_by::limit::NeededGroups;
 #[cfg(not(verus_only))]
-use crate::pipeline::group_by::on_dispatch::{SlotOnDispatch, group_on_dispatch};
+use crate::pipeline::group_by::on_dispatch::group_on_dispatch;
 use crate::pipeline::group_by::slots::AggregateSlots;
 #[cfg(verus_only)]
 use crate::query::rows_of_workers;
@@ -41,7 +47,7 @@ use crate::sql::operator::read_columns;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Rows};
 #[cfg(not(verus_only))]
-use dispatch::{AggregationValue, Distinct};
+use dispatch::{AggregationSlot, AggregationValue, Distinct};
 use vstd::prelude::*;
 
 verus! {
@@ -56,7 +62,14 @@ pub trait GroupValues: Sized {
     /// Whether pivot has all of these functions.
     spec fn is_supported(&self) -> bool;
 
-    spec fn can_read(&self, row: Row) -> bool;
+    /// Whether the functions can read batches whose columns have `types`.
+    spec fn can_read(&self, types: Seq<ColumnType>) -> bool;
+
+    /// The types of the columns with their results.
+    spec fn output_types(&self) -> Seq<ColumnType>;
+
+    /// Whether the values they read from `row` are ones that they were told to expect.
+    spec fn can_hold(&self, row: Row) -> bool;
 
     spec fn have_room(&self, rows: Rows) -> bool;
 
@@ -64,7 +77,7 @@ pub trait GroupValues: Sized {
     spec fn can_find_largest(&self, slot: int) -> bool;
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch>;
+    fn into_dispatch(self) -> Vec<AggregationSlot>;
 }
 
 /// No function at all: each group is just its key, as `SELECT DISTINCT` returns it.
@@ -82,7 +95,15 @@ impl GroupValues for NoValues {
         true
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        true
+    }
+
+    open spec fn output_types(&self) -> Seq<ColumnType> {
+        seq![]
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
         true
     }
 
@@ -95,7 +116,7 @@ impl GroupValues for NoValues {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+    fn into_dispatch(self) -> Vec<AggregationSlot> {
         vec![]
     }
 }
@@ -117,8 +138,16 @@ impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
         self.slots.is_supported()
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
-        self.slots.can_read(row) && self.slots.read_no_null(row)
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        self.slots.can_read(types)
+    }
+
+    open spec fn output_types(&self) -> Seq<ColumnType> {
+        self.slots.output_types()
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
+        self.slots.can_hold(row) && self.slots.read_no_null(row)
     }
 
     open spec fn have_room(&self, rows: Rows) -> bool {
@@ -130,7 +159,7 @@ impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+    fn into_dispatch(self) -> Vec<AggregationSlot> {
         self.slots.into_dispatch()
     }
 }
@@ -152,8 +181,16 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
         self.slots.is_supported()
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
-        self.slots.can_read(row)
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        self.slots.can_read(types)
+    }
+
+    open spec fn output_types(&self) -> Seq<ColumnType> {
+        self.slots.output_types()
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
+        self.slots.can_hold(row)
     }
 
     open spec fn have_room(&self, rows: Rows) -> bool {
@@ -165,7 +202,7 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+    fn into_dispatch(self) -> Vec<AggregationSlot> {
         self.slots.into_dispatch()
     }
 }
@@ -176,15 +213,18 @@ pub open spec fn can_be_grouped<B: Batch + Send + 'static, Key: GroupKey, Values
     key: Key,
     values: Values,
 ) -> bool {
-    &&& key.columns().len() > 0
+    &&& key.key_columns().len() > 0
+    &&& key.is_supported()
     &&& values.is_supported()
+    &&& exists|types: Seq<ColumnType>| #[trigger]
+        sends_types(input, types) && key_can_read(key, types) && values.can_read(types)
     &&& forall|taken: Seq<Seq<B>>|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
             ==> values.have_room(rows_of_workers(taken))
     &&& forall|taken: Seq<Seq<B>>, row: Row|
         taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
-            && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key.can_hold(row)
-            && values.can_read(row)
+            && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key_can_hold(key, row)
+            && values.can_hold(row)
 }
 
 /// Whether `all_groups` can be the groups of what `input` sends.
@@ -200,7 +240,7 @@ pub open spec fn are_groups_of<B: Batch + Send + 'static, Key: GroupKey, Values:
             &&& #[trigger] input.can_send(taken, true)
             &&& aggregate_to_any(
                 rows_of_workers(taken),
-                read_columns(key.columns()),
+                read_columns(columns_of_key(key)),
                 values.functions(),
             )(all_groups)
         }
@@ -216,6 +256,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
             can_be_grouped(self, key, values),
         ensures
             groups.worker_count() == self.worker_count(),
+            sends_types(groups, types_of_key(key) + values.output_types()),
             forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
                 groups.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
@@ -249,6 +290,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
             },
         ensures
             groups.worker_count() == self.worker_count(),
+            sends_types(groups, types_of_key(key) + values.output_types()),
             forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
                 groups.can_send(sent, is_finished) ==> {
                     &&& sent.len() == self.worker_count()
@@ -260,7 +302,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
                                 &&& is_finished ==> needed.are_in(
                                     rows_of_workers(sent),
                                     all_groups,
-                                    key.columns().len(),
+                                    key.key_columns().len(),
                                 )
                             }
                     }

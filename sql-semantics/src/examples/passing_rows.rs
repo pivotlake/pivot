@@ -7,8 +7,6 @@ use super::query_definition::QueryDefinition;
 use crate::facts::row_bags::{add_passing_position, are_passing_positions};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::is_null_or;
-#[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
 use crate::sql::operator::passes_all;
@@ -49,6 +47,8 @@ pub fn find_passing_positions<B: Batch>(
 ) -> (positions: Vec<u32>)
     requires
         batch.rows().len() == rows@.len(),
+        column < batch.column_types().len(),
+        batch.column_types()[column as int] is Int64,
         forall|i: int|
             0 <= i < rows@.len() ==> {
                 &&& definition.accepts(#[trigger] rows@[i])
@@ -66,12 +66,6 @@ pub fn find_passing_positions<B: Batch>(
 {
     let ghost rows = rows@;
     let ghost passes = |row: Row| passes_all(definition.conditions(), row);
-    assert forall|i: int| 0 <= i < batch.rows().len() implies is_null_or::<i64>(
-        #[trigger] batch.rows()[i],
-        column as int,
-    ) by {
-        assert(definition.accepts(rows[i]));
-    }
     let integers = batch.read_column::<i64>(column);
     let row_count = batch.count_rows();
     let mut positions: Vec<u32> = Vec::new();

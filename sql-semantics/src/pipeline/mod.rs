@@ -2,6 +2,7 @@
 //!
 //! - `batch` says what the functions on a batch do, and `column` those on one of its columns.
 //!   `arrow_batch` is the code behind them, for Arrow batches.
+//! - `column_type` lists the types that a column can have.
 //! - `bytes` hashes and compares texts.
 //! - `verified_operator` is the interface of an operator.
 //! - `new_column` writes the columns of a new batch.
@@ -25,6 +26,8 @@ pub mod chain;
 pub mod chain_after;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod column;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod column_type;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod group_by;
 #[cfg_attr(verus_only, verus::trusted)]

@@ -35,6 +35,7 @@ fn scan(
         scan.create_range_cutters(),
         scan.create_decoders(),
         Ghost::assume_new(),
+        Ghost::assume_new(),
     );
     let batches = batches.into_spec().map_each(|located| {
         let columns = located.location.request.columns().to_vec();

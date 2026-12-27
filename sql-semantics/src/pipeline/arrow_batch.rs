@@ -5,15 +5,16 @@
 use crate::pipeline::batch::{Batch, ColumnValue, Days, Microseconds, Nanoseconds};
 use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::new_column::{MAX_NEW_ROWS, NewColumn};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{OperatorError, create_error};
 use crate::sql::function::FunctionEvaluator;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal64Type, Decimal128Type};
-use arrow_array::{Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
 use dispatch::arrays::take;
 use dispatch::{OperatorSpec, RecordBatchOperatorSpec};
@@ -26,8 +27,28 @@ impl Batch for RecordBatch {
     }
 
     fn read_column<'a, T: ColumnValue<'a>>(&self, column: usize) -> Column<'a, T> {
-        let values = T::read_all(self.column(column));
-        Column { values }
+        let values = self.column(column).as_any().downcast_ref::<T::Values>();
+        let values = values.expect("a column is only read as its own type");
+        Column {
+            values: values.clone(),
+        }
+    }
+
+    fn cast_column(&self, column: usize, column_type: ColumnType) -> Result<Self, OperatorError> {
+        let data_type = column_type.data_type();
+        let mut columns = self.columns().to_vec();
+        columns[column] = convert_to_type(&columns[column], &data_type)
+            .map_err(|error| OperatorError::Operator(error.into()))?;
+        let schema = self.schema();
+        let fields = schema.fields().iter().enumerate().map(|(i, field)| {
+            if i == column {
+                Arc::new(field.as_ref().clone().with_data_type(data_type.clone()))
+            } else {
+                field.clone()
+            }
+        });
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        RecordBatch::try_new(schema, columns).map_err(|error| OperatorError::Operator(error.into()))
     }
 
     fn select_rows(
@@ -71,28 +92,7 @@ impl Batch for RecordBatch {
     }
 
     fn call_function(&self, evaluator: &mut FunctionEvaluator) -> Result<NewColumn, OperatorError> {
-        assert_eq!(self.num_columns(), evaluator.argument_types.len());
-        // The same value can be held in several ways: an integer with more bits than the
-        // function takes, for one.
-        let arguments = self
-            .columns()
-            .iter()
-            .zip(evaluator.argument_types.iter())
-            .map(|(column, argument_type)| match argument_type {
-                Some(argument_type) => convert_to_type(column, argument_type),
-                None => Ok(column.clone()),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| OperatorError::Operator(error.into()))?;
-        let fields = arguments.iter().enumerate();
-        let fields: Vec<_> = fields
-            .map(|(i, argument)| Field::new(i.to_string(), argument.data_type().clone(), true))
-            .collect();
-        let row_count = RecordBatchOptions::new().with_row_count(Some(self.num_rows()));
-        let schema = Arc::new(Schema::new(fields));
-        let arguments = RecordBatch::try_new_with_options(schema, arguments, &row_count)
-            .expect("every argument has a value for each row");
-        let results = (evaluator.evaluate)(&arguments);
+        let results = (evaluator.evaluate)(self);
         Ok(NewColumn {
             array: results.into_array(self.num_rows()),
         })
@@ -157,45 +157,6 @@ pub(crate) fn convert_to_type(
         ..CastOptions::default()
     };
     cast_with_options(column, data_type, &options)
-}
-
-/// The values of `column`, held as an `A`, whose type is `data_type`. The definition of a plan
-/// says which values a column has, but not how many bits it uses for them.
-pub(crate) fn convert_column<A: Array + Clone + 'static>(
-    column: &ArrayRef,
-    data_type: &DataType,
-) -> A {
-    if let Some(values) = column.as_any().downcast_ref::<A>() {
-        return values.clone();
-    }
-    let converted = convert_to_type(column, data_type)
-        .expect("a column is read as a type that has all its values");
-    let values = converted.as_any().downcast_ref::<A>();
-    values
-        .expect("a conversion returns the type it was asked for")
-        .clone()
-}
-
-pub(crate) fn convert_to_large_integers(column: &ArrayRef) -> Decimal128Array {
-    convert_to_scale(column, 0)
-}
-
-pub(crate) fn convert_to_decimals(column: &ArrayRef) -> Decimal128Array {
-    match column.data_type() {
-        DataType::Decimal64(_, scale) | DataType::Decimal128(_, scale) => {
-            convert_to_scale(column, *scale)
-        }
-        other => panic!("a column of {other} has no decimals"),
-    }
-}
-
-fn convert_to_scale(column: &ArrayRef, scale: i8) -> Decimal128Array {
-    let decimals = convert_column::<Decimal128Array>(
-        column,
-        &DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale),
-    );
-    assert_eq!(decimals.scale(), scale, "the column has another scale");
-    decimals
 }
 
 /// `integers` as the type that says what they count.

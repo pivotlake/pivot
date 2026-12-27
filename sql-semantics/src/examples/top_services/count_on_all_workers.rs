@@ -2,7 +2,8 @@
 
 #[cfg(verus_only)]
 use super::super::log_counts::log_rows::{
-    is_log_table, rows_in_range, scanned_columns, scanned_rows_are_log_rows,
+    has_log_types, is_log_table, log_row_types, rows_in_range, scanned_columns,
+    scanned_rows_are_log_rows,
 };
 #[cfg(verus_only)]
 use super::super::partial_results::{all_passing_rows_are_used, received_rows_were_scanned};
@@ -14,7 +15,7 @@ use super::count_services::{CountServices, PartialCounts};
 #[cfg(verus_only)]
 use super::count_services::{CountServicesDefinition, rows_counted, rows_to_count};
 #[cfg(verus_only)]
-use crate::facts::arrivals::each_item_is_in_a_list;
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 use crate::pipeline::batch::Batch;
@@ -135,6 +136,7 @@ pub fn count_on_all_workers<T: Table>(
 ) -> (counts: Chain<PartialCounts>)
     requires
         is_log_table(table.row_groups()),
+        has_log_types(table.column_types()),
         merging_worker_count > 0,
     ensures
         counts.worker_count() == table.worker_count(),
@@ -181,6 +183,7 @@ pub fn count_on_all_workers<T: Table>(
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
+            received_batches_have_types(sent, received, log_row_types());
             scanned_rows_are_log_rows(row_groups);
         }
     }

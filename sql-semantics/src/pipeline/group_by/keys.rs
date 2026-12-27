@@ -1,14 +1,13 @@
 //! What a `GROUP BY` groups rows by.
 
+use crate::pipeline::column_type::ColumnType;
 #[cfg(verus_only)]
-use crate::pipeline::batch::is_null_or;
-use crate::pipeline::group_by::column_type::{ColumnType, IntegerValue};
-#[cfg(not(verus_only))]
-use crate::pipeline::group_by::on_dispatch::ReadColumn;
+use crate::pipeline::column_type::HasColumnType;
+use crate::pipeline::group_by::integer_value::IntegerValue;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
-use arrow_array::types::{ArrowPrimitiveType, Decimal64Type, Decimal128Type};
+use arrow_array::types::{Decimal64Type, Decimal128Type};
 #[cfg(not(verus_only))]
 use arrow_schema::DataType;
 #[cfg(not(verus_only))]
@@ -21,18 +20,54 @@ use vstd::prelude::*;
 
 verus! {
 
+/// A column that rows are grouped by.
+#[derive(Clone, Copy)]
+pub struct KeyColumn {
+    pub column: usize,
+    pub column_type: ColumnType,
+    pub is_nullable: bool,
+}
+
 /// The columns that rows are grouped by, and how pivot keeps their values.
 pub trait GroupKey: Sized {
     #[cfg(not(verus_only))]
     type Extractor: KeyExtractor;
 
-    spec fn columns(&self) -> Seq<usize>;
+    spec fn key_columns(&self) -> Seq<KeyColumn>;
 
-    /// Whether this kind of key can hold the values of `row`.
-    spec fn can_hold(&self, row: Row) -> bool;
+    /// Whether this kind of key can hold columns of these types.
+    spec fn is_supported(&self) -> bool;
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, <Self::Extractor as KeyExtractor>::Config);
+    fn into_dispatch(self) -> (Vec<KeyColumn>, <Self::Extractor as KeyExtractor>::Config);
+}
+
+/// The columns that `key` reads.
+pub open spec fn columns_of_key<Key: GroupKey>(key: Key) -> Seq<usize> {
+    key.key_columns().map_values(|key: KeyColumn| key.column)
+}
+
+/// The types of the columns that `key` reads. The groups have them as well.
+pub open spec fn types_of_key<Key: GroupKey>(key: Key) -> Seq<ColumnType> {
+    key.key_columns().map_values(|key: KeyColumn| key.column_type)
+}
+
+/// Whether `key` can read batches whose columns have `types`.
+pub open spec fn key_can_read<Key: GroupKey>(key: Key, types: Seq<ColumnType>) -> bool {
+    forall|i: int|
+        0 <= i < key.key_columns().len() ==> {
+            let KeyColumn { column, column_type, .. } = #[trigger] key.key_columns()[i];
+            column < types.len() && types[column as int] == column_type
+        }
+}
+
+/// Whether `row` has a NULL only where `key` can hold one.
+pub open spec fn key_can_hold<Key: GroupKey>(key: Key, row: Row) -> bool {
+    forall|i: int|
+        0 <= i < key.key_columns().len() ==> {
+            let KeyColumn { column, is_nullable, .. } = #[trigger] key.key_columns()[i];
+            is_nullable || row[column as int] != Value::Null
+        }
 }
 
 /// One column with texts, and no NULL.
@@ -40,22 +75,32 @@ pub struct StringKey {
     pub column: usize,
 }
 
+impl StringKey {
+    pub open spec fn key_column(self) -> KeyColumn {
+        KeyColumn { column: self.column, column_type: ColumnType::Text, is_nullable: false }
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_key_column(self) -> KeyColumn {
+        KeyColumn { column: self.column, column_type: ColumnType::Text, is_nullable: false }
+    }
+}
+
 impl GroupKey for StringKey {
     #[cfg(not(verus_only))]
     type Extractor = StringKeyExtractor;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        seq![self.key_column()]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        &&& is_null_or::<&[u8]>(row, self.column as int)
-        &&& row[self.column as int] != Value::Null
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        (vec![ReadColumn { column: self.column, data_type: DataType::Utf8View }], ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        (vec![self.into_key_column()], ())
     }
 }
 
@@ -72,24 +117,32 @@ impl<T: IntegerValue> IntKey<T> {
     {
         IntKey { column, values: PhantomData }
     }
+
+    pub open spec fn key_column(self) -> KeyColumn {
+        KeyColumn { column: self.column, column_type: T::column_type(), is_nullable: false }
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_key_column(self) -> KeyColumn {
+        KeyColumn { column: self.column, column_type: T::COLUMN_TYPE, is_nullable: false }
+    }
 }
 
 impl<T: IntegerValue> GroupKey for IntKey<T> {
     #[cfg(not(verus_only))]
     type Extractor = T::Extractor;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        seq![self.key_column()]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        &&& T::is_null_or_value(row, self.column as int)
-        &&& row[self.column as int] != Value::Null
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        (vec![ReadColumn { column: self.column, data_type: T::ArrowType::DATA_TYPE }], ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        (vec![self.into_key_column()], ())
     }
 }
 
@@ -103,19 +156,17 @@ impl<A: IntegerValue, B: IntegerValue> GroupKey for IntPairKey<A, B> {
     #[cfg(not(verus_only))]
     type Extractor = IntPairKeyExtractor<A::ArrowType, B::ArrowType>;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.first.column, self.second.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        seq![self.first.key_column(), self.second.key_column()]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        self.first.can_hold(row) && self.second.can_hold(row)
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        let (mut columns, _) = self.first.into_dispatch();
-        columns.extend(self.second.into_dispatch().0);
-        (columns, ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        (vec![self.first.into_key_column(), self.second.into_key_column()], ())
     }
 }
 
@@ -129,25 +180,24 @@ impl<T: IntegerValue> GroupKey for IntStringKey<T> {
     #[cfg(not(verus_only))]
     type Extractor = IntStrKeyExtractor<T::ArrowType>;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.first.column, self.second.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        seq![self.first.key_column(), self.second.key_column()]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        self.first.can_hold(row) && self.second.can_hold(row)
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        let (mut columns, _) = self.first.into_dispatch();
-        columns.extend(self.second.into_dispatch().0);
-        (columns, ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        (vec![self.first.into_key_column(), self.second.into_key_column()], ())
     }
 }
 
-/// One column with decimals of up to 18 digits, and no NULL.
+/// One column of type `Decimal64`, and no NULL.
 pub struct Decimal64Key {
     pub column: usize,
+    pub precision: u8,
     pub scale: i8,
 }
 
@@ -155,25 +205,28 @@ impl GroupKey for Decimal64Key {
     #[cfg(not(verus_only))]
     type Extractor = IntKeyExtractor<Decimal64Type>;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        let Decimal64Key { column, precision, scale } = *self;
+        let column_type = ColumnType::Decimal64 { precision, scale };
+        seq![KeyColumn { column, column_type, is_nullable: false }]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        &&& ColumnType::Decimal64(self.scale).is_null_or_value(row, self.column as int)
-        &&& row[self.column as int] != Value::Null
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        let data_type = ColumnType::Decimal64(self.scale).data_type();
-        (vec![ReadColumn { column: self.column, data_type }], ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        let Decimal64Key { column, precision, scale } = self;
+        let column_type = ColumnType::Decimal64 { precision, scale };
+        (vec![KeyColumn { column, column_type, is_nullable: false }], ())
     }
 }
 
-/// One column with decimals of up to 38 digits, and no NULL.
+/// One column of type `Decimal128`, and no NULL.
 pub struct Decimal128Key {
     pub column: usize,
+    pub precision: u8,
     pub scale: i8,
 }
 
@@ -181,27 +234,22 @@ impl GroupKey for Decimal128Key {
     #[cfg(not(verus_only))]
     type Extractor = IntKeyExtractor<Decimal128Type>;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        seq![self.column]
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        let Decimal128Key { column, precision, scale } = *self;
+        let column_type = ColumnType::Decimal128 { precision, scale };
+        seq![KeyColumn { column, column_type, is_nullable: false }]
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
-        &&& ColumnType::Decimal128(self.scale).is_null_or_value(row, self.column as int)
-        &&& row[self.column as int] != Value::Null
+    open spec fn is_supported(&self) -> bool {
+        true
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, ()) {
-        let data_type = ColumnType::Decimal128(self.scale).data_type();
-        (vec![ReadColumn { column: self.column, data_type }], ())
+    fn into_dispatch(self) -> (Vec<KeyColumn>, ()) {
+        let Decimal128Key { column, precision, scale } = self;
+        let column_type = ColumnType::Decimal128 { precision, scale };
+        (vec![KeyColumn { column, column_type, is_nullable: false }], ())
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct KeyColumn {
-    pub column: usize,
-    pub column_type: ColumnType,
-    pub is_nullable: bool,
 }
 
 /// Any number of columns of any types but floats, written one after the other.
@@ -213,42 +261,39 @@ impl GroupKey for RowKey {
     #[cfg(not(verus_only))]
     type Extractor = RowKeyExtractor;
 
-    open spec fn columns(&self) -> Seq<usize> {
-        self.columns@.map_values(|column: KeyColumn| column.column)
+    open spec fn key_columns(&self) -> Seq<KeyColumn> {
+        self.columns@
     }
 
-    open spec fn can_hold(&self, row: Row) -> bool {
+    open spec fn is_supported(&self) -> bool {
         forall|i: int|
             0 <= i < self.columns.len() ==> {
-                let KeyColumn { column, column_type, is_nullable } = #[trigger] self.columns[i];
-                &&& !(column_type is Float)
-                &&& column_type.is_null_or_value(row, column as int)
-                &&& is_nullable || row[column as int] != Value::Null
+                let column_type = (#[trigger] self.columns[i]).column_type;
+                !column_type.is_float() && !(column_type is Other)
             }
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> (Vec<ReadColumn>, RowKeySchema) {
-        let columns: Vec<ReadColumn> = self
-            .columns
-            .iter()
-            .map(|key| ReadColumn { column: key.column, data_type: key.column_type.data_type() })
+    fn into_dispatch(self) -> (Vec<KeyColumn>, RowKeySchema) {
+        let keys = self.columns.iter();
+        let types: Vec<DataType> = keys
+            .clone()
+            .map(|key| find_written_type(key.column_type.data_type()))
             .collect();
-        let types: Vec<DataType> = columns.iter().map(|read| find_written_type(&read.data_type)).collect();
-        let nullable: Vec<bool> = self.columns.iter().map(|key| key.is_nullable).collect();
-        (columns, RowKeySchema::new(types, nullable))
+        let nullable: Vec<bool> = keys.map(|key| key.is_nullable).collect();
+        (self.columns, RowKeySchema::new(types, nullable))
     }
 }
 
 /// A row key has no booleans, days and points in time. It writes the integers that they are
 /// kept as.
 #[cfg(not(verus_only))]
-fn find_written_type(data_type: &DataType) -> DataType {
+fn find_written_type(data_type: DataType) -> DataType {
     match data_type {
         DataType::Boolean => DataType::Int8,
         DataType::Date32 => DataType::Int32,
         DataType::Timestamp(_, _) => DataType::Int64,
-        _ => data_type.clone(),
+        _ => data_type,
     }
 }
 

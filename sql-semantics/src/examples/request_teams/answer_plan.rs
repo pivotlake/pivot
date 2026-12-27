@@ -19,7 +19,8 @@ use super::keyed_rows::{KeyedRow, RowsForWorker, rows_in_item};
 use super::keyed_rows::{Request, Service};
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    plan_output, table_count,
 };
 #[cfg(verus_only)]
 use super::split_by_key::has_key;
@@ -152,6 +153,11 @@ proof fn tables_can_be_read<T: Table>(tables: Seq<T>)
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
             ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
     ensures
         has_rows_to_join::<Request>(tables[0].row_groups(), request_columns()),
         has_rows_to_join::<Service>(tables[1].row_groups(), service_columns()),
@@ -190,6 +196,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         have_same_workers(tables@),
@@ -198,6 +205,11 @@ pub fn answer_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
@@ -215,6 +227,10 @@ pub fn answer_plan<T: Table>(
     );
     proof {
         tables_can_be_read(tables@);
+        let (requested, serviced) = (tables[0].column_types(), tables[1].column_types());
+        assert(accepts_table_types(0, requested) && accepts_table_types(1, serviced));
+        assert(pick_columns(requested, request_columns()) =~= Request::row_types());
+        assert(pick_columns(serviced, service_columns()) =~= Service::row_types());
     }
     let worker_count = tables[0].count_workers();
     let columns = vec![0, 1];

@@ -273,9 +273,9 @@ impl Expression {
         let argument_types = arguments
             .iter()
             .map(Expression::result_type)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let arguments = define_expressions(&arguments, parameters)?;
-        let function = parameters.add_function(call, argument_types)?;
+        let function = parameters.add_function(call, &argument_types)?;
         let fields = [("function", function), ("arguments", arguments)];
         Ok(write_fields("Expression::Call", &fields))
     }

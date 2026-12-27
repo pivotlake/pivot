@@ -11,17 +11,18 @@ use super::keep_services::KeepServices;
 use super::keep_services::{KeepServicesDefinition, services_in};
 #[cfg(verus_only)]
 use super::log_rows::{
-    by_service, count_star, is_log_row, is_log_table, only_service, plan_counts_the_rows_in_range,
-    rows_in_range, scanned_columns, scanned_rows_are_log_rows,
+    by_service, count_star, has_log_types, is_log_row, is_log_table, log_row_types, only_service,
+    plan_counts_the_rows_in_range, rows_in_range, scanned_columns, scanned_rows_are_log_rows,
 };
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    plan_output, table_count,
 };
 #[cfg(verus_only)]
 use crate::facts::aggregated_values::one_right_value_makes_one_right_output;
 #[cfg(verus_only)]
-use crate::facts::arrivals::rows_of_workers_are_rows_of_items;
+use crate::facts::arrivals::{received_batches_have_types, rows_of_workers_are_rows_of_items};
 #[cfg(verus_only)]
 use crate::facts::group_bags::projected_rows_have_the_same_counts;
 #[cfg(verus_only)]
@@ -35,16 +36,21 @@ use crate::facts::row_bags::{
 };
 use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
-use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
+use crate::pipeline::chain::{
+    arrives_at_any_worker, have_types, operator_can_send, operators_can_send, sends_types,
+};
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::group_by::WithoutNulls;
-use crate::pipeline::group_by::column_type::ColumnType;
 use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
 use crate::pipeline::group_by::slots::CountSlot;
 #[cfg(verus_only)]
-use crate::pipeline::group_by::{GroupValues, keys::GroupKey};
+use crate::pipeline::group_by::{
+    GroupValues,
+    keys::{GroupKey, columns_of_key, key_can_hold, key_can_read},
+};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
@@ -195,8 +201,10 @@ fn keep_on_worker<B: Batch + 'static>(range: TimeRange) -> (factory: VerifiedOpe
 fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::Batch>)
     requires
         is_log_table(table.row_groups()),
+        has_log_types(table.column_types()),
     ensures
         services.worker_count() == table.worker_count(),
+        sends_types(services, seq![ColumnType::Text]),
         forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
             sent.len() == services.worker_count() && #[trigger] services.can_send(sent, is_finished)
                 ==> {
@@ -246,6 +254,7 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
+            received_batches_have_types(sent, received, log_row_types());
             scanned_rows_are_log_rows(row_groups);
         }
     }
@@ -269,6 +278,19 @@ fn read_services<T: Table>(table: &T, range: TimeRange) -> (services: Chain<T::B
             assert(arrives_at_any_worker(scanned, received, is_finished));
             kept_services_are_in_range(row_groups, range, scanned, received, sent, is_finished);
         }
+        assert forall|sent: Seq<Seq<T::Batch>>, is_finished: bool| #[trigger]
+            services.can_send(sent, is_finished) implies have_types(
+            sent,
+            seq![ColumnType::Text],
+        ) by {
+            let received = choose|received: Seq<Seq<T::Batch>>| #[trigger]
+                operators_can_send(definitions, received, sent, is_finished);
+            assert forall|w: int, i: int|
+                0 <= w < sent.len() && 0 <= i < sent[w].len() implies (
+            #[trigger] sent[w][i]).column_types() == seq![ColumnType::Text] by {
+                assert(operator_can_send(definitions[w], received[w], sent[w], is_finished));
+            }
+        }
     }
     services
 }
@@ -281,6 +303,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -288,6 +311,11 @@ pub fn answer_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
@@ -312,24 +340,30 @@ pub fn answer_plan<T: Table>(
             assert(accepts_row(0, row_groups[row_group][i]));
         }
         plan_counts_the_rows_in_range(row_groups, range);
+        assert(accepts_table_types(0, table.column_types()));
+        assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
     let services = read_services(table, range);
     let service = KeyColumn { column: 0, column_type: ColumnType::Text, is_nullable: true };
     let key = RowKey { columns: vec![service] };
     let count = WithoutNulls { slots: (CountSlot {  },) };
     proof {
-        assert(key.columns() =~= seq![0usize]);
+        assert(columns_of_key(key) =~= seq![0usize]);
+        assert(key_can_read(key, seq![ColumnType::Text]));
+        assert(count.can_read(seq![ColumnType::Text]));
         assert(count.functions() =~= count_star());
         assert forall|taken: Seq<Seq<T::Batch>>, row: Row|
             taken.len() == services.worker_count() && #[trigger] services.can_send(taken, false)
-                && #[trigger] rows_of_workers(taken).count(row) > 0 implies key.can_hold(row)
-            && count.can_read(row) by {
+                && #[trigger] rows_of_workers(taken).count(row) > 0 implies key_can_hold(
+            key,
+            row,
+        ) && count.can_hold(row) by {
             a_service_is_a_text(row_groups, range, row);
         }
-        services_are_counted_like_rows(rows_in_range(row_groups, range), key.columns());
+        services_are_counted_like_rows(rows_in_range(row_groups, range), columns_of_key(key));
         one_right_value_makes_one_right_output(
             services_in_range(row_groups, range),
-            read_columns(key.columns()),
+            read_columns(columns_of_key(key)),
             count.functions(),
         );
     }

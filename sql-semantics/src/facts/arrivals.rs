@@ -2,7 +2,10 @@
 
 use crate::facts::row_bags::{item_is_only_in_its_list, rows_of_items};
 use crate::pipeline::batch::Batch;
-use crate::pipeline::chain::{ReturnsToWorker, arrives_at_its_worker};
+use crate::pipeline::chain::{
+    ReturnsToWorker, arrives_at_any_worker, arrives_at_its_worker, have_types,
+};
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{
     Taken, all_rows, continue_history, items_sent, items_taken,
 };
@@ -192,6 +195,28 @@ pub proof fn rows_of_workers_are_rows_of_items<B: Batch>(sent: Seq<Seq<B>>)
 {
     if sent.len() > 0 {
         rows_of_workers_are_rows_of_items(sent.drop_last());
+    }
+}
+
+/// The columns of what arrives have the types of what was sent.
+pub proof fn received_batches_have_types<B: Batch>(
+    sent: Seq<Seq<B>>,
+    received: Seq<Seq<B>>,
+    types: Seq<ColumnType>,
+)
+    requires
+        arrives_at_any_worker(sent, received, false),
+        have_types(sent, types),
+    ensures
+        have_types(received, types),
+{
+    assert forall|w: int, i: int|
+        0 <= w < received.len() && 0 <= i < received[w].len() implies (
+    #[trigger] received[w][i]).column_types() == types by {
+        let all = sent.flatten_alt();
+        a_list_is_part_of_all(received, w, i);
+        assert(all.to_multiset().contains(received[w][i]));
+        each_item_is_in_a_list(sent, all.index_of(received[w][i]));
     }
 }
 

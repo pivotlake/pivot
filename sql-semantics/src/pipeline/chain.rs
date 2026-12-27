@@ -9,6 +9,10 @@
 //! None of the functions here has a proof: what they `ensure` is what dispatch
 //! does. If an operator fails, so does the query, and nothing it sent counts.
 
+#[cfg(verus_only)]
+use crate::pipeline::batch::Batch;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
 #[cfg(not(verus_only))]
 use crate::pipeline::run_on_dispatch::{CreateOperator, ReturningChannel, RunOperatorFactory};
 use crate::pipeline::verified_operator::{OperatorDefinition, VerifiedOperator};
@@ -245,6 +249,22 @@ pub struct Chain<O> {
     phantom: PhantomData<O>,
     #[cfg(not(verus_only))]
     pub(crate) spec: OperatorSpec<O, Box<dyn OperatorFactory<O>>>,
+}
+
+/// Whether the columns of all batches in `sent` have `types`.
+pub open spec fn have_types<B: Batch>(sent: Seq<Seq<B>>, types: Seq<ColumnType>) -> bool {
+    forall|w: int, i: int|
+        0 <= w < sent.len() && 0 <= i < sent[w].len() ==> (#[trigger] sent[w][i]).column_types()
+            == types
+}
+
+/// Whether the columns of all batches that `chain` sends have `types`.
+pub open spec fn sends_types<B: Batch + Send + 'static>(
+    chain: Chain<B>,
+    types: Seq<ColumnType>,
+) -> bool {
+    forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+        chain.can_send(sent, is_finished) ==> have_types(sent, types)
 }
 
 impl<O: Send + 'static> Chain<O> {

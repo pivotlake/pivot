@@ -8,7 +8,10 @@ use super::return_rows::Reader;
 #[cfg(verus_only)]
 use crate::facts::arrivals::rows_of_two_lists;
 use crate::pipeline::batch::Batch;
+#[cfg(verus_only)]
+use crate::pipeline::batch::pick_columns;
 use crate::pipeline::chain::ReturnsToWorker;
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, SendsRows, Taken, VerifiedOperator,
     create_error,
@@ -79,8 +82,20 @@ pub open spec fn are_located_for<B>(located: Seq<LocatedBatch<B>>, worker: int) 
         0 <= i < located.len() ==> (#[trigger] located[i]).worker() == worker
 }
 
+/// Whether the columns of a batch have the types that the requested ones have in a table with
+/// `column_types`.
+pub open spec fn has_requested_types<B: Batch>(
+    located: LocatedBatch<B>,
+    column_types: Seq<ColumnType>,
+) -> bool {
+    located.batch.column_types() == pick_columns(column_types, located.location.request@.columns)
+}
+
 /// Sends the rows of each range, and says which they are.
-pub ghost struct LocateRowsDefinition {}
+pub ghost struct LocateRowsDefinition {
+    /// The types of the columns of the table.
+    pub column_types: Seq<ColumnType>,
+}
 
 impl<R: DecodeRange, B: Batch> OperatorDefinition<
     WithInfo<Reader, R>,
@@ -104,6 +119,11 @@ impl<R: DecodeRange, B: Batch> OperatorDefinition<
                 let Taken { item: range, sent } = #[trigger] history[i];
                 let rows = rows_of_batches(sent);
                 &&& are_located_for(sent, range.worker())
+                &&& forall|j: int|
+                    0 <= j < sent.len() ==> has_requested_types(
+                        #[trigger] sent[j],
+                        self.column_types,
+                    )
                 &&& rows == rows_of_range(range.item) || rows.is_prefix_of(
                     rows_of_range(range.item),
                 ) && i == history.len() - 1 && !is_finished
@@ -370,24 +390,27 @@ pub struct LocateRows<R, B, Decoder> {
     next: Option<Location>,
     /// Of the first batch for the range taken in last.
     start: Ghost<Location>,
+    /// The types of the columns of the table.
+    column_types: Ghost<Seq<ColumnType>>,
     history: Ghost<LocatedHistory<R, B>>,
 }
 
 impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> LocateRows<R, B, Decoder> {
-    pub fn wrap(decoder: Decoder) -> (wrapped: Self)
+    pub fn wrap(decoder: Decoder, column_types: Ghost<Seq<ColumnType>>) -> (wrapped: Self)
         requires
             decoder.invariant(),
-            decoder.definition() == decodes_ranges::<R>(),
+            decoder.definition() == decodes_ranges::<R>(column_types@),
             decoder.history() == Seq::<Taken<R, B>>::empty(),
         ensures
             wrapped.invariant(),
-            wrapped.definition() == (LocateRowsDefinition {  }),
+            wrapped.definition() == (LocateRowsDefinition { column_types: column_types@ }),
             wrapped.history() == Seq::<Taken<WithInfo<Reader, R>, LocatedBatch<B>>>::empty(),
     {
         let wrapped = LocateRows {
             decoder,
             next: None,
             start: Ghost(arbitrary()),
+            column_types,
             history: Ghost(Seq::empty()),
         };
         proof {
@@ -447,18 +470,24 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Lo
 
     /// What the decoder is defined to do with the ranges is also right for the located
     /// batches.
-    proof fn located_rows_are_right(history: LocatedHistory<R, B>, is_finished: bool)
+    proof fn located_rows_are_right(
+        history: LocatedHistory<R, B>,
+        column_types: Seq<ColumnType>,
+        is_finished: bool,
+    )
         requires
-            decodes_ranges::<R>().allows(hide_locations(history), is_finished),
+            decodes_ranges::<R>(column_types).allows(hide_locations(history), is_finished),
             forall|i: int| 0 <= i < history.len() ==> is_located_history(#[trigger] history[i]),
         ensures
-            (LocateRowsDefinition {  }).allows(history, is_finished),
+            (LocateRowsDefinition { column_types }).allows(history, is_finished),
     {
         let hidden = hide_locations(history);
         assert forall|i: int| 0 <= i < history.len() implies {
             let Taken { item: range, sent } = #[trigger] history[i];
             let rows = rows_of_batches(sent);
             &&& are_located_for(sent, range.worker())
+            &&& forall|j: int|
+                0 <= j < sent.len() ==> has_requested_types(#[trigger] sent[j], column_types)
             &&& rows == rows_of_range(range.item) || rows.is_prefix_of(rows_of_range(range.item))
                 && i == history.len() - 1 && !is_finished
         } by {
@@ -471,6 +500,13 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Lo
                 };
             assert(hidden[i].sent == without_locations(sent));
             assert(hidden[i].item == range.item);
+            assert forall|j: int| 0 <= j < sent.len() implies has_requested_types(
+                #[trigger] sent[j],
+                column_types,
+            ) by {
+                assert(hidden[i].sent[j] == sent[j].batch);
+                assert(sent[j].location.has_same_request(start));
+            }
             let plain = all_rows(without_locations(sent));
             if plain != range.item.rows() {
                 assert(plain.is_prefix_of(range.item.rows()));
@@ -488,13 +524,13 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Ve
     LocateRowsDefinition,
 > for LocateRows<R, B, Decoder> {
     closed spec fn definition(&self) -> LocateRowsDefinition {
-        LocateRowsDefinition {  }
+        LocateRowsDefinition { column_types: self.column_types@ }
     }
 
     closed spec fn invariant(&self) -> bool {
         let history = self.history@;
         &&& self.decoder.invariant()
-        &&& self.decoder.definition() == decodes_ranges::<R>()
+        &&& self.decoder.definition() == decodes_ranges::<R>(self.column_types@)
         &&& self.decoder.history() == hide_locations(history)
         &&& forall|i: int| 0 <= i < history.len() ==> is_located_history(#[trigger] history[i])
         &&& match self.next {
@@ -521,7 +557,7 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Ve
 
     proof fn sends_what_is_defined(&self) {
         self.decoder.sends_what_is_defined();
-        Self::located_rows_are_right(self.history@, false);
+        Self::located_rows_are_right(self.history@, self.column_types@, false);
     }
 
     fn ready_for_more_work(&mut self) -> bool {
@@ -620,7 +656,7 @@ impl<R: DecodeRange, B: Batch, Decoder: VerifiedOperator<R, B, SendsRows<R>>> Ve
             Self::continue_locations(earlier, self.start@, middle, sent, plain);
             self.history@ = continue_history(earlier, sent);
             if is_done {
-                Self::located_rows_are_right(self.history@, true);
+                Self::located_rows_are_right(self.history@, self.column_types@, true);
             }
         }
         self.next = Some(locating_sender.next);

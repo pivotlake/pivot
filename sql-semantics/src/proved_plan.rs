@@ -92,9 +92,9 @@ impl ProvedPlan {
     }
 }
 
-/// Gives the columns of all batches the types that the plan returns them as. Verus knows
-/// which values a column has, but not how it stores them: a sum can be one of 64 bits
-/// where the plan has one of 128. Fails if a value does not fit.
+/// Gives the columns of all batches the types that the plan returns them as. The
+/// proof is about the values that the chain returns, and they can be of another type: a sum
+/// can be one of 64 bits where the plan has one of 128. Fails if a value does not fit.
 fn cast_columns(batches: RecordBatchOperatorSpec, types: &[Type]) -> RecordBatchOperatorSpec {
     let types: Arc<[DataType]> = types.iter().map(physical_arrow_type).collect();
     batches.project(move || {

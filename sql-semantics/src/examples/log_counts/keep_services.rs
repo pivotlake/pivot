@@ -4,7 +4,7 @@
 use super::super::scan_table::rows_in;
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
-use super::log_rows::{is_log_row, only_service};
+use super::log_rows::{is_log_row, log_row_types, only_service};
 #[cfg(verus_only)]
 use crate::facts::arrivals::{rows_of_one, rows_of_two_lists, taking_in_and_sending_goes_on};
 #[cfg(verus_only)]
@@ -18,6 +18,8 @@ use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns, value_or_null};
 use crate::pipeline::column::Column;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator,
@@ -55,15 +57,19 @@ pub ghost struct KeepServicesDefinition {
 
 impl<B: Batch> OperatorDefinition<B, B> for KeepServicesDefinition {
     open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
-        forall|i: int|
-            0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
+        &&& item.column_types() == log_row_types()
+        &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(&self, history: Seq<Taken<B, B>>, is_finished: bool) -> bool {
-        all_rows(items_sent(history)).to_multiset() == rows_of_items(
+        &&& all_rows(items_sent(history)).to_multiset() == rows_of_items(
             items_taken(history),
             services_in::<B>(self.range),
         )
+        &&& forall|i: int|
+            0 <= i < items_sent(history).len() ==> (#[trigger] items_sent(
+                history,
+            )[i]).column_types() == seq![ColumnType::Text]
     }
 }
 
@@ -199,6 +205,7 @@ impl<B: Batch> KeepServices<B> {
     /// The services of the rows in the range, or nothing if there are none.
     fn keep(&mut self, batch: &B) -> (result: Result<Option<B>, OperatorError>)
         requires
+            batch.column_types() == log_row_types(),
             forall|i: int| 0 <= i < batch.rows().len() ==> is_log_row(#[trigger] batch.rows()[i]),
         ensures
             final(self).range == old(self).range,
@@ -208,7 +215,10 @@ impl<B: Batch> KeepServices<B> {
                     |row: Row| old(self).range.contains_row(row),
                 );
                 match kept {
-                    Some(kept) => kept.rows().to_multiset() == project(passing, only_service()),
+                    Some(kept) => {
+                        &&& kept.rows().to_multiset() == project(passing, only_service())
+                        &&& kept.column_types() == seq![ColumnType::Text]
+                    },
                     None => project(passing, only_service()) == Multiset::<Row>::empty(),
                 }
             },
@@ -225,6 +235,7 @@ impl<B: Batch> KeepServices<B> {
         }
         let services = batch.select_columns(&[1]);
         assert([1usize]@ =~= seq![1usize]);
+        assert(services.column_types() =~= seq![ColumnType::Text]);
         if let RowsInRange::All = found {
             proof {
                 everything_passes(rows, passes);

@@ -16,16 +16,17 @@ use super::super::time_range::comparisons_select_the_range;
 use super::buckets::Panel;
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    plan_output, table_count,
 };
 use super::sum_durations::{MergeSummaries, SumDurations};
 #[cfg(verus_only)]
 use super::sum_durations::{
     MergeSummariesDefinition, PartialSummaries, SumDurationsDefinition, is_request_row,
-    rows_summed, rows_to_sum, summary_functions,
+    request_row_types, rows_summed, rows_to_sum, summary_functions,
 };
 #[cfg(verus_only)]
-use crate::facts::arrivals::each_item_is_in_a_list;
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
 use crate::facts::projected_rows::all_columns_are_the_row;
 #[cfg(verus_only)]
@@ -284,6 +285,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -291,6 +293,11 @@ pub fn answer_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
@@ -311,6 +318,8 @@ pub fn answer_plan<T: Table>(
     proof {
         assert(columns@ =~= scanned_columns());
         assert(accepts_all(row_groups));
+        assert(accepts_table_types(0, tables[0].column_types()));
+        assert(pick_columns(table.column_types(), scanned_columns()) =~= request_row_types());
         plan_sums_up_the_panel(
             row_groups,
             rows_of_tables(tables@),
@@ -357,6 +366,7 @@ pub fn answer_plan<T: Table>(
             assert(arrives_at_any_worker(sent, received, false));
             let scanned = rows_with_columns(row_groups, scanned_columns());
             received_rows_were_scanned(sent, received, scanned, w, i);
+            received_batches_have_types(sent, received, request_row_types());
             scanned_rows_are_request_rows(row_groups);
         }
     }

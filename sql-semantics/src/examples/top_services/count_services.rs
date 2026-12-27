@@ -1,7 +1,7 @@
 //! The operator that counts the rows of each service that its worker gets.
 
 #[cfg(verus_only)]
-use super::super::log_counts::log_rows::{is_log_row, key_is_the_service};
+use super::super::log_counts::log_rows::{is_log_row, key_is_the_service, log_row_types};
 #[cfg(verus_only)]
 use super::super::partial_results::passing_rows_in;
 use super::super::time_range::TimeRange;
@@ -77,7 +77,8 @@ pub ghost struct CountServicesDefinition {
 
 impl<B: Batch> OperatorDefinition<B, PartialCounts> for CountServicesDefinition {
     open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
-        forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
+        &&& item.column_types() == log_row_types()
+        &&& forall|i: int| 0 <= i < item.rows().len() ==> is_log_row(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(

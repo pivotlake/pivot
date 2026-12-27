@@ -2,7 +2,8 @@
 
 #[cfg(verus_only)]
 use super::super::log_counts::log_rows::{
-    by_service, count_star, is_log_table, plan_counts_the_rows_in_range, rows_in_range,
+    by_service, count_star, is_log_table, log_row_types, plan_counts_the_rows_in_range,
+    rows_in_range, scanned_columns,
 };
 use super::super::time_range::TimeRange;
 use super::count_on_all_workers::count_on_all_workers;
@@ -12,7 +13,8 @@ use super::count_on_all_workers::{are_partial_counts_of, received_counts_are_rig
 use super::count_services::{PartialCounts, rows_counted};
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, plan_answers, table_count,
+    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    plan_answers, table_count,
 };
 use super::show_top_services::{Page, ShowTopServices};
 #[cfg(verus_only)]
@@ -27,7 +29,7 @@ use crate::facts::group_bags::no_rows_have_no_groups;
 use crate::facts::row_bags::{fewer_items_have_fewer_rows, rows_of_items};
 use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
-use crate::pipeline::batch::{ColumnValue, is_null_or};
+use crate::pipeline::batch::{ColumnValue, is_null_or, pick_columns};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
@@ -144,6 +146,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -151,6 +154,11 @@ pub fn answer_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
@@ -180,6 +188,8 @@ pub fn answer_plan<T: Table>(
             assert(accepts_row(0, row_groups[row_group][i]));
         }
         plan_counts_the_rows_in_range(row_groups, range);
+        assert(accepts_table_types(0, table.column_types()));
+        assert(pick_columns(table.column_types(), scanned_columns()) =~= log_row_types());
     }
     let worker_count = table.count_workers();
     let counts = count_on_all_workers(table, range, 1);

@@ -1,21 +1,37 @@
 //! Writes columns into the memory of the ring, and selects rows into it.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+use arrow_schema::DataType;
 use dispatch::memory::init_test_free_pool;
 use sql_semantics::pipeline::batch::{
     Batch, ColumnValue, Days, Decimal, Microseconds, Nanoseconds,
 };
+use sql_semantics::pipeline::column_type::HasColumnType;
 use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS, NewColumn};
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
 use sql_semantics::pipeline::verified_operator::OperatorError;
 use std::sync::Arc;
 
 /// A batch with one column.
-fn create_batch<'a, T: ColumnValue<'a>>(
+fn create_batch<'a, T: ColumnValue<'a> + HasColumnType>(
     values: impl ExactSizeIterator<Item = Option<T>>,
 ) -> Result<RecordBatch, OperatorError> {
     let mut allocator = SlabAllocator::new(false);
-    let mut column = ColumnBuilder::new(&mut allocator, values.len());
+    let column = ColumnBuilder::new(&mut allocator, values.len());
+    write_batch(allocator, column, values)
+}
+
+fn create_decimals(values: &[Option<Decimal>], scale: i8) -> Result<RecordBatch, OperatorError> {
+    let mut allocator = SlabAllocator::new(false);
+    let column = ColumnBuilder::with_scale(&mut allocator, values.len(), scale);
+    write_batch(allocator, column, values.iter().copied())
+}
+
+fn write_batch<'a, T: ColumnValue<'a>>(
+    mut allocator: SlabAllocator,
+    mut column: ColumnBuilder<'a, T>,
+    values: impl Iterator<Item = Option<T>>,
+) -> Result<RecordBatch, OperatorError> {
     for value in values {
         column.push(&mut allocator, value)?;
     }
@@ -50,14 +66,22 @@ fn keeps_values_of_each_type() {
     assert_is_kept!(Microseconds(7), Microseconds);
     assert_is_kept!(Nanoseconds(-7), Nanoseconds);
     assert_is_kept!(f64::INFINITY, f64);
-    assert_is_kept!(
-        Decimal {
-            digits: -995,
-            scale: 2
-        },
-        Decimal
-    );
     assert_is_kept!(Days(3), Days);
+}
+
+#[test]
+fn keeps_the_scale_of_decimals() {
+    init_test_free_pool(16);
+    let decimal = Decimal {
+        digits: -995,
+        scale: 2,
+    };
+
+    let batch = create_decimals(&[Some(decimal), None], 2).unwrap();
+
+    let decimals = batch.read_column::<Decimal>(0);
+    assert_eq!([decimals.read(0), decimals.read(1)], [Some(decimal), None]);
+    assert_eq!(batch.column(0).data_type(), &DataType::Decimal128(38, 2));
 }
 
 #[test]
@@ -76,15 +100,18 @@ fn keeps_as_many_texts_as_a_column_can_have() {
 #[test]
 fn does_not_create_what_arrow_cannot_hold() {
     init_test_free_pool(16);
-    let two_scales = [1, 2].map(|scale| Some(Decimal { digits: 5, scale }));
+    let decimal = Decimal {
+        digits: 5,
+        scale: 1,
+    };
 
     let broken_text = create_batch([Some(b"\xff".as_slice())].into_iter());
     let too_many_digits = create_batch([Some(i128::MAX)].into_iter());
-    let two_scales = create_batch(two_scales.into_iter());
+    let another_scale = create_decimals(&[Some(decimal)], 2);
 
     assert!(broken_text.is_err());
     assert!(too_many_digits.is_err());
-    assert!(two_scales.is_err());
+    assert!(another_scale.is_err());
 }
 
 #[test]

@@ -12,9 +12,9 @@ use crate::catalog::BoundTable;
 use crate::compile;
 use crate::expression::Expression;
 use crate::operator::{Limit, OrderByDirection, OrderByNode, Projection};
-use crate::types::Type;
+use crate::types::{MAX_DECIMAL64_PRECISION, Type, type_from_physical};
 use crate::{Operator, Plan, PlanNode};
-use arrow_array::{ArrayRef, Int64Array, Scalar};
+use arrow_array::{ArrayRef, Datum, Int64Array, Scalar};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -44,19 +44,10 @@ pub struct OutputDefinition {
     /// not depend on them.
     pub constants: Vec<Scalar<ArrayRef>>,
     /// The functions of pivot that the definition takes as an argument, because it does not
-    /// spell out what they return.
-    pub functions: Vec<DefinedFunction>,
+    /// spell out what they return. Each is a call whose columns are the arguments.
+    pub functions: Vec<Expression>,
     /// Whether the rows have to arrive in the order in which the plan returns them.
     pub is_ordered: bool,
-}
-
-/// A function of pivot that a plan calls, with everything about the call that does not change
-/// from row to row.
-#[derive(Debug)]
-pub struct DefinedFunction {
-    /// The call. Its columns are the arguments of the function.
-    pub expression: Expression,
-    pub argument_types: Vec<Type>,
 }
 
 /// What the walk over a plan finds out about its tables and constants.
@@ -65,10 +56,13 @@ pub(crate) struct DefinitionParameters {
     tables: Vec<Box<dyn BoundTable>>,
     /// What is known about each row of a table.
     row_facts: Vec<String>,
+    /// What is known about the types of the columns of a table.
+    table_type_facts: Vec<String>,
     constant_facts: Vec<String>,
+    constant_types: Vec<String>,
     constants: Vec<Scalar<ArrayRef>>,
     function_facts: Vec<String>,
-    functions: Vec<DefinedFunction>,
+    functions: Vec<Expression>,
     steps: Vec<Step>,
     /// How the definition names the rows of each common table expression, by its index.
     shared_rows: HashMap<usize, String>,
@@ -92,13 +86,22 @@ enum Step {
 }
 
 impl DefinitionParameters {
-    /// Makes the rows of `table` an argument of the definition. `facts` hold for each
-    /// `row` of it. Returns how the definition names the rows.
-    pub(crate) fn add_table(&mut self, table: Box<dyn BoundTable>, facts: &[String]) -> String {
+    /// Makes the rows of `table` an argument of the definition. `row_facts` hold for each
+    /// `row` of it, and `type_facts` for the `types` of its columns. Returns how the
+    /// definition names the rows.
+    pub(crate) fn add_table(
+        &mut self,
+        table: Box<dyn BoundTable>,
+        row_facts: &[String],
+        type_facts: &[String],
+    ) -> String {
         let index = self.tables.len();
-        let facts = indent(&join_facts(facts));
-        self.row_facts
-            .push(format!("table == {index} ==> {{\n{facts}\n}}"));
+        let write = |facts| {
+            let facts = indent(&join_facts(facts));
+            format!("table == {index} ==> {{\n{facts}\n}}")
+        };
+        self.row_facts.push(write(row_facts));
+        self.table_type_facts.push(write(type_facts));
         self.tables.push(table);
         format!("tables[{index}]")
     }
@@ -106,11 +109,17 @@ impl DefinitionParameters {
     /// Makes `value`, which is not NULL, an argument of the definition. Returns how the
     /// definition names it.
     pub(crate) fn add_constant(&mut self, value: &Scalar<ArrayRef>, value_type: &Type) -> String {
+        assert_eq!(
+            type_from_physical(value.get().0.data_type()).as_ref(),
+            Some(value_type),
+            "a constant is held as its own type"
+        );
         let index = self.constants.len();
         let name = format!("constants[{index}]");
         self.constant_facts
             .extend(define_type("constants", index, value_type));
         self.constant_facts.push(format!("{name} != Value::Null"));
+        self.constant_types.push(define_column_type(value_type));
         self.constants.push(value.clone());
         name
     }
@@ -129,7 +138,7 @@ impl DefinitionParameters {
     pub(crate) fn add_function(
         &mut self,
         expression: Expression,
-        argument_types: Vec<Type>,
+        argument_types: &[Type],
     ) -> Result<String, Error> {
         let name = format!("functions[{}]", self.functions.len());
         let result_type = expression.result_type()?;
@@ -141,10 +150,14 @@ impl DefinitionParameters {
             self.function_facts
                 .push(format!("only_returns_scale({name}, {scale})"));
         }
-        self.functions.push(DefinedFunction {
-            expression,
-            argument_types,
-        });
+        let argument_types: Vec<String> = argument_types.iter().map(define_column_type).collect();
+        let argument_types = write_sequence(&argument_types);
+        self.function_facts
+            .push(format!("{name}.argument_types() == {argument_types}"));
+        let result_type = define_column_type(&result_type);
+        self.function_facts
+            .push(format!("{name}.result_type() == {result_type}"));
+        self.functions.push(expression);
         Ok(name)
     }
 
@@ -257,6 +270,7 @@ impl Plan {
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use sql_semantics::pipeline::batch::*;
+use sql_semantics::pipeline::column_type::*;
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
@@ -281,8 +295,18 @@ pub open spec fn accepts_row(table: int, row: Row) -> bool {{
 {}
 }}
 
+/// What pivot knows about the types of the columns of a table.
+pub open spec fn accepts_table_types(table: int, types: Seq<ColumnType>) -> bool {{
+{}
+}}
+
 /// What pivot knows about the constants of the query.
 pub open spec fn accepts_constants(constants: Row) -> bool {{
+{}
+}}
+
+/// The type of each constant.
+pub open spec fn constant_types() -> Seq<ColumnType> {{
 {}
 }}
 
@@ -297,7 +321,9 @@ pub open spec fn accepts_functions(functions: Seq<PivotFunction>) -> bool {{
 ",
             parameters.tables.len(),
             indent(&join_facts(&parameters.row_facts)),
+            indent(&join_facts(&parameters.table_type_facts)),
             indent(&join_facts(&constant_facts)),
+            indent(&write_sequence(&parameters.constant_types)),
             indent(&join_facts(&function_facts)),
         );
         Ok(OutputDefinition {
@@ -568,6 +594,49 @@ pub(crate) fn define_type(row: &str, column: usize, value_type: &Type) -> Vec<St
         facts.push(format!("has_scale({row}, {column}, {scale})"));
     }
     facts
+}
+
+/// How a column of `value_type` is held.
+pub(crate) fn define_column_type(value_type: &Type) -> String {
+    let name = match value_type {
+        Type::Boolean => "Boolean",
+        Type::Int8 => "Int8",
+        Type::Int16 => "Int16",
+        Type::Int32 => "Int32",
+        Type::Int64 => "Int64",
+        Type::UInt8 => "UInt8",
+        Type::UInt16 => "UInt16",
+        Type::UInt32 => "UInt32",
+        Type::UInt64 => "UInt64",
+        Type::Int128 => "Int128",
+        Type::Float32 => "Float32",
+        Type::Float64 => "Float64",
+        Type::Decimal { precision, scale } => {
+            let digits = if *precision <= MAX_DECIMAL64_PRECISION {
+                64
+            } else {
+                128
+            };
+            return format!(
+                "ColumnType::Decimal{digits} {{ precision: {precision}, scale: {scale} }}"
+            );
+        }
+        Type::Utf8 => "Text",
+        Type::Date => "Date",
+        Type::Timestamp => "Timestamp",
+        Type::TimestampTz => "TimestampTz",
+        Type::TimestampNs => "TimestampNs",
+        Type::TimestampTzNs => "TimestampTzNs",
+        Type::Interval
+        | Type::Variant
+        | Type::Struct(_)
+        | Type::Binary
+        | Type::Time
+        | Type::Uuid
+        | Type::List(_)
+        | Type::Map { .. } => "Other",
+    };
+    format!("ColumnType::{name}")
 }
 
 pub(crate) fn define_expressions(

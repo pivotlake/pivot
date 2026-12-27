@@ -44,7 +44,8 @@ pub ghost struct SplitByKeyDefinition<R> {
 
 impl<B: Batch, R: KeyedRow> OperatorDefinition<B, RowsForWorker<R>> for SplitByKeyDefinition<R> {
     open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
-        forall|i: int|
+        &&& item.column_types() == R::row_types()
+        &&& forall|i: int|
             0 <= i < item.rows().len() ==> R::is_readable(#[trigger] item.rows()[i])
     }
 
@@ -95,6 +96,7 @@ spec fn are_parts<R: KeyedRow>(parts: Seq<Vec<R>>, worker_count: int) -> bool {
 fn split_rows<B: Batch, R: KeyedRow>(batch: &B, worker_count: usize) -> (parts: Vec<Vec<R>>)
     requires
         worker_count > 0,
+        batch.column_types() == R::row_types(),
         forall|i: int| 0 <= i < batch.rows().len() ==> R::is_readable(#[trigger] batch.rows()[i]),
     ensures
         parts.len() == worker_count,

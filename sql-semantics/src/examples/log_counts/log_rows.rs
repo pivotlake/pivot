@@ -5,7 +5,8 @@ use super::super::scan_table::{
 };
 use super::super::time_range::{TimeRange, comparisons_select_the_range};
 use crate::facts::projected_rows::all_columns_are_the_row;
-use crate::pipeline::batch::{ColumnValue, Microseconds, is_null_or, pick_columns};
+use crate::pipeline::batch::{ColumnValue, Microseconds, has_columns, is_null_or, pick_columns};
+use crate::pipeline::column_type::ColumnType;
 use crate::query::table_rows;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
@@ -22,6 +23,17 @@ pub open spec fn is_log_row(row: Row) -> bool {
     &&& row.len() == 2
     &&& is_null_or::<Microseconds>(row, 0)
     &&& is_null_or::<&[u8]>(row, 1)
+}
+
+/// The types of the time and the service.
+pub open spec fn log_row_types() -> Seq<ColumnType> {
+    seq![ColumnType::Timestamp, ColumnType::Text]
+}
+
+/// Whether the columns of the table that are read have these types.
+pub open spec fn has_log_types(column_types: Seq<ColumnType>) -> bool {
+    &&& has_columns(column_types, scanned_columns())
+    &&& pick_columns(column_types, scanned_columns()) == log_row_types()
 }
 
 /// `GROUP BY service`

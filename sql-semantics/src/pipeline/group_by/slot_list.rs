@@ -3,9 +3,7 @@
 //! The functions of a tuple in `slots` are compiled for just these functions. Pivot looks up
 //! what to do for each function of a list, once for each batch.
 
-use crate::pipeline::group_by::column_type::ColumnType;
-#[cfg(not(verus_only))]
-use crate::pipeline::group_by::on_dispatch::{ReadColumn, SlotInput, SlotOnDispatch};
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::group_by::slots::{AggregateSlots, SumWidth};
 #[cfg(verus_only)]
 use crate::sql::aggregate::AggregateFunction;
@@ -16,7 +14,7 @@ use crate::sql::value::{Row, Rows, Value};
 #[cfg(not(verus_only))]
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 #[cfg(not(verus_only))]
-use dispatch::AggregationKind;
+use dispatch::{AggregationKind, AggregationSlot};
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
@@ -50,14 +48,12 @@ impl ListedSlot {
             ),
             ListedSlot::Sum { column, column_type, .. } => {
                 let argument = Expression::Column(column as int);
-                match column_type {
-                    ColumnType::Float => AggregateFunction::SumOfFloats(argument),
-                    ColumnType::Decimal64(scale)
-                    | ColumnType::Decimal128(scale) => AggregateFunction::SumOfDecimals {
-                        argument,
-                        scale: scale as int,
-                    },
-                    _ => AggregateFunction::Sum(argument),
+                if column_type.is_float() {
+                    AggregateFunction::SumOfFloats(argument)
+                } else if column_type.is_decimal() {
+                    AggregateFunction::SumOfDecimals { argument, scale: column_type.scale() }
+                } else {
+                    AggregateFunction::Sum(argument)
                 }
             },
             ListedSlot::Min { column, .. } => AggregateFunction::Min(
@@ -80,38 +76,70 @@ impl ListedSlot {
     pub open spec fn is_supported(&self, is_wide: bool, only_adds_up: bool) -> bool {
         match *self {
             ListedSlot::CountStar | ListedSlot::Count { .. } => true,
-            ListedSlot::Sum { column_type, .. } => match column_type {
-                ColumnType::Float => !only_adds_up,
-                ColumnType::Decimal64(_) | ColumnType::Decimal128(_) => is_wide,
-                _ => is_integer(column_type) && (is_wide || fits_64_bits(column_type)),
+            ListedSlot::Sum { column_type, .. } => {
+                &&& is_number(column_type)
+                &&& column_type.is_float() ==> !only_adds_up
+                &&& column_type.is_decimal() ==> is_wide
+                &&& is_wide || fits_64_bits(column_type)
             },
-            ListedSlot::Min { column_type, .. }
-            | ListedSlot::Max { column_type, .. }
-            | ListedSlot::First { column_type, .. }
-            | ListedSlot::AnyValue { column_type, .. } => {
-                !only_adds_up && (is_wide || fits_64_bits(column_type))
+            ListedSlot::Min { column_type, .. } | ListedSlot::Max { column_type, .. } => {
+                &&& is_number(column_type) || is_time(column_type) || column_type is Text
+                &&& !only_adds_up
+                &&& is_wide || fits_64_bits(column_type)
+            },
+            ListedSlot::First { column_type, .. } | ListedSlot::AnyValue { column_type, .. } => {
+                &&& {
+                    ||| is_number(column_type)
+                    ||| is_time(column_type)
+                    ||| column_type is Text
+                    ||| column_type is Boolean
+                }
+                &&& !only_adds_up
+                &&& is_wide || fits_64_bits(column_type)
             },
         }
     }
 
-    pub open spec fn can_read(&self, row: Row) -> bool {
+    pub open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
         match *self {
             ListedSlot::CountStar => true,
-            ListedSlot::Count { column } => column < row.len(),
-            ListedSlot::Sum { column, column_type, farthest } => {
-                &&& column_type.is_null_or_value(row, column as int)
-                &&& row[column as int] matches Value::Integer(value) ==> -farthest@ <= value
-                    <= farthest@
-                &&& row[column as int] matches Value::Decimal { digits, .. } ==> -farthest@
-                    <= digits <= farthest@
-            },
-            ListedSlot::Min { column, column_type }
+            ListedSlot::Count { column } => column < types.len(),
+            ListedSlot::Sum { column, column_type, .. }
+            | ListedSlot::Min { column, column_type }
             | ListedSlot::Max { column, column_type }
             | ListedSlot::First { column, column_type }
-            | ListedSlot::AnyValue { column, column_type } => column_type.is_null_or_value(
-                row,
-                column as int,
-            ),
+            | ListedSlot::AnyValue { column, column_type } => {
+                column < types.len() && types[column as int] == column_type
+            },
+        }
+    }
+
+    /// The type of the column with its results. `sum_type` is the one for sums of integers.
+    pub open spec fn output_type(&self, sum_type: ColumnType) -> ColumnType {
+        match *self {
+            ListedSlot::CountStar | ListedSlot::Count { .. } => ColumnType::Int64,
+            ListedSlot::Sum { column_type, .. } => match column_type {
+                ColumnType::Float32 | ColumnType::Float64 => ColumnType::Float64,
+                ColumnType::Decimal64 { scale, .. }
+                | ColumnType::Decimal128 { scale, .. } => ColumnType::Decimal128 {
+                    precision: 38,
+                    scale,
+                },
+                _ => sum_type,
+            },
+            ListedSlot::Min { column_type, .. }
+            | ListedSlot::Max { column_type, .. }
+            | ListedSlot::First { column_type, .. }
+            | ListedSlot::AnyValue { column_type, .. } => column_type,
+        }
+    }
+
+    /// Whether no value to add up is farther from zero than it says.
+    pub open spec fn can_hold(&self, row: Row) -> bool {
+        self matches ListedSlot::Sum { column, farthest, .. } ==> match row[*column as int] {
+            Value::Integer(value) => -farthest@ <= value <= farthest@,
+            Value::Decimal { digits, .. } => -farthest@ <= digits <= farthest@,
+            _ => true,
         }
     }
 
@@ -129,7 +157,7 @@ impl ListedSlot {
 
     pub open spec fn has_room<Width: SumWidth>(&self, rows: Rows) -> bool {
         match *self {
-            ListedSlot::Sum { column_type, farthest, .. } => column_type is Float
+            ListedSlot::Sum { column_type, farthest, .. } => column_type.is_float()
                 || Width::has_room(farthest@, rows.len()),
             _ => true,
         }
@@ -142,31 +170,31 @@ impl ListedSlot {
             ListedSlot::Sum { column_type, .. }
             | ListedSlot::Min { column_type, .. }
             | ListedSlot::Max { column_type, .. } => {
-                !has_nulls && !(column_type is Float || column_type is Text)
+                !has_nulls && !(column_type.is_float() || column_type is Text)
             },
             ListedSlot::First { .. } | ListedSlot::AnyValue { .. } => false,
         }
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch<Width: SumWidth>(self) -> SlotOnDispatch {
+    fn into_dispatch<Width: SumWidth>(self) -> AggregationSlot {
         let (kind, column, column_type) = match self {
             ListedSlot::CountStar => {
-                return SlotOnDispatch {
-                    kind: AggregationKind::CountStar,
-                    read: SlotInput::Nothing,
-                    output_type: DataType::Int64,
-                };
+                // It ignores which column it is given.
+                return AggregationSlot::new(AggregationKind::CountStar, 0, DataType::Int64);
             },
             ListedSlot::Count { column } => {
-                return SlotOnDispatch {
-                    kind: AggregationKind::Count,
-                    read: SlotInput::Validity(column),
-                    output_type: DataType::Int64,
-                };
+                return AggregationSlot::new(AggregationKind::Count, column, DataType::Int64);
             },
             ListedSlot::Sum { column, column_type, .. } => {
-                (AggregationKind::Sum, column, column_type)
+                let output_type = match column_type {
+                    ColumnType::Float32 | ColumnType::Float64 => DataType::Float64,
+                    ColumnType::Decimal64 { scale, .. } | ColumnType::Decimal128 { scale, .. } => {
+                        DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)
+                    },
+                    _ => Width::DATA_TYPE,
+                };
+                return AggregationSlot::new(AggregationKind::Sum, column, output_type);
             },
             ListedSlot::Min { column, column_type } => (AggregationKind::Min, column, column_type),
             ListedSlot::Max { column, column_type } => (AggregationKind::Max, column, column_type),
@@ -177,59 +205,33 @@ impl ListedSlot {
                 (AggregationKind::AnyValue, column, column_type)
             },
         };
-        let output_type = match (kind, column_type) {
-            (AggregationKind::Sum, ColumnType::Float) => DataType::Float64,
-            (AggregationKind::Sum, ColumnType::Decimal64(scale) | ColumnType::Decimal128(scale)) => {
-                DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)
-            },
-            (AggregationKind::Sum, _) => Width::DATA_TYPE,
-            _ => column_type.data_type(),
-        };
-        let column = ReadColumn { column, data_type: column_type.data_type() };
-        SlotOnDispatch {
-            kind,
-            read: SlotInput::Converted(column, find_read_type(column_type)),
-            output_type,
-        }
+        AggregationSlot::new(kind, column, column_type.data_type())
     }
 }
 
-pub open spec fn is_integer(column_type: ColumnType) -> bool {
+/// The numbers that a function of a list can read. Others have to be cast to one of these.
+pub open spec fn is_number(column_type: ColumnType) -> bool {
     match column_type {
-        ColumnType::Int8
-        | ColumnType::Int16
+        ColumnType::Int16
         | ColumnType::Int32
         | ColumnType::Int64
-        | ColumnType::UInt8
         | ColumnType::UInt16
-        | ColumnType::UInt32
-        | ColumnType::UInt64
-        | ColumnType::Int128 => true,
+        | ColumnType::Int128
+        | ColumnType::Decimal64 { .. }
+        | ColumnType::Decimal128 { .. }
+        | ColumnType::Float32
+        | ColumnType::Float64 => true,
         _ => false,
     }
 }
 
-/// Whether pivot can keep any value of the type in an `i64`.
-pub open spec fn fits_64_bits(column_type: ColumnType) -> bool {
-    match column_type {
-        ColumnType::UInt64
-        | ColumnType::Int128
-        | ColumnType::Decimal128(_)
-        | ColumnType::Text => false,
-        _ => true,
-    }
+pub open spec fn is_time(column_type: ColumnType) -> bool {
+    column_type is Date || column_type is Timestamp || column_type is TimestampTz
 }
 
-/// The functions of a list only read some of the types. This one has the same values.
-#[cfg(not(verus_only))]
-fn find_read_type(column_type: ColumnType) -> DataType {
-    match column_type {
-        ColumnType::Boolean | ColumnType::Int8 | ColumnType::UInt8 => DataType::Int16,
-        ColumnType::UInt16 => DataType::Int32,
-        ColumnType::UInt32 | ColumnType::TimestampNanoseconds => DataType::Int64,
-        ColumnType::UInt64 => DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0),
-        _ => column_type.data_type(),
-    }
+/// Whether pivot can keep any value of the type in an `i64`.
+pub open spec fn fits_64_bits(column_type: ColumnType) -> bool {
+    !(column_type is Int128 || column_type is Decimal128 || column_type is Text)
 }
 
 /// Any functions, whose values are kept in a `Width` each. An `i128` can keep all of them, and
@@ -270,8 +272,16 @@ impl<Width: SumWidth, const ONLY_ADDS_UP: bool> AggregateSlots for SlotList<Widt
             )
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
-        forall|i: int| 0 <= i < self.slots.len() ==> (#[trigger] self.slots[i]).can_read(row)
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        forall|i: int| 0 <= i < self.slots.len() ==> (#[trigger] self.slots[i]).can_read(types)
+    }
+
+    open spec fn output_types(&self) -> Seq<ColumnType> {
+        self.slots@.map_values(|slot: ListedSlot| slot.output_type(Width::sum_type()))
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
+        forall|i: int| 0 <= i < self.slots.len() ==> (#[trigger] self.slots[i]).can_hold(row)
     }
 
     open spec fn read_no_null(&self, row: Row) -> bool {
@@ -288,7 +298,7 @@ impl<Width: SumWidth, const ONLY_ADDS_UP: bool> AggregateSlots for SlotList<Widt
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+    fn into_dispatch(self) -> Vec<AggregationSlot> {
         self.slots.into_iter().map(|slot| slot.into_dispatch::<Width>()).collect()
     }
 }

@@ -14,7 +14,7 @@ use super::scan_table::{
 };
 #[cfg(verus_only)]
 use crate::facts::arrivals::{
-    rows_of_one, rows_of_two_lists, rows_of_workers_are_rows_of_items,
+    received_batches_have_types, rows_of_one, rows_of_two_lists, rows_of_workers_are_rows_of_items,
     taking_in_and_sending_goes_on,
 };
 #[cfg(verus_only)]
@@ -68,7 +68,9 @@ pub ghost struct KeepRowsDefinition {
 
 impl<B: Batch> OperatorDefinition<B, B> for KeepRowsDefinition {
     open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
-        forall|i: int| 0 <= i < item.rows().len() ==> self.query.accepts(#[trigger] item.rows()[i])
+        &&& self.query.accepts_types(item.column_types())
+        &&& forall|i: int|
+            0 <= i < item.rows().len() ==> self.query.accepts(#[trigger] item.rows()[i])
     }
 
     open spec fn allows(&self, history: Seq<Taken<B, B>>, is_finished: bool) -> bool {
@@ -351,7 +353,7 @@ fn list_columns(column_count: usize) -> (columns: Vec<usize>)
 pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<T::Batch>)
     requires
         accepts_table(query, table.row_groups()),
-        query.column < query.column_count,
+        query.accepts_types(table.column_types()),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == query.expected_output(
@@ -369,6 +371,7 @@ pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Ch
         all_columns_are_read(query, row_groups, read);
         a_scan_is_a_projection(row_groups, read);
         assert(given =~= query.conditions());
+        assert(pick_columns(table.column_types(), read) =~= table.column_types());
         assert forall|row_group: int, i: int|
             0 <= row_group < row_groups.len() && 0 <= i < row_groups[row_group].len() implies {
             &&& has_columns(#[trigger] row_groups[row_group][i], read)
@@ -407,6 +410,7 @@ pub fn scan_and_filter<T: Table>(query: IntegerEquals, table: &T) -> (answer: Ch
             assert(arrives_at_any_worker(sent, received, false));
             rows_of_workers_are_rows_of_batches(sent);
             received_rows_were_scanned(sent, received, all, w, i);
+            received_batches_have_types(sent, received, table.column_types());
         }
     }
     let answer = batches.chain(channels, filters, Ghost(definitions));

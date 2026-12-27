@@ -5,6 +5,8 @@ use crate::pipeline::batch::Batch;
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
 #[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Rows, Value};
 #[cfg(verus_only)]
 use vstd::multiset::Multiset;
@@ -65,6 +67,9 @@ pub trait KeyedRow: Sized + Send + 'static {
 
     spec fn row(&self) -> Row;
 
+    /// The types of the columns.
+    spec fn row_types() -> Seq<ColumnType>;
+
     /// Whether the values of `row` have the right types.
     spec fn is_readable(row: Row) -> bool;
 
@@ -82,6 +87,7 @@ pub trait KeyedRow: Sized + Send + 'static {
     /// Reads the rows of `batch`, with `None` for those whose key is NULL.
     fn read_all<B: Batch>(batch: &B) -> (read: Vec<Option<Self>>)
         requires
+            batch.column_types() == Self::row_types(),
             forall|i: int|
                 0 <= i < batch.rows().len() ==> Self::is_readable(#[trigger] batch.rows()[i]),
         ensures
@@ -150,6 +156,10 @@ impl KeyedRow for Request {
         &&& is_null_or::<i64>(row, 1)
     }
 
+    open spec fn row_types() -> Seq<ColumnType> {
+        seq![ColumnType::Int64, ColumnType::Int64]
+    }
+
     proof fn starts_with_key(&self) {
     }
 
@@ -207,6 +217,10 @@ impl KeyedRow for Service {
         &&& row.len() == 2
         &&& is_null_or::<i64>(row, 0)
         &&& is_null_or::<&[u8]>(row, 1)
+    }
+
+    open spec fn row_types() -> Seq<ColumnType> {
+        seq![ColumnType::Int64, ColumnType::Text]
     }
 
     proof fn starts_with_key(&self) {

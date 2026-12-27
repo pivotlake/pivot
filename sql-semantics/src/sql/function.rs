@@ -1,17 +1,13 @@
 //! The functions of pivot that a definition does not spell out.
 
 #[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
+#[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
-#[cfg(not(verus_only))]
-use arrow_schema::DataType;
 #[cfg(not(verus_only))]
 use planner::compile::{self, ExprEvalFn, ExprFn};
 #[cfg(not(verus_only))]
-use planner::output_definition::DefinedFunction;
-#[cfg(not(verus_only))]
-use planner::types::{Type, physical_arrow_type};
-#[cfg(not(verus_only))]
-use std::sync::Arc;
+use planner::expression::Expression;
 use vstd::prelude::*;
 
 verus! {
@@ -25,13 +21,14 @@ verus! {
 pub struct PivotFunction {
     #[cfg(not(verus_only))]
     create_evaluator: ExprFn,
-    /// `None` for a variant, which has another Arrow type in each file.
-    #[cfg(not(verus_only))]
-    argument_types: Arc<[Option<DataType>]>,
 }
 
 impl PivotFunction {
     pub uninterp spec fn call(&self, arguments: Row) -> Value;
+
+    pub uninterp spec fn argument_types(&self) -> Seq<ColumnType>;
+
+    pub uninterp spec fn result_type(&self) -> ColumnType;
 
     /// Creates what one worker calls the function with.
     #[verifier::external_body]
@@ -41,7 +38,6 @@ impl PivotFunction {
     {
         trusted_body!(FunctionEvaluator {
             evaluate: (self.create_evaluator)(),
-            argument_types: self.argument_types.clone(),
         })
     }
 }
@@ -51,8 +47,6 @@ impl PivotFunction {
 pub struct FunctionEvaluator {
     #[cfg(not(verus_only))]
     pub(crate) evaluate: ExprEvalFn,
-    #[cfg(not(verus_only))]
-    pub(crate) argument_types: Arc<[Option<DataType>]>,
 }
 
 impl FunctionEvaluator {
@@ -63,14 +57,10 @@ impl FunctionEvaluator {
 
 #[cfg(not(verus_only))]
 impl PivotFunction {
-    pub fn compile(function: &DefinedFunction) -> Result<Self, compile::Error> {
-        let argument_types = function.argument_types.iter().map(|argument_type| {
-            let is_variant = *argument_type == Type::Variant;
-            (!is_variant).then(|| physical_arrow_type(argument_type))
-        });
+    /// The function that `call` calls. The columns of `call` are the arguments.
+    pub fn compile(call: &Expression) -> Result<Self, compile::Error> {
         Ok(PivotFunction {
-            create_evaluator: function.expression.compile()?,
-            argument_types: argument_types.collect(),
+            create_evaluator: call.compile()?,
         })
     }
 }

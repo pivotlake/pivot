@@ -6,7 +6,7 @@ use crate::dynamic_filter::{DynamicFilter, JoinFilterScanInfo, KeyBitsetFilter};
 use crate::expression::{Expression, Function, Ref, VariantGet};
 use crate::operator::Projection;
 use crate::output_definition::{
-    self, DefinitionParameters, define_expressions, define_type, write_call,
+    self, DefinitionParameters, define_column_type, define_expressions, define_type, write_call,
 };
 use crate::types::{Type, physical_arrow_type};
 use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, new_null_array};
@@ -122,6 +122,7 @@ impl Input {
     ) -> Result<String, output_definition::Error> {
         let table_columns = self.table.columns();
         let mut row_facts = vec![format!("row.len() == {}", table_columns.len())];
+        let mut type_facts = vec![format!("types.len() == {}", table_columns.len())];
         let mut columns = self.columns.clone();
         if self.emit_row_group_metadata {
             columns.extend_from_slice(parameters.late_columns());
@@ -134,10 +135,12 @@ impl Input {
                 }
                 column => column.visit_column_refs_mut(&mut |column| {
                     row_facts.extend(define_type("row", column.column_idx, &column.return_type));
+                    let column_type = define_column_type(&column.return_type);
+                    type_facts.push(format!("types[{}] == {column_type}", column.column_idx));
                 }),
             }
         }
-        let table = parameters.add_table(self.table.clone_box(), &row_facts);
+        let table = parameters.add_table(self.table.clone_box(), &row_facts, &type_facts);
         let columns = define_expressions(&columns, parameters)?;
         Ok(write_call("project", &[table, columns]))
     }

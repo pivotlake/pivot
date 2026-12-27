@@ -1,10 +1,8 @@
 //! What a `GROUP BY` computes for each group, one slot for each function.
 
 #[cfg(verus_only)]
-use crate::pipeline::group_by::column_type::has_38_digits;
-use crate::pipeline::group_by::column_type::{SmallIntegerValue, SummedInteger};
-#[cfg(not(verus_only))]
-use crate::pipeline::group_by::on_dispatch::{ReadColumn, SlotInput, SlotOnDispatch};
+use crate::pipeline::column_type::{ColumnType, HasColumnType, has_digits};
+use crate::pipeline::group_by::integer_value::{SmallIntegerValue, SummedInteger};
 #[cfg(verus_only)]
 use crate::sql::aggregate::AggregateFunction;
 #[cfg(verus_only)]
@@ -17,8 +15,8 @@ use arrow_array::types::ArrowPrimitiveType;
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 #[cfg(not(verus_only))]
 use dispatch::{
-    AggregationKind, AggregationValue, Compiled, Count, Dynamic, Fold, Max, Min, NoRead, Pair,
-    Read, Sum, ValidRead,
+    AggregationKind, AggregationSlot, AggregationValue, Compiled, Count, Dynamic, Fold, Max, Min,
+    NoRead, Pair, Read, Sum, ValidRead,
 };
 use std::marker::PhantomData;
 use vstd::prelude::*;
@@ -35,8 +33,14 @@ pub trait AggregateSlot: Sized {
 
     spec fn function(&self) -> AggregateFunction;
 
-    /// Whether the slot can read `row`.
-    spec fn can_read(&self, row: Row) -> bool;
+    /// Whether the slot can read batches whose columns have `types`.
+    spec fn can_read(&self, types: Seq<ColumnType>) -> bool;
+
+    /// The type of the column with its results.
+    spec fn output_type(&self) -> ColumnType;
+
+    /// Whether the value it reads from `row` is one it was told to expect.
+    spec fn can_hold(&self, row: Row) -> bool;
 
     /// Whether it reads a value other than NULL from `row`, or nothing at all.
     spec fn reads_no_null(&self, row: Row) -> bool;
@@ -49,7 +53,7 @@ pub trait AggregateSlot: Sized {
     spec fn can_find_largest(&self, has_nulls: bool) -> bool;
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> SlotOnDispatch;
+    fn into_dispatch(self) -> AggregationSlot;
 }
 
 /// `count(*)`
@@ -66,7 +70,15 @@ impl AggregateSlot for CountSlot {
         AggregateFunction::CountStar
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        true
+    }
+
+    open spec fn output_type(&self) -> ColumnType {
+        ColumnType::Int64
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
         true
     }
 
@@ -83,12 +95,9 @@ impl AggregateSlot for CountSlot {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> SlotOnDispatch {
-        SlotOnDispatch {
-            kind: AggregationKind::CountStar,
-            read: SlotInput::Nothing,
-            output_type: DataType::Int64,
-        }
+    fn into_dispatch(self) -> AggregationSlot {
+        // It ignores which column it is given.
+        AggregationSlot::new(AggregationKind::CountStar, 0, DataType::Int64)
     }
 }
 
@@ -108,8 +117,16 @@ impl AggregateSlot for CountValuesSlot {
         AggregateFunction::Count(Expression::Column(self.column as int))
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
-        self.column < row.len()
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        self.column < types.len()
+    }
+
+    open spec fn output_type(&self) -> ColumnType {
+        ColumnType::Int64
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
+        true
     }
 
     open spec fn reads_no_null(&self, row: Row) -> bool {
@@ -125,12 +142,8 @@ impl AggregateSlot for CountValuesSlot {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> SlotOnDispatch {
-        SlotOnDispatch {
-            kind: AggregationKind::Count,
-            read: SlotInput::Validity(self.column),
-            output_type: DataType::Int64,
-        }
+    fn into_dispatch(self) -> AggregationSlot {
+        AggregationSlot::new(AggregationKind::Count, self.column, DataType::Int64)
     }
 }
 
@@ -148,6 +161,9 @@ pub trait SumWidth: Sized {
 
     #[cfg(not(verus_only))]
     const DATA_TYPE: DataType;
+
+    /// The type of a column with sums of integers.
+    spec fn sum_type() -> ColumnType;
 
     spec fn is_wide() -> bool;
 
@@ -168,6 +184,10 @@ impl SumWidth for i64 {
 
     #[cfg(not(verus_only))]
     const DATA_TYPE: DataType = DataType::Int64;
+
+    open spec fn sum_type() -> ColumnType {
+        ColumnType::Int64
+    }
 
     open spec fn is_wide() -> bool {
         false
@@ -191,13 +211,17 @@ impl SumWidth for i128 {
     #[cfg(not(verus_only))]
     const DATA_TYPE: DataType = DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0);
 
+    open spec fn sum_type() -> ColumnType {
+        ColumnType::Int128
+    }
+
     open spec fn is_wide() -> bool {
         true
     }
 
     /// It only holds up to 38 digits, which 2^60 integers of 64 bits never need.
     open spec fn has_room(farthest: int, row_count: nat) -> bool {
-        farthest <= u64::MAX || has_38_digits(farthest * row_count)
+        farthest <= u64::MAX || has_digits(farthest * row_count, 38)
     }
 }
 
@@ -230,9 +254,16 @@ impl<T: SummedInteger, Width: SumWidth> AggregateSlot for SumSlot<T, Width> {
         AggregateFunction::Sum(Expression::Column(self.column as int))
     }
 
-    open spec fn can_read(&self, row: Row) -> bool {
-        &&& T::is_null_or_value(row, self.column as int)
-        &&& row[self.column as int] matches Value::Integer(value) ==> -self.farthest@ <= value
+    open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+        self.column < types.len() && types[self.column as int] == T::column_type()
+    }
+
+    open spec fn output_type(&self) -> ColumnType {
+        Width::sum_type()
+    }
+
+    open spec fn can_hold(&self, row: Row) -> bool {
+        row[self.column as int] matches Value::Integer(value) ==> -self.farthest@ <= value
             <= self.farthest@
     }
 
@@ -249,12 +280,8 @@ impl<T: SummedInteger, Width: SumWidth> AggregateSlot for SumSlot<T, Width> {
     }
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> SlotOnDispatch {
-        SlotOnDispatch {
-            kind: AggregationKind::Sum,
-            read: SlotInput::Values(ReadColumn { column: self.column, data_type: T::ArrowType::DATA_TYPE }),
-            output_type: Width::DATA_TYPE,
-        }
+    fn into_dispatch(self) -> AggregationSlot {
+        AggregationSlot::new(AggregationKind::Sum, self.column, Width::DATA_TYPE)
     }
 }
 
@@ -271,7 +298,11 @@ pub trait AggregateSlots: Sized {
     /// Whether pivot has all of these functions.
     spec fn is_supported(&self) -> bool;
 
-    spec fn can_read(&self, row: Row) -> bool;
+    spec fn can_read(&self, types: Seq<ColumnType>) -> bool;
+
+    spec fn output_types(&self) -> Seq<ColumnType>;
+
+    spec fn can_hold(&self, row: Row) -> bool;
 
     spec fn read_no_null(&self, row: Row) -> bool;
 
@@ -281,7 +312,7 @@ pub trait AggregateSlots: Sized {
     spec fn can_find_largest(&self, slot: int, has_nulls: bool) -> bool;
 
     #[cfg(not(verus_only))]
-    fn into_dispatch(self) -> Vec<SlotOnDispatch>;
+    fn into_dispatch(self) -> Vec<AggregationSlot>;
 }
 
 } // verus!
@@ -315,8 +346,16 @@ macro_rules! define_extreme_slots {
                 AggregateFunction::$function(Expression::Column(self.column as int))
             }
 
-            open spec fn can_read(&self, row: Row) -> bool {
-                T::is_null_or_value(row, self.column as int)
+            open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+                self.column < types.len() && types[self.column as int] == T::column_type()
+            }
+
+            open spec fn output_type(&self) -> ColumnType {
+                T::column_type()
+            }
+
+            open spec fn can_hold(&self, row: Row) -> bool {
+                true
             }
 
             open spec fn reads_no_null(&self, row: Row) -> bool {
@@ -332,16 +371,9 @@ macro_rules! define_extreme_slots {
             }
 
             #[cfg(not(verus_only))]
-            fn into_dispatch(self) -> SlotOnDispatch {
-                let data_type = T::ArrowType::DATA_TYPE;
-                SlotOnDispatch {
-                    kind: AggregationKind::$function,
-                    read: SlotInput::Values(ReadColumn {
-                        column: self.column,
-                        data_type: data_type.clone(),
-                    }),
-                    output_type: data_type,
-                }
+            fn into_dispatch(self) -> AggregationSlot {
+                let output_type = T::ArrowType::DATA_TYPE;
+                AggregationSlot::new(AggregationKind::$function, self.column, output_type)
             }
         }
 
@@ -375,8 +407,16 @@ macro_rules! define_slot_tuples {
                 true
             }
 
-            open spec fn can_read(&self, row: Row) -> bool {
-                $(self.$i.can_read(row))&&+
+            open spec fn can_read(&self, types: Seq<ColumnType>) -> bool {
+                $(self.$i.can_read(types))&&+
+            }
+
+            open spec fn output_types(&self) -> Seq<ColumnType> {
+                seq![$(self.$i.output_type()),+]
+            }
+
+            open spec fn can_hold(&self, row: Row) -> bool {
+                $(self.$i.can_hold(row))&&+
             }
 
             open spec fn read_no_null(&self, row: Row) -> bool {
@@ -392,7 +432,7 @@ macro_rules! define_slot_tuples {
             }
 
             #[cfg(not(verus_only))]
-            fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+            fn into_dispatch(self) -> Vec<AggregationSlot> {
                 vec![$(self.$i.into_dispatch()),+]
             }
         }

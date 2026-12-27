@@ -13,7 +13,7 @@ use super::split_by_key::SplitByKey;
 #[cfg(verus_only)]
 use super::split_by_key::{SplitByKeyDefinition, are_split_rows, has_key, rows_with_key};
 #[cfg(verus_only)]
-use crate::facts::arrivals::each_item_is_in_a_list;
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,
@@ -124,6 +124,8 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
     requires
         columns.len() > 0,
         has_rows_to_join::<R>(table.row_groups(), columns@),
+        has_columns(table.column_types(), columns@),
+        pick_columns(table.column_types(), columns@) == R::row_types(),
     ensures
         items.worker_count() == table.worker_count(),
         forall|sent: Seq<Seq<RowsForWorker<R>>>, is_finished: bool|
@@ -180,6 +182,7 @@ pub fn split_on_all_workers<T: Table, R: KeyedRow>(table: &T, columns: Vec<usize
         >::accepts(&definitions[w], received[w].take(i), #[trigger] received[w][i]) by {
             assert(arrives_at_any_worker(sent, received, false));
             received_rows_were_scanned(sent, received, scanned, w, i);
+            received_batches_have_types(sent, received, R::row_types());
             scanned_rows_are_readable::<R>(row_groups, columns@);
         }
     }

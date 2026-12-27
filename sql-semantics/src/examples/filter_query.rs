@@ -21,6 +21,8 @@ use super::query_definition::{QueryDefinition, accepts_table};
 use super::return_rows::rows_are_at_their_reader;
 use super::return_rows::turn_pages_into_rows;
 #[cfg(verus_only)]
+use crate::facts::arrivals::each_item_is_in_a_list;
+#[cfg(verus_only)]
 use crate::facts::row_bags::{add_all, put_one_in, restrict_bags, split_in_two};
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
@@ -28,6 +30,7 @@ use crate::pipeline::batch::has_columns;
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_its_worker, operator_can_send, operators_can_send};
+use crate::pipeline::column_type::ColumnType;
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{
     OperatorDefinition, Taken, VerifiedOperator, all_rows, items_sent, items_taken,
@@ -363,6 +366,7 @@ spec fn find_worker(all: TableReads<ReadFor>, requests: Seq<Seq<Request>>) -> sp
 spec fn define_operators(
     query: IntegerEquals,
     all: TableReads<ReadFor>,
+    column_types: Seq<ColumnType>,
     requests: Seq<Seq<Request>>,
 ) -> Seq<FilterColumnsFirstDefinition> {
     Seq::new(
@@ -371,6 +375,7 @@ spec fn define_operators(
             FilterColumnsFirstDefinition {
                 query,
                 start: requests_of_worker(all, find_worker(all, requests), w),
+                column_types,
                 requests: requests[w],
             },
     )
@@ -383,10 +388,12 @@ proof fn every_worker_can_start(
     initial_requests: Seq<ReadRequest>,
     row_group_count: int,
     plan: RequestPlan,
+    column_types: Seq<ColumnType>,
     requests: Seq<Seq<Request>>,
     w: int,
 )
     requires
+        query.accepts_types(column_types),
         are_initial_requests(query, all, initial_requests, row_group_count),
         plan == (RequestPlan {
             table: all.table,
@@ -397,10 +404,10 @@ proof fn every_worker_can_start(
         are_handed_out(plan, requests),
         0 <= w < requests.len(),
     ensures
-        can_start(define_operators(query, all, requests)[w], plan),
+        can_start(define_operators(query, all, column_types, requests)[w], plan),
 {
     let worker_of = find_worker(all, requests);
-    let definition = define_operators(query, all, requests)[w];
+    let definition = define_operators(query, all, column_types, requests)[w];
     let start = definition.start;
     let first = plan.initial_requests;
     pending_requests_have_a_worker(query, all, initial_requests, row_group_count, plan, requests);
@@ -519,6 +526,7 @@ proof fn workers_send_the_answer<B: Batch>(
     all: TableReads<ReadFor>,
     initial_requests: Seq<ReadRequest>,
     plan: RequestPlan,
+    column_types: Seq<ColumnType>,
     requests: Seq<Seq<Request>>,
     received: Seq<Seq<LocatedBatch<B>>>,
     sent: Seq<Seq<B>>,
@@ -529,12 +537,12 @@ proof fn workers_send_the_answer<B: Batch>(
         are_handed_out(plan, requests),
         received.len() == requests.len(),
         rows_are_at_their_reader(requests, received, true),
-        operators_can_send(define_operators(query, all, requests), received, sent, true),
+        operators_can_send(define_operators(query, all, column_types, requests), received, sent, true),
     ensures
         rows_of_workers(sent) == query.expected_output(table_rows(all.table)),
 {
     let worker_of = find_worker(all, requests);
-    let definitions = define_operators(query, all, requests);
+    let definitions = define_operators(query, all, column_types, requests);
     pending_requests_have_a_worker(
         query,
         all,
@@ -568,23 +576,39 @@ fn filter_on_worker<B: Batch + 'static>(
     query: IntegerEquals,
     requests: RequestSender,
     start: Ghost<TableReads<ReadFor>>,
+    column_types: Ghost<Seq<ColumnType>>,
 ) -> (factory: VerifiedOperatorFactory<FilterColumnsFirst<B>>)
     requires
         can_start(
-            FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+            FilterColumnsFirstDefinition {
+                query,
+                start: start@,
+                column_types: column_types@,
+                requests: requests.requests(),
+            },
             requests.plan(),
         ),
         requests.sent().len() == 0,
         !requests.closed(),
     ensures
         factory.creates(
-            FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+            FilterColumnsFirstDefinition {
+                query,
+                start: start@,
+                column_types: column_types@,
+                requests: requests.requests(),
+            },
         ),
 {
     let create = move || -> (operator: FilterColumnsFirst<B>)
         requires
             can_start(
-                FilterColumnsFirstDefinition { query, start: start@, requests: requests.requests() },
+                FilterColumnsFirstDefinition {
+                query,
+                start: start@,
+                column_types: column_types@,
+                requests: requests.requests(),
+            },
                 requests.plan(),
             ),
             requests.sent().len() == 0,
@@ -594,10 +618,11 @@ fn filter_on_worker<B: Batch + 'static>(
             operator.definition() == (FilterColumnsFirstDefinition {
                 query,
                 start: start@,
+                column_types: column_types@,
                 requests: requests.requests(),
             }),
             operator.history() == Seq::<Taken<LocatedBatch<B>, B>>::empty(),
-        { FilterColumnsFirst::create(query, requests, start) };
+        { FilterColumnsFirst::create(query, requests, start, column_types) };
     VerifiedOperatorFactory::create_on_worker(create)
 }
 
@@ -605,6 +630,7 @@ fn filter_on_worker<B: Batch + 'static>(
 pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain<T::Batch>)
     requires
         accepts_table(query, table.row_groups()),
+        query.accepts_types(table.column_types()),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
             answer.can_send(sent, true) ==> rows_of_workers(sent) == query.expected_output(
@@ -615,6 +641,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
     let ghost first = initial_requests@;
     assert(first.len() == initial_requests.len());
     let ghost row_group_count = table.row_groups().len() as int;
+    let ghost column_types = table.column_types();
     let ghost can_follow = |request: Request| is_second_request(query, request);
     proof {
         initial_requests_can_be_sent(query, all, first, row_group_count);
@@ -626,14 +653,14 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         initial_requests: view_requests(first, all.table),
         can_follow,
     };
-    let ghost definitions = define_operators(query, all, requests);
+    let ghost definitions = define_operators(query, all, column_types, requests);
     let mut operators: Vec<VerifiedOperatorFactory<FilterColumnsFirst<T::Batch>>> = Vec::new();
     for sender in iter: senders
         invariant
             iter.seq() == senders@,
             operators.len() == iter.index(),
             senders.len() == requests.len(),
-            definitions == define_operators(query, all, requests),
+            definitions == define_operators(query, all, column_types, requests),
             plan == (RequestPlan {
                 table: all.table,
                 initial_requests: view_requests(first, all.table),
@@ -642,6 +669,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             are_initial_requests(query, all, first, row_group_count),
             first.len() <= usize::MAX,
             are_handed_out(plan, requests),
+            query.accepts_types(column_types),
             forall|w: int|
                 0 <= w < senders.len() ==> {
                     let sender = #[trigger] senders[w];
@@ -655,7 +683,16 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
     {
         let ghost w = operators.len() as int;
         proof {
-            every_worker_can_start(query, all, first, row_group_count, plan, requests, w);
+            every_worker_can_start(
+                query,
+                all,
+                first,
+                row_group_count,
+                plan,
+                column_types,
+                requests,
+                w,
+            );
             assert(senders[w] == sender);
         }
         let IntegerEquals { column, constant, column_count } = query;
@@ -664,6 +701,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                 IntegerEquals { column, constant, column_count },
                 sender,
                 Ghost(definitions[w].start),
+                Ghost(column_types),
             ),
         );
     }
@@ -678,6 +716,7 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
         table.create_range_cutters(),
         table.create_decoders(),
         Ghost(requests),
+        Ghost(column_types),
     );
     let channels = rows.return_to_worker();
     proof {
@@ -697,6 +736,10 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
             assert(rows_are_at_their_reader(requests, received, false));
             assert(are_located_for(received[w], w));
             received_batches_are_accepted(received[w], requests[w], i);
+            let (batch, all) = (received[w][i], sent.flatten_alt());
+            assert(received[w].to_multiset().contains(batch));
+            assert(all.to_multiset().contains(batch));
+            each_item_is_in_a_list(sent, all.index_of(batch));
         }
     }
     let answer = rows.chain(channels, operators, Ghost(definitions));
@@ -716,7 +759,16 @@ pub fn answer_query<T: Table>(query: IntegerEquals, table: &T) -> (answer: Chain
                     &&& operators_can_send(definitions, received, sent, true)
                 };
             assert(arrives_at_its_worker(batches, received, true));
-            workers_send_the_answer(query, all, first, plan, requests, received, sent);
+            workers_send_the_answer(
+                query,
+                all,
+                first,
+                plan,
+                column_types,
+                requests,
+                received,
+                sent,
+            );
         }
     }
     answer

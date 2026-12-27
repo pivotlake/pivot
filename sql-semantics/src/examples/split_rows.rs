@@ -26,6 +26,12 @@ pub struct SplitRows<B: Batch> {
     history: Ghost<Seq<Taken<B, B>>>,
 }
 
+/// Whether the columns of all `pieces` have the types of those of `batch`.
+spec fn have_the_types_of<B: Batch>(pieces: Seq<B>, batch: B) -> bool {
+    forall|j: int|
+        0 <= j < pieces.len() ==> (#[trigger] pieces[j]).column_types() == batch.column_types()
+}
+
 impl<B: Batch> SplitRows<B> {
     pub fn create(piece_rows: u32) -> (operator: Self)
         requires
@@ -95,11 +101,20 @@ impl<B: Batch> SplitRows<B> {
 
 impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
     open spec fn definition(&self) -> SendsRows<B> {
-        SendsRows { domain: |batch: B| true, rows_of: |batch: B| batch.rows() }
+        SendsRows {
+            domain: |batch: B| true,
+            rows_of: |batch: B| batch.rows(),
+            types_of: |batch: B| batch.column_types(),
+        }
     }
 
     closed spec fn invariant(&self) -> bool {
         &&& self.piece_rows > 0
+        &&& forall|i: int|
+            0 <= i < self.history@.len() ==> have_the_types_of(
+                (#[trigger] self.history@[i]).sent,
+                self.history@[i].item,
+            )
         &&& forall|i: int|
             0 <= i < self.history@.len() - 1 ==> all_rows((#[trigger] self.history@[i]).sent)
                 == self.history@[i].item.rows()
@@ -109,6 +124,7 @@ impl<B: Batch> VerifiedOperator<B, B, SendsRows<B>> for SplitRows<B> {
                 &&& self.history@.len() > 0
                 &&& start <= batch.rows().len()
                 &&& batch.rows() == taken.item.rows()
+                &&& batch.column_types() == taken.item.column_types()
                 &&& all_rows(taken.sent) == batch.rows().take(start as int)
             },
             None => self.history@.len() > 0 ==> all_rows(self.history@.last().sent)

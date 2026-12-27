@@ -2,10 +2,11 @@
 
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Float32Array,
-    Float64Array, Int32Array, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    Float64Array, Int32Array, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt64Array,
 };
 use sql_semantics::pipeline::batch::{Batch, Days, Decimal, Microseconds, Nanoseconds};
+use sql_semantics::pipeline::column_type::ColumnType;
 use std::sync::Arc;
 
 /// The values of a column of `batch`, read as a `$type`.
@@ -29,27 +30,19 @@ fn reads_each_type_and_null() {
             "wide",
             Arc::new(UInt64Array::from(vec![Some(1 << 40), None])),
         ),
-        ("text", Arc::new(StringArray::from(vec![Some("é"), None]))),
         (
-            "view",
-            Arc::new(StringViewArray::from(vec![Some("b"), None])),
+            "text",
+            Arc::new(StringViewArray::from(vec![Some("é"), None])),
         ),
     ])
     .unwrap();
 
-    let texts = [3, 4].map(|column| batch.read_column::<&[u8]>(column));
+    let texts = batch.read_column::<&[u8]>(3);
 
     assert_eq!(read_all!(batch, 0, bool), [Some(true), None]);
-    assert_eq!(read_all!(batch, 1, i64), [Some(-5_i64), None]);
-    assert_eq!(read_all!(batch, 2, i64), [Some(1_i64 << 40), None]);
-    assert_eq!(
-        [0, 1].map(|row| texts[0].read(row)),
-        [Some("é".as_bytes()), None]
-    );
-    assert_eq!(
-        [0, 1].map(|row| texts[1].read(row)),
-        [Some(&b"b"[..]), None]
-    );
+    assert_eq!(read_all!(batch, 1, i32), [Some(-5), None]);
+    assert_eq!(read_all!(batch, 2, u64), [Some(1 << 40), None]);
+    assert_eq!([texts.read(0), texts.read(1)], [Some("é".as_bytes()), None]);
 }
 
 #[test]
@@ -74,11 +67,15 @@ fn reads_timestamps_with_and_without_a_time_zone() {
 }
 
 #[test]
-fn reads_numbers_of_any_width() {
+fn reads_decimals_floats_and_dates() {
     let decimals = Decimal64Array::from(vec![Some(-150)]);
     let wide_decimals = Decimal128Array::from(vec![Some(i128::MAX / 10)]);
+    let wide_type = ColumnType::Decimal128 {
+        precision: 10,
+        scale: 2,
+    };
     let batch = RecordBatch::try_from_iter([
-        ("float", Arc::new(Float32Array::from(vec![0.5])) as ArrayRef),
+        ("float", Arc::new(Float64Array::from(vec![0.5])) as ArrayRef),
         ("double", Arc::new(Float64Array::from(vec![-0.0]))),
         (
             "decimal",
@@ -89,10 +86,10 @@ fn reads_numbers_of_any_width() {
             Arc::new(wide_decimals.with_precision_and_scale(38, 4).unwrap()),
         ),
         ("day", Arc::new(Date32Array::from(vec![-1]))),
-        ("large", Arc::new(UInt64Array::from(vec![u64::MAX]))),
     ])
     .unwrap();
 
+    let batch = batch.cast_column(2, wide_type).unwrap();
     let double = read_all!(batch, 1, f64)[0].unwrap();
     let wide_decimal = Decimal {
         digits: i128::MAX / 10,
@@ -110,7 +107,6 @@ fn reads_numbers_of_any_width() {
     );
     assert_eq!(read_all!(batch, 3, Decimal)[0], Some(wide_decimal));
     assert_eq!(read_all!(batch, 4, Days)[0], Some(Days(-1)));
-    assert_eq!(read_all!(batch, 5, i128)[0], Some(i128::from(u64::MAX)));
 }
 
 #[test]
@@ -123,10 +119,33 @@ fn reads_a_column_as_a_slice() {
     .unwrap();
 
     let times = batch.read_column::<Microseconds>(0);
-    let integers = batch.read_column::<i64>(1);
+    let integers = batch.read_column::<i32>(1);
 
     assert_eq!(times.as_slice()[1], Microseconds(9));
     assert!(times.has_nulls());
     assert_eq!(integers.as_slice(), [-5, 6]);
     assert!(!integers.has_nulls());
+}
+
+#[test]
+fn casts_a_column_to_a_type_that_has_its_values() {
+    let batch = RecordBatch::try_from_iter([
+        ("kept", Arc::new(Int64Array::from(vec![3])) as ArrayRef),
+        ("cast", Arc::new(Int64Array::from(vec![1 << 20]))),
+        ("time", Arc::new(TimestampMicrosecondArray::from(vec![7]))),
+        ("float", Arc::new(Float32Array::from(vec![0.5]))),
+    ])
+    .unwrap();
+
+    let narrow = batch.cast_column(1, ColumnType::Int32).unwrap();
+    let too_narrow = batch.cast_column(1, ColumnType::Int16);
+    let nanoseconds = batch.cast_column(2, ColumnType::TimestampNs).unwrap();
+    let doubles = batch.cast_column(3, ColumnType::Float64).unwrap();
+
+    assert_eq!(read_all!(narrow, 0, i64), [Some(3)]);
+    assert_eq!(read_all!(narrow, 1, i32), [Some(1 << 20)]);
+    assert!(too_narrow.is_err());
+    let expected = [Some(Nanoseconds(7_000))];
+    assert_eq!(read_all!(nanoseconds, 2, Nanoseconds), expected);
+    assert_eq!(read_all!(doubles, 3, f64), [Some(0.5)]);
 }

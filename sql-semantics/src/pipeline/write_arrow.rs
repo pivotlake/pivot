@@ -16,10 +16,12 @@ use std::sync::Arc;
 /// The widest values are the views of texts, and decimals.
 const _: () = assert!(MAX_NEW_ROWS * size_of::<u128>() <= BUFFER_SIZE);
 
-/// Writes a column of `T`s.
-pub trait WriteColumn<T> {
+pub trait CreateWriter {
     fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self;
+}
 
+/// Writes a column of `T`s.
+pub trait WriteColumn<T>: CreateWriter {
     /// Writes a value for which there is still room.
     fn write(
         &mut self,
@@ -69,11 +71,13 @@ impl<B: ArrayBuilder> WriteElements<B> {
     }
 }
 
-impl<B: ArrayBuilder, T: Into<B::Element>> WriteColumn<T> for WriteElements<B> {
+impl<B: ArrayBuilder> CreateWriter for WriteElements<B> {
     fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
         Self::with_capacity(allocator, capacity)
     }
+}
 
+impl<B: ArrayBuilder, T: Into<B::Element>> WriteColumn<T> for WriteElements<B> {
     #[inline]
     fn write(&mut self, _: &mut SlabAllocator, value: Option<T>) -> Result<(), OperatorError> {
         self.write_element(value.map(T::into));
@@ -106,25 +110,26 @@ impl From<Days> for i32 {
 /// Writes numbers with the same scale, and up to 38 digits.
 pub struct WriteDecimals {
     digits: WriteElements<PrimitiveBuilder<Decimal128Type>>,
-    /// The scale of the first number.
-    scale: Option<i8>,
+    scale: i8,
+}
+
+impl WriteDecimals {
+    pub fn with_scale(allocator: &mut SlabAllocator, capacity: usize, scale: i8) -> Self {
+        WriteDecimals {
+            digits: WriteElements::with_capacity(allocator, capacity),
+            scale,
+        }
+    }
 }
 
 impl WriteColumn<Decimal> for WriteDecimals {
-    fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
-        WriteDecimals {
-            digits: WriteElements::with_capacity(allocator, capacity),
-            scale: None,
-        }
-    }
-
     fn write(
         &mut self,
         _: &mut SlabAllocator,
         value: Option<Decimal>,
     ) -> Result<(), OperatorError> {
         if let Some(Decimal { digits, scale }) = value {
-            if *self.scale.get_or_insert(scale) != scale {
+            if scale != self.scale {
                 let message = "the decimals of a column have different scales".to_string();
                 return Err(fail(ArrowError::InvalidArgumentError(message)));
             }
@@ -141,17 +146,13 @@ impl WriteColumn<Decimal> for WriteDecimals {
         let decimals = digits
             .expect("this is the type that was written")
             .clone()
-            .with_precision_and_scale(DECIMAL128_MAX_PRECISION, self.scale.unwrap_or(0))
-            .expect("the first number has this scale");
+            .with_precision_and_scale(DECIMAL128_MAX_PRECISION, self.scale)
+            .expect("a type with decimals has this scale");
         Arc::new(decimals)
     }
 }
 
 impl WriteColumn<i128> for WriteDecimals {
-    fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
-        <Self as WriteColumn<Decimal>>::new(allocator, capacity)
-    }
-
     fn write(
         &mut self,
         allocator: &mut SlabAllocator,
@@ -165,19 +166,28 @@ impl WriteColumn<i128> for WriteDecimals {
     }
 }
 
+impl CreateWriter for WriteDecimals {
+    /// Writes integers.
+    fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
+        WriteDecimals::with_scale(allocator, capacity, 0)
+    }
+}
+
 pub struct WriteTexts {
     views: WriteElements<ViewBuilder<StringViewType>>,
     blocks: TextBlocks,
 }
 
-impl<'a> WriteColumn<&'a [u8]> for WriteTexts {
+impl CreateWriter for WriteTexts {
     fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
         WriteTexts {
             views: WriteElements::with_capacity(allocator, capacity),
             blocks: TextBlocks::default(),
         }
     }
+}
 
+impl<'a> WriteColumn<&'a [u8]> for WriteTexts {
     fn write(
         &mut self,
         allocator: &mut SlabAllocator,

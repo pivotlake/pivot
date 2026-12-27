@@ -21,6 +21,8 @@ use crate::pipeline::batch::{Batch, Microseconds};
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
 use crate::pipeline::chain::ReturnsToWorker;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
 use crate::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
@@ -53,6 +55,11 @@ pub open spec fn is_request_row(row: Row) -> bool {
     &&& row.len() == 2
     &&& is_null_or::<Microseconds>(row, 0)
     &&& is_null_or::<i32>(row, 1)
+}
+
+/// The types of the time and the duration.
+pub open spec fn request_row_types() -> Seq<ColumnType> {
+    seq![ColumnType::Timestamp, ColumnType::Int32]
 }
 
 pub open spec fn are_request_rows(rows: Rows) -> bool {
@@ -461,7 +468,8 @@ pub ghost struct SumDurationsDefinition {
 
 impl<B: Batch> OperatorDefinition<B, PartialSummaries> for SumDurationsDefinition {
     open spec fn accepts(&self, earlier: Seq<B>, item: B) -> bool {
-        forall|i: int|
+        &&& item.column_types() == request_row_types()
+        &&& forall|i: int|
             0 <= i < item.rows().len() ==> is_request_row(#[trigger] item.rows()[i])
     }
 
@@ -533,6 +541,7 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
     requires
         old(partial).is_right(buckets.panel()),
         buckets.is_right(),
+        batch.column_types() == request_row_types(),
         forall|i: int| 0 <= i < batch.rows().len() ==> is_request_row(#[trigger] batch.rows()[i]),
     ensures
         result is Ok ==> {

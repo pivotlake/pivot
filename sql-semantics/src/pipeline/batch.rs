@@ -1,12 +1,11 @@
 //! A batch of rows, as an operator sees it.
 
 #[cfg(not(verus_only))]
-use crate::pipeline::arrow_batch::{
-    convert_column, convert_to_decimals, convert_to_large_integers,
-};
-#[cfg(not(verus_only))]
 use crate::pipeline::chain::Chain;
 use crate::pipeline::column::Column;
+use crate::pipeline::column_type::ColumnType;
+#[cfg(verus_only)]
+use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::new_column::NewColumn;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
@@ -29,7 +28,7 @@ use arrow_array::{
     TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 #[cfg(not(verus_only))]
-use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType, TimeUnit};
+use arrow_schema::DECIMAL128_MAX_PRECISION;
 #[cfg(not(verus_only))]
 use dispatch::RecordBatchOperatorSpec;
 #[cfg(not(verus_only))]
@@ -48,6 +47,22 @@ pub trait Batch: Sized {
     /// The batch as rows. Only proofs use it.
     spec fn rows(&self) -> Seq<Row>;
 
+    /// The type of each column. Only proofs use it.
+    spec fn column_types(&self) -> Seq<ColumnType>;
+
+    proof fn values_have_their_types(&self)
+        ensures
+            forall|row: int|
+                0 <= row < self.rows().len() ==> (#[trigger] self.rows()[row]).len()
+                    == self.column_types().len(),
+            forall|row: int, column: int|
+                0 <= row < self.rows().len() && 0 <= column < self.column_types().len()
+                    ==> #[trigger] self.column_types()[column].is_null_or_value(
+                    #[trigger] self.rows()[row],
+                    column,
+                ),
+    ;
+
     fn count_rows(&self) -> (count: u32)
         ensures
             count == self.rows().len(),
@@ -56,16 +71,29 @@ pub trait Batch: Sized {
     /// The values in `column`, where `None` is NULL.
     fn read_column<'a, T: ColumnValue<'a>>(&self, column: usize) -> (values: Column<'a, T>)
         requires
-            forall|row: int|
-                0 <= row < self.rows().len() ==> is_null_or::<T>(
-                    #[trigger] self.rows()[row],
-                    column as int,
-                ),
+            column < self.column_types().len(),
+            T::can_read(self.column_types()[column as int]),
         ensures
             values@.len() == self.rows().len(),
             forall|row: int|
                 0 <= row < self.rows().len() ==> #[trigger] self.rows()[row][column as int]
                     == value_or_null(values@[row]),
+    ;
+
+    /// The same values, with `column` held as `column_type`. Fails if that does not have one
+    /// of them, like an integer that needs more bits.
+    fn cast_column(&self, column: usize, column_type: ColumnType) -> (result: Result<
+        Self,
+        OperatorError,
+    >)
+        requires
+            column < self.column_types().len(),
+            self.column_types()[column as int].can_be_cast_to(column_type),
+        ensures
+            result matches Ok(cast) ==> {
+                &&& cast.rows() == self.rows()
+                &&& cast.column_types() == self.column_types().update(column as int, column_type)
+            },
     ;
 
     /// The rows at `positions`, in that order. Fails if there are more than a new column can
@@ -77,19 +105,22 @@ pub trait Batch: Sized {
         requires
             forall|i: int| 0 <= i < positions.len() ==> positions[i] < self.rows().len(),
         ensures
-            result matches Ok(selected) ==> selected.rows() == Seq::new(
-                positions.len() as nat,
-                |i: int| self.rows()[positions[i] as int],
-            ),
+            result matches Ok(selected) ==> {
+                &&& selected.rows() == Seq::new(
+                    positions.len() as nat,
+                    |i: int| self.rows()[positions[i] as int],
+                )
+                &&& selected.column_types() == self.column_types()
+            },
     ;
 
     /// The columns at `columns`, in that order.
     fn select_columns(&self, columns: &[usize]) -> (selected: Self)
         requires
-            forall|row: int|
-                0 <= row < self.rows().len() ==> has_columns(#[trigger] self.rows()[row], columns@),
+            has_columns(self.column_types(), columns@),
         ensures
             selected.rows() == self.rows().map_values(|row: Row| pick_columns(row, columns@)),
+            selected.column_types() == pick_columns(self.column_types(), columns@),
     ;
 
     /// This batch's columns, followed by those of `other`. Row `i` of one is put
@@ -102,6 +133,7 @@ pub trait Batch: Sized {
                 self.rows().len(),
                 |i: int| self.rows()[i] + other.rows()[i],
             ),
+            joined.column_types() == self.column_types() + other.column_types(),
     ;
 
     /// What the function of `evaluator` returns for each row, whose columns are the arguments.
@@ -110,11 +142,17 @@ pub trait Batch: Sized {
         NewColumn,
         OperatorError,
     >)
+        requires
+            self.column_types() == old(evaluator).function().argument_types(),
         ensures
             final(evaluator).function() == old(evaluator).function(),
-            results matches Ok(results) ==> results.values() == self.rows().map_values(
-                |arguments: Row| old(evaluator).function().call(arguments),
-            ),
+            results matches Ok(results) ==> {
+                let function = old(evaluator).function();
+                &&& results.values() == self.rows().map_values(
+                    |arguments: Row| function.call(arguments),
+                )
+                &&& results.column_type() == function.result_type()
+            },
     ;
 
     /// A batch with new values.
@@ -130,6 +168,9 @@ pub trait Batch: Sized {
                 columns[0].values().len(),
                 |row: int| columns@.map_values(|column: NewColumn| column.values()[row]),
             ),
+            created.column_types() == columns@.map_values(
+                |column: NewColumn| column.column_type(),
+            ),
     ;
 
     /// The rows of all `batches`, one batch after the other.
@@ -137,8 +178,12 @@ pub trait Batch: Sized {
         requires
             batches.len() > 0,
             batches@.map_values(|batch: Self| batch.rows()).flatten_alt().len() <= u32::MAX,
+            forall|i: int|
+                0 <= i < batches.len() ==> (#[trigger] batches[i]).column_types()
+                    == batches[0].column_types(),
         ensures
             all.rows() == batches@.map_values(|batch: Self| batch.rows()).flatten_alt(),
+            all.column_types() == batches[0].column_types(),
     ;
 
     /// Lets operators of dispatch take what `chain` sends.
@@ -160,7 +205,7 @@ pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Valu
 pub trait ColumnValue<'a>: Sized {
     /// How Arrow holds a column of these values.
     #[cfg(not(verus_only))]
-    type Values: Array;
+    type Values: Array + Clone + 'static;
 
     /// Writes a new column of these values.
     #[cfg(not(verus_only))]
@@ -169,10 +214,8 @@ pub trait ColumnValue<'a>: Sized {
     /// The SQL value this is.
     spec fn sql_value(self) -> Value;
 
-    /// The values of `column`, held as `Values`. A column that is held in another way is
-    /// converted, such as one of narrower integers.
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values;
+    /// Whether these can be read from a column of this type.
+    spec fn can_read(column_type: ColumnType) -> bool;
 
     /// An array with this value only.
     #[cfg(not(verus_only))]
@@ -198,9 +241,8 @@ impl<'a> ColumnValue<'a> for bool {
         Value::Boolean(self)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Boolean)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type == Self::column_type()
     }
 
     #[cfg(not(verus_only))]
@@ -216,9 +258,9 @@ impl<'a> ColumnValue<'a> for bool {
 }
 
 } // verus!
-/// Integers of one width. A column of narrower integers can be read as wider ones too.
+/// Integers of one width.
 macro_rules! read_integers {
-    ($(($integer:ident, $arrow_type:ident, $array:ident, $data_type:ident),)*) => {
+    ($(($integer:ident, $arrow_type:ident, $array:ident),)*) => {
         $(verus! {
 
         impl<'a> ColumnValue<'a> for $integer {
@@ -232,9 +274,8 @@ macro_rules! read_integers {
                 Value::Integer(self as int)
             }
 
-            #[cfg(not(verus_only))]
-            fn read_all(column: &ArrayRef) -> Self::Values {
-                convert_column(column, &DataType::$data_type)
+            open spec fn can_read(column_type: ColumnType) -> bool {
+                column_type == Self::column_type()
             }
 
             #[cfg(not(verus_only))]
@@ -255,20 +296,19 @@ macro_rules! read_integers {
 }
 
 read_integers! {
-    (i8, Int8Type, Int8Array, Int8),
-    (i16, Int16Type, Int16Array, Int16),
-    (i32, Int32Type, Int32Array, Int32),
-    (i64, Int64Type, Int64Array, Int64),
-    (u8, UInt8Type, UInt8Array, UInt8),
-    (u16, UInt16Type, UInt16Array, UInt16),
-    (u32, UInt32Type, UInt32Array, UInt32),
-    (u64, UInt64Type, UInt64Array, UInt64),
+    (i8, Int8Type, Int8Array),
+    (i16, Int16Type, Int16Array),
+    (i32, Int32Type, Int32Array),
+    (i64, Int64Type, Int64Array),
+    (u8, UInt8Type, UInt8Array),
+    (u16, UInt16Type, UInt16Array),
+    (u32, UInt32Type, UInt32Array),
+    (u64, UInt64Type, UInt64Array),
 }
 
 verus! {
 
-/// Reads an integer column of any width, which includes `HUGEINT`. Arrow holds it with up to 38
-/// digits.
+/// Integers of up to 38 digits, as `HUGEINT` is held.
 impl<'a> ColumnValue<'a> for i128 {
     #[cfg(not(verus_only))]
     type Values = Decimal128Array;
@@ -280,9 +320,8 @@ impl<'a> ColumnValue<'a> for i128 {
         Value::Integer(self as int)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_to_large_integers(column)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type == Self::column_type()
     }
 
     #[cfg(not(verus_only))]
@@ -309,9 +348,8 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
         Value::Text(self@)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Utf8View)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type == Self::column_type()
     }
 
     #[cfg(not(verus_only))]
@@ -326,8 +364,8 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     }
 }
 
-/// A point in time, as a column of type `TIMESTAMP` holds it: in microseconds since the
-/// start of 1970 in UTC.
+/// A point in time, as a column of type `TIMESTAMP` holds it, with a time zone or without: in
+/// microseconds since the start of 1970 in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Microseconds(pub i64);
@@ -343,9 +381,8 @@ impl<'a> ColumnValue<'a> for Microseconds {
         Value::Timestamp(self.0 * 1000)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Timestamp(TimeUnit::Microsecond, None))
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type is Timestamp || column_type is TimestampTz
     }
 
     #[cfg(not(verus_only))]
@@ -377,9 +414,8 @@ impl<'a> ColumnValue<'a> for Nanoseconds {
         Value::Timestamp(self.0 as int)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Timestamp(TimeUnit::Nanosecond, None))
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type is TimestampNs || column_type is TimestampTzNs
     }
 
     #[cfg(not(verus_only))]
@@ -410,9 +446,8 @@ impl<'a> ColumnValue<'a> for Days {
         Value::Date(self.0 as int)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Date32)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type == Self::column_type()
     }
 
     #[cfg(not(verus_only))]
@@ -427,8 +462,8 @@ impl<'a> ColumnValue<'a> for Days {
     }
 }
 
-/// `digits` divided by ten to the power of `scale`. A column can only be created from decimals
-/// with the same scale, and up to 38 digits.
+/// `digits` divided by ten to the power of `scale`. A new column only holds decimals with one
+/// scale, and up to 38 digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decimal {
     pub digits: i128,
@@ -446,9 +481,8 @@ impl<'a> ColumnValue<'a> for Decimal {
         Value::Decimal { digits: self.digits as int, scale: self.scale as int }
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_to_decimals(column)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type is Decimal128
     }
 
     #[cfg(not(verus_only))]
@@ -465,7 +499,6 @@ impl<'a> ColumnValue<'a> for Decimal {
     }
 }
 
-/// Reads a column of floats of either width.
 impl<'a> ColumnValue<'a> for f64 {
     #[cfg(not(verus_only))]
     type Values = Float64Array;
@@ -477,9 +510,8 @@ impl<'a> ColumnValue<'a> for f64 {
         Value::Float(self)
     }
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Float64)
+    open spec fn can_read(column_type: ColumnType) -> bool {
+        column_type == Self::column_type()
     }
 
     #[cfg(not(verus_only))]
@@ -515,12 +547,13 @@ pub open spec fn has_scale(row: Row, column: int, scale: int) -> bool {
     row[column] matches Value::Decimal { scale: other, .. } ==> other == scale
 }
 
-pub open spec fn has_columns(row: Row, columns: Seq<usize>) -> bool {
+/// Whether `row` has all `columns`. It can also be the list of the types of all columns.
+pub open spec fn has_columns<T>(row: Seq<T>, columns: Seq<usize>) -> bool {
     forall|i: int| 0 <= i < columns.len() ==> #[trigger] columns[i] < row.len()
 }
 
-/// The values of `row` in `columns`, in that order.
-pub open spec fn pick_columns(row: Row, columns: Seq<usize>) -> Row {
+/// What `row` has in `columns`, in that order.
+pub open spec fn pick_columns<T>(row: Seq<T>, columns: Seq<usize>) -> Seq<T> {
     columns.map_values(|column: usize| row[column as int])
 }
 

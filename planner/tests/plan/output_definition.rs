@@ -37,6 +37,15 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         }
     }
 
+    /// What pivot knows about the types of the columns of a table.
+    pub open spec fn accepts_table_types(table: int, types: Seq<ColumnType>) -> bool {
+        &&& table == 0 ==> {
+            &&& types.len() == 4
+            &&& types[1] == ColumnType::Int32
+            &&& types[3] == ColumnType::Text
+        }
+    }
+
     /// What pivot knows about the constants of the query.
     pub open spec fn accepts_constants(constants: Row) -> bool {
         &&& constants.len() == 2
@@ -44,6 +53,14 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
         &&& constants[0] != Value::Null
         &&& is_null_or::<&[u8]>(constants, 1)
         &&& constants[1] != Value::Null
+    }
+
+    /// The type of each constant.
+    pub open spec fn constant_types() -> Seq<ColumnType> {
+        seq![
+            ColumnType::Int32,
+            ColumnType::Text,
+        ]
     }
 
     /// What pivot knows about the functions that the query calls.
@@ -191,17 +208,21 @@ fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: Te
     assert!(output.contains(&call(2, &extracted)));
     assert!(output.contains(&call(3, "Expression::Column(1)")));
     let text = |function: usize| format!("&&&only_returns::<&[u8]>(functions[{function}])");
-    assert!(output.contains(&format!(
-        "functions.len()==4{}{}&&&only_returns::<i32>(functions[3])",
-        text(1),
-        text(2)
-    )));
-    let functions = definition.functions.iter();
-    let types: Vec<_> = functions
-        .map(|function| function.argument_types.clone())
-        .collect();
-    let (text, variant) = ([Type::Utf8], [Type::Variant]);
-    assert_eq!(types, [&variant, &text, &text, &variant]);
+    assert!(output.contains("functions.len()==4"));
+    assert!(output.contains(&text(1)));
+    assert!(output.contains(&text(2)));
+    assert!(output.contains("&&&only_returns::<i32>(functions[3])"));
+    for (function, argument, result) in [
+        (0, "Other", "Other"),
+        (1, "Text", "Text"),
+        (2, "Text", "Text"),
+        (3, "Other", "Int32"),
+    ] {
+        assert!(output.contains(&format!(
+            "functions[{function}].argument_types()==seq![ColumnType::{argument},]\
+             &&&functions[{function}].result_type()==ColumnType::{result}"
+        )));
+    }
 }
 
 #[rstest]

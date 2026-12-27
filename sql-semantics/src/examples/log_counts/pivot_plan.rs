@@ -1,6 +1,7 @@
 //! Which rows a plan of pivot returns. Written by pivot, and not to be changed.
 
 use sql_semantics::pipeline::batch::*;
+use sql_semantics::pipeline::column_type::*;
 use sql_semantics::sql::aggregate::*;
 use sql_semantics::sql::expression::*;
 use sql_semantics::sql::function::*;
@@ -29,6 +30,15 @@ pub open spec fn accepts_row(table: int, row: Row) -> bool {
     }
 }
 
+/// What pivot knows about the types of the columns of a table.
+pub open spec fn accepts_table_types(table: int, types: Seq<ColumnType>) -> bool {
+    &&& table == 0 ==> {
+        &&& types.len() == 3
+        &&& types[2] == ColumnType::Timestamp
+        &&& types[1] == ColumnType::Text
+    }
+}
+
 /// What pivot knows about the constants of the query.
 pub open spec fn accepts_constants(constants: Row) -> bool {
     &&& constants.len() == 2
@@ -36,6 +46,14 @@ pub open spec fn accepts_constants(constants: Row) -> bool {
     &&& constants[0] != Value::Null
     &&& is_null_or::<Microseconds>(constants, 1)
     &&& constants[1] != Value::Null
+}
+
+/// The type of each constant.
+pub open spec fn constant_types() -> Seq<ColumnType> {
+    seq![
+        ColumnType::Timestamp,
+        ColumnType::Timestamp,
+    ]
 }
 
 /// What pivot knows about the functions that the query calls.

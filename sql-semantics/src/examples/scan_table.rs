@@ -10,6 +10,8 @@ use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 use crate::pipeline::batch::{Batch, has_columns, pick_columns};
 use crate::pipeline::chain::Chain;
 #[cfg(verus_only)]
+use crate::pipeline::chain::sends_types;
+#[cfg(verus_only)]
 use crate::pipeline::verified_operator::all_rows;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
@@ -139,8 +141,10 @@ pub fn scan_table<T: Table>(table: &T, columns: Vec<usize>) -> (rows: Chain<T::B
                 #[trigger] table.row_groups()[row_group][row],
                 columns@,
             ),
+        has_columns(table.column_types(), columns@),
     ensures
         rows.worker_count() == table.worker_count(),
+        sends_types(rows, pick_columns(table.column_types(), columns@)),
         forall|sent: Seq<Seq<T::Batch>>, is_finished: bool|
             sent.len() == rows.worker_count() && #[trigger] rows.can_send(sent, is_finished) ==> {
                 let all = rows_of_items(sent.flatten_alt(), rows_in::<T::Batch>());

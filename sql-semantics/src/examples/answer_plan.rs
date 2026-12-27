@@ -5,7 +5,8 @@ use super::integer_equals::IntegerEquals;
 use super::keep_rows::scan_and_filter;
 #[cfg(verus_only)]
 use super::pivot_plan::{
-    accepts_constants, accepts_functions, accepts_row, plan_output, table_count,
+    accepts_constants, accepts_functions, accepts_row, accepts_table_types, constant_types,
+    plan_output, table_count,
 };
 #[cfg(verus_only)]
 use super::query_definition::{QueryDefinition, accepts_table};
@@ -195,6 +196,7 @@ fn read_query<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -203,8 +205,13 @@ fn read_query<T: Table>(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
             ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
+            ),
     ensures
-        query.column < query.column_count,
+        query.accepts_types(tables[0].column_types()),
         accepts_table(query, tables[0].row_groups()),
         query.expected_output(table_rows(tables[0].row_groups())) == plan_output(
             rows_of_tables(tables@),
@@ -216,6 +223,7 @@ fn read_query<T: Table>(
     let constant = constants.read_column::<i64>(0).read(0).unwrap();
     let query = IntegerEquals { column: 1, constant, column_count: 3 };
     proof {
+        assert(accepts_table_types(0, tables[0].column_types()));
         assert(accepts_table(query, table.row_groups()));
         query_returns_the_rows_of_the_plan(
             query,
@@ -237,6 +245,7 @@ pub fn answer_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -244,6 +253,11 @@ pub fn answer_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]
@@ -265,6 +279,7 @@ pub fn scan_for_plan<T: Table>(
     requires
         constants.rows().len() == 1,
         accepts_constants(constants.rows()[0]),
+        constants.column_types() == constant_types(),
         accepts_functions(functions@),
         tables.len() == table_count(),
         forall|table: int, row_group: int, row: int|
@@ -272,6 +287,11 @@ pub fn scan_for_plan<T: Table>(
                 <= row < tables[table].row_groups()[row_group].len() ==> accepts_row(
                 table,
                 #[trigger] tables[table].row_groups()[row_group][row],
+            ),
+        forall|table: int|
+            0 <= table < tables.len() ==> accepts_table_types(
+                table,
+                (#[trigger] tables[table]).column_types(),
             ),
     ensures
         forall|sent: Seq<Seq<T::Batch>>| #[trigger]

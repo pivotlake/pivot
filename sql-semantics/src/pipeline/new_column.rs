@@ -1,12 +1,15 @@
 //! New columns, whose values are written one by one into the memory of the ring.
 
-use crate::pipeline::batch::ColumnValue;
 #[cfg(verus_only)]
 use crate::pipeline::batch::value_or_null;
+use crate::pipeline::batch::{ColumnValue, Decimal};
+#[cfg(verus_only)]
+use crate::pipeline::column_type::ColumnType;
+use crate::pipeline::column_type::HasColumnType;
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::OperatorError;
 #[cfg(not(verus_only))]
-use crate::pipeline::write_arrow::WriteColumn;
+use crate::pipeline::write_arrow::{CreateWriter, WriteColumn, WriteDecimals};
 use crate::sql::value::Value;
 #[cfg(not(verus_only))]
 use arrow_array::ArrayRef;
@@ -29,6 +32,8 @@ pub struct NewColumn {
 
 impl NewColumn {
     pub uninterp spec fn values(&self) -> Seq<Value>;
+
+    pub uninterp spec fn column_type(&self) -> ColumnType;
 }
 
 /// A column that is being written.
@@ -52,13 +57,18 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
     /// How many values there is room for.
     pub uninterp spec fn capacity(&self) -> nat;
 
+    pub uninterp spec fn column_type(&self) -> ColumnType;
+
     #[verifier::external_body]
-    pub fn new(allocator: &mut SlabAllocator, capacity: usize) -> (builder: Self)
+    pub fn new(allocator: &mut SlabAllocator, capacity: usize) -> (builder: Self) where
+        T: HasColumnType,
+
         requires
             capacity <= MAX_NEW_ROWS,
         ensures
             builder@ == Seq::<Value>::empty(),
             builder.capacity() == capacity,
+            builder.column_type() == T::column_type(),
     {
         trusted_body!(ColumnBuilder { writer: T::Writer::new(allocator, capacity) })
     }
@@ -76,6 +86,7 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
             result is Ok ==> {
                 &&& final(self)@ == old(self)@.push(value_or_null(value))
                 &&& final(self).capacity() == old(self).capacity()
+                &&& final(self).column_type() == old(self).column_type()
             },
     {
         trusted_body!(self.writer.write(allocator, value))
@@ -85,8 +96,27 @@ impl<'a, T: ColumnValue<'a>> ColumnBuilder<'a, T> {
     pub fn finish(self) -> (column: NewColumn)
         ensures
             column.values() == self@,
+            column.column_type() == self.column_type(),
     {
         trusted_body!(NewColumn { array: self.writer.finish() })
+    }
+}
+
+impl ColumnBuilder<'static, Decimal> {
+    /// Fails to write a decimal with another scale.
+    #[verifier::external_body]
+    pub fn with_scale(allocator: &mut SlabAllocator, capacity: usize, scale: i8) -> (builder: Self)
+        requires
+            capacity <= MAX_NEW_ROWS,
+            0 <= scale <= 38,
+        ensures
+            builder@ == Seq::<Value>::empty(),
+            builder.capacity() == capacity,
+            builder.column_type() == (ColumnType::Decimal128 { precision: 38, scale }),
+    {
+        trusted_body!(ColumnBuilder {
+            writer: WriteDecimals::with_scale(allocator, capacity, scale),
+        })
     }
 }
 

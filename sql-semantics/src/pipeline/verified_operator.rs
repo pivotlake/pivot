@@ -9,6 +9,7 @@
 //! forever or fail, but not send anything wrong.
 
 use crate::pipeline::batch::Batch;
+use crate::pipeline::column_type::ColumnType;
 use crate::sql::value::Row;
 #[cfg(not(verus_only))]
 pub use dispatch::{OperatorIO, UnaryError as OperatorError};
@@ -243,11 +244,13 @@ impl<I, O> OperatorDefinition<I, O> for MapsEach<I, O> {
     }
 }
 
-/// Sends the rows `rows_of` an item in order, in any number of batches.
+/// Sends the rows `rows_of` an item in order, in any number of batches. Their columns have the
+/// types `types_of` it.
 #[verifier::reject_recursive_types(I)]
 pub ghost struct SendsRows<I> {
     pub domain: spec_fn(I) -> bool,
     pub rows_of: spec_fn(I) -> Seq<Row>,
+    pub types_of: spec_fn(I) -> Seq<ColumnType>,
 }
 
 pub open spec fn all_rows<B: Batch>(batches: Seq<B>) -> Seq<Row> {
@@ -263,9 +266,15 @@ impl<I, B: Batch> OperatorDefinition<I, B> for SendsRows<I> {
         forall|i: int|
             0 <= i < history.len() ==> {
                 let Taken { item, sent } = #[trigger] history[i];
-                ||| all_rows(sent) == (self.rows_of)(item)
-                ||| all_rows(sent).is_prefix_of((self.rows_of)(item)) && i == history.len() - 1
-                    && !is_finished
+                &&& forall|j: int|
+                    0 <= j < sent.len() ==> (#[trigger] sent[j]).column_types() == (self.types_of)(
+                        item,
+                    )
+                &&& {
+                    ||| all_rows(sent) == (self.rows_of)(item)
+                    ||| all_rows(sent).is_prefix_of((self.rows_of)(item)) && i == history.len() - 1
+                        && !is_finished
+                }
             }
     }
 }

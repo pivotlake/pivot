@@ -1,14 +1,14 @@
 //! Groups rows with pivot's own `GROUP BY`, called from a chain.
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Decimal128Array, Float64Array,
+    Int32Array, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
-use sql_semantics::pipeline::batch::{Days, Microseconds};
+use sql_semantics::pipeline::batch::{Batch, Days, Microseconds};
 use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::group_by::column_type::ColumnType;
+use sql_semantics::pipeline::column_type::ColumnType;
 use sql_semantics::pipeline::group_by::keys::{
     Decimal64Key, Decimal128Key, GroupKey, IntKey, IntPairKey, IntStringKey, KeyColumn, RowKey,
     StringKey,
@@ -145,13 +145,16 @@ fn groups_by_columns_with_nulls() {
 }
 
 #[test]
-fn reads_integers_of_any_width_as_the_width_of_the_key() {
+fn adds_up_values_that_were_cast() {
     let dispatch = Dispatch::spin_up(2, 128, None);
-    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+    let keys = Arc::new(Int64Array::from_iter_values(
         (0..ROW_COUNT).map(|i| i % 300),
     ));
+    let keys = RecordBatch::try_from_iter([("key", keys as ArrayRef)]).unwrap();
 
-    let key = IntKey::<i16>::new(0);
+    let keys = keys.cast_column(0, ColumnType::Int32).unwrap();
+    let keys = keys.column(0).clone();
+    let key = IntKey::<i32>::new(0);
     let values = WithoutNulls {
         slots: (SumSlot::<i32, i64>::new(0, Ghost::assume_new()),),
     };
@@ -297,7 +300,10 @@ fn groups_by_values_that_are_kept_as_integers() {
         ColumnType::Boolean,
         ColumnType::Date,
         ColumnType::Timestamp,
-        ColumnType::Decimal64(2),
+        ColumnType::Decimal64 {
+            precision: 10,
+            scale: 2,
+        },
     ];
     let key_columns = types.into_iter().enumerate();
     let key_columns = key_columns.map(|(column, column_type)| KeyColumn {
@@ -336,13 +342,14 @@ fn computes_any_number_of_functions_over_any_types() {
         Arc::new(TimestampMicrosecondArray::from_iter(
             rows.clone().map(value),
         )),
-        Arc::new(BooleanArray::from_iter(
-            rows.clone().map(|row| value(row).map(|value| value > 30)),
-        )),
         Arc::new(Date32Array::from_iter(
             rows.map(|row| value(row).map(|value| value as i32)),
         )),
     ];
+    let decimal = ColumnType::Decimal64 {
+        precision: 10,
+        scale: 2,
+    };
     let sum = |column, column_type| ListedSlot::Sum {
         column,
         column_type,
@@ -362,24 +369,20 @@ fn computes_any_number_of_functions_over_any_types() {
         ListedSlot::Count { column: 1 },
         min(1, ColumnType::Text),
         max(1, ColumnType::Text),
-        sum(2, ColumnType::Float),
-        max(2, ColumnType::Float),
-        sum(3, ColumnType::Decimal64(2)),
-        sum(3, ColumnType::Decimal128(2)),
-        min(3, ColumnType::Decimal64(2)),
-        max(3, ColumnType::Decimal128(2)),
+        sum(2, ColumnType::Float64),
+        max(2, ColumnType::Float64),
+        sum(3, decimal),
+        min(3, decimal),
+        max(3, decimal),
         max(4, ColumnType::Timestamp),
-        max(4, ColumnType::TimestampNanoseconds),
-        min(5, ColumnType::Boolean),
-        max(5, ColumnType::Boolean),
-        max(6, ColumnType::Date),
+        max(5, ColumnType::Date),
         ListedSlot::First {
             column: 0,
             column_type: ColumnType::Int64,
         },
         ListedSlot::AnyValue {
             column: 0,
-            column_type: ColumnType::UInt64,
+            column_type: ColumnType::Int64,
         },
     ];
     let values = WithNulls {
@@ -393,8 +396,8 @@ fn computes_any_number_of_functions_over_any_types() {
     let expected = (0..10).map(|key| {
         [
             &format!("{key},6000,5900,a text with number 01,a text with number 59"),
-            "44250.0,14.75,1770.00,1770.00,0.01,0.59",
-            &format!("{time},{time},false,true,{date},{key},{key}"),
+            "44250.0,14.75,1770.00,0.01,0.59",
+            &format!("{time},{date},{key},{key}"),
         ]
         .join(",")
     });
@@ -405,10 +408,18 @@ fn computes_any_number_of_functions_over_any_types() {
 #[test]
 fn keeps_a_list_of_values_in_64_bits() {
     let dispatch = Dispatch::spin_up(4, 256, None);
-    let column = |value: fn(i64) -> i64| -> ArrayRef {
-        Arc::new(Int64Array::from_iter_values((0..ROW_COUNT).map(value)))
-    };
-    let columns = vec![column(|row| row % 100), column(|row| row / 100)];
+    let rows = 0..ROW_COUNT;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values(
+            rows.clone().map(|row| row % 100),
+        )),
+        Arc::new(Int32Array::from_iter_values(
+            rows.clone().map(|row| (row / 100) as i32),
+        )),
+        Arc::new(TimestampMicrosecondArray::from_iter_values(
+            rows.map(|row| row / 100),
+        )),
+    ];
     let sum = |column, column_type| ListedSlot::Sum {
         column,
         column_type,
@@ -417,16 +428,14 @@ fn keeps_a_list_of_values_in_64_bits() {
     let sums = || {
         vec![
             ListedSlot::CountStar,
-            sum(0, ColumnType::Int8),
-            sum(0, ColumnType::UInt32),
-            sum(1, ColumnType::Int64),
-            sum(1, ColumnType::UInt16),
+            sum(0, ColumnType::Int64),
+            sum(1, ColumnType::Int32),
             ListedSlot::Count { column: 1 },
         ]
     };
     let mut sums_and_extremes = sums();
     sums_and_extremes.push(ListedSlot::Max {
-        column: 1,
+        column: 2,
         column_type: ColumnType::Timestamp,
     });
 
@@ -441,7 +450,7 @@ fn keeps_a_list_of_values_in_64_bits() {
     let all = create_chain(&dispatch, columns).group_by(IntKey::<i64>::new(0), all);
 
     let time = write_value(TimestampMicrosecondArray::from(vec![599]));
-    let expected = (0..100).map(|key| format!("{key},600,{0},{0},179700,179700,600", key * 600));
+    let expected = (0..100).map(|key| format!("{key},600,{0},179700,600", key * 600));
     assert_eq!(collect_rows(only_sums), sort_texts(expected.clone()));
     let expected = expected.map(|group| format!("{group},{time}"));
     assert_eq!(collect_rows(all), sort_texts(expected));
@@ -491,17 +500,22 @@ fn groups_by_a_pair_of_columns() {
 fn groups_by_decimals_without_changing_their_scale() {
     let decimals = Decimal64Array::from_iter_values((0..ROW_COUNT).map(|row| row % 700 - 350));
     let decimals: ArrayRef = Arc::new(decimals.with_precision_and_scale(10, 3).unwrap());
+    let wide_decimals =
+        Decimal128Array::from_iter_values((0..ROW_COUNT).map(|row| i128::from(row % 700 - 350)));
+    let wide_decimals: ArrayRef = Arc::new(wide_decimals.with_precision_and_scale(30, 3).unwrap());
 
     let narrow = Decimal64Key {
         column: 0,
+        precision: 10,
         scale: 3,
     };
-    check_counts(narrow, vec![decimals.clone()]);
+    check_counts(narrow, vec![decimals]);
     let wide = Decimal128Key {
         column: 0,
+        precision: 30,
         scale: 3,
     };
-    check_counts(wide, vec![decimals]);
+    check_counts(wide, vec![wide_decimals]);
 }
 
 /// Groups in which key `k` has `k / 2 + 1` rows, so that two keys have as many each.
