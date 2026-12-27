@@ -480,9 +480,9 @@ fn gather_deleted_positions(
     let batches = decode_pages(
         pages,
         stealable(topology).into_iter().collect(),
-        // The row groups of these files skip the decompressed cache
-        // themselves (see `QueryRowGroupMetadata::skip_decompressed_cache`).
-        true,
+        // No page of a delete file is kept decompressed: what is kept of it
+        // is the positions gathered from it, in the cache of deleted rows.
+        false,
         // A batch names its delete file to the stage that collects its
         // positions.
         true,

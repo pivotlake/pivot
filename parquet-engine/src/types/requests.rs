@@ -4,7 +4,7 @@ use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
 use bytes::Bytes;
 use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadData, ReadResponse};
-use dispatch::memory::{DecompressedPage, MultiBufferReader, ReaderPosition, Segment, memory_ctx};
+use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
 
 /// A row group's read as the fetcher issues it: for each projected leaf, the
 /// pages the decompressed cache already held when the read was planned and the
@@ -63,23 +63,8 @@ pub enum CachedColumnChunk {
     },
 }
 
-/// The segments of `range` when no page of it is taken from the decompressed
-/// cache: all of it is left to read.
-fn list_uncached_range(range: FileRange) -> Vec<Segment<DecompressedPage>> {
-    if range.len == 0 {
-        return Vec::new();
-    }
-    vec![Segment::Gap {
-        offset: range.offset,
-        len: range.len,
-    }]
-}
-
 impl RowGroupRequest {
-    /// Reuse resident decompressed pages and ask dispatch for the remaining
-    /// bytes. A row group that
-    /// [skips the decompressed cache](QueryRowGroupMetadata::skip_decompressed_cache)
-    /// takes no page from it and asks for every byte.
+    /// Reuse resident decompressed pages and ask dispatch for the remaining bytes.
     pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
         assert!(
             !metadata_handle.awaits_deleted_rows(),
@@ -100,13 +85,8 @@ impl RowGroupRequest {
                 }
                 let mut parts = Vec::new();
                 let mut request_range = |range: FileRange| {
-                    let segments = if metadata_handle.uses_decompressed_cache() {
-                        let cache = &memory_ctx().page_caches().decompressed;
-                        cache.get_range(&open_file, range.offset, range.len)
-                    } else {
-                        list_uncached_range(range)
-                    };
-                    for segment in segments {
+                    let cache = &memory_ctx().page_caches().decompressed;
+                    for segment in cache.get_range(&open_file, range.offset, range.len) {
                         parts.push(match segment {
                             Segment::Cached {
                                 offset,

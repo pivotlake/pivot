@@ -356,14 +356,12 @@ pub enum RowSelection {
 
 /// One allocation per read, shared by its pages and decode ranges.
 /// A second read of the same row group gets independent state.
+#[derive(Default)]
 struct ReadRequest {
     /// A dictionary ruled out the request, so decompression can stop.
     pruned: AtomicBool,
     /// The cutter has emitted the last range or pruned the request.
     closed: AtomicBool,
-    /// Whether the row group's pages are taken from the decompressed cache
-    /// where it holds them and kept there once decompressed.
-    uses_decompressed_cache: bool,
 }
 
 /// What a read of a row group knows of the rows deleted from its file.
@@ -430,11 +428,7 @@ impl QueryRowGroupMetadata {
             deleted_rows,
             row_group_index: index,
             request_number: 0,
-            request: Arc::new(ReadRequest {
-                pruned: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
-                uses_decompressed_cache: true,
-            }),
+            request: Arc::default(),
         }
     }
 
@@ -451,23 +445,6 @@ impl QueryRowGroupMetadata {
 
     pub(crate) fn mark_closed(&self) {
         self.request.closed.store(true, Ordering::Relaxed);
-    }
-
-    /// This row group as one whose pages are decompressed into working
-    /// memory and gone once decoded: none is looked for in the decompressed
-    /// cache and none is kept there. For a row group read for what is kept
-    /// of it in another form, whose pages nothing asks for again.
-    pub fn skip_decompressed_cache(mut self) -> Self {
-        let request = Arc::get_mut(&mut self.request)
-            .expect("a row group skips the decompressed cache before a page shares its read");
-        request.uses_decompressed_cache = false;
-        self
-    }
-
-    /// Whether this row group's pages are taken from the decompressed cache
-    /// where it holds them and kept there once decompressed.
-    pub fn uses_decompressed_cache(&self) -> bool {
-        self.request.uses_decompressed_cache
     }
 
     /// Whether the positions deleted from this row group's file are still to

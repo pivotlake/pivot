@@ -135,11 +135,6 @@ impl Unary<FetchedPositions, RowGroupBuffer> for DeletedPositionsOpener {
 /// `shared_deleted_positions`. A row group with no row has no page for a
 /// stage to see and no position to gather, and a delete file with no row
 /// group that has one is not taken in.
-///
-/// Each row group skips the decompressed cache: what is kept of the delete
-/// file is the positions gathered from it, in the cache of deleted rows (see
-/// [`super::cache`]), and a scan that finds them there reads none of the
-/// delete file's pages.
 fn cut_into_row_groups(
     delete_file: &DeleteFile,
     open_delete_file: OpenFile,
@@ -174,8 +169,7 @@ fn cut_into_row_groups(
                 index_in_file,
                 RowSelection::All,
                 decoding.file_projection.clone(),
-            )
-            .skip_decompressed_cache();
+            );
             // Each batch decoded of the row group names the delete file.
             row_group.row_group_index = delete_file_id;
             build_row_group_buffer(row_group, &bytes)
@@ -215,9 +209,8 @@ fn parse_row_groups(
 }
 
 /// `row_group`, of the delete file whose whole content is `file_bytes`, as a
-/// fetcher sends a row group on: the pages of its projection out of
-/// `file_bytes`, every one of them, as a row group that skips the
-/// decompressed cache takes none from it.
+/// fetcher sends a row group on: every range of its projection the
+/// decompressed cache does not hold is taken out of `file_bytes`.
 fn build_row_group_buffer(
     row_group: QueryRowGroupMetadata,
     file_bytes: &Bytes,
