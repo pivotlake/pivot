@@ -105,31 +105,15 @@ use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER;
 use crate::{RowGroupFilter, ScanOrder};
 
-/// The NUMA node each row group of `table` is assigned to, in the table's
-/// order, by a hash of the row group's stable identity (its file and its
-/// index within that file). Deterministic across queries so assignment is
-/// sticky for as long as the file stays open, and uniform enough to split any
-/// table's row groups evenly across nodes.
-///
-/// A file is hashed once for each run of its row groups: every row group of
-/// the run continues from a copy of the hasher that has taken the file in.
-fn assign_affinity_nodes(table: &ParquetTable, node_count: usize) -> Vec<usize> {
-    let mut hashed_file: Option<&OpenFile> = None;
-    let mut file_hasher = DefaultHasher::new();
-    table
-        .row_groups
-        .iter()
-        .map(|row_group| {
-            if hashed_file != Some(&row_group.open_file) {
-                file_hasher = DefaultHasher::new();
-                row_group.open_file.hash(&mut file_hasher);
-                hashed_file = Some(&row_group.open_file);
-            }
-            let mut hasher = file_hasher.clone();
-            row_group.file_row_group_idx.hash(&mut hasher);
-            (hasher.finish() % node_count as u64) as usize
-        })
-        .collect()
+/// The NUMA node a row group is assigned to, by a hash of its stable identity
+/// (its file and its index within that file). Deterministic across queries so
+/// assignment is sticky for as long as the file stays open, and uniform enough
+/// to split any table's row groups evenly across nodes.
+fn affinity_node(row_group: &RowGroupMetadata, node_count: usize) -> usize {
+    let mut hasher = DefaultHasher::new();
+    row_group.open_file.hash(&mut hasher);
+    row_group.file_row_group_idx.hash(&mut hasher);
+    (hasher.finish() % node_count as u64) as usize
 }
 
 /// The column of bounds a Top-N's [`ScanOrder`] ranks the row groups of
@@ -792,9 +776,6 @@ struct ScanQueues {
     table: Arc<ParquetTable>,
     /// The columns the scan reads of every row group.
     projection: Arc<Projection>,
-    /// The node each row group of the table is assigned to (see
-    /// [`assign_affinity_nodes`]).
-    affinity_nodes: Vec<usize>,
     /// By row group index, how many rows a row group emits whose live rows
     /// are counted in place of reading its file's deleted positions (see
     /// [`create_scan_source`]).
@@ -1037,12 +1018,12 @@ impl ScanQueues {
             ..
         } = data_file_awaiting_deletes;
         let row_group_count = row_groups.len();
-        let mut nodes_to_notify =
-            vec![false; self.expected_reads.row_groups_with_pinned_deletes.len()];
+        let node_count = self.expected_reads.row_groups_with_pinned_deletes.len();
+        let mut nodes_to_notify = vec![false; node_count];
         for mut row_group in row_groups {
             row_group.hold_deleted_rows(deleted_rows);
             let metadata = row_group.get_metadata();
-            let node = self.affinity_nodes[row_group.index()];
+            let node = affinity_node(metadata, node_count);
             if metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0 {
                 self.expected_in_memory.row_groups_with_pinned_deletes[node].push(row_group);
             } else {
@@ -1605,7 +1586,6 @@ fn fill_scan_queues(
         None => plain_scan_order(table, &projection),
     };
     let projection = Arc::new(projection);
-    let affinity_nodes = assign_affinity_nodes(table, node_count);
     // Read in the table's order, the order the row groups' metadata lies in
     // memory in; the scan's order visits it at random.
     let is_expected_in_memory: Vec<bool> = table
@@ -1674,7 +1654,8 @@ fn fill_scan_queues(
         } else {
             &mut reads
         };
-        node_queues[affinity_nodes[first_row_group]].push(planned_item);
+        let node = affinity_node(&table.row_groups[first_row_group], node_count);
+        node_queues[node].push(planned_item);
     }
 
     // A row group that awaits deleted rows is queued once they are at hand.
@@ -1697,7 +1678,6 @@ fn fill_scan_queues(
     ScanQueues {
         table: table.clone(),
         projection,
-        affinity_nodes,
         counted_live_rows,
         expected_in_memory: SourceQueues {
             planned: in_memory.into_iter().map(FilledQueue::new).collect(),
@@ -1973,7 +1953,6 @@ mod tests {
         Int64Array, StringViewArray, TimestampMicrosecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
-    use dispatch::io::{LocalFile, RemoteFile};
     use dispatch::memory::{RingCache, SlabAllocator, memory_ctx};
     use std::cmp::Ordering as CmpOrdering;
 
@@ -2547,67 +2526,6 @@ mod tests {
             orders[3],
             order_by_pairwise_comparison(&strings, &DESCENDING)
         );
-    }
-
-    /// A table of `row_groups_per_run` row groups of each of `files`, in turn,
-    /// then of each of them once more, so every file has two runs of row
-    /// groups.
-    fn table_of_files(files: &[OpenFile], row_groups_per_run: usize) -> Arc<ParquetTable> {
-        let dummy = dummy_row_group();
-        let row_groups = files
-            .iter()
-            .chain(files)
-            .enumerate()
-            .flat_map(|(run, open_file)| {
-                let dummy = dummy.clone();
-                (0..row_groups_per_run).map(move |index_in_run| {
-                    Arc::new(RowGroupMetadata {
-                        open_file: open_file.clone(),
-                        file_row_group_idx: (run / files.len()) * row_groups_per_run + index_in_run,
-                        ..dummy.as_ref().clone()
-                    })
-                })
-            })
-            .collect();
-        Arc::new(ParquetTable::new(row_groups))
-    }
-
-    #[test]
-    fn a_row_group_is_assigned_the_node_its_file_and_index_in_it_hash_to() {
-        let directory = tempfile::tempdir().unwrap();
-        let open_local = |name: &str| {
-            let path = directory.path().join(name);
-            std::fs::write(&path, name).unwrap();
-            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap())
-        };
-        let open_remote = |url: &str| {
-            OpenFile::Remote(Arc::new(
-                RemoteFile::open(url.parse().unwrap(), None, 10).unwrap(),
-            ))
-        };
-        let files = [
-            open_local("first"),
-            open_local("second"),
-            open_remote("https://store.example/table/data/part-0.parquet"),
-            open_remote("https://store.example/table/data/part-1.parquet"),
-            // The same object as the one before it, opened again.
-            open_remote("https://store.example/table/data/part-1.parquet"),
-        ];
-        let table = table_of_files(&files, 40);
-
-        let nodes = assign_affinity_nodes(&table, 3);
-
-        let hashed_nodes: Vec<usize> = table
-            .row_groups
-            .iter()
-            .map(|row_group| {
-                let mut hasher = DefaultHasher::new();
-                row_group.open_file.hash(&mut hasher);
-                row_group.file_row_group_idx.hash(&mut hasher);
-                (hasher.finish() % 3) as usize
-            })
-            .collect();
-        assert_eq!(nodes, hashed_nodes);
     }
 
     /// A scan's handle for reading deleted positions as a worker of the
