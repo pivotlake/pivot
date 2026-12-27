@@ -1265,6 +1265,23 @@ fn a_scan_fails_on_a_parquet_file_of_positions_it_cannot_decode() {
 }
 
 #[test]
+fn a_scan_fails_on_a_parquet_file_of_positions_with_no_bytes() {
+    let dir = TempDir::new().unwrap();
+    let data = write_data_file(&dir, "data.parquet", &[vec![1, 2]]);
+    let path = dir.path().join("empty.parquet");
+    std::fs::write(&path, b"").unwrap();
+    let empty = parquet_file_of_positions_at(path, 0);
+    let table = table_of(vec![(data, deletes_in_parquet_files(vec![empty]))]);
+
+    let error = table_input(test_dispatcher(), &table, Projection::all(1), false)
+        .collect()
+        .unwrap_err();
+
+    assert!(error.to_string().contains("empty.parquet"), "{error}");
+    assert!(error.to_string().contains("has no bytes"), "{error}");
+}
+
+#[test]
 fn a_scan_of_no_column_counts_the_rows_a_parquet_file_of_positions_leaves() {
     let dir = TempDir::new().unwrap();
     let data = write_data_file(&dir, "data.parquet", &[vec![1, 2, 3], vec![4, 5]]);

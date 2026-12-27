@@ -121,7 +121,7 @@
 //! charge and Top-N slot, if any. Row-group reads count separately.
 //!
 //! A blob counts as one read. The fetcher asks for delete files in order, one
-//! read per nonempty file, as many as the turn allows. On later turns it asks
+//! read per file, as many as the turn allows. On later turns it asks
 //! for the rest first, even with a full byte budget. With room in the budget
 //! and a read left this turn, it tries 2a, then 2b*, then 3. For 3 it tries
 //! its node once, then steals across nodes. Both attempts prefer row groups

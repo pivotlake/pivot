@@ -6,7 +6,7 @@
 
 use crate::reading::deleted_positions::{
     CachedDeletedRows, DataFileDeletesInProgress, DeletedRowsKey, FetchedPositions,
-    open_positions_object,
+    open_positions_object, wrap_read_error,
 };
 use crate::reading::fetching::table_source::claims::DataFileAwaitingDeletes;
 use crate::reading::fetching::table_source::scan_queues::{
@@ -187,9 +187,7 @@ impl DeleteReadState {
     }
 
     /// Ask for the delete files still to be asked for, in their order, as
-    /// many as this turn has reads left for, each counting one. A delete
-    /// file with no bytes is queued as read with nothing asked for, and
-    /// counts none.
+    /// many as this turn has reads left for, each counting one.
     /// No room is asked of the read-ahead budget: their data file's charge
     /// already counts their bytes, and is given back only once the
     /// positions of every one of them are gathered.
@@ -198,14 +196,10 @@ impl DeleteReadState {
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         let mut status = WorkStatus::Pending;
-        while let Some((delete_file, _)) = self.queued_delete_files.front() {
-            let needs_read = delete_file.get_byte_range().len > 0;
-            if needs_read && !io.try_count_read_this_turn() {
-                break;
-            }
+        while !self.queued_delete_files.is_empty() && io.try_count_read_this_turn() {
             let queued_delete_file = self.queued_delete_files.pop_front();
             let (delete_file, shared_deleted_positions) =
-                queued_delete_file.expect("the delete file at the front was just seen");
+                queued_delete_file.expect("a delete file is still to be asked for");
             self.read_delete_file(delete_file, shared_deleted_positions, io)?;
             status = WorkStatus::Ran;
         }
@@ -245,27 +239,21 @@ impl DeleteReadState {
 
     /// Open `delete_file` and ask for all its bytes, for its positions to
     /// be gathered in `shared_deleted_positions`. A delete file with no
-    /// bytes is queued as read at once.
+    /// bytes is no Parquet file: it fails the scan here, with nothing asked
+    /// for.
     fn read_delete_file(
         &mut self,
         delete_file: DeleteFile,
         shared_deleted_positions: Arc<DataFileDeletesInProgress>,
         io: &mut OperatorIO,
     ) -> dispatch::UnaryResult<()> {
-        let open_delete_file =
-            open_positions_object(&delete_file.file).map_err(dispatch::UnaryError::Operator)?;
         let range = delete_file.get_byte_range();
         if range.len == 0 {
-            // The ring is never asked for an empty range.
-            let fetched = FetchedPositions::ParquetFile {
-                delete_file,
-                open_delete_file,
-                bytes: Vec::new(),
-                shared_deleted_positions,
-            };
-            self.delete_queues.queue_fetched_positions(fetched);
-            return Ok(());
+            let error = wrap_read_error(&delete_file.file, "the delete file has no bytes");
+            return Err(dispatch::UnaryError::Operator(error));
         }
+        let open_delete_file =
+            open_positions_object(&delete_file.file).map_err(dispatch::UnaryError::Operator)?;
         let compressed_cache = &memory_ctx().page_caches().compressed;
         let id = io.read(compressed_cache, open_delete_file.clone(), [range])?;
         let read = InFlightPositionsRead::ParquetFile {
