@@ -25,11 +25,12 @@
 //! and decoded entirely on the claiming node; only its cached bytes end up
 //! remote for a later query).
 
-use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
+use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::table::ParquetTable;
 use arrow_array::{ArrayRef, Scalar};
 use crossbeam_deque::{Injector, Steal};
+use dispatch::io::OpenFile;
 use dispatch::{Receiver, RootChannelFactory};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -39,15 +40,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::reading::scan_live_stats::ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER;
 use crate::{RowGroupFilter, ScanOrder};
 
-/// The NUMA node a row group is assigned to, by a hash of its stable identity
-/// (its file and its index within that file). Deterministic across queries so
-/// assignment is sticky for as long as the file stays open, and uniform enough
-/// to split any table's row groups evenly across nodes.
-fn affinity_node(row_group: &RowGroupMetadata, node_count: usize) -> usize {
-    let mut hasher = DefaultHasher::new();
-    row_group.open_file.hash(&mut hasher);
-    row_group.file_row_group_idx.hash(&mut hasher);
-    (hasher.finish() % node_count as u64) as usize
+/// The NUMA node each row group of `table` is assigned to, in the table's
+/// order, by a hash of the row group's stable identity (its file and its
+/// index within that file). Deterministic across queries so assignment is
+/// sticky for as long as the file stays open, and uniform enough to split any
+/// table's row groups evenly across nodes.
+///
+/// A file is hashed once for each run of its row groups: every row group of
+/// the run continues from a copy of the hasher that has taken the file in.
+fn assign_affinity_nodes(table: &ParquetTable, node_count: usize) -> Vec<usize> {
+    let mut hashed_file: Option<&OpenFile> = None;
+    let mut file_hasher = DefaultHasher::new();
+    table
+        .row_groups
+        .iter()
+        .map(|row_group| {
+            if hashed_file != Some(&row_group.open_file) {
+                file_hasher = DefaultHasher::new();
+                row_group.open_file.hash(&mut file_hasher);
+                hashed_file = Some(&row_group.open_file);
+            }
+            let mut hasher = file_hasher.clone();
+            row_group.file_row_group_idx.hash(&mut hasher);
+            (hasher.finish() % node_count as u64) as usize
+        })
+        .collect()
 }
 
 use crate::types::table::scalar_lt;
@@ -136,8 +153,8 @@ pub(crate) fn plain_scan_order(table: &ParquetTable, projection: &Projection) ->
 type RowGroupQueues = Arc<Vec<Injector<QueryRowGroupMetadata>>>;
 
 /// Factory over the per-NUMA-node queues of one kind of a table's row groups
-/// (split by [`affinity_node`]), producing a [`RowGroupInjector`] receiver for
-/// each worker.
+/// (split by [`assign_affinity_nodes`]), producing a [`RowGroupInjector`]
+/// receiver for each worker.
 #[derive(Clone)]
 pub struct RowGroupInjectorFactory {
     row_group_queues: RowGroupQueues,
@@ -255,9 +272,10 @@ impl RowGroupInjectorFactory {
                 remaining: AtomicUsize::new(row_groups.len()),
             })
         });
+        let affinity_nodes = assign_affinity_nodes(table, node_count);
         for row_group in row_groups {
             let metadata = row_group.get_metadata();
-            let node = affinity_node(metadata, node_count);
+            let node = affinity_nodes[row_group.index()];
             let is_expected_in_memory =
                 metadata.live_decompressed_pages.load(Ordering::Relaxed) > 0;
             if is_expected_in_memory {
@@ -512,6 +530,8 @@ impl RowGroupInjector {
 mod tests {
     use super::*;
     use crate::test_utils::dummy_row_group;
+    use crate::types::metadata::RowGroupMetadata;
+    use dispatch::io::{LocalFile, RemoteFile};
 
     fn table_of(count: usize) -> Arc<ParquetTable> {
         Arc::new(ParquetTable::new(
@@ -582,5 +602,66 @@ mod tests {
         let order = plain_scan_order(&table, &Projection::columns([0]));
 
         assert_eq!(order, vec![1, 2, 0]);
+    }
+
+    /// A table of `row_groups_per_run` row groups of each of `files`, in turn,
+    /// then of each of them once more, so every file has two runs of row
+    /// groups.
+    fn table_of_files(files: &[OpenFile], row_groups_per_run: usize) -> Arc<ParquetTable> {
+        let dummy = dummy_row_group();
+        let row_groups = files
+            .iter()
+            .chain(files)
+            .enumerate()
+            .flat_map(|(run, open_file)| {
+                let dummy = dummy.clone();
+                (0..row_groups_per_run).map(move |index_in_run| {
+                    Arc::new(RowGroupMetadata {
+                        open_file: open_file.clone(),
+                        file_row_group_idx: (run / files.len()) * row_groups_per_run + index_in_run,
+                        ..dummy.as_ref().clone()
+                    })
+                })
+            })
+            .collect();
+        Arc::new(ParquetTable::new(row_groups))
+    }
+
+    #[test]
+    fn a_row_group_is_assigned_the_node_its_file_and_index_in_it_hash_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let open_local = |name: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            OpenFile::Local(LocalFile::new(std::fs::File::open(&path).unwrap(), &path).unwrap())
+        };
+        let open_remote = |url: &str| {
+            OpenFile::Remote(Arc::new(
+                RemoteFile::open(url.parse().unwrap(), None, 10).unwrap(),
+            ))
+        };
+        let files = [
+            open_local("first"),
+            open_local("second"),
+            open_remote("https://store.example/table/data/part-0.parquet"),
+            open_remote("https://store.example/table/data/part-1.parquet"),
+            // The same object as the one before it, opened again.
+            open_remote("https://store.example/table/data/part-1.parquet"),
+        ];
+        let table = table_of_files(&files, 40);
+
+        let nodes = assign_affinity_nodes(&table, 3);
+
+        let hashed_nodes: Vec<usize> = table
+            .row_groups
+            .iter()
+            .map(|row_group| {
+                let mut hasher = DefaultHasher::new();
+                row_group.open_file.hash(&mut hasher);
+                row_group.file_row_group_idx.hash(&mut hasher);
+                (hasher.finish() % 3) as usize
+            })
+            .collect();
+        assert_eq!(nodes, hashed_nodes);
     }
 }
