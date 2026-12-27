@@ -110,12 +110,16 @@ impl Batch for RecordBatch {
         concat_batches(&batches[0].schema(), &batches).expect("the batches have the same columns")
     }
 
-    fn chain_on_dispatch(
-        chain: Chain<Self>,
-        add_operators: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
-    ) -> Chain<Self> {
-        let batches = RecordBatchOperatorSpec::from_spec(chain.into_spec());
-        Chain::from_batches(add_operators(batches))
+    fn into_dispatch(chain: Chain<Self>) -> RecordBatchOperatorSpec {
+        RecordBatchOperatorSpec::from_spec(chain.into_spec())
+    }
+
+    fn from_dispatch(batches: RecordBatchOperatorSpec) -> Chain<Self> {
+        Chain::from_batches(batches)
+    }
+
+    fn from_record_batch(batch: &RecordBatch) -> &Self {
+        batch
     }
 }
 

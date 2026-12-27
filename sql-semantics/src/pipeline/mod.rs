@@ -11,7 +11,7 @@
 //!   workers: which worker runs which operator, and where the items in the channels
 //!   between two operators go. `run_on_dispatch` is the code behind it.
 //! - `group_by` is pivot's own `GROUP BY` as a part of a chain.
-//! - `sort` is pivot's own `ORDER BY`, in the same way.
+//! - `join` and `sort` are pivot's own joins and `ORDER BY`, in the same way.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
@@ -31,6 +31,8 @@ pub mod column;
 pub mod column_type;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod group_by;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod join;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod new_column;
 #[cfg_attr(verus_only, verus::trusted)]

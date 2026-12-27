@@ -270,7 +270,10 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     }
                 },
     {
-        trusted_body!(B::chain_on_dispatch(self, |spec| group_on_dispatch(spec, key, values, None)))
+        trusted_body!({
+            let batches = B::into_dispatch(self);
+            B::from_dispatch(group_on_dispatch(batches, key, values, None))
+        })
     }
 
     /// The same, but it leaves out groups that are not `needed`.
@@ -308,10 +311,11 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     }
                 },
     {
-        trusted_body!(B::chain_on_dispatch(
-            self,
-            |spec| group_on_dispatch(spec, key, values, Some(needed.into_dispatch())),
-        ))
+        trusted_body!({
+            let batches = B::into_dispatch(self);
+            let needed = needed.into_dispatch();
+            B::from_dispatch(group_on_dispatch(batches, key, values, Some(needed)))
+        })
     }
 }
 

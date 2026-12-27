@@ -54,7 +54,7 @@ pub open spec fn can_be_sorted(types: Seq<ColumnType>, columns: Seq<SortColumn>)
 }
 
 #[cfg(not(verus_only))]
-fn into_dispatch(columns: Vec<SortColumn>) -> Vec<OrderBy> {
+fn list_order(columns: Vec<SortColumn>) -> Vec<OrderBy> {
     let columns = columns.into_iter();
     let columns =
         columns.map(|key| OrderBy::new(key.column, key.is_descending, key.has_nulls_first));
@@ -92,7 +92,10 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     }
                 },
     {
-        trusted_body!(B::chain_on_dispatch(self, |spec| spec.order_by(into_dispatch(columns))))
+        trusted_body!({
+            let batches = B::into_dispatch(self).order_by(list_order(columns));
+            B::from_dispatch(batches)
+        })
     }
 
     /// Adds pivot's `ORDER BY columns LIMIT row_count OFFSET skipped`, which only keeps the rows
@@ -131,10 +134,11 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     }
                 },
     {
-        trusted_body!(B::chain_on_dispatch(
-            self,
-            |spec| spec.order_by_limit_offset(into_dispatch(columns), row_count, skipped, None),
-        ))
+        trusted_body!({
+            let order = list_order(columns);
+            let batches = B::into_dispatch(self);
+            B::from_dispatch(batches.order_by_limit_offset(order, row_count, skipped, None))
+        })
     }
 }
 

@@ -24,8 +24,9 @@ use arrow_array::types::{
 #[cfg(not(verus_only))]
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, StringViewArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringViewArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 #[cfg(not(verus_only))]
 use arrow_schema::DECIMAL128_MAX_PRECISION;
@@ -186,12 +187,15 @@ pub trait Batch: Sized {
             all.column_types() == batches[0].column_types(),
     ;
 
-    /// Lets operators of dispatch take what `chain` sends.
+    /// The same operators, for those of dispatch to take what they send.
     #[cfg(not(verus_only))]
-    fn chain_on_dispatch(
-        chain: Chain<Self>,
-        add_operators: impl FnOnce(RecordBatchOperatorSpec) -> RecordBatchOperatorSpec,
-    ) -> Chain<Self>;
+    fn into_dispatch(chain: Chain<Self>) -> RecordBatchOperatorSpec;
+
+    #[cfg(not(verus_only))]
+    fn from_dispatch(batches: RecordBatchOperatorSpec) -> Chain<Self>;
+
+    #[cfg(not(verus_only))]
+    fn from_record_batch(batch: &RecordBatch) -> &Self;
 }
 
 pub open spec fn value_or_null<'a, T: ColumnValue<'a>>(value: Option<T>) -> Value {
