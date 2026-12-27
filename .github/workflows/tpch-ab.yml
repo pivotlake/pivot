@@ -32,8 +32,9 @@ name: TPC-H A/B
 #                               prefix
 # Optional repository variables (defaults in parentheses):
 #   TPCH_AB_REGION        (eu-central-1)
-#   TPCH_AB_INSTANCE_TYPE (c8gd.4xlarge) - instance-store NVMe required; keep
-#                         one type so timings stay comparable across runs
+#   TPCH_AB_INSTANCE_TYPE (c8gd.4xlarge) - used when the instance_type input
+#                         is empty; instance-store NVMe required; keep one
+#                         type so timings stay comparable across runs
 #   TPCH_AB_KEY_NAME      - EC2 key pair matching PERF_SSH_KEY
 #   TPCH_AB_SUBNET_ID / TPCH_AB_SECURITY_GROUP  (account defaults) - the
 #                         security group must allow ssh from the runner
@@ -53,6 +54,10 @@ on:
         default: ""
       after_ref:
         description: "Candidate commit/ref ('after'). Empty = the run's commit (HEAD)."
+        required: false
+        default: ""
+      instance_type:
+        description: "EC2 instance type (instance-store NVMe required). Empty = TPCH_AB_INSTANCE_TYPE, else c8gd.4xlarge."
         required: false
         default: ""
       build_mode:
@@ -120,7 +125,7 @@ jobs:
       - name: Launch a fresh box
         env:
           AMI_ID: ${{ vars.TPCH_AB_AMI_ID }}
-          INSTANCE_TYPE: ${{ vars.TPCH_AB_INSTANCE_TYPE || 'c8gd.4xlarge' }}
+          INSTANCE_TYPE: ${{ inputs.instance_type || vars.TPCH_AB_INSTANCE_TYPE || 'c8gd.4xlarge' }}
           KEY_NAME: ${{ vars.TPCH_AB_KEY_NAME }}
           INSTANCE_PROFILE: ${{ vars.TPCH_AB_INSTANCE_PROFILE }}
           SUBNET_ID: ${{ vars.TPCH_AB_SUBNET_ID }}
