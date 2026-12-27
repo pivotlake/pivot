@@ -22,8 +22,9 @@ use crate::pipeline::chain::{
 };
 #[cfg(verus_only)]
 use crate::pipeline::chain_after::can_be_all_sent;
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::OperatorDefinition;
+use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
 use crate::sql::value::Rows;
 use vstd::prelude::*;
 
@@ -37,6 +38,27 @@ spec fn collecting(worker_count: nat) -> Seq<CollectServicesDefinition> {
         worker_count,
         |w: int| CollectServicesDefinition { worker: w, worker_count: worker_count as int },
     )
+}
+
+/// Creates the operator that collects services, on the worker that runs it.
+fn collect_on_worker(worker: usize, worker_count: Ghost<int>) -> (factory: VerifiedOperatorFactory<
+    CollectServices,
+>)
+    ensures
+        factory.creates(
+            CollectServicesDefinition { worker: worker as int, worker_count: worker_count@ },
+        ),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: CollectServices)
+        ensures
+            operator.invariant(),
+            operator.definition() == (CollectServicesDefinition {
+                worker: worker as int,
+                worker_count: worker_count@,
+            }),
+            operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
+        { CollectServices::create(allocator, worker, worker_count) };
+    VerifiedOperatorFactory::create_on_worker(create)
 }
 
 /// The workers take in only what they accept.
@@ -162,8 +184,7 @@ pub fn collect_on_all_workers(
             forall|w: int|
                 0 <= w < collectors.len() ==> (#[trigger] collectors[w]).creates(definitions[w]),
     {
-        let collector = CollectServices::create(worker, Ghost(worker_count as int));
-        collectors.push(VerifiedOperatorFactory::from_operator(collector));
+        collectors.push(collect_on_worker(worker, Ghost(worker_count as int)));
     }
     let channels = items.return_to_worker();
     proof {

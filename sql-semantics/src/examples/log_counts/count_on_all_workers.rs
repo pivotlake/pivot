@@ -14,24 +14,26 @@ use super::super::time_range::TimeRange;
 use super::super::time_range::comparisons_select_the_range;
 use super::count_services::{CountServices, PartialCounts};
 #[cfg(verus_only)]
-use super::count_services::{
-    CountServicesDefinition, by_service, count_star, is_log_row, rows_counted, rows_to_count,
-};
+use super::count_services::{CountServicesDefinition, is_log_row, rows_counted, rows_to_count};
+#[cfg(verus_only)]
+use super::count_table::{by_service, count_star};
 #[cfg(verus_only)]
 use crate::facts::arrivals::each_item_is_in_a_list;
 #[cfg(verus_only)]
 use crate::facts::projected_rows::{all_columns_are_the_row, read_columns};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
-use crate::pipeline::batch::{Batch, ColumnValue, Microseconds, is_null_or, pick_columns};
+use crate::pipeline::batch::{ColumnValue, Microseconds, is_null_or, pick_columns};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{
     arrives_at_any_worker, arrives_at_its_worker, operator_can_send, operators_can_send,
 };
+use crate::pipeline::ring_memory::SlabAllocator;
 #[cfg(verus_only)]
-use crate::pipeline::verified_operator::OperatorDefinition;
+use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator};
 #[cfg(verus_only)]
 use crate::query::table_rows;
 use crate::scan::scan_operators::Table;
@@ -204,6 +206,30 @@ proof fn sent_counts_are_right<B: Batch>(
     }
 }
 
+/// Creates the operator that counts, on the worker that runs it.
+fn count_on_worker<B: Batch + 'static>(range: TimeRange, merging_worker_count: usize) -> (factory:
+    VerifiedOperatorFactory<CountServices<B>>)
+    requires
+        merging_worker_count > 0,
+    ensures
+        factory.creates(
+            CountServicesDefinition { range, worker_count: merging_worker_count as int },
+        ),
+{
+    let create = move |allocator: SlabAllocator| -> (operator: CountServices<B>)
+        requires
+            merging_worker_count > 0,
+        ensures
+            operator.invariant(),
+            operator.definition() == (CountServicesDefinition {
+                range,
+                worker_count: merging_worker_count as int,
+            }),
+            operator.history() == Seq::<Taken<LocatedBatch<B>, PartialCounts>>::empty(),
+        { CountServices::create(allocator, range, merging_worker_count) };
+    VerifiedOperatorFactory::create_on_worker(create)
+}
+
 /// Counts the log rows in `range`. The counts of a service are for the same one of the first
 /// `merging_worker_count` workers.
 pub fn count_on_all_workers<T: Table>(
@@ -240,7 +266,7 @@ pub fn count_on_all_workers<T: Table>(
             forall|w: int|
                 0 <= w < counters.len() ==> (#[trigger] counters[w]).creates(definitions[w]),
     {
-        counters.push(VerifiedOperatorFactory::from_operator(CountServices::create(range, merging_worker_count)));
+        counters.push(count_on_worker(range, merging_worker_count));
     }
     let channels = batches.stealable_fifo();
     proof {

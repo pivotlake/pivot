@@ -1,7 +1,11 @@
 //! Finds the rows of two tables that have the same key.
 
 use super::super::hash_index::HashIndex;
+#[cfg(verus_only)]
+use super::super::hash_index::is_last_with_hash;
 use super::keyed_rows::KeyedRow;
+use crate::pipeline::ring_memory::SlabAllocator;
+use crate::pipeline::verified_operator::OperatorError;
 use vstd::prelude::*;
 
 verus! {
@@ -51,37 +55,48 @@ impl<R: KeyedRow> RowsByKey<R> {
         &&& self.index.hashes() == hashes_of(self.rows@)
     }
 
-    pub fn create() -> (rows: Self)
+    pub fn new(allocator: &mut SlabAllocator) -> (rows: Self)
         ensures
             rows.is_right(),
             rows.rows@ == Seq::<R>::empty(),
     {
-        let rows = RowsByKey { rows: Vec::new(), index: HashIndex::create() };
+        let rows = RowsByKey { rows: Vec::new(), index: HashIndex::new(allocator) };
         assert(hashes_of(rows.rows@) =~= Seq::empty());
         rows
     }
 
-    pub fn add(&mut self, row: R)
+    pub fn add(&mut self, allocator: &mut SlabAllocator, row: R) -> (result: Result<
+        (),
+        OperatorError,
+    >)
         requires
             old(self).is_right(),
         ensures
-            final(self).is_right(),
-            final(self).rows@ == old(self).rows@.push(row),
+            result is Ok ==> {
+                &&& final(self).is_right()
+                &&& final(self).rows@ == old(self).rows@.push(row)
+            },
     {
         let key = row.read_key() as u64;
         let product = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.index.add(product ^ (product >> 32));
+        self.index.add(allocator, product ^ (product >> 32))?;
         self.rows.push(row);
         assert(hashes_of(self.rows@) =~= hashes_of(old(self).rows@).push(hash_of_key(row.key())));
+        Ok(())
     }
 
     /// Adds all of `rows` after those that are there.
-    pub fn add_all(&mut self, rows: Vec<R>)
+    pub fn add_all(&mut self, allocator: &mut SlabAllocator, rows: Vec<R>) -> (result: Result<
+        (),
+        OperatorError,
+    >)
         requires
             old(self).is_right(),
         ensures
-            final(self).is_right(),
-            final(self).rows@ == old(self).rows@ + rows@,
+            result is Ok ==> {
+                &&& final(self).is_right()
+                &&& final(self).rows@ == old(self).rows@ + rows@
+            },
     {
         let ghost before = self.rows@;
         assert(before + rows@.take(0) =~= before);
@@ -90,10 +105,11 @@ impl<R: KeyedRow> RowsByKey<R> {
                 self.is_right(),
                 self.rows@ == before + iter.seq().take(iter.index@),
         {
-            self.add(row);
+            self.add(allocator, row)?;
             assert(self.rows@ =~= before + iter.seq().take(iter.index@ + 1));
         }
         assert(self.rows@ =~= before + rows@);
+        Ok(())
     }
 
     /// Finds the matches of row `i` of `left`, after those of the rows before it.
@@ -112,32 +128,35 @@ impl<R: KeyedRow> RowsByKey<R> {
     {
         let key = left[i].read_key();
         let product = (key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let candidates = self.index.list_candidates(product ^ (product >> 32));
+        let hash = product ^ (product >> 32);
+        let mut candidate = self.index.find_last(hash);
         let ghost before = pairs@;
         let ghost some = left@.take(i as int);
         let ghost more = left@.take(i + 1);
-        for c in 0..candidates.len()
+        let ghost mut end = self.rows@.len() as int;
+        while let Some(j) = candidate
             invariant
                 self.is_right(),
                 i < left.len(),
                 key == left[i as int].key(),
+                hash == hash_of_key(key),
                 some == left@.take(i as int),
                 more == left@.take(i + 1),
+                end <= self.rows.len(),
+                is_last_with_hash(candidate, hashes_of(self.rows@), hash, end),
                 are_all_matches(before, some, self.rows@),
                 before.is_prefix_of(pairs@),
                 are_matches(pairs@, more, self.rows@),
-                forall|k: int| 0 <= k < candidates.len() ==> #[trigger] candidates[k]
-                    < self.rows.len(),
-                forall|k: int, l: int|
-                    0 <= k < l < candidates.len() ==> candidates[k] < candidates[l],
-                forall|k: int|
-                    0 <= k < c && self.rows[candidates[k] as int].key() == key
-                        ==> pairs@.contains((i, #[trigger] candidates[k])),
+                forall|other: usize|
+                    end <= other < self.rows.len() && self.rows[other as int].key() == key
+                        ==> #[trigger] pairs@.contains((i, other)),
                 forall|p: int|
-                    before.len() <= p < pairs.len() ==> (#[trigger] pairs@[p]).0 == i
-                        && is_among_first(candidates@, c as int, pairs@[p].1),
+                    before.len() <= p < pairs.len() ==> (#[trigger] pairs@[p]).0 == i && end
+                        <= pairs@[p].1,
+            ensures
+                candidate is None,
+            decreases end,
         {
-            let j = candidates[c];
             let ghost earlier = pairs@;
             if self.rows[j].read_key() == key {
                 pairs.push((i, j));
@@ -145,41 +164,32 @@ impl<R: KeyedRow> RowsByKey<R> {
                     assert(!earlier.contains((i, j))) by {
                         if earlier.contains((i, j)) {
                             let p = earlier.index_of((i, j));
-                            if p < before.len() {
-                                assert(before[p] == (i, j));
-                            } else {
-                                assert(is_among_first(candidates@, c as int, earlier[p].1));
-                            }
+                            assert(p < before.len() ==> before[p] == (i, j));
                         }
                     }
                     assert(pairs@[earlier.len() as int] == (i, j));
-                    assert forall|k: int|
-                        0 <= k < c + 1 && self.rows[candidates[k] as int].key()
-                            == key implies pairs@.contains((i, #[trigger] candidates[k])) by {
-                        if k < c {
-                            let p = earlier.index_of((i, candidates[k]));
-                            assert(pairs@[p] == (i, candidates[k]));
-                        }
-                    }
                 }
             }
             proof {
-                assert forall|p: int| before.len() <= p < pairs.len() implies (
-                #[trigger] pairs@[p]).0 == i && is_among_first(
-                    candidates@,
-                    c + 1,
-                    pairs@[p].1,
-                ) by {
-                    if p < earlier.len() {
-                        assert(pairs@[p] == earlier[p]);
-                        let k = choose|k: int|
-                            0 <= k < c && #[trigger] candidates@[k] == earlier[p].1;
-                        assert(candidates@[k] == pairs@[p].1);
-                    } else {
-                        assert(candidates@[c as int] == pairs@[p].1);
+                assert forall|other: usize|
+                    j <= other < self.rows.len() && self.rows[other as int].key()
+                        == key implies #[trigger] pairs@.contains((i, other)) by {
+                    assert(hashes_of(self.rows@)[other as int] == hash);
+                    if end <= other {
+                        assert(earlier.contains((i, other)));
+                        let p = earlier.index_of((i, other));
+                        assert(pairs@[p] == (i, other));
                     }
                 }
+                assert forall|p: int| before.len() <= p < pairs.len() implies (
+                #[trigger] pairs@[p]).0 == i && j <= pairs@[p].1 by {
+                    if p < earlier.len() {
+                        assert(pairs@[p] == earlier[p]);
+                    }
+                }
+                end = j as int;
             }
+            candidate = self.index.find_before(j, hash);
         }
         proof {
             assert forall|l: usize, j: usize|
@@ -191,9 +201,6 @@ impl<R: KeyedRow> RowsByKey<R> {
                     assert(pairs@[before.index_of((l, j))] == (l, j));
                 } else {
                     assert(hashes_of(self.rows@)[j as int] == hash_of_key(key));
-                    assert(candidates@.contains(j as int as usize));
-                    let k = candidates@.index_of(j);
-                    assert(candidates[k] == j);
                 }
             }
         }
@@ -217,11 +224,6 @@ impl<R: KeyedRow> RowsByKey<R> {
         assert(left@.take(left.len() as int) =~= left@);
         pairs
     }
-}
-
-/// Whether `item` is one of the first `count` candidates.
-spec fn is_among_first(candidates: Seq<usize>, count: int, item: usize) -> bool {
-    exists|k: int| 0 <= k < count && #[trigger] candidates[k] == item
 }
 
 spec fn hashes_of<R: KeyedRow>(rows: Seq<R>) -> Seq<u64> {

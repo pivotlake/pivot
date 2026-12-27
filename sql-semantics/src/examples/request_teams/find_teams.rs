@@ -1,6 +1,5 @@
 //! The operator that looks up the services of requests, and returns their teams.
 
-use super::super::log_counts::count_services::as_slice;
 use super::collect_services::ServiceTable;
 #[cfg(verus_only)]
 use super::collect_services::{are_tables_of, rows_in_table};
@@ -9,6 +8,7 @@ use super::join_pairs::{
     all_matches_are_the_join, more_requests, more_services, no_match_returns_nothing,
     requests_with_teams, row_of_pair, rows_for_other_workers_do_not_match,
 };
+use super::keyed_rows::as_slice;
 #[cfg(verus_only)]
 use super::keyed_rows::{KeyedRow, rows_in_item, view_rows};
 use super::keyed_rows::{Request, RowsForWorker, Service};

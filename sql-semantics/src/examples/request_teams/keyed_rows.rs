@@ -1,7 +1,5 @@
 //! The rows of the two tables, each with the key by which they are joined.
 
-#[cfg(verus_only)]
-use super::super::log_counts::count_services::text_value;
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
 use crate::pipeline::batch::{ColumnValue, is_null_or, value_or_null};
@@ -13,6 +11,23 @@ use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn text_value(text: Option<Vec<u8>>) -> Value {
+    match text {
+        Some(text) => Value::Text(text@),
+        None => Value::Null,
+    }
+}
+
+pub fn as_slice(text: &Option<Vec<u8>>) -> (slice: Option<&[u8]>)
+    ensures
+        value_or_null(slice) == text_value(*text),
+{
+    match text {
+        Some(text) => Some(text.as_slice()),
+        None => None,
+    }
+}
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
 

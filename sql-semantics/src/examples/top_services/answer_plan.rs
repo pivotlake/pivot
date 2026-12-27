@@ -7,9 +7,9 @@ use super::super::log_counts::count_on_all_workers::{
     rows_in_range,
 };
 #[cfg(verus_only)]
-use super::super::log_counts::count_services::{
-    PartialCounts, by_service, count_star, rows_counted,
-};
+use super::super::log_counts::count_services::{PartialCounts, rows_counted};
+#[cfg(verus_only)]
+use super::super::log_counts::count_table::{by_service, count_star};
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
 use super::pivot_plan::{

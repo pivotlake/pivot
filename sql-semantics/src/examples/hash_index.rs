@@ -1,15 +1,62 @@
 //! Finds the groups that can have a key, by the hash of the key.
 
+use crate::pipeline::ring_memory::{RingVec, SlabAllocator};
+use crate::pipeline::verified_operator::{OperatorError, create_error};
 use vstd::prelude::*;
 
 verus! {
 
+/// Stands for no item.
+const NO_ITEM: u32 = u32::MAX;
+
 /// Numbers items `0`, `1` and so on, and finds them by their hash.
+///
+/// The hash of an item says which bucket it is in. Each bucket knows its last item, and each
+/// item the one before it in its bucket.
 pub struct HashIndex {
-    /// The items of each bucket. An item is in the bucket of its hash.
-    buckets: Vec<Vec<usize>>,
+    /// The last item of each bucket.
+    last_items: RingVec<u32>,
+    /// For each item, the one before it in the same bucket.
+    earlier_items: RingVec<u32>,
     /// The hash of each item.
-    hashes: Vec<u64>,
+    hashes: RingVec<u64>,
+}
+
+spec fn bucket_of(hash: u64, bucket_count: int) -> int {
+    (hash & (bucket_count - 1) as u64) as int
+}
+
+/// Whether `item` is the last one before `end` in this bucket.
+spec fn is_last_in_bucket(
+    item: u32,
+    hashes: Seq<u64>,
+    bucket_count: int,
+    bucket: int,
+    end: int,
+) -> bool {
+    &&& item != NO_ITEM ==> item < end && bucket_of(hashes[item as int], bucket_count) == bucket
+    &&& forall|other: int|
+        0 <= other < end && (item == NO_ITEM || item < other) ==> bucket_of(
+            #[trigger] hashes[other],
+            bucket_count,
+        ) != bucket
+}
+
+/// Whether `found` is the last item before `end` with this hash.
+pub open spec fn is_last_with_hash(
+    found: Option<usize>,
+    hashes: Seq<u64>,
+    hash: u64,
+    end: int,
+) -> bool {
+    match found {
+        Some(found) => {
+            &&& found < end
+            &&& hashes[found as int] == hash
+            &&& forall|other: int| found < other < end ==> #[trigger] hashes[other] != hash
+        },
+        None => forall|other: int| 0 <= other < end ==> #[trigger] hashes[other] != hash,
+    }
 }
 
 impl HashIndex {
@@ -18,198 +65,237 @@ impl HashIndex {
     }
 
     pub closed spec fn is_consistent(&self) -> bool {
-        &&& self.buckets.len() > 0
-        &&& are_in_their_buckets(self.buckets@, self.hashes@, self.hashes.len() as int)
+        &&& self.hashes@.len() <= NO_ITEM
+        &&& self.has_first_items(self.hashes@.len() as int)
     }
 
-    pub fn create() -> (index: Self)
+    /// Whether the first `count` items are in their buckets, and no others are.
+    spec fn has_first_items(&self, count: int) -> bool {
+        &&& self.last_items@.len() > 0
+        &&& self.earlier_items@.len() == self.hashes@.len()
+        &&& forall|bucket: int|
+            0 <= bucket < self.last_items@.len() ==> is_last_in_bucket(
+                #[trigger] self.last_items@[bucket],
+                self.hashes@,
+                self.last_items@.len() as int,
+                bucket,
+                count,
+            )
+        &&& forall|item: int|
+            0 <= item < count ==> is_last_in_bucket(
+                #[trigger] self.earlier_items@[item],
+                self.hashes@,
+                self.last_items@.len() as int,
+                bucket_of(self.hashes@[item], self.last_items@.len() as int),
+                item,
+            )
+    }
+
+    pub fn new(allocator: &mut SlabAllocator) -> (index: Self)
         ensures
             index.is_consistent(),
             index.hashes() == Seq::<u64>::empty(),
     {
-        HashIndex { buckets: create_buckets(16), hashes: Vec::new() }
+        HashIndex {
+            last_items: RingVec::repeat(allocator, NO_ITEM, 16),
+            earlier_items: RingVec::new(),
+            hashes: RingVec::new(),
+        }
     }
 
-    /// The items that may have `hash`, in order. Others can be among them.
-    pub fn list_candidates(&self, hash: u64) -> (candidates: &Vec<usize>)
+    /// The last item with `hash`.
+    pub fn find_last(&self, hash: u64) -> (found: Option<usize>)
         requires
             self.is_consistent(),
         ensures
-            forall|item: int|
-                0 <= item < self.hashes().len() && #[trigger] self.hashes()[item] == hash
-                    ==> candidates@.contains(item as usize),
-            forall|i: int|
-                0 <= i < candidates.len() ==> #[trigger] candidates[i] < self.hashes().len(),
-            forall|i: int, j: int| 0 <= i < j < candidates.len() ==> candidates[i] < candidates[j],
+            is_last_with_hash(found, self.hashes(), hash, self.hashes().len() as int),
     {
-        &self.buckets[(hash % self.buckets.len() as u64) as usize]
+        let bucket = self.find_bucket(hash);
+        self.find_from(self.last_items.get(bucket), hash, Ghost(self.hashes@.len() as int))
     }
 
-    /// Adds the next item.
-    pub fn add(&mut self, hash: u64)
+    /// The last item before `item` with the same hash, which is `hash`.
+    pub fn find_before(&self, item: usize, hash: u64) -> (found: Option<usize>)
         requires
-            old(self).is_consistent(),
+            self.is_consistent(),
+            item < self.hashes().len(),
+            self.hashes()[item as int] == hash,
         ensures
-            final(self).is_consistent(),
-            final(self).hashes() == old(self).hashes().push(hash),
+            is_last_with_hash(found, self.hashes(), hash, item as int),
     {
-        if self.hashes.len() >= self.buckets.len() && self.buckets.len() <= usize::MAX / 2 {
-            self.double_buckets();
+        self.find_from(self.earlier_items.get(item), hash, Ghost(item as int))
+    }
+
+    fn find_bucket(&self, hash: u64) -> (bucket: usize)
+        requires
+            self.last_items@.len() > 0,
+        ensures
+            bucket == bucket_of(hash, self.last_items@.len() as int),
+            bucket < self.last_items@.len(),
+    {
+        let mask = (self.last_items.len() - 1) as u64;
+        assert(hash & mask <= mask) by (bit_vector);
+        (hash & mask) as usize
+    }
+
+    /// Goes back from `item`, the last one before `end` in the bucket of `hash`, to one with
+    /// this hash.
+    fn find_from(&self, item: u32, hash: u64, end: Ghost<int>) -> (found: Option<usize>)
+        requires
+            self.is_consistent(),
+            end@ <= self.hashes@.len(),
+            is_last_in_bucket(
+                item,
+                self.hashes@,
+                self.last_items@.len() as int,
+                bucket_of(hash, self.last_items@.len() as int),
+                end@,
+            ),
+        ensures
+            is_last_with_hash(found, self.hashes@, hash, end@),
+    {
+        let mut item = item;
+        let ghost mut before = end@;
+        while item != NO_ITEM
+            invariant
+                self.is_consistent(),
+                before <= end@ <= self.hashes@.len(),
+                is_last_in_bucket(
+                    item,
+                    self.hashes@,
+                    self.last_items@.len() as int,
+                    bucket_of(hash, self.last_items@.len() as int),
+                    before,
+                ),
+                forall|other: int|
+                    before <= other < end@ ==> #[trigger] self.hashes@[other] != hash,
+            decreases before,
+        {
+            if self.hashes.get(item as usize) == hash {
+                return Some(item as usize);
+            }
+            proof {
+                before = item as int;
+            }
+            item = self.earlier_items.get(item as usize);
         }
-        let item = self.hashes.len();
-        let ghost before = self.hashes@;
-        put_in_bucket(&mut self.buckets, Ghost(before), item, hash);
-        self.hashes.push(hash);
-        assert(self.hashes@.take(item as int) =~= before);
-        assert(are_in_their_buckets(self.buckets@, before.push(hash), item + 1));
+        None
     }
 
-    fn double_buckets(&mut self)
+    /// Adds the next item. Fails if there are too many to number them.
+    pub fn add(&mut self, allocator: &mut SlabAllocator, hash: u64) -> (result: Result<
+        (),
+        OperatorError,
+    >)
         requires
             old(self).is_consistent(),
-            old(self).buckets.len() <= usize::MAX / 2,
+        ensures
+            result is Ok ==> {
+                &&& final(self).is_consistent()
+                &&& final(self).hashes() == old(self).hashes().push(hash)
+            },
+    {
+        let count = self.hashes.len();
+        if count >= NO_ITEM as usize {
+            return Err(create_error("more items than an index can number"));
+        }
+        if count >= self.last_items.len() && self.last_items.len() <= usize::MAX / 2 {
+            self.double_buckets(allocator);
+        }
+        let ghost before = *self;
+        self.hashes.push(allocator, hash);
+        self.earlier_items.push(allocator, NO_ITEM);
+        proof {
+            let (all, bucket_count) = (self.hashes@, self.last_items@.len() as int);
+            assert forall|bucket: int| 0 <= bucket < self.last_items@.len() implies is_last_in_bucket(
+                #[trigger] self.last_items@[bucket],
+                all,
+                bucket_count,
+                bucket,
+                count as int,
+            ) by {
+                let item = before.last_items@[bucket];
+                assert(is_last_in_bucket(item, before.hashes@, bucket_count, bucket, count as int));
+                assert forall|other: int| 0 <= other < count implies #[trigger] all[other] == before.hashes@[other] by {}
+            }
+            assert forall|item: int| 0 <= item < count implies is_last_in_bucket(
+                #[trigger] self.earlier_items@[item],
+                all,
+                bucket_count,
+                bucket_of(all[item], bucket_count),
+                item,
+            ) by {
+                let earlier = before.earlier_items@[item];
+                let bucket = bucket_of(before.hashes@[item], bucket_count);
+                assert(is_last_in_bucket(earlier, before.hashes@, bucket_count, bucket, item));
+                assert forall|other: int| 0 <= other < count implies #[trigger] all[other] == before.hashes@[other] by {}
+            }
+        }
+        self.put_in_bucket(count);
+        Ok(())
+    }
+
+    /// Puts `item` in its bucket, after all items before it.
+    fn put_in_bucket(&mut self, item: usize)
+        requires
+            item < old(self).hashes@.len() <= NO_ITEM,
+            old(self).has_first_items(item as int),
+        ensures
+            final(self).has_first_items(item + 1),
+            final(self).hashes@ == old(self).hashes@,
+            final(self).last_items@.len() == old(self).last_items@.len(),
+    {
+        let ghost before = *self;
+        let bucket = self.find_bucket(self.hashes.get(item));
+        self.earlier_items.set(item, self.last_items.get(bucket));
+        self.last_items.set(bucket, item as u32);
+        proof {
+            let (hashes, bucket_count) = (self.hashes@, self.last_items@.len() as int);
+            assert forall|b: int| 0 <= b < self.last_items@.len() implies is_last_in_bucket(
+                #[trigger] self.last_items@[b],
+                hashes,
+                bucket_count,
+                b,
+                item + 1,
+            ) by {
+                assert(is_last_in_bucket(before.last_items@[b], hashes, bucket_count, b, item as int));
+            }
+            assert forall|i: int| 0 <= i < item + 1 implies is_last_in_bucket(
+                #[trigger] self.earlier_items@[i],
+                hashes,
+                bucket_count,
+                bucket_of(hashes[i], bucket_count),
+                i,
+            ) by {
+                if i < item {
+                    assert(self.earlier_items@[i] == before.earlier_items@[i]);
+                } else {
+                    assert(self.earlier_items@[i] == before.last_items@[bucket as int]);
+                }
+            }
+        }
+    }
+
+    fn double_buckets(&mut self, allocator: &mut SlabAllocator)
+        requires
+            old(self).is_consistent(),
+            old(self).last_items@.len() <= usize::MAX / 2,
         ensures
             final(self).is_consistent(),
-            final(self).hashes() == old(self).hashes(),
+            final(self).hashes@ == old(self).hashes@,
     {
-        let mut buckets = create_buckets(self.buckets.len() * 2);
+        let bucket_count = self.last_items.len() * 2;
+        self.last_items = RingVec::repeat(allocator, NO_ITEM, bucket_count);
         for item in 0..self.hashes.len()
             invariant
-                buckets.len() > 0,
-                are_in_their_buckets(buckets@, self.hashes@.take(item as int), item as int),
-                self.hashes == old(self).hashes,
+                self.hashes@ == old(self).hashes@,
+                self.hashes@.len() <= NO_ITEM,
+                self.last_items@.len() == bucket_count,
+                self.has_first_items(item as int),
         {
-            put_in_bucket(&mut buckets, Ghost(self.hashes@.take(item as int)), item, self.hashes[item]);
-            assert(self.hashes@.take(item as int).push(self.hashes[item as int])
-                =~= self.hashes@.take(item + 1));
-        }
-        assert(self.hashes@.take(self.hashes.len() as int) =~= self.hashes@);
-        self.buckets = buckets;
-    }
-}
-
-/// Whether each of the first `count` items is in the bucket of its hash, and no other item
-/// is in any. The items of a bucket are in order.
-spec fn are_in_their_buckets(buckets: Seq<Vec<usize>>, hashes: Seq<u64>, count: int) -> bool {
-    &&& count <= hashes.len()
-    &&& forall|item: int|
-        0 <= item < count ==> (#[trigger] buckets[hashes[item] as int % buckets.len() as int])@.contains(item as usize)
-    &&& forall|bucket: int, i: int|
-        0 <= bucket < buckets.len() && 0 <= i < buckets[bucket].len()
-            ==> #[trigger] buckets[bucket]@[i] < count
-    &&& forall|bucket: int, i: int, j: int|
-        0 <= bucket < buckets.len() && 0 <= i < j < buckets[bucket].len()
-            ==> #[trigger] buckets[bucket]@[i] < #[trigger] buckets[bucket]@[j]
-}
-
-fn create_buckets(count: usize) -> (buckets: Vec<Vec<usize>>)
-    ensures
-        buckets.len() == count,
-        forall|bucket: int| 0 <= bucket < count ==> (#[trigger] buckets[bucket]).len() == 0,
-{
-    let mut buckets: Vec<Vec<usize>> = Vec::with_capacity(count);
-    for i in 0..count
-        invariant
-            buckets.len() == i,
-            forall|bucket: int| 0 <= bucket < i ==> (#[trigger] buckets[bucket]).len() == 0,
-    {
-        buckets.push(Vec::new());
-    }
-    buckets
-}
-
-/// Adds the item after those that `hashes` are for.
-fn put_in_bucket(buckets: &mut Vec<Vec<usize>>, hashes: Ghost<Seq<u64>>, item: usize, hash: u64)
-    requires
-        old(buckets).len() > 0,
-        item == hashes@.len(),
-        are_in_their_buckets(old(buckets)@, hashes@, item as int),
-    ensures
-        final(buckets).len() == old(buckets).len(),
-        are_in_their_buckets(final(buckets)@, hashes@.push(hash), item + 1),
-{
-    let bucket = (hash % buckets.len() as u64) as usize;
-    let ghost before = buckets@;
-    let ghost all = hashes@.push(hash);
-    buckets[bucket].push(item);
-    proof {
-        assert(buckets[bucket as int]@ == before[bucket as int]@.push(item));
-        assert(buckets[bucket as int]@[before[bucket as int].len() as int] == item);
-        assert forall|other: int| 0 <= other < item + 1 implies (
-        #[trigger] buckets[all[other] as int % buckets.len() as int])@.contains(other as usize) by {
-            if other < item {
-                let b = hashes@[other] as int % before.len() as int;
-                assert(before[b]@.contains(other as usize));
-                let i = before[b]@.index_of(other as usize);
-                assert(buckets[b]@[i] == other);
-            }
-        }
-        assert forall|b: int, i: int|
-            0 <= b < buckets.len() && 0 <= i < buckets[b].len() implies #[trigger] buckets[b]@[i]
-            < item + 1 by {
-            if b != bucket || i < before[b].len() {
-                assert(before[b]@[i] < item);
-            }
-        }
-        assert forall|b: int, i: int, j: int|
-            0 <= b < buckets.len() && 0 <= i < j < buckets[b].len() implies #[trigger] buckets[b]@[i]
-            < #[trigger] buckets[b]@[j] by {
-            assert(before[b]@[i] < item);
-            if b != bucket || j < before[b].len() {
-                assert(before[b]@[i] < before[b]@[j]);
-            }
+            self.put_in_bucket(item);
         }
     }
-}
-
-pub open spec fn hash_of_bytes(bytes: Seq<u8>) -> u64
-    decreases bytes.len(),
-{
-    if bytes.len() == 0 {
-        0xcbf2_9ce4_8422_2325
-    } else {
-        (hash_of_bytes(bytes.drop_last()) ^ (bytes.last() as u64)).wrapping_mul(0x100_0000_01b3)
-    }
-}
-
-/// The same bytes have the same hash. That others rarely have it too is not proved: the
-/// index only gets slower if they do.
-pub fn hash_bytes(bytes: &[u8]) -> (hash: u64)
-    ensures
-        hash == hash_of_bytes(bytes@),
-{
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    assert(bytes@.take(0) =~= Seq::empty());
-    for i in 0..bytes.len()
-        invariant
-            hash == hash_of_bytes(bytes@.take(i as int)),
-    {
-        assert(bytes@.take(i + 1).drop_last() =~= bytes@.take(i as int));
-        hash = (hash ^ (bytes[i] as u64)).wrapping_mul(0x100_0000_01b3);
-    }
-    assert(bytes@.take(bytes.len() as int) =~= bytes@);
-    hash
-}
-
-pub fn are_same_bytes(left: &[u8], right: &[u8]) -> (is_same: bool)
-    ensures
-        is_same == (left@ == right@),
-{
-    if left.len() != right.len() {
-        return false;
-    }
-    for i in 0..left.len()
-        invariant
-            left.len() == right.len(),
-            left@.take(i as int) =~= right@.take(i as int),
-    {
-        if left[i] != right[i] {
-            return false;
-        }
-    }
-    assert(left@.take(left.len() as int) =~= left@);
-    assert(right@.take(right.len() as int) =~= right@);
-    true
 }
 
 } // verus!

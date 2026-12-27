@@ -8,6 +8,7 @@ use super::match_rows::RowsByKey;
 use crate::facts::arrivals::{sending_goes_on, taking_in_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
+use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{
     OperatorDefinition, OperatorError, OperatorIO, Sender, Taken, VerifiedOperator, create_error,
 };
@@ -81,6 +82,7 @@ impl OperatorDefinition<RowsForWorker<Service>, ServiceTable> for CollectService
 }
 
 pub struct CollectServices {
+    allocator: SlabAllocator,
     worker: usize,
     worker_count: Ghost<int>,
     /// `None` once they were sent.
@@ -89,7 +91,7 @@ pub struct CollectServices {
 }
 
 impl CollectServices {
-    pub fn create(worker: usize, worker_count: Ghost<int>) -> (operator: Self)
+    pub fn create(allocator: SlabAllocator, worker: usize, worker_count: Ghost<int>) -> (operator: Self)
         ensures
             operator.invariant(),
             operator.definition() == (CollectServicesDefinition {
@@ -98,10 +100,13 @@ impl CollectServices {
             }),
             operator.history() == Seq::<Taken<RowsForWorker<Service>, ServiceTable>>::empty(),
     {
+        let mut allocator = allocator;
+        let services = RowsByKey::new(&mut allocator);
         let operator = CollectServices {
+            allocator,
             worker,
             worker_count,
-            services: Some(RowsByKey::create()),
+            services: Some(services),
             history: Ghost(Seq::empty()),
         };
         proof {
@@ -166,7 +171,7 @@ impl VerifiedOperator<
             return Err(create_error("services came after the last one"));
         };
         let ghost earlier = services.rows@;
-        services.add_all(item.rows);
+        services.add_all(&mut self.allocator, item.rows)?;
         proof {
             let items = items_taken(before);
             assert(sent_between(sender.sent(), sender.sent()) =~= Seq::empty());

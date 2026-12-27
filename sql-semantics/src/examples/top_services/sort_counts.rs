@@ -1,8 +1,10 @@
 //! Sorts counts: the largest first, and services with the same count by name.
 
-use super::super::log_counts::count_services::ServiceCount;
 #[cfg(verus_only)]
-use super::super::log_counts::count_services::{row_of_count, text_value};
+use super::super::log_counts::count_table::row_of_count;
+use super::super::log_counts::service_counts::ServiceCounts;
+#[cfg(verus_only)]
+use super::super::log_counts::service_counts::{ServiceCount, text_value};
 #[cfg(verus_only)]
 use crate::sql::expression::{Expression, evaluate};
 #[cfg(verus_only)]
@@ -142,15 +144,21 @@ fn compare_texts(text: &[u8], other: &[u8]) -> (is_before: bool)
     text.len() < other.len()
 }
 
-fn compare_counts(count: &ServiceCount, other: &ServiceCount) -> (result: bool)
+/// Whether the count at `position` comes before the one at `other`.
+fn compare_counts(counts: &ServiceCounts, position: usize, other: usize) -> (result: bool)
+    requires
+        counts.is_consistent(),
+        position < counts@.len(),
+        other < counts@.len(),
     ensures
-        result == is_before(*count, *other),
+        result == is_before(counts@[position as int], counts@[other as int]),
 {
-    if count.count != other.count {
-        return count.count > other.count;
+    let (count, other_count) = (counts.count(position), counts.count(other));
+    if count != other_count {
+        return count > other_count;
     }
-    match (&count.service, &other.service) {
-        (Some(service), Some(other)) => compare_texts(service.as_slice(), other.as_slice()),
+    match (counts.service(position), counts.service(other)) {
+        (Some(service), Some(other)) => compare_texts(service, other),
         (Some(_), None) => true,
         _ => false,
     }
@@ -196,9 +204,10 @@ pub open spec fn positions_between(from: int, to: int) -> Seq<usize> {
 }
 
 /// The positions of the counts from `from` up to `to`, sorted.
-pub fn sort_positions(counts: &Vec<ServiceCount>, from: usize, to: usize) -> (positions: Vec<usize>)
+pub fn sort_positions(counts: &ServiceCounts, from: usize, to: usize) -> (positions: Vec<usize>)
     requires
-        from <= to <= counts.len(),
+        counts.is_consistent(),
+        from <= to <= counts@.len(),
     ensures
         are_sorted(counts@, positions@),
         positions@.to_multiset() == positions_between(from as int, to as int).to_multiset(),
@@ -270,8 +279,9 @@ proof fn the_next_decides(
     }
 }
 
-fn merge(counts: &Vec<ServiceCount>, left: &Vec<usize>, right: &Vec<usize>) -> (merged: Vec<usize>)
+fn merge(counts: &ServiceCounts, left: &Vec<usize>, right: &Vec<usize>) -> (merged: Vec<usize>)
     requires
+        counts.is_consistent(),
         are_sorted(counts@, left@),
         are_sorted(counts@, right@),
     ensures
@@ -285,6 +295,7 @@ fn merge(counts: &Vec<ServiceCount>, left: &Vec<usize>, right: &Vec<usize>) -> (
     assert(merged@.to_multiset() =~= left@.take(0).to_multiset().add(right@.take(0).to_multiset()));
     while i < left.len() || j < right.len()
         invariant
+            counts.is_consistent(),
             i <= left.len(),
             j <= right.len(),
             are_sorted(counts@, left@),
@@ -301,8 +312,9 @@ fn merge(counts: &Vec<ServiceCount>, left: &Vec<usize>, right: &Vec<usize>) -> (
         decreases left.len() - i + right.len() - j,
     {
         let is_left_next = j >= right.len() || i < left.len() && !compare_counts(
-            &counts[right[j]],
-            &counts[left[i]],
+            counts,
+            right[j],
+            left[i],
         );
         let ghost earlier = merged@;
         if is_left_next {
@@ -322,7 +334,7 @@ fn merge(counts: &Vec<ServiceCount>, left: &Vec<usize>, right: &Vec<usize>) -> (
             merged.push(position);
             proof {
                 if i < left.len() {
-                    a_count_is_not_before_and_after(counts[position as int], counts[left[i as int] as int]);
+                    a_count_is_not_before_and_after(counts@[position as int], counts@[left[i as int] as int]);
                 }
                 the_next_decides(counts@, left@, i as int, position);
                 assert(none_is_before(counts@, right@, j + 1, position));
@@ -342,8 +354,8 @@ fn merge(counts: &Vec<ServiceCount>, left: &Vec<usize>, right: &Vec<usize>) -> (
             }
         }
         assert forall|a: int, b: int| 0 <= a < b < merged.len() implies !is_before(
-            counts[#[trigger] merged[b] as int],
-            counts[#[trigger] merged[a] as int],
+            counts@[#[trigger] merged[b] as int],
+            counts@[#[trigger] merged[a] as int],
         ) by {
             assert(merged[a] == earlier[a]);
             if b < earlier.len() {

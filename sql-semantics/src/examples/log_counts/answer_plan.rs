@@ -11,9 +11,9 @@ use super::count_on_all_workers::{
 };
 use super::count_services::MergeCounts;
 #[cfg(verus_only)]
-use super::count_services::{
-    MergeCountsDefinition, PartialCounts, by_service, count_star, rows_counted, worker_of_group,
-};
+use super::count_services::{MergeCountsDefinition, PartialCounts, rows_counted};
+#[cfg(verus_only)]
+use super::count_table::{by_service, count_star, worker_of_group};
 #[cfg(verus_only)]
 use super::pivot_plan::{
     accepts_constants, accepts_functions, accepts_row, plan_output, table_count,

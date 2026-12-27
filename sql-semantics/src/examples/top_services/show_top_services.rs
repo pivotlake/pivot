@@ -1,11 +1,16 @@
 //! The operator that adds up the counts of all workers and returns the first services.
 
-use super::super::log_counts::count_services::{CountTable, PartialCounts, ServiceCount, as_slice};
+use super::super::log_counts::count_services::PartialCounts;
 #[cfg(verus_only)]
-use super::super::log_counts::count_services::{
-    are_counts_of, by_service, count_star, counts_are_the_aggregate, row_of_count, rows_counted,
-    text_value,
+use super::super::log_counts::count_services::rows_counted;
+use super::super::log_counts::count_table::CountTable;
+#[cfg(verus_only)]
+use super::super::log_counts::count_table::{
+    are_counts_of, by_service, count_star, counts_are_the_aggregate, row_of_count,
 };
+use super::super::log_counts::service_counts::ServiceCounts;
+#[cfg(verus_only)]
+use super::super::log_counts::service_counts::text_value;
 use super::sort_counts::sort_positions;
 #[cfg(verus_only)]
 use super::sort_counts::{largest_count_first, positions_between, sorted_counts_give_sorted_rows};
@@ -119,22 +124,23 @@ pub proof fn no_rows_have_no_top_services<B: Batch>(page: Page)
 /// Creates a batch with the counts on the page.
 fn create_answer<B: Batch>(
     allocator: &mut SlabAllocator,
-    counts: Vec<ServiceCount>,
+    counts: ServiceCounts,
     page: Page,
     rows: Ghost<Rows>,
 ) -> (answer: Result<B, OperatorError>)
     requires
+        counts.is_consistent(),
         are_counts_of(counts@, rows@),
     ensures
         answer matches Ok(answer) ==> top_services(rows@, page)(answer.rows()),
 {
     let positions = sort_positions(&counts, 0, counts.len());
-    let ghost all = positions@.map_values(|position: usize| row_of_count()(counts[position as int]));
+    let ghost all = positions@.map_values(|position: usize| row_of_count()(counts@[position as int]));
     proof {
         vstd::seq_lib::to_multiset_len(positions@);
-        vstd::seq_lib::to_multiset_len(positions_between(0, counts.len() as int));
-        let value_of = |position: usize| row_of_count()(counts[position as int]);
-        let in_order = positions_between(0, counts.len() as int);
+        vstd::seq_lib::to_multiset_len(positions_between(0, counts@.len() as int));
+        let value_of = |position: usize| row_of_count()(counts@[position as int]);
+        let in_order = positions_between(0, counts@.len() as int);
         values_of_the_same_items(positions@, in_order, value_of);
         assert(in_order.map_values(value_of) =~= counts@.map_values(row_of_count()));
         counts_are_the_aggregate(counts@, rows@);
@@ -158,24 +164,25 @@ fn create_answer<B: Batch>(
     let mut numbers = ColumnBuilder::<i64>::new(allocator, shown);
     for i in 0..shown
         invariant
+            counts.is_consistent(),
             from + shown <= positions.len(),
-            forall|j: int| 0 <= j < positions.len() ==> #[trigger] positions[j] < counts.len(),
+            forall|j: int| 0 <= j < positions.len() ==> #[trigger] positions[j] < counts@.len(),
             services.capacity() == shown,
             numbers.capacity() == shown,
             services@.len() == i,
             numbers@.len() == i,
             forall|j: int|
                 0 <= j < i ==> #[trigger] services@[j] == text_value(
-                    counts[positions[from + j] as int].service,
+                    counts@[positions[from + j] as int].service,
                 ),
             forall|j: int|
                 0 <= j < i ==> #[trigger] numbers@[j] == Value::Integer(
-                    counts[positions[from + j] as int].count as int,
+                    counts@[positions[from + j] as int].count as int,
                 ),
     {
-        let count = &counts[positions[from + i]];
-        services.push(allocator, as_slice(&count.service))?;
-        numbers.push(allocator, Some(count.count))?;
+        let position = positions[from + i];
+        services.push(allocator, counts.service(position))?;
+        numbers.push(allocator, Some(counts.count(position)))?;
     }
     let columns = vec![services.finish(), numbers.finish()];
     let ghost created = columns@;
@@ -254,10 +261,10 @@ impl<B: Batch> VerifiedOperator<PartialCounts, B, ShowTopServicesDefinition> for
         }
         let mut table = match self.table.take() {
             Some(table) => table,
-            None => CountTable::create(),
+            None => CountTable::new(&mut self.allocator),
         };
         assert(table.rows() =~= rows_of_items(taken, rows_counted()));
-        table.add_all(&partial)?;
+        table.add_all(&mut self.allocator, &partial.counts, Ghost(partial.rows@))?;
         assert(table.rows() == rows_of_items(taken.push(partial), rows_counted()));
         self.table = Some(table);
         self.history = Ghost(before.history@.push(Taken { item: partial, sent: Seq::empty() }));
