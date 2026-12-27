@@ -5,9 +5,13 @@
 use crate::pipeline::arrow_batch::convert_to_type;
 use crate::pipeline::group_by::GroupValues;
 use crate::pipeline::group_by::keys::GroupKey;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use dispatch::{AggregationKind, AggregationSlot, RecordBatchOperatorSpec, UnaryResult};
+use dispatch::{
+    AggregationKind, AggregationSlot, GroupLimit, RecordBatchOperatorSpec, UnaryResult,
+};
 use std::sync::Arc;
 
 /// A column that `GROUP BY` reads as `data_type`. The proof is about its values, and not about
@@ -39,6 +43,7 @@ pub fn group_on_dispatch<Key: GroupKey, Values: GroupValues>(
     batches: RecordBatchOperatorSpec,
     key: Key,
     values: Values,
+    limit: Option<GroupLimit>,
 ) -> RecordBatchOperatorSpec {
     let (keys, key_config) = key.into_dispatch();
     let key_types: Arc<[DataType]> = keys.iter().map(|key| key.data_type.clone()).collect();
@@ -64,7 +69,7 @@ pub fn group_on_dispatch<Key: GroupKey, Values: GroupValues>(
         .group_by_aggregate::<Key::Extractor, Values::Values>(
             (0..key_types.len()).collect(),
             slots,
-            None,
+            limit,
             key_config,
         )
         .project(move || {
@@ -95,9 +100,29 @@ fn read_columns(batch: &RecordBatch, reads: &[SlotInput]) -> UnaryResult<RecordB
 fn restore_key_types(groups: RecordBatch, key_types: &[DataType]) -> UnaryResult<RecordBatch> {
     let mut columns = groups.columns().to_vec();
     for (column, key_type) in columns.iter_mut().zip(key_types) {
-        *column = convert_to_type(column, key_type)?;
+        *column = restore_key_type(column, key_type)?;
     }
     create_batch(columns)
+}
+
+fn restore_key_type(column: &ArrayRef, key_type: &DataType) -> Result<ArrayRef, ArrowError> {
+    // The digits of a decimal are right, but not the scale. A conversion would change the
+    // digits as well.
+    match key_type {
+        DataType::Decimal64(digits, scale) => {
+            let decimals = column.as_primitive::<Decimal64Type>().clone();
+            Ok(Arc::new(
+                decimals.with_precision_and_scale(*digits, *scale)?,
+            ))
+        }
+        DataType::Decimal128(digits, scale) => {
+            let decimals = column.as_primitive::<Decimal128Type>().clone();
+            Ok(Arc::new(
+                decimals.with_precision_and_scale(*digits, *scale)?,
+            ))
+        }
+        _ => convert_to_type(column, key_type),
+    }
 }
 
 fn create_batch(columns: Vec<ArrayRef>) -> UnaryResult<RecordBatch> {

@@ -9,7 +9,11 @@ use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
 use sql_semantics::pipeline::batch::{Days, Microseconds};
 use sql_semantics::pipeline::chain::Chain;
 use sql_semantics::pipeline::group_by::column_type::ColumnType;
-use sql_semantics::pipeline::group_by::keys::{IntKey, KeyColumn, RowKey, StringKey};
+use sql_semantics::pipeline::group_by::keys::{
+    Decimal64Key, Decimal128Key, GroupKey, IntKey, IntPairKey, IntStringKey, KeyColumn, RowKey,
+    StringKey,
+};
+use sql_semantics::pipeline::group_by::limit::NeededGroups;
 use sql_semantics::pipeline::group_by::slot_list::{ListedSlot, SlotList};
 use sql_semantics::pipeline::group_by::slots::{
     CountSlot, CountValuesSlot, MaxSlot, MinSlot, SumSlot,
@@ -58,6 +62,27 @@ fn sort_texts(rows: impl Iterator<Item = String>) -> Vec<String> {
     let mut rows: Vec<String> = rows.collect();
     rows.sort();
     rows
+}
+
+/// Groups by all of `columns` and compares the number of rows of each group.
+fn check_counts<Key: GroupKey>(key: Key, columns: Vec<ArrayRef>) {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let count = WithoutNulls {
+        slots: (CountSlot {},),
+    };
+
+    let mut expected = BTreeMap::new();
+    for row in 0..ROW_COUNT as usize {
+        let values = columns.iter();
+        let values = values.map(|column| array_value_to_string(column, row).unwrap());
+        let key = values.collect::<Vec<_>>().join(",");
+        *expected.entry(key).or_insert(0) += 1;
+    }
+    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, count));
+
+    let expected = expected.iter().map(|(key, count)| format!("{key},{count}"));
+    assert_eq!(groups, sort_texts(expected));
+    dispatch.exit();
 }
 
 #[test]
@@ -249,7 +274,6 @@ fn finds_the_smallest_and_largest_value_of_each_minute() {
 
 #[test]
 fn groups_by_values_that_are_kept_as_integers() {
-    let dispatch = Dispatch::spin_up(4, 256, None);
     let rows = 0..ROW_COUNT;
     let columns: Vec<ArrayRef> = vec![
         Arc::new(BooleanArray::from_iter(
@@ -284,22 +308,7 @@ fn groups_by_values_that_are_kept_as_integers() {
     let key = RowKey {
         columns: key_columns.collect(),
     };
-    let count = WithoutNulls {
-        slots: (CountSlot {},),
-    };
-
-    let mut expected = BTreeMap::new();
-    for row in 0..ROW_COUNT as usize {
-        let values = columns.iter();
-        let values = values.map(|column| array_value_to_string(column, row).unwrap());
-        let key = values.collect::<Vec<_>>().join(",");
-        *expected.entry(key).or_insert(0) += 1;
-    }
-    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, count));
-
-    let expected = expected.iter().map(|(key, count)| format!("{key},{count}"));
-    assert_eq!(groups, sort_texts(expected));
-    dispatch.exit();
+    check_counts(key, columns);
 }
 
 #[test]
@@ -451,4 +460,87 @@ fn returns_each_key_once_without_functions() {
     let expected = (0..500).map(|key| format!("text {key}"));
     assert_eq!(collect_rows(groups), sort_texts(expected));
     dispatch.exit();
+}
+
+#[test]
+fn groups_by_a_pair_of_columns() {
+    let rows = 0..ROW_COUNT;
+    let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from_iter_values(
+        rows.clone().map(|row| row % 700 - 350),
+    ));
+    let days: ArrayRef = Arc::new(Date32Array::from_iter_values(
+        rows.clone().map(|row| (row % 30) as i32 - 15),
+    ));
+    let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+        rows.map(|row| format!("a text with number {}", row % 40)),
+    ));
+
+    let times_and_days = IntPairKey {
+        first: IntKey::<Microseconds>::new(0),
+        second: IntKey::<Days>::new(1),
+    };
+    check_counts(times_and_days, vec![times, days.clone()]);
+    let days_and_texts = IntStringKey {
+        first: IntKey::<Days>::new(0),
+        second: StringKey { column: 1 },
+    };
+    check_counts(days_and_texts, vec![days, texts]);
+}
+
+#[test]
+fn groups_by_decimals_without_changing_their_scale() {
+    let decimals = Decimal64Array::from_iter_values((0..ROW_COUNT).map(|row| row % 700 - 350));
+    let decimals: ArrayRef = Arc::new(decimals.with_precision_and_scale(10, 3).unwrap());
+
+    let narrow = Decimal64Key {
+        column: 0,
+        scale: 3,
+    };
+    check_counts(narrow, vec![decimals.clone()]);
+    let wide = Decimal128Key {
+        column: 0,
+        scale: 3,
+    };
+    check_counts(wide, vec![decimals]);
+}
+
+/// Groups in which key `k` has `k / 2 + 1` rows, so that two keys have as many each.
+fn count_with_limit(needed: NeededGroups) -> Vec<i64> {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let keys = (0..2_000_i64).flat_map(|key| (0..key / 2 + 1).map(move |_| key));
+    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(keys));
+
+    let count = WithoutNulls {
+        slots: (CountSlot {},),
+    };
+    let groups = create_chain(&dispatch, vec![keys]);
+    let groups = groups.group_by_with_limit(IntKey::<i64>::new(0), count, needed);
+    let groups = collect_rows(groups);
+
+    dispatch.exit();
+    let keys = groups.iter().map(|group| {
+        let (key, count) = group.split_once(',').unwrap();
+        let (key, count): (i64, i64) = (key.parse().unwrap(), count.parse().unwrap());
+        assert_eq!(count, key / 2 + 1);
+        key
+    });
+    keys.collect()
+}
+
+#[test]
+fn returns_the_groups_that_a_limit_needs() {
+    let largest = |with_ties| NeededGroups::Largest {
+        slot: 0,
+        limit: 3,
+        with_ties,
+    };
+
+    let any = count_with_limit(NeededGroups::Any { limit: 7 });
+    let without_ties = count_with_limit(largest(false));
+    let with_ties = count_with_limit(largest(true));
+
+    assert!(any.len() >= 7);
+    assert!([1_998, 1_999].iter().all(|key| without_ties.contains(key)));
+    assert!(without_ties.contains(&1_996) || without_ties.contains(&1_997));
+    assert!((1_996..2_000).all(|key| with_ties.contains(&key)));
 }

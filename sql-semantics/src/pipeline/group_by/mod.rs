@@ -6,6 +6,7 @@
 //!
 //! - `keys` has what rows can be grouped by, and `slots` which functions there are.
 //!   `slot_list` has the same for a list of functions, over columns of any type.
+//! - `limit` says which groups are needed if a `LIMIT` comes after it.
 //! - `column_type` says what the columns hold that they read.
 //! - `on_dispatch` is the code behind it.
 //!
@@ -15,6 +16,8 @@
 pub mod column_type;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod keys;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod limit;
 #[cfg(not(verus_only))]
 mod on_dispatch;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -25,6 +28,7 @@ pub mod slots;
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::Chain;
 use crate::pipeline::group_by::keys::GroupKey;
+use crate::pipeline::group_by::limit::NeededGroups;
 #[cfg(not(verus_only))]
 use crate::pipeline::group_by::on_dispatch::{SlotOnDispatch, group_on_dispatch};
 use crate::pipeline::group_by::slots::AggregateSlots;
@@ -56,6 +60,9 @@ pub trait GroupValues: Sized {
 
     spec fn have_room(&self, rows: Rows) -> bool;
 
+    /// Whether pivot can tell which groups have the largest results of function `slot`.
+    spec fn can_find_largest(&self, slot: int) -> bool;
+
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> Vec<SlotOnDispatch>;
 }
@@ -81,6 +88,10 @@ impl GroupValues for NoValues {
 
     open spec fn have_room(&self, rows: Rows) -> bool {
         true
+    }
+
+    open spec fn can_find_largest(&self, slot: int) -> bool {
+        false
     }
 
     #[cfg(not(verus_only))]
@@ -114,6 +125,10 @@ impl<Slots: AggregateSlots> GroupValues for WithoutNulls<Slots> {
         self.slots.have_room(rows)
     }
 
+    open spec fn can_find_largest(&self, slot: int) -> bool {
+        self.slots.can_find_largest(slot, false)
+    }
+
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> Vec<SlotOnDispatch> {
         self.slots.into_dispatch()
@@ -145,10 +160,50 @@ impl<Slots: AggregateSlots> GroupValues for WithNulls<Slots> {
         self.slots.have_room(rows)
     }
 
+    open spec fn can_find_largest(&self, slot: int) -> bool {
+        self.slots.can_find_largest(slot, true)
+    }
+
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> Vec<SlotOnDispatch> {
         self.slots.into_dispatch()
     }
+}
+
+/// Whether pivot's `GROUP BY` can take what `input` sends.
+pub open spec fn can_be_grouped<B: Batch + Send + 'static, Key: GroupKey, Values: GroupValues>(
+    input: Chain<B>,
+    key: Key,
+    values: Values,
+) -> bool {
+    &&& key.columns().len() > 0
+    &&& values.is_supported()
+    &&& forall|taken: Seq<Seq<B>>|
+        taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
+            ==> values.have_room(rows_of_workers(taken))
+    &&& forall|taken: Seq<Seq<B>>, row: Row|
+        taken.len() == input.worker_count() && #[trigger] input.can_send(taken, false)
+            && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key.can_hold(row)
+            && values.can_read(row)
+}
+
+/// Whether `all_groups` can be the groups of what `input` sends.
+pub open spec fn are_groups_of<B: Batch + Send + 'static, Key: GroupKey, Values: GroupValues>(
+    all_groups: Rows,
+    input: Chain<B>,
+    key: Key,
+    values: Values,
+) -> bool {
+    exists|taken: Seq<Seq<B>>|
+        {
+            &&& taken.len() == input.worker_count()
+            &&& #[trigger] input.can_send(taken, true)
+            &&& aggregate_to_any(
+                rows_of_workers(taken),
+                read_columns(key.columns()),
+                values.functions(),
+            )(all_groups)
+        }
 }
 
 impl<B: Batch + Send + 'static> Chain<B> {
@@ -158,15 +213,7 @@ impl<B: Batch + Send + 'static> Chain<B> {
     pub fn group_by<Key: GroupKey, Values: GroupValues>(self, key: Key, values: Values) -> (groups:
         Chain<B>)
         requires
-            key.columns().len() > 0,
-            values.is_supported(),
-            forall|taken: Seq<Seq<B>>|
-                taken.len() == self.worker_count() && #[trigger] self.can_send(taken, false)
-                    ==> values.have_room(rows_of_workers(taken)),
-            forall|taken: Seq<Seq<B>>, row: Row|
-                taken.len() == self.worker_count() && #[trigger] self.can_send(taken, false)
-                    && #[trigger] rows_of_workers(taken).count(row) > 0 ==> key.can_hold(row)
-                    && values.can_read(row),
+            can_be_grouped(self, key, values),
         ensures
             groups.worker_count() == self.worker_count(),
             forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
@@ -174,22 +221,55 @@ impl<B: Batch + Send + 'static> Chain<B> {
                     &&& sent.len() == self.worker_count()
                     &&& {
                         ||| !is_finished && rows_of_workers(sent).len() == 0
-                        ||| exists|taken: Seq<Seq<B>>, all_groups: Rows|
-                            {
-                                &&& taken.len() == self.worker_count()
-                                &&& #[trigger] self.can_send(taken, true)
-                                &&& #[trigger] aggregate_to_any(
-                                    rows_of_workers(taken),
-                                    read_columns(key.columns()),
-                                    values.functions(),
-                                )(all_groups)
+                        ||| exists|all_groups: Rows| #[trigger]
+                            are_groups_of(all_groups, self, key, values) && {
                                 &&& rows_of_workers(sent).subset_of(all_groups)
                                 &&& is_finished ==> rows_of_workers(sent) == all_groups
                             }
                     }
                 },
     {
-        trusted_body!(B::chain_on_dispatch(self, |spec| group_on_dispatch(spec, key, values)))
+        trusted_body!(B::chain_on_dispatch(self, |spec| group_on_dispatch(spec, key, values, None)))
+    }
+
+    /// The same, but it leaves out groups that are not `needed`.
+    #[verifier::external_body]
+    pub fn group_by_with_limit<Key: GroupKey, Values: GroupValues>(
+        self,
+        key: Key,
+        values: Values,
+        needed: NeededGroups,
+    ) -> (groups: Chain<B>)
+        requires
+            can_be_grouped(self, key, values),
+            needed matches NeededGroups::Largest { slot, limit, .. } ==> {
+                &&& limit > 0
+                &&& slot < values.functions().len()
+                &&& values.can_find_largest(slot as int)
+            },
+        ensures
+            groups.worker_count() == self.worker_count(),
+            forall|sent: Seq<Seq<B>>, is_finished: bool| #[trigger]
+                groups.can_send(sent, is_finished) ==> {
+                    &&& sent.len() == self.worker_count()
+                    &&& {
+                        ||| !is_finished && rows_of_workers(sent).len() == 0
+                        ||| exists|all_groups: Rows| #[trigger]
+                            are_groups_of(all_groups, self, key, values) && {
+                                &&& rows_of_workers(sent).subset_of(all_groups)
+                                &&& is_finished ==> needed.are_in(
+                                    rows_of_workers(sent),
+                                    all_groups,
+                                    key.columns().len(),
+                                )
+                            }
+                    }
+                },
+    {
+        trusted_body!(B::chain_on_dispatch(
+            self,
+            |spec| group_on_dispatch(spec, key, values, Some(needed.into_dispatch())),
+        ))
     }
 }
 

@@ -135,6 +135,19 @@ impl ListedSlot {
         }
     }
 
+    /// Texts and floats are not kept as integers that are in the same order.
+    pub open spec fn can_find_largest(&self, has_nulls: bool) -> bool {
+        match *self {
+            ListedSlot::CountStar | ListedSlot::Count { .. } => true,
+            ListedSlot::Sum { column_type, .. }
+            | ListedSlot::Min { column_type, .. }
+            | ListedSlot::Max { column_type, .. } => {
+                !has_nulls && !(column_type is Float || column_type is Text)
+            },
+            ListedSlot::First { .. } | ListedSlot::AnyValue { .. } => false,
+        }
+    }
+
     #[cfg(not(verus_only))]
     fn into_dispatch<Width: SumWidth>(self) -> SlotOnDispatch {
         let (kind, column, column_type) = match self {
@@ -268,6 +281,10 @@ impl<Width: SumWidth, const ONLY_ADDS_UP: bool> AggregateSlots for SlotList<Widt
     open spec fn have_room(&self, rows: Rows) -> bool {
         forall|i: int|
             0 <= i < self.slots.len() ==> (#[trigger] self.slots[i]).has_room::<Width>(rows)
+    }
+
+    open spec fn can_find_largest(&self, slot: int, has_nulls: bool) -> bool {
+        self.slots[slot].can_find_largest(has_nulls)
     }
 
     #[cfg(not(verus_only))]

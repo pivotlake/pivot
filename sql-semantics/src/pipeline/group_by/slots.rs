@@ -44,6 +44,10 @@ pub trait AggregateSlot: Sized {
     /// Whether there is room for the result of any group of `rows`.
     spec fn has_room(&self, rows: Rows) -> bool;
 
+    /// Whether pivot can tell which groups have the largest results. It cannot when a result
+    /// can be NULL, for which it keeps some other value.
+    spec fn can_find_largest(&self, has_nulls: bool) -> bool;
+
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> SlotOnDispatch;
 }
@@ -71,6 +75,10 @@ impl AggregateSlot for CountSlot {
     }
 
     open spec fn has_room(&self, rows: Rows) -> bool {
+        true
+    }
+
+    open spec fn can_find_largest(&self, has_nulls: bool) -> bool {
         true
     }
 
@@ -109,6 +117,10 @@ impl AggregateSlot for CountValuesSlot {
     }
 
     open spec fn has_room(&self, rows: Rows) -> bool {
+        true
+    }
+
+    open spec fn can_find_largest(&self, has_nulls: bool) -> bool {
         true
     }
 
@@ -232,6 +244,10 @@ impl<T: SummedInteger, Width: SumWidth> AggregateSlot for SumSlot<T, Width> {
         Width::has_room(self.farthest@, rows.len())
     }
 
+    open spec fn can_find_largest(&self, has_nulls: bool) -> bool {
+        !has_nulls
+    }
+
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> SlotOnDispatch {
         SlotOnDispatch {
@@ -260,6 +276,9 @@ pub trait AggregateSlots: Sized {
     spec fn read_no_null(&self, row: Row) -> bool;
 
     spec fn have_room(&self, rows: Rows) -> bool;
+
+    /// Whether pivot can tell which groups have the largest results of function `slot`.
+    spec fn can_find_largest(&self, slot: int, has_nulls: bool) -> bool;
 
     #[cfg(not(verus_only))]
     fn into_dispatch(self) -> Vec<SlotOnDispatch>;
@@ -306,6 +325,10 @@ macro_rules! define_extreme_slots {
 
             open spec fn has_room(&self, rows: Rows) -> bool {
                 true
+            }
+
+            open spec fn can_find_largest(&self, has_nulls: bool) -> bool {
+                !has_nulls
             }
 
             #[cfg(not(verus_only))]
@@ -362,6 +385,10 @@ macro_rules! define_slot_tuples {
 
             open spec fn have_room(&self, rows: Rows) -> bool {
                 $(self.$i.has_room(rows))&&+
+            }
+
+            open spec fn can_find_largest(&self, slot: int, has_nulls: bool) -> bool {
+                seq![$(self.$i.can_find_largest(has_nulls)),+][slot]
             }
 
             #[cfg(not(verus_only))]

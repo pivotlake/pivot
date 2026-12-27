@@ -14,7 +14,11 @@ use arrow_array::types::{
 #[cfg(not(verus_only))]
 use arrow_schema::{DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION, DataType, TimeUnit};
 #[cfg(not(verus_only))]
+use dispatch::arrays::IntBits;
+#[cfg(not(verus_only))]
 use dispatch::{IntKeyExtractor, IntRead, KeyExtractor, Read};
+#[cfg(not(verus_only))]
+use std::hash::Hash;
 use vstd::prelude::*;
 
 verus! {
@@ -22,7 +26,7 @@ verus! {
 /// Values that pivot keeps as an integer of one width: integers, days and points in time.
 pub trait IntegerValue: Sized {
     #[cfg(not(verus_only))]
-    type ArrowType: ArrowPrimitiveType;
+    type ArrowType: ArrowPrimitiveType<Native: IntBits + Hash + Eq> + Send;
 
     #[cfg(not(verus_only))]
     type Extractor: KeyExtractor<Config = ()>;
