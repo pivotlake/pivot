@@ -67,8 +67,36 @@ pub open spec fn can_be_sorted(types: Seq<Type>, columns: Seq<OrderBy>) -> bool 
         }
 }
 
-/// One worker sends all rows, once it has all batches. The rows cannot have a variant, as
-/// batches can hold those in different ways.
+/// Whether `sorted` sends the rows of `chain` in the order of `columns`. One worker sends all
+/// rows, once it has all batches.
+pub open spec fn sends_sorted(
+    sorted: RecordBatchOperatorSpec,
+    chain: RecordBatchOperatorSpec,
+    columns: Seq<OrderBy>,
+) -> bool {
+    &&& sorted.worker_count() == chain.worker_count()
+    &&& forall|types: Seq<Type>| #[trigger]
+        sends_types(chain, types) ==> #[trigger] sends_types(sorted, types)
+    &&& forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+        sorted.can_send(sent, is_finished) ==> {
+            &&& sent.len() == chain.worker_count()
+            &&& {
+                ||| !is_finished && rows_of_workers(sent).len() == 0
+                ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>, sent_rows: Seq<Row>|
+                    {
+                        &&& taken.len() == chain.worker_count()
+                        &&& #[trigger] chain.can_send(taken, true)
+                        &&& sort_all(taken, columns)(output)
+                        &&& #[trigger] sent_rows.is_prefix_of(output)
+                        &&& is_finished ==> sent_rows == output
+                        &&& #[trigger] arrive_in_order(sent, sent_rows)
+                    }
+            }
+        }
+}
+
+/// The rows cannot have a variant, as batches can hold those in different ways.
+/// `order_by_normalizing` can sort them.
 pub assume_specification[ RecordBatchOperatorSpec::order_by ](
     chain: RecordBatchOperatorSpec,
     order_by: Vec<OrderBy>,
@@ -79,25 +107,19 @@ pub assume_specification[ RecordBatchOperatorSpec::order_by ](
                 Type::Variant,
             ),
     ensures
-        sorted.worker_count() == chain.worker_count(),
-        forall|types: Seq<Type>| #[trigger]
-            sends_types(chain, types) ==> #[trigger] sends_types(sorted, types),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            sorted.can_send(sent, is_finished) ==> {
-                &&& sent.len() == chain.worker_count()
-                &&& {
-                    ||| !is_finished && rows_of_workers(sent).len() == 0
-                    ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>, sent_rows: Seq<Row>|
-                        {
-                            &&& taken.len() == chain.worker_count()
-                            &&& #[trigger] chain.can_send(taken, true)
-                            &&& sort_all(taken, order_by@)(output)
-                            &&& #[trigger] sent_rows.is_prefix_of(output)
-                            &&& is_finished ==> sent_rows == output
-                            &&& #[trigger] arrive_in_order(sent, sent_rows)
-                        }
-                }
-            },
+        sends_sorted(sorted, chain, order_by@),
+;
+
+/// The same as `order_by`, but it first makes all batches hold a variant in the same way.
+pub assume_specification[ RecordBatchOperatorSpec::order_by_normalizing ](
+    chain: RecordBatchOperatorSpec,
+    order_by: Vec<OrderBy>,
+) -> (sorted: RecordBatchOperatorSpec)
+    requires
+        exists|types: Seq<Type>| #[trigger]
+            sends_types(chain, types) && can_be_sorted(types, order_by@),
+    ensures
+        sends_sorted(sorted, chain, order_by@),
 ;
 
 /// It only keeps the rows that can still be among the first. One worker sends all rows, once it

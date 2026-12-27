@@ -344,7 +344,7 @@ impl Batch for RecordBatch {
 
     #[verifier::external_body]
     fn concat(batches: Vec<Self>) -> Self {
-        arrow_batch::concat(&batches)
+        arrow_batch::concat(batches)
     }
 }
 

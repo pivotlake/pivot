@@ -87,7 +87,6 @@ impl JoinInput {
     pub open spec fn can_be_read(self) -> bool {
         &&& has_columns(self.types, self.keys)
         &&& has_columns(self.types, self.output)
-        &&& !self.output_types().contains(Type::Variant)
     }
 
     pub open spec fn output_types(self) -> Seq<Type> {
@@ -426,8 +425,68 @@ pub open spec fn can_join(
     &&& checks_conditions(spec.residual_filters, conditions, spec.kind, probe, build)
 }
 
-/// Joins `probe_chain` with `build_chain` on equal keys.
+/// Whether `joined` sends the join of `probe_chain` with `build_chain` on equal keys.
+pub open spec fn joins_on_equal_keys(
+    joined: RecordBatchOperatorSpec,
+    probe_chain: RecordBatchOperatorSpec,
+    build_chain: RecordBatchOperatorSpec,
+    key_types: Seq<DataType>,
+    spec: JoinSpec,
+) -> bool {
+    &&& joined.worker_count() == probe_chain.worker_count()
+    &&& sends_types(
+        joined,
+        output_types(spec.kind, field_types(spec.probe_fields@), field_types(spec.build_fields@)),
+    )
+    &&& forall|probe_types: Seq<Type>, build_types: Seq<Type>, conditions: Seq<Expression>|
+     #[trigger]
+        can_join(
+            spec,
+            key_types,
+            (probe_chain, probe_types),
+            (build_chain, build_types),
+            conditions,
+        ) ==> {
+            let probe = probe_input(spec, probe_types);
+            let build = build_input(spec, build_types);
+            sends_join(
+                joined,
+                spec.kind,
+                (probe_chain, probe),
+                (build_chain, build),
+                compare_keys(spec.kind, probe, CompareType::Equal, build) + conditions,
+            )
+        }
+}
+
+/// The columns that it sends of the build input cannot have a variant, as batches can hold those
+/// in different ways. `join_normalizing_build` can send them.
 pub assume_specification[ RecordBatchOperatorSpec::join ](
+    probe_chain: RecordBatchOperatorSpec,
+    build_chain: RecordBatchOperatorSpec,
+    key_types: &[DataType],
+    spec: JoinSpec,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        build_chain.worker_count() == probe_chain.worker_count(),
+        spec.build_filters.len() == 0,
+        !field_types(spec.build_fields@).contains(Type::Variant),
+        exists|probe_types: Seq<Type>, build_types: Seq<Type>, conditions: Seq<Expression>|
+         #[trigger]
+            can_join(
+                spec,
+                key_types@,
+                (probe_chain, probe_types),
+                (build_chain, build_types),
+                conditions,
+            ),
+    ensures
+        joins_on_equal_keys(joined, probe_chain, build_chain, key_types@, spec),
+;
+
+/// The same as `join`, but it first makes all batches of the build input hold a variant in the
+/// same way.
+pub assume_specification[ RecordBatchOperatorSpec::join_normalizing_build ](
     probe_chain: RecordBatchOperatorSpec,
     build_chain: RecordBatchOperatorSpec,
     key_types: &[DataType],
@@ -446,30 +505,7 @@ pub assume_specification[ RecordBatchOperatorSpec::join ](
                 conditions,
             ),
     ensures
-        joined.worker_count() == probe_chain.worker_count(),
-        sends_types(
-            joined,
-            output_types(spec.kind, field_types(spec.probe_fields@), field_types(spec.build_fields@)),
-        ),
-        forall|probe_types: Seq<Type>, build_types: Seq<Type>, conditions: Seq<Expression>|
-         #[trigger]
-            can_join(
-                spec,
-                key_types@,
-                (probe_chain, probe_types),
-                (build_chain, build_types),
-                conditions,
-            ) ==> {
-                let probe = probe_input(spec, probe_types);
-                let build = build_input(spec, build_types);
-                sends_join(
-                    joined,
-                    spec.kind,
-                    (probe_chain, probe),
-                    (build_chain, build),
-                    compare_keys(spec.kind, probe, CompareType::Equal, build) + conditions,
-                )
-            },
+        joins_on_equal_keys(joined, probe_chain, build_chain, key_types@, spec),
 ;
 
 /// How a range join compares a probe key with a build key.
@@ -511,9 +547,60 @@ pub open spec fn can_join_ranges(
     &&& pivot_type(key_type) == probe.key_type(0)
 }
 
-/// Joins `probe_chain` with `build_chain`, where a probe key has to be less or greater than a
-/// build key.
+/// Whether `joined` sends the join of `probe_chain` with `build_chain` where a probe key has to
+/// be less or greater than a build key.
+pub open spec fn joins_on_ranges(
+    joined: RecordBatchOperatorSpec,
+    probe_chain: RecordBatchOperatorSpec,
+    build_chain: RecordBatchOperatorSpec,
+    key_type: DataType,
+    spec: RangeJoinSpec,
+) -> bool {
+    &&& joined.worker_count() == probe_chain.worker_count()
+    &&& sends_types(joined, field_types(spec.probe_fields@) + field_types(spec.build_fields@))
+    &&& forall|probe_types: Seq<Type>, build_types: Seq<Type>| #[trigger]
+        can_join_ranges(
+            spec,
+            key_type,
+            (probe_chain, probe_types),
+            (build_chain, build_types),
+        ) ==> {
+            let probe = range_probe_input(spec, probe_types);
+            let build = range_build_input(spec, build_types);
+            sends_join(
+                joined,
+                JoinKind::Inner,
+                (probe_chain, probe),
+                (build_chain, build),
+                compare_keys(JoinKind::Inner, probe, compare_type(spec.compare), build),
+            )
+        }
+}
+
+/// It sorts the whole build input, whose columns cannot have a variant, as batches can hold those
+/// in different ways. `range_join_normalizing_build` can sort them.
 pub assume_specification[ RecordBatchOperatorSpec::range_join ](
+    probe_chain: RecordBatchOperatorSpec,
+    build_chain: RecordBatchOperatorSpec,
+    key_type: &DataType,
+    spec: RangeJoinSpec,
+) -> (joined: RecordBatchOperatorSpec)
+    requires
+        build_chain.worker_count() == probe_chain.worker_count(),
+        exists|probe_types: Seq<Type>, build_types: Seq<Type>| #[trigger]
+            can_join_ranges(
+                spec,
+                *key_type,
+                (probe_chain, probe_types),
+                (build_chain, build_types),
+            ) && !build_types.contains(Type::Variant),
+    ensures
+        joins_on_ranges(joined, probe_chain, build_chain, *key_type, spec),
+;
+
+/// The same as `range_join`, but it first makes all batches of the build input hold a variant in
+/// the same way.
+pub assume_specification[ RecordBatchOperatorSpec::range_join_normalizing_build ](
     probe_chain: RecordBatchOperatorSpec,
     build_chain: RecordBatchOperatorSpec,
     key_type: &DataType,
@@ -529,25 +616,7 @@ pub assume_specification[ RecordBatchOperatorSpec::range_join ](
                 (build_chain, build_types),
             ),
     ensures
-        joined.worker_count() == probe_chain.worker_count(),
-        sends_types(joined, field_types(spec.probe_fields@) + field_types(spec.build_fields@)),
-        forall|probe_types: Seq<Type>, build_types: Seq<Type>| #[trigger]
-            can_join_ranges(
-                spec,
-                *key_type,
-                (probe_chain, probe_types),
-                (build_chain, build_types),
-            ) ==> {
-                let probe = range_probe_input(spec, probe_types);
-                let build = range_build_input(spec, build_types);
-                sends_join(
-                    joined,
-                    JoinKind::Inner,
-                    (probe_chain, probe),
-                    (build_chain, build),
-                    compare_keys(JoinKind::Inner, probe, compare_type(spec.compare), build),
-                )
-            },
+        joins_on_ranges(joined, probe_chain, build_chain, *key_type, spec),
 ;
 
 } // verus!

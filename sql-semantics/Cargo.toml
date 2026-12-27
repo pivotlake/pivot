@@ -30,6 +30,8 @@ dispatch = { workspace = true, features = ["test-util"] }
 arrow-ord = { workspace = true }
 object-storage = { workspace = true }
 parquet = { workspace = true }
+parquet-variant-compute = { workspace = true }
+parquet-variant-json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.rust]

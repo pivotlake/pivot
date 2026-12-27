@@ -15,6 +15,7 @@ use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat_batches;
 use dispatch::UnaryError;
 use dispatch::arrays::take;
+use dispatch::arrays::variant::unify_variant_layouts;
 use planner::types::{Type, physical_arrow_type};
 use std::slice;
 use std::sync::Arc;
@@ -136,8 +137,10 @@ pub(crate) fn create(columns: Vec<ArrayRef>) -> RecordBatch {
     RecordBatch::try_from_iter_with_nullable(columns).expect("the columns have as many values")
 }
 
-pub(crate) fn concat(batches: &[RecordBatch]) -> RecordBatch {
-    concat_batches(&batches[0].schema(), batches).expect("the batches have the same columns")
+pub(crate) fn concat(batches: Vec<RecordBatch>) -> RecordBatch {
+    // Batches can hold a variant in different ways.
+    let batches = unify_variant_layouts(batches).expect("each variant can be read");
+    concat_batches(&batches[0].schema(), &batches).expect("the batches have the same columns")
 }
 
 /// The same values, held as a `data_type`. Fails if that does not have one of them.
