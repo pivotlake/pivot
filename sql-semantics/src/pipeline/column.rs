@@ -76,27 +76,6 @@ impl<'a, T: SliceValue<'a>> Column<'a, T> {
     }
 }
 
-impl<'a> SliceValue<'a> for i64 {
-    #[cfg(not(verus_only))]
-    fn as_slice(values: &Self::Values) -> &[Self] {
-        values.values()
-    }
-}
-
-impl<'a> SliceValue<'a> for i128 {
-    #[cfg(not(verus_only))]
-    fn as_slice(values: &Self::Values) -> &[Self] {
-        values.values()
-    }
-}
-
-impl<'a> SliceValue<'a> for f64 {
-    #[cfg(not(verus_only))]
-    fn as_slice(values: &Self::Values) -> &[Self] {
-        values.values()
-    }
-}
-
 impl<'a> SliceValue<'a> for Microseconds {
     #[cfg(not(verus_only))]
     fn as_slice(values: &Self::Values) -> &[Self] {
@@ -119,3 +98,20 @@ impl<'a> SliceValue<'a> for Days {
 }
 
 } // verus!
+macro_rules! read_slices {
+    ($($number:ident),*) => {
+        $(verus! {
+
+        impl<'a> SliceValue<'a> for $number {
+            #[cfg(not(verus_only))]
+            fn as_slice(values: &Self::Values) -> &[Self] {
+                values.values()
+            }
+        }
+
+        } // verus!
+        )*
+    };
+}
+
+read_slices!(i8, i16, i32, i64, i128, u8, u16, u32, u64, f64);

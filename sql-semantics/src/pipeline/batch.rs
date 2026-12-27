@@ -17,12 +17,14 @@ use crate::sql::function::PivotFunction;
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::types::{
-    Date32Type, Float64Type, Int64Type, TimestampMicrosecondType, TimestampNanosecondType,
+    Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 #[cfg(not(verus_only))]
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
-    StringViewArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, StringViewArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 #[cfg(not(verus_only))]
 use arrow_schema::{DataType, TimeUnit};
@@ -191,29 +193,52 @@ impl<'a> ColumnValue<'a> for bool {
     }
 }
 
-/// Reads an integer column of any width.
-impl<'a> ColumnValue<'a> for i64 {
-    #[cfg(not(verus_only))]
-    type Values = Int64Array;
+} // verus!
+/// Integers of one width. A column of narrower integers can be read as wider ones too.
+macro_rules! read_integers {
+    ($(($integer:ident, $arrow_type:ident, $array:ident, $data_type:ident),)*) => {
+        $(verus! {
 
-    #[cfg(not(verus_only))]
-    type Writer = WriteElements<PrimitiveBuilder<Int64Type>>;
+        impl<'a> ColumnValue<'a> for $integer {
+            #[cfg(not(verus_only))]
+            type Values = $array;
 
-    open spec fn sql_value(self) -> Value {
-        Value::Integer(self as int)
-    }
+            #[cfg(not(verus_only))]
+            type Writer = WriteElements<PrimitiveBuilder<$arrow_type>>;
 
-    #[cfg(not(verus_only))]
-    fn read_all(column: &ArrayRef) -> Self::Values {
-        convert_column(column, &DataType::Int64)
-    }
+            open spec fn sql_value(self) -> Value {
+                Value::Integer(self as int)
+            }
 
-    #[cfg(not(verus_only))]
-    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
-        // SAFETY: the caller promises that there is such a row.
-        unsafe { values.value_unchecked(row) }
-    }
+            #[cfg(not(verus_only))]
+            fn read_all(column: &ArrayRef) -> Self::Values {
+                convert_column(column, &DataType::$data_type)
+            }
+
+            #[cfg(not(verus_only))]
+            unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+                // SAFETY: the caller promises that there is such a row.
+                unsafe { values.value_unchecked(row) }
+            }
+        }
+
+        } // verus!
+        )*
+    };
 }
+
+read_integers! {
+    (i8, Int8Type, Int8Array, Int8),
+    (i16, Int16Type, Int16Array, Int16),
+    (i32, Int32Type, Int32Array, Int32),
+    (i64, Int64Type, Int64Array, Int64),
+    (u8, UInt8Type, UInt8Array, UInt8),
+    (u16, UInt16Type, UInt16Array, UInt16),
+    (u32, UInt32Type, UInt32Array, UInt32),
+    (u64, UInt64Type, UInt64Array, UInt64),
+}
+
+verus! {
 
 /// Reads an integer column of any width, which includes `HUGEINT`. Arrow holds it with up to 38
 /// digits.

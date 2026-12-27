@@ -53,7 +53,7 @@ broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_mu
 pub open spec fn is_request_row(row: Row) -> bool {
     &&& row.len() == 2
     &&& is_null_or::<Microseconds>(row, 0)
-    &&& is_null_or::<i64>(row, 1)
+    &&& is_null_or::<i32>(row, 1)
 }
 
 pub open spec fn are_request_rows(rows: Rows) -> bool {
@@ -75,8 +75,8 @@ pub open spec fn summary_functions() -> Seq<AggregateFunction> {
 #[derive(Clone, Copy)]
 pub struct Durations {
     pub sum: i128,
-    pub min: i64,
-    pub max: i64,
+    pub min: i32,
+    pub max: i32,
 }
 
 /// What is known about the rows of one bucket.
@@ -118,7 +118,7 @@ impl Summary {
         Summary { has_rows: false, durations: None }
     }
 
-    fn create_for_row(duration: Option<i64>, row: Ghost<Row>) -> (summary: Self)
+    fn create_for_row(duration: Option<i32>, row: Ghost<Row>) -> (summary: Self)
         requires
             is_request_row(row@),
             row@[1] == match duration {
@@ -335,7 +335,7 @@ impl PartialSummaries {
         PartialSummaries { summaries, rows: Ghost(none) }
     }
 
-    fn add_row(&mut self, buckets: &Buckets, time: Microseconds, duration: Option<i64>, row: Ghost<
+    fn add_row(&mut self, buckets: &Buckets, time: Microseconds, duration: Option<i32>, row: Ghost<
         Row,
     >) -> (result: Result<(), OperatorError>)
         requires
@@ -516,7 +516,7 @@ impl<B: Batch> SumDurations<B> {
 /// Whether `times` and `durations` are the columns of `rows`.
 spec fn are_values_of(
     times: Seq<Option<Microseconds>>,
-    durations: Seq<Option<i64>>,
+    durations: Seq<Option<i32>>,
     rows: Seq<Row>,
 ) -> bool {
     &&& times.len() == rows.len()
@@ -554,7 +554,7 @@ fn add_rows<B: Batch>(partial: &mut PartialSummaries, buckets: &Buckets, batch: 
         assert(before.add(rows.take(0).to_multiset().filter(passes)) =~= before);
     }
     let times = batch.read_column::<Microseconds>(0);
-    let durations = batch.read_column::<i64>(1);
+    let durations = batch.read_column::<i32>(1);
     let row_count = batch.count_rows();
     for i in 0..row_count
         invariant
@@ -857,8 +857,8 @@ proof fn shown_buckets_are_the_groups(
 struct AnswerColumns {
     starts: ColumnBuilder<'static, Microseconds>,
     sums: ColumnBuilder<'static, i128>,
-    mins: ColumnBuilder<'static, i64>,
-    maxs: ColumnBuilder<'static, i64>,
+    mins: ColumnBuilder<'static, i32>,
+    maxs: ColumnBuilder<'static, i32>,
 }
 
 impl AnswerColumns {

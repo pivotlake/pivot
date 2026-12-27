@@ -32,7 +32,7 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
     pub open spec fn accepts_row(table: int, row: Row) -> bool {
         &&& table == 0 ==> {
             &&& row.len() == 4
-            &&& is_null_or::<i64>(row, 1)
+            &&& is_null_or::<i32>(row, 1)
             &&& is_null_or::<&[u8]>(row, 3)
         }
     }
@@ -40,7 +40,7 @@ fn defines_a_filter_and_its_constants(mut testing_planner: TestingPlanner) {
     /// What pivot knows about the constants of the query.
     pub open spec fn accepts_constants(constants: Row) -> bool {
         &&& constants.len() == 2
-        &&& is_null_or::<i64>(constants, 0)
+        &&& is_null_or::<i32>(constants, 0)
         &&& constants[0] != Value::Null
         &&& is_null_or::<&[u8]>(constants, 1)
         &&& constants[1] != Value::Null
@@ -192,7 +192,7 @@ fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: Te
     assert!(output.contains(&call(3, "Expression::Column(1)")));
     let text = |function: usize| format!("&&&only_returns::<&[u8]>(functions[{function}])");
     assert!(output.contains(&format!(
-        "functions.len()==4{}{}&&&only_returns::<i64>(functions[3])",
+        "functions.len()==4{}{}&&&only_returns::<i32>(functions[3])",
         text(1),
         text(2)
     )));

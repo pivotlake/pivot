@@ -25,7 +25,7 @@ pub open spec fn accepts_row(table: int, row: Row) -> bool {
     &&& table == 0 ==> {
         &&& row.len() == 2
         &&& is_null_or::<Microseconds>(row, 1)
-        &&& is_null_or::<i64>(row, 0)
+        &&& is_null_or::<i32>(row, 0)
     }
 }
 

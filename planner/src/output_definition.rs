@@ -530,14 +530,15 @@ fn define_limit(
 fn find_defined_type(value_type: &Type) -> Option<&'static str> {
     Some(match value_type {
         Type::Boolean => "bool",
-        Type::Int8
-        | Type::Int16
-        | Type::Int32
-        | Type::Int64
-        | Type::UInt8
-        | Type::UInt16
-        | Type::UInt32 => "i64",
-        Type::UInt64 | Type::Int128 => "i128",
+        Type::Int8 => "i8",
+        Type::Int16 => "i16",
+        Type::Int32 => "i32",
+        Type::Int64 => "i64",
+        Type::UInt8 => "u8",
+        Type::UInt16 => "u16",
+        Type::UInt32 => "u32",
+        Type::UInt64 => "u64",
+        Type::Int128 => "i128",
         Type::Float32 | Type::Float64 => "f64",
         Type::Decimal { .. } => "Decimal",
         Type::Utf8 => "&[u8]",

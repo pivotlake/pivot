@@ -37,7 +37,14 @@ fn keeps_values_of_each_type() {
     init_test_free_pool(16);
 
     assert_is_kept!(true, bool);
-    assert_is_kept!(-5, i64);
+    assert_is_kept!(i8::MIN, i8);
+    assert_is_kept!(i16::MIN, i16);
+    assert_is_kept!(i32::MIN, i32);
+    assert_is_kept!(i64::MIN, i64);
+    assert_is_kept!(u8::MAX, u8);
+    assert_is_kept!(u16::MAX, u16);
+    assert_is_kept!(u32::MAX, u32);
+    assert_is_kept!(u64::MAX, u64);
     assert_is_kept!(i128::from(i64::MAX) * 1_000, i128);
     assert_is_kept!("é".as_bytes(), &[u8]);
     assert_is_kept!(Microseconds(7), Microseconds);
