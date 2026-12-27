@@ -8,6 +8,7 @@ use crate::pipeline::batch::pick_columns;
 use crate::scan::parquet_table::Table;
 #[cfg(verus_only)]
 use crate::scan::table_reads::{ReadRequest, Request, can_be_read};
+#[cfg(verus_only)]
 use crate::sql::value::Row;
 use parquet_engine::ParquetTable;
 #[cfg(verus_only)]

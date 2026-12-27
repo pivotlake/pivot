@@ -51,8 +51,11 @@ use crate::scan::scan_operators::{
 use crate::scan::table_reads::Request;
 #[cfg(verus_only)]
 use crate::scan::table_reads::{RequestedRow, arrive_once, can_be_read, number_rows};
+#[cfg(verus_only)]
 use arrow_array::RecordBatch;
-use dispatch::{UnaryFactory, WorkerIdOutput, return_to_worker_mpsc, stealable_fifo};
+#[cfg(verus_only)]
+use dispatch::UnaryFactory;
+use dispatch::{WorkerIdOutput, return_to_worker_mpsc, stealable_fifo};
 #[cfg(verus_only)]
 use parquet_engine::{DecodeRange, Decoder, RangeCutter};
 use parquet_engine::{DecoderFactory, DecompressedPage, RangeCutterFactory, WorkerAllocator};

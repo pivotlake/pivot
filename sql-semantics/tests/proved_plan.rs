@@ -148,7 +148,7 @@ fn does_not_read_a_table_with_deleted_rows() {
     };
     let table = ParquetTableBinding::new(reference, TableWithDeletes(Arc::new(table)));
     let tables = HashMap::from([("test_table".to_string(), Box::new(table) as _)]);
-    let (_, plan) = plan_over(tables, "SELECT * FROM test_table WHERE hundreds = 7");
+    let (_, plan) = plan_over(tables, "SELECT * FROM test_table WHERE hundreds = 0");
 
     let chain = PROVED_PLAN.create_chain_for(&plan, dispatch.dispatcher());
     dispatch.exit();

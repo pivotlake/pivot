@@ -43,6 +43,7 @@ fn scan(
         scan_order,
         Arc::new(equality_predicates(&predicates)),
     );
+    let batches = batches.into_spec();
     let batches = batches.map_each(|batch| copy_out(&batch)).collect();
     dispatch.exit();
     batches.unwrap()

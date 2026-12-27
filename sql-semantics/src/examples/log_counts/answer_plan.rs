@@ -70,11 +70,11 @@ use crate::sql::operator::{evaluate_each, project, read_columns};
 use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 #[cfg(verus_only)]
+use dispatch::NoSeenMask;
 use dispatch::{
-    AggregationKind, AggregationSlot, Compiled, CountSlot, RecordBatchOperatorSpec,
-    RowKeyExtractor, stealable_fifo,
+    AggregationKind, AggregationSlot, Compiled, CountSlot, DataFlowDispatcher,
+    RecordBatchOperatorSpec, RowKeyExtractor, stealable_fifo,
 };
-use dispatch::{DataFlowDispatcher, NoSeenMask};
 use parquet_engine::ParquetTable;
 use planner::types::{Type, physical_arrow_type};
 use std::sync::Arc;

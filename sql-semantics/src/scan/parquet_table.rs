@@ -3,20 +3,34 @@
 //! A `ParquetTable` has the row groups that a query reads. Leaving out some of them gives
 //! another table.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::{has_columns, pick_columns};
+#[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types, worker_count};
+#[cfg(verus_only)]
 use crate::pipeline::column_type::is_null_or_value;
+#[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
+#[cfg(verus_only)]
 use crate::scan::predicate::{ScanPredicate, conditions_of};
+#[cfg(verus_only)]
 use crate::sql::operator::{filter, project, read_columns};
+#[cfg(verus_only)]
 use crate::sql::value::Row;
+#[cfg(verus_only)]
 use arrow_array::RecordBatch;
-use dispatch::{DataFlowDispatcher, Projection, RecordBatchOperatorSpec, VariantExtract};
+#[cfg(verus_only)]
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
+use dispatch::{Projection, VariantExtract};
+use parquet_engine::{ParquetTable, RowGroupFilter, RowGroupMetadata, ScanOrder};
+#[cfg(verus_only)]
 use parquet_engine::{
-    ParquetTable, PushedPredicate, RowGroupFilter, RowGroupMetadata, ScanEqualityPredicate,
-    ScanOrder, equality_predicates, table_input_with_filter_and_eq_predicates,
+    PushedPredicate, ScanEqualityPredicate, equality_predicates,
+    table_input_with_filter_and_eq_predicates,
 };
+#[cfg(verus_only)]
 use planner::types::Type;
+#[cfg(verus_only)]
 use std::sync::Arc;
 use vstd::prelude::*;
 

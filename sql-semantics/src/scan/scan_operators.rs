@@ -3,21 +3,32 @@
 //! A chain that sends its own requests for rows puts its scan together from these. They return
 //! every row that was requested.
 
+#[cfg(verus_only)]
 use crate::pipeline::batch::pick_columns;
-use crate::pipeline::chain::{self, WorkerIdOutputSpec};
+#[cfg(verus_only)]
+use crate::pipeline::chain::WorkerIdOutputSpec;
+use crate::pipeline::chain::{self};
+use crate::pipeline::operator::{self};
+#[cfg(verus_only)]
 use crate::pipeline::operator::{
-    self, OperatorDefinition, Taken, is_proved, items_sent, items_taken, sends_rows,
+    OperatorDefinition, Taken, is_proved, items_sent, items_taken, sends_rows,
 };
+#[cfg(verus_only)]
 use crate::scan::parquet_table::Table;
+#[cfg(verus_only)]
 use crate::scan::table_reads::{
     ReadRequest, Request, RequestedRow, arrive_once, can_be_read, number_rows,
 };
+#[cfg(verus_only)]
 use crate::sql::value::Row;
 use arrow_array::RecordBatch;
+#[cfg(verus_only)]
+use parquet_engine::QueryRowGroupMetadata;
 use parquet_engine::{
-    DecodeRange, Decoder, DecoderFactory, DecompressedPage, QueryRowGroupMetadata, RangeCutter,
-    RangeCutterFactory, WorkerAllocator,
+    DecodeRange, Decoder, DecoderFactory, DecompressedPage, RangeCutter, RangeCutterFactory,
+    WorkerAllocator,
 };
+#[cfg(verus_only)]
 use std::ops::Range;
 use vstd::prelude::*;
 
