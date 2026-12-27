@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A planned queue per NUMA node.
-type NodeQueues<T> = Vec<FilledQueue<T>>;
+type NodeQueues<T> = Vec<PrefilledQueue<T>>;
 
 /// A queue a scan's workers claim from.
 pub(super) trait ClaimQueue<T> {
@@ -32,19 +32,19 @@ pub(super) trait ClaimQueue<T> {
 /// scan whose filter prunes most of its row groups takes each of them off a
 /// queue, on every worker it prunes on, so what a claim costs here is most
 /// of what such a row group costs.
-pub(super) struct FilledQueue<T> {
+pub(super) struct PrefilledQueue<T> {
     items: Box<[T]>,
     next_index: NextItemIndex,
 }
 
-/// The index of the item the next claim of a [`FilledQueue`] takes, past the
+/// The index of the item the next claim of a [`PrefilledQueue`] takes, past the
 /// last item once every one is claimed: each claim that found none left
 /// advanced it too. Every worker at the queue writes it, so it has cache
 /// lines to itself.
 #[repr(align(128))]
 struct NextItemIndex(AtomicUsize);
 
-impl<T> FilledQueue<T> {
+impl<T> PrefilledQueue<T> {
     pub(super) fn new(items: Vec<T>) -> Self {
         Self {
             items: items.into(),
@@ -53,7 +53,7 @@ impl<T> FilledQueue<T> {
     }
 }
 
-impl<T: Copy> ClaimQueue<T> for FilledQueue<T> {
+impl<T: Copy> ClaimQueue<T> for PrefilledQueue<T> {
     fn is_empty(&self) -> bool {
         self.next_index.0.load(Ordering::Relaxed) >= self.items.len()
     }
@@ -285,8 +285,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_filled_queue_hands_out_its_items_in_the_order_it_was_filled_in() {
-        let queue = FilledQueue::new(vec![7, 3, 5]);
+    fn a_prefilled_queue_hands_out_its_items_in_the_order_it_was_filled_in() {
+        let queue = PrefilledQueue::new(vec![7, 3, 5]);
 
         let claimed: Vec<usize> = std::iter::from_fn(|| queue.steal().success()).collect();
 
@@ -295,8 +295,8 @@ mod tests {
     }
 
     #[test]
-    fn a_filled_queue_hands_out_once_each_item_that_workers_claim_at_the_same_time() {
-        let queue = FilledQueue::new((0..2000).collect());
+    fn a_prefilled_queue_hands_out_once_each_item_that_workers_claim_at_the_same_time() {
+        let queue = PrefilledQueue::new((0..2000).collect());
 
         let mut claimed: Vec<usize> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)

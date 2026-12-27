@@ -2,7 +2,7 @@
 //! queues are filled, and each worker's handle onto them for reading deleted
 //! positions.
 
-use super::claim_queues::{FilledQueue, SourceQueues};
+use super::claim_queues::{PrefilledQueue, SourceQueues};
 use super::claims::{DataFileAwaitingDeletes, PlannedDataFile, PlannedItem};
 use super::speculation::{SPECULATION_ALLOWANCE_FLOOR, SpeculationGate, SpeculationTicket};
 use super::{affinity_node, plain_scan_order, steal_order};
@@ -729,11 +729,11 @@ pub(super) fn fill_scan_queues(
         projection,
         counted_live_rows,
         expected_in_memory: SourceQueues {
-            planned: in_memory.into_iter().map(FilledQueue::new).collect(),
+            planned: in_memory.into_iter().map(PrefilledQueue::new).collect(),
             row_groups_with_pinned_deletes: build_pinned_deletes_queues(),
         },
         expected_reads: SourceQueues {
-            planned: reads.into_iter().map(FilledQueue::new).collect(),
+            planned: reads.into_iter().map(PrefilledQueue::new).collect(),
             row_groups_with_pinned_deletes: build_pinned_deletes_queues(),
         },
         planned_data_files,
