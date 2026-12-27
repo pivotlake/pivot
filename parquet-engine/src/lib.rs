@@ -77,6 +77,7 @@ pub use row_group_stats::{
     RowGroupFilter, ScanOrder, bounds_eliminate, row_group_eliminated, scan_order_from,
 };
 
+pub mod specialized;
 pub mod thrift;
 
 pub(crate) mod types;

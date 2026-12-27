@@ -17,6 +17,7 @@ datastore-pivotlake = { workspace = true }
 dispatch = { workspace = true }
 metastore-disk = { workspace = true }
 object-storage = { workspace = true }
+parquet-engine = { workspace = true }
 planner = { workspace = true }
 arrow = { workspace = true }
 arrow-array = { workspace = true }

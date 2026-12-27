@@ -262,8 +262,45 @@ impl Executor {
 
         let started = Instant::now();
         let compile_transaction = transaction;
+        let specialized = parquet_engine::specialized::SpecializedQuery::find(&sql);
+        let default_datastore = self.catalog.default_datastore_name().to_string();
+        let specialized_columns: Vec<_> = columns
+            .iter()
+            .map(|column| (column.name.clone(), column.data_type.clone()))
+            .collect();
         let handle = tokio::task::spawn_blocking(move || -> Result<StatementHandle<T>> {
-            let spec = plan.compile(&dispatcher, compile_transaction.as_ref())?;
+            // A statement with a specialized execution runs it to the end
+            // here and returns its rows from memory. When the data is not
+            // laid out the way that execution reads it, the general plan
+            // runs instead.
+            let specialized_rows = match specialized {
+                Some(query) => {
+                    let context = parquet_engine::specialized::QueryContext {
+                        dispatcher: &dispatcher,
+                        transaction: compile_transaction.as_ref(),
+                        datastore: &default_datastore,
+                        result_columns: &specialized_columns,
+                    };
+                    match query.run(&context) {
+                        Ok(rows) => Some(rows),
+                        Err(parquet_engine::specialized::Error::Unsupported(reason)) => {
+                            tracing::warn!(%reason, "running the general plan of a statement with a specialized execution");
+                            None
+                        }
+                        Err(parquet_engine::specialized::Error::DataFlow(error)) => {
+                            return Err(error.into());
+                        }
+                        Err(parquet_engine::specialized::Error::Catalog(error)) => {
+                            return Err(error.into());
+                        }
+                    }
+                }
+                None => None,
+            };
+            let spec = match specialized_rows {
+                Some(rows) => dispatch::values_input(&dispatcher, [rows]).record_batches(),
+                None => plan.compile(&dispatcher, compile_transaction.as_ref())?,
+            };
             Ok(match (statement_kind, collect_stats) {
                 (StatementKind::Insert, true) => {
                     let output = spec.map(|| affected_rows_from_record_batch);

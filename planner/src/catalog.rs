@@ -443,6 +443,15 @@ pub trait BoundTable: Debug + Send + Sync {
         false
     }
 
+    /// The row groups a scan of this binding reads, for a caller that reads
+    /// the table's files itself rather than through
+    /// [`compile_scan`](BoundTable::compile_scan); `None` for a table that is
+    /// not kept in Parquet files. The value is the storage engine's own table
+    /// type, which the planner does not know.
+    fn load_parquet_row_groups(&self) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        Ok(None)
+    }
+
     /// Build a dispatch scan spec that reads this table.
     ///
     /// `dynamic_filters` are logical single-column predicates whose constants are

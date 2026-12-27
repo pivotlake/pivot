@@ -203,6 +203,12 @@ impl BoundTable for ParquetTableBinding {
         true
     }
 
+    fn load_parquet_row_groups(
+        &self,
+    ) -> CatalogResult<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        Ok(Some(self.load_pruned_parquet()?))
+    }
+
     /// Every table kept in Parquet files applies them: the reader resolves a
     /// pushed path against each row group's own layout, so a file reads the
     /// leaves the path needs whichever fields it shredded, and a file
