@@ -556,7 +556,8 @@ impl ScanDeleteQueuesFactory {
 pub(super) struct LazyScanQueues {
     /// Fills the queues; taken by the one worker that runs it.
     pub(super) fill: Mutex<Option<FillScanQueues>>,
-    pub(super) filled: OnceLock<ScanQueues>,
+    /// The queues, which each claim taken off them keeps a handle on.
+    pub(super) filled: OnceLock<Arc<ScanQueues>>,
 }
 
 pub(super) type FillScanQueues = Box<dyn FnOnce() -> ScanQueues + Send>;
@@ -575,7 +576,7 @@ impl LazyScanQueues {
         let Some(fill) = fill else {
             return;
         };
-        let is_first_fill = self.filled.set(fill()).is_ok();
+        let is_first_fill = self.filled.set(Arc::new(fill())).is_ok();
         assert!(is_first_fill, "a scan's queues are filled once");
         // A worker that found the queues still to be filled may have parked,
         // and a push into a queue, unlike a channel send, wakes nobody.
@@ -583,7 +584,7 @@ impl LazyScanQueues {
     }
 
     /// The queues, once they are filled.
-    pub(super) fn get(&self) -> Option<&ScanQueues> {
+    pub(super) fn get(&self) -> Option<&Arc<ScanQueues>> {
         self.filled.get()
     }
 }

@@ -4,7 +4,7 @@
 //! scan's work.
 
 use super::claims::{PlannedItem, ScanClaim};
-use super::scan_queues::{LazyScanQueues, ScanQueues};
+use super::scan_queues::ScanQueues;
 use super::speculation::SpeculationTicket;
 use crate::types::metadata::QueryRowGroupMetadata;
 use crossbeam_deque::Injector;
@@ -132,12 +132,11 @@ impl SourceQueues {
     /// pinned deletes when the node has one, the next planned item
     /// otherwise. One attempt at one queue (see [`claim_one`]), so a queue
     /// of row groups with pinned deletes that is not empty is the only one
-    /// tried, whatever comes of it. `queues` are the queues of `scan` this
+    /// tried, whatever comes of it. `queues` are the scan's, which this
     /// source is one of.
     pub(super) fn claim_from_own_node(
         &self,
-        scan: &Arc<LazyScanQueues>,
-        queues: &ScanQueues,
+        queues: &Arc<ScanQueues>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<ScanClaim> {
@@ -155,19 +154,18 @@ impl SourceQueues {
             });
         }
         claim_one(queues, &self.planned[node], |next, ticket| {
-            ScanClaim::admit_planned(scan, queues, next, ticket, node, custom_stat_sender)
+            ScanClaim::admit_planned(queues, next, ticket, node, custom_stat_sender)
         })
     }
 
     /// Claim for a worker of `node` from the queues of every node: a row
     /// group with pinned deletes of any node before a planned item of any,
     /// and within each the queue of `node` first (see
-    /// [`claim_from_any_node`]). `queues` are the queues of `scan` this
-    /// source is one of.
+    /// [`claim_from_any_node`]). `queues` are the scan's, which this source
+    /// is one of.
     pub(super) fn claim_from_every_node(
         &self,
-        scan: &Arc<LazyScanQueues>,
-        queues: &ScanQueues,
+        queues: &Arc<ScanQueues>,
         node: usize,
         custom_stat_sender: &dispatch::CustomStatSender,
     ) -> Option<ScanClaim> {
@@ -187,7 +185,7 @@ impl SourceQueues {
         )
         .or_else(|| {
             claim_from_any_node(queues, &self.planned, node, |next, ticket| {
-                ScanClaim::admit_planned(scan, queues, next, ticket, node, custom_stat_sender)
+                ScanClaim::admit_planned(queues, next, ticket, node, custom_stat_sender)
             })
         })
     }

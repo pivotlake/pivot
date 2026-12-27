@@ -340,7 +340,7 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     /// on their way into them.
     fn is_empty(&self) -> bool {
         let queues = self.queues.get();
-        queues.is_some_and(ScanQueues::are_in_memory_queues_empty)
+        queues.is_some_and(|queues| queues.are_in_memory_queues_empty())
     }
 
     /// Pull eagerly from this node's own queue. The injector is the *only*
@@ -355,7 +355,6 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     fn try_recv(&self) -> Option<ScanClaim> {
         let queues = self.queues.get()?;
         queues.expected_in_memory.claim_from_own_node(
-            &self.queues,
             queues,
             self.numa_node_idx,
             &self.custom_stat_sender,
@@ -377,7 +376,6 @@ impl Receiver<ScanClaim> for InMemoryInjector {
     fn steal(&self) -> Option<ScanClaim> {
         let queues = self.queues.get()?;
         let claimed = queues.expected_in_memory.claim_from_every_node(
-            &self.queues,
             queues,
             self.numa_node_idx,
             &self.custom_stat_sender,
@@ -435,7 +433,6 @@ impl Receiver<ScanClaim> for ReadInjector {
             return None;
         }
         queues.expected_reads.claim_from_own_node(
-            &self.queues,
             queues,
             self.numa_node_idx,
             &self.custom_stat_sender,
@@ -449,7 +446,6 @@ impl Receiver<ScanClaim> for ReadInjector {
             return None;
         }
         queues.expected_reads.claim_from_every_node(
-            &self.queues,
             queues,
             self.numa_node_idx,
             &self.custom_stat_sender,
