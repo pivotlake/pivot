@@ -47,7 +47,7 @@ pub use group::{
     HashOnlyIntKeyExtractor, IntCell, IntKeyExtractor, IntPairKeyExtractor, IntRead,
     IntStrKeyExtractor, KeyExtractor, Max, MaxSlot, Min, MinSlot, NoRead, OpTuple, Pair, Read,
     RowKeyExtractor, RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot,
-    WideCell, WideSum,
+    ValidRead, WideCell, WideSum,
 };
 
 #[cfg(any(test, feature = "test-util"))]

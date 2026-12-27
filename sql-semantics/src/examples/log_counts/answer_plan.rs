@@ -37,9 +37,12 @@ use crate::pipeline::batch::{ColumnValue, is_null_or};
 use crate::pipeline::chain::{Chain, VerifiedOperatorFactory};
 #[cfg(verus_only)]
 use crate::pipeline::chain::{arrives_at_any_worker, operator_can_send, operators_can_send};
-use crate::pipeline::group_by::{CountSlot, KeyColumn, KeyType, RowKey, WithoutNulls};
+use crate::pipeline::group_by::WithoutNulls;
+use crate::pipeline::group_by::column_type::ColumnType;
+use crate::pipeline::group_by::keys::{KeyColumn, RowKey};
+use crate::pipeline::group_by::slots::CountSlot;
 #[cfg(verus_only)]
-use crate::pipeline::group_by::{GroupKey, GroupValues};
+use crate::pipeline::group_by::{GroupValues, keys::GroupKey};
 #[cfg(verus_only)]
 use crate::pipeline::verified_operator::{OperatorDefinition, Taken, VerifiedOperator, all_rows};
 #[cfg(not(verus_only))]
@@ -309,7 +312,7 @@ pub fn answer_plan<T: Table>(
         plan_counts_the_rows_in_range(row_groups, range);
     }
     let services = read_services(table, range);
-    let service = KeyColumn { column: 0, key_type: KeyType::Text, is_nullable: true };
+    let service = KeyColumn { column: 0, column_type: ColumnType::Text, is_nullable: true };
     let key = RowKey { columns: vec![service] };
     let count = WithoutNulls { slots: (CountSlot {  },) };
     proof {

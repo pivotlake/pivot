@@ -9,6 +9,8 @@ use crate::pipeline::new_column::{MAX_NEW_ROWS, NewColumn};
 use crate::pipeline::ring_memory::SlabAllocator;
 use crate::pipeline::verified_operator::{OperatorError, create_error};
 use crate::sql::function::FunctionEvaluator;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Decimal64Type, Decimal128Type};
 use arrow_array::{Array, ArrayRef, Decimal128Array, RecordBatch, RecordBatchOptions};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, Schema};
@@ -129,8 +131,26 @@ pub(crate) fn convert_to_type(
     column: &ArrayRef,
     data_type: &DataType,
 ) -> Result<ArrayRef, ArrowError> {
-    if column.data_type() == data_type {
-        return Ok(column.clone());
+    match (column.data_type(), data_type) {
+        (own_type, data_type) if own_type == data_type => return Ok(column.clone()),
+        // More digits only change the type.
+        (DataType::Decimal64(digits, own_scale), DataType::Decimal64(most_digits, scale))
+            if own_scale == scale && digits <= most_digits =>
+        {
+            let decimals = column.as_primitive::<Decimal64Type>().clone();
+            return Ok(Arc::new(
+                decimals.with_precision_and_scale(*most_digits, *scale)?,
+            ));
+        }
+        (DataType::Decimal128(digits, own_scale), DataType::Decimal128(most_digits, scale))
+            if own_scale == scale && digits <= most_digits =>
+        {
+            let decimals = column.as_primitive::<Decimal128Type>().clone();
+            return Ok(Arc::new(
+                decimals.with_precision_and_scale(*most_digits, *scale)?,
+            ));
+        }
+        _ => {}
     }
     let options = CastOptions {
         safe: false,

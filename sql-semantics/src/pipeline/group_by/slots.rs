@@ -1,0 +1,345 @@
+//! What a `GROUP BY` computes for each group, one slot for each function.
+
+use crate::pipeline::group_by::column_type::{SmallIntegerValue, SummedInteger};
+#[cfg(not(verus_only))]
+use crate::pipeline::group_by::on_dispatch::{ReadColumn, SlotInput, SlotOnDispatch};
+#[cfg(verus_only)]
+use crate::sql::aggregate::AggregateFunction;
+#[cfg(verus_only)]
+use crate::sql::expression::Expression;
+#[cfg(verus_only)]
+use crate::sql::value::{Row, Rows, Value};
+#[cfg(not(verus_only))]
+use arrow_array::types::ArrowPrimitiveType;
+#[cfg(not(verus_only))]
+use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
+#[cfg(not(verus_only))]
+use dispatch::{
+    AggregationKind, AggregationValue, Compiled, Count, Fold, Max, Min, NoRead, Pair, Read, Sum,
+    ValidRead,
+};
+use std::marker::PhantomData;
+use vstd::prelude::*;
+
+verus! {
+
+/// One function that is computed for each group, and how pivot keeps its value.
+pub trait AggregateSlot: Sized {
+    #[cfg(not(verus_only))]
+    type Fold: Fold<Acc: Into<i128>>;
+
+    #[cfg(not(verus_only))]
+    type Read: for <'b>Read<Val<'b> = <Self::Fold as Fold>::Val>;
+
+    spec fn function(&self) -> AggregateFunction;
+
+    /// Whether the slot can read `row`.
+    spec fn can_read(&self, row: Row) -> bool;
+
+    /// Whether it reads a value other than NULL from `row`, or nothing at all.
+    spec fn reads_no_null(&self, row: Row) -> bool;
+
+    /// Whether there is room for the result of any group of `rows`.
+    spec fn has_room(&self, rows: Rows) -> bool;
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> SlotOnDispatch;
+}
+
+/// `count(*)`
+pub struct CountSlot {}
+
+impl AggregateSlot for CountSlot {
+    #[cfg(not(verus_only))]
+    type Fold = Count<i64>;
+
+    #[cfg(not(verus_only))]
+    type Read = NoRead;
+
+    open spec fn function(&self) -> AggregateFunction {
+        AggregateFunction::CountStar
+    }
+
+    open spec fn can_read(&self, row: Row) -> bool {
+        true
+    }
+
+    open spec fn reads_no_null(&self, row: Row) -> bool {
+        true
+    }
+
+    open spec fn has_room(&self, rows: Rows) -> bool {
+        true
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> SlotOnDispatch {
+        SlotOnDispatch {
+            kind: AggregationKind::CountStar,
+            read: SlotInput::Nothing,
+            output_type: DataType::Int64,
+        }
+    }
+}
+
+/// `count(column)` of a column of any type
+pub struct CountValuesSlot {
+    pub column: usize,
+}
+
+impl AggregateSlot for CountValuesSlot {
+    #[cfg(not(verus_only))]
+    type Fold = Count<i64>;
+
+    #[cfg(not(verus_only))]
+    type Read = ValidRead;
+
+    open spec fn function(&self) -> AggregateFunction {
+        AggregateFunction::Count(Expression::Column(self.column as int))
+    }
+
+    open spec fn can_read(&self, row: Row) -> bool {
+        self.column < row.len()
+    }
+
+    open spec fn reads_no_null(&self, row: Row) -> bool {
+        row[self.column as int] != Value::Null
+    }
+
+    open spec fn has_room(&self, rows: Rows) -> bool {
+        true
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> SlotOnDispatch {
+        SlotOnDispatch {
+            kind: AggregationKind::Count,
+            read: SlotInput::Validity(self.column),
+            output_type: DataType::Int64,
+        }
+    }
+}
+
+/// What a sum is kept in.
+pub trait SumWidth: Sized {
+    #[cfg(not(verus_only))]
+    type Fold: Fold<Val = i64, Acc: Into<i128>>;
+
+    #[cfg(not(verus_only))]
+    const DATA_TYPE: DataType;
+
+    /// Whether it has room for the sum of any of `row_count` values, of which none is farther
+    /// from zero than `farthest`.
+    spec fn has_room(farthest: int, row_count: nat) -> bool;
+}
+
+impl SumWidth for i64 {
+    #[cfg(not(verus_only))]
+    type Fold = Sum<i64>;
+
+    #[cfg(not(verus_only))]
+    const DATA_TYPE: DataType = DataType::Int64;
+
+    open spec fn has_room(farthest: int, row_count: nat) -> bool {
+        farthest * row_count <= i64::MAX
+    }
+}
+
+impl SumWidth for i128 {
+    #[cfg(not(verus_only))]
+    type Fold = Sum<i128>;
+
+    #[cfg(not(verus_only))]
+    const DATA_TYPE: DataType = DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0);
+
+    /// 2^63 integers of 64 bits add up to less than 10^38.
+    open spec fn has_room(farthest: int, row_count: nat) -> bool {
+        true
+    }
+}
+
+/// `sum(column)` of integers of type `T`, kept in a `Width`.
+pub struct SumSlot<T, Width> {
+    pub column: usize,
+    /// No value of the column is farther from zero.
+    pub farthest: Ghost<int>,
+    pub types: PhantomData<(T, Width)>,
+}
+
+impl<T: SummedInteger, Width: SumWidth> SumSlot<T, Width> {
+    pub fn new(column: usize, farthest: Ghost<int>) -> (slot: Self)
+        ensures
+            slot.column == column,
+            slot.farthest == farthest,
+    {
+        SumSlot { column, farthest, types: PhantomData }
+    }
+}
+
+impl<T: SummedInteger, Width: SumWidth> AggregateSlot for SumSlot<T, Width> {
+    #[cfg(not(verus_only))]
+    type Fold = Width::Fold;
+
+    #[cfg(not(verus_only))]
+    type Read = T::Read;
+
+    open spec fn function(&self) -> AggregateFunction {
+        AggregateFunction::Sum(Expression::Column(self.column as int))
+    }
+
+    open spec fn can_read(&self, row: Row) -> bool {
+        &&& T::is_null_or_value(row, self.column as int)
+        &&& row[self.column as int] matches Value::Integer(value) ==> -self.farthest@ <= value
+            <= self.farthest@
+    }
+
+    open spec fn reads_no_null(&self, row: Row) -> bool {
+        row[self.column as int] != Value::Null
+    }
+
+    open spec fn has_room(&self, rows: Rows) -> bool {
+        Width::has_room(self.farthest@, rows.len())
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> SlotOnDispatch {
+        SlotOnDispatch {
+            kind: AggregationKind::Sum,
+            read: SlotInput::Values(ReadColumn { column: self.column, data_type: T::ArrowType::DATA_TYPE }),
+            output_type: Width::DATA_TYPE,
+        }
+    }
+}
+
+/// A tuple of slots, one for each function.
+pub trait AggregateSlots: Sized {
+    #[cfg(not(verus_only))]
+    type WithoutNulls: AggregationValue;
+
+    #[cfg(not(verus_only))]
+    type WithNulls: AggregationValue;
+
+    spec fn functions(&self) -> Seq<AggregateFunction>;
+
+    spec fn can_read(&self, row: Row) -> bool;
+
+    spec fn read_no_null(&self, row: Row) -> bool;
+
+    spec fn have_room(&self, rows: Rows) -> bool;
+
+    #[cfg(not(verus_only))]
+    fn into_dispatch(self) -> Vec<SlotOnDispatch>;
+}
+
+} // verus!
+macro_rules! define_extreme_slots {
+    ($(($slot:ident, $function:ident, $text:literal),)*) => {
+        $(verus! {
+
+        #[doc = $text]
+        pub struct $slot<T> {
+            pub column: usize,
+            pub values: PhantomData<T>,
+        }
+
+        impl<T: SmallIntegerValue> $slot<T> {
+            pub fn new(column: usize) -> (slot: Self)
+                ensures
+                    slot.column == column,
+            {
+                $slot { column, values: PhantomData }
+            }
+        }
+
+        impl<T: SmallIntegerValue> AggregateSlot for $slot<T> {
+            #[cfg(not(verus_only))]
+            type Fold = $function<i64>;
+
+            #[cfg(not(verus_only))]
+            type Read = T::Read;
+
+            open spec fn function(&self) -> AggregateFunction {
+                AggregateFunction::$function(Expression::Column(self.column as int))
+            }
+
+            open spec fn can_read(&self, row: Row) -> bool {
+                T::is_null_or_value(row, self.column as int)
+            }
+
+            open spec fn reads_no_null(&self, row: Row) -> bool {
+                row[self.column as int] != Value::Null
+            }
+
+            open spec fn has_room(&self, rows: Rows) -> bool {
+                true
+            }
+
+            #[cfg(not(verus_only))]
+            fn into_dispatch(self) -> SlotOnDispatch {
+                let data_type = T::ArrowType::DATA_TYPE;
+                SlotOnDispatch {
+                    kind: AggregationKind::$function,
+                    read: SlotInput::Values(ReadColumn {
+                        column: self.column,
+                        data_type: data_type.clone(),
+                    }),
+                    output_type: data_type,
+                }
+            }
+        }
+
+        } // verus!
+        )*
+    };
+}
+
+define_extreme_slots! {
+    (MinSlot, Min, "`min(column)` of integers, days or points in time"),
+    (MaxSlot, Max, "`max(column)` of integers, days or points in time"),
+}
+
+macro_rules! define_slot_tuples {
+    ($(($($slot:ident: $i:tt),+),)*) => {
+        $(verus! {
+
+        impl<$($slot: AggregateSlot),+> AggregateSlots for ($($slot,)+)
+        {
+            #[cfg(not(verus_only))]
+            type WithoutNulls = Compiled<($(Pair<$slot::Read, $slot::Fold>,)+)>;
+
+            #[cfg(not(verus_only))]
+            type WithNulls = Compiled<($(Pair<$slot::Read, $slot::Fold>,)+), u8>;
+
+            open spec fn functions(&self) -> Seq<AggregateFunction> {
+                seq![$(self.$i.function()),+]
+            }
+
+            open spec fn can_read(&self, row: Row) -> bool {
+                $(self.$i.can_read(row))&&+
+            }
+
+            open spec fn read_no_null(&self, row: Row) -> bool {
+                $(self.$i.reads_no_null(row))&&+
+            }
+
+            open spec fn have_room(&self, rows: Rows) -> bool {
+                $(self.$i.has_room(rows))&&+
+            }
+
+            #[cfg(not(verus_only))]
+            fn into_dispatch(self) -> Vec<SlotOnDispatch> {
+                vec![$(self.$i.into_dispatch()),+]
+            }
+        }
+
+        } // verus!
+        )*
+    };
+}
+
+define_slot_tuples! {
+    (A: 0),
+    (A: 0, B: 1),
+    (A: 0, B: 1, C: 2),
+    (A: 0, B: 1, C: 2, D: 3),
+}

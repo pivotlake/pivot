@@ -37,7 +37,7 @@ pub use fold::{
     Count, F64Max, F64Min, F64Sum, Fold, Max, Min, StrMax, StrMin, Sum, U128Max, U128Min, U128Sum,
     WideSum,
 };
-pub use read::{IntRead, NoRead, Read, StrRead};
+pub use read::{IntRead, NoRead, Read, StrRead, ValidRead};
 
 /// Operation computed by one aggregation slot.
 ///

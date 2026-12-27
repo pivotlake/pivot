@@ -152,7 +152,7 @@ pub use operations::{
     IntKeyExtractor, IntPairKeyExtractor, IntRead, IntStrKeyExtractor, KeyExtractor, Max, MaxSlot,
     Min, MinSlot, NoRead, Nullary, NullaryFactory, NullaryOperatorFactory, OneShotNullaryFactory,
     OpTuple, Operator, OrderBy, Pair, Read, Result as OperatorResult, RowKeyExtractor,
-    RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, WideSum,
+    RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot, ValidRead, WideSum,
 };
 pub use operations::{
     ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,

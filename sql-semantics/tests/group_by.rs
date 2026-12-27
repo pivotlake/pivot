@@ -1,12 +1,19 @@
 //! Groups rows with pivot's own `GROUP BY`, called from a chain.
 
-use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal64Array, Int32Array, Int64Array,
+    RecordBatch, StringViewArray, TimestampMicrosecondArray,
+};
 use arrow_cast::display::array_value_to_string;
 use dispatch::{Dispatch, RecordBatchOperatorSpec, values_input};
+use sql_semantics::pipeline::batch::{Days, Microseconds};
 use sql_semantics::pipeline::chain::Chain;
-use sql_semantics::pipeline::group_by::{
-    CountSlot, IntKey, KeyColumn, KeyType, RowKey, StringKey, SumSlot, WithNulls, WithoutNulls,
+use sql_semantics::pipeline::group_by::column_type::ColumnType;
+use sql_semantics::pipeline::group_by::keys::{IntKey, KeyColumn, RowKey, StringKey};
+use sql_semantics::pipeline::group_by::slots::{
+    CountSlot, CountValuesSlot, MaxSlot, MinSlot, SumSlot,
 };
+use sql_semantics::pipeline::group_by::{WithNulls, WithoutNulls};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use vstd::prelude::Ghost;
@@ -41,6 +48,11 @@ fn collect_rows(chain: Chain<RecordBatch>) -> Vec<String> {
     rows
 }
 
+/// The only value of `array` as text.
+fn write_value(array: impl Array) -> String {
+    array_value_to_string(&array, 0).unwrap()
+}
+
 fn sort_texts(rows: impl Iterator<Item = String>) -> Vec<String> {
     let mut rows: Vec<String> = rows.collect();
     rows.sort();
@@ -60,13 +72,16 @@ fn groups_by_columns_with_nulls() {
         Arc::new(Int32Array::from_iter(rows.clone().map(size))),
         Arc::new(StringViewArray::from_iter(rows.clone().map(team))),
     ];
-    let key_column = |column, key_type| KeyColumn {
+    let key_column = |column, column_type| KeyColumn {
         column,
-        key_type,
+        column_type,
         is_nullable: true,
     };
     let key = RowKey {
-        columns: vec![key_column(2, KeyType::Text), key_column(1, KeyType::Int32)],
+        columns: vec![
+            key_column(2, ColumnType::Text),
+            key_column(1, ColumnType::Int32),
+        ],
     };
     let values = WithNulls {
         slots: (
@@ -153,7 +168,7 @@ fn can_group_the_groups_of_another_one() {
     ];
     let columns_of_key = [0, 1].map(|column| KeyColumn {
         column,
-        key_type: KeyType::Int64,
+        column_type: ColumnType::Int64,
         is_nullable: false,
     });
 
@@ -189,5 +204,99 @@ fn has_no_groups_without_rows() {
     let groups = create_chain(&dispatch, vec![keys]).group_by(IntKey::<i64>::new(0), count);
 
     assert!(collect_rows(groups).is_empty());
+    dispatch.exit();
+}
+
+#[test]
+fn finds_the_smallest_and_largest_value_of_each_minute() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    const MINUTE: i64 = 60_000_000;
+    let rows = 0..ROW_COUNT;
+    // The first minute has no value, and the others none in every third row.
+    let value = |row: i64| (row >= 1_000 && row % 3 != 0).then_some(500 - row as i32);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(TimestampMicrosecondArray::from_iter_values(
+            rows.clone().map(|row| row / 1_000 * MINUTE),
+        )),
+        Arc::new(Int32Array::from_iter(rows.clone().map(value))),
+        Arc::new(Date32Array::from_iter(rows.map(value))),
+    ];
+
+    let values = WithNulls {
+        slots: (
+            MinSlot::<i32>::new(1),
+            MaxSlot::<Days>::new(2),
+            MaxSlot::<Microseconds>::new(0),
+            CountValuesSlot { column: 1 },
+        ),
+    };
+    let groups = create_chain(&dispatch, columns).group_by(IntKey::<Microseconds>::new(0), values);
+    let groups = collect_rows(groups);
+
+    let time = |minute: i64| write_value(TimestampMicrosecondArray::from(vec![minute * MINUTE]));
+    let date = |day: i32| write_value(Date32Array::from(vec![day]));
+    let expected = (0..ROW_COUNT / 1_000).map(|minute| {
+        let values = (minute * 1_000..(minute + 1) * 1_000).filter_map(value);
+        let values: Vec<i32> = values.collect();
+        let min = values.iter().min().map_or(String::new(), i32::to_string);
+        let max = values.iter().max().map_or(String::new(), |day| date(*day));
+        format!("{0},{min},{max},{0},{1}", time(minute), values.len())
+    });
+    assert_eq!(groups, sort_texts(expected));
+    dispatch.exit();
+}
+
+#[test]
+fn groups_by_values_that_are_kept_as_integers() {
+    let dispatch = Dispatch::spin_up(4, 256, None);
+    let rows = 0..ROW_COUNT;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(BooleanArray::from_iter(
+            rows.clone()
+                .map(|row| (row % 3 != 0).then_some(row % 3 == 1)),
+        )),
+        Arc::new(Date32Array::from_iter_values(
+            rows.clone().map(|row| (row % 2) as i32 * 400),
+        )),
+        Arc::new(TimestampMicrosecondArray::from_iter(
+            rows.clone()
+                .map(|row| (row % 5 != 0).then_some(row % 5 - 3)),
+        )),
+        Arc::new(
+            Decimal64Array::from_iter_values(rows.map(|row| row % 7 * 150))
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        ),
+    ];
+    let types = [
+        ColumnType::Boolean,
+        ColumnType::Date,
+        ColumnType::Timestamp,
+        ColumnType::Decimal64(2),
+    ];
+    let key_columns = types.into_iter().enumerate();
+    let key_columns = key_columns.map(|(column, column_type)| KeyColumn {
+        column,
+        column_type,
+        is_nullable: true,
+    });
+    let key = RowKey {
+        columns: key_columns.collect(),
+    };
+    let count = WithoutNulls {
+        slots: (CountSlot {},),
+    };
+
+    let mut expected = BTreeMap::new();
+    for row in 0..ROW_COUNT as usize {
+        let values = columns.iter();
+        let values = values.map(|column| array_value_to_string(column, row).unwrap());
+        let key = values.collect::<Vec<_>>().join(",");
+        *expected.entry(key).or_insert(0) += 1;
+    }
+    let groups = collect_rows(create_chain(&dispatch, columns).group_by(key, count));
+
+    let expected = expected.iter().map(|(key, count)| format!("{key},{count}"));
+    assert_eq!(groups, sort_texts(expected));
     dispatch.exit();
 }
