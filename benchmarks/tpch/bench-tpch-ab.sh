@@ -230,8 +230,8 @@ wait "${restore_pids[@]}"
 
 if [[ "$mode" == "pgo" ]]; then
     echo ">>> instrumented builds (A and B in parallel)"
-    build_gen "$before_dir" & b1=$!
-    build_gen "$after_dir" & b2=$!
+    run_on_half_the_cpus 0 build_gen "$before_dir" & b1=$!
+    run_on_half_the_cpus 1 build_gen "$after_dir" & b2=$!
     wait "$b1"; wait "$b2"
 
     echo ">>> waiting for the $sf_pgo dataset"
@@ -241,8 +241,8 @@ if [[ "$mode" == "pgo" ]]; then
     profile_side "$after_dir" after tpch "$pgo_data"
 
     echo ">>> profile-use builds (A and B in parallel)"
-    build_use "$before_dir" before & b1=$!
-    build_use "$after_dir" after & b2=$!
+    run_on_half_the_cpus 0 build_use "$before_dir" before & b1=$!
+    run_on_half_the_cpus 1 build_use "$after_dir" after & b2=$!
     wait "$b1"; wait "$b2"
 
     before_bin="$before_dir/benchmarks/target-client/release/pivot-bench"
@@ -251,8 +251,8 @@ if [[ "$mode" == "pgo" ]]; then
     after_server="$after_dir/benchmarks/target-pgouse/$host_target/release/pivot"
 else
     echo ">>> release builds (A and B in parallel)"
-    build_release "$before_dir" & b1=$!
-    build_release "$after_dir" & b2=$!
+    run_on_half_the_cpus 0 build_release "$before_dir" & b1=$!
+    run_on_half_the_cpus 1 build_release "$after_dir" & b2=$!
     wait "$b1"; wait "$b2"
     before_bin="$before_dir/target/release/pivot-bench"
     after_bin="$after_dir/target/release/pivot-bench"

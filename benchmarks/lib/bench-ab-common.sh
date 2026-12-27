@@ -270,6 +270,23 @@ save_cache() {
     echo ">>> cache saved: $name"
 }
 
+# Run a command on one half of the machine's CPUs: half 0 is the first half,
+# half 1 the second. Cargo's job count is that half's size, and so is the job
+# count a build script takes from the CPUs it may run on. Two sides built at
+# the same time then compile, C++ included, on as many jobs between them as
+# the machine has CPUs.
+run_on_half_the_cpus() {
+    local half="$1"; shift
+    local half_size first_cpu
+    half_size=$(( $(nproc --all) / 2 ))
+    first_cpu=$(( half * half_size ))
+    (
+        taskset -cp "$first_cpu-$(( first_cpu + half_size - 1 ))" "$BASHPID" >/dev/null
+        export CARGO_BUILD_JOBS="$half_size"
+        "$@"
+    )
+}
+
 # ---------------------------------------------------------------------------
 # Builds. PGO: an instrumented build (shared warm cache; the profile-generate
 # path is fixed so its RUSTFLAGS never change and restored artifacts stay
