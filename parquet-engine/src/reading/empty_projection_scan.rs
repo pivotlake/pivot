@@ -34,8 +34,6 @@
 use dispatch::{
     Built, BuiltNullary, BuiltUnary, OperatorBuildContext, OperatorIO, Unary, UnaryFactory,
 };
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
@@ -51,72 +49,70 @@ use crate::RowGroupFilter;
 use crate::reading::deleted_positions::DeletedRowsKey;
 use crate::reading::fetching::plain_scan_order;
 use crate::reading::record_batch_metadata::{with_row_group_metadata, with_row_group_positions};
-use crate::types::deletes::DataFileDeletes;
 use crate::types::metadata::{QueryRowGroupMetadata, RowGroupMetadata, RowSelection};
 use crate::types::projection::Projection;
 use crate::types::requests::RowGroupBuffer;
 use crate::types::table::ParquetTable;
 
+/// The row groups of a table cut where the data file changes: the row groups
+/// it holds of one data file with deletes together, every other row group on
+/// its own.
+///
+/// A table holds the row groups of a data file with deletes one after
+/// another: [`FileRowGroups::mark_deletes`] gives the row groups of one file
+/// deletes no other file shares, a table is built of the row groups of one
+/// file after those of another, and [`ParquetTable::prune_row_groups`] takes
+/// row groups out of a table and moves none.
+///
+/// [`FileRowGroups::mark_deletes`]: crate::metadata::FileRowGroups::mark_deletes
+fn chunk_row_groups_by_deletes(
+    row_groups: &[Arc<RowGroupMetadata>],
+) -> impl Iterator<Item = &[Arc<RowGroupMetadata>]> {
+    row_groups.chunk_by(|row_group, next| {
+        matches!(
+            (&row_group.deletes, &next.deletes),
+            (Some(deletes), Some(deletes_of_next)) if Arc::ptr_eq(deletes, deletes_of_next)
+        )
+    })
+}
+
 /// How many rows each row group of `table` emits, by its index, where that
 /// is known with no deleted position read. `None` for each row group of a
 /// file with deleted positions when the table's metadata does not say how
 /// many there are, or `table` is short of a row group of the file, whose
-/// share of them is not known.
+/// share of them is not known. A file's row groups are counted together,
+/// as [`chunk_row_groups_by_deletes`] finds them one after another.
 ///
 /// Which of a file's rows are deleted is not known here, only how many: they
 /// are taken off the file's row groups in order, so the rows emitted per row
 /// group add up to the file's live rows and say nothing of where those are.
 fn count_live_rows_per_row_group(table: &ParquetTable) -> Vec<Option<usize>> {
-    /// A file with deleted positions.
-    struct CountedFile {
-        /// The rows of the file's row groups in the table.
-        stored_rows: u64,
-        /// The deleted rows not yet taken off a row group, when it is known
-        /// how many the file has.
-        deleted_rows_left: Option<u64>,
-    }
-    let mut files: HashMap<*const DataFileDeletes, CountedFile> = HashMap::new();
-    for row_group in &table.row_groups {
-        let Some(deletes) = &row_group.deletes else {
+    let mut live_rows = Vec::with_capacity(table.row_groups.len());
+    for row_groups in chunk_row_groups_by_deletes(&table.row_groups) {
+        let first = &row_groups[0];
+        let Some(deletes) = &first.deletes else {
+            live_rows.push(Some(first.num_rows as usize));
             continue;
         };
-        let file = match files.entry(Arc::as_ptr(deletes)) {
-            Entry::Occupied(file) => file.into_mut(),
-            Entry::Vacant(file) => file.insert(CountedFile {
-                stored_rows: 0,
-                deleted_rows_left: deletes.count_deleted_rows(),
-            }),
-        };
-        file.stored_rows += row_group.num_rows as u64;
-    }
-    for row_group in &table.row_groups {
-        if let Some(deletes) = &row_group.deletes {
-            let file = files
-                .get_mut(&Arc::as_ptr(deletes))
-                .expect("every such file was counted");
-            let is_whole = file.stored_rows == row_group.file_row_count;
-            file.deleted_rows_left = file
-                .deleted_rows_left
-                .filter(|deleted_rows| is_whole && *deleted_rows <= file.stored_rows);
-        }
-    }
-    table
-        .row_groups
-        .iter()
-        .map(|row_group| {
-            let stored_rows = row_group.num_rows as u64;
-            let Some(deletes) = &row_group.deletes else {
-                return Some(stored_rows as usize);
-            };
-            let file = files
-                .get_mut(&Arc::as_ptr(deletes))
-                .expect("every such file was counted");
-            let deleted_rows_left = file.deleted_rows_left.as_mut()?;
-            let deleted_rows = (*deleted_rows_left).min(stored_rows);
+        let stored_rows: u64 = row_groups
+            .iter()
+            .map(|row_group| row_group.num_rows as u64)
+            .sum();
+        let is_whole = stored_rows == first.file_row_count;
+        // The deleted rows not yet taken off a row group, when it is known
+        // how many the file has.
+        let mut deleted_rows_left = deletes
+            .count_deleted_rows()
+            .filter(|deleted_rows| is_whole && *deleted_rows <= stored_rows);
+        live_rows.extend(row_groups.iter().map(|row_group| {
+            let deleted_rows_left = deleted_rows_left.as_mut()?;
+            let row_group_rows = row_group.num_rows as u64;
+            let deleted_rows = (*deleted_rows_left).min(row_group_rows);
             *deleted_rows_left -= deleted_rows;
-            Some((stored_rows - deleted_rows) as usize)
-        })
-        .collect()
+            Some((row_group_rows - deleted_rows) as usize)
+        }));
+    }
+    live_rows
 }
 
 impl ParquetTable {
@@ -138,13 +134,7 @@ impl ParquetTable {
     pub fn count_live_rows_without_reading(&self) -> Option<i64> {
         // The row groups a table holds of one file with deletes are counted
         // together; every other row group on its own.
-        self.row_groups
-            .chunk_by(|row_group, next| {
-                matches!(
-                    (&row_group.deletes, &next.deletes),
-                    (Some(deletes), Some(deletes_of_next)) if Arc::ptr_eq(deletes, deletes_of_next)
-                )
-            })
+        chunk_row_groups_by_deletes(&self.row_groups)
             .map(count_live_rows_of_file_without_reading)
             .sum()
     }
