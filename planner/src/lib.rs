@@ -156,7 +156,7 @@ use std::sync::Arc;
 pub use explain_analyze::ExplainedStatementLiveStats;
 pub use operator::{
     Compact, CopyChunk, CopyFormat, CopyFromStdin, CreateUser, FrameDecoder, Operator, SetVariable,
-    TableFunction, TableFunctionSignature,
+    TableFunction, TableFunctionSignature, built_in_table_function,
 };
 pub use plan::{Plan, PlanNode};
 use thiserror::Error;

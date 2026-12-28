@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 use crate::expression::{CompareType, Expression};
-use crate::operator::built_in_table_function;
+use crate::operator::{TableFunction, built_in_table_function};
 use crate::types::{Type, logical_from_type};
 use arrow_array::{ArrayRef, Scalar};
 use dispatch::{BoundarySlot, DataFlowDispatcher, Projection, RecordBatchOperatorSpec};
@@ -269,6 +269,13 @@ pub trait CatalogTransaction: Debug + Send + Sync {
     /// Resolve `reference` to a fresh, independently-mutable [`BoundTable`], or
     /// `None` if its datastore holds no such table in that schema.
     fn bind_table(&self, reference: &TableReference) -> Result<Option<Box<dyn BoundTable>>>;
+
+    /// The table function `name`, if it is not one that the planner has built in.
+    /// Names do not depend on upper and lower case. An error means that the
+    /// function exists but cannot be called now.
+    fn find_table_function(&self, _name: &str) -> Result<Option<Arc<dyn TableFunction>>> {
+        Ok(None)
+    }
 
     /// Bind the planner-owned `read_parquet(path)` function using this
     /// catalog's external-file policy. The composite catalog implements this
@@ -710,14 +717,37 @@ impl DuckDBTransaction for DuckDBTransactionAdapter {
         Ok(Some(Box::new(DuckDBTableAdapter { table })))
     }
 
+    fn table_function_arguments(
+        &self,
+        name: &str,
+    ) -> duckdb_planner::catalog_provider::Result<Option<Vec<DuckDBColumn>>> {
+        let Some(function) = self.transaction.find_table_function(name)? else {
+            return Ok(None);
+        };
+        let signatures = function.signatures();
+        let [signature] = signatures.as_slice() else {
+            return Err(format!("the table function `{name}` has more than one signature").into());
+        };
+        let arguments = signature
+            .arguments
+            .iter()
+            .map(|argument_type| logical_from_type(argument_type).to_duckdb_column(String::new()));
+        Ok(Some(arguments.collect()))
+    }
+
     fn bind_table_function(
         &self,
         name: &str,
         arguments: Vec<ScalarValue>,
     ) -> duckdb_planner::catalog_provider::Result<Box<dyn DuckDBTable>> {
-        let function = built_in_table_function(name)
-            .ok_or_else(|| format!("no registered table function named `{name}`"))?;
-        let table = function.bind(&arguments, self.transaction.as_ref())?;
+        let transaction = self.transaction.as_ref();
+        let table = match built_in_table_function(name) {
+            Some(function) => function.bind(&arguments, transaction)?,
+            None => transaction
+                .find_table_function(name)?
+                .ok_or_else(|| format!("no registered table function named `{name}`"))?
+                .bind(&arguments, transaction)?,
+        };
         Ok(Box::new(DuckDBTableAdapter { table }))
     }
 }

@@ -58,7 +58,8 @@ static GENERATE_SERIES: series::SeriesTableFunction =
 static BUILT_IN_TABLE_FUNCTIONS: [&dyn TableFunction; 3] =
     [&READ_PARQUET, &RANGE, &GENERATE_SERIES];
 
-pub(crate) fn built_in_table_function(name: &str) -> Option<&'static dyn TableFunction> {
+/// The table function `name`, if the planner has it built in.
+pub fn built_in_table_function(name: &str) -> Option<&'static dyn TableFunction> {
     BUILT_IN_TABLE_FUNCTIONS
         .iter()
         .copied()

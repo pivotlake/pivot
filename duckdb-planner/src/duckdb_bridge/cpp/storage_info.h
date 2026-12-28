@@ -2,6 +2,7 @@
 #include "duckdb-planner/src/duckdb_bridge/cpp/catalog/table_entry.h"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "rust/cxx.h"
 
@@ -27,13 +28,16 @@ struct PivotStorageInfo : public duckdb::StorageExtensionInfo {
 	};
 	// Keyed by the table's catalog, schema and name.
 	std::unordered_map<std::string, TableColumns> table_columns;
-	// Scalar-function catalog entries synthesized on lookup; kept alive for the
+	// Function catalog entries synthesized on lookup; kept alive for the
 	// duration of one plan alongside the table entries.
 	std::vector<duckdb::unique_ptr<duckdb::ScalarFunctionCatalogEntry>> scalar_function_entries;
+	std::vector<duckdb::unique_ptr<duckdb::TableFunctionCatalogEntry>> table_function_entries;
 
 	PivotTableCatalogEntry *AddTableEntry(duckdb::unique_ptr<PivotTableCatalogEntry> entry);
 	duckdb::ScalarFunctionCatalogEntry *AddScalarFunctionEntry(
 	    duckdb::unique_ptr<duckdb::ScalarFunctionCatalogEntry> entry);
+	duckdb::TableFunctionCatalogEntry *AddTableFunctionEntry(
+	    duckdb::unique_ptr<duckdb::TableFunctionCatalogEntry> entry);
 	void ClearTableEntries();
 	// The column list kept for table `key`, if it was built from the columns
 	// Rust reports now.

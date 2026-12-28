@@ -11,8 +11,8 @@ pub mod duckdb_types;
 use crate::catalog_provider::{
     CatalogContext, OptionalTableWrapper, TransactionContext, catalog_bind_table_function,
     catalog_context_default, catalog_context_names, catalog_does_schema_exist,
-    catalog_get_scalar_function, catalog_get_table, catalog_table_functions,
-    clone_table_function_table, pushdown_filter, table_estimate_row_count,
+    catalog_get_scalar_function, catalog_get_table, catalog_get_table_function,
+    catalog_table_functions, clone_table_function_table, pushdown_filter, table_estimate_row_count,
     table_supports_filter_pushdown, table_supports_late_materialization,
 };
 
@@ -91,6 +91,14 @@ pub mod ffi {
         /// Whether DuckDB may split this function's scan into a narrow scan
         /// followed by a late-materialization fetch.
         pub supports_late_materialization: bool,
+    }
+
+    /// Result of looking up a table function that is not registered globally,
+    /// or `found = false` if the transaction has no such function.
+    struct CatalogGetTableFunctionResult {
+        pub found: bool,
+        /// The names and types of its arguments.
+        pub arguments: Vec<DuckDBColumn>,
     }
 
     /// One invocation-specific table-function binding: its footer-derived
@@ -173,6 +181,10 @@ pub mod ffi {
             schema: &str,
             name: &str,
         ) -> Result<CatalogGetTableResult>;
+        fn catalog_get_table_function(
+            transaction: &TransactionContext,
+            name: &str,
+        ) -> Result<CatalogGetTableFunctionResult>;
         fn catalog_bind_table_function(
             transaction: &TransactionContext,
             name: &str,

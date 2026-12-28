@@ -24,6 +24,13 @@ ScalarFunctionCatalogEntry *PivotStorageInfo::AddScalarFunctionEntry(
 	return ptr;
 }
 
+TableFunctionCatalogEntry *PivotStorageInfo::AddTableFunctionEntry(
+    unique_ptr<TableFunctionCatalogEntry> entry) {
+	auto *ptr = entry.get();
+	table_function_entries.push_back(std::move(entry));
+	return ptr;
+}
+
 // The names are compared in place: comparing two Rust strings is a call into Rust.
 static bool same_type_nodes(const rust::Vec<DuckDBTypeNode> &was, const rust::Vec<DuckDBTypeNode> &is) {
 	if (was.size() != is.size()) {
@@ -71,4 +78,5 @@ void PivotStorageInfo::KeepColumns(const std::string &key, rust::Vec<DuckDBColum
 void PivotStorageInfo::ClearTableEntries() {
 	table_entries.clear();
 	scalar_function_entries.clear();
+	table_function_entries.clear();
 }
