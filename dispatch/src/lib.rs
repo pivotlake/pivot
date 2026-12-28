@@ -156,7 +156,7 @@ pub use operations::{
     StringKeyExtractor, Sum, SumSlot, ValidRead, WideCell, WideSum,
 };
 pub use operations::{
-    ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory,
+    ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer, DefaultUnaryFactory, Map,
     MapFactory, OutputStatus, Outputter, PipelineBreaker, RootUnaryOperatorFactory,
     SingleWorkerUnary, SingleWorkerUnaryFactory, Unary, UnaryFactory, UnaryOperator,
     UnaryOperatorFactory,

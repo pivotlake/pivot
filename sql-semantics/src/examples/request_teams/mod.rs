@@ -8,6 +8,7 @@ pub mod collect_services;
 pub mod find_teams;
 #[cfg(verus_only)]
 pub mod join_pairs;
+pub mod keep_requests;
 pub mod keyed_rows;
 pub mod match_rows;
 #[cfg(verus_only)]

@@ -4,6 +4,7 @@
 //! Most of `properties`, `join_properties` and `window_properties` is there to check the
 //! definitions in `sql`: they have facts that must hold if those are right.
 
+pub mod added_operators;
 pub mod aggregated_values;
 pub mod arrivals;
 pub mod group_bags;

@@ -1,7 +1,9 @@
 //! A scan of all rows of a table, for the operators of a query to be chained to.
 
 #[cfg(verus_only)]
-use crate::facts::arrivals::rows_of_workers_are_rows_of_items;
+use crate::facts::arrivals::{
+    rows_in, rows_of_workers_are_rows_of_batches, rows_of_workers_are_rows_of_items,
+};
 #[cfg(verus_only)]
 use crate::facts::projected_rows::{project_both, project_each};
 #[cfg(verus_only)]
@@ -36,11 +38,6 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use {vstd::multiset::group_multiset_axioms, vstd::seq_lib::group_to_multiset_ensures};
-
-/// The rows of a batch, which are in no order.
-pub open spec fn rows_in() -> spec_fn(RecordBatch) -> Rows {
-    |batch: RecordBatch| batch.rows().to_multiset()
-}
 
 pub open spec fn pick_from_each(rows: Seq<Row>, columns: Seq<usize>) -> Seq<Row> {
     rows.map_values(|row: Row| pick_columns(row, columns))
@@ -99,43 +96,6 @@ pub proof fn a_scan_is_a_projection(table: Seq<Seq<Row>>, columns: Seq<usize>)
             columns,
         ));
     }
-}
-
-/// The rows of a list of batches, as rows of a list of items.
-proof fn rows_of_batches_are_rows_of_items(batches: Seq<RecordBatch>)
-    ensures
-        all_rows(batches).to_multiset() == rows_of_items(batches, rows_in()),
-    decreases batches.len(),
-{
-    if batches.len() == 0 {
-        assert(all_rows(batches) =~= Seq::empty());
-        assert(all_rows(batches).to_multiset() =~= Multiset::empty());
-    } else {
-        let earlier = batches.drop_last();
-        rows_of_batches_are_rows_of_items(earlier);
-        let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
-        assert(rows(batches).drop_last() =~= rows(earlier));
-        assert(all_rows(batches) == all_rows(earlier) + batches.last().rows());
-        vstd::seq_lib::lemma_multiset_commutative(all_rows(earlier), batches.last().rows());
-    }
-}
-
-pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
-    ensures
-        rows_of_workers(sent) == rows_of_items(sent.flatten_alt(), rows_in()),
-{
-    rows_of_workers_are_rows_of_items(sent);
-    assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
-        == rows_of_items(sent[w], rows_in()) by {
-        rows_of_batches_are_rows_of_items(sent[w]);
-    }
-    same_rows_of_each(
-        sent,
-        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
-        sent,
-        |batches: Seq<RecordBatch>| rows_of_items(batches, rows_in()),
-    );
-    rows_of_lists(sent, rows_in());
 }
 
 /// Reads `columns` of all rows of `table`.

@@ -3,6 +3,8 @@
 #[cfg(verus_only)]
 use crate::pipeline::batch::Batch;
 #[cfg(verus_only)]
+use crate::pipeline::batch_chain::BatchOrder;
+#[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types};
 #[cfg(verus_only)]
 use crate::pipeline::column_type::has_order;
@@ -73,6 +75,7 @@ pub open spec fn sends_sorted(
     columns: Seq<OrderBy>,
 ) -> bool {
     &&& sorted.worker_count() == chain.worker_count()
+    &&& sorted.is_in_order()
     &&& forall|types: Seq<Type>| #[trigger]
         sends_types(chain, types) ==> #[trigger] sends_types(sorted, types)
     &&& forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
@@ -161,8 +164,41 @@ pub open spec fn can_publish_bound(
         ) ==> slot.allows(value)
 }
 
-/// It only keeps the rows that can still be among the first. One worker sends all rows, once it
-/// has all batches. A scan can use what is published in `dynamic_filter`, to leave out row groups.
+/// Whether `sorted` sends `row_count` rows of `chain`, once `offset` have been left out of the sorted
+/// rows. One worker sends them, once it has all batches.
+pub open spec fn sends_first_rows(
+    sorted: RecordBatchOperatorSpec,
+    chain: RecordBatchOperatorSpec,
+    order_by: Seq<OrderBy>,
+    row_count: usize,
+    offset: usize,
+) -> bool {
+    &&& sorted.worker_count() == chain.worker_count()
+    &&& sorted.is_in_order()
+    &&& forall|types: Seq<Type>| #[trigger]
+        sends_types(chain, types) ==> #[trigger] sends_types(sorted, types)
+    &&& forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
+        sorted.can_send(sent, is_finished) ==> {
+            &&& sent.len() == chain.worker_count()
+            &&& {
+                ||| !is_finished && rows_of_workers(sent).len() == 0
+                ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
+                    {
+                        &&& taken.len() == chain.worker_count()
+                        &&& #[trigger] chain.can_send(taken, true)
+                        &&& limit(
+                            sort_all(taken, order_by),
+                            Value::Integer(row_count as int),
+                            Value::Integer(offset as int),
+                        )(output)
+                        &&& #[trigger] arrive_in_order(sent, output)
+                    }
+            }
+        }
+}
+
+/// It only keeps the rows that can still be among the first. A scan can use what is published in
+/// `dynamic_filter`, to leave out row groups.
 pub assume_specification[ RecordBatchOperatorSpec::order_by_limit_offset ](
     chain: RecordBatchOperatorSpec,
     order_by: Vec<OrderBy>,
@@ -185,27 +221,19 @@ pub assume_specification[ RecordBatchOperatorSpec::order_by_limit_offset ](
             },
         row_count + offset <= usize::MAX,
     ensures
-        sorted.worker_count() == chain.worker_count(),
-        forall|types: Seq<Type>| #[trigger]
-            sends_types(chain, types) ==> #[trigger] sends_types(sorted, types),
-        forall|sent: Seq<Seq<RecordBatch>>, is_finished: bool| #[trigger]
-            sorted.can_send(sent, is_finished) ==> {
-                &&& sent.len() == chain.worker_count()
-                &&& {
-                    ||| !is_finished && rows_of_workers(sent).len() == 0
-                    ||| exists|taken: Seq<Seq<RecordBatch>>, output: Seq<Row>|
-                        {
-                            &&& taken.len() == chain.worker_count()
-                            &&& #[trigger] chain.can_send(taken, true)
-                            &&& limit(
-                                sort_all(taken, order_by@),
-                                Value::Integer(row_count as int),
-                                Value::Integer(offset as int),
-                            )(output)
-                            &&& #[trigger] arrive_in_order(sent, output)
-                        }
-                }
-            },
+        sends_first_rows(sorted, chain, order_by@, row_count, offset),
+;
+
+pub assume_specification[ RecordBatchOperatorSpec::order_by_limit ](
+    chain: RecordBatchOperatorSpec,
+    order_by: Vec<OrderBy>,
+    row_count: usize,
+) -> (sorted: RecordBatchOperatorSpec)
+    requires
+        exists|types: Seq<Type>| #[trigger]
+            sends_types(chain, types) && can_be_sorted(types, order_by@),
+    ensures
+        sends_first_rows(sorted, chain, order_by@, row_count, 0),
 ;
 
 } // verus!

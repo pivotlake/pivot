@@ -1,20 +1,25 @@
 //! A second chain for the plan in `pivot_plan`, with dispatch's own join. The join publishes the
-//! smallest and the largest id of a service before it looks at any request. So the scan of the
-//! requests can leave out row groups without a service in between.
+//! smallest and the largest id of a service before it looks at any request, and often the set of all
+//! ids. So the scan of the requests can leave out row groups without a service in between, and a
+//! filter can leave out requests to other services.
 
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{
-    a_scan_is_a_projection, rows_of_workers_are_rows_of_batches, rows_with_columns,
-    scanned_rows_are_from_the_table,
+    a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
 };
 #[cfg(verus_only)]
 use super::join_pairs::{both_columns, have_same_key, id_and_team, requests_with_teams};
+use super::keep_requests::keep_requests_with_a_service;
+#[cfg(verus_only)]
+use super::keep_requests::{gets_all_ids, names_a_service};
 #[cfg(verus_only)]
 use super::pivot_plan::{
     accepts_constant_types, accepts_constants, accepts_functions, accepts_row, accepts_table_types,
     plan_output, table_count,
 };
+#[cfg(verus_only)]
+use crate::facts::arrivals::rows_of_workers_are_rows_of_batches;
 #[cfg(verus_only)]
 use crate::facts::joined_rows::{have_a_match, join, join_both_left, nothing_matches};
 #[cfg(verus_only)]
@@ -104,11 +109,6 @@ spec fn bounds_ids(services: Rows, compare_type: CompareType) -> spec_fn(Value) 
     |value: Value|
         value is Integer && forall|id: Value| #[trigger]
             has_value(services, 0, id) ==> compare(value, compare_type, id) == Value::Boolean(true)
-}
-
-/// Whether some service has the id that is in `column` of `request`.
-spec fn names_a_service(services: Rows, column: int) -> spec_fn(Row) -> bool {
-    |request: Row| has_value(services, 0, request[column])
 }
 
 /// The requests that the scan has to read are enough for the join.
@@ -342,7 +342,10 @@ pub fn answer_plan(
     );
     let key_bitset_slot = create_key_bitset_slot(
         Ghost(Type::Int64),
-        Ghost(|has_key: spec_fn(Value) -> bool| true),
+        Ghost(
+            |has_key: spec_fn(Value) -> bool|
+                forall|id: Value| #[trigger] has_key(id) == has_value(services, 0, id),
+        ),
     );
     let columns = vec![0, 1];
     assert(columns@ =~= service_columns());
@@ -385,6 +388,12 @@ pub fn answer_plan(
         None,
         no_conditions,
     );
+    assert(gets_all_ids(*key_bitset_slot, services));
+    let needed_batches = keep_requests_with_a_service(
+        request_batches,
+        key_bitset_slot.clone(),
+        Ghost(services),
+    );
     let spec = JoinSpec {
         kind: JoinKind::Inner,
         probe_key_indices: vec![0],
@@ -411,13 +420,13 @@ pub fn answer_plan(
         assert(can_join(
             spec,
             key_types@,
-            (request_batches, row_types),
+            (needed_batches, row_types),
             (service_batches, service_types),
             seq![],
         ));
         assert(!field_types(spec.build_fields@).contains(Type::Variant));
     }
-    let joined = request_batches.join(service_batches, &key_types, spec);
+    let joined = needed_batches.join(service_batches, &key_types, spec);
     proof {
         assert forall|sent: Seq<Seq<RecordBatch>>| #[trigger]
             joined.can_send(sent, true) implies rows_of_workers(sent) == plan_output(
@@ -429,7 +438,7 @@ pub fn answer_plan(
             assert(sends_join(
                 joined,
                 spec.kind,
-                (request_batches, probe),
+                (needed_batches, probe),
                 (service_batches, build),
                 conditions,
             ));
@@ -440,7 +449,7 @@ pub fn answer_plan(
                 build_sent: Seq<Seq<RecordBatch>>,
             |
                 {
-                    &&& #[trigger] request_batches.can_send(probe_sent, true)
+                    &&& #[trigger] needed_batches.can_send(probe_sent, true)
                     &&& #[trigger] service_batches.can_send(build_sent, true)
                     &&& rows_of_workers(sent) == project(
                         join_rows(

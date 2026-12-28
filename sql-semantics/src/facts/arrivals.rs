@@ -1,15 +1,19 @@
 //! Facts about the items that operators on several workers send each other.
 
-use crate::facts::row_bags::{item_is_only_in_its_list, rows_of_items};
+use crate::facts::row_bags::{
+    item_is_only_in_its_list, rows_of_items, rows_of_lists, same_rows_of_each,
+};
 use crate::pipeline::batch::Batch;
 use crate::pipeline::chain::{
     WorkerIdOutputSpec, arrives_at_any_worker, arrives_at_its_worker, have_types,
 };
 use crate::pipeline::operator::{Taken, all_rows, continue_history, items_sent, items_taken};
-use crate::query::rows_of_workers;
+use crate::query::{arrive_in_order, rows_of_workers};
+use crate::sql::value::{Row, Rows};
 use arrow_array::RecordBatch;
 use dispatch::WorkerIdOutput;
 use planner::types::Type;
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 verus! {
@@ -217,6 +221,122 @@ pub proof fn received_batches_have_types(
         a_list_is_part_of_all(received, w, i);
         assert(all.to_multiset().contains(received[w][i]));
         each_item_is_in_a_list(sent, all.index_of(received[w][i]));
+    }
+}
+
+/// The rows of a batch, which are in no order.
+pub open spec fn rows_in() -> spec_fn(RecordBatch) -> Rows {
+    |batch: RecordBatch| batch.rows().to_multiset()
+}
+
+/// The rows of a list of batches, as rows of a list of items.
+pub proof fn rows_of_batches_are_rows_of_items(batches: Seq<RecordBatch>)
+    ensures
+        all_rows(batches).to_multiset() == rows_of_items(batches, rows_in()),
+    decreases batches.len(),
+{
+    if batches.len() == 0 {
+        assert(all_rows(batches) =~= Seq::empty());
+        assert(all_rows(batches).to_multiset() =~= Multiset::empty());
+    } else {
+        let earlier = batches.drop_last();
+        rows_of_batches_are_rows_of_items(earlier);
+        let rows = |batches: Seq<RecordBatch>| batches.map_values(|batch: RecordBatch| batch.rows());
+        assert(rows(batches).drop_last() =~= rows(earlier));
+        assert(all_rows(batches) == all_rows(earlier) + batches.last().rows());
+        vstd::seq_lib::lemma_multiset_commutative(all_rows(earlier), batches.last().rows());
+    }
+}
+
+pub proof fn rows_of_workers_are_rows_of_batches(sent: Seq<Seq<RecordBatch>>)
+    ensures
+        rows_of_workers(sent) == rows_of_items(sent.flatten_alt(), rows_in()),
+{
+    rows_of_workers_are_rows_of_items(sent);
+    assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).to_multiset()
+        == rows_of_items(sent[w], rows_in()) by {
+        rows_of_batches_are_rows_of_items(sent[w]);
+    }
+    same_rows_of_each(
+        sent,
+        |batches: Seq<RecordBatch>| all_rows(batches).to_multiset(),
+        sent,
+        |batches: Seq<RecordBatch>| rows_of_items(batches, rows_in()),
+    );
+    rows_of_lists(sent, rows_in());
+}
+
+/// Rows that arrive in an order are all rows of the workers.
+pub proof fn rows_in_order_are_all_rows(sent: Seq<Seq<RecordBatch>>, output: Seq<Row>)
+    requires
+        arrive_in_order(sent, output),
+    ensures
+        rows_of_workers(sent) == output.to_multiset(),
+{
+    let worker = choose|worker: int|
+        0 <= worker < sent.len() && output == all_rows(#[trigger] sent[worker]) && forall|
+            other: int,
+        |
+            0 <= other < sent.len() && other != worker ==> all_rows(#[trigger] sent[other]).len()
+                == 0;
+    rows_of_one_worker_are_all_rows(sent, worker);
+}
+
+proof fn rows_of_one_worker_are_all_rows(sent: Seq<Seq<RecordBatch>>, worker: int)
+    requires
+        forall|other: int|
+            0 <= other < sent.len() && other != worker ==> all_rows(#[trigger] sent[other]).len()
+                == 0,
+    ensures
+        rows_of_workers(sent) == if 0 <= worker < sent.len() {
+            all_rows(sent[worker]).to_multiset()
+        } else {
+            Multiset::empty()
+        },
+    decreases sent.len(),
+{
+    if sent.len() > 0 {
+        let (earlier, last) = (sent.drop_last(), sent.len() - 1);
+        rows_of_one_worker_are_all_rows(earlier, worker);
+        assert(sent.last() == sent[last]);
+        if worker != last {
+            assert(all_rows(sent[last]) =~= Seq::empty());
+            assert(all_rows(sent[last]).to_multiset() =~= Multiset::empty());
+        }
+        assert(rows_of_workers(sent) =~= rows_of_workers(earlier).add(
+            all_rows(sent[last]).to_multiset(),
+        ));
+        if worker == last {
+            assert(rows_of_workers(sent) =~= all_rows(sent[last]).to_multiset());
+        } else {
+            assert(rows_of_workers(sent) =~= rows_of_workers(earlier));
+        }
+    }
+}
+
+/// If there are no rows, then they arrive in every order.
+pub proof fn no_rows_arrive_in_order(sent: Seq<Seq<RecordBatch>>)
+    requires
+        sent.len() > 0,
+        rows_of_workers(sent).len() == 0,
+    ensures
+        arrive_in_order(sent, Seq::empty()),
+{
+    assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w]).len() == 0 by {
+        rows_of_a_worker_are_among_all(sent, w);
+    }
+    assert(all_rows(sent[0]) =~= Seq::empty());
+}
+
+proof fn rows_of_a_worker_are_among_all(sent: Seq<Seq<RecordBatch>>, w: int)
+    requires
+        0 <= w < sent.len(),
+    ensures
+        all_rows(sent[w]).len() <= rows_of_workers(sent).len(),
+    decreases sent.len(),
+{
+    if w < sent.len() - 1 {
+        rows_of_a_worker_are_among_all(sent.drop_last(), w);
     }
 }
 

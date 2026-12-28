@@ -1,12 +1,10 @@
 //! The operator that sends the rows of a table to the workers of their keys.
 
-#[cfg(verus_only)]
-use super::super::scan_table::rows_in;
 use super::keyed_rows::{KeyedRow, RowsForWorker};
 #[cfg(verus_only)]
 use super::keyed_rows::{are_read_from, are_rows_for, is_row_for, rows_in_item, view_rows};
 #[cfg(verus_only)]
-use crate::facts::arrivals::taking_in_and_sending_goes_on;
+use crate::facts::arrivals::{rows_in, taking_in_and_sending_goes_on};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{one_item_gets_more, rows_of_both, rows_of_items};
 #[cfg(verus_only)]

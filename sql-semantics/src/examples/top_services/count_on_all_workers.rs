@@ -7,9 +7,9 @@ use super::super::log_counts::log_rows::{
 };
 #[cfg(verus_only)]
 use super::super::partial_results::{all_passing_rows_are_used, received_rows_were_scanned};
-use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
-use super::super::scan_table::{rows_in, rows_with_columns};
+use super::super::scan_table::rows_with_columns;
+use super::super::scan_table::scan_table;
 use super::super::time_range::TimeRange;
 use super::count_services::PartialCounts;
 #[cfg(verus_only)]
@@ -18,7 +18,7 @@ use crate::examples::top_services::count_services::CountServicesFactory;
 #[cfg(verus_only)]
 use crate::examples::top_services::count_services::count_services_is_proved;
 #[cfg(verus_only)]
-use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types, rows_in};
 #[cfg(verus_only)]
 use crate::facts::row_bags::rows_of_items;
 #[cfg(verus_only)]

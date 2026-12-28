@@ -2,9 +2,9 @@
 
 #[cfg(verus_only)]
 use super::super::partial_results::received_rows_were_scanned;
-use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
-use super::super::scan_table::{rows_in, rows_with_columns};
+use super::super::scan_table::rows_with_columns;
+use super::super::scan_table::scan_table;
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
 use super::keep_services::{KeepServices, keeps_services, services_in};
@@ -24,7 +24,9 @@ use crate::examples::log_counts::keep_services::keep_services_is_proved;
 #[cfg(verus_only)]
 use crate::facts::aggregated_values::one_right_value_makes_one_right_output;
 #[cfg(verus_only)]
-use crate::facts::arrivals::{received_batches_have_types, rows_of_workers_are_rows_of_items};
+use crate::facts::arrivals::{
+    received_batches_have_types, rows_in, rows_of_workers_are_rows_of_items,
+};
 #[cfg(verus_only)]
 use crate::facts::group_bags::projected_rows_have_the_same_counts;
 #[cfg(verus_only)]

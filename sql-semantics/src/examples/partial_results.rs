@@ -1,10 +1,9 @@
 //! Facts about a `GROUP BY` in two parts: every worker computes partial results from the rows
 //! it gets, and then the partial results for a group are merged on one worker.
 
-use super::scan_table::rows_in;
 use crate::facts::arrivals::{
     a_list_is_part_of_all, all_items_arrive, each_item_is_in_a_list,
-    received_items_are_for_the_worker, rows_of_workers_are_rows_of_items,
+    received_items_are_for_the_worker, rows_in, rows_of_workers_are_rows_of_items,
 };
 use crate::facts::group_bags::groups_of_workers_add_up;
 use crate::facts::row_bags::{

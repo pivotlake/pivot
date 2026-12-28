@@ -87,6 +87,55 @@ pub open spec fn arrives_at_its_worker<T: WorkerIdOutput>(
         }
 }
 
+/// Each item arrives once, at `worker`. What one worker sent stays in its order.
+pub open spec fn arrives_at_one_worker<T>(
+    sent: Seq<Seq<T>>,
+    received: Seq<Seq<T>>,
+    worker: int,
+    is_finished: bool,
+) -> bool {
+    &&& received.len() == sent.len()
+    &&& 0 <= worker < received.len()
+    &&& exists|senders: Seq<int>| #[trigger]
+        is_merged_from(received[worker], sent, senders, is_finished)
+    &&& forall|other: int|
+        0 <= other < received.len() && other != worker ==> (#[trigger] received[other]).len() == 0
+}
+
+/// Whether `merged` starts with the first items of all `lists`, those of each list in their order,
+/// and has all of them once it `is_finished`. Item `i` is from the list `sources[i]`.
+pub open spec fn is_merged_from<T>(
+    merged: Seq<T>,
+    lists: Seq<Seq<T>>,
+    sources: Seq<int>,
+    is_finished: bool,
+) -> bool {
+    &&& sources.len() == merged.len()
+    &&& forall|i: int| 0 <= i < sources.len() ==> 0 <= #[trigger] sources[i] < lists.len()
+    &&& forall|l: int|
+        0 <= l < lists.len() ==> {
+            let own = items_from(merged, sources, l);
+            &&& own.is_prefix_of(#[trigger] lists[l])
+            &&& is_finished ==> own == lists[l]
+        }
+}
+
+/// The items of `merged` that are from list `l`.
+pub open spec fn items_from<T>(merged: Seq<T>, sources: Seq<int>, l: int) -> Seq<T>
+    decreases merged.len(),
+{
+    if merged.len() == 0 {
+        Seq::empty()
+    } else {
+        let earlier = items_from(merged.drop_last(), sources, l);
+        if sources[merged.len() - 1] == l {
+            earlier.push(merged.last())
+        } else {
+            earlier
+        }
+    }
+}
+
 /// An item that says which worker it has to go to.
 #[verifier::external_trait_specification]
 #[verifier::external_trait_extension(WorkerIdOutputSpec via WorkerIdOutputSpecImpl)]

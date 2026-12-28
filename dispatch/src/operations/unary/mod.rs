@@ -79,7 +79,7 @@ pub mod filter;
 pub use filter::FilterFactory;
 
 mod map;
-pub use map::MapFactory;
+pub use map::{Map, MapFactory};
 
 mod default_unary_factory;
 pub use default_unary_factory::DefaultUnaryFactory;

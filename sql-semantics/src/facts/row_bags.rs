@@ -478,6 +478,35 @@ pub proof fn same_rows_of_each<T, U, V>(
     }
 }
 
+/// If no item has rows that its counterpart does not have, then all of them together do not either.
+pub proof fn fewer_rows_of_each<T, U, V>(
+    first: Seq<T>,
+    rows_of_first: spec_fn(T) -> Multiset<V>,
+    second: Seq<U>,
+    rows_of_second: spec_fn(U) -> Multiset<V>,
+)
+    requires
+        first.len() == second.len(),
+        forall|i: int|
+            0 <= i < first.len() ==> rows_of_first(#[trigger] first[i]).subset_of(
+                rows_of_second(second[i]),
+            ),
+    ensures
+        rows_of_items(first, rows_of_first).subset_of(rows_of_items(second, rows_of_second)),
+    decreases first.len(),
+{
+    if first.len() > 0 {
+        let (others, other) = (first.drop_last(), second.drop_last());
+        assert forall|i: int| 0 <= i < others.len() implies rows_of_first(
+            #[trigger] others[i],
+        ).subset_of(rows_of_second(other[i])) by {
+            assert(others[i] == first[i]);
+        }
+        fewer_rows_of_each(others, rows_of_first, other, rows_of_second);
+        assert(rows_of_first(first[first.len() - 1]).subset_of(rows_of_second(second.last())));
+    }
+}
+
 /// If only `lists[l]` can hold `item`, then all lists together hold it as often as that one,
 /// or never if there is no such list.
 pub proof fn item_is_only_in_its_list<T>(lists: Seq<Seq<T>>, l: int, item: T)

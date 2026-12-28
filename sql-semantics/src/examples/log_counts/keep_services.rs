@@ -1,12 +1,12 @@
 //! The operator that keeps the services of the log rows in a range of time.
 
-#[cfg(verus_only)]
-use super::super::scan_table::rows_in;
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
 use super::log_rows::{is_log_row, log_row_types, only_service};
 #[cfg(verus_only)]
-use crate::facts::arrivals::{rows_of_one, rows_of_two_lists, taking_in_and_sending_goes_on};
+use crate::facts::arrivals::{
+    rows_in, rows_of_one, rows_of_two_lists, taking_in_and_sending_goes_on,
+};
 #[cfg(verus_only)]
 use crate::facts::projected_rows::project_each;
 #[cfg(verus_only)]

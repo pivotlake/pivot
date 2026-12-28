@@ -5,7 +5,7 @@
 use super::super::partial_results::received_rows_were_scanned;
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
-use super::super::scan_table::{rows_in, rows_with_columns, scanned_rows_are_from_the_table};
+use super::super::scan_table::{rows_with_columns, scanned_rows_are_from_the_table};
 #[cfg(verus_only)]
 use super::keyed_rows::rows_in_item;
 use super::keyed_rows::{KeyedRow, RowsForWorker};
@@ -15,7 +15,7 @@ use crate::examples::request_teams::split_by_key::SplitByKeyFactory;
 #[cfg(verus_only)]
 use crate::examples::request_teams::split_by_key::split_by_key_is_proved;
 #[cfg(verus_only)]
-use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types, rows_in};
 #[cfg(verus_only)]
 use crate::facts::row_bags::{
     fewer_items_have_fewer_rows, filtering_each_item_filters_all, rows_of_items, rows_of_lists,

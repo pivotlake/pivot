@@ -56,18 +56,23 @@ pub open spec fn function_of(slot: AggregationSlot, types: Seq<Type>) -> Aggrega
     match slot.kind {
         AggregationKind::CountStar => AggregateFunction::CountStar,
         AggregationKind::Count => AggregateFunction::Count(argument),
-        AggregationKind::Sum => match types[slot.column as int] {
-            Type::Float32 | Type::Float64 => AggregateFunction::SumOfFloats(argument),
-            Type::Decimal { scale, .. } => AggregateFunction::SumOfDecimals {
-                argument,
-                scale: scale as int,
-            },
-            _ => AggregateFunction::Sum(argument),
-        },
+        AggregationKind::Sum => sum_of_column(slot.column as int, types),
         AggregationKind::Min => AggregateFunction::Min(argument),
         AggregationKind::Max => AggregateFunction::Max(argument),
         AggregationKind::First => AggregateFunction::First(argument),
         AggregationKind::AnyValue => AggregateFunction::AnyValue(argument),
+    }
+}
+
+pub open spec fn sum_of_column(column: int, types: Seq<Type>) -> AggregateFunction {
+    let argument = Expression::Column(column);
+    match types[column] {
+        Type::Float32 | Type::Float64 => AggregateFunction::SumOfFloats(argument),
+        Type::Decimal { scale, .. } => AggregateFunction::SumOfDecimals {
+            argument,
+            scale: scale as int,
+        },
+        _ => AggregateFunction::Sum(argument),
     }
 }
 

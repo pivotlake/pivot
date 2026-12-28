@@ -9,12 +9,12 @@ use super::passing_rows::find_passing_positions;
 use super::query_definition::{QueryDefinition, accepts_table};
 #[cfg(verus_only)]
 use super::scan_table::{
-    a_scan_is_a_projection, rows_in, rows_of_workers_are_rows_of_batches, rows_with_columns,
-    scanned_rows_are_from_the_table,
+    a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
 };
 #[cfg(verus_only)]
 use crate::facts::arrivals::{
-    received_batches_have_types, rows_of_one, rows_of_two_lists, rows_of_workers_are_rows_of_items,
+    received_batches_have_types, rows_in, rows_of_one, rows_of_two_lists,
+    rows_of_workers_are_rows_of_batches, rows_of_workers_are_rows_of_items,
     taking_in_and_sending_goes_on,
 };
 #[cfg(verus_only)]

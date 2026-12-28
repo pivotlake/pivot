@@ -11,6 +11,8 @@
 //! call `compiled_keeps_its_functions` for a `Compiled`.
 
 #[cfg_attr(verus_only, verus::trusted)]
+pub mod distinct_count;
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod keys;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod limit;
@@ -60,6 +62,8 @@ pub broadcast group promises_of_types {
     keys::int_pair_key_reads_integers,
     keys::int_string_key_reads_both,
     keys::row_key_reads_its_schema,
+    distinct_count::hash_only_key_counts_integers,
+    distinct_count::other_keys_count_what_they_read,
     values::no_mask_allows_no_nulls,
     values::mask_allows_nulls,
     values::dynamic_keeps_64_bits,

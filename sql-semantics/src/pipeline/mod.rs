@@ -14,12 +14,15 @@
 //! - `chain` says what dispatch promises about running a chain of operators on several
 //!   workers: which worker runs which operator, and where the items in the channels
 //!   between two operators go.
-//! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `group_by`,
-//!   `join` and `sort` say what these do.
+//! - `batch_chain` is a chain of batches that pivot's own operators can be added to. `aggregate`,
+//!   `group_by`, `join`, `limit`, `map`, `row_filter`, `sort`, `unnest` and `window` say what these
+//!   do. With `shared_batches`, several chains read what another one sends.
 //! - `slots` have values that one operator publishes while the query runs, and another one reads.
 //! - `chain_after` says the same about an operator that starts when another chain has finished.
 //!   `start_after` is the code behind it.
 
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod aggregate;
 #[cfg_attr(verus_only, verus::trusted)]
 #[cfg_attr(verus_only, verifier::external)]
 pub(crate) mod arrow_batch;
@@ -47,11 +50,19 @@ pub mod group_by;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod join;
 #[cfg_attr(verus_only, verus::trusted)]
+pub mod limit;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod map;
+#[cfg_attr(verus_only, verus::trusted)]
 pub mod new_column;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod operator;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod ring_memory;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod row_filter;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod shared_batches;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod slots;
 #[cfg_attr(verus_only, verus::trusted)]
@@ -61,5 +72,9 @@ pub mod sort;
 mod start_after;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod stored_integer;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod unnest;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod window;
 #[cfg(not(verus_only))]
 mod write_arrow;

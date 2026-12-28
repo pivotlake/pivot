@@ -8,7 +8,7 @@ use super::super::partial_results::{
 use super::super::scan_table::scan_table;
 #[cfg(verus_only)]
 use super::super::scan_table::{
-    a_scan_is_a_projection, rows_in, rows_with_columns, scanned_rows_are_from_the_table,
+    a_scan_is_a_projection, rows_with_columns, scanned_rows_are_from_the_table,
 };
 use super::super::time_range::TimeRange;
 #[cfg(verus_only)]
@@ -32,7 +32,7 @@ use crate::examples::latency_over_time::sum_durations::{
     merge_summaries_is_proved, sum_durations_is_proved,
 };
 #[cfg(verus_only)]
-use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types};
+use crate::facts::arrivals::{each_item_is_in_a_list, received_batches_have_types, rows_in};
 #[cfg(verus_only)]
 use crate::facts::projected_rows::all_columns_are_the_row;
 #[cfg(verus_only)]
