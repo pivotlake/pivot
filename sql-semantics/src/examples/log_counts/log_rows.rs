@@ -5,9 +5,10 @@ use super::super::scan_table::{
 };
 use super::super::time_range::{TimeRange, comparisons_select_the_range};
 use crate::facts::projected_rows::all_columns_are_the_row;
-use crate::pipeline::batch::{has_columns, pick_columns};
+use crate::pipeline::batch::pick_columns;
 use crate::pipeline::column_value::{ColumnValue, Microseconds, is_null_or};
 use crate::query::table_rows;
+use crate::scan::parquet_table::has_readable_columns;
 use crate::sql::aggregate::{AggregateFunction, aggregate, evaluate_group_key};
 use crate::sql::expression::Expression;
 use crate::sql::operator::{evaluate_each, filter, passes_all, project, read_columns};
@@ -33,7 +34,7 @@ pub open spec fn log_row_types() -> Seq<Type> {
 
 /// Whether the columns of the table that are read have these types.
 pub open spec fn has_log_types(column_types: Seq<Type>) -> bool {
-    &&& has_columns(column_types, scanned_columns())
+    &&& has_readable_columns(column_types, scanned_columns())
     &&& pick_columns(column_types, scanned_columns()) == log_row_types()
 }
 

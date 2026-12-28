@@ -148,11 +148,34 @@ pub open spec fn read_types(columns: Seq<Expression>, types: Seq<Type>) -> Seq<T
     )
 }
 
+/// Whether pivot can read stored values of the type. A table can have columns of other types, but
+/// what a file has for those can be of any type.
+pub open spec fn can_be_scanned(column_type: Type) -> bool {
+    match column_type {
+        Type::Struct(_)
+        | Type::Binary
+        | Type::Time
+        | Type::TimestampNs
+        | Type::TimestampTzNs
+        | Type::Uuid
+        | Type::List(_)
+        | Type::Map { .. } => false,
+        _ => true,
+    }
+}
+
+/// Whether a table whose columns have `types` has `columns`, and pivot can read them.
+pub open spec fn has_readable_columns(types: Seq<Type>, columns: Seq<usize>) -> bool {
+    &&& has_columns(types, columns)
+    &&& forall|i: int|
+        0 <= i < columns.len() ==> can_be_scanned(types[#[trigger] columns[i] as int])
+}
+
 /// Whether a scan of `table` can read the columns.
 pub open spec fn can_be_projected(table: ParquetTable, projection: Projection) -> bool {
     let columns = projection.column_indices@;
     let extracts = projection.extracts@;
-    &&& has_columns(table.column_types(), columns)
+    &&& has_readable_columns(table.column_types(), columns)
     &&& extracts.len() == 0 || extracts.len() == columns.len()
     &&& forall|i: int|
         0 <= i < extracts.len() ==> (#[trigger] extracts[i] matches Some(extract) ==> {
@@ -181,7 +204,8 @@ pub assume_specification[ table_input_with_filter_and_eq_predicates ](
         can_be_projected(**table, projection),
         // It would add two columns.
         !add_row_group_metadata,
-        scan_order matches Some(order) ==> order.column_idx < table.column_types().len(),
+        scan_order matches Some(order) ==> order.column_idx < table.column_types().len()
+            && can_be_scanned(table.column_types()[order.column_idx as int]),
     ensures
         batches.worker_count() == worker_count(*dispatcher),
         sends_types(batches, read_types(projected_columns(projection), table.column_types())),

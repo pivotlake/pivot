@@ -13,7 +13,7 @@ use crate::pipeline::column_value::{has_scale, is_null_or};
 #[cfg(verus_only)]
 use crate::pipeline::extract::{cast_of, read_extract};
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, can_be_scanned};
 use crate::sql::compare_type::CompareType;
 #[cfg(verus_only)]
 use crate::sql::expression::Expression;
@@ -70,6 +70,7 @@ pub fn create_predicate<'a, T: ColumnValue<'a>>(
 ) -> (predicate: Option<PushedPredicate>)
     requires
         column < table.column_types().len(),
+        can_be_scanned(table.column_types()[column as int]),
         forall|row: Row| #[trigger]
             is_null_or_value(row, column as int, table.column_types()[column as int]) ==> {
                 &&& is_null_or::<T>(row, column as int)

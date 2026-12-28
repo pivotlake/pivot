@@ -4,6 +4,8 @@ use super::query_definition::QueryDefinition;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::is_null_or;
 #[cfg(verus_only)]
+use crate::scan::parquet_table::can_be_scanned;
+#[cfg(verus_only)]
 use crate::sql::expression::{CompareType, Expression};
 #[cfg(verus_only)]
 use crate::sql::operator::filter;
@@ -44,6 +46,8 @@ impl QueryDefinition for IntegerEquals {
         &&& column_types.len() == self.column_count
         &&& self.column < column_types.len()
         &&& column_types[self.column as int] == Type::Int64
+        &&& forall|column: int|
+            0 <= column < column_types.len() ==> can_be_scanned(#[trigger] column_types[column])
     }
 
     open spec fn expected_output(&self, table: Rows) -> Rows {

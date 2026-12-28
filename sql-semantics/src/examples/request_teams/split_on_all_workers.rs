@@ -33,7 +33,7 @@ use crate::pipeline::channels::{Channels, arrives_at_any_worker};
 #[cfg(verus_only)]
 use crate::pipeline::operator::{OperatorDefinition, builds};
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, has_readable_columns};
 #[cfg(verus_only)]
 use crate::sql::value::Row;
 #[cfg(verus_only)]
@@ -141,7 +141,7 @@ pub fn split_on_all_workers<R: KeyedRow>(
     requires
         columns.len() > 0,
         has_rows_to_join::<R>(table.rows_by_row_group(), columns@),
-        has_columns(table.column_types(), columns@),
+        has_readable_columns(table.column_types(), columns@),
         pick_columns(table.column_types(), columns@) == R::row_types(),
     ensures
         items.worker_count() == worker_count(*dispatcher),

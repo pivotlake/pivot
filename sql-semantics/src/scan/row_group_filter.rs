@@ -10,7 +10,7 @@ use crate::pipeline::slots::ValueSlot;
 #[cfg(verus_only)]
 use crate::query::table_rows;
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, can_be_scanned};
 #[cfg(verus_only)]
 use crate::scan::table_reads::ReadRequest;
 #[cfg(verus_only)]
@@ -158,7 +158,7 @@ pub assume_specification[ ParquetTable::build_row_group_filter ](
                 let DynamicScanPredicate { column_idx, slot, .. } = #[trigger] predicates[i];
                 &&& column_idx < table.column_types().len()
                 &&& slot.value_type() == table.column_types()[column_idx as int]
-                &&& has_order(slot.value_type())
+                &&& has_order(slot.value_type()) && can_be_scanned(slot.value_type())
             },
     ensures
         filter matches Some(filter) ==> forall|row_group: int|

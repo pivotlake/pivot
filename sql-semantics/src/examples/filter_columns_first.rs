@@ -1839,6 +1839,7 @@ impl FilterColumnsFirst {
             old(self).can_request_other_columns(row_group),
             old(self).query.column < old(self).query.column_count,
             old(self).query.column_count > 1,
+            old(self).query.accepts_types(old(self).now@.table.column_types()),
             row_group < old(self).now@.rows().len(),
             !old(self).now@.pending.contains_key(ReadFor::FilteredColumn { row_group }),
             !old(self).now@.pending.contains_key(ReadFor::OtherColumns { row_group }),

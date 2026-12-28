@@ -11,7 +11,7 @@ use crate::facts::row_bags::{rows_of_items, rows_of_lists, same_rows_of_each};
 #[cfg(verus_only)]
 use crate::facts::whole_columns::{projection_reads_whole_columns, whole_columns_have_their_types};
 #[cfg(verus_only)]
-use crate::pipeline::batch::{Batch, has_columns, pick_columns};
+use crate::pipeline::batch::{Batch, pick_columns};
 use crate::pipeline::chain::BoxedChain;
 #[cfg(verus_only)]
 use crate::pipeline::chain::{Chain, sends_types, worker_count};
@@ -20,7 +20,7 @@ use crate::pipeline::operator::all_rows;
 #[cfg(verus_only)]
 use crate::query::{rows_of_workers, table_rows};
 #[cfg(verus_only)]
-use crate::scan::parquet_table::Table;
+use crate::scan::parquet_table::{Table, has_readable_columns};
 #[cfg(verus_only)]
 use crate::scan::predicate::conditions_of;
 #[cfg(verus_only)]
@@ -105,7 +105,7 @@ pub fn scan_table(
     columns: Vec<usize>,
 ) -> (rows: BoxedChain<RecordBatch>)
     requires
-        has_columns(table.column_types(), columns@),
+        has_readable_columns(table.column_types(), columns@),
     ensures
         rows.worker_count() == worker_count(*dispatcher),
         sends_types(rows, pick_columns(table.column_types(), columns@)),
