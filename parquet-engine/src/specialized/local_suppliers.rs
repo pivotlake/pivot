@@ -217,11 +217,6 @@ impl CodeByKey {
     }
 
     #[inline(always)]
-    fn prefetch_whether_coded(&self, key: u32) {
-        prefetch_at(self.coded.as_slice(), key as usize / 64);
-    }
-
-    #[inline(always)]
     fn prefetch(&self, key: u32) {
         prefetch_at(self.codes.as_slice(), key as usize / 16);
     }
@@ -392,9 +387,8 @@ struct OrderConsumer {
     /// The customer's key of each row in range.
     customer_keys: Vec<u32>,
     marks_in_range: RowMarks,
-    rows_in_range: Vec<u32>,
-    /// Of the rows in range, those of a customer with a code: the row and
-    /// the customer's key.
+    /// Of the rows in range, those of a customer with a code, at the front:
+    /// the row and the customer's key.
     coded_rows: Vec<(u32, u32)>,
 }
 
@@ -416,12 +410,9 @@ impl RowGroupConsumer for OrderConsumer {
             rows,
             &mut self.marks_in_range,
         )?;
-        self.marks_in_range.list_rows(&mut self.rows_in_range);
-        let in_range_count = self.rows_in_range.len();
-        if in_range_count == 0 {
+        if self.marks_in_range.count_rows() == 0 {
             return Ok(());
         }
-        let rows_in_range = &self.rows_in_range[..];
 
         let (lowest_customer, highest_customer) =
             row_group.read_integer_bounds(self.customer_key)?;
@@ -437,26 +428,31 @@ impl RowGroupConsumer for OrderConsumer {
         let mut keys = AscendingKeys::new(row_group.column(self.order_key)?, lowest_key)?;
         let first = self.keys.len();
         // Most customers are of no nation of the region: which rows' are is
-        // asked first, a bit each, and only their codes are read.
-        self.coded_rows.clear();
-        self.coded_rows.resize(in_range_count, (0, 0));
-        let mut coded = 0;
-        for (place, row) in rows_in_range.iter().enumerate() {
-            if let Some(row_ahead) = rows_in_range.get(place + LOOKUPS_AHEAD) {
-                self.customer_codes
-                    .prefetch_whether_coded(self.customer_keys[*row_ahead as usize]);
-            }
-            let customer_key = self.customer_keys[*row as usize];
-            self.coded_rows[coded] = (*row, customer_key);
-            coded += usize::from(self.customer_codes.has_code(customer_key));
+        // asked first, a bit each, and only their codes are read. A row in
+        // range is written where the next one with a code goes, and stays
+        // only if its customer has one.
+        let customer_keys = &self.customer_keys[..];
+        let customer_codes = &*self.customer_codes;
+        if self.coded_rows.len() < rows {
+            self.coded_rows.resize(rows, (0, 0));
         }
-        self.coded_rows.truncate(coded);
-        for (place, (row, customer_key)) in self.coded_rows.iter().enumerate() {
-            if let Some((_, key_ahead)) = self.coded_rows.get(place + LOOKUPS_AHEAD) {
-                self.customer_codes.prefetch(*key_ahead);
-            }
+        let coded_rows = &mut self.coded_rows[..];
+        let mut coded = 0;
+        self.marks_in_range.visit_rows(|row| {
+            let customer_key = customer_keys[row as usize];
+            coded_rows[coded] = (row, customer_key);
+            coded += usize::from(customer_codes.has_code(customer_key));
+        });
+        let coded_rows = &self.coded_rows[..coded];
+        self.codes
+            .extend(coded_rows.iter().enumerate().map(|(place, (_, key))| {
+                if let Some((_, key_ahead)) = coded_rows.get(place + LOOKUPS_AHEAD) {
+                    customer_codes.prefetch(*key_ahead);
+                }
+                customer_codes.read(*key)
+            }));
+        for (row, _) in coded_rows {
             self.keys.push(keys.read_at(*row as usize)?);
-            self.codes.push(self.customer_codes.read(*customer_key));
         }
         // An order is kept once, so the keys kept must each be above the
         // one before.
@@ -779,7 +775,6 @@ pub fn run(context: &QueryContext<'_>, literals: &Literals) -> Result<RecordBatc
                     runs: Vec::new(),
                     customer_keys: Vec::new(),
                     marks_in_range: RowMarks::default(),
-                    rows_in_range: Vec::new(),
                     coded_rows: Vec::new(),
                 },
             )?;

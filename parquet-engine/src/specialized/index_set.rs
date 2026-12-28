@@ -168,6 +168,28 @@ impl RowMarks {
         self.row_count = row_count;
     }
 
+    /// How many rows are marked.
+    pub fn count_rows(&self) -> usize {
+        self.bytes
+            .chunks_exact(8)
+            .map(|word| {
+                u64::from_le_bytes(word.try_into().expect("eight bytes")).count_ones() as usize
+            })
+            .sum()
+    }
+
+    /// Hands `visit` the marked rows, in order.
+    #[inline(always)]
+    pub fn visit_rows(&self, mut visit: impl FnMut(u32)) {
+        for (word_index, word) in self.bytes.chunks_exact(8).enumerate() {
+            let mut word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            while word != 0 {
+                visit(word_index as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        }
+    }
+
     /// Replaces what `rows` holds with the marked rows, in order.
     pub fn list_rows(&self, rows: &mut Vec<u32>) {
         rows.clear();
@@ -410,6 +432,27 @@ mod tests {
         marks.list_rows(&mut rows);
         assert!(are_known);
         assert_eq!(rows, [6, 10, 14, 18, 22]);
+    }
+
+    #[test]
+    fn the_marked_rows_are_counted_and_visited_in_order() {
+        // Twenty indices of three bits each: 0, 1, .. 7, 0, 1, ..
+        let packed: Vec<u8> = (0..20u64)
+            .fold((0u128, Vec::new()), |(bits, _), place| {
+                let bits = bits | u128::from(place % 8) << (3 * place);
+                (bits, bits.to_le_bytes().to_vec())
+            })
+            .1;
+        let flags = IndexFlags::new(&[false, true, false, false, false, true, false, false]);
+        let mut marks = RowMarks::default();
+        marks.reset(30);
+        flags.mark_packed_members(&packed, 0, 3, 20, 5, &mut marks);
+
+        let mut visited = Vec::new();
+        marks.visit_rows(|row| visited.push(row));
+
+        assert_eq!(visited, [6, 10, 14, 18, 22]);
+        assert_eq!(marks.count_rows(), 5);
     }
 
     #[test]
