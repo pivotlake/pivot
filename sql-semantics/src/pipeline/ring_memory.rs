@@ -114,6 +114,50 @@ impl<T: Copy> RingVec<T> {
             unsafe { *self.find_place(i) }
     }
 
+    /// The values from `start` on that are next to each other in memory, so that code can use many
+    /// of them at once. The list keeps its values in chunks of 64 KB, and this ends where a chunk
+    /// does.
+    #[verifier::external_body]
+    #[inline]
+    pub fn slice_from(&self, start: usize) -> (values: &[T])
+        requires
+            start < self@.len(),
+        ensures
+            0 < values.len() <= self@.len() - start,
+            values@ == self@.subrange(start as int, start + values.len()),
+    {
+            debug_assert!(start < self.len);
+            let count = Self::count_up_to_chunk_end(start).min(self.len - start);
+            // SAFETY: the chunk has these values, as every caller proves that the list has the
+            // first one.
+            unsafe { std::slice::from_raw_parts(self.find_place(start), count) }
+    }
+
+    /// Adds all `values` to the end.
+    #[verifier::external_body]
+    pub fn extend_from_slice(&mut self, allocator: &mut SlabAllocator, values: &[T])
+        ensures
+            final(self)@ == old(self)@ + values@,
+    {
+            let mut values = values;
+            while !values.is_empty() {
+                if self.capacity == 0 {
+                    self.reserve_all(allocator, values.len().max(Self::FIRST_LEN));
+                } else if self.len == self.capacity {
+                    self.grow(allocator);
+                }
+                let room = Self::count_up_to_chunk_end(self.len).min(self.capacity - self.len);
+                let (next, later) = values.split_at(room.min(values.len()));
+                // SAFETY: the chunk has room for these, and is not where they come from.
+                unsafe {
+                    let end = self.find_place(self.len);
+                    ptr::copy_nonoverlapping(next.as_ptr(), end, next.len());
+                }
+                self.len += next.len();
+                values = later;
+            }
+    }
+
     #[verifier::external_body]
     pub fn set(&mut self, i: usize, value: T)
         requires
@@ -302,6 +346,12 @@ impl<T: Copy> RingVec<T> {
     } else {
         32
     };
+
+    /// How many places the chunk with the place `i` has from there on.
+    #[inline(always)]
+    fn count_up_to_chunk_end(i: usize) -> usize {
+        Self::CHUNK_LEN - (i & (Self::CHUNK_LEN - 1))
+    }
 
     /// Where value `i` is.
     ///
