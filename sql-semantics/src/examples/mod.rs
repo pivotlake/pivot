@@ -23,6 +23,7 @@ pub mod pending_reads;
 #[verus::trusted]
 pub mod pivot_plan;
 pub mod query_definition;
+pub mod read_pages;
 pub mod request_teams;
 pub mod return_rows;
 pub mod scan_table;

@@ -7,7 +7,7 @@ use arrow_select::take::take_record_batch;
 use dispatch::Dispatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
 use parquet_engine::ParquetTable;
 use std::fs::File;
 use std::sync::Arc;
@@ -17,12 +17,21 @@ pub const ROWS_PER_ROW_GROUP: usize = 200_000;
 
 /// Writes `batch` with several pages and decode ranges in each row group.
 pub fn write_table(dispatch: &Dispatch, batch: &RecordBatch) -> (TempDir, Arc<ParquetTable>) {
+    write_table_with(dispatch, batch, |properties| properties)
+}
+
+/// The same, with other properties of the file.
+pub fn write_table_with(
+    dispatch: &Dispatch,
+    batch: &RecordBatch,
+    change: impl Fn(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
+) -> (TempDir, Arc<ParquetTable>) {
     let properties = WriterProperties::builder()
         .set_max_row_group_row_count(Some(ROWS_PER_ROW_GROUP))
         .set_data_page_row_count_limit(7_000)
         .set_write_batch_size(1_000)
-        .set_compression(Compression::SNAPPY)
-        .build();
+        .set_compression(Compression::SNAPPY);
+    let properties = change(properties).build();
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("data.parquet");
     let file = File::create(&path).unwrap();

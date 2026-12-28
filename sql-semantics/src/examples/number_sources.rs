@@ -268,8 +268,11 @@ pub fn make_integers(dispatcher: &DataFlowDispatcher, start: i64, end: i64) -> (
             rows_of_workers(sent) == integers(start as int, end as int).to_multiset() by {
             assert forall|w: int| 0 <= w < sent.len() implies all_rows(#[trigger] sent[w])
                 == integers(cuts[w], cuts[w + 1]) && cuts[w] <= cuts[w + 1] by {
-                assert((made[w].definition())(sent[w], true));
+                let factory = made[w];
+                assert(factory.start == cuts[w] && factory.end == cuts[w + 1]);
+                assert((factory.definition())(sent[w], true));
             }
+            assert(sent.len() + 1 == cuts.len());
             shares_are_all_integers(sent, cuts);
         }
     }
