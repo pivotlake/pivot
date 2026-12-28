@@ -340,8 +340,11 @@ pub fn variant_shredded_leaves(
 /// `typed_value` to the on-path child until the path ends, then retains the
 /// complete remaining subtree. Leaves proven to be all SQL NULL are omitted
 /// from both the reconstructed field and `leaf_sources`, and a branch left
-/// without any leaves is dropped entirely. This returns `None` when `field`
-/// is not a variant struct at all.
+/// without any leaves is dropped entirely. The exception is the leaf that
+/// records whether a shredded object in the retained subtree exists: an object
+/// with none of its fields is still a value, and only that leaf's definition
+/// levels tell it from a missing one. This returns `None` when `field` is not
+/// a variant struct at all.
 fn prune_variant_node(
     field: &FieldRef,
     path: &[String],
@@ -366,6 +369,7 @@ fn prune_variant_node(
                     leaf_sources,
                     metadata,
                     value_leaves,
+                    false,
                 ) {
                     pruned_children.push(child);
                 }
@@ -416,45 +420,80 @@ fn prune_variant_node(
                 leaf_sources,
                 metadata,
                 value_leaves,
+                false,
             ) {
                 pruned_children.push(child);
             }
         }
         child_first_leaf += child_leaf_count;
     }
-    Some(Arc::new(Field::new(
-        field.name(),
-        DataType::Struct(Fields::from(pruned_children)),
-        field.is_nullable(),
-    )))
+    // The variant extension tag stays on the pruned column, so the decoder
+    // still reads it as a variant.
+    Some(Arc::new(
+        Field::new(
+            field.name(),
+            DataType::Struct(Fields::from(pruned_children)),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+    ))
+}
+
+/// Whether the first child of struct `field` leads to the leaf that records a
+/// shredded object's presence.
+///
+/// A shredded object is a nullable `typed_value` struct, and each of its
+/// fields is a required `value`/`typed_value` pair. Required wrappers add no
+/// definition level, so the first leaf of the object's first field sits one
+/// level below the object itself: its definition levels say whether the object
+/// exists even in a row where none of its fields do. `first_in_object` says
+/// whether `field` is itself on that first-child chain of an enclosing object.
+pub(crate) fn first_child_records_object_presence(field: &Field, first_in_object: bool) -> bool {
+    if field.is_nullable() {
+        field.name() == "typed_value"
+    } else {
+        first_in_object
+    }
 }
 
 /// Removes all-null primitive descendants from a retained field, appending the
 /// file source for every descendant that remains.
+///
+/// `records_object_presence` marks the leaf (or the wrapper leading to it)
+/// whose definition levels record an enclosing shredded object's presence.
+/// That leaf is kept even when all its values are null, because an object none
+/// of whose fields is present is an empty object, not a missing one.
 fn prune_null_leaves(
     field: &FieldRef,
     first_leaf: usize,
     leaf_sources: &mut Vec<usize>,
     metadata: &QueryRowGroupMetadata,
     value_leaves: Option<(&ShreddedScalarPath, &DataType)>,
+    records_object_presence: bool,
 ) -> Option<FieldRef> {
     let DataType::Struct(children) = field.data_type() else {
-        if leaf_is_semantically_null(field, first_leaf, metadata, value_leaves) {
+        let keeps_object_presence = records_object_presence && field.is_nullable();
+        if !keeps_object_presence
+            && leaf_is_semantically_null(field, first_leaf, metadata, value_leaves)
+        {
             return None;
         }
         leaf_sources.push(first_leaf);
         return Some(field.clone());
     };
 
+    let first_child_records_presence =
+        first_child_records_object_presence(field, records_object_presence);
     let mut pruned_children = Vec::with_capacity(children.len());
     let mut child_first_leaf = first_leaf;
-    for child in children {
+    for (index, child) in children.iter().enumerate() {
         if let Some(child) = prune_null_leaves(
             child,
             child_first_leaf,
             leaf_sources,
             metadata,
             value_leaves,
+            first_child_records_presence && index == 0,
         ) {
             pruned_children.push(child);
         }
@@ -571,7 +610,7 @@ pub(crate) fn reconstruct_column_from_leaves(
                 }
             }
             if self.nullable && nulls.is_none() {
-                nulls = infer_nulls_from_children(&self.arrays);
+                nulls = infer_nulls_from_children(&self.fields, &self.arrays);
             }
             Arc::new(StructArray::new(self.fields, self.arrays, nulls))
         }
@@ -628,17 +667,19 @@ pub(crate) fn reconstruct_column_from_leaves(
     }
 }
 
-/// Infers a struct's null buffer from the presence of its child `arrays`.
+/// Infers a struct's null buffer from the presence of its child `arrays`,
+/// which were reconstructed under `fields`.
 ///
 /// A row is present when at least one child is present, so the mask is null
 /// exactly where every child is absent, and `None` when no such row exists. A
 /// child that is present in every row makes the struct present in every row,
-/// which ends the search. A struct child that carries no mask of its own has
-/// its presence inferred from its descendants by [`find_present_rows`].
-fn infer_nulls_from_children(arrays: &[ArrayRef]) -> Option<NullBuffer> {
+/// which ends the search. A required struct child carries no mask of its own
+/// and has its presence inferred from its descendants by
+/// [`find_present_rows`].
+fn infer_nulls_from_children(fields: &Fields, arrays: &[ArrayRef]) -> Option<NullBuffer> {
     let mut valid: Option<BooleanBuffer> = None;
-    for array in arrays {
-        let child = find_present_rows(array)?;
+    for (field, array) in fields.iter().zip(arrays) {
+        let child = find_present_rows(field, array)?;
         valid = Some(match valid {
             None => child,
             Some(valid) => &valid | &child,
@@ -647,22 +688,28 @@ fn infer_nulls_from_children(arrays: &[ArrayRef]) -> Option<NullBuffer> {
     valid.map(NullBuffer::new)
 }
 
-/// Finds the rows where `array` holds a value.
+/// Finds the rows where `array`, reconstructed under `field`, holds a value.
 ///
-/// A struct carrying a mask of its own is answered by it. One without has to be
+/// An array carrying a mask of its own is answered by it, and a nullable one
+/// without a mask is present in every row: a nullable struct settles its own
+/// presence when it is reconstructed, so an empty shredded object counts as
+/// present here even though none of its fields is. A required struct has to be
 /// answered by its descendants, because the struct that says whether a variant
 /// field is present sits above children that are themselves non-nullable, and a
 /// non-nullable child never carries a mask. What it has instead is its own
 /// children, one level further down, being null. This returns `None` when every
 /// row is present.
-fn find_present_rows(array: &ArrayRef) -> Option<BooleanBuffer> {
+fn find_present_rows(field: &Field, array: &ArrayRef) -> Option<BooleanBuffer> {
     if let Some(nulls) = array.nulls() {
         return Some(nulls.inner().clone());
     }
+    if field.is_nullable() {
+        return None;
+    }
     let structure = array.as_any().downcast_ref::<StructArray>()?;
     let mut valid: Option<BooleanBuffer> = None;
-    for child in structure.columns() {
-        let child = find_present_rows(child)?;
+    for (child_field, child) in structure.fields().iter().zip(structure.columns()) {
+        let child = find_present_rows(child_field, child)?;
         valid = Some(match valid {
             None => child,
             Some(valid) => &valid | &child,

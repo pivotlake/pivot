@@ -342,6 +342,79 @@ fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
     assert_eq!(actual, expected);
 }
 
+/// Writes `documents` into one file of `rows_per_group`-row groups and scans
+/// the bare `user` extract, returning each row as JSON (`None` for SQL NULL),
+/// sorted so the result does not depend on the order row groups arrive in.
+fn scan_user_extract(documents: &[&str], rows_per_group: usize) -> Vec<Option<String>> {
+    let files = write(vec![JsonItem(rows(documents))], rows_per_group);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("objects.parquet");
+    std::fs::write(&path, &files[0]).unwrap();
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+    let projection = dispatch::Projection::columns_with_extracts(
+        vec![0],
+        vec![Some(dispatch::VariantExtract {
+            path: vec!["user".to_string()],
+            as_type: None,
+        })],
+    );
+    let batches = crate::table_input(dispatch.dispatcher(), &Arc::new(table), projection, false)
+        .collect()
+        .unwrap();
+    dispatch.exit();
+
+    let mut users = Vec::new();
+    for batch in &batches {
+        let extracted = VariantArray::try_new(batch.column(0).as_ref()).unwrap();
+        let extracted = unshred_variant(&extracted).unwrap();
+        users.extend((0..extracted.len()).map(|row| {
+            extracted
+                .is_valid(row)
+                .then(|| extracted.value(row).to_json_string().unwrap())
+        }));
+    }
+    users.sort();
+    users
+}
+
+#[test]
+fn an_extract_distinguishes_empty_and_missing_shredded_objects() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let users = scan_user_extract(&documents, documents.len());
+
+    let expected = [None, Some(r#"{"id":1}"#), Some("{}")].map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+/// A row group holding only empty objects has nothing but nulls in every leaf
+/// under the path, and the objects are still there.
+#[test]
+fn an_extract_reads_empty_shredded_objects_from_a_row_group_of_their_own() {
+    let documents = [r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"];
+
+    let users = scan_user_extract(&documents, 1);
+
+    let expected = [None, Some(r#"{"id":1}"#), Some("{}")].map(|user| user.map(str::to_string));
+    assert_eq!(users, expected);
+}
+
+#[test]
+fn an_extract_keeps_empty_objects_nested_in_a_shredded_object() {
+    let documents = [
+        r#"{"user":{"address":{"city":"Oslo"}}}"#,
+        r#"{"user":{"address":{}}}"#,
+        r#"{"user":{}}"#,
+    ];
+
+    let users = scan_user_extract(&documents, documents.len());
+
+    let expected = [r#"{"address":{"city":"Oslo"}}"#, r#"{"address":{}}"#, "{}"]
+        .map(|user| Some(user.to_string()));
+    assert_eq!(users, expected);
+}
+
 /// Shredding never loses a document: the rows read back are the rows written,
 /// both the shredded fields and the ones left in the binary fallback.
 #[test]

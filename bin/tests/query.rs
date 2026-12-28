@@ -1796,6 +1796,48 @@ async fn insert_from_a_shredded_variant_reassembles_and_reshreds(#[future] conn:
     );
 }
 
+/// An empty object is a value: extracting it answers `{}`, where a document
+/// without the field answers NULL. One document gives `user` a field, so the
+/// file shreds `user` and the empty one is stored as an object with no fields.
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn extracting_an_empty_shredded_object_answers_an_empty_object(#[future] conn: Conn) {
+    let docs = [
+        r#"{"user":{}}"#,
+        r#"{"user":{"id":7}}"#,
+        r#"{"name":"bob"}"#,
+    ]
+    .map(String::from);
+    write_shredded_variant(&conn, "variant_empty_object", &docs).await;
+
+    let mut users = select_rows(&conn, "SELECT j->'user' FROM variant_empty_object").await;
+
+    users.sort();
+    assert_eq!(
+        users,
+        vec![
+            vec![None],
+            vec![Some(r#"{"id":7}"#.into())],
+            vec![Some("{}".into())],
+        ]
+    );
+}
+
+/// A lone document whose field is an empty object: nothing earns a typed leaf,
+/// and the extraction still answers the object.
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
+async fn extracting_an_empty_object_from_a_lone_document(#[future] conn: Conn) {
+    let docs = [r#"{"user":{}}"#.to_string()];
+    write_shredded_variant(&conn, "variant_lone_empty_object", &docs).await;
+
+    let users = select_rows(&conn, "SELECT j->'user' FROM variant_lone_empty_object").await;
+
+    assert_eq!(users, vec![vec![Some("{}".into())]]);
+}
+
 /// Dot access is the syntax DuckDB folds into the scan's projection, so this
 /// query reaches the reader as a pushed-down path rather than as an expression
 /// above the scan. It has to answer exactly what the arrow syntax answers.

@@ -645,6 +645,60 @@ fn bare_extraction_of_a_shredded_object_renders_json(mut testing_planner: Testin
     assert_eq!(got, vec![Some(r#"{"id":7}"#)]);
 }
 
+/// An empty object is a value, not a missing path: extracting it from a file
+/// that keeps the document in the binary fallback renders `{}`.
+#[rstest]
+fn bare_extraction_of_an_empty_object_renders_json(mut testing_planner: TestingPlanner) {
+    docs_table(&mut testing_planner, vec![r#"{"user":{}}"#]);
+
+    let rows = run(&mut testing_planner, "SELECT d->'user' AS u FROM docs");
+
+    let got: Vec<Option<&str>> = rows.iter().map(|r| r["u"].as_str()).collect();
+    assert_eq!(got, vec![Some("{}")]);
+}
+
+/// A shredded object with none of its fields is still an object: when every
+/// row of the file holds one, all the leaves under the path are null, yet the
+/// extraction renders `{}` for each row.
+#[rstest]
+fn bare_extraction_of_an_empty_shredded_object_renders_json(mut testing_planner: TestingPlanner) {
+    shredded_docs_table(
+        &mut testing_planner,
+        vec![r#"{"user":{}}"#, r#"{"user":{}}"#],
+        "user.id",
+        &DataType::Int64,
+    );
+
+    let rows = run(&mut testing_planner, "SELECT d->'user' AS u FROM docs");
+
+    let got: Vec<Option<&str>> = rows.iter().map(|r| r["u"].as_str()).collect();
+    assert_eq!(got, vec![Some("{}"), Some("{}")]);
+}
+
+/// Empty, missing and populated shredded objects in one file each keep their
+/// own meaning under an extraction.
+#[rstest]
+fn bare_extraction_distinguishes_empty_and_missing_shredded_objects(
+    mut testing_planner: TestingPlanner,
+) {
+    shredded_docs_table(
+        &mut testing_planner,
+        vec![
+            r#"{"user":{"id":7}}"#,
+            r#"{"user":{}}"#,
+            r#"{"name":"bob"}"#,
+        ],
+        "user.id",
+        &DataType::Int64,
+    );
+
+    let rows = run(&mut testing_planner, "SELECT d->'user' AS u FROM docs");
+
+    let mut got: Vec<Option<&str>> = rows.iter().map(|r| r["u"].as_str()).collect();
+    got.sort();
+    assert_eq!(got, vec![None, Some(r#"{"id":7}"#), Some("{}")]);
+}
+
 /// A filtered LIMIT over whole documents spanning differently-shredded files:
 /// the limit gathers raw variant batches whose physical struct layouts differ
 /// per file, which no operator may try to concatenate.

@@ -14,7 +14,9 @@ use crate::reading::decoding::leaf_decoders::{
     AbsentLeafDecoder, BooleanLeafDecoder, BytesViewDecoder, LeafDecoder, PrimitiveLeafDecoder,
     TimestampMicrosecondLeafDecoder, decimal_decoder,
 };
-use crate::types::leaves::{OutputRead, reconstruct_column_from_leaves};
+use crate::types::leaves::{
+    OutputRead, first_child_records_object_presence, reconstruct_column_from_leaves,
+};
 use crate::types::metadata::ColumnChunkMeta;
 use crate::types::table::{REPEATED_LEAF_TYPE, unshredded_variant_fields};
 use arrow_array::types::{
@@ -251,13 +253,7 @@ impl ColumnDecoder {
         let mut fields = vec![(&self.pre_transform_field, false)];
         while let Some((field, first_in_object)) = fields.pop() {
             if let DataType::Struct(children) = field.data_type() {
-                // Required wrappers add no definition level. Follow their
-                // first child until we reach the object's first leaf.
-                let track_first = if field.is_nullable() {
-                    field.name() == "typed_value"
-                } else {
-                    first_in_object
-                };
+                let track_first = first_child_records_object_presence(field, first_in_object);
                 for (index, child) in children.iter().enumerate().rev() {
                     fields.push((child, track_first && index == 0));
                 }
