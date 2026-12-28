@@ -89,9 +89,9 @@ pub use crate::duckdb_bridge::ffi::ScalarFunctionDef;
 
 /// One planning transaction's binder: resolves table names against the
 /// snapshot the transaction was opened on, so everything a single plan binds
-/// comes from one consistent view of the catalog. Table-function signatures
-/// are static planner registrations, but each invocation binds through this
-/// transaction.
+/// comes from one consistent view of the catalog. The signatures of built-in
+/// table functions are static planner registrations, but each invocation binds
+/// through this transaction.
 pub trait DuckDBTransaction: Send + Sync {
     /// Given a scalar function name (e.g. `drop_cache`), return its binding
     /// signature. Names the transaction doesn't define return `None` and
@@ -119,8 +119,13 @@ pub trait DuckDBTransaction: Send + Sync {
         name: &str,
     ) -> Result<Option<Box<dyn DuckDBTable>>>;
 
-    /// Bind a globally registered table-function invocation through the
-    /// current query transaction.
+    /// The names and types of the arguments of the table function `name`, if it
+    /// is not registered globally but the transaction has it. Default: none.
+    fn table_function_arguments(&self, _name: &str) -> Result<Option<Vec<DuckDBColumn>>> {
+        Ok(None)
+    }
+
+    /// Bind a table-function invocation through the current query transaction.
     fn bind_table_function(
         &self,
         _name: &str,
@@ -228,6 +233,17 @@ pub(crate) fn catalog_get_table(
             },
         },
     )
+}
+
+pub(crate) fn catalog_get_table_function(
+    transaction: &TransactionContext,
+    name: &str,
+) -> Result<ffi::CatalogGetTableFunctionResult> {
+    let arguments = transaction.transaction.table_function_arguments(name)?;
+    Ok(ffi::CatalogGetTableFunctionResult {
+        found: arguments.is_some(),
+        arguments: arguments.unwrap_or_default(),
+    })
 }
 
 pub(crate) fn catalog_bind_table_function(

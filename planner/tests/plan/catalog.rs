@@ -5,7 +5,10 @@ use insta::assert_snapshot;
 use planner::catalog::{BoundTable, CatalogTransaction, Column, TableReference, TableRevision};
 use planner::expression::Expression;
 use planner::types::Type;
-use planner::{DEFAULT_DATASTORE_NAME, DEFAULT_SCHEMA_NAME, Planner};
+use planner::{
+    DEFAULT_DATASTORE_NAME, DEFAULT_SCHEMA_NAME, Planner, ScalarValue, TableFunction,
+    TableFunctionSignature, built_in_table_function,
+};
 
 #[allow(unused_imports)]
 use crate::common::*;
@@ -85,6 +88,7 @@ impl BoundTable for RecordingTable {
 #[derive(Debug)]
 struct RecordingCatalog {
     tables: Vec<RecordingTable>,
+    function: Option<Arc<NumbersBelow>>,
 }
 
 impl RecordingCatalog {
@@ -109,6 +113,16 @@ impl CatalogTransaction for RecordingCatalog {
             .map(|table| Box::new(table.clone()) as Box<dyn BoundTable>))
     }
 
+    fn find_table_function(
+        &self,
+        name: &str,
+    ) -> planner::catalog::Result<Option<Arc<dyn TableFunction>>> {
+        let function = self.function.clone();
+        Ok(function
+            .filter(|function| function.name().eq_ignore_ascii_case(name))
+            .map(|function| function as Arc<dyn TableFunction>))
+    }
+
     fn table_revision(
         &self,
         reference: &TableReference,
@@ -126,6 +140,7 @@ impl RecordingCatalog {
     fn begin_transaction(&self) -> Arc<dyn CatalogTransaction> {
         Arc::new(RecordingCatalog {
             tables: self.tables.clone(),
+            function: self.function.clone(),
         })
     }
 }
@@ -155,7 +170,10 @@ fn build_planner(table: RecordingTable) -> (Planner, Arc<RecordingCatalog>) {
 }
 
 fn build_planner_over(tables: Vec<RecordingTable>) -> (Planner, Arc<RecordingCatalog>) {
-    let catalog = Arc::new(RecordingCatalog { tables });
+    let catalog = Arc::new(RecordingCatalog {
+        tables,
+        function: None,
+    });
     (
         Planner::from_datastore_names(
             vec![DEFAULT_DATASTORE_NAME.to_string()],
@@ -373,4 +391,59 @@ fn filter_above_a_cte_union_all_is_pushed_into_each_table() {
           Projection(a:Int32)
             Input([a:Int32])
     ");
+}
+
+/// A function that only this catalog has: `range`, with a DECIMAL that says where it ends.
+#[derive(Debug)]
+struct NumbersBelow;
+
+impl TableFunction for NumbersBelow {
+    fn name(&self) -> &str {
+        "numbers_below"
+    }
+
+    fn signatures(&self) -> Vec<TableFunctionSignature> {
+        vec![TableFunctionSignature {
+            arguments: vec![Type::Decimal {
+                precision: 18,
+                scale: 3,
+            }],
+        }]
+    }
+
+    fn bind(
+        &self,
+        arguments: &[ScalarValue],
+        transaction: &dyn CatalogTransaction,
+    ) -> planner::catalog::Result<Box<dyn BoundTable>> {
+        let [
+            ScalarValue::Decimal {
+                value, scale: 3, ..
+            },
+        ] = arguments
+        else {
+            panic!("{arguments:?}");
+        };
+        let range = built_in_table_function("range").unwrap();
+        range.bind(&[ScalarValue::Int64(*value as i64 / 1000)], transaction)
+    }
+}
+
+#[test]
+fn a_query_can_call_a_function_of_the_catalog() {
+    let (mut planner, mut catalog) = build_planner_over(Vec::new());
+    Arc::get_mut(&mut catalog).unwrap().function = Some(Arc::new(NumbersBelow));
+
+    let plan = plan_sql(
+        &mut planner,
+        &catalog,
+        "SELECT * FROM Numbers_Below(2.5) t(number)",
+    );
+    let unknown = plan_sql(&mut planner, &catalog, "SELECT * FROM numbers_above(2.5)");
+
+    assert_snapshot!(plan.unwrap().to_string(), @"
+    Projection(number:Int64)
+      TableFunctionScan(numbers_below(2500 as DECIMAL(18,3)))
+    ");
+    assert!(unknown.unwrap_err().to_string().contains("numbers_above"));
 }
