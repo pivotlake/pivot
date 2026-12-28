@@ -66,11 +66,18 @@ pub fn bind_read_parquet(
 }
 
 #[derive(Debug, Clone)]
-struct ExternalParquetTable {
+pub(crate) struct ExternalParquetTable {
     location: String,
     columns: Vec<Column>,
     parquet: Arc<ParquetTable>,
     predicates: Vec<PushedPredicate>,
+}
+
+impl ExternalParquetTable {
+    /// The row groups a scan of this table reads.
+    pub(crate) fn select_row_groups(&self) -> Arc<ParquetTable> {
+        Arc::new(self.parquet.prune_row_groups(&self.predicates))
+    }
 }
 
 impl BoundTable for ExternalParquetTable {
@@ -105,7 +112,7 @@ impl BoundTable for ExternalParquetTable {
         emit_row_group_metadata: bool,
     ) -> CatalogResult<RecordBatchOperatorSpec> {
         let equality_predicates = crate::equality_predicates(&self.predicates);
-        let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));
+        let parquet = self.select_row_groups();
         // Only a query with live stats is told how many row groups the
         // files hold and which of them that removed.
         if dispatcher.live_stats_enabled() {
@@ -148,11 +155,7 @@ impl BoundTable for ExternalParquetTable {
         // so the fetch must rebuild exactly the view used by compile_scan.
         // Dynamic filters only skip groups within that stable view and do not
         // renumber them.
-        Ok(materialize(
-            input,
-            Arc::new(self.parquet.prune_row_groups(&self.predicates)),
-            projection,
-        ))
+        Ok(materialize(input, self.select_row_groups(), projection))
     }
 
     fn pushdown_filter(&mut self, filter: Expression) -> CatalogResult<bool> {

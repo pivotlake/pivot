@@ -79,6 +79,10 @@ pub struct DecoderFactory {
     /// Whether to append row-group-id and row-index metadata columns to each
     /// output batch (used by the materializer path).
     pub add_row_group_metadata: bool,
+    /// Whether to leave out rows that fail a pushed-down equality constant,
+    /// where the column's encoding makes that cheap to find out. An operator
+    /// that finds a row by how many came before it needs all of them.
+    pub drop_failing_rows: bool,
     /// The worker's allocator for decoded batches.
     pub allocator: Arc<WorkerAllocator>,
 }
@@ -90,6 +94,7 @@ impl UnaryFactory<DecodeRange, RecordBatch> for DecoderFactory {
         Built::new(Decoder::new(
             self.batch_size,
             self.add_row_group_metadata,
+            self.drop_failing_rows,
             self.allocator,
         ))
     }
@@ -118,12 +123,14 @@ pub struct Decoder {
     /// Decoders kept for the next range of the same read request.
     idle: Vec<RowGroupDecoder>,
     add_row_group_metadata: bool,
+    drop_failing_rows: bool,
 }
 
 impl Decoder {
     pub fn new(
         batch_size: usize,
         add_row_group_metadata: bool,
+        drop_failing_rows: bool,
         allocator: Arc<WorkerAllocator>,
     ) -> Self {
         Self {
@@ -132,6 +139,7 @@ impl Decoder {
             active: None,
             idle: Vec::new(),
             add_row_group_metadata,
+            drop_failing_rows,
         }
     }
 
@@ -200,8 +208,13 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
             .position(|idle| idle.request_id() == request_id)
         {
             Some(pos) => self.idle.swap_remove(pos),
-            None => RowGroupDecoder::new(&range, self.batch_size, self.add_row_group_metadata)
-                .map_err(crate::op_err)?,
+            None => RowGroupDecoder::new(
+                &range,
+                self.batch_size,
+                self.add_row_group_metadata,
+                self.drop_failing_rows,
+            )
+            .map_err(crate::op_err)?,
         };
         decoder.attach(range).map_err(crate::op_err)?;
         self.active = Some(decoder);
@@ -475,7 +488,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn new_decoder(batch_size: usize) -> Decoder {
-        Decoder::new(batch_size, false, Arc::new(WorkerAllocator::new()))
+        Decoder::new(batch_size, false, true, Arc::new(WorkerAllocator::new()))
     }
 
     /// Cuts `pages` into ranges.
@@ -617,7 +630,7 @@ pub(crate) mod tests {
             10,
         );
         let last = make_data_page(metadata, 0, encode_i32s(&[15, 16, 17, 18, 19]), 5, 1, 15);
-        let decoder = Decoder::new(1024, true, Arc::new(WorkerAllocator::new()));
+        let decoder = Decoder::new(1024, true, true, Arc::new(WorkerAllocator::new()));
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![last, first]);
         let batches = run_unary_to_completion(decoder, ranges);
@@ -791,7 +804,7 @@ pub(crate) mod tests {
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
         let out = run_unary_to_completion(
-            Decoder::new(2, true, Arc::new(WorkerAllocator::new())),
+            Decoder::new(2, true, true, Arc::new(WorkerAllocator::new())),
             ranges,
         );
 
@@ -813,7 +826,7 @@ pub(crate) mod tests {
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), vec![page]);
         let out = run_unary_to_completion(
-            Decoder::new(2, true, Arc::new(WorkerAllocator::new())),
+            Decoder::new(2, true, true, Arc::new(WorkerAllocator::new())),
             ranges,
         );
 

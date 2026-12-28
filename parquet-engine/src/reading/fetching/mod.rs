@@ -132,6 +132,8 @@ where
 }
 mod delete_reads;
 mod fetcher;
+mod listed_reads;
+pub use listed_reads::{ListedReadsFactory, split_reads_by_expected_need};
 mod release_order;
 pub(crate) use release_order::ReleaseOrder;
 

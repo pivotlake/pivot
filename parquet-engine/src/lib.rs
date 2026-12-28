@@ -51,9 +51,10 @@ pub use external::bind_read_parquet;
 pub(crate) mod reading;
 pub use reading::scan_live_stats;
 pub use reading::{
-    ColumnDecoderError, DecodeRange, DecoderFactory, DecompressorError, DecompressorFactory,
-    InMemoryInjectorFactory, IndexerFactory, MaterializerFactory, RangeCutterFactory,
-    RowGroupFetcherFactory, ScanEqualityPredicate, WorkerAllocator, materialize, table_input,
+    ColumnDecoderError, DecodeRange, Decoder, DecoderFactory, DecompressorError,
+    DecompressorFactory, InMemoryInjectorFactory, IndexerFactory, ListedReadsFactory,
+    MaterializerFactory, RangeCutter, RangeCutterFactory, RowGroupFetcherFactory,
+    ScanEqualityPredicate, WorkerAllocator, materialize, split_reads_by_expected_need, table_input,
     table_input_with_filter, table_input_with_filter_and_eq_predicates,
 };
 
@@ -70,7 +71,9 @@ pub use metadata::{
 mod pushdown;
 mod table_binding;
 pub use pushdown::{PushedPredicate, equality_predicates};
-pub use table_binding::{ParquetBackedTable, ParquetTableBinding, ScanSelection};
+pub use table_binding::{
+    ParquetBackedTable, ParquetTableBinding, ScanSelection, load_scanned_row_groups,
+};
 
 mod row_group_stats;
 pub use row_group_stats::{
