@@ -246,17 +246,21 @@ promise_lanes! {
         left: uint8x16_t,
         right: uint8x16_t,
     ) -> uint32x4_t: u32x4[i < 4] = {
-        u32x4(sum)[i].wrapping_add((u8x16(left)[4 * i] as u32 * u8x16(right)[4 * i] as u32
-            + u8x16(left)[4 * i + 1] as u32 * u8x16(right)[4 * i + 1] as u32
-            + u8x16(left)[4 * i + 2] as u32 * u8x16(right)[4 * i + 2] as u32
-            + u8x16(left)[4 * i + 3] as u32 * u8x16(right)[4 * i + 3] as u32) as u32)
+        u32x4(sum)[i].wrapping_add(
+            (u8x16(left)[4 * i] as ExactNumber * u8x16(right)[4 * i] as ExactNumber
+            + u8x16(left)[4 * i + 1] as ExactNumber * u8x16(right)[4 * i + 1] as ExactNumber
+            + u8x16(left)[4 * i + 2] as ExactNumber * u8x16(right)[4 * i + 2] as ExactNumber
+            + u8x16(left)[4 * i + 3] as ExactNumber * u8x16(right)[4 * i + 3] as ExactNumber) as u32,
+        )
     }
     /// Multiplies the four bytes of each lane, and adds the products to that of `sum`.
     fn vdotq_s32(sum: int32x4_t, left: int8x16_t, right: int8x16_t) -> int32x4_t: i32x4[i < 4] = {
-        i32x4(sum)[i].wrapping_add((i8x16(left)[4 * i] as i32 * i8x16(right)[4 * i] as i32
-            + i8x16(left)[4 * i + 1] as i32 * i8x16(right)[4 * i + 1] as i32
-            + i8x16(left)[4 * i + 2] as i32 * i8x16(right)[4 * i + 2] as i32
-            + i8x16(left)[4 * i + 3] as i32 * i8x16(right)[4 * i + 3] as i32) as i32)
+        i32x4(sum)[i].wrapping_add(
+            (i8x16(left)[4 * i] as ExactNumber * i8x16(right)[4 * i] as ExactNumber
+            + i8x16(left)[4 * i + 1] as ExactNumber * i8x16(right)[4 * i + 1] as ExactNumber
+            + i8x16(left)[4 * i + 2] as ExactNumber * i8x16(right)[4 * i + 2] as ExactNumber
+            + i8x16(left)[4 * i + 3] as ExactNumber * i8x16(right)[4 * i + 3] as ExactNumber) as i32,
+        )
     }
 }
 

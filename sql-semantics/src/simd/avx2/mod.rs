@@ -28,7 +28,7 @@ pub use core::arch::x86_64::{__m256, __m256d, __m256i};
 pub use positions::*;
 use vstd::prelude::*;
 
-#[cfg(all(not(verus_only), not(target_feature = "avx2")))]
+#[cfg(not(any(verus_only, doc, target_feature = "avx2")))]
 compile_error!("pivot is compiled for processors with AVX2, see .cargo/config.toml");
 
 declare_registers! {

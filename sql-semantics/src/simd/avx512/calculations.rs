@@ -215,9 +215,11 @@ promise_lanes! {
         left: __m512i,
         right: __m512i,
     ) -> __m512i: i32x16[i < 16] = {
-        i32x16(sum)[i].wrapping_add((u8x64(left)[4 * i] as i32 * i8x64(right)[4 * i] as i32
-            + u8x64(left)[4 * i + 1] as i32 * i8x64(right)[4 * i + 1] as i32
-            + u8x64(left)[4 * i + 2] as i32 * i8x64(right)[4 * i + 2] as i32
-            + u8x64(left)[4 * i + 3] as i32 * i8x64(right)[4 * i + 3] as i32) as i32)
+        i32x16(sum)[i].wrapping_add(
+            (u8x64(left)[4 * i] as ExactNumber * i8x64(right)[4 * i] as ExactNumber
+            + u8x64(left)[4 * i + 1] as ExactNumber * i8x64(right)[4 * i + 1] as ExactNumber
+            + u8x64(left)[4 * i + 2] as ExactNumber * i8x64(right)[4 * i + 2] as ExactNumber
+            + u8x64(left)[4 * i + 3] as ExactNumber * i8x64(right)[4 * i + 3] as ExactNumber) as i32,
+        )
     }
 }
