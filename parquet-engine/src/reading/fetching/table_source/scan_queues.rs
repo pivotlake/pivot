@@ -364,7 +364,7 @@ impl ScanQueues {
         let is_pruned = self
             .filter
             .as_ref()
-            .is_some_and(|filter| !filter(row_group));
+            .is_some_and(|filter| !filter.keeps(row_group));
         if is_pruned {
             custom_stat_sender.report(ROW_GROUP_PRUNED_BY_DYNAMIC_FILTER, || {
                 row_group.describe_for_live_stats()

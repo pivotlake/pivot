@@ -111,8 +111,7 @@ fn row_group_filter_skips_rejected_groups() {
     let (_dir, table) = row_group_per_three(&dispatch, &[100, 101, 102, 1, 2, 3, 200, 201, 202]);
 
     // Keep only groups whose min is >= 100 — i.e. prune the middle [1,2,3] group.
-    let filter: RowGroupFilter =
-        Arc::new(|rg: &RowGroupMetadata| min_i64(rg, 0).unwrap_or(0) >= 100);
+    let filter = RowGroupFilter::new(|row_group| min_i64(row_group, 0).unwrap_or(0) >= 100);
 
     let results =
         table_input_with_filter(&dispatch, &table, Projection::all(1), false, Some(filter))
@@ -166,8 +165,8 @@ fn plain_and_ordered_scans_over_many_workers_skip_the_same_rejected_groups() {
     let dispatch = dispatch(8);
     let files = files_of_repeating_values();
     let (_dir, table) = files_of_a_row_group_per_three(&dispatch, &files);
-    let keeps_a_min_of_at_least_20: RowGroupFilter =
-        Arc::new(|row_group: &RowGroupMetadata| min_i64(row_group, 0).unwrap() >= 20);
+    let keeps_a_min_of_at_least_20 =
+        RowGroupFilter::new(|row_group: &RowGroupMetadata| min_i64(row_group, 0).unwrap() >= 20);
 
     let scans = [
         None,

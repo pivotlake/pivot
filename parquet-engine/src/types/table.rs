@@ -1628,7 +1628,7 @@ mod tests {
             };
             let top_n = table.build_row_group_filter(vec![top_n]).unwrap();
             let kept_by_filter = table.prune_row_groups(&above_hundred).row_groups().len();
-            (kept_by_filter, top_n(&table.row_groups()[0]))
+            (kept_by_filter, top_n.keeps(&table.row_groups()[0]))
         });
 
         assert_eq!(of_uncounted, (1, true));

@@ -325,7 +325,7 @@ impl Nullary<RecordBatch> for EmptyProjectionScan {
         };
         // A pruned row group contributes no rows; skip without emitting.
         if let Some(filter) = &self.filter
-            && !filter(row_group.get_metadata())
+            && !filter.keeps(row_group.get_metadata())
         {
             return Ok(WorkStatus::Ran);
         }

@@ -32,7 +32,7 @@ impl ParquetTable {
             return None;
         }
         let nan_free_columns = self.nan_free_columns();
-        Some(Arc::new(move |row_group: &RowGroupMetadata| -> bool {
+        Some(RowGroupFilter::new(move |row_group| {
             for pred in &predicates {
                 let Some(constant) = pred.slot.boundary() else {
                     continue;
@@ -62,7 +62,19 @@ impl ParquetTable {
 /// row group is pulled (e.g. a Top-N or other producer above the scan pruning
 /// against a live boundary). Returning `false` skips the row group; ignoring it
 /// is always correct, just without the optimization.
-pub type RowGroupFilter = Arc<dyn Fn(&RowGroupMetadata) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub struct RowGroupFilter(Arc<dyn Fn(&RowGroupMetadata) -> bool + Send + Sync>);
+
+impl RowGroupFilter {
+    pub fn new<F: Fn(&RowGroupMetadata) -> bool + Send + Sync + 'static>(keeps: F) -> Self {
+        Self(Arc::new(keeps))
+    }
+
+    /// Whether the row group may hold a row that is needed.
+    pub fn keeps(&self, row_group: &RowGroupMetadata) -> bool {
+        (self.0)(row_group)
+    }
+}
 
 /// The order in which a scan should hand out row groups when a Top-N publishes a
 /// dynamic boundary on `column_idx`. Stealing the most-promising row groups
