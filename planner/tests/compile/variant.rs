@@ -699,6 +699,45 @@ fn bare_extraction_distinguishes_empty_and_missing_shredded_objects(
     assert_eq!(got, vec![None, Some(r#"{"id":7}"#), Some("{}")]);
 }
 
+/// A file that shreds every field its objects hold says nothing about any
+/// other field, so one read under the object beside the object itself is NULL.
+#[rstest]
+fn extraction_under_a_fully_shredded_object_reads_null(mut testing_planner: TestingPlanner) {
+    shredded_docs_table(
+        &mut testing_planner,
+        vec![r#"{"user":{"id":7}}"#],
+        "user.id",
+        &DataType::Int64,
+    );
+
+    let rows = run(
+        &mut testing_planner,
+        "SELECT d->'user' AS u, d->'user'->'address' AS a FROM docs",
+    );
+
+    assert_eq!(rows[0]["u"].as_str(), Some(r#"{"id":7}"#));
+    assert!(rows[0]["a"].is_null());
+}
+
+/// A filter on a field no object in the file holds matches no row, while the
+/// query still returns the object it selects.
+#[rstest]
+fn filters_on_a_field_absent_from_a_fully_shredded_object(mut testing_planner: TestingPlanner) {
+    shredded_docs_table(
+        &mut testing_planner,
+        vec![r#"{"user":{"id":7}}"#],
+        "user.id",
+        &DataType::Int64,
+    );
+
+    let rows = run(
+        &mut testing_planner,
+        "SELECT d->'user' AS u FROM docs WHERE CAST(d->'user'->'name' AS VARCHAR) = 'a'",
+    );
+
+    assert!(rows.is_empty());
+}
+
 /// A filtered LIMIT over whole documents spanning differently-shredded files:
 /// the limit gathers raw variant batches whose physical struct layouts differ
 /// per file, which no operator may try to concatenate.
