@@ -109,6 +109,16 @@ impl DecodeRange {
         self.0.rows.clone()
     }
 
+    /// Which of the rows that the request selects these are, where 0 is the
+    /// first one.
+    pub fn rows_of_request(&self) -> Range<u32> {
+        let Range { start, end } = self.0.rows;
+        match self.0.metadata.selection() {
+            RowSelection::Range(selected) => start - selected.start..end - selected.start,
+            RowSelection::All | RowSelection::Indices(_) => start..end,
+        }
+    }
+
     pub fn column(&self, leaf: usize) -> &RangeColumn {
         &self.0.columns[leaf]
     }

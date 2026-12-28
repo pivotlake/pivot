@@ -21,7 +21,7 @@ use super::types::metadata::RowGroupMetadata;
 use super::types::table::ParquetTable;
 use crate::ScanEqualityPredicate;
 use crate::scan_live_stats::ROW_GROUP_PRUNED_BY_STATISTICS;
-use dispatch::DataFlowDispatcher;
+use dispatch::{DataFlowDispatcher, VariantExtract};
 
 /// A single-column constant comparison offered by DuckDB during filter
 /// pushdown. Parquet-backed bindings record it and apply it when they compile,
@@ -87,6 +87,39 @@ impl PushedPredicate {
                 .collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// `column <compare_type> value`, where `value` has the type of the column.
+    pub fn on_column(
+        column_idx: usize,
+        compare_type: CompareType,
+        value: Scalar<ArrayRef>,
+    ) -> Self {
+        Self {
+            column_idx,
+            path: JsonPath::default(),
+            as_type: None,
+            compare_type,
+            value,
+        }
+    }
+
+    /// The value that `extract` reads out of the variant in a column, compared with `value`. That
+    /// has the type which the extract casts to.
+    pub fn on_extract(
+        column_idx: usize,
+        extract: &VariantExtract,
+        compare_type: CompareType,
+        value: Scalar<ArrayRef>,
+    ) -> Self {
+        let as_type = extract.as_type.clone();
+        Self {
+            column_idx,
+            path: extract.path.clone(),
+            as_type: Some(as_type.expect("a variant that is not cast cannot be compared")),
+            compare_type,
+            value,
         }
     }
 
