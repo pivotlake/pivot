@@ -50,6 +50,13 @@ Tables can be qualified as `datastore.schema.table`. An unqualified table
 name uses the default datastore and schema. System tables use two-part names,
 such as `system.tables`.
 
+Use `COALESCE` to return the first non-null argument in each row. When
+all arguments are null, the result is `NULL`.
+
+```sql
+SELECT coalesce(nickname, name, 'Guest') AS display_name FROM customers;
+```
+
 ## Unnesting a list
 
 `unnest` in the select list repeats each input row once per element of a

@@ -26,9 +26,13 @@ fn an_unreachable_catalog_fails_the_open() {
     let target = iceberg_target(format!("http://127.0.0.1:{port}"));
     let runtime = build_runtime();
 
-    let result = runtime.block_on(async {
-        ShellInstance::open_with_resources(&target, 1, 32, None, DEFAULT_REFRESH_INTERVAL)
-    });
+    let result = runtime.block_on(ShellInstance::open_with_resources(
+        &target,
+        1,
+        32,
+        None,
+        DEFAULT_REFRESH_INTERVAL,
+    ));
 
     let error = match result {
         Ok(_) => panic!("the shell opened over a catalog nobody serves"),
@@ -50,9 +54,13 @@ fn the_shell_reads_and_writes_a_catalog_table() {
     let target = iceberg_target(fixture.uri.clone());
     let runtime = build_runtime();
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(&target, 1, 32, None, DEFAULT_REFRESH_INTERVAL)
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &target,
+            1,
+            32,
+            None,
+            DEFAULT_REFRESH_INTERVAL,
+        ))
         .unwrap();
 
     let empty = runtime
@@ -108,10 +116,8 @@ fn iceberg_target(catalog_uri: String) -> ShellTarget {
     })
 }
 
-/// The catalog client blocks on the ambient runtime, which must be
-/// multi-threaded for that.
 fn build_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()

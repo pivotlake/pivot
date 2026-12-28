@@ -45,7 +45,9 @@ fn vacuum(db: &Database, now_ms: u64) {
 
 /// One vacuum round, with the first error a table's cleanup failed with.
 fn try_vacuum(db: &Database, now_ms: u64) -> datastore_pivotlake::Result<()> {
-    Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())).vacuum_all(now_ms)
+    db.runtime.block_on(
+        Arc::new(Vacuumer::new(DEFAULT_VACUUM_POLL, db.datastore.clone())).vacuum_all(now_ms),
+    )
 }
 
 const THIRTY_DAYS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -82,15 +84,16 @@ fn retire_only_file(db: &Database) -> (String, String, String) {
     let directory = db.table_directory("t");
     let first = live_data_file_names(&db.root_uri(), &directory).unwrap()[0].clone();
     let bytes = std::fs::read(db.table_path("t").join(&first)).unwrap();
-    commit_external_replace(
-        &db.root_uri(),
-        &directory,
-        &[&first],
-        "b.parquet",
-        &bytes,
-        1,
-    )
-    .unwrap();
+    db.runtime
+        .block_on(commit_external_replace(
+            &db.root_uri(),
+            &directory,
+            &[&first],
+            "b.parquet",
+            &bytes,
+            1,
+        ))
+        .unwrap();
     (directory, first, "b.parquet".to_string())
 }
 
@@ -197,8 +200,25 @@ fn routine_cleanup_refuses_a_table_with_a_tag_and_leaves_its_snapshots_and_files
     let bytes = std::fs::read(db.table_path("t").join(&tagged_file)).unwrap();
     tag_current_snapshot(&db.root_uri(), &directory, "release").unwrap();
     let (root, replaced) = (db.root_uri(), [tagged_file.as_str()]);
-    commit_external_replace(&root, &directory, &replaced, "b.parquet", &bytes, 1).unwrap();
-    commit_external_append(&root, &directory, "c.parquet", &bytes, 1).unwrap();
+    db.runtime
+        .block_on(commit_external_replace(
+            &root,
+            &directory,
+            &replaced,
+            "b.parquet",
+            &bytes,
+            1,
+        ))
+        .unwrap();
+    db.runtime
+        .block_on(commit_external_append(
+            &root,
+            &directory,
+            "c.parquet",
+            &bytes,
+            1,
+        ))
+        .unwrap();
     let metadata_dir = db.table_path("t").join("metadata");
     let objects_before = names_in(&metadata_dir);
 
@@ -349,7 +369,16 @@ fn routine_cleanup_deletes_nothing_of_a_snapshot_when_an_expired_manifest_list_c
     let retired = live_data_file_names(&db.root_uri(), &directory).unwrap()[0].clone();
     let bytes = std::fs::read(db.table_path("t").join(&retired)).unwrap();
     let (root, replaced) = (db.root_uri(), [retired.as_str()]);
-    commit_external_replace(&root, &directory, &replaced, "b.parquet", &bytes, 1).unwrap();
+    db.runtime
+        .block_on(commit_external_replace(
+            &root,
+            &directory,
+            &replaced,
+            "b.parquet",
+            &bytes,
+            1,
+        ))
+        .unwrap();
     std::fs::remove_file(metadata_dir.join(&first_manifest_list)).unwrap();
     let mut snapshot_objects_before = names_in(&metadata_dir);
     snapshot_objects_before.retain(|name| name.ends_with(".avro"));
@@ -465,14 +494,15 @@ fn metadata_versions_inside_the_window_are_kept_however_old_the_store_dates_thei
         std::fs::read(db.table_path("t").join(first)).unwrap()
     };
     for version in 0..3 {
-        commit_external_append(
-            &db.root_uri(),
-            &directory,
-            &format!("x{version}.parquet"),
-            &bytes,
-            1,
-        )
-        .unwrap();
+        db.runtime
+            .block_on(commit_external_append(
+                &db.root_uri(),
+                &directory,
+                &format!("x{version}.parquet"),
+                &bytes,
+                1,
+            ))
+            .unwrap();
     }
     for name in names_in(&db.table_path("t").join("metadata")) {
         backdate_by(&db.table_path("t").join("metadata").join(name), THIRTY_DAYS);

@@ -22,6 +22,7 @@ impl DuckDBTable for CountingTable {
             duckdb_logical_type_id: LogicalTypeId::INTEGER as u8,
             decimal_width: 0,
             decimal_scale: 0,
+            nested_type: Vec::new(),
         }]
     }
 

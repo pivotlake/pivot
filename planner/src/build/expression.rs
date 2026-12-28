@@ -47,6 +47,14 @@ impl Expression {
             DuckExpression::AggregateFunc(a) => {
                 Expression::AggregateFunc(AggregateFunc::from_handle(a)?)
             }
+            DuckExpression::Coalesce(call) => Expression::Function(Function::Coalesce {
+                arguments: call
+                    .children()?
+                    .into_iter()
+                    .map(Expression::from_handle)
+                    .collect::<Result<_, _>>()?,
+                return_type: type_from_logical(e.return_type()?)?,
+            }),
             DuckExpression::Function(f) => Expression::Function(Function::from_handle(f)?),
             // `NOT IN` is the same operator negated; SQL's three-valued NOT
             // rides the [`Not`] wrapper.
@@ -331,7 +339,13 @@ impl AggregateFunc {
                 return_type,
                 function,
             )?)),
-            "first" => Ok(AggregateFunc::First(numeric_aggregate(
+            // `arbitrary` is DuckDB's other name for `first`.
+            "first" | "arbitrary" => Ok(AggregateFunc::First(numeric_aggregate(
+                params,
+                return_type,
+                function,
+            )?)),
+            "any_value" => Ok(AggregateFunc::AnyValue(numeric_aggregate(
                 params,
                 return_type,
                 function,
@@ -370,6 +384,10 @@ impl Function {
             "normalized_interval" => Ok(Function::NormalizedInterval(NormalizedInterval {
                 input: Box::new(Expression::from_handle(function_args(func, 1)?[0])?),
             })),
+            "upper" | "lower" => Ok(Function::ChangeCase {
+                input: Box::new(Expression::from_handle(function_args(func, 1)?[0])?),
+                uppercase: name == "upper",
+            }),
             "contains" => Ok(Function::Contains(Contains::from_handle(func)?)),
             // DuckDB's optimizer rewrites `LIKE 'foo%'` into `prefix(col, 'foo')`
             // and `LIKE '%foo'` into `suffix(col, 'foo')`.
@@ -387,9 +405,11 @@ impl Function {
                 )),
                 None => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             },
-            "*" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
+            "*" | "%" | "mod" => Ok(Function::Arithmetic(Arithmetic::from_handle(func)?)),
             "||" => Ok(Function::Concat(Concat::from_handle(func)?)),
-            "length" | "len" => Ok(Function::Length(Length::from_handle(func)?)),
+            "length" | "len" | "char_length" | "character_length" => {
+                Ok(Function::Length(Length::from_handle(func)?))
+            }
             "strlen" => Ok(Function::ByteLength(ByteLength::from_handle(func)?)),
             "format_bytes" => Ok(Function::FormatBytes(FormatBytes::from_handle(func)?)),
             // The `substring(x FROM a FOR b)` syntax binds to the same call.
@@ -567,6 +587,7 @@ impl Arithmetic {
             "+" => ArithmeticOp::Add,
             "-" => ArithmeticOp::Sub,
             "*" => ArithmeticOp::Mul,
+            "%" | "mod" => ArithmeticOp::Rem,
             _ => return Err(Error::UnsupportedScalarFunction(name)),
         };
         // Unary forms (e.g. `-x`) bind to the same function names with one

@@ -20,7 +20,7 @@ use iceberg::{NamespaceIdent, TableIdent};
 use iceberg_tables::commit::RemovedFile;
 use iceberg_tables::test_support::Faults;
 use iceberg_tables::types::schema::build_schema;
-use iceberg_tables::{Error, MetadataFile, Table, block_on};
+use iceberg_tables::{Error, MetadataFile, Table};
 use object_storage::ObjectPath;
 use parquet_engine::{PartitionValues, scalar_equal};
 use planner::catalog::Column;
@@ -75,9 +75,9 @@ fn read_recorded_file(table: &Table, path: &str) -> RecordedFile {
     panic!("{path} is live");
 }
 
-#[test]
-fn a_new_table_is_its_stores_first_version_with_no_snapshot() {
-    let (fixture, table) = create_table(&[]);
+#[tokio::test]
+async fn a_new_table_is_its_stores_first_version_with_no_snapshot() {
+    let (fixture, table) = create_table(&[]).await;
 
     let loaded = load(&fixture);
 
@@ -91,12 +91,12 @@ fn a_new_table_is_its_stores_first_version_with_no_snapshot() {
     assert_eq!(loaded.columns(), columns().as_slice());
 }
 
-#[test]
-fn appends_commit_at_successive_versions_with_contiguous_row_ids() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn appends_commit_at_successive_versions_with_contiguous_row_ids() {
+    let (fixture, created) = create_table(&[]).await;
 
-    let after_a = append(&created, vec![entry("a", 100, 1, 100)]);
-    let after_b = append(&after_a, vec![entry("b", 50, 101, 150)]);
+    let after_a = append(&created, vec![entry("a", 100, 1, 100)]).await;
+    let after_b = append(&after_a, vec![entry("b", 50, 101, 150)]).await;
     let loaded = load(&fixture);
 
     assert_eq!(
@@ -114,13 +114,16 @@ fn appends_commit_at_successive_versions_with_contiguous_row_ids() {
     assert_eq!(loaded.metadata().snapshots().len(), 2);
 }
 
-#[test]
-fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
-    let (fixture, created) = create_table(&[]);
-    let after_a = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
+    let (fixture, created) = create_table(&[]).await;
+    let after_a = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let objects_before = avro_objects(&fixture.location);
 
-    let lost = created.commit(&[], vec![entry("b", 1, 2, 2)]).unwrap();
+    let lost = created
+        .commit(Vec::new(), vec![entry("b", 1, 2, 2)])
+        .await
+        .unwrap();
 
     assert!(lost.is_none());
     assert_eq!(fixture.metadata_store.count_versions(), 2);
@@ -128,14 +131,17 @@ fn the_second_writer_from_one_base_loses_and_leaves_no_objects() {
     assert_eq!(paths(&after_a), ["a.parquet"]);
 }
 
-#[test]
-fn a_committed_version_is_loaded_with_one_read_of_the_store() {
-    let (fixture, _created) = create_table(&[]);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_version_is_loaded_with_one_read_of_the_store() {
+    let (fixture, _created) = create_table(&[]).await;
     let faults = Arc::new(Faults::default());
     let table = load_over_faulty_store(&fixture, &faults);
     faults.take_requests();
 
-    let committed = table.commit(&[], vec![entry("a", 1, 1, 1)]).unwrap();
+    let committed = table
+        .commit(Vec::new(), vec![entry("a", 1, 1, 1)])
+        .await
+        .unwrap();
     let requests = faults.take_requests();
 
     let committed = committed.expect("the commit succeeded");
@@ -146,15 +152,18 @@ fn a_committed_version_is_loaded_with_one_read_of_the_store() {
     assert_eq!(avro_objects(&fixture.location), 2);
 }
 
-#[test]
-fn a_commit_whose_manifest_list_cannot_be_read_back_stands_with_its_objects() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_whose_manifest_list_cannot_be_read_back_stands_with_its_objects() {
     use std::sync::atomic::Ordering;
-    let (fixture, _created) = create_table(&[]);
+    let (fixture, _created) = create_table(&[]).await;
     let faults = Arc::new(Faults::default());
     let table = load_over_faulty_store(&fixture, &faults);
     faults.fail_gets.store(true, Ordering::SeqCst);
 
-    let unloaded = table.commit(&[], vec![entry("a", 1, 1, 1)]).err();
+    let unloaded = table
+        .commit(Vec::new(), vec![entry("a", 1, 1, 1)])
+        .await
+        .err();
 
     let error = unloaded.expect("the committed version could not be loaded");
     assert!(matches!(error, Error::CommittedTableUnloaded { .. }));
@@ -164,17 +173,19 @@ fn a_commit_whose_manifest_list_cannot_be_read_back_stands_with_its_objects() {
     assert_eq!(paths(&load(&fixture)), ["a.parquet"]);
 }
 
-#[test]
-fn a_removal_retires_the_file_and_carries_the_rest_with_their_numbers() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn a_removal_retires_the_file_and_carries_the_rest_with_their_numbers() {
+    let (fixture, created) = create_table(&[]).await;
     let table = append(
         &created,
         vec![entry("a", 10, 1, 10), entry("b", 10, 11, 20)],
-    );
-    let table = append(&table, vec![entry("c", 10, 21, 30)]);
+    )
+    .await;
+    let table = append(&table, vec![entry("c", 10, 21, 30)]).await;
     let b_before = read_recorded_file(&table, "b.parquet");
 
     let replaced = commit_replace(&table, &["a.parquet"], vec![entry("d", 10, 1, 10)])
+        .await
         .unwrap()
         .unwrap();
     let loaded = load(&fixture);
@@ -194,10 +205,10 @@ fn a_removal_retires_the_file_and_carries_the_rest_with_their_numbers() {
     assert_eq!(count_manifests(&loaded), 3);
 }
 
-#[test]
-fn refresh_refuses_a_table_created_again_before_reading_any_of_it() {
-    let (fixture, created) = create_table(&[]);
-    append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn refresh_refuses_a_table_created_again_before_reading_any_of_it() {
+    let (fixture, created) = create_table(&[]).await;
+    append(&created, vec![entry("a", 1, 1, 1)]).await;
     let faults = Arc::new(Faults::default());
     let held = load_over_faulty_store(&fixture, &faults);
     fixture
@@ -205,34 +216,34 @@ fn refresh_refuses_a_table_created_again_before_reading_any_of_it() {
         .publish_changed(|builder| builder.assign_uuid(uuid::Uuid::new_v4()));
     faults.take_requests();
 
-    let refreshed = held.refresh();
+    let refreshed = held.refresh().await;
     let requests = faults.take_requests();
 
     assert!(matches!(refreshed, Err(Error::TableRecreated { .. })));
     assert_eq!(requests.object_reads, 0);
 }
 
-#[test]
-fn refresh_sees_a_version_committed_from_another_copy() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn refresh_sees_a_version_committed_from_another_copy() {
+    let (fixture, created) = create_table(&[]).await;
     let reader = load(&fixture);
-    let writer = append(&created, vec![entry("a", 1, 1, 1)]);
+    let writer = append(&created, vec![entry("a", 1, 1, 1)]).await;
 
-    let refreshed = reader.refresh().unwrap().unwrap();
-    let unchanged = refreshed.refresh().unwrap();
+    let refreshed = Arc::new(reader.refresh().await.unwrap().unwrap());
+    let unchanged = refreshed.refresh().await.unwrap();
 
     assert_eq!(refreshed.metadata_location(), writer.metadata_location());
     assert_eq!(paths(&refreshed), ["a.parquet"]);
     assert!(unchanged.is_none());
 }
 
-#[test]
-fn a_partitioned_table_records_each_files_tuple() {
-    let (fixture, created) = create_table(&["v".to_string()]);
+#[tokio::test]
+async fn a_partitioned_table_records_each_files_tuple() {
+    let (fixture, created) = create_table(&["v".to_string()]).await;
     let mut partitioned = entry("a", 3, 7, 7);
     partitioned.partition = Some(PartitionValues::from([("v".to_string(), int_scalar(7))]));
 
-    append(&created, vec![partitioned]);
+    append(&created, vec![partitioned]).await;
     let loaded = load(&fixture);
 
     assert_eq!(describe(&created).partition_by, ["v"]);
@@ -240,14 +251,16 @@ fn a_partitioned_table_records_each_files_tuple() {
     assert_eq!(scalar_equal(&tuple["v"], &int_scalar(7)), Some(true));
 }
 
-#[test]
-fn a_replace_of_a_file_written_under_an_earlier_partition_spec_is_refused() {
-    let (fixture, created) = create_table(&["v".to_string()]);
-    append(&created, vec![partition_entry("by-value", 7, 0)]);
+#[tokio::test]
+async fn a_replace_of_a_file_written_under_an_earlier_partition_spec_is_refused() {
+    let (fixture, created) = create_table(&["v".to_string()]).await;
+    append(&created, vec![partition_entry("by-value", 7, 0)]).await;
     let unpartitioned = repartition(&fixture, &[]);
     let merged = vec![entry("merged", 10, 7, 7)];
 
-    let refused = commit_replace(&unpartitioned, &["by-value.parquet"], merged).err();
+    let refused = commit_replace(&unpartitioned, &["by-value.parquet"], merged)
+        .await
+        .err();
 
     assert!(matches!(
         refused,
@@ -258,21 +271,20 @@ fn a_replace_of_a_file_written_under_an_earlier_partition_spec_is_refused() {
     assert_eq!(paths(&load(&fixture)), ["by-value.parquet"]);
 }
 
-#[test]
-fn a_replace_of_a_file_its_partition_does_not_hold_is_refused() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_of_a_file_its_partition_does_not_hold_is_refused() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let partition = find_partition_holding(&table, "a.parquet");
-    let paths_removed = [
-        ObjectPath::new("a.parquet"),
-        ObjectPath::new("gone.parquet"),
-    ];
-    let removed = paths_removed.each_ref().map(|path| RemovedFile {
-        partition: &partition,
-        path,
-    });
+    let removed = ["a.parquet", "gone.parquet"]
+        .into_iter()
+        .map(|path| RemovedFile {
+            partition: Arc::clone(&partition),
+            path: ObjectPath::new(path),
+        })
+        .collect();
 
-    let refused = table.commit(&removed, vec![entry("b", 1, 1, 1)]).err();
+    let refused = table.commit(removed, vec![entry("b", 1, 1, 1)]).await.err();
 
     assert!(matches!(
         refused,
@@ -281,15 +293,15 @@ fn a_replace_of_a_file_its_partition_does_not_hold_is_refused() {
     assert_eq!(paths(&load(&fixture)), ["a.parquet"]);
 }
 
-#[test]
-fn a_replace_removes_files_of_two_partitions_and_adds_each_ones_replacement() {
-    let (fixture, created) = create_table(&["v".to_string()]);
+#[tokio::test]
+async fn a_replace_removes_files_of_two_partitions_and_adds_each_ones_replacement() {
+    let (fixture, created) = create_table(&["v".to_string()]).await;
     let written = vec![
         partition_entry("one", 1, 0),
         partition_entry("two", 2, 0),
         partition_entry("kept", 2, 0),
     ];
-    let table = append(&created, written);
+    let table = append(&created, written).await;
     let partition_of_one = find_partition_holding(&table, "one.parquet");
     let partition_of_two = find_partition_holding(&table, "two.parquet");
     let merged = vec![
@@ -298,6 +310,7 @@ fn a_replace_removes_files_of_two_partitions_and_adds_each_ones_replacement() {
     ];
 
     commit_replace(&table, &["two.parquet", "one.parquet"], merged)
+        .await
         .unwrap()
         .expect("no other writer");
     let loaded = load(&fixture);
@@ -310,14 +323,14 @@ fn a_replace_removes_files_of_two_partitions_and_adds_each_ones_replacement() {
     assert_eq!(loaded.count_stored_rows().unwrap(), 30);
 }
 
-#[test]
-fn a_version_built_on_an_earlier_one_reads_only_the_manifests_that_joined() {
-    let (fixture, created) = create_table(&[]);
-    let first = append(&created, vec![entry("a", 10, 1, 10)]);
+#[tokio::test]
+async fn a_version_built_on_an_earlier_one_reads_only_the_manifests_that_joined() {
+    let (fixture, created) = create_table(&[]).await;
+    let first = append(&created, vec![entry("a", 10, 1, 10)]).await;
     paths(&first);
     let first_manifest = first.manifest_list().data_manifests().next().unwrap();
     let first_manifest = first_manifest.manifest_path.clone();
-    let second = append(&first, vec![entry("b", 10, 11, 20)]);
+    let second = append(&first, vec![entry("b", 10, 11, 20)]).await;
     let location = &fixture.location;
     let manifest_key =
         location.resolve_table_path(&location.find_path_for_uri(&first_manifest).unwrap());
@@ -328,9 +341,9 @@ fn a_version_built_on_an_earlier_one_reads_only_the_manifests_that_joined() {
     assert_eq!(files, ["a.parquet", "b.parquet"]);
 }
 
-#[test]
-fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it() {
+    let (fixture, created) = create_table(&[]).await;
     let write = |name: &str, low: i64| fixture.write_data_file(entry(name, 10, low, low + 9), low);
     let mut holed = write("holed", 11);
     Arc::get_mut(holed.stats.as_mut().unwrap())
@@ -338,9 +351,10 @@ fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it(
         .null_counts
         .insert("v".to_string(), 3);
 
-    let dense = append(&created, vec![write("dense", 1)]);
-    let with_holes = append(&dense, vec![holed]);
+    let dense = append(&created, vec![write("dense", 1)]).await;
+    let with_holes = append(&dense, vec![holed]).await;
     let rewritten = commit_replace(&with_holes, &["holed.parquet"], vec![write("filled", 11)])
+        .await
         .unwrap()
         .unwrap();
 
@@ -351,9 +365,9 @@ fn a_scan_reports_a_column_nullable_only_while_a_live_file_records_a_null_in_it(
     assert_eq!(scan_nullability(&rewritten), [false]);
 }
 
-#[test]
-fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
-    let (fixture, _created) = create_table(&[]);
+#[tokio::test]
+async fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
+    let (fixture, _created) = create_table(&[]).await;
     let faults = Arc::new(Faults::default());
     let mut table = load_over_faulty_store(&fixture, &faults);
     let appends = 100;
@@ -364,7 +378,8 @@ fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
         table = append(
             &table,
             vec![entry(&format!("f{number:03}"), 10, low, low + 9)],
-        );
+        )
+        .await;
     }
     let requests = faults.take_requests();
 
@@ -378,9 +393,9 @@ fn commits_merging_manifests_read_the_carried_ones_from_the_store() {
     assert_eq!(requests.listings, 0);
 }
 
-#[test]
-fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
-    let (fixture, _created) = create_table(&[]);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
+    let (fixture, _created) = create_table(&[]).await;
     let faults = Arc::new(Faults::default());
     let mut table = load_over_faulty_store(&fixture, &faults);
     let manifests = 20;
@@ -388,16 +403,19 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
         table = append(
             &table,
             vec![entry(&format!("f{number:02}"), 10, number, number)],
-        );
+        )
+        .await;
     }
     let partition = find_partition_holding(&table, "f00.parquet");
     let replaced = RemovedFile {
-        partition: &partition,
-        path: &ObjectPath::new("f00.parquet"),
+        partition,
+        path: ObjectPath::new("f00.parquet"),
     };
     faults.take_requests();
 
-    let rewritten = table.commit(&[replaced], vec![entry("merged", 10, 0, 0)]);
+    let rewritten = table
+        .commit(vec![replaced], vec![entry("merged", 10, 0, 0)])
+        .await;
     let requests = faults.take_requests();
 
     assert_eq!(count_manifests(&table), manifests as usize);
@@ -409,9 +427,9 @@ fn a_rewrite_reads_only_the_data_manifests_that_hold_the_files_it_replaces() {
     assert_eq!(requests.listings, 0);
 }
 
-#[test]
-fn many_appends_leave_few_manifests_and_every_file() {
-    let (fixture, created) = create_table(&[]);
+#[tokio::test]
+async fn many_appends_leave_few_manifests_and_every_file() {
+    let (fixture, created) = create_table(&[]).await;
     let mut table = created;
     let appends = 100;
 
@@ -420,7 +438,8 @@ fn many_appends_leave_few_manifests_and_every_file() {
         table = append(
             &table,
             vec![entry(&format!("f{number:03}"), 10, low, low + 9)],
-        );
+        )
+        .await;
     }
     let loaded = load(&fixture);
 
@@ -429,8 +448,8 @@ fn many_appends_leave_few_manifests_and_every_file() {
     assert!(count_manifests(&loaded) < 10);
 }
 
-#[test]
-fn a_table_without_a_metadata_location_is_refused_under_its_identifier() {
+#[tokio::test]
+async fn a_table_without_a_metadata_location_is_refused_under_its_identifier() {
     let id_column = Column {
         name: "id".to_string(),
         col_type: Type::Int64,
@@ -447,18 +466,16 @@ fn a_table_without_a_metadata_location_is_refused_under_its_identifier() {
     .build()
     .unwrap()
     .metadata;
-    let staged = block_on(async {
-        SpecTable::builder()
-            .metadata(metadata)
-            .identifier(TableIdent::new(
-                NamespaceIdent::new("db".to_string()),
-                "t".to_string(),
-            ))
-            .file_io(FileIO::new_with_memory())
-            .runtime(Runtime::try_current().unwrap())
-            .build()
-            .unwrap()
-    });
+    let staged = SpecTable::builder()
+        .metadata(metadata)
+        .identifier(TableIdent::new(
+            NamespaceIdent::new("db".to_string()),
+            "t".to_string(),
+        ))
+        .file_io(FileIO::new_with_memory())
+        .runtime(Runtime::try_current().unwrap())
+        .build()
+        .unwrap();
 
     let refused = MetadataFile::try_from(&staged);
 

@@ -61,13 +61,18 @@ fn check_a_round_after_a_refresh_merges_the_files_another_process_inserted(forma
     for value in 1..=6 {
         insert_rows(&other_process, "t", vec![int_batch(&[value])]);
     }
-    db.datastore.refresh_from_store().unwrap();
+    db.runtime
+        .block_on(db.datastore.refresh_from_store())
+        .unwrap();
 
     db.compact("t", false);
 
     let files = db
-        .datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("t"))
+        .runtime
+        .block_on(
+            db.datastore
+                .table_files(&SchemaQualifiedTableName::in_default_schema("t")),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(files.len(), 1, "{files:?}");

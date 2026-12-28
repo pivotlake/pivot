@@ -36,9 +36,9 @@ pub use layout::RingLayout;
 
 pub mod cache;
 pub use cache::{
-    Cache, CacheFill, CacheId, CacheKey, CacheLookup, Cached, Caches, CompressedCache,
-    DecompressedPage, DecompressedPageMeta, MissingExtent, PageCaches, RingCache, Segment,
-    SourceRange,
+    Cache, CacheFill, CacheId, CacheKey, Cached, Caches, CompressedCache, DecompressedPage,
+    DecompressedPageMeta, DeletedRows, DeletedRowsMeta, MissingExtent, ObjectLocation, ObjectSlice,
+    PageCaches, RingCache, Segment, SourceRange,
 };
 
 pub mod clock;

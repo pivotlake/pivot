@@ -544,8 +544,9 @@ impl<R: RowId> ProbeMatchOutputter<R> {
             &self.probe_indices[..self.matched],
             &mut self.allocator,
         );
-        // The first-match path records no build row ids, and every join kind
-        // using it has an empty build-side output projection.
+        // The first-match path records no build row ids. The kinds on it that
+        // output their matches, the probe-side semi join and the mark join,
+        // emit no build column.
         if !STOP_AFTER_FIRST_MATCH {
             self.build.append_from_batches(
                 &build_rows.output_columns,

@@ -114,6 +114,7 @@ fn main() {
         .file("src/duckdb_bridge/cpp/catalog/schema_entry.cpp")
         .file("src/duckdb_bridge/cpp/catalog/table_entry.cpp")
         .include(include_path)
+        .include("duckdb-sources/third_party/utf8proc/include")
         .include("duckdb-sources/extension/core_functions/include")
         .include("duckdb-sources/extension/icu/include")
         .include("third_party")

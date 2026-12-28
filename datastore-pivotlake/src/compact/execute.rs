@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::MergeSelection;
 use crate::table_format::{CompactionFile, PartitionHandle, RemovedFile};
-use crate::{CatalogTable, Error, PivotlakeDatastore, Result, TableFile};
+use crate::{CatalogTable, Error, PivotlakeDatastore, Result, TableFile, WrittenFiles};
 
 /// The files the merges of one commit rewrite, all of one partition.
 pub(super) struct MergeBatch {
@@ -34,6 +34,8 @@ struct WrittenMerges {
     outputs: Vec<TableFile>,
     /// Why a merge was not written, the first one when several were not.
     failure: Option<Error>,
+    /// Leave these inputs in the table and out of further merges this round.
+    unsorted: Vec<ObjectPath>,
 }
 
 impl MergeBatch {
@@ -113,10 +115,16 @@ impl MergeBatch {
             inputs: Vec::new(),
             outputs: Vec::new(),
             failure: None,
+            unsorted: Vec::new(),
         };
         for (mut inputs, outputs) in merges.into_iter().zip(merged) {
             let outputs = match outputs {
                 Ok(outputs) => outputs,
+                Err(Error::UnsortedInput(path)) => {
+                    warn!(table = %name, file = ?path, "skipping file outside the declared sort order");
+                    written.unsorted.push(path);
+                    continue;
+                }
                 Err(error) => {
                     written.failure.get_or_insert(error);
                     continue;
@@ -165,14 +173,12 @@ pub(super) struct MergeOutcome {
     pub(super) reserved_paths: Vec<ObjectPath>,
     /// The version of the table the inputs were selected from.
     pub(super) selected_at_version: u64,
-    /// Whether every merge was written and their commit swapped them in,
-    /// or why not. The merges written beside one that failed are committed
-    /// all the same.
-    pub(super) committed: Result<()>,
+    /// On success, paths to exclude from the remainder of this round.
+    pub(super) committed: Result<Vec<ObjectPath>>,
 }
 
 /// Write the merges of `batch` and swap them into the table in one commit
-/// ([`write_and_commit_merges`]), on the blocking pool. Returns the
+/// ([`write_and_commit_merges`]). Returns the
 /// partition and the reserved paths of the batch beside the outcome so the
 /// round can release the reservations however the merges went, and the
 /// version the inputs were selected from so the round can tell a conflict
@@ -187,11 +193,10 @@ pub(super) async fn compact_batch(
     let partition = batch.partition.clone();
     let reserved_paths = batch.list_reserved_paths();
     let selected_at_version = batch.selected_at_version;
-    // `spawn_blocking` needs a `'static` closure, so the merges take the
-    // datastore handle rather than a borrow of it.
-    let committed = tokio::task::spawn_blocking(move || {
-        write_and_commit_merges(datastore.as_ref(), id, &name, batch, &selection)
-    })
+    // Finish publication or cleanup even if the caller stops waiting.
+    let committed = tokio::spawn(write_and_commit_merges(
+        datastore, id, name, batch, selection,
+    ))
     .await
     .unwrap_or_else(|error| Err(Error::CompactionJobPanicked(error.to_string())));
     MergeOutcome {
@@ -233,27 +238,32 @@ impl MergeKind {
 /// unknown may have succeeded, so its outputs stay.
 ///
 /// `selection.target_bytes` is a compressed row-group body target for the
-/// outputs. Parquet headers and footers are excluded, and an individually
-/// oversized row group is emitted alone.
-///
-/// Blocking store I/O, so callers run it on the blocking pool.
-fn write_and_commit_merges(
-    datastore: &PivotlakeDatastore,
+/// outputs. The multipart writer closes a file after the group that
+/// reaches the target, folding a tail below half the target into that file.
+async fn write_and_commit_merges(
+    datastore: Arc<PivotlakeDatastore>,
     id: Uuid,
-    name: &SchemaQualifiedTableName,
+    name: SchemaQualifiedTableName,
     batch: MergeBatch,
-    selection: &MergeSelection,
-) -> Result<()> {
+    selection: MergeSelection,
+) -> Result<Vec<ObjectPath>> {
     let table = datastore
         .table_handle_by_id(&id)
         .ok_or_else(|| Error::TableNotFound(id.to_string()))?;
     let partition = batch.partition.clone();
+    let (table, written) = tokio::task::spawn_blocking(move || {
+        let written = batch.write_merges(&table, &selection, &name);
+        (table, written)
+    })
+    .await
+    .map_err(|error| Error::CompactionJobPanicked(error.to_string()))?;
     let WrittenMerges {
         inputs,
         outputs,
         failure,
-    } = batch.write_merges(&table, selection, name);
-    let all_written = failure.map_or(Ok(()), Err);
+        unsorted,
+    } = written;
+    let all_written = failure.map_or(Ok(unsorted), Err);
     if inputs.is_empty() {
         return all_written;
     }
@@ -267,11 +277,20 @@ fn write_and_commit_merges(
         .collect();
     // The swap goes through the datastore's one in-process write path, under
     // the table's commit lock.
-    let committed = datastore.commit_to_table(id, &removed, outputs.clone(), false);
-    if let Err(error) = &committed
-        && !error.may_have_committed()
-    {
-        delete_uncommitted_outputs(&table, &outputs, error);
+    let added = WrittenFiles {
+        layout: table.table.partition_layout(),
+        files: outputs.clone(),
+    };
+    if let Err(error) = datastore.commit_to_table(id, &removed, added, false).await {
+        if error.may_have_committed() {
+            return Err(error);
+        }
+        return tokio::task::spawn_blocking(move || {
+            delete_uncommitted_outputs(&table, &outputs, &error);
+            Err(error)
+        })
+        .await
+        .expect("compaction cleanup panicked");
     }
-    committed.and(all_written)
+    all_written
 }

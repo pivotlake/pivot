@@ -206,9 +206,10 @@ pub trait DatastoreTransaction: Debug + Send + Sync {
     /// Commit this transaction: publish whatever it staged against this datastore
     /// (the files an INSERT injected). A read-only transaction is a no-op. Async
     /// so the backend can hop the blocking store I/O of a writing commit to the
-    /// blocking pool and finish a read-only one inline.
-    async fn commit(&self) -> Result<()> {
-        Ok(())
+    /// blocking pool and finish a read-only one inline. Returns the number of
+    /// rows its DELETE removed, counted in the version it committed on.
+    async fn commit(&self) -> Result<u64> {
+        Ok(0)
     }
 
     /// Roll back this transaction: discard whatever it staged. Default: nothing,

@@ -7,7 +7,7 @@ use iceberg::spec::{
 };
 use parquet_engine::TableColumns;
 use planner::catalog::Column;
-use planner::types::Type;
+use planner::types::{StructField, Type};
 
 use crate::{Error, Result};
 
@@ -20,8 +20,7 @@ pub const LOGICAL_TYPES_PROPERTY: &str = "pivot.logical-types";
 /// The declared columns of the table `metadata` describes: the top-level
 /// fields of its current schema, each read as the Pivot type the table's
 /// [`LOGICAL_TYPES_PROPERTY`] records for it when it records one, else as
-/// its Iceberg type. A property that cannot be read, or a field Pivot
-/// cannot read, refuses the whole table.
+/// its Iceberg type. A property that cannot be read refuses the whole table.
 pub(crate) fn read_table_columns(table: &str, metadata: &TableMetadata) -> Result<TableColumns> {
     let logical_types = read_logical_types(metadata.properties())?;
     read_schema_columns(table, metadata.current_schema(), &logical_types)
@@ -76,10 +75,11 @@ fn parse_recorded_type(name: &str) -> Option<Type> {
 /// `schema`'s top-level fields as the table's declared columns, each matched
 /// to a file's columns by its Iceberg field id. A field `logical_types`
 /// names (a Pivot type the table recorded as narrower than, or different
-/// from, the field's Iceberg type) reads as that type. A field whose type
-/// Pivot cannot represent refuses the whole table: a schema quietly missing
-/// a column is a wrong answer to `SELECT *`. So does a field with an initial
-/// default, which files predating it would have to read instead of NULL.
+/// from, the field's Iceberg type) reads as that type. A field of a type no
+/// scan reads yet is declared all the same, so the table's other columns are
+/// served and a query that reads the field is refused by name. A field with
+/// an initial default, which files predating it would have to read instead of
+/// NULL, refuses the whole table.
 fn read_schema_columns(
     table: &str,
     schema: &Schema,
@@ -114,14 +114,38 @@ fn read_schema_columns(
     Ok(TableColumns::by_field_id(columns, field_ids))
 }
 
-/// The Pivot type an Iceberg type reads as, or `None` for one Pivot has no
-/// column type for (nested types, time, nanosecond timestamps, uuid, fixed,
-/// binary). Iceberg's `variant` reads as a `Variant` whoever declared it.
+/// The Pivot type an Iceberg type reads as. Every Iceberg type has one, so a
+/// table is served whatever its columns hold; a type no scan reads yet (see
+/// [`Type::is_scannable`]) refuses only the queries that read such a column.
+/// `fixed` reads as `Binary`. `None` is a decimal whose precision or scale is
+/// outside what the Iceberg spec allows.
 pub fn to_pivot_type(iceberg_type: &IcebergType) -> Option<Type> {
     let primitive = match iceberg_type {
         IcebergType::Primitive(primitive) => primitive,
         IcebergType::Variant(_) => return Some(Type::Variant),
-        IcebergType::Struct(_) | IcebergType::List(_) | IcebergType::Map(_) => return None,
+        IcebergType::Struct(struct_type) => {
+            let fields = struct_type
+                .fields()
+                .iter()
+                .map(|field| {
+                    Some(StructField {
+                        name: field.name.clone(),
+                        field_type: to_pivot_type(&field.field_type)?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Type::Struct(fields));
+        }
+        IcebergType::List(list_type) => {
+            let element = to_pivot_type(&list_type.element_field.field_type)?;
+            return Some(Type::List(Box::new(element)));
+        }
+        IcebergType::Map(map_type) => {
+            return Some(Type::Map {
+                key: Box::new(to_pivot_type(&map_type.key_field.field_type)?),
+                value: Box::new(to_pivot_type(&map_type.value_field.field_type)?),
+            });
+        }
     };
     Some(match primitive {
         PrimitiveType::Boolean => Type::Boolean,
@@ -137,12 +161,11 @@ pub fn to_pivot_type(iceberg_type: &IcebergType) -> Option<Type> {
         PrimitiveType::Timestamp => Type::Timestamp,
         PrimitiveType::Timestamptz => Type::TimestampTz,
         PrimitiveType::String => Type::Utf8,
-        PrimitiveType::Time
-        | PrimitiveType::TimestampNs
-        | PrimitiveType::TimestamptzNs
-        | PrimitiveType::Uuid
-        | PrimitiveType::Fixed(_)
-        | PrimitiveType::Binary => return None,
+        PrimitiveType::Time => Type::Time,
+        PrimitiveType::TimestampNs => Type::TimestampNs,
+        PrimitiveType::TimestamptzNs => Type::TimestampTzNs,
+        PrimitiveType::Uuid => Type::Uuid,
+        PrimitiveType::Fixed(_) | PrimitiveType::Binary => Type::Binary,
     })
 }
 
@@ -226,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_field_refuses_the_table_naming_the_column() {
+    fn a_nested_field_is_declared_with_its_element_type() {
         let schema = schema(vec![
             NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long)),
             NestedField::optional(
@@ -240,11 +263,11 @@ mod tests {
             ),
         ]);
 
-        let error = read_schema_columns("t", &schema, &HashMap::new()).unwrap_err();
+        let columns = read_schema_columns("t", &schema, &HashMap::new()).unwrap();
 
-        assert!(
-            matches!(&error, Error::UnsupportedColumnType { column, .. } if column == "tags"),
-            "{error}"
+        assert_eq!(
+            columns.columns()[1].col_type,
+            Type::List(Box::new(Type::Utf8))
         );
     }
 }

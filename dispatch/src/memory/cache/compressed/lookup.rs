@@ -1,4 +1,4 @@
-//! What a compressed-cache lookup hands back: a [`CacheLookup`] per fragment
+//! What a compressed-cache lookup hands back: a [`ReadFragment`](crate::io::ReadFragment) per fragment
 //! of the requested range, and for a fragment not yet resident the
 //! [`MissingExtent`] whose fill the IO layer drives.
 //!
@@ -15,48 +15,8 @@ use crate::memory::cache::compressed::extent::{BLOCK_SIZE, Extent};
 use crate::memory::cache::id::CacheId;
 use crate::memory::context::memory_ctx;
 use crate::memory::read_buffer::ReadBuffer;
-use bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// One fragment of a [`CompressedCache::get`](super::CompressedCache::get)
-/// result: looked-up bytes (a zero-copy view into the slot that holds them)
-/// plus the fragment's missing part, if any. A fragment is resolved whole, so
-/// it is either fully resident (a hit) or has one [`MissingExtent`] to resolve.
-/// `data` only becomes valid once the extent has committed.
-pub struct CacheLookup {
-    data: Bytes,
-    missing: Option<MissingExtent>,
-}
-
-impl CacheLookup {
-    pub(crate) fn hit(data: Bytes) -> Self {
-        Self {
-            data,
-            missing: None,
-        }
-    }
-
-    pub(crate) fn missing(data: Bytes, missing: MissingExtent) -> Self {
-        Self {
-            data,
-            missing: Some(missing),
-        }
-    }
-
-    /// The fragment's not-yet-resident part. Its fill owner must read and
-    /// commit it; a follower waits for that owner. `None` on a hit.
-    pub fn missing_extent(&self) -> Option<&MissingExtent> {
-        self.missing.as_ref()
-    }
-
-    /// Take the looked-up bytes - valid to read once every missing part has
-    /// been filled. A zero-copy view into the cache slot, kept alive by the
-    /// returned [`Bytes`].
-    pub fn into_data(self) -> Bytes {
-        self.data
-    }
-}
 
 /// An extent still missing from the cache: its file→slot mapping, whether
 /// this lookup owns the fill, and a pin keeping its slot alive. The owning

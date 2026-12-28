@@ -14,6 +14,7 @@ expressions, and limited interval arithmetic on dates and timestamps.
 | [Subtraction](#subtraction) | Difference between two values. |
 | [Multiplication](#multiplication) | Product of two values. |
 | [Division](#division) | Floating-point quotient. |
+| [Remainder](#remainder) | Remainder after division. |
 
 | Function | Result |
 | --- | --- |
@@ -73,6 +74,12 @@ other numeric pairs use `DOUBLE`.
 SELECT range / 2 AS result FROM range(5, 6);
 -- result: 2.5
 ```
+
+## Remainder
+
+`left_value % right_value` returns the remainder with the sign of the
+dividend. For example, `-7 % 3` returns `-1`. A zero divisor yields `NULL` for integers and decimals, and `NaN` for floating-point values.
+The function `mod(left_value, right_value)` has the same behavior.
 
 ## floor
 

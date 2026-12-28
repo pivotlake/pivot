@@ -80,6 +80,8 @@ mod tests {
     #[rstest]
     #[case::length("length")]
     #[case::len("len")]
+    #[case::char_length("char_length")]
+    #[case::character_length("character_length")]
     fn counts_characters(mut testing_planner: TestingPlanner, #[case] function: &str) {
         strs_table(&mut testing_planner);
 

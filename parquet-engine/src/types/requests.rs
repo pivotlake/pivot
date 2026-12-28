@@ -1,11 +1,9 @@
 use crate::thrift::general::CompressionCodec;
 use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::ThriftReadInputProtocol;
-use crate::types::leaves::projected_leaves;
 use crate::types::metadata::{ColumnChunkMeta, QueryRowGroupMetadata};
-use crate::types::projection::Projection;
 use bytes::Bytes;
-use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadResponse};
+use dispatch::io::{FileRange, OpenFile, ReadAheadCharge, ReadData, ReadResponse};
 use dispatch::memory::{MultiBufferReader, ReaderPosition, Segment, memory_ctx};
 
 /// A row group's read as the fetcher issues it: for each projected leaf, the
@@ -66,35 +64,30 @@ pub enum CachedColumnChunk {
 }
 
 impl RowGroupRequest {
-    /// Build a request for all projected columns in the given row group: each
-    /// chunk is looked up in the decompressed cache, the pages it holds are
-    /// taken, pinned, and the stretches between them become ranges to read.
-    pub fn from(metadata_handle: QueryRowGroupMetadata, projection: &Projection) -> Self {
+    /// Reuse resident decompressed pages and ask dispatch for the remaining bytes.
+    pub fn from(metadata_handle: QueryRowGroupMetadata) -> Self {
+        assert!(
+            !metadata_handle.awaits_deleted_rows(),
+            "a row group is read once the positions deleted from its file are"
+        );
         let open_file = metadata_handle.get_metadata().open_file.clone();
         let columns = metadata_handle.columns();
         // The projection names top-level columns; fetch each one's run of leaf
         // chunks in this file's layout. The decoder resolves leaves the same
         // way, so a fetched chunk's position lines up with its decoder.
-        let fields = metadata_handle.get_metadata().schema.fields();
-        let leaves = projected_leaves(fields, &metadata_handle, projection);
-
-        let planned = leaves
+        let planned = metadata_handle
+            .projected_leaves()
             .iter()
             .map(|&leaf| {
                 let meta: &ColumnChunkMeta = &columns[leaf];
                 if meta.absent {
                     return ColumnReference::Absent;
                 }
-                let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset) as usize;
-                let len = meta.total_compressed_size as usize;
-                ColumnReference::InFile {
-                    codec: meta.codec,
-                    parts: memory_ctx()
-                        .page_caches()
-                        .decompressed
-                        .get_range(&open_file, offset, len)
-                        .into_iter()
-                        .map(|segment| match segment {
+                let mut parts = Vec::new();
+                let mut request_range = |range: FileRange| {
+                    let cache = &memory_ctx().page_caches().decompressed;
+                    for segment in cache.get_range(&open_file, range.offset, range.len) {
+                        parts.push(match segment {
                             Segment::Cached {
                                 offset,
                                 span,
@@ -108,8 +101,21 @@ impl RowGroupRequest {
                             Segment::Gap { offset, len } => {
                                 ColumnChunkReference::ToRead(FileRange::new(offset, len))
                             }
-                        })
-                        .collect(),
+                        });
+                    }
+                };
+                if let Some(pages) = metadata_handle.selected_pages(leaf) {
+                    pages.file_ranges().for_each(request_range);
+                } else {
+                    let offset = meta.dictionary_page_offset.unwrap_or(meta.data_page_offset);
+                    request_range(FileRange::new(
+                        offset as usize,
+                        meta.total_compressed_size as usize,
+                    ));
+                }
+                ColumnReference::InFile {
+                    codec: meta.codec,
+                    parts,
                 }
             })
             .collect();
@@ -181,10 +187,21 @@ impl RowGroupRequest {
         response: Option<ReadResponse>,
         read_ahead_charge: Option<ReadAheadCharge>,
     ) -> RowGroupBuffer {
-        let mut resolved = response
+        let resolved = response
             .map(|response| response.into_locations())
-            .unwrap_or_default()
-            .into_iter();
+            .unwrap_or_default();
+        self.into_row_group_buffer_of(resolved, read_ahead_charge)
+    }
+
+    /// [`into_row_group_buffer`](Self::into_row_group_buffer) with the
+    /// requested ranges as `resolved` holds them: one entry per
+    /// [range left to read](Self::file_ranges), in the same order.
+    pub(crate) fn into_row_group_buffer_of(
+        self,
+        resolved: Vec<ReadData>,
+        read_ahead_charge: Option<ReadAheadCharge>,
+    ) -> RowGroupBuffer {
+        let mut resolved = resolved.into_iter();
         let columns = self
             .columns
             .into_iter()

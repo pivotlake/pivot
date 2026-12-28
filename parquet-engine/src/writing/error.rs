@@ -22,6 +22,8 @@ pub(crate) enum WriteError {
     /// Zstd-compressing a page body (the zstd crate reports through io::Error).
     #[error("zstd-compressing a page: {0}")]
     Zstd(#[from] std::io::Error),
+    #[error("Parquet page size {0} exceeds the signed 32-bit limit")]
+    PageTooLarge(usize),
     /// A column whose Arrow type the encoder doesn't handle.
     #[error("unsupported column type for Parquet encoding: {0:?}")]
     UnsupportedType(DataType),

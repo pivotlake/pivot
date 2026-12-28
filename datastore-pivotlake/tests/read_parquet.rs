@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::{Int32Array, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use catalog::datastore::{DatastoreTableMetadata, DatastoreTransaction};
 use catalog::{Datastore, PivotCatalog};
@@ -13,7 +13,7 @@ use dispatch::{DataFlowDispatcher, Dispatch};
 use object_storage::{AmbientExternalStoreFactory, ObjectPath};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use planner::catalog::{BoundTable, SchemaQualifiedTableName, TableRevision};
 use planner::{DEFAULT_DATASTORE_NAME, Operator, PlanNode, Planner};
 use tempfile::TempDir;
@@ -296,6 +296,30 @@ fn pushed_filter_prunes_every_row_group_and_preserves_the_schema() {
         output_types,
         [planner::types::Type::Utf8, planner::types::Type::Int64]
     );
+}
+
+#[test]
+fn an_equality_with_nan_finds_the_row_in_a_dictionary_encoded_column() {
+    let external = TempDir::new().unwrap();
+    let path = external.path().join("readings.parquet");
+    let readings: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0]));
+    let batch = RecordBatch::try_from_iter([("reading", readings)]).unwrap();
+    // No bounds, which would rule the row group out before its dictionary is
+    // read.
+    let properties = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let file = File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let found = run_sql(&format!(
+        "SELECT COUNT(*) FROM read_parquet({}) WHERE reading = 'nan'::DOUBLE",
+        quote_sql_string(&path.to_string_lossy())
+    ));
+
+    assert_eq!(first_int64(&found), 1);
 }
 
 #[test]

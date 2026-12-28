@@ -16,7 +16,7 @@ use parquet_engine::PartitionValues;
 use parquet_engine::file_entry::FileEntry;
 
 use super::Table;
-use super::manifest_reader::{ManifestReader, WantedPartitions};
+use super::manifest_reader::{ManifestReader, PartitionSlice, WantedPartitions};
 use crate::files::data_files::read_partition_value_types;
 use crate::files::manifest_list::ListedManifest;
 use crate::files::partition::Partition;
@@ -28,6 +28,8 @@ use crate::{Error, Result};
 /// manifest's path.
 pub(crate) struct ListedFile {
     pub(crate) file: FileRef,
+    /// The data file URI the transaction must match in the manifest.
+    pub(crate) file_uri: String,
     /// The path the manifest list gives the manifest that holds the file.
     pub(crate) manifest_path: Arc<str>,
     /// The rows the file holds, deleted ones included.
@@ -35,6 +37,23 @@ pub(crate) struct ListedFile {
     /// The id of the table sort order the file's rows are in, as its
     /// manifest entry records it.
     sort_order_id: Option<i32>,
+}
+
+impl ListedFile {
+    /// The file at `position` among those of `slice`.
+    pub(crate) fn of_slice(slice: &PartitionSlice, position: usize) -> Self {
+        let files = &slice.files;
+        Self {
+            file: FileRef {
+                path: ObjectPath::new(files.path(position)),
+                size: files.size(position),
+            },
+            file_uri: files.file_uri(position).to_string(),
+            manifest_path: Arc::clone(&slice.manifest_path),
+            record_count: files.record_count(position),
+            sort_order_id: files.sort_order_id(position),
+        }
+    }
 }
 
 impl Table {
@@ -76,15 +95,7 @@ impl Table {
             let files = &slice.files;
             for position in 0..files.count_files() {
                 if let Some(asked_position) = asked.get(files.path(position)) {
-                    listed_files[*asked_position] = Some(ListedFile {
-                        file: FileRef {
-                            path: ObjectPath::new(files.path(position)),
-                            size: files.size(position),
-                        },
-                        manifest_path: Arc::clone(&slice.manifest_path),
-                        record_count: files.record_count(position),
-                        sort_order_id: files.sort_order_id(position),
-                    });
+                    listed_files[*asked_position] = Some(ListedFile::of_slice(slice, position));
                 }
             }
         }
@@ -174,6 +185,10 @@ impl Table {
             let Some(pivot_type) = pivot_type else {
                 continue;
             };
+            // No scan reads a value of such a type, so none prunes by it.
+            if !pivot_type.is_scannable() {
+                continue;
+            }
             let scalar = match tuple.get(position) {
                 Some(Some(Literal::Primitive(literal))) => literal_to_scalar(literal, &pivot_type),
                 _ => Some(null_scalar(&pivot_type)),

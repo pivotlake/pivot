@@ -15,6 +15,7 @@ Each command page includes examples, supported syntax, and usage notes.
 
 - [INSERT](/docs/reference/statements/insert/) - append values or query results.
 - [COPY](/docs/reference/statements/copy/) - stream text or Arrow IPC rows from a client.
+- [DELETE](/docs/reference/statements/delete/) - delete rows from a table.
 
 ## Schemas and tables
 
@@ -37,5 +38,6 @@ Each command page includes examples, supported syntax, and usage notes.
 PostgreSQL wire compatibility lets PostgreSQL clients connect. It does not
 imply support for every PostgreSQL statement or statement variant.
 
-`DELETE` is not supported yet. Planned additions are tracked in the
+`DELETE` currently removes only whole data files, such as those of a partition, and
+`UPDATE` is not supported yet. Planned additions are tracked in the
 [roadmap](/docs/database/roadmap/).

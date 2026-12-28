@@ -34,8 +34,9 @@ use tempfile::TempDir;
 #[derive(Debug)]
 struct TrustMetastore;
 
+#[async_trait::async_trait]
 impl Metastore for TrustMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         _dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -96,7 +97,7 @@ pub struct Database {
     pub table_metadata_cache: Arc<TableMetadataCache>,
     catalog: PivotCatalog,
     planner: Planner,
-    runtime: tokio::runtime::Runtime,
+    pub runtime: tokio::runtime::Runtime,
 }
 
 impl Deref for Database {
@@ -319,6 +320,11 @@ impl Database {
     /// number of passes the round took. A round still running after
     /// [`COMPACTION_DEADLINE`] fails the test instead of hanging it.
     pub fn compact(&mut self, name: &str, final_sweep: bool) -> u64 {
+        self.try_compact(name, final_sweep)
+            .unwrap_or_else(|error| panic!("compacting `{name}` failed: {error}"))
+    }
+
+    pub fn try_compact(&mut self, name: &str, final_sweep: bool) -> Result<u64, String> {
         let transaction = self.catalog.begin_transaction();
         let table = SchemaQualifiedTableName::in_default_schema(name);
         let round = transaction.compact(DEFAULT_DATASTORE_NAME, &table, final_sweep);
@@ -327,7 +333,7 @@ impl Database {
             .unwrap_or_else(|_| {
                 panic!("compacting `{name}` did not settle within {COMPACTION_DEADLINE:?}")
             })
-            .unwrap_or_else(|error| panic!("compacting `{name}` failed: {error}"))
+            .map_err(|error| error.to_string())
     }
 
     /// Run `sql` until its result satisfies `is_seen`, or panic after
@@ -384,6 +390,29 @@ impl Database {
 /// runs: what a test uses to run several inserts at once from several
 /// threads, which one planner cannot.
 pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec<RecordBatch>) {
+    try_insert_rows(datastore, name, batches).unwrap();
+}
+
+/// Like `insert_rows`, returning the outcome of the transaction's commit.
+pub fn try_insert_rows(
+    datastore: &Arc<PivotlakeDatastore>,
+    name: &str,
+    batches: Vec<RecordBatch>,
+) -> planner::catalog::Result<()> {
+    let transaction = stage_insert(datastore, name, batches);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(transaction.commit())
+        .map(|_| ())
+}
+
+/// Stage an insert so the test can choose when and where its commit runs.
+pub fn stage_insert(
+    datastore: &Arc<PivotlakeDatastore>,
+    name: &str,
+    batches: Vec<RecordBatch>,
+) -> Arc<datastore_pivotlake::PivotlakeTransaction> {
     let transaction = Arc::clone(datastore).begin_transaction();
     let table = transaction
         .bind_table(
@@ -399,11 +428,7 @@ pub fn insert_rows(datastore: &Arc<PivotlakeDatastore>, name: &str, batches: Vec
         .unwrap()
         .collect()
         .unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(transaction.commit())
-        .unwrap();
+    transaction
 }
 
 /// Every value of the `Int64` column `column` across `batches`, in order.
@@ -482,14 +507,15 @@ pub fn write_int_parquet(path: &Path, values: &[i64]) {
 /// Commit one more version of the table at `directory`, adding the file
 /// `file_name`, as a writer in another process does.
 pub fn append_version(db: &Database, directory: &str, file_name: &str) {
-    commit_external_append(
-        &db.root_uri(),
-        directory,
-        file_name,
-        &int_parquet_bytes(&[1]),
-        1,
-    )
-    .unwrap();
+    db.runtime
+        .block_on(commit_external_append(
+            &db.root_uri(),
+            directory,
+            file_name,
+            &int_parquet_bytes(&[1]),
+            1,
+        ))
+        .unwrap();
 }
 
 /// Past the default four-hour retention window.

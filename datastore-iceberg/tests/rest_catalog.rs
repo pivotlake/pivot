@@ -9,7 +9,7 @@
 mod support;
 use support::ReadLog;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{ArrowPrimitiveType, Float64Type, Int64Type};
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, Scalar, StringArray, TimestampMicrosecondArray,
+    ArrayRef, Float64Array, Int64Array, RecordBatch, Scalar, StringArray,
+    TimestampMicrosecondArray, new_null_array,
 };
 use catalog::metastore::{DEFAULT_USER_NAME, Metastore, UserAuth};
 use catalog::{Datastore, PivotCatalog};
@@ -28,11 +29,12 @@ use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::{Predicate, Reference};
 use iceberg::spec::{
-    DataFile, DataFileFormat, Datum, FormatVersion, Literal, Manifest, ManifestContentType,
-    ManifestList, ManifestListWriter, ManifestWriterBuilder, NestedField, NestedFieldRef,
-    NullOrder, Operation, PartitionKey, PrimitiveLiteral, PrimitiveType, Schema, Snapshot,
-    SnapshotReference, SnapshotRetention, SortDirection, SortField, SortOrder, Struct, Summary,
-    Transform, Type, UnboundPartitionSpec, VariantType,
+    DataFile, DataFileFormat, Datum, FormatVersion, ListType, Literal, Manifest,
+    ManifestContentType, ManifestList, ManifestListWriter, ManifestWriterBuilder, MapType,
+    NestedField, NestedFieldRef, NullOrder, Operation, PartitionKey, PrimitiveLiteral,
+    PrimitiveType, Schema, Snapshot, SnapshotReference, SnapshotRetention, SortDirection,
+    SortField, SortOrder, Struct, StructType, Summary, Transform, Type, UnboundPartitionSpec,
+    VariantType,
 };
 use iceberg::table::Table as SpecTable;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -547,6 +549,27 @@ impl Harness {
         })
     }
 
+    /// The live delete files the delete manifests of `table`'s current
+    /// snapshot name.
+    fn list_delete_files(&self, namespace: &NamespaceIdent, table: &str) -> Vec<DataFile> {
+        let file_io = self.load(namespace, table).file_io().clone();
+        let manifest_list = self.manifest_list(namespace, table);
+        let delete_manifests = manifest_list
+            .entries()
+            .iter()
+            .filter(|manifest| manifest.content == ManifestContentType::Deletes);
+        self.block_on(async {
+            let mut delete_files = Vec::new();
+            for manifest in delete_manifests {
+                let input = file_io.new_input(&manifest.manifest_path).unwrap();
+                let manifest = Manifest::parse_avro(&input.read().await.unwrap()).unwrap();
+                let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+                delete_files.extend(live.map(|entry| entry.data_file().clone()));
+            }
+            delete_files
+        })
+    }
+
     /// Run `sql` against the catalog with Spark, the reference Iceberg
     /// writer, in a container of its own: what an engine writing the table
     /// does, for the operations the iceberg crate's writer lacks. The catalog
@@ -555,6 +578,14 @@ impl Harness {
     /// a Docker volume that outlives the container, so only the first run on
     /// a machine downloads it.
     fn spark_sql(&self, sql: &str) {
+        self.query_spark(sql);
+    }
+
+    /// Run `sql` with Spark as [`spark_sql`](Self::spark_sql) does, and
+    /// hand back the rows its queries print, one line each, a row's
+    /// columns separated by tabs. Ivy prints where its settings come from
+    /// beside them, in a line that begins with `::`.
+    fn query_spark(&self, sql: &str) -> Vec<String> {
         let host_port = |uri: &str| {
             url::Url::parse(uri)
                 .unwrap()
@@ -633,6 +664,10 @@ impl Harness {
             "spark-sql failed:\n{}",
             String::from_utf8_lossy(&run.stderr_to_vec().unwrap())
         );
+        let printed = String::from_utf8(run.stdout_to_vec().unwrap()).unwrap();
+        let rows = printed.lines();
+        let rows = rows.filter(|line| !line.is_empty() && !line.starts_with("::"));
+        rows.map(str::to_string).collect()
     }
 
     /// Replace `table`'s current schema through the REST protocol, as an
@@ -726,13 +761,13 @@ impl Harness {
             properties,
             ..IcebergCatalogConfig::default()
         };
-        IcebergDatastore::open(
+        self.block_on(IcebergDatastore::open(
             &config,
             store_factory,
             self.dispatcher(),
             REFRESH_INTERVAL,
             TableMetadataCache::new(DEFAULT_TABLE_METADATA_CACHE_BYTES),
-        )
+        ))
         .expect("open the iceberg datastore")
     }
 
@@ -1059,8 +1094,9 @@ impl ExternalStoreFactory for NoStoreFactory {
 #[derive(Debug)]
 struct TrustMetastore;
 
+#[async_trait::async_trait]
 impl Metastore for TrustMetastore {
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         _dispatcher: &DataFlowDispatcher,
     ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {
@@ -1259,6 +1295,43 @@ fn rows_spark_deleted_by_deletion_vector_are_not_read() {
     }
 }
 
+/// Spark writes both the data file and its deletion vector under `s3a://`
+/// while the catalog keeps the table's metadata under `s3://`.
+#[test]
+fn a_deletion_vector_applies_when_the_table_spells_the_bucket_differently() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_alias", "orders", orders_schema());
+    let data_path = WAREHOUSE.replacen("s3://", "s3a://", 1);
+    harness.spark_sql(&format!(
+        "ALTER TABLE dv_alias.orders SET TBLPROPERTIES (
+             'write.data.path' = '{data_path}/dv_alias/data', 'write.delete.mode' = 'merge-on-read');
+         INSERT INTO dv_alias.orders SELECT id, 'ann', 1.0D FROM range(1, 4, 1, 1);
+         DELETE FROM dv_alias.orders WHERE id = 2;"
+    ));
+    let files = harness.live_data_files(&namespace, "orders");
+    let reference = files
+        .iter()
+        .find_map(DataFile::referenced_data_file)
+        .unwrap();
+    assert!(reference.starts_with("s3a://"), "{reference}");
+    assert!(files.iter().any(|file| file.file_path() == reference));
+    let (catalog, mut planner) = harness.pivot();
+
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM dv_alias.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM dv_alias.orders",
+    );
+
+    assert_eq!(int64_column(&scanned, 0), [Some(1), Some(3)]);
+    assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
 /// An INSERT into a table Spark deleted from by deletion vector appends to
 /// it: the snapshot it adds lists the delete manifest as it was, so the
 /// deleted row stays deleted.
@@ -1395,30 +1468,48 @@ fn a_table_spark_compacted_after_its_deletion_vectors_reads_the_rewritten_file()
     assert_eq!(int64_column(&counted, 0), [Some(7)]);
 }
 
-/// Spark deletes from a table of format version 2 by position-delete file,
-/// which is not a deletion vector: the datastore refuses the scan and the
-/// count alike, naming the delete file, rather than reading the deleted row.
+/// The orders with `ids`, each with a customer and an amount of its id.
+fn orders_with_ids(ids: &[i64]) -> RecordBatch {
+    let customers: Vec<String> = ids.iter().map(|id| format!("customer-{id}")).collect();
+    let customer_names: Vec<&str> = customers.iter().map(String::as_str).collect();
+    let amounts: Vec<f64> = ids.iter().map(|id| *id as f64).collect();
+    orders(ids, &customer_names, &amounts)
+}
+
+/// Spark deletes from a table of format version 2 by position-delete file: a
+/// first delete spans two data files and a second deletes again from the
+/// first file. The datastore leaves the deleted rows out of a scan, of the
+/// count and bounds, and of a late-materialized read.
 #[test]
-fn a_table_with_a_position_delete_file_is_refused() {
+fn rows_spark_deleted_by_position_delete_file_are_not_read() {
     let Some(harness) = harness() else { return };
     let namespace = harness.namespace("legacy", "orders", orders_schema());
-    harness.append(
-        &namespace,
-        "orders",
-        orders(&[1, 2, 3], &["ann", "bob", "cy"], &[1.0, 2.0, 3.0]),
-    );
+    let first_ids: Vec<i64> = (1..=10).collect();
+    harness.append_in_row_groups(&namespace, "orders", orders_with_ids(&first_ids), 4);
+    harness.append(&namespace, "orders", orders_with_ids(&[11, 12, 13, 14, 15]));
     harness.spark_sql(
         "ALTER TABLE legacy.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
-         DELETE FROM legacy.orders WHERE id = 2;",
+         DELETE FROM legacy.orders WHERE id IN (2, 5, 10, 12);
+         DELETE FROM legacy.orders WHERE id = 6;",
     );
     let (catalog, mut planner) = harness.pivot();
 
-    let scanned = harness.try_query(
+    let scanned = harness.query(
         &catalog,
         &mut planner,
         "SELECT id FROM legacy.orders ORDER BY id",
     );
-    let counted = harness.try_query(&catalog, &mut planner, "SELECT COUNT(*) FROM legacy.orders");
+    let counted = harness.query(&catalog, &mut planner, "SELECT COUNT(*) FROM legacy.orders");
+    let bounded = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT MIN(id), MAX(id) FROM legacy.orders",
+    );
+    let limited = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT customer FROM legacy.orders LIMIT 3",
+    );
 
     assert_eq!(
         harness
@@ -1427,12 +1518,328 @@ fn a_table_with_a_position_delete_file_is_refused() {
             .format_version(),
         FormatVersion::V2
     );
-    for error in [scanned.unwrap_err(), counted.unwrap_err()] {
-        assert!(
-            error.contains("is not a deletion vector") && error.contains(".parquet"),
-            "{error}"
-        );
+    assert_eq!(
+        int64_column(&scanned, 0),
+        [1, 3, 4, 7, 8, 9, 11, 13, 14, 15].map(Some)
+    );
+    assert_eq!(int64_column(&counted, 0), [Some(10)]);
+    assert_eq!(int64_column(&bounded, 0), [Some(1)]);
+    assert_eq!(int64_column(&bounded, 1), [Some(15)]);
+    let limited = string_column(&limited, 0);
+    assert_eq!(limited.len(), 3);
+    for customer in limited.into_iter().flatten() {
+        let deleted = ["2", "5", "6", "10", "12"].map(|id| format!("customer-{id}"));
+        assert!(!deleted.contains(&customer), "{customer} was deleted");
     }
+}
+
+/// A position-delete file deletes only from the data files its commit saw:
+/// rows appended after Spark's delete, one of them under the deleted id,
+/// have a higher sequence number and are all read.
+#[test]
+fn rows_appended_after_a_position_delete_are_read() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("reinserted", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(
+        "ALTER TABLE reinserted.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM reinserted.orders WHERE id = 2;",
+    );
+    harness.append(&namespace, "orders", orders_with_ids(&[2, 4]));
+    let (catalog, mut planner) = harness.pivot();
+
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM reinserted.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM reinserted.orders",
+    );
+
+    assert_eq!(int64_column(&scanned, 0), [1, 2, 3, 4].map(Some));
+    assert_eq!(int64_column(&counted, 0), [Some(4)]);
+}
+
+/// Spark SQL that registers the harness's catalog once more, as `name`: a
+/// client of its own, which plans from a table as it last loaded it.
+fn register_catalog_again(name: &str) -> String {
+    let settings = [
+        "type",
+        "uri",
+        "io-impl",
+        "s3.endpoint",
+        "s3.path-style-access",
+        "s3.access-key-id",
+        "s3.secret-access-key",
+        "client.region",
+    ];
+    let copied: String = settings
+        .iter()
+        .map(|setting| {
+            let copied = format!("${{system:spark.sql.catalog.c.{setting}}}");
+            format!("SET `spark.sql.catalog.{name}.{setting}`=`{copied}`;")
+        })
+        .collect();
+    format!("SET spark.sql.catalog.{name}=org.apache.iceberg.spark.SparkCatalog;{copied}")
+}
+
+/// Two Spark clients delete the same row of a format version 2 table, the
+/// second planning from the table as it was before the first committed, so
+/// each writes a position-delete file holding the row's position. Spark then
+/// rewrites the two as one file, whose entry counts a row more than the file
+/// deletes, and reads the table without the one row. So does the datastore,
+/// which counts the rows it reads.
+#[test]
+fn a_position_spark_rewrote_from_two_delete_files_into_one_is_deleted_once() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("deleted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE deleted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.deleted_twice.orders;
+         DELETE FROM deleted_twice.orders WHERE id = 2;
+         DELETE FROM second.deleted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'deleted_twice.orders', options => map('rewrite-all', 'true'));
+         SELECT assert_true(count(*) = 2) FROM second.deleted_twice.orders;",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let scanned = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM deleted_twice.orders ORDER BY id",
+    );
+    let counted = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT COUNT(*) FROM deleted_twice.orders",
+    );
+
+    let counted_positions: Vec<u64> = delete_files.iter().map(DataFile::record_count).collect();
+    assert_eq!(counted_positions, [2]);
+    assert_eq!(int64_column(&scanned, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&counted, 0), [Some(2)]);
+}
+
+/// A table with a position-delete file is counted by a scan, which reads
+/// the file, and with no scan once one cached the rows the file deletes. The
+/// position Spark's rewrite names twice is counted once either way.
+#[test]
+fn a_position_deleted_twice_is_counted_once_with_no_scan_after_a_scan_cached_the_deleted_rows() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("counted_twice", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.spark_sql(&format!(
+        "{}
+         ALTER TABLE counted_twice.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         SELECT count(*) FROM second.counted_twice.orders;
+         DELETE FROM counted_twice.orders WHERE id = 2;
+         DELETE FROM second.counted_twice.orders WHERE id = 2;
+         CALL second.system.rewrite_position_delete_files(
+             table => 'counted_twice.orders', options => map('rewrite-all', 'true'));",
+        register_catalog_again("second")
+    ));
+    let (catalog, mut planner) = harness.pivot();
+    let count = "SELECT COUNT(*) FROM counted_twice.orders";
+
+    let uncounted = bind_orders(&catalog, "counted_twice").row_count().unwrap();
+    let scanned = harness.query(&catalog, &mut planner, count);
+    let counted = bind_orders(&catalog, "counted_twice").row_count().unwrap();
+    let repeated = harness.query(&catalog, &mut planner, count);
+
+    assert_eq!(uncounted, None);
+    assert_eq!(int64_column(&scanned, 0), [Some(2)]);
+    assert_eq!(counted, Some(2));
+    assert_eq!(int64_column(&repeated, 0), [Some(2)]);
+}
+
+/// Spark writes one position-delete file per data file it deletes from, and
+/// bounds the file's path column by that data file alone. A scan whose
+/// filter rules a data file out applies the delete file of each file it
+/// does read.
+#[test]
+fn a_filtered_scan_applies_the_position_delete_file_bounded_to_each_file_it_reads() {
+    /// The field id the spec reserves for a position-delete file's path
+    /// column.
+    const FILE_PATH_FIELD_ID: i32 = 2147483546;
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("bounded", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders_with_ids(&[1, 2, 3]));
+    harness.append(&namespace, "orders", orders_with_ids(&[4, 5, 6]));
+    harness.spark_sql(
+        "ALTER TABLE bounded.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM bounded.orders WHERE id IN (2, 5);",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let delete_files = harness.list_delete_files(&namespace, "orders");
+    let low = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id <= 3 ORDER BY id",
+    );
+    let high = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM bounded.orders WHERE id > 3 ORDER BY id",
+    );
+
+    let mut named_data_files: Vec<_> = delete_files
+        .iter()
+        .map(|file| {
+            let lowest = &file.lower_bounds()[&FILE_PATH_FIELD_ID];
+            assert_eq!(lowest, &file.upper_bounds()[&FILE_PATH_FIELD_ID]);
+            lowest.to_string()
+        })
+        .collect();
+    named_data_files.dedup();
+    assert_eq!(named_data_files.len(), 2);
+    assert_eq!(int64_column(&low, 0), [1, 3].map(Some));
+    assert_eq!(int64_column(&high, 0), [4, 6].map(Some));
+}
+
+/// A customer and an id of each row of an `orders` table, in the order of
+/// the ids.
+type CustomerIds = Vec<(Option<String>, Option<i64>)>;
+
+/// The table `orders` of the format version `format_version`, partitioned by
+/// customer in a namespace `name` of its own, as Spark leaves it: it deletes
+/// a row, partitions the table by the tens of `id` as well, inserts again,
+/// and deletes a row of a file written under each of the two specs, one of
+/// them from the file it deleted from before. With the namespace, the rows
+/// Spark reads of the table afterwards.
+fn delete_with_spark_under_two_partition_specs(
+    harness: &Harness,
+    name: &str,
+    format_version: &str,
+) -> (NamespaceIdent, CustomerIds) {
+    let by_customer = UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(2, "customer", Transform::Identity)
+        .unwrap()
+        .build();
+    let format_version = ("format-version".to_string(), format_version.to_string());
+    let creation = TableCreation::builder()
+        .name("orders".to_string())
+        .schema(orders_schema())
+        .partition_spec(by_customer)
+        .properties(HashMap::from([format_version]))
+        .build();
+    let namespace = harness.namespace_for(name, creation);
+    let printed = harness.query_spark(&format!(
+        "ALTER TABLE {name}.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         INSERT INTO {name}.orders VALUES
+             (1, 'ann', 1.0D), (2, 'ann', 2.0D), (3, 'bob', 3.0D), (4, 'bob', 4.0D), (5, 'cy', 5.0D);
+         DELETE FROM {name}.orders WHERE id = 2;
+         ALTER TABLE {name}.orders ADD PARTITION FIELD truncate(10, id);
+         INSERT INTO {name}.orders VALUES
+             (11, 'ann', 1.0D), (12, 'bob', 2.0D), (13, 'bob', 3.0D), (14, 'cy', 4.0D);
+         DELETE FROM {name}.orders WHERE id IN (1, 4, 12);
+         SELECT customer, id FROM {name}.orders ORDER BY id;"
+    ));
+    let rows = printed.iter().map(|row| {
+        let (customer, id) = row.split_once('\t').expect("a customer and an id");
+        (Some(customer.to_string()), Some(id.parse().unwrap()))
+    });
+    (namespace, rows.collect())
+}
+
+/// The partition specs the delete manifests that hold a live file of
+/// `orders` in `namespace` were written under, and the formats of those
+/// files.
+fn list_delete_specs_and_formats(
+    harness: &Harness,
+    namespace: &NamespaceIdent,
+) -> (BTreeSet<i32>, BTreeSet<String>) {
+    let manifest_list = harness.manifest_list(namespace, "orders");
+    let delete_manifests = manifest_list.entries().iter().filter(|manifest| {
+        manifest.content == ManifestContentType::Deletes
+            && (manifest.has_added_files() || manifest.has_existing_files())
+    });
+    let spec_ids = delete_manifests.map(|manifest| manifest.partition_spec_id);
+    let delete_files = harness.list_delete_files(namespace, "orders");
+    let formats = delete_files
+        .iter()
+        .map(|file| file.file_format().to_string());
+    (spec_ids.collect(), formats.collect())
+}
+
+/// What Pivot reads of the `orders` table of the namespace `name`: its rows,
+/// the ids of the customer `bob`, whose files are in a partition of each of
+/// the table's specs, and the count of its rows.
+fn read_orders_by_partition(harness: &Harness, name: &str) -> (CustomerIds, Vec<Option<i64>>, i64) {
+    let (catalog, mut planner) = harness.pivot();
+    let mut query = |sql: String| harness.query(&catalog, &mut planner, &sql);
+    let scanned = query(format!(
+        "SELECT customer, id FROM {name}.orders ORDER BY id"
+    ));
+    let of_bob = query(format!(
+        "SELECT id FROM {name}.orders WHERE customer = 'bob' ORDER BY id"
+    ));
+    let counted = query(format!("SELECT COUNT(*) FROM {name}.orders"));
+    let customers = string_column(&scanned, 0).into_iter();
+    (
+        customers.zip(int64_column(&scanned, 1)).collect(),
+        int64_column(&of_bob, 0),
+        int64_column(&counted, 0)[0].unwrap(),
+    )
+}
+
+/// The ids among `rows` of the customer `bob`.
+fn list_ids_of_bob(rows: &CustomerIds) -> Vec<Option<i64>> {
+    let of_bob = rows
+        .iter()
+        .filter(|(customer, _)| customer.as_deref() == Some("bob"));
+    of_bob.map(|(_, id)| *id).collect()
+}
+
+/// Spark files a position-delete file under the partition of the data file
+/// it deletes from, in a delete manifest of that file's spec, also once the
+/// table is written under another spec. A scan applies to each data file
+/// the delete files of its own partition: it reads the rows Spark reads.
+#[test]
+fn position_deletes_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "pd_specs", "2");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "pd_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["parquet".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
+}
+
+/// Spark files a deletion vector under the partition of its data file, in a
+/// delete manifest of that file's spec, also when it writes the vector once
+/// the table is written under another spec. A scan applies to each data
+/// file the vector of its own partition: it reads the rows Spark reads.
+#[test]
+fn deletion_vectors_spark_wrote_under_two_partition_specs_leave_the_rows_spark_reads() {
+    let Some(harness) = harness() else { return };
+    let (namespace, spark_rows) =
+        delete_with_spark_under_two_partition_specs(&harness, "dv_specs", "3");
+
+    let (scanned, of_bob, counted) = read_orders_by_partition(&harness, "dv_specs");
+
+    let (delete_specs, delete_formats) = list_delete_specs_and_formats(&harness, &namespace);
+    assert_eq!(delete_specs, BTreeSet::from([0, 1]));
+    assert_eq!(delete_formats, BTreeSet::from(["puffin".to_string()]));
+    assert_eq!(spark_rows.len(), 5);
+    assert_eq!(scanned, spark_rows);
+    assert_eq!(of_bob, list_ids_of_bob(&spark_rows));
+    assert_eq!(counted, 5);
 }
 
 #[test]
@@ -1758,6 +2165,32 @@ fn a_predicate_on_an_added_column_keeps_the_files_that_predate_it() {
     assert_eq!(int64_column(&extremes, 2), [Some(1)]);
 }
 
+/// Spark names the schema a manifest was written under only inside the
+/// schema the manifest holds, and the files it adds after `ALTER TABLE` hold
+/// the new column: a comparison with it finds their rows, beside an older
+/// file that reads as NULL.
+#[test]
+fn a_predicate_on_a_column_spark_added_finds_the_rows_spark_inserted() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("spark_evolved", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    harness.spark_sql(
+        "ALTER TABLE spark_evolved.orders ADD COLUMN region STRING;
+         INSERT INTO spark_evolved.orders VALUES (2, 'bob', 2.0, 'eu'), (3, 'cy', 3.0, 'us');",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let [in_europe, with_region, without_region] =
+        ["region = 'eu'", "region IS NOT NULL", "region IS NULL"].map(|condition| {
+            let sql = format!("SELECT id FROM spark_evolved.orders WHERE {condition} ORDER BY id");
+            int64_column(&harness.query(&catalog, &mut planner, &sql), 0)
+        });
+
+    assert_eq!(in_europe, [Some(2)]);
+    assert_eq!(with_region, [Some(2), Some(3)]);
+    assert_eq!(without_region, [Some(1)]);
+}
+
 #[test]
 fn missing_tables_and_nested_namespaces_do_not_bind() {
     let Some(harness) = harness() else { return };
@@ -1799,24 +2232,138 @@ fn missing_tables_and_nested_namespaces_do_not_bind() {
     assert_eq!(int64_column(&present, 0), [Some(0)]);
 }
 
-#[test]
-fn a_column_pivot_cannot_represent_refuses_the_table_by_name() {
-    let Some(harness) = harness() else { return };
-    let tokens = schema(
+/// `id BIGINT NOT NULL` beside one column of every kind no scan reads: a
+/// list, a map, a struct, a uuid and a binary.
+fn unreadable_columns_schema() -> Schema {
+    // The ids are the ones a catalog assigns: the columns first, then the
+    // fields nested in them.
+    let string = || Type::Primitive(PrimitiveType::String);
+    let tags = ListType::new(Arc::new(NestedField::list_element(7, string(), true)));
+    let labels = MapType::new(
+        Arc::new(NestedField::map_key_element(8, string())),
+        Arc::new(NestedField::map_value_element(9, string(), true)),
+    );
+    let origin = StructType::new(vec![field(10, "city", PrimitiveType::String)]);
+    schema(
         0,
         vec![
             field(1, "id", PrimitiveType::Long),
-            field(2, "token", PrimitiveType::Uuid),
+            Arc::new(NestedField::optional(2, "tags", Type::List(tags))),
+            Arc::new(NestedField::optional(3, "labels", Type::Map(labels))),
+            Arc::new(NestedField::optional(4, "origin", Type::Struct(origin))),
+            field(5, "token", PrimitiveType::Uuid),
+            field(6, "payload", PrimitiveType::Binary),
         ],
-    );
-    let namespace = harness.namespace("odd", "tokens", tokens);
+    )
+}
+
+/// Rows of [`unreadable_columns_schema`] with the given ids, every other
+/// column NULL.
+fn rows_with_unreadable_columns(ids: &[i64]) -> RecordBatch {
+    let schema = Arc::new(schema_to_arrow_schema(&unreadable_columns_schema()).unwrap());
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids.to_vec()))];
+    for field in &schema.fields()[1..] {
+        columns.push(new_null_array(field.data_type(), ids.len()));
+    }
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+#[test]
+fn a_table_holding_columns_no_scan_reads_serves_its_other_columns() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("odd", "events", unreadable_columns_schema());
+    harness.append(&namespace, "events", rows_with_unreadable_columns(&[1, 2]));
     let (catalog, mut planner) = harness.pivot();
 
-    let error = harness.plan_error(&catalog, &mut planner, "SELECT id FROM odd.tokens");
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM odd.events ORDER BY id",
+    );
 
-    harness.drop_table(&namespace, "tokens");
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
 
-    assert!(error.contains("token") && error.contains("uuid"), "{error}");
+    assert_eq!(int64_column(&rows, 0), [Some(1), Some(2)]);
+}
+
+#[test]
+fn a_query_reading_a_column_no_scan_reads_is_refused_naming_it() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("odder", "events", unreadable_columns_schema());
+    let (catalog, mut planner) = harness.pivot();
+
+    let errors: Vec<String> = ["tags", "labels", "origin", "token", "payload"]
+        .iter()
+        .map(|column| format!("SELECT {column} FROM odder.events"))
+        .map(|sql| harness.plan_error(&catalog, &mut planner, &sql))
+        .collect();
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(
+        errors[0].contains("\"tags\" has type VARCHAR[]"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("\"labels\" has type MAP(VARCHAR, VARCHAR)"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[2].contains("\"origin\" has type STRUCT("),
+        "{errors:?}"
+    );
+    assert!(errors[3].contains("\"token\" has type UUID"), "{errors:?}");
+    assert!(
+        errors[4].contains("\"payload\" has type BLOB"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_column_no_scan_reads_is_named_under_a_limit_and_in_a_filter() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("oddly", "events", unreadable_columns_schema());
+    harness.append(&namespace, "events", rows_with_unreadable_columns(&[1, 2]));
+    let (catalog, mut planner) = harness.pivot();
+
+    let errors: Vec<String> = [
+        "SELECT tags FROM oddly.events ORDER BY id LIMIT 1",
+        "SELECT origin.city FROM oddly.events ORDER BY id LIMIT 1",
+        "SELECT id FROM oddly.events WHERE token IS NOT NULL",
+    ]
+    .iter()
+    .map(|sql| harness.plan_error(&catalog, &mut planner, sql))
+    .collect();
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(errors[0].contains("\"tags\" has type"), "{errors:?}");
+    assert!(errors[1].contains("\"origin\" has type"), "{errors:?}");
+    assert!(errors[2].contains("\"token\" has type"), "{errors:?}");
+}
+
+#[test]
+fn an_insert_into_a_table_holding_a_column_no_writer_encodes_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("oddest", "events", unreadable_columns_schema());
+    let (catalog, mut planner) = harness.pivot();
+
+    let error = harness.plan_error(
+        &catalog,
+        &mut planner,
+        "INSERT INTO oddest.events (id) VALUES (1)",
+    );
+
+    harness.drop_table(&namespace, "events");
+    harness.drop_namespace(&namespace);
+
+    assert!(
+        error.contains("cannot write") && error.contains("tags"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3050,6 +3597,143 @@ fn floating_point_predicates_prune_files_without_nans() {
     }
 }
 
+/// Parquet and Iceberg bounds leave a NaN out, and SQL orders it above every
+/// number: the scan reads the files and row groups that may hold one.
+#[test]
+fn a_nan_outside_a_files_bounds_is_found_by_the_comparisons_it_satisfies() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_files", "orders", orders_schema());
+    harness.append_in_row_groups(
+        &namespace,
+        "orders",
+        orders(
+            &[1, 2, 3, 4],
+            &["ann", "bob", "cy", "dee"],
+            &[2.0, f64::NAN, 2.0, 2.0],
+        ),
+        2,
+    );
+    harness.append(&namespace, "orders", orders(&[5], &["eve"], &[50.0]));
+    let (catalog, mut planner) = harness.pivot();
+
+    for (condition, expected) in [
+        ("amount > 100", vec![2]),
+        ("amount >= 100", vec![2]),
+        ("amount <> 2", vec![2, 5]),
+        ("amount = 'nan'::DOUBLE", vec![2]),
+        ("NOT amount <= 100", vec![2]),
+        ("amount IN (3, 'nan'::DOUBLE)", vec![2]),
+        ("amount < 3", vec![1, 3, 4]),
+        ("amount BETWEEN 40 AND 60", vec![5]),
+    ] {
+        let sql = format!("SELECT id FROM nan_files.orders WHERE {condition} ORDER BY id");
+        let rows = harness.query(&catalog, &mut planner, &sql);
+
+        let expected: Vec<_> = expected.into_iter().map(Some).collect();
+        assert_eq!(int64_column(&rows, 0), expected, "{condition}");
+    }
+}
+
+#[test]
+fn a_nan_outside_a_row_groups_bounds_leads_a_descending_top_n() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_top_n", "orders", orders_schema());
+    let ids: Vec<i64> = (0..2_000).collect();
+    let mut amounts: Vec<f64> = ids.iter().map(|id| -(*id as f64)).collect();
+    amounts[1_999] = f64::NAN;
+    harness.append_in_row_groups(
+        &namespace,
+        "orders",
+        orders(&ids, &["ann"; 2_000], &amounts),
+        2,
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM nan_top_n.orders ORDER BY amount DESC LIMIT 1",
+    );
+
+    assert_eq!(int64_column(&rows, 0), [Some(1_999)]);
+}
+
+#[test]
+fn a_nan_outside_a_files_bounds_is_the_maximum() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_max", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, f64::NAN]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT min(amount), max(amount) FROM nan_max.orders",
+    );
+
+    assert_eq!(float64_column(&rows, 0), [Some(1.0)]);
+    assert!(float64_column(&rows, 1)[0].unwrap().is_nan());
+}
+
+#[test]
+fn a_delete_by_spark_keeps_the_nan_in_a_file_pivot_wrote() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("nan_delete", "orders", orders_schema());
+    let (catalog, mut planner) = harness.pivot();
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO nan_delete.orders
+             VALUES (1, 'ann', 1.0), (2, 'bob', 'nan'::DOUBLE), (3, 'cy', 2.0)",
+        )
+        .unwrap();
+    let written = harness.live_data_files(&namespace, "orders");
+
+    // Spark's vectorized reader has no decoder for the encoding Pivot writes
+    // strings in.
+    harness.spark_sql(
+        "ALTER TABLE nan_delete.orders
+         SET TBLPROPERTIES ('read.parquet.vectorization.enabled' = 'false');
+         DELETE FROM nan_delete.orders WHERE amount < 10;",
+    );
+
+    assert_eq!(*written[0].nan_value_counts(), HashMap::from([(3, 1)]));
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [2]
+    );
+}
+
+#[test]
+fn a_nan_among_low_values_in_a_file_spark_wrote_is_found() {
+    let Some(harness) = harness() else { return };
+    let _namespace = harness.namespace("spark_nan", "orders", orders_schema());
+    // Many small row groups, which a Top-N skips by their bounds.
+    harness.spark_sql(
+        "ALTER TABLE spark_nan.orders SET TBLPROPERTIES (
+             'write.parquet.row-group-size-bytes' = '1',
+             'write.parquet.row-group-check-min-record-count' = '2',
+             'write.parquet.row-group-check-max-record-count' = '2');
+         INSERT INTO spark_nan.orders
+         SELECT /*+ COALESCE(1) */ id, 'ann', if(id = 1999, double('nan'), double(-id))
+         FROM range(2000);",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let found = [
+        "SELECT id FROM spark_nan.orders WHERE amount > 100",
+        "SELECT id FROM spark_nan.orders ORDER BY amount DESC LIMIT 1",
+    ]
+    .map(|sql| int64_column(&harness.query(&catalog, &mut planner, sql), 0));
+
+    assert_eq!(found, [[Some(1_999)], [Some(1_999)]]);
+}
+
 #[test]
 fn floating_partition_values_prune_files_without_nans() {
     let Some(harness) = harness() else { return };
@@ -4113,6 +4797,319 @@ fn an_insert_into_a_catalog_table_lands_as_an_append_snapshot() {
         ),
         [2, 3, 4]
     );
+}
+
+/// 2024-01-01 10:00, in microseconds after the epoch, and that day, in days
+/// after it.
+const JAN_FIRST_2024_MORNING: i64 = 1_704_103_200_000_000;
+const JAN_FIRST_2024: i32 = 19_723;
+
+#[test]
+fn a_delete_of_whole_days_lands_as_a_delete_snapshot_every_reader_sees() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.partitioned_namespace(
+        "deleted",
+        "events",
+        events_schema(),
+        2,
+        "at_day",
+        Transform::Day,
+    );
+    let (catalog, mut planner) = harness.pivot();
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "INSERT INTO deleted.events VALUES \
+             (1, TIMESTAMP '2024-01-01 10:00:00'), \
+             (2, TIMESTAMP '2024-01-02 08:00:00'), \
+             (2, TIMESTAMP '2024-01-02 10:00:00'), \
+             (3, TIMESTAMP '2024-01-03 10:00:00')",
+        )
+        .unwrap();
+
+    let split_day = harness.execute(
+        &catalog,
+        &mut planner,
+        "DELETE FROM deleted.events WHERE \"at\" < '2024-01-02 10:00:00'",
+    );
+    harness
+        .execute(
+            &catalog,
+            &mut planner,
+            "DELETE FROM deleted.events WHERE \"at\" < '2024-01-03'",
+        )
+        .unwrap();
+    let read_back = harness.query(&catalog, &mut planner, "SELECT id FROM deleted.events");
+
+    let error = split_day.unwrap_err();
+    assert!(error.contains("whole files"), "{error}");
+    assert_eq!(int64_column(&read_back, 0), [Some(3)]);
+    assert_eq!(
+        harness.scan_ids(&namespace, "events", Predicate::AlwaysTrue),
+        [3]
+    );
+    let table = harness.load(&namespace, "events");
+    let metadata = table.metadata();
+    let summary = metadata.current_snapshot().unwrap().summary();
+    assert_eq!(metadata.snapshots().count(), 2);
+    assert_eq!(summary.operation, Operation::Delete);
+    assert_eq!(summary.additional_properties["deleted-records"], "3");
+}
+
+/// Create the table `events`, partitioned by day, in a namespace `name`
+/// with one row of 2024-01-01, stage the DELETE `sql` on it, let `change`
+/// happen to the table in the catalog, and commit: the namespace, and how
+/// many rows the DELETE removed.
+fn delete_after(
+    harness: &Harness,
+    name: &str,
+    sql: &str,
+    change: impl FnOnce(&NamespaceIdent),
+) -> (NamespaceIdent, Result<u64, String>) {
+    let namespace =
+        harness.partitioned_namespace(name, "events", events_schema(), 2, "at_day", Transform::Day);
+    let (catalog, mut planner) = harness.pivot();
+    let insert = format!("INSERT INTO {name}.events VALUES (1, TIMESTAMP '2024-01-01 10:00:00')");
+    harness
+        .execute(&catalog, &mut planner, &insert)
+        .expect("insert a row");
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, sql);
+    change(&namespace);
+    let deleted_rows = harness
+        .block_on(transaction.commit())
+        .map_err(|error| error.to_string());
+    (namespace, deleted_rows)
+}
+
+#[test]
+fn a_delete_removes_the_rows_another_writer_added_before_it_committed() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_raced",
+        "DELETE FROM delete_raced.events WHERE \"at\" < '2024-01-02'",
+        |namespace| {
+            let rows = events(
+                &[2, 3],
+                &[JAN_FIRST_2024_MORNING, JAN_FIRST_2024_MORNING + 1],
+            );
+            let day = vec![Some(Literal::int(JAN_FIRST_2024))];
+            let properties = WriterProperties::builder().build();
+            harness.append_to_partition(namespace, "events", rows, Some(day), properties);
+        },
+    );
+
+    assert_eq!(deleted_rows, Ok(3));
+    assert!(harness.live_data_files(&namespace, "events").is_empty());
+}
+
+#[test]
+fn a_delete_of_whole_days_still_works_once_the_table_is_partitioned_by_month() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_repartitioned",
+        "DELETE FROM delete_repartitioned.events WHERE \"at\" < '2024-01-02'",
+        |namespace| {
+            let by_month = UnboundPartitionSpec::builder()
+                .with_spec_id(1)
+                .add_partition_field(2, "at_month", Transform::Month)
+                .unwrap()
+                .build();
+            harness.set_partition_spec(namespace, "events", by_month);
+        },
+    );
+
+    assert_eq!(deleted_rows, Ok(1));
+    assert!(harness.live_data_files(&namespace, "events").is_empty());
+}
+
+/// 2024-01-02 10:00, in microseconds after the epoch.
+const JAN_SECOND_2024_MORNING: i64 = JAN_FIRST_2024_MORNING + 86_400_000_000;
+
+#[test]
+fn a_delete_is_refused_at_its_commit_once_a_file_it_splits_was_added() {
+    let Some(harness) = harness() else { return };
+
+    let (namespace, deleted_rows) = delete_after(
+        &harness,
+        "delete_split",
+        "DELETE FROM delete_split.events WHERE id = 1",
+        |namespace| {
+            let rows = events(&[1, 2], &[JAN_SECOND_2024_MORNING, JAN_SECOND_2024_MORNING]);
+            let day = vec![Some(Literal::int(JAN_FIRST_2024 + 1))];
+            let properties = WriterProperties::builder().build();
+            harness.append_to_partition(namespace, "events", rows, Some(day), properties);
+        },
+    );
+
+    let error = deleted_rows.unwrap_err();
+    assert!(error.contains("whole files"), "{error}");
+    assert_eq!(harness.live_data_files(&namespace, "events").len(), 2);
+}
+
+#[test]
+fn a_delete_of_the_nulls_of_a_column_spark_added_keeps_the_rows_spark_inserted() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_evolved", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    harness.spark_sql(
+        "ALTER TABLE delete_evolved.orders ADD COLUMN region STRING;
+         INSERT INTO delete_evolved.orders VALUES (2, 'bob', 2.0, 'eu'), (3, 'cy', 3.0, 'us');",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let transaction = catalog.begin_transaction();
+    harness.stage(
+        &mut planner,
+        &transaction,
+        "DELETE FROM delete_evolved.orders WHERE region IS NULL",
+    );
+    let deleted_rows = harness.block_on(transaction.commit()).unwrap();
+
+    assert_eq!(deleted_rows, 1);
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [2, 3]
+    );
+}
+
+#[test]
+fn a_delete_removes_files_whose_partition_column_was_replaced_and_dropped() {
+    let Some(harness) = harness() else { return };
+    harness.spark_sql(
+        "CREATE NAMESPACE source_dropped;
+         CREATE TABLE source_dropped.t (id BIGINT, at TIMESTAMP, region STRING)
+         USING iceberg PARTITIONED BY (region);
+         INSERT INTO source_dropped.t VALUES
+             (1, TIMESTAMP '2024-01-01 10:00:00', 'eu'), (2, TIMESTAMP '2024-01-02 10:00:00', 'us');
+         ALTER TABLE source_dropped.t REPLACE PARTITION FIELD region WITH day(at);
+         ALTER TABLE source_dropped.t DROP COLUMN region;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let mut read_ids_after = |delete: &str| {
+        harness.execute(&catalog, &mut planner, delete).unwrap();
+        let rows = harness.query(&catalog, &mut planner, "SELECT id FROM source_dropped.t");
+        int64_column(&rows, 0)
+    };
+
+    let after_one = read_ids_after("DELETE FROM source_dropped.t WHERE id = 1");
+    let after_all = read_ids_after("DELETE FROM source_dropped.t");
+
+    assert_eq!(after_one, [Some(2)]);
+    assert!(after_all.is_empty(), "{after_all:?}");
+}
+
+#[test]
+fn a_delete_removes_files_whose_partition_column_was_widened() {
+    let Some(harness) = harness() else { return };
+    harness.spark_sql(
+        "CREATE NAMESPACE source_widened;
+         CREATE TABLE source_widened.t (id BIGINT, v INT) USING iceberg PARTITIONED BY (v);
+         INSERT INTO source_widened.t VALUES (1, 7), (2, 8);
+         ALTER TABLE source_widened.t ALTER COLUMN v TYPE BIGINT;",
+    );
+    let namespace = NamespaceIdent::new("source_widened".to_string());
+    let (catalog, mut planner) = harness.pivot();
+    let mut scan_ids_after = |delete: &str| {
+        harness.execute(&catalog, &mut planner, delete).unwrap();
+        harness.scan_ids(&namespace, "t", Predicate::AlwaysTrue)
+    };
+
+    let after_one = scan_ids_after("DELETE FROM source_widened.t WHERE v = 7");
+    let after_all = scan_ids_after("DELETE FROM source_widened.t");
+
+    assert_eq!(after_one, [2]);
+    assert!(after_all.is_empty(), "{after_all:?}");
+}
+
+#[test]
+fn a_delete_by_a_column_dropped_and_added_again_before_it_committed_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_recreated", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, 2.0]),
+    );
+    let (catalog, mut planner) = harness.pivot();
+    let transaction = catalog.begin_transaction();
+    harness.stage(
+        &mut planner,
+        &transaction,
+        "DELETE FROM delete_recreated.orders WHERE customer IS NULL",
+    );
+    let recreated = schema(
+        1,
+        vec![
+            field(1, "id", PrimitiveType::Long),
+            field(4, "customer", PrimitiveType::String),
+            field(3, "amount", PrimitiveType::Double),
+        ],
+    );
+    harness.set_schema(&namespace, "orders", &recreated);
+
+    let error = harness.block_on(transaction.commit()).unwrap_err();
+
+    assert!(error.to_string().contains("column `customer`"), "{error}");
+    assert_eq!(
+        harness.scan_ids(&namespace, "orders", Predicate::AlwaysTrue),
+        [1, 2]
+    );
+}
+
+#[test]
+fn a_query_after_a_delete_that_removed_nothing_reads_the_version_it_found() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.namespace("delete_nothing", "orders", orders_schema());
+    harness.append(&namespace, "orders", orders(&[1], &["ann"], &[1.0]));
+    let (catalog, mut planner) = harness.pivot();
+    // No background refresh can find the version instead of the DELETE.
+    harness.block_on(catalog.stop());
+    let (other_catalog, mut other_planner) = harness.pivot();
+    let delete = "DELETE FROM delete_nothing.orders";
+    harness
+        .execute(&other_catalog, &mut other_planner, delete)
+        .unwrap();
+
+    let transaction = catalog.begin_transaction();
+    harness.stage(&mut planner, &transaction, delete);
+    let deleted_rows = harness.block_on(transaction.commit()).unwrap();
+    let rows = harness.query(
+        &catalog,
+        &mut planner,
+        "SELECT id FROM delete_nothing.orders",
+    );
+
+    assert_eq!(deleted_rows, 0);
+    assert!(int64_column(&rows, 0).is_empty());
+}
+
+#[test]
+fn a_delete_from_a_table_with_a_deletion_vector_is_refused() {
+    let Some(harness) = harness() else { return };
+    let namespace = harness.v3_namespace("dv_deleted", "orders", orders_schema());
+    harness.append(
+        &namespace,
+        "orders",
+        orders(&[1, 2], &["ann", "bob"], &[1.0, 2.0]),
+    );
+    harness.spark_sql(
+        "ALTER TABLE dv_deleted.orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read');
+         DELETE FROM dv_deleted.orders WHERE id = 2;",
+    );
+    let (catalog, mut planner) = harness.pivot();
+
+    let refused = harness.execute(&catalog, &mut planner, "DELETE FROM dv_deleted.orders");
+
+    let error = refused.unwrap_err();
+    assert!(error.contains("carries delete files"), "{error}");
+    let table = harness.load(&namespace, "orders");
+    assert_eq!(table.metadata().snapshots().count(), 2);
 }
 
 #[test]
@@ -5491,7 +6488,7 @@ fn a_query_after_a_refresh_of_an_unchanged_table_reads_no_manifest() {
 
     let first = harness.query(&catalog, &mut planner, sql);
     let first_reads = reads.take();
-    datastore.refresh().unwrap();
+    harness.block_on(datastore.refresh()).unwrap();
     let second = harness.query(&catalog, &mut planner, sql);
     let second_reads = reads.take();
 
@@ -5554,7 +6551,7 @@ fn a_table_created_again_under_its_name_is_read_from_its_own_manifests() {
     harness.drop_table(&namespace, "orders");
     harness.create_table(&namespace, "orders", orders_schema());
     harness.append(&namespace, "orders", orders(&[7], &["new"], &[7.0]));
-    datastore.refresh().unwrap();
+    harness.block_on(datastore.refresh()).unwrap();
     reads.take();
 
     let remade = harness.query(&catalog, &mut planner, sql);

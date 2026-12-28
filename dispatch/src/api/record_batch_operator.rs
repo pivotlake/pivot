@@ -66,11 +66,12 @@ use crate::operations::{
     AggregateFactory, AggregationSlot, AggregationValue, CteFactory, CteScanFactory, Distinct,
     DynamicRowKey, F64Cell, FilterFactory, GroupFactory, GroupLimit, IntCell, JoinKey, JoinKind,
     JoinRecordBatchOperatorFactory, JoinSpec, KeyExtractor, LimitFactory, MapFactory,
-    NoOpNullaryFactory, NullaryFactory, NullaryOperatorFactory, OrderBy, OrderByFactory,
-    OrderByLimitFactory, PackedKey, RangeJoinSpec, SingleColumnKey, UnaryFactory,
-    UnaryOperatorFactory, UnionAllFactory, UnnestFactory, WideCell, WindowFactory, WindowSpec,
-    copy_out, create_join_factories, create_normalizing_join_factories,
-    create_normalizing_order_by_factories, create_range_join_factories,
+    MergedInputsFactory, NoOpNullaryFactory, NullaryFactory, NullaryOperatorFactory, OrderBy,
+    OrderByFactory, OrderByLimitFactory, PackedKey, RangeJoinSpec, SingleColumnKey,
+    SingleWorkerUnaryFactory, UnaryFactory, UnaryOperatorFactory, UnionAll, UnnestFactory,
+    WideCell, WindowFactory, WindowSpec, copy_out, create_join_factories,
+    create_normalizing_join_factories, create_normalizing_order_by_factories,
+    create_range_join_factories,
 };
 use crate::{CpuAndIoCounters, DataFlowDispatcher, DataFlowHandle};
 pub const RECORD_BATCH_SIZE: usize = 8192;
@@ -333,52 +334,85 @@ impl RecordBatchOperatorSpec {
     /// `nullable` declares, per output column, whether any input can hold a
     /// NULL there, and is the nullability every output batch is stamped with.
     pub fn union_all(self, others: Vec<RecordBatchOperatorSpec>, nullable: Vec<bool>) -> Self {
-        let worker_count = self.worker_count();
-        for other in &others {
+        let workers = self.worker_count();
+        let nullable = Arc::new(nullable);
+        let channels = stealable(self.dispatcher.topology())
+            .into_iter()
+            .collect::<Vec<_>>();
+        let transforms = (0..workers).map(|_| UnionAll::new(nullable.clone()));
+        let (dispatcher, factories) = self.merge_inputs(others, channels, transforms).into_parts();
+        Self {
+            dispatcher,
+            factories: factories
+                .into_iter()
+                .map(|factory| Box::new(factory) as Box<dyn OperatorFactory<RecordBatch>>)
+                .collect(),
+            stream_ordered: false,
+        }
+    }
+
+    /// Feed every stream directly to one worker, retaining each batch's schema.
+    /// The transform finishes only after every input has drained.
+    pub fn merge_on_single_worker<O: 'static, UF: UnaryFactory<RecordBatch, O>>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        worker: usize,
+        transform: UF,
+    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+        let workers = self.worker_count();
+        self.merge_inputs(
+            others,
+            crate::fan_in(workers, worker),
+            SingleWorkerUnaryFactory::create_for_workers(transform, workers, worker),
+        )
+    }
+
+    fn merge_inputs<O: 'static, C, UF>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        channels: impl IntoIterator<Item = C>,
+        transforms: impl IntoIterator<Item = UF>,
+    ) -> OperatorSpec<O, MergedInputsFactory<C, UF>>
+    where
+        C: crate::ChannelFactory<RecordBatch>,
+        C::Sender: Clone,
+        UF: UnaryFactory<RecordBatch, O>,
+    {
+        let workers = self.worker_count();
+        let mut inputs_by_worker: Vec<_> =
+            self.factories.into_iter().map(|head| vec![head]).collect();
+        for other in others {
             assert_eq!(
-                worker_count,
+                workers,
                 other.worker_count(),
-                "UNION ALL inputs must use the same worker count"
+                "inputs must use the same worker count"
             );
             assert!(
                 self.dispatcher
                     .waker_set
                     .wakes_same_pool(&other.dispatcher.waker_set),
-                "UNION ALL inputs must use the same worker pool"
+                "inputs must use the same worker pool"
             );
-        }
-
-        let nullable = Arc::new(nullable);
-        let siblings_left = Arc::new(AtomicUsize::new(worker_count));
-        let plan_node_id = self.dispatcher.plan_node_id();
-        // Each worker gets a list of heads, this spec's first and then each
-        // other spec's in order.
-        let mut per_worker_inputs: Vec<Vec<Box<dyn OperatorFactory<RecordBatch>>>> =
-            self.factories.into_iter().map(|head| vec![head]).collect();
-        for other in others {
-            let (_, heads) = other.into_parts();
-            for (inputs, head) in per_worker_inputs.iter_mut().zip(heads) {
+            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
                 inputs.push(head);
             }
         }
-        let factories = per_worker_inputs
+        let siblings_left = Arc::new(AtomicUsize::new(workers));
+        let plan_node_id = self.dispatcher.plan_node_id();
+        let factories = inputs_by_worker
             .into_iter()
-            .zip(stealable::<RecordBatch>(self.dispatcher.topology()))
-            .map(|(inputs, channel_factory)| {
-                Box::new(UnionAllFactory {
+            .zip(channels)
+            .zip(transforms)
+            .map(
+                |((inputs, channel_factory), transform)| MergedInputsFactory {
                     inputs,
                     channel_factory,
+                    transform,
                     siblings_left: siblings_left.clone(),
-                    nullable: nullable.clone(),
                     plan_node_id,
-                }) as Box<dyn OperatorFactory<RecordBatch>>
-            })
-            .collect();
-        Self {
-            dispatcher: self.dispatcher,
-            factories,
-            stream_ordered: false,
-        }
+                },
+            );
+        OperatorSpec::new(self.dispatcher, factories)
     }
 
     /// Borrow the dispatcher this spec was built against.
@@ -1095,24 +1129,34 @@ impl RecordBatchOperatorSpec {
                 self.join_typed::<K, false, true, false, false, false>(build, spec, normalize_build)
             }
             // An anti join runs the probe-side outer join's miss tracking and
-            // emits the misses alone. One instantiation serves with and
-            // without a residual: the settled flags already classify the rows
-            // whose every pair a residual rejects.
-            JoinKind::ProbeAnti => {
+            // emits the misses alone. With a residual predicate the first key
+            // match may not be a real match, so every pair is recorded and the
+            // settled flags classify the rows whose every pair the residual
+            // rejects.
+            JoinKind::ProbeAnti if spec.residual_filters.is_some() => {
                 self.join_typed::<K, false, false, true, true, false>(build, spec, normalize_build)
             }
-            // Likewise on the build side: the outer join's flag array and
-            // unmatched scan run unchanged, and only the unmatched build rows
-            // come out.
-            JoinKind::BuildAnti => {
+            // Without one, a probe row's first key match already settles that
+            // the join drops it, so the match loop leaves the row there.
+            JoinKind::ProbeAnti => {
+                self.join_typed::<K, false, true, true, true, false>(build, spec, normalize_build)
+            }
+            // A build-side anti join runs the build-side outer join's flag
+            // array and unmatched scan, and only the unmatched build rows
+            // come out. A build-side semi join is that anti join with the
+            // scan's polarity flipped, a runtime byte in the outputter, so it
+            // rides the same instantiations: a match only flags its build
+            // row, and the scan emits the flagged rows instead. With a
+            // residual predicate every pair is recorded, so that only the
+            // pairs the residual keeps flag their build rows.
+            JoinKind::BuildAnti | JoinKind::BuildSemi if spec.residual_filters.is_some() => {
                 self.join_typed::<K, true, false, false, true, false>(build, spec, normalize_build)
             }
-            // A build-side semi join is that anti join with the scan's
-            // polarity flipped, a runtime byte in the outputter, so it rides
-            // the same instantiation: a match only flags its build
-            // row, and the scan emits the flagged rows instead.
-            JoinKind::BuildSemi => {
-                self.join_typed::<K, true, false, false, true, false>(build, spec, normalize_build)
+            // Without one, the first probe row to reach a key flags every
+            // build row holding it, and every later probe row with that key
+            // leaves its candidates at the first match.
+            JoinKind::BuildAnti | JoinKind::BuildSemi => {
+                self.join_typed::<K, true, true, false, true, false>(build, spec, normalize_build)
             }
             // A mark join classifies every probe row: the semi join's
             // first-match exit decides the hits, the probe-side miss tracking

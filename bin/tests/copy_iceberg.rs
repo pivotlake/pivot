@@ -11,8 +11,8 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bin::server::Config;
 use bin::server::config::MetastoreStore;
+use catalog::PivotCatalog;
 use catalog::metastore::Metastore;
-use catalog::{DEFAULT_DATASTORE_NAME, PivotCatalog};
 use common::iceberg_fixture::{
     Fixture, create_namespace, create_table, load_table_metadata, start_fixture,
 };
@@ -41,21 +41,38 @@ fn harness() -> Option<&'static Harness> {
         .get_or_init(|| {
             let fixture = start_fixture("copy-iceberg")?;
             create_namespace(&fixture.uri, NAMESPACE);
+            create_table(&fixture.uri, NAMESPACE, "events", true);
+            create_table(&fixture.uri, NAMESPACE, "strict", true);
             let config_dir = TempDir::new().unwrap();
             let config_path = config_dir.path().join("pivot.yaml");
             let metastore_path = config_dir.path().join("metastore.yaml");
             std::fs::write(
                 &config_path,
                 format!(
-                    "datastores:\n  lake:\n    kind: iceberg\n    uri: \"{}\"\n    default: true\n\
-                     metastore:\n  kind: file\n  path: \"{}\"\n",
-                    fixture.uri,
-                    metastore_path.display(),
+                    "datastores:
+  lake:
+    kind: iceberg
+    uri: {uri}
+    default: true
+metastore:
+  kind: file
+  path: {path}
+secrets:
+  minio:
+    type: s3
+    scope: s3://
+    region: {region}
+    endpoint: {endpoint}
+",
+                    uri = fixture.uri,
+                    path = metastore_path.display(),
+                    region = std::env::var("AWS_REGION").unwrap(),
+                    endpoint = std::env::var("AWS_ENDPOINT_URL").unwrap(),
                 ),
             )
             .unwrap();
             std::fs::write(&metastore_path, "datastores: {}\n").unwrap();
-            let port = start_server(64, move |dispatch| {
+            let port = start_server(64, async move |dispatch| {
                 let config = Config::open(&config_path).unwrap();
                 let Some(MetastoreStore::File { path }) = config.metastore else {
                     panic!("the config names its metastore file");
@@ -68,10 +85,17 @@ fn harness() -> Option<&'static Harness> {
                     )
                     .unwrap(),
                 );
-                let datastores = metastore.open_datastores(dispatch.dispatcher()).unwrap();
+                let datastores = metastore
+                    .open_datastores(dispatch.dispatcher())
+                    .await
+                    .unwrap();
                 CatalogFixture::new(Arc::new(
-                    PivotCatalog::new(datastores, DEFAULT_DATASTORE_NAME.to_string(), metastore)
-                        .unwrap(),
+                    PivotCatalog::new(
+                        datastores,
+                        metastore.default_datastore_name().to_string(),
+                        metastore,
+                    )
+                    .unwrap(),
                 ))
             });
             let uri = fixture.uri.clone();
@@ -90,7 +114,6 @@ async fn a_copy_into_a_catalog_table_lands_as_one_append_snapshot() {
     let Some(harness) = tokio::task::spawn_blocking(harness).await.unwrap() else {
         return;
     };
-    create_table(&harness.uri, NAMESPACE, "events", true);
     let client = connect_client(harness.port).await;
     let bytes = arrow_stream_bytes(&events_batch(&[1, 2], &["ann", "bob"]));
 
@@ -123,7 +146,7 @@ async fn a_copy_leaving_out_a_required_column_lands_no_snapshot_and_no_files() {
     let Some(harness) = tokio::task::spawn_blocking(harness).await.unwrap() else {
         return;
     };
-    create_table(&harness.uri, NAMESPACE, "strict", true);
+    let before = load_table_metadata(&harness.uri, NAMESPACE, "strict");
     let client = connect_client(harness.port).await;
     let names: ArrayRef = Arc::new(StringArray::from(vec!["ann"]));
     let batch = RecordBatch::try_new(
@@ -140,9 +163,10 @@ async fn a_copy_leaving_out_a_required_column_lands_no_snapshot_and_no_files() {
     .await
     .expect_err("a NULL headed for a required column fails the copy");
 
-    assert!(error.to_string().contains("id"), "{error}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("id"), "{message}");
     let metadata = load_table_metadata(&harness.uri, NAMESPACE, "strict");
-    assert!(metadata["current-snapshot-id"].is_null());
+    assert_eq!(metadata, before);
     assert!(data_files_of(&metadata).is_empty());
     let rows = select_rows(&client, "SELECT id FROM copied.strict").await;
     assert!(rows.is_empty());

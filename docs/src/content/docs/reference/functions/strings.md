@@ -13,6 +13,7 @@ case-insensitive.
 | [contains](#contains) | Whether text contains a substring. |
 | [length](#length) | Character count. |
 | [strlen](#strlen) | Byte count. |
+| [upper and lower](#upper-and-lower) | Unicode case conversion. |
 | [substring](#substring) | A character slice. |
 | [regexp_full_match](#regexp_full_match) | Whether the entire string matches a pattern. |
 | [regexp_extract](#regexp_extract) | The first match of a pattern, or one of its capture groups. |
@@ -40,7 +41,8 @@ FROM (VALUES ('Pivot'), ('Lake')) AS input(text);
 length(string)
 ```
 
-Returns the number of characters in the string. `len` is an alias.
+Returns the number of Unicode code points in the string. `len`, `char_length`
+and `character_length` are aliases.
 
 ```sql
 SELECT length(text) AS characters
@@ -61,6 +63,15 @@ same as [`length`](#length) for ASCII text.
 SELECT strlen(text) AS bytes
 FROM (VALUES ('Pivot'), ('日本語')) AS input(text);
 -- bytes: 5, 9
+```
+
+## upper and lower
+
+`upper(string)` converts text to uppercase and `lower(string)` converts it
+to lowercase. Both preserve `NULL` values.
+
+```sql
+SELECT upper(name), lower(name) FROM customers;
 ```
 
 ## substring

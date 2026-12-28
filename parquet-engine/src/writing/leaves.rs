@@ -26,47 +26,84 @@
 //! Levels are what let a shredded `typed_value` be absent on exactly the rows
 //! that fell back to the binary `value`.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BooleanArray};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field};
 
+use super::encoder::ColumnValues;
 use super::error::{WriteError, WriteResult};
 
+/// The definition level of every row of a leaf.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DefLevels {
+    /// Every row is at this level, which a level for each row would only
+    /// repeat.
+    Same { level: i16, rows: usize },
+    /// The level of each row.
+    PerRow(Arc<[i16]>),
+}
+
+impl DefLevels {
+    pub(super) fn count_rows(&self) -> usize {
+        match self {
+            Self::Same { rows, .. } => *rows,
+            Self::PerRow(levels) => levels.len(),
+        }
+    }
+
+    pub(super) fn level_at(&self, row: usize) -> i16 {
+        match self {
+            Self::Same { level, .. } => *level,
+            Self::PerRow(levels) => levels[row],
+        }
+    }
+
+    /// Append the level of each of `rows` to `levels`.
+    pub(super) fn append_to(&self, rows: Range<usize>, levels: &mut Vec<i16>) {
+        match self {
+            Self::Same { level, .. } => levels.extend(std::iter::repeat_n(*level, rows.len())),
+            Self::PerRow(own_levels) => levels.extend_from_slice(&own_levels[rows]),
+        }
+    }
+}
+
 /// One primitive leaf of a column, ready to encode.
-pub(super) struct Leaf {
+pub(super) struct Leaf<Values = ArrayRef> {
     /// The leaf's path from the top-level column down, e.g. `["attrs",
     /// "typed_value", "user", "typed_value"]` — the column chunk's
     /// `path_in_schema` in the footer.
     pub(super) path: Vec<String>,
     /// The present rows' values, in order and with the absent rows dropped —
     /// exactly the values Parquet stores.
-    pub(super) values: ArrayRef,
-    /// One level per row of the column (not per stored value). `None` when
-    /// nothing on the path is nullable, which is the flat, required case: every
-    /// row is present, so the pages carry no level section at all.
-    pub(super) def_levels: Option<Arc<[i16]>>,
+    pub(super) values: Values,
+    /// The level of each row of the column (not of each stored value). `None`
+    /// when nothing on the path is nullable, which is the flat, required case:
+    /// every row is present, so the pages carry no level section at all.
+    pub(super) def_levels: Option<DefLevels>,
     /// The level meaning "this leaf holds a value" — the number of nullable
     /// fields on the path. Zero exactly when `def_levels` is `None`.
     pub(super) max_def_level: i16,
 }
 
-impl Leaf {
+impl<Values: ColumnValues> Leaf<Values> {
     /// Rows this leaf spans, absent ones included. Parquet counts a page's
     /// values in rows rather than in stored values, because the definition
     /// levels cover every row.
     pub(super) fn rows(&self) -> usize {
         match &self.def_levels {
-            Some(levels) => levels.len(),
-            None => self.values.len(),
+            Some(levels) => levels.count_rows(),
+            None => self.values.value_count(),
         }
     }
 
     /// Whether row `row` holds a stored value.
     pub(super) fn is_present(&self, row: usize) -> bool {
         match &self.def_levels {
-            Some(levels) => levels[row] == self.max_def_level,
+            Some(levels) => levels.level_at(row) == self.max_def_level,
             None => true,
         }
     }
@@ -103,7 +140,10 @@ pub(super) fn to_parquet_leaves(field: &Field, values: &ArrayRef) -> WriteResult
 /// The levels are shared rather than copied: descending through a required field
 /// leaves them untouched, and a variant shreds into many such fields.
 struct Defined {
-    levels: Option<Arc<[i16]>>,
+    /// `None` or [`DefLevels::Same`] exactly when every row is defined all
+    /// the way to here, which the null counts on the way down tell without a
+    /// level for each row.
+    levels: Option<DefLevels>,
     max: i16,
 }
 
@@ -128,14 +168,48 @@ impl Defined {
             };
         }
         let max = self.max + 1;
-        let levels = (0..values.len())
-            .map(|row| match &self.levels {
-                // Already absent higher up: that level is this row's final one.
-                Some(levels) if levels[row] < self.max => levels[row],
-                _ if values.is_null(row) => self.max,
-                _ => max,
-            })
-            .collect();
+        let nulls = values.nulls().filter(|nulls| nulls.null_count() > 0);
+        // A row already absent higher up keeps that level as its final one.
+        let absent_above = match &self.levels {
+            Some(DefLevels::PerRow(levels)) => Some(levels),
+            None | Some(DefLevels::Same { .. }) => None,
+        };
+        let levels = match (absent_above, nulls) {
+            (None, None) => DefLevels::Same {
+                level: max,
+                rows: values.len(),
+            },
+            (None, Some(nulls)) => {
+                // Null and non-null rows mostly come in stretches, and a
+                // stretch is filled at once.
+                let mut levels = vec![self.max; values.len()];
+                for (start, end) in nulls.valid_slices() {
+                    levels[start..end].fill(max);
+                }
+                DefLevels::PerRow(levels.into())
+            }
+            (Some(levels), None) => DefLevels::PerRow(
+                levels
+                    .iter()
+                    .map(|&level| if level < self.max { level } else { max })
+                    .collect(),
+            ),
+            (Some(levels), Some(nulls)) => DefLevels::PerRow(
+                levels
+                    .iter()
+                    .zip(nulls.iter())
+                    .map(|(&level, is_valid)| {
+                        if level < self.max {
+                            level
+                        } else if is_valid {
+                            max
+                        } else {
+                            self.max
+                        }
+                    })
+                    .collect(),
+            ),
+        };
         Self {
             levels: Some(levels),
             max,
@@ -174,17 +248,15 @@ fn append_leaves(
 /// hand on the levels that say which rows those were.
 fn build_leaf(path: Vec<String>, values: &ArrayRef, defined: Defined) -> WriteResult<Leaf> {
     let values = match &defined.levels {
-        // Nothing on the path is nullable: the values are already what Parquet
-        // stores, and filtering would only copy them.
-        None => values.clone(),
-        Some(levels) => {
-            let present: BooleanArray = levels.iter().map(|&l| l == defined.max).collect();
-            if present.false_count() == 0 {
-                values.clone()
-            } else {
-                arrow_select::filter::filter(values, &present)?
-            }
+        // Some row is absent: keep the values of the rows that are not.
+        Some(DefLevels::PerRow(levels)) => {
+            let present =
+                BooleanBuffer::collect_bool(levels.len(), |row| levels[row] == defined.max);
+            arrow_select::filter::filter(values, &BooleanArray::new(present, None))?
         }
+        // Every row is present: the values are already what Parquet stores,
+        // and filtering would only copy them.
+        None | Some(DefLevels::Same { .. }) => values.clone(),
     };
     // A nullable leaf's nulls were just dropped with their levels; a null
     // still here sits under a field declared required, and writing it would
@@ -254,7 +326,10 @@ mod tests {
         let leaves = to_parquet_leaves(&field("n", DataType::Int64, true), &values).unwrap();
 
         assert_eq!(leaves[0].max_def_level, 1);
-        assert_eq!(leaves[0].def_levels.as_deref(), Some([1, 0, 1].as_slice()));
+        assert_eq!(
+            leaves[0].def_levels,
+            Some(DefLevels::PerRow([1, 0, 1].into()))
+        );
         assert_eq!(
             leaves[0].values.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![1, 3])
@@ -306,7 +381,10 @@ mod tests {
         // max_def 2: 2 = value present, 1 = struct present but field null,
         // 0 = the struct itself absent.
         assert_eq!(leaves[0].max_def_level, 2);
-        assert_eq!(leaves[0].def_levels.as_deref(), Some([2, 0, 2].as_slice()));
+        assert_eq!(
+            leaves[0].def_levels,
+            Some(DefLevels::PerRow([2, 0, 2].into()))
+        );
         assert_eq!(
             leaves[0].values.as_primitive::<Int64Type>(),
             &Int64Array::from(vec![1, 3])
@@ -314,14 +392,18 @@ mod tests {
     }
 
     /// A leaf under a nullable path that happens to be null nowhere still stores
-    /// every row, so the encoder keeps its no-copy path.
+    /// every row, so the encoder keeps its no-copy path, and its levels are
+    /// one level and a count of rows.
     #[test]
     fn a_fully_present_nullable_leaf_stores_every_row() {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2)]));
 
         let leaves = to_parquet_leaves(&field("n", DataType::Int64, true), &values).unwrap();
 
-        assert_eq!(leaves[0].def_levels.as_deref(), Some([1, 1].as_slice()));
+        assert_eq!(
+            leaves[0].def_levels,
+            Some(DefLevels::Same { level: 1, rows: 2 })
+        );
         assert_eq!(leaves[0].values.len(), 2);
         assert!(leaves[0].is_present(0));
     }

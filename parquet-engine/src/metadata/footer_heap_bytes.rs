@@ -15,7 +15,8 @@ use crate::types::metadata::{
 /// for a file, hold between them, the list of them included: every
 /// allocation at the size an allocator serves it at. A footer read builds
 /// one open of the file, one schema and one set of statistics, which every
-/// row group shares, so they are counted once.
+/// row group shares, and so are the file's page locations, so they are
+/// counted once.
 pub fn estimate_footer_heap_bytes(row_groups: &[Arc<RowGroupMetadata>]) -> u64 {
     let own_bytes = measure_allocation(std::mem::size_of_val(row_groups))
         + row_groups
@@ -32,6 +33,7 @@ pub fn estimate_footer_heap_bytes(row_groups: &[Arc<RowGroupMetadata>]) -> u64 {
         row_group.open_file.heap_bytes()
             + estimate_schema_bytes(&row_group.schema)
             + estimate_statistics_bytes(&row_group.statistics)
+            + measure_shared_allocation(std::mem::size_of_val(&*row_group.page_locations))
     });
     (own_bytes + shared_bytes) as u64
 }
@@ -89,7 +91,7 @@ fn estimate_string_map_bytes(map: &std::collections::HashMap<String, String>) ->
 }
 
 /// What a file's statistics take: per leaf, the two arrays of bounds, the
-/// two lists of whether each bound is exact, and the two lists of counts.
+/// two lists of whether each bound is exact, and the three lists of counts.
 fn estimate_statistics_bytes(statistics: &FileStatistics) -> usize {
     measure_shared_allocation(size_of::<FileStatistics>())
         + measure_allocation(statistics.capacity() * size_of::<Option<FileLeafStatistics>>())
@@ -107,6 +109,7 @@ fn estimate_statistics_bytes(statistics: &FileStatistics) -> usize {
                     + measure_allocation(leaf.max_is_exact.capacity())
                     + measure_allocation(leaf.null_counts.capacity() * size_of::<Option<i64>>())
                     + measure_allocation(leaf.distinct_counts.capacity() * size_of::<Option<i64>>())
+                    + measure_allocation(leaf.nan_counts.capacity() * size_of::<Option<i64>>())
             })
             .sum::<usize>()
 }

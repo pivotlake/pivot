@@ -129,7 +129,7 @@ fn looks_like_variant_struct(data_type: &DataType) -> bool {
 /// Unshreds one variant column to `{metadata, value}` and normalizes the child
 /// fields' nullability so batches land on the same struct type regardless of
 /// what their files' footers declared.
-fn unshred_and_normalize(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+pub fn unshred_and_normalize(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
     let variant = VariantArray::try_new(array.as_ref())?;
     // Merges typed leaves into the encoded `value` child; a no-op for an
     // already-unshredded input.

@@ -954,12 +954,12 @@ fn scan_multiple_parquet_files() {
 }
 
 #[test]
-fn list_columns_are_rejected_at_load() {
+fn a_scan_of_a_list_column_fails() {
     use arrow_array::Array;
     use arrow_array::builder::{Int64Builder, ListBuilder};
 
-    // The decoder has no repetition-level support, so a LIST column must fail
-    // the load cleanly rather than misdecode its pages.
+    // The decoder has no repetition-level support, so a scan of a LIST column
+    // must fail cleanly rather than misdecode its pages.
     let dispatch = dispatch(1);
     let mut tags = ListBuilder::new(Int64Builder::new());
     tags.append_value([Some(1), Some(2)]);
@@ -980,10 +980,12 @@ fn list_columns_are_rejected_at_load() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let result = ParquetTable::from_files(&dispatch, &parquet_files_in(dir.path()), &[]);
+    let table = parquet_table_from_dir(&dispatch, dir.path());
 
-    let err = result.expect_err("LIST columns must not load");
-    assert!(err.to_string().contains("not supported"), "{err}");
+    let result = table_input(&dispatch, &table, Projection::all(1), false).collect();
+
+    let error = result.expect_err("a LIST column must not scan").to_string();
+    assert!(error.contains("LIST"), "{error}");
 }
 
 /// Writes a one-column timestamp file at `unit`, the way another engine would,
@@ -1141,20 +1143,19 @@ fn scan_honors_a_files_utc_adjusted_flag() {
 }
 
 #[test]
-fn a_timestamp_file_in_another_unit_is_rejected() {
+fn a_scan_of_a_timestamp_column_in_another_unit_fails() {
     use arrow_schema::TimeUnit;
 
     let dispatch = dispatch(1);
     let dir = timestamp_file(TimeUnit::Millisecond, &[1_700_000_000_000]);
+    let table = parquet_table_from_dir(&dispatch, dir.path());
 
-    let err = ParquetTable::from_files(&dispatch, &parquet_files_in(dir.path()), &[])
-        .expect_err("a millisecond timestamp file must not load");
+    let result = table_input(&dispatch, &table, Projection::all(1), false).collect();
 
-    let message = err.to_string();
-    assert!(
-        message.contains("MILLIS") && message.contains("microsecond"),
-        "unhelpful rejection: {message}"
-    );
+    let error = result
+        .expect_err("a millisecond timestamp must not scan")
+        .to_string();
+    assert!(error.contains("Millisecond"), "{error}");
 }
 
 #[test]

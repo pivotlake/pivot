@@ -346,8 +346,9 @@ mod tests {
         #[derive(Debug)]
         struct TestMetastore;
 
+        #[async_trait::async_trait]
         impl Metastore for TestMetastore {
-            fn open_datastores(
+            async fn open_datastores(
                 &self,
                 _dispatcher: &DataFlowDispatcher,
             ) -> catalog::metastore::Result<HashMap<String, Arc<dyn Datastore>>> {

@@ -112,7 +112,7 @@ impl ConditionPlan {
             plan: self.clone(),
             selection_scratch: Vec::new(),
             remap_scratch: Vec::new(),
-            mini_schemas: vec![None; self.filters.len()],
+            compacted_schemas: self.filters.iter().map(|_| None).collect(),
             input_row_map: Vec::new(),
         }
     }
@@ -125,7 +125,8 @@ struct RowSelector {
     eval_fns: Vec<ExprEvalFn>,
     selection_scratch: Vec<u32>,
     remap_scratch: Vec<u32>,
-    mini_schemas: Vec<Option<SchemaRef>>,
+    /// Per condition, the schema of the batches a shrink after it makes.
+    compacted_schemas: Vec<Option<CompactedSchema>>,
     /// Each row of the batch under evaluation mapped to its position in the
     /// input batch; identity until the first shrink compacts the batch.
     input_row_map: Vec<u32>,
@@ -210,7 +211,7 @@ impl RowSelector {
                         &current,
                         needed_columns,
                         &self.selection_scratch,
-                        &mut self.mini_schemas[i],
+                        &mut self.compacted_schemas[i],
                     )
                 } else {
                     compact_record_batch_rows(allocator, &current, &self.selection_scratch)
@@ -376,37 +377,61 @@ fn remap_selection_to_input(
     std::mem::swap(input_row_map, scratch);
 }
 
+/// The schema of a batch compacted for later conditions, and the input schema
+/// it was made from. It fits only batches of that input schema: a variant
+/// column's struct type is chosen per row group, so it can change from one
+/// batch to the next.
+struct CompactedSchema {
+    input: SchemaRef,
+    compacted: SchemaRef,
+}
+
+impl CompactedSchema {
+    /// `needed_columns` keep their fields, and every other column becomes a
+    /// nullable `Null` field.
+    fn new(input: &SchemaRef, needed_columns: &[usize]) -> Self {
+        let fields: Vec<Field> = input
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                if needed_columns.binary_search(&idx).is_ok() {
+                    field.as_ref().clone()
+                } else {
+                    Field::new(field.name(), DataType::Null, true)
+                }
+            })
+            .collect();
+        Self {
+            input: input.clone(),
+            compacted: Arc::new(Schema::new(fields)),
+        }
+    }
+
+    fn fits(&self, input: &SchemaRef) -> bool {
+        Arc::ptr_eq(&self.input, input) || self.input == *input
+    }
+}
+
 /// Compact the columns later conditions read to the rows at `indices`; every
 /// other column becomes a same-length [`NullArray`], which is valid for any
 /// length at zero cost. The remaining conditions provably never read those
 /// columns, and the final output never gathers them from this batch (it
-/// reads the input batch through the row map instead), so the mini batch's
-/// schema marks them as nullable `Null` fields — cached in `schema_cache`
-/// since the kept set is fixed per condition.
+/// reads the input batch through the row map instead). The compacted schema is
+/// kept in `schema_cache` for the next batch, and made again when that batch's
+/// schema differs.
 fn compact_columns_for_later_conditions(
     allocator: &mut SlabAllocator,
     batch: &RecordBatch,
     needed_columns: &[usize],
     indices: &[u32],
-    schema_cache: &mut Option<SchemaRef>,
+    schema_cache: &mut Option<CompactedSchema>,
 ) -> RecordBatch {
+    let input_schema = batch.schema_ref();
+    schema_cache.take_if(|cached| !cached.fits(input_schema));
     let schema = schema_cache
-        .get_or_insert_with(|| {
-            let fields: Vec<Field> = batch
-                .schema()
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(idx, field)| {
-                    if needed_columns.binary_search(&idx).is_ok() {
-                        field.as_ref().clone()
-                    } else {
-                        Field::new(field.name(), DataType::Null, true)
-                    }
-                })
-                .collect();
-            Arc::new(Schema::new(fields))
-        })
+        .get_or_insert_with(|| CompactedSchema::new(input_schema, needed_columns))
+        .compacted
         .clone();
     let columns = batch
         .columns()
@@ -420,7 +445,7 @@ fn compact_columns_for_later_conditions(
             }
         })
         .collect();
-    RecordBatch::try_new(schema, columns).expect("columns keep the cached schema")
+    RecordBatch::try_new(schema, columns).expect("the compacted schema is made from the batch's")
 }
 
 /// Compact every column of `batch` to the rows at `indices`.

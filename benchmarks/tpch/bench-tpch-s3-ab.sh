@@ -28,6 +28,17 @@
 # --regression-pct fails the run, as does a missing timing or an output
 # mismatch between the two sides.
 #
+# With --duckdb, DuckDB gets the same stream shape over the same Iceberg
+# tables as a reference column via run-duckdb.sh: one fresh duckdb process
+# per pass, the same gap between queries, each table a view pinned to the
+# metadata file of its current version. Creating the views reads every
+# table's metadata and manifests before the stream starts, so the column
+# times data reads alone. A query DuckDB fails gets no timing (its cell reads
+# "error" when it failed in every pass) and its errors are listed; DuckDB's
+# answers, written once untimed, are checked against the after side's, and a
+# timing whose answer differs is marked "!". Every DuckDB output is kept under
+# <work-dir>/duckdb/. None of it gates.
+#
 # One pivot-bench drives both servers: the after commit's, since serving an
 # existing datastore (--datastore) is the client's feature and the before
 # commit may predate it. The client links no engine code, so the choice does
@@ -47,18 +58,20 @@
 #     --datastore-root s3://bucket [--scale sf100|sf1000] \
 #     --cache-prefix s3://bucket/cache \
 #     [--mode pgo|release] [--passes 3] [--regression-pct 10] \
-#     [--query q06,q12] [--bench-env 'PIVOT_X=1 PIVOT_Y=true'] \
+#     [--query q06,q12] [--duckdb] [--bench-env 'PIVOT_X=1 PIVOT_Y=true'] \
 #     [--report /tmp/ab-report.txt] [--before-label <sha>] [--after-label <sha>]
 
 set -uo pipefail
 
-# The shared library sits in ../lib in the repo, but the workflow ships both
-# files flat into one /tmp directory on the box; find it either way.
+# The shared library sits in ../lib in the repo and the DuckDB runner next to
+# this script, but the workflow ships all three flat into one /tmp directory
+# on the box; find them either way.
 _here="${BASH_SOURCE[0]%/*}"
 _common="$_here/bench-ab-common.sh"
 [[ -f "$_common" ]] || _common="$_here/../lib/bench-ab-common.sh"
 # shellcheck source=../lib/bench-ab-common.sh
 source "$_common"
+duckdb_runner="$_here/run-duckdb.sh"
 
 pid_file="${PID_FILE:-/tmp/bench-tpch-s3-ab.pid}"
 echo $$ >"$pid_file"
@@ -83,6 +96,7 @@ mode="pgo"
 passes=3
 regression_pct=10
 queries=""
+run_duckdb=0
 bench_env=""
 report="/tmp/ab-report.txt"
 before_label="before"
@@ -102,6 +116,7 @@ while [[ $# -gt 0 ]]; do
         --passes)         passes="$2"; shift 2 ;;
         --regression-pct) regression_pct="$2"; shift 2 ;;
         --query)          queries="$2"; shift 2 ;;
+        --duckdb)         run_duckdb=1; shift ;;
         # Extra environment for both sides' profiling and measurement runs,
         # space-separated KEY=VALUE pairs, applied identically to keep the
         # comparison like for like.
@@ -120,6 +135,11 @@ if [[ "$mode" != "pgo" && "$mode" != "release" ]]; then
     echo "error: --mode must be pgo or release" >&2
     exit 2
 fi
+# Fail before the builds, not after them, when the DuckDB column cannot run.
+if [[ "$run_duckdb" == "1" ]]; then
+    [[ -f "$duckdb_runner" ]] || { echo "error: --duckdb needs $duckdb_runner" >&2; exit 2; }
+    command -v duckdb >/dev/null 2>&1 || { echo "error: --duckdb needs duckdb on PATH" >&2; exit 2; }
+fi
 
 ab_common_init
 
@@ -128,6 +148,13 @@ power_sleep=500
 datastore_root="${datastore_root%/}"
 pgo_datastore="$datastore_root/sf1/"
 measure_datastore="$datastore_root/$scale/"
+# Every DuckDB output: each pass's complete stream, the untimed results run and
+# its tsvs, and errors.tsv, the first error line of each failed query per
+# stream.
+duckdb_output_dir="$work_dir/duckdb"
+duckdb_errors_file="$duckdb_output_dir/errors.tsv"
+duckdb_correctness=""
+duckdb_mismatches=""
 
 # Streams one side's whole suite in a single pivot-bench process over a fresh
 # server: each query once, ${power_sleep}ms of quiet before the next (with
@@ -144,6 +171,104 @@ run_power() {
     # between the query id and the time.
     grep -E "Query q[0-9]+.*[0-9]ms$" <<<"$out" \
         | sed -E 's/^.*Query (q[0-9]+).*[[:space:]]([0-9]+)ms$/\1 \2/'
+}
+
+# Reads a run-duckdb.sh output on stdin and splits it by its "=== qNN ==="
+# markers. A query whose section names an error yields no timing: DuckDB
+# prints a Run Time for a failed statement too, which would pass for a fast
+# query. Its first error line is appended to $duckdb_errors_file as
+# "<query>\t<label>\t<message>" (an error before the first marker is the
+# setup's), and every other query's real time is echoed as "<query> <ms>", in
+# stream order.
+record_duckdb_stream() {
+    local label="$1"
+    awk -v label="$label" -v errors_file="$duckdb_errors_file" '
+        /^=== q[0-9]+ ===$/ { query = $2; order[n++] = query; next }
+        /Error/ {
+            name = (query == "" ? "setup" : query)
+            if (!(name in failed)) {
+                failed[name] = 1
+                printf "%s\t%s\t%s\n", name, label, $0 >> errors_file
+            }
+            next
+        }
+        /Run Time/ {
+            for (i = 1; i <= NF; i++)
+                if ($i == "real") { real_ms[query] = int($(i + 1) * 1000); break }
+        }
+        END {
+            for (i = 0; i < n; i++)
+                if (!(order[i] in failed) && (order[i] in real_ms))
+                    printf "%s %d\n", order[i], real_ms[order[i]]
+        }'
+}
+
+# The same stream shape for DuckDB via run-duckdb.sh, over the same Iceberg
+# tables: one fresh duckdb process streams every query once, the same gap
+# between queries, no cache drops inside the stream (the caller drops them
+# once before it). Query files come from the after checkout. The process's
+# complete output is kept as pass-<pass>.log in $duckdb_output_dir, and a
+# runner that fails before its stream (resolving the tables, say) is recorded
+# as a setup error. Echoes "<query> <ms>" per line for the queries that ran
+# clean.
+run_duckdb_power() {
+    local pass="$1" out runner_status=0
+    out="$(bash "$duckdb_runner" --suite-dir "$after_dir/benchmarks/tpch" \
+        --data iceberg --source "$measure_datastore" --query "$queries" \
+        --iterations 1 --sleep "$power_sleep" --no-drop-caches \
+        --full-output "$duckdb_output_dir/pass-$pass.log" 2>&1)" || runner_status=$?
+    if [[ "$runner_status" != "0" ]]; then
+        printf 'setup\tpass %s\trun-duckdb.sh exited %s: %s\n' \
+            "$pass" "$runner_status" "$(tail -n 1 <<<"$out")" >>"$duckdb_errors_file"
+    fi
+    record_duckdb_stream "pass $pass" <<<"$out"
+}
+
+# Prints the errors $duckdb_errors_file holds for one label, one line each,
+# for the log as soon as the stream they came from ends.
+print_duckdb_errors() {
+    local label="$1"
+    awk -F'\t' -v label="$label" '$2 == label { print "    duckdb " $2 " " $1 " failed: " $3 }' \
+        "$duckdb_errors_file"
+}
+
+# DuckDB's answers, written once and untimed by run-duckdb.sh --write-expected
+# into a copy of the after checkout's query files (the after side's own result
+# tsvs stay untouched), then compared with the after side's at the tolerance
+# the sides are held to. A query DuckDB fails writes no tsv and counts as
+# unanswered. Sets duckdb_correctness to the report's verdict and
+# duckdb_mismatches to every query whose DuckDB answer differs or is missing.
+check_duckdb_results() {
+    local results_dir="$duckdb_output_dir/results" comparison comparison_status=0 id stem
+    local -a ids=() differing=() unanswered=()
+    rm -rf "$results_dir"; mkdir -p "$results_dir"
+    cp "$after_dir"/benchmarks/tpch/q*.sql "$results_dir"/
+    bash "$duckdb_runner" --suite-dir "$results_dir" --data iceberg \
+        --source "$measure_datastore" --query "$queries" --write-expected \
+        >"$duckdb_output_dir/results.log" 2>&1 || true
+    record_duckdb_stream results <"$duckdb_output_dir/results.log" >/dev/null
+    print_duckdb_errors results
+
+    IFS=',' read -ra ids <<<"$queries"
+    for id in "${ids[@]}"; do
+        printf -v stem 'q%02d' "$((10#${id#q}))"
+        [[ -f "$results_dir/$stem.tsv" ]] || unanswered+=("$stem")
+    done
+    comparison="$(compare_outputs "$results_dir" "$after_dir/benchmarks/tpch" 2>&1)" \
+        || comparison_status=$?
+    echo "$comparison" >>"$duckdb_output_dir/results.log"
+    mapfile -t differing < <(sed -nE 's/^MISMATCH (q[0-9]+)\.tsv:.*/\1/p' <<<"$comparison" | sort -u)
+
+    duckdb_mismatches="$(printf '%s\n' "${differing[@]}" "${unanswered[@]}" | sed '/^$/d' | sort -u | paste -sd,)"
+    if [[ "$comparison_status" != "0" && "${#differing[@]}" -eq 0 ]]; then
+        duckdb_correctness="comparison failed: $(tail -n 1 <<<"$comparison")"
+    elif [[ -z "$duckdb_mismatches" ]]; then
+        duckdb_correctness="ok"
+    elif [[ "${#unanswered[@]}" -gt 0 ]]; then
+        duckdb_correctness="MISMATCH $duckdb_mismatches (no answer: $(IFS=,; echo "${unanswered[*]}"))"
+    else
+        duckdb_correctness="MISMATCH $duckdb_mismatches"
+    fi
 }
 
 # Produce a profile for one side on the sf1 datastore: the client drives the
@@ -170,6 +295,10 @@ profile_side_over_datastore() {
 # ---------------------------------------------------------------------------
 mount_nvme
 mkdir -p "$work_dir"
+if [[ "$run_duckdb" == "1" ]]; then
+    rm -rf "$duckdb_output_dir"; mkdir -p "$duckdb_output_dir"
+    : >"$duckdb_errors_file"
+fi
 
 echo ">>> fetching commits into the baked clone"
 if [[ -n "$repo_url" ]]; then
@@ -282,6 +411,12 @@ if ! compare_outputs "$before_dir/benchmarks/tpch" "$after_dir/benchmarks/tpch";
     correctness="MISMATCH"
 fi
 
+if [[ "$run_duckdb" == "1" ]]; then
+    echo ">>> duckdb results, untimed, against the after side's"
+    check_duckdb_results
+    echo "    duckdb results vs after: $duckdb_correctness"
+fi
+
 # ---------------------------------------------------------------------------
 # Phase 3: measurement, one power stream per side and pass, sides alternating
 # within a pass so slow drift in network throughput hits both equally. A
@@ -302,28 +437,56 @@ for pass in $(seq "$passes"); do
     run_power "$after_server" "$after_dir" >"$stream"
     awk -v side=after 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
     echo "    pass $pass after: $(wc -l <"$stream") queries timed"
+    if [[ "$run_duckdb" == "1" ]]; then
+        drop_caches; sleep 3
+        run_duckdb_power "$pass" >"$stream"
+        awk -v side=duckdb 'NF == 2 {print $1 "\t" side "\t" $2}' "$stream" >>"$rows"
+        echo "    pass $pass duckdb: $(wc -l <"$stream") queries timed," \
+            "$(awk -F'\t' -v label="pass $pass" '$2 == label' "$duckdb_errors_file" | wc -l) failed"
+        print_duckdb_errors "pass $pass"
+    fi
 done
+# Queries DuckDB failed in at least one timed pass; the table marks those that
+# failed in every pass.
+duckdb_failed_queries=""
+if [[ "$run_duckdb" == "1" ]]; then
+    duckdb_failed_queries="$(awk -F'\t' '$2 ~ /^pass / && $1 != "setup" {print $1}' "$duckdb_errors_file" \
+        | sort -u | paste -sd,)"
+fi
 
 # ---------------------------------------------------------------------------
 # Report + gate. Cold, the only number a power stream yields, is the gate.
+# DuckDB, when present, is a reference only.
 # ---------------------------------------------------------------------------
 {
     echo "=== TPC-H S3 A/B: '$before_label' (before) vs '$after_label' (after) ==="
     echo "mode=$mode datastore=$measure_datastore passes=$passes regression_pct=$regression_pct"
     echo "shape: cold power runs; per side and pass, one process starts a fresh server and streams every query once, ${power_sleep}ms apart; cold = per-query min across passes"
+    [[ "$run_duckdb" == "1" ]] && echo "duckdb column: $(duckdb --version) over the same Iceberg tables, one process per pass, each view pinned to its table's current metadata file; table metadata and manifests are read when the views are created, before the timed stream"
     [[ -n "$bench_env" ]] && echo "bench_env=$bench_env"
     [[ "$mode" == "release" ]] && echo "NOTE: release mode is non-PGO; numbers carry code-alignment noise, use for iteration only"
     echo "correctness (before vs after, 1e-6 relative): $correctness"
+    if [[ "$run_duckdb" == "1" ]]; then
+        echo "duckdb results vs after (1e-6 relative): $duckdb_correctness"
+        echo "duckdb cells: cold ms, min over the passes it ran clean; '!' = its answer differs from the after side's or it gave none; 'error' = failed in every pass; '-' = no run"
+    fi
     echo
 } >"$report"
 
-failures="$(awk -F'\t' -v t="$regression_pct" '
+failures="$(awk -F'\t' -v t="$regression_pct" -v duck="$run_duckdb" \
+    -v duck_mismatches="$duckdb_mismatches" -v duck_failed_queries="$duckdb_failed_queries" '
 function pct(b, a) { b = (b < 1 ? 1 : b); return (a - b) / b * 100 }
 function valid(x) { return (x != "") }
 function keepmin(arr, k, v) { if (!(k in arr) || v + 0 < arr[k] + 0) arr[k] = v }
+BEGIN {
+    split(duck_mismatches, listed, ","); for (i in listed) duck_mismatched[listed[i]] = 1
+    split(duck_failed_queries, listed, ","); for (i in listed) duck_failed_in_a_pass[listed[i]] = 1
+}
 { keepmin(c, $1 "," $2, $3); if (!seen[$1]++) order[n++] = $1 }
 END {
-    printf "%-5s %8s %8s %8s  status\n", "query", "cold_b", "cold_a", "coldD%" > "/dev/stderr"
+    hdr = sprintf("%-5s %8s %8s %8s", "query", "cold_b", "cold_a", "coldD%")
+    if (duck == 1) hdr = hdr sprintf("   %8s %7s", "duckdb", "a/dk")
+    print hdr "  status" > "/dev/stderr"
     for (i = 0; i < n; i++) {
         q = order[i]
         cb = c[q ",before"]; ca = c[q ",after"]
@@ -335,7 +498,18 @@ END {
             if (cp >= t) { status = "REGRESSION"; print q " cold " cd }
             else if (cp <= -t) status = "improved"
         }
-        printf "%-5s %8s %8s %8s  %s\n", q, cb, ca, cd, status > "/dev/stderr"
+        line = sprintf("%-5s %8s %8s %8s", q, cb, ca, cd)
+        if (duck == 1) {
+            dc = c[q ",duckdb"]; ratio = "-"; cell = "-"
+            if (valid(dc)) {
+                cell = dc ((q in duck_mismatched) ? "!" : "")
+                if (valid(ca)) ratio = sprintf("%.2fx", (ca + 10) / (dc + 10))
+            } else if (q in duck_failed_in_a_pass) {
+                cell = "error"
+            }
+            line = line sprintf("   %8s %7s", cell, ratio)
+        }
+        print line "  " status > "/dev/stderr"
         if (valid(cb) && valid(ca)) {
             best = (cb < ca ? cb : ca)
             bcl += log((cb + 10) / (best + 10)); acl += log((ca + 10) / (best + 10)); cn++
@@ -353,6 +527,16 @@ END {
     echo "=== failures: cold regressions (>= ${regression_pct}%) or missing timings ==="
     if [[ "$correctness" != "ok" ]]; then echo "output mismatch between sides"; fi
     if [[ -n "$failures" ]]; then echo "$failures"; else echo "none"; fi
+    if [[ "$run_duckdb" == "1" ]]; then
+        echo
+        echo "=== duckdb errors: first error line per query and run (reference only, never gates) ==="
+        if [[ -s "$duckdb_errors_file" ]]; then
+            sort -s -t "$(printf '\t')" -k1,1 "$duckdb_errors_file" | awk -F'\t' '{ print $1 " " $2 ": " $3 }'
+        else
+            echo "none"
+        fi
+        echo "complete duckdb output: $duckdb_output_dir"
+    fi
 } >>"$report"
 
 cat "$report"

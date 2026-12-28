@@ -9,7 +9,8 @@
 //! is missing or of another type keeps it in `value`, so the pair is always a
 //! complete document. [`infer`] picks the paths.
 //!
-//! The decision is made **per file**, from that file's own rows. Files are free
+//! Ingest decides per file. Compaction chooses one layout for all output
+//! groups from a sample of the input variant columns. Files are free
 //! to disagree — the read path resolves a path against each file's schema and
 //! falls back to `value` where a file didn't shred it — and that is what keeps
 //! the choice cheap: no cross-file agreement to reach, no table-wide schema to
@@ -29,12 +30,15 @@
 //!   stage, one slice of a row group's variant column at a time. The rewrite
 //!   is the heavy half: it parallelizes across workers there, and slicing it
 //!   keeps any one worker turn short.
-//!
-//! Between them, compaction re-shreds: every input file's layout is folded away
-//! and each output file decides afresh from the rows it actually got.
+//! - Compaction uses [`plan_shredding_from_sample`] once. [`convert_layout`]
+//!   keeps matching paths and rewrites the differences in each fragment.
 
+mod convert;
 mod infer;
 mod shred;
+
+pub(super) use convert::convert_layout;
+pub(super) use infer::sample_rows;
 
 use std::sync::Arc;
 
@@ -53,15 +57,30 @@ pub(crate) fn unshred_batch(
     batch: RecordBatch,
     allocator: &mut SlabAllocator,
 ) -> WriteResult<RecordBatch> {
-    map_variant_columns(batch, |array| {
-        // Already the plain pair: nothing to fold, and rebuilding it would copy
-        // every document for nothing. This is the ingest path.
-        if array.typed_value_field().is_none() {
-            return Ok(None);
-        }
-        let unshredded = unshred_variant(array)?;
-        Ok(Some(copy_value_field_to_slabs(unshredded, allocator)?))
+    map_variant_columns(batch, |array| unshred_variant_array(array, allocator))
+}
+
+/// Recover plain documents before applying a different output layout.
+pub(super) fn unshred_column(
+    values: &ArrayRef,
+    allocator: &mut SlabAllocator,
+) -> WriteResult<ArrayRef> {
+    let array = VariantArray::try_new(values.as_ref())?;
+    Ok(match unshred_variant_array(&array, allocator)? {
+        Some(plain) => Arc::new(plain.into_inner()),
+        None => values.clone(),
     })
+}
+
+fn unshred_variant_array(
+    array: &VariantArray,
+    allocator: &mut SlabAllocator,
+) -> WriteResult<Option<VariantArray>> {
+    if array.typed_value_field().is_none() {
+        return Ok(None);
+    }
+    let plain = unshred_variant(array)?;
+    Ok(Some(copy_value_field_to_slabs(plain, allocator)?))
 }
 
 /// Rebuilds an unshredded column's `value` field over slab memory.
@@ -114,20 +133,30 @@ pub(super) struct FileShredding {
 /// shredder stage ([`shred_column`]).
 pub(super) fn plan_file_shredding(chunks: &[RecordBatch]) -> WriteResult<FileShredding> {
     let schema = chunks[0].schema();
+    plan_shredding_from_sample(&schema, 0..schema.fields().len(), chunks)
+}
+
+/// The sample can project only a subset of the schema. Each sample column
+/// corresponds to the next schema index in `sampled_columns`.
+pub(super) fn plan_shredding_from_sample(
+    schema: &arrow_schema::SchemaRef,
+    sampled_columns: impl IntoIterator<Item = usize>,
+    sample: &[RecordBatch],
+) -> WriteResult<FileShredding> {
     let mut fields: Vec<FieldRef> = schema.fields().to_vec();
     let mut column_shredding = vec![None; fields.len()];
-    for column in 0..fields.len() {
-        if !crate::is_variant_field(schema.field(column)) {
+    for (sample_column, column) in sampled_columns.into_iter().enumerate() {
+        if sample.is_empty() || !crate::is_variant_field(schema.field(column)) {
             continue;
         }
-        let arrays = chunks
+        let arrays = sample
             .iter()
-            .map(|chunk| VariantArray::try_new(chunk.column(column).as_ref()))
+            .map(|chunk| VariantArray::try_new(chunk.column(sample_column).as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let Some(shredding_type) = infer::infer_shredding_type(&arrays) else {
             continue;
         };
-        let no_rows = VariantArray::try_new(chunks[0].column(column).slice(0, 0).as_ref())?;
+        let no_rows = VariantArray::try_new(sample[0].column(sample_column).slice(0, 0).as_ref())?;
         let widened = shred_variant(&no_rows, &shredding_type)?;
         // Only the column's type widens. It stays the field it was declared
         // as: nullable where the table lets a document be NULL, tagged as a

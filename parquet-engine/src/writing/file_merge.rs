@@ -249,7 +249,6 @@ mod tests {
                 partition: None,
                 sorted_by: Arc::from(["key".to_string()]),
                 target_rows_per_group: 1_000,
-                max_file_size: None,
             },
             order_by: Arc::from([OrderBy::new(0, false, true)]),
             row_count: 8,

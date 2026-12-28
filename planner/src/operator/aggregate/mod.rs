@@ -199,13 +199,11 @@ fn aggregation_slots(exprs: &[Expression]) -> Result<Vec<AggregationSlot>, Error
                     a.column().column_idx,
                 ),
                 AggregateFunc::First(a) => (AggregationKind::First, a.column().column_idx),
+                AggregateFunc::AnyValue(a) => (AggregationKind::AnyValue, a.column().column_idx),
                 _ => return Err(Error::UnsupportedAggregateExpression(e.clone())),
             };
-            Ok(AggregationSlot::new(
-                kind,
-                column,
-                crate::types::physical_arrow_type(func.return_type()),
-            ))
+            let output_type = crate::types::physical_arrow_type(func.return_type());
+            Ok(AggregationSlot::new(kind, column, output_type))
         })
         .collect()
 }
@@ -325,11 +323,11 @@ pub(super) fn is_groupable_key_type(t: &Type) -> bool {
 
 /// The accumulator-width rule shared by the global and grouped paths: `i128` when
 /// a `SUM` reads a 64-bit or 128-bit column (whose total can overflow `i64`, and
-/// any decimal `SUM` declares a `DECIMAL(38, s)` result), or when a `MIN`/`MAX`
-/// reads a wide (`Decimal128`-carried) decimal column whose raw unscaled `i128`
-/// values must be held losslessly; else `i64`. A `MIN`/`MAX` over a
-/// `Decimal64`-carried column stays narrow: its raw values are `i64` and its
-/// extreme is one of them.
+/// any decimal `SUM` declares a `DECIMAL(38, s)` result), or when a `MIN`, `MAX`,
+/// `ANY_VALUE` or `FIRST` reads a wide (`Decimal128`-carried) decimal column
+/// whose raw unscaled `i128` values must be held losslessly; else `i64`. One of
+/// those over a `Decimal64`-carried column stays narrow: its raw values are
+/// `i64` and its result is one of them.
 fn needs_wide_accumulator(exprs: &[Expression]) -> bool {
     exprs.iter().any(|e| match e {
         Expression::AggregateFunc(AggregateFunc::Sum(a)) => {
@@ -338,7 +336,12 @@ fn needs_wide_accumulator(exprs: &[Expression]) -> bool {
                 Type::Int64 | Type::Int128 | Type::Decimal { .. }
             )
         }
-        Expression::AggregateFunc(AggregateFunc::Min(a) | AggregateFunc::Max(a)) => {
+        Expression::AggregateFunc(
+            AggregateFunc::Min(a)
+            | AggregateFunc::Max(a)
+            | AggregateFunc::AnyValue(a)
+            | AggregateFunc::First(a),
+        ) => {
             matches!(
                 a.column().return_type,
                 Type::Decimal { precision, .. } if precision > crate::types::MAX_DECIMAL64_PRECISION

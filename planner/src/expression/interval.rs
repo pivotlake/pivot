@@ -67,7 +67,7 @@ fn apply(ints: &dyn Datum, offset: i64, op: ArithmeticOp, int_arrow: &DataType) 
     let kernel = match op {
         ArithmeticOp::Add => add_wrapping,
         ArithmeticOp::Sub => sub_wrapping,
-        ArithmeticOp::Mul => unreachable!("interval arithmetic is only + or -"),
+        ArithmeticOp::Mul | ArithmeticOp::Rem => unreachable!("interval arithmetic is only + or -"),
     };
     match int_arrow {
         DataType::Int32 => kernel(ints, &Int32Array::new_scalar(offset as i32)).unwrap(),

@@ -18,19 +18,12 @@
 use std::cmp::Ordering;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float32Type, Float64Type,
-    Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
-};
 use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_schema::{ArrowError, DataType};
 use std::borrow::Borrow;
 
+use crate::arrays::find_first_value;
 use crate::operations::unary::order_by_limit::OrderBy;
 
 /// A row's address within one run: which chunk, and which row of it.
@@ -74,9 +67,16 @@ fn fixed_width_chunks<'chunks>(
 ) -> Vec<FixedWidthChunk<'chunks>> {
     chunks
         .iter()
-        .map(|chunk| FixedWidthChunk {
-            first_value: FixedWidthChunk::find_first_value(chunk.column(key_column).as_ref()),
-            _keeps_chunk_alive: std::marker::PhantomData,
+        .map(|chunk| {
+            let column = chunk.column(key_column);
+            let width = column
+                .data_type()
+                .primitive_width()
+                .expect("a fixed-width key column has a width");
+            FixedWidthChunk {
+                first_value: find_first_value(column.as_ref(), width),
+                _keeps_chunk_alive: std::marker::PhantomData,
+            }
         })
         .collect()
 }
@@ -132,45 +132,41 @@ impl FixedWidthChunk<'_> {
         };
         flipped as u64
     }
+}
 
-    /// The address of the first value of a fixed-width column.
-    fn find_first_value(column: &dyn Array) -> *const u8 {
-        macro_rules! first_value_of {
-            ($($data_type:pat => $primitive:ty,)+) => {
-                match column.data_type() {
-                    $($data_type => column.as_primitive::<$primitive>().values().as_ptr() as *const u8,)+
-                    other => unreachable!("{other} is not a fixed-width key type"),
-                }
-            };
-        }
-        first_value_of! {
-            DataType::Int8 => Int8Type,
-            DataType::Int16 => Int16Type,
-            DataType::Int32 => Int32Type,
-            DataType::Int64 => Int64Type,
-            DataType::UInt8 => UInt8Type,
-            DataType::UInt16 => UInt16Type,
-            DataType::UInt32 => UInt32Type,
-            DataType::UInt64 => UInt64Type,
-            DataType::Float32 => Float32Type,
-            DataType::Float64 => Float64Type,
-            DataType::Date32 => Date32Type,
-            DataType::Date64 => Date64Type,
-            DataType::Timestamp(TimeUnit::Second, _) => TimestampSecondType,
-            DataType::Timestamp(TimeUnit::Millisecond, _) => TimestampMillisecondType,
-            DataType::Timestamp(TimeUnit::Microsecond, _) => TimestampMicrosecondType,
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => TimestampNanosecondType,
-            DataType::Time32(TimeUnit::Second) => Time32SecondType,
-            DataType::Time32(TimeUnit::Millisecond) => Time32MillisecondType,
-            DataType::Time64(TimeUnit::Microsecond) => Time64MicrosecondType,
-            DataType::Time64(TimeUnit::Nanosecond) => Time64NanosecondType,
-            DataType::Duration(TimeUnit::Second) => DurationSecondType,
-            DataType::Duration(TimeUnit::Millisecond) => DurationMillisecondType,
-            DataType::Duration(TimeUnit::Microsecond) => DurationMicrosecondType,
-            DataType::Duration(TimeUnit::Nanosecond) => DurationNanosecondType,
-            DataType::Decimal32(_, _) => Decimal32Type,
-            DataType::Decimal64(_, _) => Decimal64Type,
-            DataType::Decimal128(_, _) => Decimal128Type,
+/// How a value of a fixed-width key column is turned into bits whose
+/// unsigned order is the column's sort order.
+#[derive(Clone, Copy)]
+pub(super) enum KeyColumnKind {
+    /// The lowest integer becomes zero.
+    Signed,
+    Unsigned,
+    /// Negative numbers are inverted, and the others get their sign bit set.
+    Float,
+}
+
+impl KeyColumnKind {
+    /// How a column of `data_type` is turned into such bits. `None` for a
+    /// type that has no such form of 64 bits or fewer.
+    pub(super) fn find_for(data_type: &DataType) -> Option<Self> {
+        match data_type {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Duration(_)
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _) => Some(Self::Signed),
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                Some(Self::Unsigned)
+            }
+            DataType::Float32 | DataType::Float64 => Some(Self::Float),
+            _ => None,
         }
     }
 }
@@ -182,52 +178,47 @@ impl FixedWidthChunk<'_> {
 /// written there reads its values without a call per row.
 macro_rules! match_normalized_key_reader {
     ($data_type:expr, |$read_key:ident| $with_reader:expr, $without_reader:expr) => {
-        match $data_type {
-            DataType::Int64
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-            | DataType::Time64(_)
-            | DataType::Duration(_)
-            | DataType::Decimal64(_, _) => {
+        match (
+            KeyColumnKind::find_for($data_type),
+            $data_type.primitive_width(),
+        ) {
+            (Some(KeyColumnKind::Signed), Some(8)) => {
                 let $read_key = FixedWidthChunk::read_signed::<i64>;
                 $with_reader
             }
-            DataType::Int32
-            | DataType::Date32
-            | DataType::Time32(_)
-            | DataType::Decimal32(_, _) => {
+            (Some(KeyColumnKind::Signed), Some(4)) => {
                 let $read_key = FixedWidthChunk::read_signed::<i32>;
                 $with_reader
             }
-            DataType::Int16 => {
+            (Some(KeyColumnKind::Signed), Some(2)) => {
                 let $read_key = FixedWidthChunk::read_signed::<i16>;
                 $with_reader
             }
-            DataType::Int8 => {
+            (Some(KeyColumnKind::Signed), Some(1)) => {
                 let $read_key = FixedWidthChunk::read_signed::<i8>;
                 $with_reader
             }
-            DataType::UInt64 => {
+            (Some(KeyColumnKind::Unsigned), Some(8)) => {
                 let $read_key = FixedWidthChunk::read_unsigned::<u64>;
                 $with_reader
             }
-            DataType::UInt32 => {
+            (Some(KeyColumnKind::Unsigned), Some(4)) => {
                 let $read_key = FixedWidthChunk::read_unsigned::<u32>;
                 $with_reader
             }
-            DataType::UInt16 => {
+            (Some(KeyColumnKind::Unsigned), Some(2)) => {
                 let $read_key = FixedWidthChunk::read_unsigned::<u16>;
                 $with_reader
             }
-            DataType::UInt8 => {
+            (Some(KeyColumnKind::Unsigned), Some(1)) => {
                 let $read_key = FixedWidthChunk::read_unsigned::<u8>;
                 $with_reader
             }
-            DataType::Float64 => {
+            (Some(KeyColumnKind::Float), Some(8)) => {
                 let $read_key = FixedWidthChunk::read_f64;
                 $with_reader
             }
-            DataType::Float32 => {
+            (Some(KeyColumnKind::Float), Some(4)) => {
                 let $read_key = FixedWidthChunk::read_f32;
                 $with_reader
             }
@@ -273,7 +264,29 @@ pub(super) trait SortKey: Copy + Ord {
     /// Sets the lowest `bits` bits to zero, which are the columns appended
     /// last.
     fn clear_lowest_bits(&mut self, bits: u32);
+
+    /// Byte `byte_index` of the value, counted from the lowest byte. The
+    /// bytes from the highest to the lowest decide a comparison in that
+    /// order.
+    fn get_byte(&self, byte_index: u32) -> u8;
+
+    /// Sets in `self` every bit in which `left` and `right` differ.
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self);
+
+    /// The `bits` bits, from 1 to 64 of them, that lie above the lowest
+    /// `lower_bits` bits of the value.
+    fn get_bits(&self, lower_bits: u32, bits: u32) -> u64;
+
+    /// A number that is the same for equal values and that differs for
+    /// most pairs of values that differ, in its high bits most of all. It
+    /// says where to look for a value in a table of values.
+    fn compute_table_hash(&self) -> u64;
 }
+
+/// What a [`SortKey`] word is multiplied by for
+/// [`SortKey::compute_table_hash`]: an odd number with about half its bits
+/// set, so that every bit of the word reaches the high bits of the product.
+const TABLE_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl SortKey for u32 {
     const BITS: u32 = u32::BITS;
@@ -290,6 +303,26 @@ impl SortKey for u32 {
     #[inline(always)]
     fn clear_lowest_bits(&mut self, bits: u32) {
         *self = ((u64::from(*self) >> bits) << bits) as u32;
+    }
+
+    #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        (*self >> (8 * byte_index)) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        *self |= left ^ right;
+    }
+
+    #[inline(always)]
+    fn get_bits(&self, lower_bits: u32, bits: u32) -> u64 {
+        (u64::from(*self) >> lower_bits) & (u64::MAX >> (u64::BITS - bits))
+    }
+
+    #[inline(always)]
+    fn compute_table_hash(&self) -> u64 {
+        u64::from(*self).wrapping_mul(TABLE_HASH_MULTIPLIER)
     }
 }
 
@@ -338,6 +371,41 @@ impl<const WORDS: usize> SortKey for Packed<WORDS> {
     const EMPTY: Self = Self([0; WORDS]);
 
     #[inline(always)]
+    fn get_byte(&self, byte_index: u32) -> u8 {
+        // The last word holds the lowest bytes.
+        let word = self.0[WORDS - 1 - (byte_index / 8) as usize];
+        (word >> (8 * (byte_index % 8))) as u8
+    }
+
+    #[inline(always)]
+    fn mark_differing_bits(&mut self, left: &Self, right: &Self) {
+        for word in 0..WORDS {
+            self.0[word] |= left.0[word] ^ right.0[word];
+        }
+    }
+
+    #[inline(always)]
+    fn get_bits(&self, lower_bits: u32, bits: u32) -> u64 {
+        // The last word holds the lowest bits.
+        let word = WORDS - 1 - (lower_bits / u64::BITS) as usize;
+        let bits_below_in_word = lower_bits % u64::BITS;
+        let mut value = self.0[word] >> bits_below_in_word;
+        if bits_below_in_word + bits > u64::BITS {
+            value |= self.0[word - 1] << (u64::BITS - bits_below_in_word);
+        }
+        value & (u64::MAX >> (u64::BITS - bits))
+    }
+
+    #[inline(always)]
+    fn compute_table_hash(&self) -> u64 {
+        let mut hash = 0u64;
+        for word in 0..WORDS {
+            hash = (hash ^ self.0[word]).wrapping_mul(TABLE_HASH_MULTIPLIER);
+        }
+        hash
+    }
+
+    #[inline(always)]
     fn append_column(&mut self, bits: u32, column_value: u64) {
         // The same column is appended to every row, so which of the two
         // cases runs is the same from row to row.
@@ -372,7 +440,7 @@ impl<const WORDS: usize> SortKey for Packed<WORDS> {
 }
 
 /// The most bits of key columns a [`SortKey`] holds.
-const MAX_PACKED_BITS: u32 = Packed::<4>::BITS;
+pub(super) const MAX_PACKED_BITS: u32 = Packed::<4>::BITS;
 
 /// A row's position with its [`SortKey`], which is what a sort moves around.
 #[derive(Clone, Copy)]
@@ -382,6 +450,28 @@ pub(super) struct KeyedRow<Key> {
     pub(super) row: u32,
 }
 
+/// What [`PackedKeyPrefix::pack_rows`] reports about the keys it packed.
+pub(super) struct PackedKeys {
+    /// Whether the keys alone order the rows. They do not when a key column
+    /// is left out of the keys, or when some key holds only the first bytes
+    /// of its value. Rows with equal keys then still have to be compared on
+    /// the full key.
+    pub(super) order_the_rows: bool,
+    /// How many of a key's lowest bits belong to the first column in which
+    /// some row's key holds only the first bytes of its value, and to the
+    /// columns after it. The bits above them hold the same columns, whole,
+    /// in every key. Zero when every key holds every packed column whole.
+    pub(super) bits_from_first_cut_off_column: u32,
+}
+
+impl PackedKeys {
+    /// Keys that hold the whole sort key of every row.
+    pub(super) const WHOLE: Self = Self {
+        order_the_rows: true,
+        bits_from_first_cut_off_column: 0,
+    };
+}
+
 /// The length written to a key for a value longer than [`INLINE_VIEW_LEN`]
 /// bytes, of which the key holds only the first bytes.
 const LONGER_VALUE_LENGTH: u32 = INLINE_VIEW_LEN + 1;
@@ -389,11 +479,14 @@ const LONGER_VALUE_LENGTH: u32 = INLINE_VIEW_LEN + 1;
 /// Packs the leading columns of a sort key into the [`SortKey`]s of
 /// [`KeyedRow`]s.
 ///
-/// A column can be packed when it has no nulls and is either fixed-width and
-/// at most 64 bits wide, or a byte view (a string or binary column). Columns
-/// are packed in key order, each as an unsigned integer that orders like the
+/// A column can be packed when it is fixed-width and at most 64 bits wide,
+/// or a byte view (a string or binary column) without nulls. Columns are
+/// packed in key order, each as an unsigned integer that orders like the
 /// column does (inverted for a descending column), so comparing two packed
 /// keys compares those columns in key order.
+///
+/// A fixed-width column that holds nulls is packed with one more bit, above
+/// its value (see [`NullFlag`]).
 ///
 /// A fixed-width column is packed as the integer its reader returns. A
 /// byte-view column is packed as the leading bytes of each value, with zeros
@@ -413,9 +506,28 @@ pub(super) struct PackedKeyPrefix<'chunks> {
     key_column_count: usize,
 }
 
+// SAFETY: a packer only reads the buffers of the chunks it borrows, and
+// nothing writes to those while they are borrowed. The pointers it holds
+// into them are what keeps the compiler from seeing that by itself.
+unsafe impl Send for PackedKeyPrefix<'_> {}
+unsafe impl Sync for PackedKeyPrefix<'_> {}
+
 struct PackedColumn<'chunks> {
     values: PackedColumnValues<'chunks>,
     descending: bool,
+    /// Set for a column that is packed with a null flag above its value.
+    null_flag: Option<NullFlag<'chunks>>,
+}
+
+/// What the null flag of a packed column is read from. The flag is one bit
+/// above the column's value in the key. It is set for a value when nulls
+/// order first and for a null when they order last, so it orders nulls where
+/// the sort key asks whatever the column's direction is. The value bits of a
+/// null are zero, so two nulls compare equal on the column.
+struct NullFlag<'chunks> {
+    /// Each chunk's validity, `None` for a chunk without nulls.
+    validity: Vec<Option<&'chunks NullBuffer>>,
+    nulls_first: bool,
 }
 
 /// Where a packed column's values are read from, per chunk.
@@ -435,19 +547,42 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         order_by: &[OrderBy],
         chunks: &'chunks [Batch],
     ) -> Option<Self> {
+        Self::try_new_with_null_flags(order_by, chunks, &[])
+    }
+
+    /// Like [`try_new`](Self::try_new), and key column `i` is packed with a
+    /// null flag when `null_flags[i]` says so, also when the chunks hold no
+    /// null in it. That gives the keys of these chunks the layout of keys
+    /// packed from other chunks that do hold one. `None` when the key's first
+    /// column cannot be packed.
+    pub(super) fn try_new_with_null_flags<Batch: Borrow<RecordBatch>>(
+        order_by: &[OrderBy],
+        chunks: &'chunks [Batch],
+        null_flags: &[bool],
+    ) -> Option<Self> {
         let chunks: Vec<&'chunks RecordBatch> = chunks.iter().map(Borrow::borrow).collect();
         let chunks = chunks.as_slice();
         let mut columns = Vec::new();
-        for key in order_by {
+        for (key_number, key) in order_by.iter().enumerate() {
             let key_column = key.column_idx();
             let data_type = chunks.first()?.column(key_column).data_type();
             let has_nulls = chunks
                 .iter()
                 .any(|chunk| chunk.column(key_column).null_count() > 0);
-            if has_nulls {
+            let is_fixed_width = normalized_key_reader(data_type).is_some();
+            let is_asked_for_a_null_flag = null_flags.get(key_number).is_some_and(|&flag| flag);
+            let has_null_flag = is_fixed_width && (has_nulls || is_asked_for_a_null_flag);
+            if has_nulls && !has_null_flag {
                 break;
             }
-            let values = if normalized_key_reader(data_type).is_some() {
+            let null_flag = has_null_flag.then(|| NullFlag {
+                validity: chunks
+                    .iter()
+                    .map(|chunk| chunk.column(key_column).nulls())
+                    .collect(),
+                nulls_first: key.nulls_first(),
+            });
+            let values = if is_fixed_width {
                 PackedColumnValues::FixedWidth {
                     chunks: fixed_width_chunks(key_column, chunks),
                     data_type: data_type.clone(),
@@ -462,6 +597,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
             columns.push(PackedColumn {
                 values,
                 descending: key.descending(),
+                null_flag,
             });
         }
         if columns.is_empty() {
@@ -473,12 +609,88 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         })
     }
 
+    /// Whether each packed column has a null flag, in key order.
+    pub(super) fn list_null_flags(&self) -> Vec<bool> {
+        self.columns
+            .iter()
+            .map(|column| column.null_flag.is_some())
+            .collect()
+    }
+
+    /// The key of the one row at `position`, a chunk and a row of it, as
+    /// [`pack_rows`](Self::pack_rows) packs it in the layout `column_bits`.
+    /// For a caller that looks at single rows, such as a search: it reads
+    /// each column's value directly, where `pack_rows` sets up a pass per
+    /// column.
+    ///
+    /// Only for keys of fixed-width columns. `None` when a packed column is
+    /// a byte view.
+    pub(super) fn pack_row<Key: SortKey>(
+        &self,
+        column_bits: &[u32],
+        position: (u32, u32),
+    ) -> Option<Key> {
+        let (chunk, row) = (position.0 as usize, position.1 as usize);
+        let mut key = Key::EMPTY;
+        for (column, &bits) in self.columns.iter().zip(column_bits) {
+            let PackedColumnValues::FixedWidth { chunks, data_type } = &column.values else {
+                return None;
+            };
+            let is_valid = match &column.null_flag {
+                Some(null_flag) => {
+                    let is_valid =
+                        null_flag.validity[chunk].is_none_or(|validity| validity.is_valid(row));
+                    key.append_column(1, u64::from(is_valid == null_flag.nulls_first));
+                    is_valid
+                }
+                None => true,
+            };
+            let value_bits = bits - u32::from(column.null_flag.is_some());
+            let descending_mask = match column.descending {
+                true => u64::MAX >> (u64::BITS - value_bits),
+                false => 0,
+            };
+            let read_key = normalized_key_reader(data_type)
+                .expect("a fixed-width packed column has a normalized key reader");
+            let value = match is_valid {
+                true => read_key(chunks[chunk].first_value, row) ^ descending_mask,
+                // The value bits of a null are zero.
+                false => 0,
+            };
+            key.append_column(value_bits, value);
+        }
+        Some(key)
+    }
+
+    /// Whether [`plan_column_bits`](Self::plan_column_bits) reads the rows it
+    /// is given. It does for a byte-view column, whose bits depend on its
+    /// longest value. A fixed-width column takes the same bits for any rows.
+    pub(super) fn plans_bits_from_rows(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| matches!(column.values, PackedColumnValues::ViewBytes { .. }))
+    }
+
+    /// Whether keys laid out as `column_bits` order the rows by themselves,
+    /// whatever the rows, asked before any key is packed. It errs on the
+    /// side of the rows: it is `false` when a byte-view column takes the
+    /// bits of all [`INLINE_VIEW_LEN`] bytes, although the column's longest
+    /// value may be exactly that long.
+    pub(super) fn are_keys_sure_to_order_rows(&self, column_bits: &[u32]) -> bool {
+        column_bits.len() == self.key_column_count
+            && self.columns.iter().zip(column_bits).all(|(column, &bits)| {
+                !matches!(column.values, PackedColumnValues::ViewBytes { .. })
+                    || bits / 8 < INLINE_VIEW_LEN
+            })
+    }
+
     /// How many bits each packed column takes in the keys of a sort of
     /// `rows`, each a `(chunk, row)` pair, in key order. Columns are taken
     /// for as long as they fit in the widest [`SortKey`] together, so the
     /// list can be shorter than the columns that can be packed.
     ///
-    /// A fixed-width column takes its width. A byte-view column takes 8 bits
+    /// A fixed-width column takes its width, and one bit more when it has a
+    /// null flag. A byte-view column takes 8 bits
     /// for each byte of the longest value it has among `rows`, which this
     /// reads from every row's view, and after them the bits that value's
     /// length needs. When the longest value is over [`INLINE_VIEW_LEN`]
@@ -494,7 +706,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                     let bytes = data_type
                         .primitive_width()
                         .expect("a fixed-width packed column is of a primitive type");
-                    8 * bytes as u32
+                    8 * bytes as u32 + u32::from(column.null_flag.is_some())
                 }
                 PackedColumnValues::ViewBytes { chunks } => {
                     let mut longest_length = 0;
@@ -532,10 +744,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
     /// column at a time, so each column is read by a loop written for its
     /// type.
     ///
-    /// Returns whether the keys alone order the rows. They do not when a key
-    /// column is left out of the keys, or when some key holds only the first
-    /// bytes of its value. Rows with equal keys then still have to be
-    /// compared on the full key.
+    /// Returns what a sort has to know about the keys (see [`PackedKeys`]).
     ///
     /// A key that holds only the first bytes of a value has every column
     /// after that value set to zero. Two rows that agree up to those first
@@ -546,7 +755,7 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         column_bits: &[u32],
         rows: &[(u32, u32)],
         keyed_rows: &mut Vec<KeyedRow<Key>>,
-    ) -> bool {
+    ) -> PackedKeys {
         let key_bits: u32 = column_bits.iter().sum();
         assert!(key_bits <= Key::BITS);
         keyed_rows.clear();
@@ -559,12 +768,30 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
         // how many bits the later columns take in the key.
         let mut entries_holding_a_value_prefix = Vec::new();
         let mut bits_after_column = key_bits;
+        let mut bits_from_first_cut_off_column = 0;
         for (column, &bits) in self.columns.iter().zip(column_bits) {
             if bits == 0 {
                 // A byte-view column whose values are all empty.
                 continue;
             }
             bits_after_column -= bits;
+            // A column with a null flag gets the flag first, above its
+            // value. Its value is then packed into the bits that are left,
+            // and cleared again for the rows that hold a null.
+            let mut entries_holding_a_null = Vec::new();
+            if let Some(null_flag) = &column.null_flag {
+                for (entry, keyed_row) in keyed_rows.iter_mut().enumerate() {
+                    let is_valid = null_flag.validity[keyed_row.chunk as usize]
+                        .is_none_or(|validity| validity.is_valid(keyed_row.row as usize));
+                    keyed_row
+                        .key
+                        .append_column(1, u64::from(is_valid == null_flag.nulls_first));
+                    if !is_valid {
+                        entries_holding_a_null.push(entry);
+                    }
+                }
+            }
+            let bits = bits - u32::from(column.null_flag.is_some());
             // A descending column's values are inverted within its bits, so
             // that a higher value gets a lower key.
             let descending_mask = if column.descending {
@@ -586,14 +813,25 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                         unreachable!("a fixed-width packed column has a normalized key reader")
                     )
                 }
-                PackedColumnValues::ViewBytes { chunks } => ViewChunk::append_values_to_keys(
-                    chunks,
-                    bits,
-                    descending_mask,
-                    bits_after_column,
-                    keyed_rows,
-                    &mut entries_holding_a_value_prefix,
-                ),
+                PackedColumnValues::ViewBytes { chunks } => {
+                    let cut_off_entries_before = entries_holding_a_value_prefix.len();
+                    ViewChunk::append_values_to_keys(
+                        chunks,
+                        bits,
+                        descending_mask,
+                        bits_after_column,
+                        keyed_rows,
+                        &mut entries_holding_a_value_prefix,
+                    );
+                    let cut_a_value_off =
+                        entries_holding_a_value_prefix.len() > cut_off_entries_before;
+                    if cut_a_value_off && bits_from_first_cut_off_column == 0 {
+                        bits_from_first_cut_off_column = bits_after_column + bits;
+                    }
+                }
+            }
+            for &entry in &entries_holding_a_null {
+                keyed_rows[entry].key.clear_lowest_bits(bits);
             }
         }
         for &(entry, bits_of_later_columns) in &entries_holding_a_value_prefix {
@@ -601,7 +839,11 @@ impl<'chunks> PackedKeyPrefix<'chunks> {
                 .key
                 .clear_lowest_bits(bits_of_later_columns);
         }
-        column_bits.len() == self.key_column_count && entries_holding_a_value_prefix.is_empty()
+        PackedKeys {
+            order_the_rows: column_bits.len() == self.key_column_count
+                && entries_holding_a_value_prefix.is_empty(),
+            bits_from_first_cut_off_column,
+        }
     }
 }
 
@@ -1017,6 +1259,55 @@ impl<'chunks> KeyOrdering<'chunks> {
             };
             let current = RunRow { chunk: 0, row };
             self.compare(previous, current) != Ordering::Greater
+        })
+    }
+
+    /// Fast equality check for two rows of the same chunk. Identical string
+    /// views guarantee equal values without reading the strings. Different
+    /// views can point at copies of the same bytes, so a negative result
+    /// still requires a full comparison.
+    pub(super) fn rows_hold_the_same_bits(
+        &self,
+        chunk: usize,
+        first_row: usize,
+        second_row: usize,
+    ) -> bool {
+        self.columns.iter().all(|column| {
+            if let Some(validity) = column.left_validity[chunk] {
+                let first_is_valid = validity.is_valid(first_row);
+                if first_is_valid != validity.is_valid(second_row) {
+                    return false;
+                }
+                if !first_is_valid {
+                    // Two nulls tie, whatever their slots hold.
+                    return true;
+                }
+            }
+            match &column.values {
+                KeyColumnValues::FixedWidth { left, read_key, .. } => {
+                    let first_value = left[chunk].first_value;
+                    read_key(first_value, first_row) == read_key(first_value, second_row)
+                }
+                KeyColumnValues::Int128 { left, .. } => {
+                    left[chunk].read_int128(first_row) == left[chunk].read_int128(second_row)
+                }
+                KeyColumnValues::Boolean { left, .. } => {
+                    left[chunk].value(first_row) == left[chunk].value(second_row)
+                }
+                KeyColumnValues::ViewBytes { left, .. } => {
+                    let views = left[chunk].views;
+                    // SAFETY: both rows are in bounds of the chunk's views.
+                    // A view that points at bytes names a buffer of its own
+                    // chunk, so equal views of one chunk are of equal bytes.
+                    unsafe {
+                        views.add(first_row).read_unaligned()
+                            == views.add(second_row).read_unaligned()
+                    }
+                }
+                KeyColumnValues::OffsetStrings { left, .. } => {
+                    left[chunk].value(first_row) == left[chunk].value(second_row)
+                }
+            }
         })
     }
 

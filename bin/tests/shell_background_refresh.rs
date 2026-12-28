@@ -17,18 +17,16 @@ fn a_commit_from_outside_the_shell_becomes_visible_to_later_queries() {
         .build()
         .unwrap();
     let instance = runtime
-        .block_on(async {
-            ShellInstance::open_with_resources(
-                &ShellTarget::pivot_with_table_format(
-                    directory.path().to_str().unwrap(),
-                    Some(datastore_pivotlake::TableFormat::Delta),
-                ),
-                1,
-                32,
-                None,
-                Duration::from_millis(100),
-            )
-        })
+        .block_on(ShellInstance::open_with_resources(
+            &ShellTarget::pivot_with_table_format(
+                directory.path().to_str().unwrap(),
+                Some(datastore_pivotlake::TableFormat::Delta),
+            ),
+            1,
+            32,
+            None,
+            Duration::from_millis(100),
+        ))
         .unwrap();
     runtime.block_on(async {
         execute(instance.executor(), "CREATE TABLE people (id BIGINT)").await;

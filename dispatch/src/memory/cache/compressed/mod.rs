@@ -39,9 +39,10 @@ mod extent;
 mod lookup;
 mod valid_bitmap;
 
-pub use lookup::{CacheLookup, MissingExtent};
+pub use lookup::MissingExtent;
 
-use crate::io::OpenFile;
+use super::derived_cache::{Segment, SegmentList};
+use crate::io::{OpenFile, ReadFragment};
 use crate::memory::cache::compressed::extent::{BLOCK_SIZE, BLOCKS_PER_SLOT, Extent, ExtentTable};
 use crate::memory::cache::compressed::valid_bitmap::ValidBitmap;
 use crate::memory::cache::file_map::FileMap;
@@ -51,6 +52,7 @@ use crate::memory::cache::ring_cache::{Reclaimed, RingCache, SourceRange};
 use crate::memory::cache::slot_tenants::SlotTenants;
 use crate::memory::context::memory_ctx;
 use crate::memory::write_buffer::ProbedSlot;
+use bytes::Bytes;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -65,7 +67,7 @@ struct Tenant {
 /// One step while resolving a lookup: the fragment found or allocated at the
 /// current file block, and the next file block to visit.
 struct LookupStep {
-    lookup: CacheLookup,
+    lookup: ReadFragment,
     next_file_block: usize,
 }
 
@@ -92,11 +94,55 @@ impl CompressedCache {
         &self.valid[slot]
     }
 
+    /// Pin only bytes already present. Gaps include blocks still being filled
+    /// by another reader. This lookup never reserves space or joins a fill.
+    pub fn resident_ranges(
+        &self,
+        file: &OpenFile,
+        offset: usize,
+        len: usize,
+    ) -> Vec<Segment<Bytes>> {
+        let mut segments = SegmentList::new(offset, len);
+        if len == 0 {
+            return segments.finish();
+        }
+        let end = offset + len;
+        let first_block = offset / BLOCK_SIZE;
+        let last_block = (end - 1) / BLOCK_SIZE;
+        self.files.with_table(file, |table| {
+            for extent in table.iter_overlapping(first_block, last_block) {
+                // Pin under the file lock so eviction cannot reuse this slot.
+                let slot = extent.slot_idx as usize;
+                let Some(buffer) = memory_ctx().ring().try_read(slot) else {
+                    continue;
+                };
+                let pin = Arc::new(buffer);
+                let valid = self.valid_blocks(slot);
+                let mut block = first_block.max(extent.first_file_block);
+                let last = last_block.min(extent.last_file_block());
+                while block <= last {
+                    if !valid.is_set(extent.slot_block_of(block)) {
+                        block += 1;
+                        continue;
+                    }
+                    let start = offset.max(block * BLOCK_SIZE);
+                    block += 1;
+                    while block <= last && valid.is_set(extent.slot_block_of(block)) {
+                        block += 1;
+                    }
+                    let bytes = extent.clipped_bytes(&pin, start, end.min(block * BLOCK_SIZE));
+                    segments.push_cached(start, bytes.len(), bytes);
+                }
+            }
+        });
+        segments.finish()
+    }
+
     /// Look up the file byte range `[offset, offset + len)` of `open_file`.
     /// The range is resolved into contiguous fragments in file order, one
-    /// [`CacheLookup`] each: read and fill every lookup's missing extent, then
+    /// [`ReadFragment`] each: read and fill every lookup's missing extent, then
     /// concatenate the fragments' bytes.
-    pub fn get(&self, open_file: &OpenFile, offset: usize, len: usize) -> Vec<CacheLookup> {
+    pub fn get(&self, open_file: &OpenFile, offset: usize, len: usize) -> Vec<ReadFragment> {
         if len == 0 {
             return Vec::new();
         }
@@ -181,9 +227,9 @@ impl CompressedCache {
                 let data = extent.clipped_bytes(&pin, start_offset, end_offset);
                 let next_file_block = file_block + extent.block_count as usize;
                 let lookup = if is_valid {
-                    CacheLookup::hit(data)
+                    ReadFragment::hit(data)
                 } else {
-                    CacheLookup::missing(data, MissingExtent::following(self.id, extent, pin))
+                    ReadFragment::cache_fill(data, MissingExtent::following(self.id, extent, pin))
                 };
                 Some(LookupStep {
                     lookup,
@@ -228,7 +274,7 @@ impl CompressedCache {
         let data = extent.clipped_bytes(&pin, start_offset, end_offset);
         let next_file_block = file_block + extent.block_count as usize;
         Some(LookupStep {
-            lookup: CacheLookup::missing(
+            lookup: ReadFragment::cache_fill(
                 data,
                 MissingExtent::owned(self.id, extent, pin, open_file),
             ),

@@ -1,45 +1,26 @@
 //! The sorted runs one worker holds for each bucket.
 //!
-//! A run is a sequence of batches whose rows are in sort key order from first
-//! to last. [`BucketRuns`] holds the runs one bucket has collected.
-//!
-//! Every run is numbered and sampled when it is added: its first row and
-//! every so-many-th row after it are set aside (see [`RunSampler`]). A
-//! bucket that turns out to hold many rows or many runs has its merge
-//! divided among the workers at rows of that sample. A run is sampled when
-//! it is added, and not when the bucket is handed over, because its rows
-//! were written a moment ago and are still in the worker's cache.
-
-use std::sync::Arc;
+//! A run that comes from sorting a bucket's pending rows is a [`KeyedRun`]:
+//! the sorted keys of the rows, each naming its row. While a row limit is in
+//! force a run is batches of rows in key order instead, because the limit
+//! cuts rows out of runs and merges a bucket's runs before the input ends.
+//! [`BucketRuns`] holds the runs one bucket has collected.
 
 use arrow_array::RecordBatch;
-use arrow_schema::ArrowError;
 
-use crate::memory::SlabAllocator;
-use crate::operations::unary::order_by::RunSampler;
-use crate::operations::unary::order_by_limit::OrderBy;
+use crate::operations::unary::order_by::{KeyedRun, MergeRun};
 
-/// A run with the number it was sampled under and the rows sampled of it.
-pub struct SampledRun {
-    /// The run's rows, in key order, as batch-sized chunks.
-    pub chunks: Vec<RecordBatch>,
-    pub run_number: u32,
-    /// `None` for a window without a sort key, whose runs are in no order
-    /// and are not sampled.
-    pub sampled_rows: Option<RecordBatch>,
+enum BucketRun {
+    Keyed(KeyedRun),
+    /// Batches whose rows are in key order from first to last, or in the
+    /// order they arrived for a window without a sort key.
+    InKeyOrder(Vec<RecordBatch>),
 }
 
 /// The runs one worker holds for one bucket.
+#[derive(Default)]
 pub struct BucketRuns {
-    runs: Vec<SampledRun>,
-    /// The window's sort key, which the runs are sampled by.
-    sort_key: Arc<[OrderBy]>,
-    /// The worker that holds these runs, which is part of every run's
-    /// number.
-    worker_id: usize,
-    /// How many runs have been added to the bucket so far, merged away or
-    /// not, which is the worker's number for the next one.
-    added_run_count: usize,
+    runs: Vec<BucketRun>,
     row_count: usize,
     /// Rows the bucket held right after all its runs were last merged into
     /// one, which is what the next such merge is measured against.
@@ -50,44 +31,26 @@ pub struct BucketRuns {
 }
 
 impl BucketRuns {
-    pub fn new(sort_key: Arc<[OrderBy]>, worker_id: usize) -> Self {
-        Self {
-            runs: Vec::new(),
-            sort_key,
-            worker_id,
-            added_run_count: 0,
-            row_count: 0,
-            row_count_after_full_merge: 0,
-            unmerged_run_count: 0,
+    /// Adds a run freshly sorted from pending rows.
+    pub fn push_keyed_run(&mut self, run: KeyedRun) {
+        if run.row_count() == 0 {
+            return;
         }
+        self.row_count += run.row_count();
+        self.runs.push(BucketRun::Keyed(run));
+        self.unmerged_run_count += 1;
     }
 
-    /// Adds a run freshly sorted from pending rows, and samples it. The
-    /// sampled rows are written to the allocator's memory.
-    pub fn push_run(
-        &mut self,
-        run: Vec<RecordBatch>,
-        allocator: &mut SlabAllocator,
-    ) -> Result<(), ArrowError> {
+    /// Adds a run freshly sorted from pending rows, as batches of its rows
+    /// in key order.
+    pub fn push_run(&mut self, run: Vec<RecordBatch>) {
         let rows: usize = run.iter().map(RecordBatch::num_rows).sum();
         if rows == 0 {
-            return Ok(());
+            return;
         }
-        let run_number = RunSampler::number_run(self.worker_id, self.added_run_count)?;
-        self.added_run_count += 1;
-        let sampled_rows = if self.sort_key.is_empty() {
-            None
-        } else {
-            RunSampler::new(&self.sort_key, run_number).sample_next_chunks(allocator, &run)?
-        };
         self.row_count += rows;
-        self.runs.push(SampledRun {
-            chunks: run,
-            run_number,
-            sampled_rows,
-        });
+        self.runs.push(BucketRun::InKeyOrder(run));
         self.unmerged_run_count += 1;
-        Ok(())
     }
 
     /// Whether the bucket holds no rows.
@@ -95,77 +58,85 @@ impl BucketRuns {
         self.runs.is_empty()
     }
 
-    /// Number of runs that have not been part of any merge.
+    /// How many of the bucket's runs have not been part of any merge.
     pub fn unmerged_run_count(&self) -> usize {
         self.unmerged_run_count
     }
 
-    /// Whether the bucket has at least doubled since all its runs were last
-    /// merged into one, measured against a floor of `min_rows`.
-    ///
-    /// Merging everything only when the row count has doubled keeps the
-    /// total work proportional to the rows received: each such merge copies
-    /// every row the bucket holds, and at least half of those arrived since
-    /// the previous one.
+    /// Whether the bucket has several runs and holds at least twice the rows
+    /// it held after its last full merge, or twice `min_rows` when it has
+    /// not had one or that merge left fewer.
     pub fn has_doubled_since_full_merge(&self, min_rows: usize) -> bool {
         self.runs.len() > 1 && self.row_count >= 2 * self.row_count_after_full_merge.max(min_rows)
     }
 
-    /// Takes every run out with its number and its sampled rows, leaving the
-    /// bucket empty. This is how the runs leave the worker for good.
-    pub fn take_sampled_runs(&mut self) -> Vec<SampledRun> {
+    /// Takes all the bucket's runs out for the output phase's merge, as
+    /// runs on node `node_id`.
+    pub fn take_merge_runs(&mut self, node_id: usize) -> Vec<MergeRun> {
         self.row_count = 0;
         self.unmerged_run_count = 0;
         std::mem::take(&mut self.runs)
-    }
-
-    /// Takes every run out to be merged into one, leaving the bucket empty.
-    /// The runs' samples are dropped: the merged run is sampled when it is
-    /// added.
-    pub fn take_runs(&mut self) -> Vec<Vec<RecordBatch>> {
-        self.take_sampled_runs()
             .into_iter()
-            .map(|run| run.chunks)
+            .map(|run| match run {
+                BucketRun::Keyed(run) => MergeRun::from_keyed_run(run, node_id),
+                BucketRun::InKeyOrder(batches) => MergeRun::new(batches, node_id),
+            })
             .collect()
     }
 
-    /// Takes out, to be merged into one, the runs that have not been part of
-    /// any merge, leaving the older ones. The taken runs' samples are
-    /// dropped: the merged run is sampled when it is added.
+    /// Takes all the bucket's runs out, each as its batches of rows in key
+    /// order. Only a bucket under a row limit is asked for them, and all its
+    /// runs are such batches.
+    pub fn take_runs(&mut self) -> Vec<Vec<RecordBatch>> {
+        self.row_count = 0;
+        self.unmerged_run_count = 0;
+        std::mem::take(&mut self.runs)
+            .into_iter()
+            .map(BucketRun::into_batches_in_key_order)
+            .collect()
+    }
+
+    /// Takes out the runs that have not been part of any merge, each as its
+    /// batches of rows in key order, as [`take_runs`](Self::take_runs) does.
     pub fn take_unmerged_runs(&mut self) -> Vec<Vec<RecordBatch>> {
         let first_unmerged = self.runs.len() - self.unmerged_run_count;
         let unmerged_runs = self.runs.split_off(first_unmerged);
         self.row_count = self
             .runs
             .iter()
-            .flat_map(|run| &run.chunks)
-            .map(RecordBatch::num_rows)
+            .map(|run| match run {
+                BucketRun::Keyed(run) => run.row_count(),
+                BucketRun::InKeyOrder(batches) => batches.iter().map(RecordBatch::num_rows).sum(),
+            })
             .sum();
         self.unmerged_run_count = 0;
-        unmerged_runs.into_iter().map(|run| run.chunks).collect()
+        unmerged_runs
+            .into_iter()
+            .map(BucketRun::into_batches_in_key_order)
+            .collect()
     }
 
-    /// Adds the result of merging runs this bucket handed out.
-    pub fn push_merged_run(
-        &mut self,
-        run: Vec<RecordBatch>,
-        allocator: &mut SlabAllocator,
-    ) -> Result<(), ArrowError> {
-        self.push_run(run, allocator)?;
+    /// Adds a run that came out of merging some of the bucket's runs.
+    pub fn push_merged_run(&mut self, run: Vec<RecordBatch>) {
+        self.push_run(run);
         self.unmerged_run_count = 0;
-        Ok(())
     }
 
-    /// Makes `run` the bucket's only run, as the result of merging every run
-    /// that [`take_runs`](Self::take_runs) handed out.
-    pub fn replace_with_fully_merged(
-        &mut self,
-        run: Vec<RecordBatch>,
-        allocator: &mut SlabAllocator,
-    ) -> Result<(), ArrowError> {
+    /// Puts back the one run that all the bucket's runs were merged into.
+    pub fn replace_with_fully_merged(&mut self, run: Vec<RecordBatch>) {
         debug_assert!(self.runs.is_empty());
-        self.push_merged_run(run, allocator)?;
+        self.push_merged_run(run);
         self.row_count_after_full_merge = self.row_count;
-        Ok(())
+    }
+}
+
+impl BucketRun {
+    fn into_batches_in_key_order(self) -> Vec<RecordBatch> {
+        match self {
+            Self::InKeyOrder(batches) => batches,
+            Self::Keyed(_) => {
+                unreachable!("a bucket under a row limit holds its runs as rows in key order")
+            }
+        }
     }
 }

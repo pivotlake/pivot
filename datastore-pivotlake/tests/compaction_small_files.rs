@@ -47,8 +47,8 @@ fn build_database_with_files(
 fn count_files(database: &Database) -> usize {
     let name = SchemaQualifiedTableName::in_default_schema("t");
     database
-        .datastore
-        .table_files(&name)
+        .runtime
+        .block_on(database.datastore.table_files(&name))
         .unwrap()
         .unwrap()
         .len()

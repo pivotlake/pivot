@@ -1,35 +1,32 @@
-//! End-to-end tests for writing JSON as a shredded variant column: drive the
-//! whole write pipeline ([`encode_record_batches`]) and read the finished files
-//! back with arrow-rs's strict reader — the oracle for "another engine can
-//! read this".
-//!
-//! The two batch shapes that write variants both come through here: unshredded
-//! documents ([`JsonItem`]), and batches read back out of files that each
-//! shredded differently ([`ShreddedItem`], as compaction feeds the pipeline).
-//! The pipeline is the same either way, which is the point of normalizing on the
-//! way in.
+//! Round-trip INSERT output with an independent Parquet reader. Inputs can
+//! contain plain documents or batches shredded on different paths.
 
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+    Array, ArrayRef, BinaryViewArray, Date32Array, Float64Array, Int64Array, RecordBatch, Scalar,
     StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use dispatch::{BUFFER_SIZE, Dispatch, values_input};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::basic::ColumnOrder;
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_variant_compute::{
     ShreddedSchemaBuilder, VariantArray, json_to_variant, shred_variant, unshred_variant,
 };
 use parquet_variant_json::VariantToJson;
+use planner::expression::{Compare, CompareType, Expression, Ref};
+use planner::types::Type;
 
-use super::{
-    AssembledFile, Partitioning, encode_compaction_batches_spec, encode_record_batches_spec,
-    unshred_batches_spec,
-};
+use crate::types::page_locations::FilePageLocations;
+
+use super::{AssembledFile, Partitioning, encode_record_batches_spec, unshred_batches_spec};
+use crate::{ParquetTable, PushedPredicate};
 
 /// A 64 MiB file-cache ring, as the other in-crate write tests use.
 const RING_BUFFERS: usize = 64 * 1024 * 1024 / BUFFER_SIZE;
@@ -52,8 +49,7 @@ impl IntoBatch for JsonItem {
     }
 }
 
-/// Documents already shredded on `paths` — what compaction reads back out of a
-/// file that made its own shredding choice.
+/// Documents already shredded on `paths`.
 struct ShreddedItem {
     rows: Vec<String>,
     paths: Vec<&'static str>,
@@ -322,6 +318,30 @@ fn json_writes_as_a_shredded_variant_column() {
     );
 }
 
+#[test]
+fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
+    let expected = rows(&[r#"{"user":{"id":1}}"#, r#"{"user":{}}"#, "{}"]);
+    let files = write(vec![JsonItem(expected.clone())], expected.len());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("objects.parquet");
+    std::fs::write(&path, &files[0]).unwrap();
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
+
+    let batches = crate::table_input(
+        dispatch.dispatcher(),
+        &Arc::new(table),
+        dispatch::Projection::columns([0]),
+        false,
+    )
+    .collect()
+    .unwrap();
+    let actual = batches.iter().flat_map(documents).collect::<Vec<_>>();
+    dispatch.exit();
+
+    assert_eq!(actual, expected);
+}
+
 /// Shredding never loses a document: the rows read back are the rows written,
 /// both the shredded fields and the ones left in the binary fallback.
 #[test]
@@ -419,9 +439,7 @@ fn a_column_with_nothing_worth_shredding_stays_unshredded() {
     );
 }
 
-/// The re-shredding compaction depends on: batches that arrive already shredded
-/// — each on a different path, as separate files would be — merge into one file
-/// that shreds to what its own rows favour, not to what any input file chose.
+/// INSERT chooses one shredding layout across differently shredded batches.
 #[test]
 fn already_shredded_input_re_shreds_to_the_merged_rows() {
     let files = write(
@@ -726,6 +744,54 @@ fn a_float_column_stays_plain() {
     assert_eq!(read, values);
 }
 
+/// `bytes`, a Parquet file, with every NaN bound in its footer replaced by
+/// `bound`: the bounds of a writer that leaves NaNs out of them.
+fn replace_nan_bounds(mut bytes: Vec<u8>, bound: f64) -> Vec<u8> {
+    let footer_end = bytes.len() - 8;
+    let footer_len = u32::from_le_bytes(bytes[footer_end..footer_end + 4].try_into().unwrap());
+    let footer = &mut bytes[footer_end - footer_len as usize..footer_end];
+    while let Some(start) = footer
+        .windows(8)
+        .position(|window| window == f64::NAN.to_le_bytes())
+    {
+        footer[start..start + 8].copy_from_slice(&bound.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_row_group_is_kept_for_a_nan_its_footer_counts_and_its_bounds_leave_out() {
+    let measures: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, f64::NAN]));
+    let dispatch = Dispatch::spin_up(1, RING_BUFFERS, None);
+    let above_hundred = Expression::Compare(Compare {
+        left: Box::new(Expression::Ref(Ref {
+            column_idx: 0,
+            return_type: Type::Float64,
+            name: None,
+        })),
+        right: Box::new(Expression::Constant(Scalar::new(Arc::new(
+            Float64Array::from(vec![100.0]),
+        )))),
+        compare_type: CompareType::Greater,
+        return_type: Type::Boolean,
+    });
+
+    let files = write(vec![ColumnsItem(vec![("measure", measures)])], 2);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), replace_nan_bounds(files[0].clone(), 3.0)).unwrap();
+    let table = ParquetTable::from_files(dispatch.dispatcher(), &[file.path()], &[]).unwrap();
+    let nan_counts: Vec<Option<i64>> = table
+        .row_groups()
+        .iter()
+        .map(|row_group| row_group.column_statistics(0).unwrap().nan_count)
+        .collect();
+    let kept = table.prune_row_groups(&PushedPredicate::from_filter(&above_hundred));
+
+    assert_eq!(nan_counts, [Some(0), Some(1)]);
+    assert_eq!(kept.row_groups().len(), 1);
+    assert_eq!(kept.row_groups()[0].file_row_group_idx, 1);
+}
+
 /// What the fallback buys, measured rather than assumed. A key scattered over
 /// twenty million values has no run to exploit, so every difference still needs
 /// most of its width; the packing is what takes the column from the eight bytes
@@ -783,49 +849,6 @@ fn a_sort_key_orders_a_files_rows() {
     for (row, key) in read_keys.iter().enumerate() {
         assert_eq!(read_names.value(row), format!("row {key}"));
     }
-}
-
-/// Compaction receives runs that are already sorted within their source files.
-/// It must merge overlapping runs globally, but must not need the INSERT stage
-/// that sorts each incoming batch first.
-#[test]
-fn compaction_merges_presorted_source_runs_into_one_sorted_file() {
-    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
-    let batches = [vec![1, 3, 5, 7], vec![2, 4, 6, 8]]
-        .into_iter()
-        .map(|keys| {
-            ColumnsItem(vec![("key", Arc::new(Int64Array::from(keys)) as ArrayRef)])
-                .into_batch()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let schema = batches[0].schema();
-    let input = values_input(dispatch.dispatcher(), batches).record_batches();
-
-    let files: Vec<Vec<u8>> = encode_compaction_batches_spec(
-        input,
-        schema,
-        None,
-        Arc::from([]),
-        Arc::from(["key".to_string()]),
-        true,
-        3,
-        usize::MAX,
-    )
-    .map_each(|file: AssembledFile| Ok(file.bytes.runs().flatten().copied().collect::<Vec<u8>>()))
-    .collect()
-    .unwrap();
-    dispatch.exit();
-
-    assert_eq!(files.len(), 1);
-    let batch = read_back(&files[0]);
-    let keys = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .values();
-    assert_eq!(keys, &[1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 /// A small in-memory target produces several internally ordered files without
@@ -1191,6 +1214,66 @@ fn a_column_that_repeats_takes_the_dictionary_however_long_its_values() {
     );
 }
 
+/// A column whose first values are all different looks like one that will not
+/// fit a dictionary, and still takes one when the rest of it repeats them.
+#[test]
+fn a_column_that_starts_distinct_and_then_repeats_takes_the_dictionary() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("label {}", i % 4_000))
+        .collect();
+    let column: ArrayRef = Arc::new(StringArray::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
+/// Equal values next to each other are one dictionary entry also when each
+/// row holds its own copy of the bytes.
+#[test]
+fn equal_values_in_separate_copies_share_a_dictionary_entry() {
+    let values: Vec<String> = (0..40_000)
+        .map(|i| format!("a value too long to sit inside a view {}", i / 1_000))
+        .collect();
+    let column: ArrayRef = Arc::new(arrow_array::StringViewArray::from_iter_values(&values));
+
+    let files = write(vec![ColumnsItem(vec![("label", column)])], 100_000);
+
+    let (_, encodings) = leaf_encodings(&files[0]).pop().unwrap();
+    assert!(
+        encodings.contains(&"RLE_DICTIONARY".to_string()),
+        "expected a dictionary, got {encodings:?}"
+    );
+    let read = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(read.as_string::<i32>(), &StringArray::from(values));
+}
+
+/// Stretches of null and non-null rows read back whether they are longer than
+/// the block their levels are compared in or change inside one.
+#[test]
+fn long_and_short_stretches_of_nulls_read_back() {
+    let values: Vec<Option<i64>> = (0..1_000)
+        .map(|row| (row % 100 < 70 || row % 7 == 0).then_some(row))
+        .collect();
+    let column: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+
+    let files = write(vec![ColumnsItem(vec![("value", column)])], 100_000);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(values)
+    );
+}
+
 /// A date column that falls out of the dictionary still writes: every step of
 /// the encode path has to know the type, not just the value encoders, and a
 /// small row group is enough to tip a column of few distinct dates out.
@@ -1212,4 +1295,254 @@ fn a_date_column_writes_whichever_encoding_it_takes() {
         .values()
         .to_vec();
     assert_eq!(read, days);
+}
+
+/// arrow-rs, told to require the offset index, reads the last row of a column of
+/// several pages. It finds that row's page through the offset index the
+/// file carries.
+#[test]
+fn another_reader_finds_the_page_of_a_row_through_the_offset_index() {
+    let row_count = 40_000;
+    let texts: Vec<String> = (0..row_count).map(|row| format!("{row:0>100}")).collect();
+    let column: ArrayRef = Arc::new(StringArray::from(texts));
+
+    let files = write(vec![ColumnsItem(vec![("text", column)])], row_count);
+
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let file = bytes::Bytes::copy_from_slice(&files[0]);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    let page_count = reader.metadata().offset_index().unwrap()[0][0]
+        .page_locations()
+        .len();
+    let last_row = RowSelection::from(vec![
+        RowSelector::skip(row_count - 1),
+        RowSelector::select(1),
+    ]);
+    let batches: Vec<RecordBatch> = reader
+        .with_row_selection(last_row)
+        .build()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let last_text = arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap();
+    assert!(page_count > 1);
+    assert_eq!(last_text, format!("{:0>100}", row_count - 1));
+}
+
+/// A written file is handed on with its page locations, so that nobody has
+/// to read its offset indexes back. They have to be the ones a reader of
+/// the file would parse.
+#[test]
+fn a_written_file_is_handed_on_with_the_page_locations_a_reader_would_parse() {
+    let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
+    let row_count = 40_000;
+    let texts: Vec<String> = (0..row_count).map(|row| format!("{row:0>100}")).collect();
+    let column: ArrayRef = Arc::new(StringArray::from(texts));
+    let batch = ColumnsItem(vec![("text", column)]).into_batch().unwrap();
+    let schema = batch.schema();
+    let spec =
+        unshred_batches_spec(values_input(dispatch.dispatcher(), vec![batch]).record_batches());
+    let no_columns: Arc<[String]> = Arc::new([]);
+
+    let files = encode_record_batches_spec(
+        spec,
+        schema,
+        Partitioning::by_columns(&no_columns),
+        no_columns.clone(),
+        row_count,
+        usize::MAX,
+    )
+    .map_each(|file: AssembledFile| {
+        let bytes: Vec<u8> = file.bytes.runs().flatten().copied().collect();
+        let parsed = FilePageLocations::parse(&file.metadata, &[(0, bytes)]).unwrap();
+        Ok((
+            file.page_locations.into_pages().to_vec(),
+            parsed.into_pages().to_vec(),
+        ))
+    })
+    .collect()
+    .unwrap();
+    dispatch.exit();
+
+    let (handed_on, parsed) = &files[0];
+    assert!(handed_on.len() > 1);
+    assert_eq!(handed_on, parsed);
+}
+
+#[test]
+fn dictionary_runs_survive_partial_groups_of_packed_indices() {
+    let values = [1, 7, 8, 9, 15, 16, 17, 127, 128, 129, 1025]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, count)| std::iter::repeat_n(index as i64 % 3, count));
+    let column = Int64Array::from_iter_values(values);
+    let input = ColumnsItem(vec![("key", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], 4096);
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
+}
+
+#[test]
+fn a_missing_parent_masks_present_children() {
+    use arrow_array::StructArray;
+    let children: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(4)]));
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![true, false, true, true].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    let batch = read_back(&files[0]);
+    assert_eq!(batch.column(0).as_struct(), &parent);
+}
+
+#[test]
+fn nullable_slices_respect_the_first_validity_bit() {
+    let values = Int64Array::from_iter((0..151).map(|row| (row % 5 < 3).then_some(row)));
+    let slice = values.slice(5, 137);
+    let input = ColumnsItem(vec![("value", Arc::new(slice.clone()))]);
+
+    let files = write(vec![input], 137);
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &slice);
+}
+
+#[test]
+fn distinct_strings_with_identical_ends_still_exceed_the_dictionary_limit() {
+    let values = StringArray::from_iter_values(
+        (0..12000).map(|row| format!("common-prefix-{row:05}-common-suffix")),
+    );
+    let input = ColumnsItem(vec![("label", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], 12000);
+
+    assert!(
+        !leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    let labels = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(labels.as_string::<i32>(), &values);
+}
+
+#[test]
+fn long_strings_that_differ_only_at_the_end_stay_distinct() {
+    let labels = ["same prefix and length A", "same prefix and length B"].repeat(64);
+    let views = arrow_array::StringViewArray::from_iter_values(&labels);
+    let input = ColumnsItem(vec![("label", Arc::new(views))]);
+
+    let files = write(vec![input], labels.len());
+
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::Utf8).unwrap();
+    assert_eq!(stored.as_string::<i32>(), &StringArray::from(labels));
+}
+
+#[test]
+fn recurring_integer_keys_keep_their_indices_after_many_collisions() {
+    let keys = Int64Array::from_iter_values((0..32768).map(|row| row % 4096));
+    let input = ColumnsItem(vec![("key", Arc::new(keys.clone()))]);
+
+    let files = write(vec![input], keys.len());
+
+    assert!(
+        leaf_encodings(&files[0])[0]
+            .1
+            .iter()
+            .any(|encoding| encoding == "RLE_DICTIONARY")
+    );
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &keys);
+}
+
+#[test]
+fn absent_children_keep_their_parents_validity() {
+    use arrow_array::StructArray;
+    let fields = vec![Field::new("id", DataType::Int64, true)].into();
+    let children: ArrayRef = Arc::new(Int64Array::new_null(4));
+    let parent = StructArray::new(
+        fields,
+        vec![children],
+        Some(vec![false, true, true, false].into()),
+    );
+    let input = ColumnsItem(vec![("parent", Arc::new(parent.clone()))]);
+
+    let files = write(vec![input], 4);
+
+    assert_eq!(read_back(&files[0]).column(0).as_struct(), &parent);
+}
+
+#[test]
+fn repeated_fixed_width_values_preserve_their_high_bytes() {
+    let values = Int64Array::from_iter_values(
+        [0, 1i64 << 56, i64::MIN, i64::MAX]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, 33)),
+    );
+    let input = ColumnsItem(vec![("value", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &values);
+}
+
+#[test]
+fn two_binary_values_can_share_a_page_larger_than_a_ring_buffer() {
+    // 768 KiB is below the page target. Adding 1.5 MiB crosses the slab limit.
+    const FIRST_VALUE_BYTES: usize = 768 * 1024;
+    let mut bytes = vec![0; 3 * FIRST_VALUE_BYTES];
+    for chunk in bytes.as_chunks_mut::<{ size_of::<uuid::Uuid>() }>().0 {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    let (first, second) = bytes.split_at(FIRST_VALUE_BYTES);
+    let values = BinaryViewArray::from_iter_values([first, second]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], 2);
+
+    let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
+    let file = bytes::Bytes::copy_from_slice(&files[0]);
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options).unwrap();
+    let pages = reader.metadata().offset_index().unwrap()[0][0].page_locations();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].compressed_page_size as usize > BUFFER_SIZE);
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
+
+#[test]
+fn binary_pages_survive_changes_in_compression_buffer_size() {
+    const PAGE_BYTES: usize = 1024 * 1024;
+    let first = vec![7_u8; PAGE_BYTES];
+    let oversized = vec![9_u8; BUFFER_SIZE + 1];
+    let values =
+        BinaryViewArray::from_iter_values([first.as_slice(), oversized.as_slice(), b"tail"]);
+    let input = ColumnsItem(vec![("data", Arc::new(values.clone()))]);
+
+    let files = write(vec![input], values.len());
+
+    let stored = arrow_cast::cast(read_back(&files[0]).column(0), &DataType::BinaryView).unwrap();
+    assert_eq!(stored.as_ref(), &values);
+}
+
+#[test]
+fn nullable_booleans_preserve_levels_and_partial_bytes() {
+    let column = arrow_array::BooleanArray::from_iter(
+        (0..353).map(|row| (row % 5 != 0).then_some(row % 3 == 0)),
+    );
+    let input = ColumnsItem(vec![("flag", Arc::new(column.clone()))]);
+
+    let files = write(vec![input], column.len());
+
+    assert_eq!(read_back(&files[0]).column(0).as_ref(), &column);
 }

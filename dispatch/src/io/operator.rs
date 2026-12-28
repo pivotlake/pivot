@@ -5,10 +5,10 @@
 //! worker's requester performs those physical tasks the moment the operator
 //! asks, through the [`OperatorIO`] handle dispatch wraps around each call.
 
-use super::{LocalFile, OpenFile};
-use crate::io::requester::resolve_read_through_cache;
+use super::OpenFile;
+use crate::io::requester::{RequestRoute, resolve_read_through_cache};
 use crate::memory::cache::{CacheId, CompressedCache, RingCache};
-use crate::memory::{FileBytes, Slab};
+use crate::memory::{FileBytes, MissingExtent, Segment, Slab, SlabAllocator};
 use bytes::Bytes;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -60,9 +60,8 @@ impl FileRange {
     }
 }
 
-/// One requested file range, resolved: the bytes stored in the file at
-/// `offset`, served by the compressed cache. Several buffers are possible
-/// because one logical range may cross cache extents; they are in file order.
+/// The buffers for one requested range in file order. A single range can
+/// span cached blocks and direct reads into temporary slabs.
 pub struct ReadData {
     pub offset: usize,
     pub bytes: Vec<Bytes>,
@@ -99,16 +98,23 @@ impl ReadResponse {
 
     /// Consume a one-location response and concatenate its cache fragments.
     pub fn into_bytes(self) -> Vec<u8> {
-        assert_eq!(
-            self.locations.len(),
-            1,
-            "into_bytes requires exactly one requested location"
-        );
         let mut bytes = Vec::new();
-        for run in self.locations.into_iter().next().unwrap().bytes {
+        for run in self.into_segments() {
             bytes.extend_from_slice(&run);
         }
         bytes
+    }
+
+    /// The bytes of the one range requested, as the cache holds them: in
+    /// file order, a piece per cache extent the range crosses. Holding a
+    /// piece holds its slot of the cache.
+    pub fn into_segments(self) -> Vec<Bytes> {
+        assert_eq!(
+            self.locations.len(),
+            1,
+            "into_segments requires exactly one requested location"
+        );
+        self.locations.into_iter().next().unwrap().bytes
     }
 }
 
@@ -129,11 +135,62 @@ pub struct SlabRead {
     pub slab: Slab,
 }
 
-/// A logical read of a local file around the compressed cache, into slabs
-/// the reader supplies.
+/// A pinned slice of the response and the work needed to fill it.
+/// A resident slice has no destination. Keep the bytes private until the
+/// whole logical read completes, even when later fragments finish first.
+pub struct ReadFragment {
+    data: Bytes,
+    destination: Option<ReadDestination>,
+}
+
+impl ReadFragment {
+    pub(crate) fn hit(data: Bytes) -> Self {
+        Self {
+            data,
+            destination: None,
+        }
+    }
+
+    pub(crate) fn cache_fill(data: Bytes, extent: MissingExtent) -> Self {
+        Self {
+            data,
+            destination: Some(ReadDestination::CacheFill(extent)),
+        }
+    }
+
+    pub(crate) fn direct(read: SlabRead, visible: std::ops::Range<usize>) -> Self {
+        let required_bytes = visible.end;
+        // The transport retains the writable slab even if cancellation
+        // drops the response. Nobody reads this view until I/O completes.
+        let data = Bytes::from_owner(read.slab.shared_view()).slice(visible);
+        Self {
+            data,
+            destination: Some(ReadDestination::Direct {
+                read,
+                required_bytes,
+            }),
+        }
+    }
+
+    /// Keep the bytes pinned but unread until the destination, if any, is filled.
+    pub fn into_parts(self) -> (Bytes, Option<ReadDestination>) {
+        (self.data, self.destination)
+    }
+}
+
+pub enum ReadDestination {
+    CacheFill(MissingExtent),
+    Direct {
+        read: SlabRead,
+        /// A short local read may omit trailing alignment padding.
+        required_bytes: usize,
+    },
+}
+
+/// A logical read into caller-supplied slabs, bypassing the read caches.
 pub struct PendingDirectReadRequest {
     pub id: ReadRequestId,
-    pub file: LocalFile,
+    pub file: OpenFile,
     pub reads: Vec<SlabRead>,
 }
 
@@ -211,15 +268,13 @@ impl<'a> OperatorIO<'a> {
         Ok(id)
     }
 
-    /// Read ranges of `file` around the compressed cache, each into the slab
-    /// given for it. For bytes only their writer reads back, such as a spill
-    /// file's: a cache fill reads whole blocks, and so bytes that writes still
-    /// in flight are changing, and keeps them. The response comes back the
-    /// same way as [`read`](Self::read)'s, one location per range in the
-    /// order given, each a view of its slab.
+    /// Read directly into the supplied slabs, bypassing the compressed and
+    /// disk caches. Remote ranges must fit fully inside the object. Adjacent
+    /// ranges can share a GET. Each response location views its own slab,
+    /// in the order requested, regardless of completion order.
     pub fn read_direct(
         &mut self,
-        file: LocalFile,
+        file: impl Into<OpenFile>,
         reads: Vec<SlabRead>,
     ) -> Result<ReadRequestId, crate::io::IORequesterError> {
         let id = ReadRequestId(*self.next_request_id);
@@ -227,7 +282,72 @@ impl<'a> OperatorIO<'a> {
         self.requester.borrow_mut().request_read_direct(
             self.data_flow_id,
             self.operator_idx,
-            PendingDirectReadRequest { id, file, reads },
+            PendingDirectReadRequest {
+                id,
+                file: file.into(),
+                reads,
+            },
+            self.stats,
+        )?;
+        Ok(id)
+    }
+
+    /// Reuse resident bytes from the cache and read gaps directly
+    /// into temporary slabs. Each requested range yields one response location.
+    pub fn read_direct_ranges(
+        &mut self,
+        file: OpenFile,
+        ranges: impl IntoIterator<Item = FileRange>,
+        allocator: &mut SlabAllocator,
+        cache: &CompressedCache,
+    ) -> Result<ReadRequestId, crate::io::IORequesterError> {
+        let alignment = match file {
+            OpenFile::Local(_) => 4096,
+            OpenFile::Remote(_) => 1,
+        };
+        // Slab allocation can trigger spill I/O. Finish before borrowing the requester.
+        let mut locations = Vec::new();
+        for range in ranges {
+            range
+                .offset
+                .checked_add(range.len)
+                .ok_or_else(|| std::io::Error::other("direct read offset overflow"))?;
+            let mut fragments = Vec::new();
+            for segment in cache.resident_ranges(&file, range.offset, range.len) {
+                let (start, end) = match segment {
+                    Segment::Cached { value, .. } => {
+                        fragments.push(ReadFragment::hit(value));
+                        continue;
+                    }
+                    Segment::Gap { offset, len } => (offset, offset + len),
+                };
+
+                // Local reads cover whole disk blocks. Only expose the requested
+                // bytes, even when the gap spans several destination slabs.
+                let mut offset = start - start % alignment;
+                let aligned_end = end
+                    .checked_next_multiple_of(alignment)
+                    .ok_or_else(|| std::io::Error::other("direct read length overflow"))?;
+                for slab in allocator.get_aligned_slabs(aligned_end - offset, alignment) {
+                    let visible = start.saturating_sub(offset)..(end - offset).min(slab.size());
+                    let read = SlabRead { offset, slab };
+                    offset += read.slab.size();
+                    fragments.push(ReadFragment::direct(read, visible));
+                }
+            }
+            locations.push((range, fragments));
+        }
+
+        let id = ReadRequestId(*self.next_request_id);
+        *self.next_request_id += 1;
+        self.requester.borrow_mut().request_direct_ranges(
+            RequestRoute {
+                data_flow_id: self.data_flow_id,
+                operator_idx: self.operator_idx,
+            },
+            id,
+            file,
+            locations,
             self.stats,
         )?;
         Ok(id)
@@ -244,10 +364,33 @@ impl<'a> OperatorIO<'a> {
         self.requester.borrow().charge_read_ahead(medium, bytes)
     }
 
+    /// Count `bytes` against this worker's read-ahead budget for `medium`
+    /// until the returned charge is dropped, and no read against the reads
+    /// its turn may ask for. For an item with several reads, each counted as
+    /// it is asked for (see
+    /// [`try_count_read_this_turn`](Self::try_count_read_this_turn)).
+    pub fn charge_read_ahead_bytes(
+        &self,
+        medium: crate::io::ReadMedium,
+        bytes: usize,
+    ) -> crate::io::ReadAheadCharge {
+        self.requester
+            .borrow()
+            .charge_read_ahead_bytes(medium, bytes)
+    }
+
     /// Whether this worker has asked for less than its read-ahead budget for
     /// `medium`.
     pub fn has_read_ahead_room(&self, medium: crate::io::ReadMedium) -> bool {
         self.requester.borrow().has_read_ahead_room(medium)
+    }
+
+    /// Count one more read against the reads this worker's turn may ask
+    /// for, whatever room its read-ahead budgets have. `false`, with nothing
+    /// counted, when the turn has no read left. For a read whose bytes an
+    /// earlier charge already counts.
+    pub fn try_count_read_this_turn(&self) -> bool {
+        self.requester.borrow().try_count_read_this_turn()
     }
 
     /// Write `data` to a local file or remote object. Returns the id the
@@ -257,11 +400,30 @@ impl<'a> OperatorIO<'a> {
         open_file: OpenFile,
         data: Arc<FileBytes>,
     ) -> Result<WriteRequestId, crate::io::IORequesterError> {
+        self.submit_write(open_file, 0, data)
+    }
+
+    /// Write a disjoint part of a local file. Parts may complete out of order.
+    pub fn write_at(
+        &mut self,
+        file: super::LocalFile,
+        offset: u64,
+        data: Arc<FileBytes>,
+    ) -> Result<WriteRequestId, crate::io::IORequesterError> {
+        self.submit_write(OpenFile::Local(file), offset, data)
+    }
+
+    fn submit_write(
+        &mut self,
+        open_file: OpenFile,
+        offset: u64,
+        data: Arc<FileBytes>,
+    ) -> Result<WriteRequestId, crate::io::IORequesterError> {
         let id = WriteRequestId::next(self.next_request_id, false);
         let request = PendingWriteRequest {
             id,
             open_file,
-            offset: 0,
+            offset,
             data,
         };
         self.requester.borrow_mut().request_write(
@@ -271,6 +433,45 @@ impl<'a> OperatorIO<'a> {
             self.stats,
         )?;
         Ok(id)
+    }
+
+    /// Send a POST and return the body that will be ready when the operator
+    /// receives its HTTP completion. One reply belongs to exactly one request.
+    pub fn post(
+        &mut self,
+        remote: super::RemoteFile,
+        data: FileBytes,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        self.http_request(remote, data, super::HttpWrite::Post)
+    }
+
+    /// Send a DELETE on the worker's existing HTTP connections.
+    pub fn delete(
+        &mut self,
+        remote: super::RemoteFile,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        self.http_request(remote, FileBytes::new(), super::HttpWrite::Delete)
+    }
+
+    fn http_request(
+        &mut self,
+        remote: super::RemoteFile,
+        data: FileBytes,
+        method: impl FnOnce(crossbeam_channel::Sender<Vec<u8>>) -> super::HttpWrite,
+    ) -> Result<super::HttpResponseBody, super::IORequesterError> {
+        let (sender, response) = crossbeam_channel::bounded(1);
+        let request = super::HttpUploadRequest {
+            remote: Arc::new(remote),
+            data: Arc::new(data),
+            write: method(sender),
+        };
+        self.requester.borrow_mut().request_http_write(
+            self.data_flow_id,
+            self.operator_idx,
+            request,
+            self.stats,
+        )?;
+        Ok(response)
     }
 
     /// Write spilled `data` to `open_file` at `offset`. Like

@@ -8,14 +8,15 @@
 //! value of it ([`widen_to_native_columns`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use catalog::{CommitAction, CommitQueue};
-use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
+use catalog::{CommitAction, CommitQueue, build_staging_spec};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent};
 use iceberg_catalog_rest::RestCatalog;
+use iceberg_tables::build_table_ident;
 use iceberg_tables::types::schema::{build_partition_spec, build_schema, build_sort_order};
-use iceberg_tables::{block_on, build_table_ident};
 use planner::catalog::{
     Column, Result as CatalogResult, SchemaQualifiedTableName, TableCreation, TableDrop,
 };
@@ -73,7 +74,7 @@ impl PendingTableCreation {
     /// terms `partition_by` (each a column or a transform of one) and sorted
     /// by the columns `sort_by`. The catalog assigns the location and the
     /// field ids.
-    fn create_in(&self, catalog: &RestCatalog) -> Result<()> {
+    async fn create_in(&self, catalog: &RestCatalog) -> Result<()> {
         let schema = build_schema(&self.columns)?;
         let partition_spec = build_partition_spec(&schema, &self.partition_by)?;
         let sort_order = build_sort_order(&schema, &self.sort_by)?;
@@ -91,22 +92,27 @@ impl PendingTableCreation {
             .format_version(FormatVersion::V3)
             .build();
         let namespace = NamespaceIdent::new(self.name.schema.clone());
-        block_on(catalog.create_table(&namespace, creation)).map_err(Box::new)?;
+        catalog
+            .create_table(&namespace, creation)
+            .await
+            .map_err(Box::new)?;
         Ok(())
     }
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableCreation {
     /// Register the table through the catalog, then refresh the index, which
     /// is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        match self.create_in(&datastore.catalog) {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
+        match self.create_in(&datastore.catalog).await {
             Ok(()) => {}
             Err(Error::Catalog(error))
                 if self.if_not_exists && error.kind() == ErrorKind::TableAlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(datastore.refresh()?)
+        datastore.refresh().await?;
+        Ok(0)
     }
 
     /// A table creation writes nothing before its commit.
@@ -126,8 +132,8 @@ impl PendingTableDrop {
     /// Drop the table from `catalog`, leaving its files where they are,
     /// as `DROP TABLE` without `PURGE` does everywhere. With `IF EXISTS`, a
     /// table that is already gone is a success.
-    fn drop_from(&self, catalog: &RestCatalog) -> Result<()> {
-        match block_on(catalog.drop_table(&build_table_ident(&self.name))) {
+    async fn drop_from(&self, catalog: &RestCatalog) -> Result<()> {
+        match catalog.drop_table(&build_table_ident(&self.name)).await {
             Ok(()) => Ok(()),
             Err(error) if self.if_exists && error.kind() == ErrorKind::TableNotFound => Ok(()),
             Err(error) => Err(Error::Catalog(Box::new(error))),
@@ -135,41 +141,18 @@ impl PendingTableDrop {
     }
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingTableDrop {
     /// Unregister the table through the catalog, leaving its files, then
     /// refresh the index, which is shaped by what the catalog lists.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
-        self.drop_from(&datastore.catalog)?;
-        Ok(datastore.refresh()?)
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
+        self.drop_from(&datastore.catalog).await?;
+        datastore.refresh().await?;
+        Ok(0)
     }
 
     /// A table drop writes nothing before its commit.
     fn discard(self: Box<Self>) {}
-}
-
-/// A dataflow that stages `action` on the transaction's queue when it runs
-/// and emits no rows: one nullary per worker, of which only the first
-/// carries the action, so the catalog changes when the statement runs rather
-/// than when it is planned.
-fn staging_spec<T: CommitAction<IcebergDatastore> + Clone + 'static>(
-    dispatcher: &DataFlowDispatcher,
-    commit_actions: &CommitQueue<IcebergDatastore>,
-    action: T,
-) -> RecordBatchOperatorSpec {
-    let mut carried = Some(action);
-    let factories: Vec<_> = (0..dispatcher.worker_count())
-        .map(|_| {
-            let carried = carried.take();
-            let commit_actions = commit_actions.clone();
-            OneShotNullaryFactory::new(move || {
-                if let Some(action) = carried {
-                    commit_actions.push(Box::new(action));
-                }
-                None
-            })
-        })
-        .collect();
-    RecordBatchOperatorSpec::from_nullary(dispatcher, factories)
 }
 
 /// A resolved `CREATE TABLE` for a catalog table, staged when its dataflow
@@ -181,7 +164,7 @@ pub(crate) struct IcebergTableCreation {
 
 impl TableCreation for IcebergTableCreation {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        Ok(staging_spec(
+        Ok(build_staging_spec(
             dispatcher,
             &self.commit_actions,
             self.creation.clone(),
@@ -198,7 +181,7 @@ pub(crate) struct IcebergTableDrop {
 
 impl TableDrop for IcebergTableDrop {
     fn compile(&self, dispatcher: &DataFlowDispatcher) -> CatalogResult<RecordBatchOperatorSpec> {
-        Ok(staging_spec(
+        Ok(build_staging_spec(
             dispatcher,
             &self.commit_actions,
             self.drop.clone(),

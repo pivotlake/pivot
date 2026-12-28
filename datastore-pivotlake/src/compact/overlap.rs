@@ -939,6 +939,7 @@ mod tests {
                 .map(|(name, _, max)| ((*name).to_string(), max.clone()))
                 .collect(),
             null_counts: std::collections::HashMap::new(),
+            nan_counts: std::collections::HashMap::new(),
         }));
         entry
     }

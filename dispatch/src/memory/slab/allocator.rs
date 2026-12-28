@@ -188,11 +188,18 @@ impl SlabAllocator {
             let slab_size = std::cmp::min(remaining, self.remaining_in_buffer());
             slabs.push(self.get_slab_from_current_buffer(slab_size, zeroed));
             remaining -= slab_size;
-            if self.remaining_in_buffer() == 0 {
+            if remaining > 0 && self.remaining_in_buffer() == 0 {
                 self.advance_to_new_buffer(zeroed);
             }
         }
         slabs
+    }
+
+    /// Pack a byte range across ring buffers. When the length is a multiple
+    /// of the alignment, every slab's address and length are aligned.
+    pub fn get_aligned_slabs(&mut self, size: usize, align: usize) -> Vec<Slab> {
+        self.advance_offset_for_allocation(1, align, false);
+        self.get_slabs_of_size(size, false)
     }
 
     /// Allocates a single slab of exactly `size` bytes.

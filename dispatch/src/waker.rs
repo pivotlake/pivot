@@ -85,7 +85,8 @@ pub struct WorkerWaker {
     wake_count: AtomicU64,
     /// Monotonic counter bumped only by notifications that may interrupt a
     /// ring wait ([`notify`](Self::notify), [`notify_slot`](Self::notify_slot),
-    /// [`notify_delegated`](Self::notify_delegated)). Data-availability sends
+    /// [`notify_delegated`](Self::notify_delegated),
+    /// [`notify_one_waiting`](Self::notify_one_waiting)). Data-availability sends
     /// ([`notify_one`](Self::notify_one)) leave it alone, so a worker with IO
     /// in flight can still block: it is guaranteed a kernel wakeup when its
     /// own IO completes and picks the new work up then.
@@ -194,6 +195,22 @@ impl WorkerWaker {
             }
         }
         false
+    }
+
+    /// Wake a parked worker first, then try a worker waiting on I/O.
+    /// Large uploads can keep every idle worker in an I/O wait for a long
+    /// time. New jobs can run as soon as one of those workers wakes.
+    /// Returns true if a worker was woken.
+    pub fn notify_one_waiting(&self) -> bool {
+        self.wake_count.fetch_add(1, Ordering::SeqCst);
+        self.ring_wake_count.fetch_add(1, Ordering::SeqCst);
+        if !self.any_parked() {
+            return false;
+        }
+        let start = self.next_wake.fetch_add(1, Ordering::Relaxed);
+        let slots = (0..self.slots.len()).map(|i| &self.slots[(start + i) % self.slots.len()]);
+        slots.clone().any(|slot| self.wake_thread_parked_slot(slot))
+            || slots.into_iter().any(|slot| self.wake_slot(slot))
     }
 
     /// Record a notification and wake worker `local_idx` if it is parked,
@@ -534,6 +551,28 @@ mod tests {
         assert_eq!(waker.parked_workers.load(Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn a_notification_for_waiting_workers_stops_the_next_ring_wait() {
+        let waker = WorkerWaker::new(1);
+        let last_seen = waker.ring_wake_count();
+
+        waker.notify_one_waiting();
+
+        assert!(!waker.begin_ring_wait(0, last_seen));
+    }
+
+    #[test]
+    fn a_notification_for_waiting_workers_wakes_a_parked_worker() {
+        let waker = Arc::new(WorkerWaker::new(1));
+        let parked = park_worker(&waker, 0);
+        await_parked(&waker, 1);
+
+        let woke = waker.notify_one_waiting();
+
+        parked.join().unwrap();
+        assert!(woke);
+    }
+
     /// Only a release build without `unbounded-park` bounds the park, so this
     /// runs under `cargo test --release`.
     #[cfg(not(any(debug_assertions, feature = "unbounded-park")))]
@@ -630,6 +669,30 @@ mod tests {
         assert_eq!(drained, 8, "a broadcast still interrupts the ring wait");
         waker.end_ring_wait(0);
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn compaction_work_wakes_an_io_worker_without_any_completions() {
+        let waker = Arc::new(WorkerWaker::new(1));
+        let worker_waker = waker.clone();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (finished, woke) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut io = crate::io::IORequester::default();
+            worker_waker.register_ring_waker(0, io.wake_handle());
+            assert!(worker_waker.begin_ring_wait(0, worker_waker.ring_wake_count()));
+            ready.send(()).unwrap();
+            io.wait().unwrap();
+            worker_waker.end_ring_wait(0);
+            finished.send(()).unwrap();
+        });
+        waiting.recv().unwrap();
+
+        waker.notify_one_waiting();
+
+        woke.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

@@ -76,12 +76,13 @@ pub enum UserAuth {
 /// `Debug` so the structs holding a metastore can derive theirs. A metastore
 /// holds credentials, so implementations must redact: never derive `Debug`
 /// through a field that prints a secret.
+#[async_trait::async_trait]
 pub trait Metastore: Send + Sync + std::fmt::Debug {
     /// Open every configured datastore, keyed by name. Each is a
     /// [`Datastore`] over the datastore's object store; opening reads the
     /// tables' footers over `dispatcher`. The datastore named by
     /// [`default_datastore_name`](Self::default_datastore_name) must be present.
-    fn open_datastores(
+    async fn open_datastores(
         &self,
         dispatcher: &DataFlowDispatcher,
     ) -> Result<HashMap<String, Arc<dyn Datastore>>>;

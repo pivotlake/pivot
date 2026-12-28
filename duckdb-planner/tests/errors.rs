@@ -18,12 +18,14 @@ impl DuckDBTable for TTable {
                 duckdb_logical_type_id: LogicalTypeId::INTEGER as u8,
                 decimal_width: 0,
                 decimal_scale: 0,
+                nested_type: Vec::new(),
             },
             DuckDBColumn {
                 name: "name".to_string(),
                 duckdb_logical_type_id: LogicalTypeId::VARCHAR as u8,
                 decimal_width: 0,
                 decimal_scale: 0,
+                nested_type: Vec::new(),
             },
         ]
     }
@@ -149,6 +151,25 @@ fn nonexistent_table() {
         Err(Error::DuckDBPlanning(e)) => assert!(e.exception_message.contains("nonexistent_table")),
         Err(e) => panic!("Unexpected error: {e}"),
     }
+}
+
+/// Pivot tables carry no indexes, so creating one is refused while the
+/// statement binds, and the planner goes on to plan the statements after it.
+#[test]
+fn create_index_is_rejected() {
+    let mut p = create_simple_context();
+
+    let result = plan(&mut p, "CREATE INDEX name_index ON t (name)");
+
+    match result {
+        Ok(_) => panic!("Expected error"),
+        Err(Error::DuckDBPlanning(e)) => assert_eq!(
+            e.exception_message,
+            "CREATE INDEX is not supported: Pivot tables have no indexes"
+        ),
+        Err(e) => panic!("Unexpected error: {e}"),
+    }
+    plan(&mut p, "SELECT name FROM t").unwrap();
 }
 
 /// The catalog holding DuckDB's built-in functions and types carries an

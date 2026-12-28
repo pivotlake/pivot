@@ -2,10 +2,10 @@
 title: "Transaction behavior"
 description: How Pivot handles BEGIN, COMMIT, and ROLLBACK.
 sidebar:
-  order: 12
+  order: 13
 ---
 
-Pivot commits each statement individually. `BEGIN`, `COMMIT`, and `ROLLBACK`
+Each statement runs in its own transaction. `BEGIN`, `COMMIT`, and `ROLLBACK`
 are accepted for driver compatibility, but they do not group statements into
 a transaction.
 
@@ -22,6 +22,22 @@ COMMIT;
 ROLLBACK;
 ```
 
+## Group commit
+
+On a `pivotlake` table, an `INSERT` or `COPY` commits immediately if the table
+is idle. While a commit is in progress, consecutive appends using the same
+partition layout queue up together. The server publishes each group in one
+Iceberg snapshot or Delta Lake version. All writers in the group share the
+outcome. For example, if one insert has a partition value the table format
+cannot store, the whole group fails and none of its rows become visible.
+
+Maintenance and `DELETE` take their own turn in the queue. Appends that arrive
+after one of them wait for it to finish. If the table's partition layout
+changes before an append commits, retry that statement with the new layout.
+
+Grouping is automatic and local to one server. It does not combine writes
+to different tables or change the behavior of `BEGIN` or `ROLLBACK`.
+
 ## Driver compatibility
 
 Some PostgreSQL drivers wrap statements in a transaction automatically. Pivot
@@ -33,4 +49,5 @@ was opened, committed as a group, or rolled back.
 
 - [INSERT](/docs/reference/statements/insert/)
 - [COPY](/docs/reference/statements/copy/)
+- [DELETE](/docs/reference/statements/delete/)
 - [SQL reference](/docs/reference/)

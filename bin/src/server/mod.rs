@@ -43,7 +43,7 @@
 //!     config.datastore_refresh_interval.as_duration(),
 //! )?);
 //! let catalog = Arc::new(PivotCatalog::new(
-//!     metastore.open_datastores(dispatch.dispatcher())?,
+//!     metastore.open_datastores(dispatch.dispatcher()).await?,
 //!     metastore.default_datastore_name().to_string(),
 //!     metastore.clone(),
 //! )?.with_external_parquet_read_context(

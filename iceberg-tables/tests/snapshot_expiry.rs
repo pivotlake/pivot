@@ -33,16 +33,16 @@ use support::{
 const WINDOW_MS: i64 = DEFAULT_SNAPSHOT_RETENTION.as_millis() as i64;
 const SECOND_MS: i64 = 1000;
 
-#[test]
-fn a_commit_drops_no_snapshot_however_far_past_the_window() {
-    let (fixture, _created) = create_table(&[]);
+#[tokio::test]
+async fn a_commit_drops_no_snapshot_however_far_past_the_window() {
+    let (fixture, _created) = create_table(&[]).await;
     let table = with_retention_of_one_millisecond(&fixture);
-    let table = append(&table, vec![entry("a", 1, 1, 1)]);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+    let table = append(&table, vec![entry("a", 1, 1, 1)]).await;
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!(table.expired_snapshot_ids(now_unix_ms()).unwrap().len(), 1);
 
-    let table = append(&table, vec![entry("c", 1, 3, 3)]);
+    let table = append(&table, vec![entry("c", 1, 3, 3)]).await;
 
     assert_eq!(table.metadata().snapshots().len(), 3);
     assert_eq!(paths(&table), ["a.parquet", "b.parquet", "c.parquet"]);
@@ -59,11 +59,14 @@ struct RefusedExpiry {
 
 /// Try to expire `table`, the fixture's current version, far past its
 /// window.
-fn try_to_expire(fixture: &Fixture, table: &Table) -> RefusedExpiry {
+async fn try_to_expire(fixture: &Fixture, table: &Table) -> RefusedExpiry {
     let versions_before = fixture.metadata_store.count_versions();
     let snapshots_before = table.metadata().snapshots().len();
     let objects_before = avro_objects(&fixture.location);
-    let error = table.expire_snapshots(now_unix_ms() + 100 * HOUR_MS).err();
+    let error = table
+        .expire_snapshots(now_unix_ms() + 100 * HOUR_MS)
+        .await
+        .err();
     RefusedExpiry {
         error,
         is_table_untouched: fixture.metadata_store.count_versions() == versions_before
@@ -72,17 +75,17 @@ fn try_to_expire(fixture: &Fixture, table: &Table) -> RefusedExpiry {
     }
 }
 
-#[test]
-fn a_table_with_a_tag_is_refused_before_anything_expires_and_commits_keep_landing() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn a_table_with_a_tag_is_refused_before_anything_expires_and_commits_keep_landing() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let table = with_tag_on_current_snapshot(&fixture, &table);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
-    let table = append(&table, vec![entry("c", 1, 3, 3)]);
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
+    let table = append(&table, vec![entry("c", 1, 3, 3)]).await;
 
-    let refused = try_to_expire(&fixture, &table);
-    let table = append(&table, vec![entry("d", 1, 4, 4)]);
-    let table = replace(&table, &["a.parquet"], "e");
+    let refused = try_to_expire(&fixture, &table).await;
+    let table = append(&table, vec![entry("d", 1, 4, 4)]).await;
+    let table = replace(&table, &["a.parquet"], "e").await;
 
     assert!(
         refused
@@ -98,14 +101,14 @@ fn a_table_with_a_tag_is_refused_before_anything_expires_and_commits_keep_landin
     );
 }
 
-#[test]
-fn a_table_with_a_second_branch_is_refused_before_anything_expires() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn a_table_with_a_second_branch_is_refused_before_anything_expires() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
     let table = with_branch_on_current_snapshot(&fixture, &table);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
 
-    let refused = try_to_expire(&fixture, &table);
+    let refused = try_to_expire(&fixture, &table).await;
 
     let error = refused.error.expect("the table has a second branch");
     assert!(is_non_linear_history_error(&error), "{error}");
@@ -113,14 +116,14 @@ fn a_table_with_a_second_branch_is_refused_before_anything_expires() {
     assert!(refused.is_table_untouched);
 }
 
-#[test]
-fn a_table_with_a_snapshot_outside_its_linear_history_is_refused_before_anything_expires() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn a_table_with_a_snapshot_outside_its_linear_history_is_refused_before_anything_expires() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
     let table = with_staged_snapshot(&fixture, &table);
 
-    let refused = try_to_expire(&fixture, &table);
+    let refused = try_to_expire(&fixture, &table).await;
 
     let error = refused
         .error
@@ -130,16 +133,19 @@ fn a_table_with_a_snapshot_outside_its_linear_history_is_refused_before_anything
     assert!(refused.is_table_untouched);
 }
 
-#[test]
-fn expiry_alone_commits_a_metadata_only_version() {
+#[tokio::test]
+async fn expiry_alone_commits_a_metadata_only_version() {
     // Every commit is dated by the wall clock, so only the sweep's clock
     // moves.
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
 
-    let nothing_yet = table.expire_snapshots(now_unix_ms() + 2 * HOUR_MS).unwrap();
-    let expiry = expire_at(&table, now_unix_ms() + 6 * HOUR_MS);
+    let nothing_yet = table
+        .expire_snapshots(now_unix_ms() + 2 * HOUR_MS)
+        .await
+        .unwrap();
+    let expiry = expire_at(&table, now_unix_ms() + 6 * HOUR_MS).await;
 
     assert!(matches!(nothing_yet, ExpiryOutcome::NothingExpired));
     assert_eq!(expiry.expired.snapshot_count(), 1);
@@ -153,27 +159,29 @@ fn expiry_alone_commits_a_metadata_only_version() {
     assert_eq!(paths(&expired), paths(&table));
 }
 
-#[test]
-fn metadata_files_past_the_window_are_no_reason_to_commit() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
+#[tokio::test]
+async fn metadata_files_past_the_window_are_no_reason_to_commit() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
 
     let expiry = table
         .expire_snapshots(now_unix_ms() + 100 * HOUR_MS)
+        .await
         .unwrap();
 
     assert!(matches!(expiry, ExpiryOutcome::NothingExpired));
     assert_eq!(fixture.metadata_store.count_versions(), 2);
 }
 
-#[test]
-fn an_expiry_with_nothing_past_the_window_commits_nothing() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    let table = append(&table, vec![entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn an_expiry_with_nothing_past_the_window_commits_nothing() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    let table = append(&table, vec![entry("b", 1, 2, 2)]).await;
 
     let expiry = table
         .expire_snapshots(now_unix_ms() + WINDOW_MS - HOUR_MS)
+        .await
         .unwrap();
 
     assert!(matches!(expiry, ExpiryOutcome::NothingExpired));
@@ -181,11 +189,11 @@ fn an_expiry_with_nothing_past_the_window_commits_nothing() {
     assert_eq!(logged_versions(&fixture, &load(&fixture)), [1, 2]);
 }
 
-#[test]
-fn a_table_with_gc_disabled_drops_no_metadata_file() {
-    let (fixture, created) = create_table(&[]);
-    let table = append(&created, vec![entry("a", 1, 1, 1)]);
-    append(&table, vec![entry("b", 1, 2, 2)]);
+#[tokio::test]
+async fn a_table_with_gc_disabled_drops_no_metadata_file() {
+    let (fixture, created) = create_table(&[]).await;
+    let table = append(&created, vec![entry("a", 1, 1, 1)]).await;
+    append(&table, vec![entry("b", 1, 2, 2)]).await;
     let table = publish_changed(&fixture, |builder| {
         builder
             .set_properties(HashMap::from([(
@@ -197,6 +205,7 @@ fn a_table_with_gc_disabled_drops_no_metadata_file() {
 
     let expiry = table
         .expire_snapshots(now_unix_ms() + 100 * HOUR_MS)
+        .await
         .unwrap();
 
     assert!(matches!(expiry, ExpiryOutcome::NothingExpired));
@@ -213,9 +222,9 @@ struct HandMadeHistory {
 }
 
 impl HandMadeHistory {
-    fn new() -> Self {
-        let (fixture, created) = create_table(&[]);
-        let committed = append(&created, vec![entry("a", 1, 1, 1)]);
+    async fn new() -> Self {
+        let (fixture, created) = create_table(&[]).await;
+        let committed = append(&created, vec![entry("a", 1, 1, 1)]).await;
         let snapshot = committed.metadata().current_snapshot().unwrap();
         Self {
             manifest_list: snapshot.manifest_list().to_string(),
@@ -370,9 +379,9 @@ fn hourly(count: i64) -> Vec<i64> {
     (0..count).map(|hour| hour * HOUR_MS).collect()
 }
 
-#[test]
-fn a_snapshot_expires_once_its_successor_is_older_than_the_window() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_snapshot_expires_once_its_successor_is_older_than_the_window() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_snapshots(&[0, HOUR_MS, 2 * HOUR_MS], HashMap::new());
 
     // The second snapshot superseded the first one hour in; the window is
@@ -389,9 +398,9 @@ fn a_snapshot_expires_once_its_successor_is_older_than_the_window() {
     );
 }
 
-#[test]
-fn the_window_is_read_from_the_tables_property() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn the_window_is_read_from_the_tables_property() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_snapshots(
         &[0, HOUR_MS],
         HashMap::from([(SNAPSHOT_RETENTION_PROPERTY.to_string(), "1000".to_string())]),
@@ -404,9 +413,9 @@ fn the_window_is_read_from_the_tables_property() {
     assert_eq!(table.expired_snapshot_ids(HOUR_MS + 1000).unwrap(), vec![1]);
 }
 
-#[test]
-fn a_malformed_window_is_an_error() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_malformed_window_is_an_error() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_snapshots(
         &[0],
         HashMap::from([(SNAPSHOT_RETENTION_PROPERTY.to_string(), "soon".to_string())]),
@@ -417,9 +426,9 @@ fn a_malformed_window_is_an_error() {
     assert!(matches!(error, Error::MalformedProperty { .. }), "{error}");
 }
 
-#[test]
-fn a_snapshot_inside_the_window_keeps_every_snapshot_after_it() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_snapshot_inside_the_window_keeps_every_snapshot_after_it() {
+    let history = HandMadeHistory::new().await;
     // The writer of the third snapshot dated it thirty seconds before the
     // second.
     let table = history.build_table_with_snapshots(
@@ -437,9 +446,9 @@ fn a_snapshot_inside_the_window_keeps_every_snapshot_after_it() {
     assert!(expired.is_empty(), "{expired:?}");
 }
 
-#[test]
-fn a_table_with_a_tag_expires_no_snapshot_and_no_metadata_file() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_table_with_a_tag_expires_no_snapshot_and_no_metadata_file() {
+    let history = HandMadeHistory::new().await;
     let metadata = history
         .build_metadata_with_metadata_files(&[0, HOUR_MS, 2 * HOUR_MS], HashMap::new())
         .into_builder(None)
@@ -477,9 +486,9 @@ fn a_table_with_a_tag_expires_no_snapshot_and_no_metadata_file() {
     );
 }
 
-#[test]
-fn a_table_with_gc_disabled_expires_nothing() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_table_with_gc_disabled_expires_nothing() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_snapshots(
         &[0, HOUR_MS, 2 * HOUR_MS],
         HashMap::from([("gc.enabled".to_string(), "false".to_string())]),
@@ -490,9 +499,9 @@ fn a_table_with_gc_disabled_expires_nothing() {
     assert!(expired.is_empty());
 }
 
-#[test]
-fn no_number_of_newer_snapshots_expires_one_inside_the_window() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn no_number_of_newer_snapshots_expires_one_inside_the_window() {
+    let history = HandMadeHistory::new().await;
     let timestamps: Vec<i64> = (0..5000).collect();
     let table = history.build_table_with_snapshots(&timestamps, HashMap::new());
 
@@ -501,9 +510,9 @@ fn no_number_of_newer_snapshots_expires_one_inside_the_window() {
     assert!(expired.is_empty());
 }
 
-#[test]
-fn a_metadata_file_expires_once_its_successor_is_older_than_the_window() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_metadata_file_expires_once_its_successor_is_older_than_the_window() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_metadata_files(&hourly(4), HashMap::new());
 
     // `v2` replaced `v1` one hour in and the window is four hours, so
@@ -513,9 +522,9 @@ fn a_metadata_file_expires_once_its_successor_is_older_than_the_window() {
     assert_eq!(expired_metadata_versions(&table, 100 * HOUR_MS), [1, 2, 3]);
 }
 
-#[test]
-fn a_metadata_file_inside_the_window_keeps_every_file_after_it() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_metadata_file_inside_the_window_keeps_every_file_after_it() {
+    let history = HandMadeHistory::new().await;
     // The writer of `v3` dated it thirty seconds before `v2`.
     let table = history.build_table_with_metadata_files(
         &[0, HOUR_MS, HOUR_MS - 30 * SECOND_MS, 2 * HOUR_MS],
@@ -529,9 +538,9 @@ fn a_metadata_file_inside_the_window_keeps_every_file_after_it() {
     assert!(expired.is_empty(), "{expired:?}");
 }
 
-#[test]
-fn a_metadata_file_the_log_gave_up_is_kept_inside_the_window() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_metadata_file_the_log_gave_up_is_kept_inside_the_window() {
+    let history = HandMadeHistory::new().await;
     let timestamps: Vec<i64> = (0..500).collect();
     let table = history.build_table_with_metadata_files(&timestamps, HashMap::new());
 
@@ -541,9 +550,9 @@ fn a_metadata_file_the_log_gave_up_is_kept_inside_the_window() {
     assert_eq!(table.metadata().metadata_log().len(), 100);
 }
 
-#[test]
-fn metadata_files_past_the_window_are_found_through_the_logs_of_the_files_before() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn metadata_files_past_the_window_are_found_through_the_logs_of_the_files_before() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_metadata_files(&hourly(10), cap_metadata_log_at(2));
 
     let expired = expired_metadata_versions(&table, 9 * HOUR_MS);
@@ -553,9 +562,9 @@ fn metadata_files_past_the_window_are_found_through_the_logs_of_the_files_before
     assert_eq!(expired, [1, 2, 3, 4, 5]);
 }
 
-#[test]
-fn metadata_files_an_earlier_round_deleted_are_not_given_again() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn metadata_files_an_earlier_round_deleted_are_not_given_again() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_metadata_files(&hourly(10), cap_metadata_log_at(2));
     history.delete_metadata_files(1..=2);
 
@@ -564,9 +573,9 @@ fn metadata_files_an_earlier_round_deleted_are_not_given_again() {
     assert_eq!(expired, [3, 4, 5]);
 }
 
-#[test]
-fn a_table_whose_logged_metadata_files_are_all_deleted_gives_none() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_table_whose_logged_metadata_files_are_all_deleted_gives_none() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_metadata_files(&hourly(10), HashMap::new());
     history.delete_metadata_files(1..=9);
 
@@ -575,9 +584,9 @@ fn a_table_whose_logged_metadata_files_are_all_deleted_gives_none() {
     assert!(expired.is_empty(), "{expired:?}");
 }
 
-#[test]
-fn a_table_with_gc_disabled_expires_no_metadata_file() {
-    let history = HandMadeHistory::new();
+#[tokio::test]
+async fn a_table_with_gc_disabled_expires_no_metadata_file() {
+    let history = HandMadeHistory::new().await;
     let table = history.build_table_with_metadata_files(
         &[0, HOUR_MS, 2 * HOUR_MS],
         HashMap::from([("gc.enabled".to_string(), "false".to_string())]),

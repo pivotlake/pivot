@@ -17,12 +17,22 @@ static GLOBAL_ROW_GROUP_FIELD: LazyLock<Arc<Field>> = LazyLock::new(|| {
 static ROW_IDX_FIELD: LazyLock<Arc<Field>> =
     LazyLock::new(|| Arc::new(Field::new(dispatch::ROW_IDX_FIELD, DataType::UInt32, false)));
 
+/// Index of the global row group column in a batch with source coordinates.
+pub(crate) fn global_row_group_column(batch: &RecordBatch) -> usize {
+    batch.num_columns() - GLOBAL_ROW_GROUP_OFFSET_FROM_END
+}
+
+/// Index of the column holding each row's position within its input group.
+pub(crate) fn row_position_column(batch: &RecordBatch) -> usize {
+    batch.num_columns() - ROW_OFFSET_FROM_END
+}
+
 /// The global row group column for a particular RecordBatch. Note that the global row group column
 /// is NOT the row_group within a parquet file, but across
 /// the entire table
 pub fn global_row_group(batch: &RecordBatch) -> &RunArray<Int32Type> {
     batch
-        .column(batch.num_columns() - GLOBAL_ROW_GROUP_OFFSET_FROM_END)
+        .column(global_row_group_column(batch))
         .as_any()
         .downcast_ref::<RunArray<Int32Type>>()
         .expect("Metadata not set correctly")
@@ -31,10 +41,17 @@ pub fn global_row_group(batch: &RecordBatch) -> &RunArray<Int32Type> {
 /// Gets the array for the index of the row within the row group
 pub fn row_index(batch: &RecordBatch) -> &UInt32Array {
     batch
-        .column(batch.num_columns() - ROW_OFFSET_FROM_END)
+        .column(row_position_column(batch))
         .as_any()
         .downcast_ref::<UInt32Array>()
         .expect("Metadata not set correctly")
+}
+
+/// The scan appends source coordinates after the projected columns.
+pub(crate) fn schema_with_positions(schema: Schema) -> Arc<Schema> {
+    let mut fields = schema.fields().to_vec();
+    fields.extend([GLOBAL_ROW_GROUP_FIELD.clone(), ROW_IDX_FIELD.clone()]);
+    Arc::new(Schema::new(fields))
 }
 
 /// Add row group metadata to the record batch, receiving a new RecordBatch with a column for global

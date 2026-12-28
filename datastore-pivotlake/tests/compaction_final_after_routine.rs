@@ -26,8 +26,11 @@ fn layout_only() -> CompactionConfig {
 
 /// The live files of the table `t` of `db`.
 fn list_files(db: &Database) -> Vec<FileRef> {
-    db.datastore
-        .table_files(&SchemaQualifiedTableName::in_default_schema("t"))
+    db.runtime
+        .block_on(
+            db.datastore
+                .table_files(&SchemaQualifiedTableName::in_default_schema("t")),
+        )
         .unwrap()
         .unwrap()
 }

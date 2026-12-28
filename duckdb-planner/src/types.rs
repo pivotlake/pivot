@@ -19,6 +19,13 @@ pub enum ExtraTypeInfo {
     /// A field of an unnamed struct, such as a `(a, b)` tuple, has an empty
     /// name.
     Struct(Vec<(String, BoundLogicalType)>),
+    /// `LIST(type)`: the type of every element.
+    List(Box<BoundLogicalType>),
+    /// `MAP(key, value)`: the types of every key and of every value.
+    Map {
+        key: Box<BoundLogicalType>,
+        value: Box<BoundLogicalType>,
+    },
 }
 
 /// A DuckDB logical type as read off a bound plan: the type id plus the
@@ -61,15 +68,61 @@ impl BoundLogicalType {
     pub fn to_duckdb_column(&self, name: String) -> ffi::DuckDBColumn {
         let (decimal_width, decimal_scale) = match &self.extra {
             ExtraTypeInfo::Decimal { width, scale } => (*width, *scale),
-            // The flat descriptor has no room for a struct's fields, and no
-            // table declares a struct column.
-            ExtraTypeInfo::None | ExtraTypeInfo::Struct(_) => (0, 0),
+            ExtraTypeInfo::None
+            | ExtraTypeInfo::Struct(_)
+            | ExtraTypeInfo::List(_)
+            | ExtraTypeInfo::Map { .. } => (0, 0),
         };
+        // The flat descriptor has no room for the types nested in a struct,
+        // list or map, so such a column also carries its whole type as a tree.
+        let mut nested_type = Vec::new();
+        if !matches!(
+            self.extra,
+            ExtraTypeInfo::None | ExtraTypeInfo::Decimal { .. }
+        ) {
+            self.append_type_nodes(String::new(), &mut nested_type);
+        }
         ffi::DuckDBColumn {
             name,
             duckdb_logical_type_id: self.id.clone() as u8,
             decimal_width,
             decimal_scale,
+            nested_type,
+        }
+    }
+
+    /// Append this type and then every type nested in it, depth first, each
+    /// node saying how many children follow it.
+    fn append_type_nodes(&self, field_name: String, nodes: &mut Vec<ffi::DuckDBTypeNode>) {
+        let (decimal_width, decimal_scale) = match &self.extra {
+            ExtraTypeInfo::Decimal { width, scale } => (*width, *scale),
+            _ => (0, 0),
+        };
+        let child_count = match &self.extra {
+            ExtraTypeInfo::None | ExtraTypeInfo::Decimal { .. } => 0,
+            ExtraTypeInfo::Struct(fields) => fields.len(),
+            ExtraTypeInfo::List(_) => 1,
+            ExtraTypeInfo::Map { .. } => 2,
+        };
+        nodes.push(ffi::DuckDBTypeNode {
+            field_name,
+            duckdb_logical_type_id: self.id.clone() as u8,
+            decimal_width,
+            decimal_scale,
+            child_count,
+        });
+        match &self.extra {
+            ExtraTypeInfo::None | ExtraTypeInfo::Decimal { .. } => {}
+            ExtraTypeInfo::Struct(fields) => {
+                for (name, field_type) in fields {
+                    field_type.append_type_nodes(name.clone(), nodes);
+                }
+            }
+            ExtraTypeInfo::List(element) => element.append_type_nodes(String::new(), nodes),
+            ExtraTypeInfo::Map { key, value } => {
+                key.append_type_nodes(String::new(), nodes);
+                value.append_type_nodes(String::new(), nodes);
+            }
         }
     }
 }

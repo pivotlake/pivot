@@ -14,14 +14,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_deque::{Injector, Steal};
+use dispatch::{DataFlowDispatcher, OneShotNullaryFactory, RecordBatchOperatorSpec};
 use planner::catalog::{Error as CatalogError, Result as CatalogResult};
 
 /// One durable effect a statement staged on its transaction against a
 /// datastore of type `D`.
+#[async_trait::async_trait]
 pub trait CommitAction<D>: Send {
-    /// Make the effect durable and visible. Blocking I/O: the commit runs
-    /// every action on the blocking pool.
-    fn apply(self: Box<Self>, datastore: &D) -> CatalogResult<()>;
+    /// Make the effect durable and visible. Offload synchronous I/O so
+    /// waiting for a commit never ties up a runtime worker. Returns the number
+    /// of rows a DELETE removed, counted in the version it committed on; any
+    /// other effect removes none.
+    async fn apply(self: Box<Self>, datastore: Arc<D>) -> CatalogResult<u64>;
 
     /// Undo what the action put outside the catalog before its commit: a
     /// rolled-back or never-committed INSERT removes the files it uploaded.
@@ -33,6 +37,30 @@ pub trait CommitAction<D>: Send {
 /// The queue a transaction's statements stage their actions on, shared
 /// between the transaction and the bindings and dataflows it hands out.
 pub type CommitQueue<D> = Arc<Injector<Box<dyn CommitAction<D>>>>;
+
+/// A dataflow that stages `action` on `commit_actions` when it runs and emits
+/// no rows: one nullary per worker, of which only the first carries the
+/// action, so a statement that is only planned or compiled stages nothing.
+pub fn build_staging_spec<D: 'static>(
+    dispatcher: &DataFlowDispatcher,
+    commit_actions: &CommitQueue<D>,
+    action: impl CommitAction<D> + 'static,
+) -> RecordBatchOperatorSpec {
+    let mut carried = Some(action);
+    let factories: Vec<_> = (0..dispatcher.worker_count())
+        .map(|_| {
+            let carried = carried.take();
+            let commit_actions = Arc::clone(commit_actions);
+            OneShotNullaryFactory::new(move || {
+                if let Some(action) = carried {
+                    commit_actions.push(Box::new(action));
+                }
+                None
+            })
+        })
+        .collect();
+    RecordBatchOperatorSpec::from_nullary(dispatcher, factories)
+}
 
 /// The actions one transaction staged against a datastore, awaiting its
 /// commit in the order they were staged.
@@ -63,11 +91,11 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
         Arc::clone(&self.actions)
     }
 
-    /// Apply every staged action in order on the blocking pool. A read-only
+    /// Apply every staged action in order in an independent task. A read-only
     /// transaction staged nothing and finishes inline. A failure stops the
     /// commit, keeps the effects applied before it, and discards the actions
-    /// after it.
-    pub async fn commit(&self) -> CatalogResult<()> {
+    /// after it. Returns the number of rows the DELETEs among them removed.
+    pub async fn commit(&self) -> CatalogResult<u64> {
         // Marked at entry, not on success: the swap refuses a second commit,
         // and a failed commit has already drained the staged state, so the
         // drop net must not "roll back" what is no longer staged.
@@ -75,24 +103,36 @@ impl<D: Send + Sync + 'static> StagedCommit<D> {
             return Err(CatalogError::Other("transaction already committed".into()));
         }
         if self.actions.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let datastore = Arc::clone(&self.datastore);
         let actions = drain_injector(&self.actions);
-        tokio::task::spawn_blocking(move || -> CatalogResult<()> {
+        // Dropping a client's future detaches this task. A commit may
+        // already own other writers' files and must finish for them too.
+        tokio::spawn(async move {
             let mut actions = actions.into_iter();
+            let mut deleted_rows = 0;
             while let Some(action) = actions.next() {
-                if let Err(error) = action.apply(&datastore) {
-                    for unapplied in actions {
-                        unapplied.discard();
+                match action.apply(Arc::clone(&datastore)).await {
+                    Ok(deleted) => deleted_rows += deleted,
+                    Err(error) => {
+                        if actions.len() > 0 {
+                            tokio::task::spawn_blocking(move || {
+                                for unapplied in actions {
+                                    unapplied.discard();
+                                }
+                            })
+                            .await
+                            .expect("discarding remaining actions panicked");
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
-            Ok(())
+            Ok(deleted_rows)
         })
         .await
-        .map_err(|error| CatalogError::Other(format!("commit thread panicked: {error}").into()))?
+        .map_err(|error| CatalogError::Other(format!("commit task panicked: {error}").into()))?
     }
 
     /// Discard every staged action, removing what it already wrote. Blocking
@@ -165,8 +205,9 @@ mod tests {
         journal: Arc<Journal>,
     }
 
+    #[async_trait::async_trait]
     impl CommitAction<Journal> for Step {
-        fn apply(self: Box<Self>, journal: &Journal) -> CatalogResult<()> {
+        async fn apply(self: Box<Self>, journal: Arc<Journal>) -> CatalogResult<u64> {
             if self.fails {
                 return Err(CatalogError::Other(format!("{} failed", self.name).into()));
             }
@@ -175,7 +216,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("applied {}", self.name));
-            Ok(())
+            Ok(0)
         }
 
         fn discard(self: Box<Self>) {
@@ -200,22 +241,15 @@ mod tests {
         }));
     }
 
-    fn commit(staged: &StagedCommit<Journal>) -> CatalogResult<()> {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(staged.commit())
-    }
-
-    #[test]
-    fn a_failing_action_keeps_the_ones_before_it_and_discards_the_ones_after() {
+    #[tokio::test]
+    async fn a_failing_action_keeps_the_ones_before_it_and_discards_the_ones_after() {
         let journal = Arc::new(Journal::default());
         let staged = StagedCommit::new(journal.clone());
         stage(&staged, &journal, "first", false);
         stage(&staged, &journal, "second", true);
         stage(&staged, &journal, "third", false);
 
-        let outcome = commit(&staged);
+        let outcome = staged.commit().await;
 
         assert!(outcome.unwrap_err().to_string().contains("second failed"));
         assert_eq!(journal.entries(), ["applied first", "discarded third"]);
@@ -232,12 +266,12 @@ mod tests {
         assert_eq!(journal.entries(), ["discarded unresolved"]);
     }
 
-    #[test]
-    fn a_second_commit_is_refused() {
+    #[tokio::test]
+    async fn a_second_commit_is_refused() {
         let staged = StagedCommit::new(Arc::new(Journal::default()));
-        commit(&staged).unwrap();
+        staged.commit().await.unwrap();
 
-        let outcome = commit(&staged);
+        let outcome = staged.commit().await;
 
         assert!(
             outcome

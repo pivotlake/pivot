@@ -93,19 +93,19 @@ fn build_metastore(
     Ok(Arc::new(metastore))
 }
 
-fn build_catalog(
+async fn build_catalog(
     path: &Path,
     metastore: &Arc<DiskMetastore>,
     dispatcher: &DataFlowDispatcher,
 ) -> Result<Arc<PivotCatalog>, Error> {
     let default_name = metastore.default_datastore_name().to_string();
-    let datastores =
-        metastore
-            .open_datastores(dispatcher)
-            .map_err(|source| Error::OpenDatastores {
-                path: path.to_path_buf(),
-                source,
-            })?;
+    let datastores = metastore
+        .open_datastores(dispatcher)
+        .await
+        .map_err(|source| Error::OpenDatastores {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let catalog = PivotCatalog::new(datastores, default_name, metastore.clone())?
         .with_external_parquet_read_context(dispatcher, metastore.external_store_factory());
     Ok(Arc::new(catalog))
@@ -203,7 +203,7 @@ pub fn run(options: ServerOptions) -> Result<(), Error> {
             config.metastore,
             config.datastore_refresh_interval.as_duration(),
         )?;
-        let catalog = build_catalog(&options.config, &metastore, dispatch.dispatcher())?;
+        let catalog = build_catalog(&options.config, &metastore, dispatch.dispatcher()).await?;
         let mut server = Server::new(server_config.bind, dispatch, catalog, metastore)?;
         if let Some(acceptor) = tls {
             server = server.with_tls(acceptor);

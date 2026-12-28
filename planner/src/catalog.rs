@@ -350,9 +350,10 @@ pub trait CatalogTransaction: Debug + Send + Sync {
     /// Commit this transaction: publish whatever it staged (an INSERT's uploaded
     /// files, a CREATE's table). A read-only transaction is a no-op. Async so a
     /// backend can hop blocking store I/O to the blocking pool; the composite
-    /// awaits each sub-transaction it opened.
-    async fn commit(&self) -> Result<()> {
-        Ok(())
+    /// awaits each sub-transaction it opened. Returns the number of rows its
+    /// DELETE removed, counted in the version it committed on.
+    async fn commit(&self) -> Result<u64> {
+        Ok(0)
     }
 
     /// Roll back this transaction: discard whatever it staged. Default: nothing,
@@ -495,6 +496,23 @@ pub trait BoundTable: Debug + Send + Sync {
         )
     }
 
+    /// Build a dispatch spec that stages the removal of the rows of this
+    /// table every one of `conditions` is true for, all of them when there
+    /// are none, and emits no rows. The query transaction's
+    /// [`commit`](CatalogTransaction::commit) removes them and counts them, or
+    /// fails, removing nothing, when the table cannot delete by the conditions
+    /// exactly. The default rejects DELETE.
+    fn compile_delete(
+        &self,
+        _conditions: &[Expression],
+        _dispatcher: &DataFlowDispatcher,
+    ) -> Result<RecordBatchOperatorSpec> {
+        Err(
+            Box::<dyn std::error::Error + Send + Sync>::from("this table does not support DELETE")
+                .into(),
+        )
+    }
+
     /// Return the table's schema.
     fn columns(&self) -> Vec<Column>;
 
@@ -549,13 +567,17 @@ pub trait BoundTable: Debug + Send + Sync {
         None
     }
 
-    /// The table's total row count derived purely from metadata, if it can be
-    /// answered without scanning any rows (e.g. summing Parquet row-group row
-    /// counts, with no predicates pushed into this binding). `None` means
-    /// "unknown, scan instead" and is always a safe answer. Answered from the
-    /// binding's captured snapshot, as in [`compile_scan`](BoundTable::compile_scan).
-    fn row_count(&self) -> Option<i64> {
-        None
+    /// The table's total row count, if it can be answered without scanning
+    /// any rows: from metadata (e.g. summing Parquet row-group row counts,
+    /// with no predicates pushed into this binding), or from what the table
+    /// already holds in memory where the metadata leaves rows uncounted.
+    /// `Ok(None)` means "unknown, scan instead" and is always a safe answer.
+    /// An error means the count was looked for and the lookup failed: it
+    /// fails the query, which is not answered by a scan in its place.
+    /// Answered from the binding's captured snapshot, as in
+    /// [`compile_scan`](BoundTable::compile_scan).
+    fn row_count(&self) -> Result<Option<i64>> {
+        Ok(None)
     }
 
     /// The table's estimated total row count for cost-based planning (join
@@ -577,6 +599,15 @@ pub trait BoundTable: Debug + Send + Sync {
 #[derive(Debug)]
 pub struct DuckDBTableAdapter {
     pub table: Box<dyn BoundTable>,
+}
+
+impl DuckDBTableAdapter {
+    fn holds_unreadable_column(&self) -> bool {
+        self.table
+            .columns()
+            .iter()
+            .any(|column| !column.col_type.is_scannable())
+    }
 }
 
 impl DuckDBTable for DuckDBTableAdapter {
@@ -603,7 +634,13 @@ impl DuckDBTable for DuckDBTableAdapter {
         filter: Expr<'_>,
     ) -> duckdb_planner::catalog_provider::Result<bool> {
         // Translate the borrowed DuckDB filter expression into a Pivot one.
-        let filter = Expression::from_handle(filter)?;
+        let filter = match Expression::from_handle(filter) {
+            Ok(filter) => filter,
+            // A filter over a column no scan reads does not translate. It is
+            // kept above the scan, which refuses it by the column's name.
+            Err(_) if self.holds_unreadable_column() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         Ok(self.table.pushdown_filter(filter)?)
     }
 

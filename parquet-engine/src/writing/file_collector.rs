@@ -75,7 +75,6 @@ pub(super) struct FileCollectorFactory {
     sorted_by: Arc<[String]>,
     target_rows_per_group: usize,
     target_in_memory_bytes_per_file: usize,
-    max_file_size: Option<usize>,
     topology: Topology,
     shared: Arc<SharedCollector>,
 }
@@ -93,7 +92,6 @@ pub(super) fn factories(
     sorted_by: Arc<[String]>,
     target_rows_per_group: usize,
     target_in_memory_bytes_per_file: usize,
-    max_file_size: Option<usize>,
     topology: Topology,
 ) -> Vec<FileCollectorFactory> {
     let shared = Arc::new(SharedCollector {
@@ -119,7 +117,6 @@ pub(super) fn factories(
             sorted_by: sorted_by.clone(),
             target_rows_per_group,
             target_in_memory_bytes_per_file,
-            max_file_size,
             topology,
             shared: shared.clone(),
         })
@@ -137,7 +134,6 @@ impl UnaryFactory<SortedPartitionRun, FileOrderInput> for FileCollectorFactory {
             sorted_by: self.sorted_by,
             target_rows_per_group: self.target_rows_per_group,
             target_in_memory_bytes_per_file: self.target_in_memory_bytes_per_file,
-            max_file_size: self.max_file_size,
             topology: self.topology,
             shared: self.shared,
             known_partitions: HashMap::new(),
@@ -217,7 +213,6 @@ pub(super) struct FileCollector {
     sorted_by: Arc<[String]>,
     target_rows_per_group: usize,
     target_in_memory_bytes_per_file: usize,
-    max_file_size: Option<usize>,
     topology: Topology,
     shared: Arc<SharedCollector>,
     /// The partitions this worker has already looked up in `shared`.
@@ -261,7 +256,6 @@ impl FileCollector {
     /// take whole runs past their share, so one of them may find the queue a
     /// few runs short and cut a slightly smaller file.
     fn try_claim_file(&self, pending: &PendingRuns) -> Option<PendingFile> {
-        // A target no file can reach (compaction) leaves everything to finish.
         let target = i64::try_from(self.target_in_memory_bytes_per_file).unwrap_or(i64::MAX);
         let mut unclaimed = pending.unclaimed_bytes.load(Ordering::Acquire);
         loop {
@@ -335,7 +329,6 @@ impl FileCollector {
             partition: partition_values,
             sorted_by: self.sorted_by.clone(),
             target_rows_per_group: self.target_rows_per_group,
-            max_file_size: self.max_file_size,
         };
 
         if self.order_by.is_empty() {

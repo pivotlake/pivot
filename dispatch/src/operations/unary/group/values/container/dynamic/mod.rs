@@ -367,7 +367,9 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     /// Folds one row into a tracking run: a NULL row keeps every cell
     /// (identity cells make that equivalent to folding nothing); a string
     /// extreme must not resolve an unseen cell through the arena, so its
-    /// operation re-seeds on the group's first valid row.
+    /// operation re-seeds on the group's first valid row. A `FIRST` slot holds
+    /// what the group's first row gave it, a NULL included, so later rows
+    /// leave both its cell and its seen bit alone.
     fn update_tracked(
         &mut self,
         reader: &DynReader<'_>,
@@ -380,6 +382,10 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
         debug_assert_eq!(self.1.len(), operations.len() + 1);
         let mut bits = self.seen_bits();
         for (slot_index, operation) in operations.iter().enumerate() {
+            // An additive run holds no FIRST, so the check compiles away there.
+            if !ONLY_ADDITIVE && operation.keeps_first_row() {
+                continue;
+            }
             let valid = reader.nulls[slot_index].is_none_or(|nulls| nulls.is_valid(idx));
             if valid {
                 let was_seen = bits & (1 << slot_index) != 0;
@@ -397,8 +403,11 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
     }
 
     /// Merges a tracking partial: numeric identity cells absorb so their merge
-    /// stays unconditional; only a string extreme, whose unseen cell must
-    /// never resolve through the arena, consults the seen bits. Masks union.
+    /// stays unconditional. A string extreme, whose unseen cell must never
+    /// resolve through the arena, and an `ANY_VALUE`, which keeps whichever
+    /// side is set, consult the seen bits. Masks union, except for a `FIRST`
+    /// slot: the destination keeps its own cell and its own bit, so all the
+    /// `FIRST` slots of a group come from one row.
     fn merge_tracked(
         &mut self,
         source: &Self,
@@ -408,11 +417,17 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
         let source_bits = source.seen_bits();
         let bits = self.seen_bits();
         debug_assert_eq!(self.1.len(), slots.len() + 1);
+        let mut merged_bits = bits | source_bits;
         for (slot_index, slot) in slots.iter().enumerate() {
             let source_cell = source.1[slot_index];
             if ONLY_ADDITIVE {
                 self.1[slot_index] = self.1[slot_index] + source_cell;
-            } else if slot.output_type == DataType::Utf8View {
+            } else if slot.kind == AggregationKind::First {
+                let destination_bit = bits & (1 << slot_index);
+                merged_bits = (merged_bits & !(1 << slot_index)) | destination_bit;
+            } else if slot.output_type == DataType::Utf8View
+                || slot.kind == AggregationKind::AnyValue
+            {
                 let destination_seen = bits & (1 << slot_index) != 0;
                 let source_seen = source_bits & (1 << slot_index) != 0;
                 match (destination_seen, source_seen) {
@@ -426,7 +441,7 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
                 self.1[slot_index].merge_cells(source_cell, slot, shared);
             }
         }
-        self.set_seen_bits(bits | source_bits);
+        self.set_seen_bits(merged_bits);
     }
 }
 
@@ -578,12 +593,14 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
         let mask_slices = masks.as_ref().map(|column| column.as_slice());
         // The null buffer for one slot: NULL where the group's seen bit is
         // unset; `None` when every pushed mask has the bit (no group is NULL,
-        // and in particular whenever a count keeps the bit always set).
+        // and in particular whenever a count keeps the bit always set). A run
+        // without a mask column has no NULL groups, and may hold more slots
+        // than a mask has bits.
         let nulls_for_slot = |slot: usize| -> Option<NullBuffer> {
+            let masks = mask_slices?;
             if all_seen & (1 << slot) != 0 {
                 return None;
             }
-            let masks = mask_slices.expect("a cleared all_seen bit implies a tracking mask column");
             Some(NullBuffer::new(BooleanBuffer::collect_bool(
                 masks.len(),
                 |i| masks[i] & (1 << slot) != 0,
@@ -618,8 +635,14 @@ impl<A: IntCell + StringCell + F64Cell + WideCell, const ONLY_ADDITIVE: bool, S:
                     F64Max::<A>::finish(name, builder, nulls)
                 }
                 AggregationKind::Max => Max::<A>::finish(name, builder, nulls),
-                AggregationKind::First => {
-                    unreachable!("the planner rejects FIRST inside a GROUP BY")
+                AggregationKind::AnyValue | AggregationKind::First if *ty == DataType::Utf8View => {
+                    <A as StringCell>::finish(name, builder, arena, nulls)
+                }
+                AggregationKind::AnyValue | AggregationKind::First if ty.is_floating() => {
+                    A::finish_float(name, builder, nulls)
+                }
+                AggregationKind::AnyValue | AggregationKind::First => {
+                    <A as IntCell>::finish(name, builder, nulls)
                 }
             };
             fields.push(field);

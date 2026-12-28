@@ -7,60 +7,119 @@
 //! a dictionary page's distinct values.
 
 use crate::thrift::general::{CompressionCodec, Encoding};
-use arrow_array::{
-    Array, BinaryViewArray, BooleanArray, Date32Array, Decimal64Array, Decimal128Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, StringArray,
-    StringViewArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-};
-use arrow_schema::{DataType, TimeUnit};
-
-use dispatch::memory::SlabAllocator;
-
-use crate::DecimalWriteStorage;
+use arrow_array::{Array, BooleanArray};
+use arrow_schema::DataType;
 
 use super::super::error::{WriteError, WriteResult};
 use super::super::leaves::Leaf;
 use super::super::types::EncodedPage;
-use super::pages::{self, PageKind, PageRange};
-
-/// PLAIN-encode a leaf: cut it into pages and encode each.
-pub(super) fn encode_chunk(
-    leaf: &Leaf,
-    codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
-) -> WriteResult<Vec<EncodedPage>> {
-    pages::page_ranges(leaf)?
-        .into_iter()
-        .map(|range| encode_data_page(leaf, range, codec, allocator))
-        .collect()
-}
+use super::pages::{self, PageAssembler, PageKind, PageRange};
 
 /// Encode one PLAIN data page: the page's rows' definition levels, then its
 /// stored values. A page counts its rows, not its values — the absent rows have
 /// a level but nothing in the value stream.
-fn encode_data_page(
-    leaf: &Leaf,
+pub(super) fn encode_data_page(
+    leaf: &Leaf<impl super::ColumnValues>,
     range: PageRange,
     codec: CompressionCodec,
-    allocator: &mut SlabAllocator,
+    page_assembler: &mut PageAssembler,
 ) -> WriteResult<EncodedPage> {
     let num_rows = range.rows.len();
-    let values = leaf.values.slice(range.values.start, range.values.len());
-    let mut encoded = Vec::new();
-    encode_into(values.as_ref(), &mut encoded)?;
+    let mut body =
+        pages::start_data_page_body(leaf.def_levels.as_ref(), range.rows, leaf.max_def_level);
+    macro_rules! encode {
+        ($array:ty, $write:expr) => {{
+            let values = leaf.values.typed::<$array>(range.values)?;
+            for (position, value) in values.enumerate() {
+                ($write)(value, &mut body, position);
+            }
+        }};
+    }
+    with_plain_type!(leaf.values.value_type(), encode);
 
-    let levels = leaf.def_levels.as_ref().map(|levels| &levels[range.rows]);
-    let raw = pages::data_page_body(levels, leaf.max_def_level, encoded);
-    pages::assemble_page(
+    page_assembler.assemble_page(
         num_rows as i64,
-        raw,
+        body,
         PageKind::Data {
             num_values: num_rows,
             encoding: Encoding::PLAIN,
         },
         codec,
-        allocator,
     )
+}
+
+/// Choose the Arrow type and the PLAIN byte representation once per leaf.
+/// Both the contiguous writer and the compaction writer use the same rules.
+macro_rules! with_plain_type {
+    ($data_type:expr, $encode:ident) => {{
+        use crate::DecimalWriteStorage;
+        use arrow_array::*;
+        use arrow_schema::{DataType, TimeUnit};
+        macro_rules! fixed {
+            ($array:ty, $physical:ty) => {
+                $encode!($array, |value, bytes: &mut Vec<u8>, _| {
+                    bytes.extend_from_slice(&(value as $physical).to_le_bytes())
+                })
+            };
+        }
+        macro_rules! decimal {
+            ($array:ty, $precision:expr) => {
+                match crate::decimal_write_storage(*$precision) {
+                    DecimalWriteStorage::Int32 => fixed!($array, i32),
+                    DecimalWriteStorage::Int64 => fixed!($array, i64),
+                    DecimalWriteStorage::FixedLen => {
+                        $encode!($array, |value, bytes: &mut Vec<u8>, _| {
+                            bytes.extend_from_slice(&(value as i128).to_be_bytes())
+                        })
+                    }
+                }
+            };
+        }
+        match $data_type {
+            DataType::Boolean => $encode!(
+                BooleanArray,
+                |value: bool, bytes: &mut Vec<u8>, index: usize| {
+                    if index.is_multiple_of(8) {
+                        bytes.push(0);
+                    }
+                    // The values may follow other bytes, so the byte that
+                    // takes this bit is the last one and not `index / 8`.
+                    *bytes.last_mut().expect("a byte was pushed for this bit") |=
+                        (value as u8) << (index % 8);
+                }
+            ),
+            DataType::Int8 => fixed!(Int8Array, i32),
+            DataType::Int16 => fixed!(Int16Array, i32),
+            DataType::Int32 => fixed!(Int32Array, i32),
+            DataType::Int64 => fixed!(Int64Array, i64),
+            DataType::UInt8 => fixed!(UInt8Array, u32),
+            DataType::UInt16 => fixed!(UInt16Array, u32),
+            DataType::UInt32 => fixed!(UInt32Array, u32),
+            DataType::UInt64 => fixed!(UInt64Array, u64),
+            DataType::Date32 => fixed!(Date32Array, i32),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => fixed!(TimestampMicrosecondArray, i64),
+            DataType::Float32 => fixed!(Float32Array, f32),
+            DataType::Float64 => fixed!(Float64Array, f64),
+            DataType::Decimal64(precision, _) => decimal!(Decimal64Array, precision),
+            DataType::Decimal128(precision, _) => decimal!(Decimal128Array, precision),
+            DataType::Utf8 => $encode!(StringArray, |value: &str, bytes, _| {
+                super::plain::write_bytes(value.as_bytes(), bytes)
+            }),
+            DataType::Utf8View => $encode!(StringViewArray, |value: &str, bytes, _| {
+                super::plain::write_bytes(value.as_bytes(), bytes)
+            }),
+            DataType::BinaryView => $encode!(BinaryViewArray, |value: &[u8], bytes, _| {
+                super::plain::write_bytes(value, bytes)
+            }),
+            other => return Err(WriteError::UnsupportedType(other.clone())),
+        }
+    }};
+}
+pub(super) use with_plain_type;
+
+pub(super) fn write_bytes(value: &[u8], bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(value);
 }
 
 /// Append `array`'s PLAIN-encoded values to `out`: fixed-width values
@@ -79,100 +138,20 @@ pub(super) fn encode_into(array: &dyn Array, out: &mut Vec<u8>) -> WriteResult<(
             nulls: array.null_count(),
         });
     }
-    let len = array.len();
-    // Fixed-width values: their native little-endian bytes, back to back.
-    macro_rules! fixed {
-        ($arr:ty) => {{
-            let a = downcast::<$arr>(array)?;
-            (0..len).for_each(|i| out.extend_from_slice(&a.value(i).to_le_bytes()));
-        }};
+    if array.data_type() == &DataType::Boolean {
+        let values = downcast::<BooleanArray>(array)?;
+        out.extend_from_slice(&values.values().sliced()[..array.len().div_ceil(8)]);
+        return Ok(());
     }
-    // Values narrower than their Parquet physical type: extended to the
-    // physical width, then little-endian. Each is widened in its own
-    // signedness (a signed value sign-extended, an unsigned one zero-extended),
-    // so the physical integer holds the bits the annotation tells a reader to
-    // read back at the column's true width.
-    macro_rules! widened {
-        ($arr:ty, $physical:ty) => {{
-            let a = downcast::<$arr>(array)?;
-            (0..len).for_each(|i| out.extend_from_slice(&(a.value(i) as $physical).to_le_bytes()));
-        }};
-    }
-    // BYTE_ARRAY values: a 4-byte LE length prefix then the bytes.
-    macro_rules! byte_array {
-        ($arr:ty, |$value:ident| $bytes:expr) => {{
-            let a = downcast::<$arr>(array)?;
-            (0..len).for_each(|i| {
-                let $value = a.value(i);
-                let bytes: &[u8] = $bytes;
-                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(bytes);
-            });
-        }};
-    }
-    match array.data_type() {
-        // A boolean is one bit, least significant bit first, which is the
-        // layout arrow already holds the values in; `sliced` is the bitmap
-        // realigned to start at bit zero, as it does unless the array is a
-        // slice of a larger one.
-        DataType::Boolean => {
-            let a = downcast::<BooleanArray>(array)?;
-            out.extend_from_slice(&a.values().sliced()[..len.div_ceil(8)]);
-        }
-        // The two narrow signed widths widen to the INT32 that is Parquet's
-        // narrowest integer.
-        DataType::Int8 => widened!(Int8Array, i32),
-        DataType::Int16 => widened!(Int16Array, i32),
-        DataType::Int32 => fixed!(Int32Array),
-        DataType::Int64 => fixed!(Int64Array),
-        // An unsigned value writes into the signed physical type of its width,
-        // widening the two narrow ones the same way.
-        DataType::UInt8 => widened!(UInt8Array, u32),
-        DataType::UInt16 => widened!(UInt16Array, u32),
-        DataType::UInt32 => fixed!(UInt32Array),
-        DataType::UInt64 => fixed!(UInt64Array),
-        // A date writes the day count its INT32 storage holds.
-        DataType::Date32 => fixed!(Date32Array),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => fixed!(TimestampMicrosecondArray),
-        DataType::Float32 => fixed!(Float32Array),
-        DataType::Float64 => fixed!(Float64Array),
-        // A decimal writes the narrowest storage its precision allows (see
-        // `decimal_write_storage`): INT32/INT64 little-endian like the
-        // primitives above, or the wide form's 16 big-endian two's-complement
-        // bytes. Every value fits the narrowed integer because the column's
-        // precision bounds it.
-        DataType::Decimal64(precision, _) => {
-            let a = downcast::<Decimal64Array>(array)?;
-            match crate::decimal_write_storage(*precision) {
-                DecimalWriteStorage::Int32 => {
-                    (0..len).for_each(|i| out.extend_from_slice(&(a.value(i) as i32).to_le_bytes()))
-                }
-                DecimalWriteStorage::Int64 => {
-                    (0..len).for_each(|i| out.extend_from_slice(&a.value(i).to_le_bytes()))
-                }
-                DecimalWriteStorage::FixedLen => (0..len)
-                    .for_each(|i| out.extend_from_slice(&(a.value(i) as i128).to_be_bytes())),
+    macro_rules! encode {
+        ($array:ty, $write:expr) => {{
+            let values = downcast::<$array>(array)?;
+            for row in 0..array.len() {
+                ($write)(values.value(row), &mut *out, row);
             }
-        }
-        DataType::Decimal128(precision, _) => {
-            let a = downcast::<Decimal128Array>(array)?;
-            match crate::decimal_write_storage(*precision) {
-                DecimalWriteStorage::Int32 => {
-                    (0..len).for_each(|i| out.extend_from_slice(&(a.value(i) as i32).to_le_bytes()))
-                }
-                DecimalWriteStorage::Int64 => {
-                    (0..len).for_each(|i| out.extend_from_slice(&(a.value(i) as i64).to_le_bytes()))
-                }
-                DecimalWriteStorage::FixedLen => {
-                    (0..len).for_each(|i| out.extend_from_slice(&a.value(i).to_be_bytes()))
-                }
-            }
-        }
-        DataType::Utf8 => byte_array!(StringArray, |value| value.as_bytes()),
-        DataType::Utf8View => byte_array!(StringViewArray, |value| value.as_bytes()),
-        DataType::BinaryView => byte_array!(BinaryViewArray, |value| value),
-        other => return Err(WriteError::UnsupportedType(other.clone())),
+        }};
     }
+    with_plain_type!(array.data_type(), encode);
     Ok(())
 }
 
@@ -188,6 +167,7 @@ fn downcast<A: 'static>(array: &dyn Array) -> WriteResult<&A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::*;
 
     /// A string-view value longer than 12 bytes lives in an external buffer, not
     /// inline in the view; the encoder must follow the view to it and write the

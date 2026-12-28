@@ -288,7 +288,7 @@ CREATE TABLE trips (
   fare_amount DOUBLE,
   tip_amount DOUBLE,
   total_amount DOUBLE
-) WITH (sort_by = 'pickup_at');
+) SORTED BY (pickup_at);
 ```
 
 ```sql

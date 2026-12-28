@@ -1,6 +1,6 @@
 //! Numeric column readers used by the dynamic container.
 //!
-//! - [`I64Reader`] — an integer column (Int16/Int32/Int64) widened to `i64`, a
+//! - [`I64Reader`] — an integer column (UInt16/Int16/Int32/Int64) widened to `i64`, a
 //!   `Decimal64` column's raw unscaled `i64` values read as-is, or a date or
 //!   timestamp column read as the day or microsecond count it stores.
 //! - [`F64Reader`] — a float column (Float32/Float64), widened to `f64`.
@@ -14,7 +14,7 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type,
-    Int64Type, TimestampMicrosecondType,
+    Int64Type, TimestampMicrosecondType, UInt16Type,
 };
 use arrow_array::{PrimitiveArray, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
@@ -25,6 +25,7 @@ use arrow_schema::{DataType, TimeUnit};
 /// `i32` day counts it stores, and a `Timestamp` column as the `i64` microsecond
 /// counts it stores.
 pub enum I64Reader<'b> {
+    U16(&'b [u16]),
     I16(&'b [i16]),
     I32(&'b [i32]),
     I64(&'b [i64]),
@@ -34,6 +35,7 @@ impl<'b> I64Reader<'b> {
     pub(crate) fn bind(batch: &'b RecordBatch, column: usize) -> Self {
         let col = batch.column(column);
         match col.data_type() {
+            DataType::UInt16 => I64Reader::U16(col.as_primitive::<UInt16Type>().values()),
             DataType::Int16 => I64Reader::I16(col.as_primitive::<Int16Type>().values()),
             DataType::Int32 => I64Reader::I32(col.as_primitive::<Int32Type>().values()),
             DataType::Date32 => I64Reader::I32(col.as_primitive::<Date32Type>().values()),
@@ -50,6 +52,7 @@ impl<'b> I64Reader<'b> {
     #[inline(always)]
     pub(crate) fn read(&self, idx: usize) -> i64 {
         match self {
+            I64Reader::U16(values) => (unsafe { *values.get_unchecked(idx) }) as i64,
             I64Reader::I16(values) => (unsafe { *values.get_unchecked(idx) }) as i64,
             I64Reader::I32(values) => (unsafe { *values.get_unchecked(idx) }) as i64,
             I64Reader::I64(values) => unsafe { *values.get_unchecked(idx) },

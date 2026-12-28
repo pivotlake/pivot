@@ -17,7 +17,7 @@ use arrow_schema::DataType;
 use catalog::datastore::DatastoreTransaction as _;
 use datastore_pivotlake::test_support::metadata_versions;
 use datastore_pivotlake::{CatalogTable, FileEntry, TableFormat};
-use iceberg_support::{Database, collect_i64s, single_i64, write_int_parquet};
+use iceberg_support::{Database, collect_i64s, parquet_files_in, single_i64, write_int_parquet};
 use iceberg_tables::iceberg::spec::{Datum, PrimitiveLiteral, TableMetadata};
 use planner::catalog::SchemaQualifiedTableName;
 use planner::expression::{Compare, CompareType, Expression, Ref};
@@ -899,4 +899,35 @@ fn a_delta_database_refuses_a_partition_column_the_table_does_not_declare() {
         error.contains("PARTITIONED BY column `missing` is not a declared column of the table"),
         "{error}"
     );
+}
+
+#[test]
+fn a_filter_on_the_date_of_a_timestamp_reads_only_the_files_of_its_days() {
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t (id BIGINT, ts TIMESTAMP, day DATE)");
+    let mut files = Vec::new();
+    for (id, day) in [(1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")] {
+        let present = parquet_files_in(&db.table_path("t"));
+        db.execute(&format!(
+            "INSERT INTO t VALUES ({id}, '{day} 12:00:00', '{day}')"
+        ));
+        files.extend(
+            parquet_files_in(&db.table_path("t"))
+                .into_iter()
+                .filter(|file| !present.contains(file)),
+        );
+    }
+    for other_day in [&files[0], &files[2]] {
+        std::fs::remove_file(db.table_path("t").join(other_day)).unwrap();
+    }
+
+    for condition in [
+        "ts::DATE = '2026-01-02'",
+        "ts::DATE > '2026-01-01' AND ts::DATE <= '2026-01-02'",
+        "day > TIMESTAMP '2026-01-01 12:00:00' AND day <= TIMESTAMP '2026-01-02 12:00:00'",
+    ] {
+        let rows = db.execute(&format!("SELECT id FROM t WHERE {condition}"));
+        assert_eq!(collect_i64s(&rows, 0), [2], "{condition}");
+    }
+    assert!(db.try_execute("SELECT id FROM t").is_err());
 }

@@ -20,10 +20,14 @@
 //!   bounds every time, and nothing of a decoded manifest is kept outside
 //!   that cache ([`table`]);
 //! - reading a version: the delete manifests a scan over some filters can
-//!   skip (`ManifestList`), the deletion vectors of the files it
-//!   reads, and their footers, parsed once and held in that same cache
+//!   skip (`ManifestList`), the deletion vectors and position-delete
+//!   files that apply to each file it reads, matched from the delete
+//!   manifests and left for the scan to read when it reaches the file, and
+//!   the files' footers, parsed once and held in that same cache
 //!   ([`table`]);
-//! - building the next version on top of one ([`commit`]);
+//! - building the next version on top of one ([`commit`]), and the one a
+//!   DELETE leaves, without the files whose every row the statement's
+//!   conditions are true of ([`delete`]);
 //! - which snapshots and previous metadata files have expired
 //!   ([`maintenance::retention`]), and what an expiry leaves to delete,
 //!   found from the snapshots it dropped and the oldest one it kept
@@ -33,15 +37,12 @@
 //!   ([`types::partitioning`]), and the dataflow that writes the files
 //!   ([`io::sink`]).
 //!
-//! What differs is only where a table's metadata versions are kept and how
-//! a new version is made current: that is the [`MetadataStore`] seam, which
-//! each datastore implements over what keeps its tables' versions, a
-//! directory of numbered metadata files or a catalog service. This crate
-//! names no store: a table is created, loaded, refreshed and committed to
-//! through the one it is handed, and whatever only one kind of store needs
-//! lives with the datastore that has it.
+//! Each datastore implements [`MetadataStore`] to fetch and publish metadata
+//! versions in its directory or catalog. [`Table::refresh`], creation and
+//! commits run on the caller's Tokio runtime.
 
 pub mod commit;
+pub mod delete;
 mod describe;
 mod error;
 pub mod files;
@@ -58,7 +59,6 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use files::partition::Partition;
-pub use io::runtime::block_on;
 pub use maintenance::compaction_input::CompactionInput;
 pub use metadata::layout::{TableLocation, split_location};
 pub use metadata::metadata_store::{MetadataFile, MetadataStore, build_table_ident};

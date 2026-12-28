@@ -64,6 +64,20 @@ fn put_if_absent_admits_exactly_one_of_racing_writers() {
 }
 
 #[test]
+fn an_object_whose_key_needs_escaping_in_a_url_is_written_and_read_back() {
+    for (name, backend) in backends("managed-escaped-keys") {
+        let key = ObjectPath::new("dt=2026-01-01/a b%20c+\u{e9}?#.parquet");
+
+        backend.store.put(&key, b"rows").unwrap();
+        let fetched = backend.store.get(&key).unwrap();
+        let read_by_a_scan = test_support::read_via_source(backend.store.as_ref(), &key);
+
+        assert_eq!(fetched.as_deref(), Some(&b"rows"[..]), "{name}");
+        assert_eq!(read_by_a_scan, b"rows", "{name}");
+    }
+}
+
+#[test]
 fn a_listing_after_a_cursor_returns_only_the_names_past_it() {
     for (name, backend) in backends("managed-list-from") {
         let store = backend.store;
@@ -124,15 +138,22 @@ fn a_table_is_written_read_and_appended_to_from_outside_on_every_backend() {
         db.insert_rows("events", vec![int_batch(&[1, 2, 3])]);
         let directory = db.table_directory("events");
 
-        let version = commit_external_append(
-            &backend.root,
-            &directory,
-            "external.parquet",
-            &int_parquet_bytes(&[4]),
-            1,
-        )
-        .unwrap();
-        assert!(db.datastore.refresh_from_store().unwrap(), "{name}");
+        let version = db
+            .runtime
+            .block_on(commit_external_append(
+                &backend.root,
+                &directory,
+                "external.parquet",
+                &int_parquet_bytes(&[4]),
+                1,
+            ))
+            .unwrap();
+        assert!(
+            db.runtime
+                .block_on(db.datastore.refresh_from_store())
+                .unwrap(),
+            "{name}"
+        );
         let total = db.execute("SELECT CAST(sum(value) AS BIGINT) FROM events");
         let rows = db.execute("SELECT value FROM events ORDER BY value");
 
@@ -167,22 +188,26 @@ fn an_insert_racing_an_external_commit_lands_on_top_of_it() {
         // The external writer loads version 1 and commits version 2 while
         // the in-process insert, also from version 1, commits concurrently:
         // one of them loses the conditional create and commits on top.
+        let runtime = db.runtime.handle().clone();
         let external = std::thread::spawn({
             let directory = directory.clone();
             move || {
-                commit_external_append(
-                    &root,
-                    &directory,
-                    "external.parquet",
-                    &int_parquet_bytes(&[9]),
-                    1,
-                )
-                .unwrap()
+                runtime
+                    .block_on(commit_external_append(
+                        &root,
+                        &directory,
+                        "external.parquet",
+                        &int_parquet_bytes(&[9]),
+                        1,
+                    ))
+                    .unwrap()
             }
         });
         db.insert_rows("events", vec![int_batch(&[1])]);
         external.join().unwrap();
-        db.datastore.refresh_from_store().unwrap();
+        db.runtime
+            .block_on(db.datastore.refresh_from_store())
+            .unwrap();
 
         let rows = db.execute("SELECT value FROM events ORDER BY value");
         assert_eq!(collect_i64s(&rows, 0), [1, 9], "{name}");

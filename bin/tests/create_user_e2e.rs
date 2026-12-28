@@ -46,9 +46,10 @@ fn create_user_server() -> &'static CreateUserServer {
         );
 
         let server_metastore = metastore.clone();
-        let port = start_server_with_metastore(64, move |dispatch| {
+        let port = start_server_with_metastore(64, async move |dispatch| {
             let datastores = server_metastore
                 .open_datastores(dispatch.dispatcher())
+                .await
                 .unwrap();
             let metastore: Arc<dyn Metastore> = server_metastore.clone();
             let catalog = Arc::new(

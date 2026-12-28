@@ -84,6 +84,9 @@ pub use map::MapFactory;
 mod default_unary_factory;
 pub use default_unary_factory::DefaultUnaryFactory;
 
+mod single_worker;
+pub use single_worker::{SingleWorkerUnary, SingleWorkerUnaryFactory};
+
 mod copy_out;
 mod fake_operator;
 mod join;
@@ -110,7 +113,7 @@ pub(crate) use normalizer::{
 pub(crate) use order_by::create_normalizing_for_workers as create_normalizing_order_by_factories;
 pub use order_by::{
     KWayMergePlan, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, OrderByFactory,
-    batch_sort_indices,
+    RowComparer, batch_sort_indices,
 };
 pub use order_by_limit::{OrderBy, OrderByLimitFactory};
 pub use unnest::UnnestFactory;
@@ -122,6 +125,8 @@ pub enum Error {
     Arrow(#[from] ArrowError),
     #[error("{0}")]
     Channel(#[from] super::channels::Error),
+    #[error("channel input queue full")]
+    ChannelInputFull,
     #[error("{0}")]
     OrderByLimit(#[from] order_by_limit::Error),
     #[error("{0}")]
@@ -134,6 +139,14 @@ pub enum Error {
     Operator(Box<dyn std::error::Error + Send + Sync>),
 }
 
+// Operators using `?` give up the rejected item. Callers that retry can
+// still recover it by handling ChannelInputFull directly at the send site.
+impl<T> From<super::ChannelInputFull<T>> for Error {
+    fn from(_: super::ChannelInputFull<T>) -> Self {
+        Self::ChannelInputFull
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The core transform trait for unary operators.
@@ -141,6 +154,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// `I` is the input type (read from the upstream channel), `O` is the output type
 /// (written to the downstream channel). Most implementations are `RecordBatch -> RecordBatch`,
 /// but the parquet pipeline uses other types (e.g. `CompressedPage -> DecompressedPage`).
+///
+/// [`SingleWorkerUnary`] wraps a transform and passes every method on to it, so
+/// a method added here has to be added there as well.
 pub trait Unary<I, O> {
     /// The full type name of this transform, which live stats shorten and
     /// send as the name of the operator running it (see

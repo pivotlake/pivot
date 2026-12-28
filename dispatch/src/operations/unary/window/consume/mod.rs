@@ -8,17 +8,16 @@ mod row_limit;
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_schema::ArrowError;
 
 use super::WindowLayout;
-use super::output::{NumberedRun, SharedBuckets, WindowOutputter, WorkerBucketRuns};
-use crate::RECORD_BATCH_SIZE;
-use crate::arrays::take_chunked;
+use super::output::{SharedBuckets, WindowOutputter};
+use crate::arrays::TakerBatches;
 use crate::memory::SlabAllocator;
 use crate::operations::channels::Sender;
 use crate::operations::unary;
-use crate::operations::unary::order_by::{ChunkedRowSorter, KWayMergePlan, MergeRun};
+use crate::operations::unary::order_by::{RunSorter, SortScratch};
 use crate::operations::unary::pipeline_breaker::Consumer;
 use bucket_runs::BucketRuns;
 use bucketed_rows::BucketedRows;
@@ -37,21 +36,21 @@ use row_limit::RunLimiter;
 ///                │  order, once enough rows are pending
 ///                ▼
 ///    ┌───────────────────────┐   Sort each bucket's pending rows into one
-///    │ sort_pending_into_    │   sorted run, written into the memory of
-///    │   runs                │   the bucket's NUMA node.
+///    │ sort_pending_into_    │   run: their sorted keys, each naming its
+///    │   runs                │   row.
 ///    └───────────────────────┘
-///                │  Vec<RecordBatch>: one run per bucket
+///                │  KeyedRun: one run per bucket
 ///                ▼
-///    ┌───────────────────────┐   Only with a row limit: drop the rows that
-///    │ RunLimiter            │   can no longer pass it.
-///    └───────────────────────┘
+///    ┌───────────────────────┐   Only with a row limit: copy the run's rows
+///    │ RunLimiter            │   into key order and drop the rows that can
+///    └───────────────────────┘   no longer pass the limit.
 ///                │  Vec<RecordBatch>: the run without the dropped rows
 ///                ▼
 ///    ┌───────────────────────┐   Per bucket, the sorted runs this worker has
 ///    │ BucketRuns            │   produced so far.
 ///    └───────────────────────┘
-///                │  Vec<WorkerBucketRuns>: every bucket's runs, handed to
-///                ▼  the output phase when the input ends
+///                │  Vec<MergeRun> per bucket, handed to the output phase
+///                ▼  when the input ends
 /// ```
 ///
 /// These are steps inside this one operator, connected by method calls, not
@@ -73,13 +72,8 @@ pub struct WindowConsumer {
     /// worker's runs of that node's buckets land in it. Created on first
     /// use, and never for the worker's own node.
     allocators_of_other_nodes: Vec<Option<SlabAllocator>>,
-    /// Ring memory for the rows sampled of the worker's runs, taken on first
-    /// use. The samples have an allocator of their own because they are
-    /// small and live as long as their runs do: written with the same
-    /// allocator as the run data, a sample of a few hundred bytes would keep
-    /// the whole buffer it shares with that data from being reused after the
-    /// data is gone.
-    sample_allocator: Option<SlabAllocator>,
+    /// The lists the worker's runs pack and order their keys in.
+    sort_scratch: SortScratch,
 }
 
 impl WindowConsumer {
@@ -93,12 +87,12 @@ impl WindowConsumer {
         Self {
             pending: BucketedRows::new(layout.spec.partition_by.clone(), layout.bucket_count),
             runs_by_bucket: (0..layout.bucket_count)
-                .map(|_| BucketRuns::new(layout.sort_key.clone(), worker_id))
+                .map(|_| BucketRuns::default())
                 .collect(),
             run_limiter: RunLimiter::try_new(&layout, node_id, node_count),
             allocator: None,
             allocators_of_other_nodes: (0..node_count).map(|_| None).collect(),
-            sample_allocator: None,
+            sort_scratch: SortScratch::default(),
             layout,
             shared,
             worker_id,
@@ -128,36 +122,32 @@ impl WindowConsumer {
     /// Sorts every bucket's pending rows into one run and adds it to the
     /// bucket's runs. Nothing is left pending.
     ///
-    /// Only row positions are sorted. Each bucket's rows are then gathered
-    /// once, in sorted order, into batch-sized chunks on slab memory of the
-    /// bucket's node. The comparison is bound to the pending batches once
-    /// and reused for every bucket.
+    /// A run is either the bucket's rows, copied out of the pending batches
+    /// into key order in memory of the bucket's node, or the sorted keys of
+    /// those rows, which then stay in the order they arrived in, written
+    /// side by side for the runs of all the buckets to share (see
+    /// [`WindowLayout::runs_copy_their_rows`]).
+    /// What a sort has to find in the pending batches is found once and
+    /// reused for every bucket (see [`RunSorter`]).
     fn sort_pending_into_runs(&mut self) -> Result<(), ArrowError> {
         if self.pending.row_count() == 0 {
             return Ok(());
         }
         let (batches, groupings) = self.pending.take_batches_by_bucket();
-        if self.layout.sort_key.is_empty() {
+        // The sorter reads the sort key for as long as it lives.
+        let layout = self.layout.clone();
+        if layout.sort_key.is_empty() {
             // Without keys there is one bucket and nothing to sort: the
             // batches form a run in the order they arrived, uncopied.
             return self.add_run(0, batches);
         }
 
-        let schema = batches[0].schema();
-        // The batches' columns regrouped per column, which is how a gather
-        // across batches reads them.
-        let batches_of_column: Vec<Vec<ArrayRef>> = (0..schema.fields().len())
-            .map(|column| {
-                batches
-                    .iter()
-                    .map(|batch| batch.column(column).clone())
-                    .collect()
-            })
-            .collect();
-        let mut row_sorter = ChunkedRowSorter::try_new(&self.layout.sort_key, &batches)?;
+        let batches = Arc::new(TakerBatches::new(batches));
+        let mut run_sorter =
+            RunSorter::try_new(&layout.sort_key, &batches, &layout.widest_key_layout)?;
         // One list of positions, refilled for each bucket.
         let mut positions = Vec::new();
-        for bucket in 0..self.layout.bucket_count {
+        for bucket in 0..layout.bucket_count {
             positions.clear();
             for (batch_index, grouping) in groupings.iter().enumerate() {
                 grouping.append_bucket_positions(bucket, batch_index as u32, &mut positions);
@@ -165,7 +155,6 @@ impl WindowConsumer {
             if positions.is_empty() {
                 continue;
             }
-            row_sorter.sort(&mut positions);
             let allocator = Self::select_run_allocator(
                 &mut self.allocator,
                 &mut self.allocators_of_other_nodes,
@@ -173,100 +162,34 @@ impl WindowConsumer {
                 self.node_id,
                 bucket,
             );
-            let run = positions
-                .chunks(RECORD_BATCH_SIZE)
-                .map(|chunk_positions| {
-                    let columns = batches_of_column
-                        .iter()
-                        .map(|column_batches| {
-                            take_chunked(allocator, column_batches, chunk_positions)
-                        })
-                        .collect::<Result<Vec<ArrayRef>, _>>()?;
-                    RecordBatch::try_new(schema.clone(), columns)
-                })
-                .collect::<Result<Vec<RecordBatch>, ArrowError>>()?;
+            // The row limit works on a run's rows in key order, so a run
+            // that is under one copies its rows there right away.
+            let run = match layout.runs_copy_their_rows || self.run_limiter.is_some() {
+                true => run_sorter.sort_into_run_of_copied_rows(
+                    &positions,
+                    allocator,
+                    &mut self.sort_scratch,
+                )?,
+                false => run_sorter.sort_into_run(&positions, allocator, &mut self.sort_scratch)?,
+            };
+            if self.run_limiter.is_none() {
+                self.runs_by_bucket[bucket].push_keyed_run(run);
+                continue;
+            }
+            // The row limit works on a run's rows in key order.
+            let run = run.into_batches_in_key_order(&layout.sort_key, allocator)?;
             self.add_run(bucket, run)?;
         }
         Ok(())
     }
 
-    /// Takes this worker's runs of `bucket`, which are on node `run_node`,
-    /// out for the output phase, together with the samples of them.
-    ///
-    /// A merge of many rows or many runs divides its output among the
-    /// workers at rows of a sample of the runs (see ORDER BY's
-    /// `RunSampler`), and before it can, the bucket's sampled rows are
-    /// merged. Every run was sampled when it was added to the bucket, so the
-    /// samples exist. What is decided here is whether this worker sorts its
-    /// own into one run first, which keeps that merge to about one run for
-    /// every worker.
-    ///
-    /// Whether the bucket's merge will use the samples at all depends on
-    /// what the other workers hold of the bucket, which this worker cannot
-    /// see. So it sorts its samples together when the merge would use them
-    /// if every worker held as much of the bucket as this worker does. A
-    /// worker that holds less hands its few samples over as they are, a run
-    /// of sampled rows for every run, which takes no work. Either way the
-    /// output phase gets a sample of every run.
-    fn take_bucket_runs_for_output(
-        &mut self,
-        bucket: usize,
-        run_node: usize,
-    ) -> Result<WorkerBucketRuns, ArrowError> {
-        let sampled_runs = self.runs_by_bucket[bucket].take_sampled_runs();
-        let row_count: usize = sampled_runs
-            .iter()
-            .flat_map(|run| &run.chunks)
-            .map(RecordBatch::num_rows)
-            .sum();
-        let worker_count = self.shared.worker_count();
-        let sorts_samples_together = KWayMergePlan::needs_sorted_sample(
-            sampled_runs.len() * worker_count,
-            row_count * worker_count,
-        );
-        let mut numbered_runs = Vec::with_capacity(sampled_runs.len());
-        // A window without a sort key has no sampled rows.
-        let mut sample_batches = Vec::new();
-        for sampled_run in sampled_runs {
-            sample_batches.extend(sampled_run.sampled_rows);
-            numbered_runs.push(NumberedRun {
-                run: MergeRun::new(sampled_run.chunks, run_node),
-                run_number: sampled_run.run_number,
-            });
-        }
-        let sample_runs = if sorts_samples_together && sample_batches.len() > 1 {
-            let sample_allocator = self
-                .sample_allocator
-                .get_or_insert_with(|| SlabAllocator::new(false));
-            let sample_chunks = ChunkedRowSorter::sort_batches_into_run(
-                self.shared.sample_sort_key(),
-                &sample_batches,
-                true,
-                sample_allocator,
-            )?;
-            vec![MergeRun::new(sample_chunks, run_node)]
-        } else {
-            // Each run's sampled rows are in order, so each batch is a run.
-            sample_batches
-                .into_iter()
-                .map(|sample_batch| MergeRun::new(vec![sample_batch], run_node))
-                .collect()
-        };
-        Ok(WorkerBucketRuns {
-            runs: numbered_runs,
-            sample_runs,
-        })
-    }
-
-    /// Adds a freshly sorted run to `bucket`, applying the row limit to it
-    /// when the window has one.
+    /// Adds a freshly sorted run, as batches of its rows in key order, to
+    /// `bucket`, applying the row limit to it when the window has one.
     fn add_run(&mut self, bucket: usize, run: Vec<RecordBatch>) -> Result<(), ArrowError> {
         let bucket_runs = &mut self.runs_by_bucket[bucket];
-        let sample_allocator = self
-            .sample_allocator
-            .get_or_insert_with(|| SlabAllocator::new(false));
         let Some(run_limiter) = &mut self.run_limiter else {
-            return bucket_runs.push_run(run, sample_allocator);
+            bucket_runs.push_run(run);
+            return Ok(());
         };
         let allocator = Self::select_run_allocator(
             &mut self.allocator,
@@ -278,8 +201,8 @@ impl WindowConsumer {
         // The first run of a bucket is everything the worker holds for it.
         let whole_bucket = bucket_runs.is_empty().then_some(bucket);
         let limited_run = run_limiter.limit_run(run, allocator, whole_bucket)?;
-        bucket_runs.push_run(limited_run, sample_allocator)?;
-        run_limiter.merge_bucket_if_due(bucket, bucket_runs, allocator, sample_allocator)?;
+        bucket_runs.push_run(limited_run);
+        run_limiter.merge_bucket_if_due(bucket, bucket_runs, allocator)?;
         if !run_limiter.is_worth_keeping() {
             self.run_limiter = None;
         }
@@ -319,9 +242,9 @@ impl Consumer<RecordBatch, RecordBatch> for WindowConsumer {
 
     fn into_outputter(mut self) -> unary::Result<Option<WindowOutputter>> {
         self.sort_pending_into_runs()?;
-        // A sorted run was written into its bucket's node. Without keys
-        // nothing is sorted and the run is the batches as they arrived, on
-        // this worker's node.
+        // A bucket's merge runs on the bucket's node, and its runs are
+        // handed over as that node's. Without keys nothing is sorted and
+        // the run is the batches as they arrived, on this worker's node.
         let runs_are_on_bucket_node = !self.layout.sort_key.is_empty();
         let mut runs_by_bucket = Vec::with_capacity(self.runs_by_bucket.len());
         for bucket in 0..self.runs_by_bucket.len() {
@@ -330,7 +253,7 @@ impl Consumer<RecordBatch, RecordBatch> for WindowConsumer {
             } else {
                 self.node_id
             };
-            runs_by_bucket.push(self.take_bucket_runs_for_output(bucket, run_node)?);
+            runs_by_bucket.push(self.runs_by_bucket[bucket].take_merge_runs(run_node));
         }
         self.shared.arrive(self.worker_id, runs_by_bucket);
         Ok(Some(WindowOutputter::new(

@@ -35,6 +35,17 @@ impl MemoryMetadataStore {
         })
     }
 
+    pub fn read_latest(&self) -> Result<MetadataFile> {
+        self.versions
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .ok_or_else(|| Error::TableMetadataMissing {
+                table: self.location.table_uri(),
+            })
+    }
+
     /// How many versions were made current.
     pub fn count_versions(&self) -> usize {
         self.versions.lock().unwrap().len()
@@ -105,15 +116,8 @@ fn file_name(metadata_location: &str) -> &str {
 
 #[async_trait]
 impl MetadataStore for MemoryMetadataStore {
-    fn load_latest(&self, _name: &SchemaQualifiedTableName) -> Result<MetadataFile> {
-        self.versions
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .ok_or_else(|| Error::TableMetadataMissing {
-                table: self.location.table_uri(),
-            })
+    async fn load_latest(&self, _name: &SchemaQualifiedTableName) -> Result<MetadataFile> {
+        self.read_latest()
     }
 
     /// Apply the commit to the base's metadata and make the result current

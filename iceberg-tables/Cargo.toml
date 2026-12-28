@@ -19,12 +19,14 @@ arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
 # Casting a column to the Arrow type its partition transform takes.
 arrow-cast = { workspace = true }
+# The day a year or a month of a partition value starts on.
+chrono = { version = "0.4", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# The spec crate's transaction is async; it is driven to completion on the
-# ambient runtime or on one of this crate's own.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
-roaring = { workspace = true }
+# Storage calls that block run on the caller's blocking pool.
+tokio = { workspace = true, features = ["rt"] }
+# Checking a deletion vector blob read straight into a scan.
+crc32fast = { workspace = true }
 # A decimal bound stays exact when a table's description renders it as a
 # JSON number.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -46,11 +48,12 @@ uuid = { version = "1", features = ["v4"] }
 # the format version 3 deletion-vector work, plus the commits making its
 # `delete_vector` module public (apache/iceberg-rust#3461), handing out a
 # vector's bitmap, backporting the transaction action that replaces data
-# files (apache/iceberg-rust#3046), merging small manifests on commit when
-# asked, keeping a branch's retention and a snapshot's place in time across
-# commits, and letting a catalog name the metadata log entries a commit
-# drops, until a release carries them.
-iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-starting-manifest-list" }
+# files (apache/iceberg-rust#3046), adding one that removes data files with
+# their rows, rewriting a manifest whose partition column has since changed,
+# merging small manifests on commit when asked, keeping a branch's retention
+# and a snapshot's place in time across commits, and letting a catalog name
+# the metadata log entries a commit drops, until a release carries them.
+iceberg = { git = "https://github.com/pivotlake/iceberg-rust", branch = "pivot/0.11.x-delete-files" }
 # The table metadata cache looks every footer a scan takes up by its file's
 # path, and finds a held key by a borrowed view of it.
 ahash = { workspace = true }
@@ -61,9 +64,11 @@ hashbrown = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 # Self-dependency to turn on `test-support` for this crate's own integration
 # tests.
 iceberg-tables = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
+roaring = { workspace = true }
 # The reference writer, for the data files a test's table lists.
 parquet = { workspace = true }

@@ -1,7 +1,7 @@
-//! Parts of manifests that list no file, stored in a cache and found in it
-//! by where they are, the parts a cache holds of one of a table's
-//! manifests, and a cache emptied of every table: what a test of the cache
-//! takes of it.
+//! Parts of manifests that list no file, of data manifests and of delete
+//! manifests, stored in a cache and found in it by where they are, the
+//! parts a cache holds of one of a table's manifests, and a cache emptied
+//! of every table: what a test of the cache takes of it.
 
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use arrow_buffer::BooleanBuffer;
 use iceberg::spec::{Literal, Struct};
 use parquet_engine::measure_shared_allocation;
 
+use crate::files::deletes::CachedPartitionDeletes;
 use crate::files::manifest_parts::{CachedColumnBounds, CachedPartitionFiles, ManifestPartitions};
 use crate::files::partition::Partition;
 use crate::table::Table;
@@ -29,13 +30,16 @@ pub fn build_text_partition(value: &str) -> Arc<Partition> {
 fn build_empty_files() -> CachedPartitionFiles {
     CachedPartitionFiles {
         schema_id: 0,
-        paths: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        file_uris: StringArray::from_iter_values(std::iter::empty::<&str>()),
+        path_offsets: Vec::new(),
         sizes: Vec::new(),
         record_counts: Vec::new(),
         commit_sequences: Vec::new(),
         sort_order_ids: Int32Array::from(Vec::<Option<i32>>::new()),
         stats_field_ids: Vec::new(),
         null_free: BooleanBuffer::new_unset(0),
+        nan_counted_field_ids: Vec::new(),
+        nan_free: BooleanBuffer::new_unset(0),
         heap_bytes: measure_shared_allocation(size_of::<CachedPartitionFiles>()) as u64,
     }
 }
@@ -116,6 +120,53 @@ pub fn store_unasked_empty_part(
     }
 }
 
+/// The delete files of a partition a delete manifest lists no delete file
+/// of, with the manifest and the partition `key` names: the files of a
+/// partition.
+fn build_empty_delete_files(
+    key: &CachedPartKey,
+) -> (&Arc<str>, &Arc<Partition>, Arc<CachedPartitionDeletes>) {
+    let ManifestPart::ForPartition { partition, part } = &key.part else {
+        panic!("delete files are held of a partition")
+    };
+    assert_eq!(*part, PartitionPart::Files);
+    let deletes = CachedPartitionDeletes::new(Vec::new(), Vec::new()).unwrap();
+    (&key.manifest, partition, Arc::new(deletes))
+}
+
+/// Hold in the table `table_id` a part that lists no delete file at `key`,
+/// the files of a partition in a delete manifest read under
+/// `format_version`, as used now.
+pub fn store_empty_delete_files(
+    cache: &TableMetadataCache,
+    table_id: Uuid,
+    format_version: FormatVersion,
+    key: &CachedPartKey,
+) {
+    let (manifest, partition, deletes) = build_empty_delete_files(key);
+    cache.store_manifest_delete_files(table_id, format_version, manifest, partition, deletes);
+}
+
+/// Hold in the table `table_id` a part that lists no delete file at `key`,
+/// the files of a partition in a delete manifest read under
+/// `format_version`, as a part nobody asked for. Whether a part is held
+/// there afterwards.
+pub fn store_unasked_empty_delete_files(
+    cache: &TableMetadataCache,
+    table_id: Uuid,
+    format_version: FormatVersion,
+    key: &CachedPartKey,
+) -> bool {
+    let (manifest, partition, deletes) = build_empty_delete_files(key);
+    cache.store_unasked_manifest_delete_files(
+        table_id,
+        format_version,
+        manifest,
+        partition,
+        deletes,
+    )
+}
+
 /// Whether the table `table_id` holds a part at `key`, of a manifest
 /// read under `format_version`, which is counted as used now when it does.
 pub fn find_part(
@@ -124,26 +175,8 @@ pub fn find_part(
     format_version: FormatVersion,
     key: &CachedPartKey,
 ) -> bool {
-    let manifest = &key.manifest;
-    match &key.part {
-        ManifestPart::PartitionList => {
-            find_partitions_parts(cache, table_id, format_version, &[manifest])[0]
-        }
-        ManifestPart::ForPartition { partition, part } => match part {
-            PartitionPart::Files => {
-                let found = cache.find_manifest_files(
-                    table_id,
-                    format_version,
-                    [(manifest, partition)].into_iter(),
-                );
-                found[0].is_some()
-            }
-            PartitionPart::ColumnBounds { field_id } => {
-                let asked = [(manifest, partition, *field_id)].into_iter();
-                cache.find_column_bounds(table_id, format_version, asked)[0].is_some()
-            }
-        },
-    }
+    let asked = [(&key.manifest, key.part.clone())].into_iter();
+    cache.find_parts(table_id, format_version, asked)[0].is_some()
 }
 
 /// Whether the table `table_id` holds the partitions of each of the

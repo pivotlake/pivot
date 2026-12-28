@@ -10,7 +10,24 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::DataType;
 
 use common::*;
-use dispatch::{AggregationKind, AggregationSlot, values_input};
+use dispatch::{AggregationKind, AggregationSlot, channel_input, values_input};
+
+#[test]
+fn full_input_queue_returns_an_operator_error() {
+    let dispatcher = dispatch(1);
+    let (sender, _input) = channel_input(&dispatcher, 1, Box::new(|| {}));
+    let sender = std::sync::Arc::new(sender);
+
+    let result = values_input(&dispatcher, [()])
+        .map_each(move |()| {
+            sender.try_send(1)?;
+            sender.try_send(2)?;
+            Ok(())
+        })
+        .collect();
+
+    assert_eq!(result.unwrap_err().to_string(), "channel input queue full");
+}
 
 /// A panicking filter on every batch should surface as an error from
 /// `.collect()`, not a silent empty result.

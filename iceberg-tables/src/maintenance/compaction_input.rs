@@ -55,13 +55,14 @@ impl CompactionInput {
     /// The file's row count and its bounds on the sort columns, as the
     /// datastore keys statistics: by column name, as typed scalars of the
     /// column's Pivot type. A column is bounded only when both of its
-    /// bounds read as values of that type. No null count is held.
+    /// bounds read as values of that type. No null or NaN count is held.
     pub fn build_sort_key_stats(&self) -> FileStats {
         let mut stats = FileStats {
             num_records: i64::try_from(self.row_count).ok(),
             min_values: Default::default(),
             max_values: Default::default(),
             null_counts: Default::default(),
+            nan_counts: Default::default(),
         };
         for (position, column) in self.sort_columns.columns.iter().enumerate() {
             let read = |side: BoundSide| {

@@ -44,6 +44,7 @@ pub(super) enum StatementResults<T> {
 pub(super) enum StatementKind {
     Query,
     Insert,
+    Delete,
     CreateTable,
     CreateSchema,
     CreateUser,
@@ -54,6 +55,7 @@ impl StatementKind {
     pub(super) fn from_plan(plan: &planner::Plan) -> Self {
         match &plan.root.operator {
             planner::Operator::Insert(_) => Self::Insert,
+            planner::Operator::Delete(_) => Self::Delete,
             planner::Operator::CreateTable(_) => Self::CreateTable,
             planner::Operator::CreateSchema(_) => Self::CreateSchema,
             planner::Operator::CreateUser(_) => Self::CreateUser,

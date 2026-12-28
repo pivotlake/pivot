@@ -53,5 +53,6 @@ expression, or type. Individual command and function pages describe the
 supported forms and their restrictions.
 
 `BEGIN`, `COMMIT`, and `ROLLBACK` are accepted for driver compatibility, but
-statements commit individually. Read [transaction behavior](/docs/reference/statements/transactions/)
+each statement runs in its own transaction. Read
+[transaction behavior](/docs/reference/statements/transactions/)
 before relying on a client's transaction handling.

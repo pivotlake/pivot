@@ -97,6 +97,9 @@ pub struct FileStats {
     pub min_values: HashMap<String, ArrayRef>,
     pub max_values: HashMap<String, ArrayRef>,
     pub null_counts: HashMap<String, i64>,
+    /// How many values of a floating-point column are NaN. Absent for a column
+    /// whose NaNs nobody counted, which may hold some its bounds leave out.
+    pub nan_counts: HashMap<String, i64>,
 }
 
 impl FileStats {

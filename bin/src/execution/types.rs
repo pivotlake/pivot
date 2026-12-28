@@ -60,6 +60,10 @@ pub enum Command {
     Insert {
         rows: usize,
     },
+    /// The rows the transaction's commit removed.
+    Delete {
+        rows: u64,
+    },
     CreateTable,
     CreateSchema,
     CreateUser,
@@ -80,6 +84,7 @@ impl Command {
     pub fn tag(&self) -> String {
         match self {
             Self::Insert { rows } => format!("INSERT 0 {rows}"),
+            Self::Delete { rows } => format!("DELETE {rows}"),
             Self::CreateTable => "CREATE TABLE".to_string(),
             Self::CreateSchema => "CREATE SCHEMA".to_string(),
             Self::CreateUser => "CREATE USER".to_string(),

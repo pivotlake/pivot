@@ -31,7 +31,7 @@ use crate::expression::{
     Cast, Compare, CompareType, Error as ExpressionError, Expression, Function, Ref, VariantGet,
 };
 use crate::operator::{
-    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan,
+    Aggregate, Compact, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Cte, CteScan, Delete,
     Distinct, DropTable, DummyScan, Error as OperatorError, Explain, Filter, Input, Insert, Join,
     JoinKind, Limit, Materialize, Operator, OrderBy, Projection, SetVariable, TableFunctionScan,
     TopN, TransactionStatement, UnionAll, Unnest, Values, Window,
@@ -48,7 +48,7 @@ use context::BuildCtx;
 /// Build the whole Pivot plan tree from DuckDB's root operator handle.
 pub(crate) fn build_plan(root: LogicalOp<'_>) -> Result<PlanNode, plan::Error> {
     let mut ctx = BuildCtx::default();
-    let plan = build_node(root, &mut ctx)?;
+    let plan = build_statement(root, &mut ctx)?;
     reject_struct_outputs(&plan)?;
     Ok(render_variant_outputs(plan)?)
 }
@@ -114,6 +114,26 @@ fn render_variant_outputs(plan: PlanNode) -> Result<PlanNode, crate::compile::Er
     })
 }
 
+/// Build a whole statement: the root of the plan, or what an EXPLAIN explains.
+/// A DELETE is built only here, as no query may contain one.
+fn build_statement(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, OperatorError> {
+    match op.operator()? {
+        DuckOperator::Delete => Ok(PlanNode {
+            name: op.name()?,
+            inputs: Vec::new(),
+            operator: Operator::Delete(Delete::from_source(op.child(0)?)?),
+        }),
+        DuckOperator::Explain(explain) => Ok(PlanNode {
+            name: op.name()?,
+            inputs: vec![build_statement(op.child(0)?, ctx)?],
+            operator: Operator::Explain(Explain {
+                analyze: explain.is_analyze()?,
+            }),
+        }),
+        _ => build_node(op, ctx),
+    }
+}
+
 fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, OperatorError> {
     let kind = op.operator()?;
 
@@ -133,6 +153,16 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         return build_cte(op, cte.cte_index()?, ctx);
     }
 
+    // A DELETE that is a whole statement is built by `build_statement`. A
+    // RETURNING clause is planned as a projection over the DELETE.
+    if matches!(kind, DuckOperator::Delete) {
+        return Err(OperatorError::Unsupported(
+            "DELETE is supported only as a statement of its own, without RETURNING and not \
+             inside a WITH query"
+                .to_string(),
+        ));
+    }
+
     // A delim join walks its children in order too: the subquery side's delim
     // scans declare the de-duplicated columns of the outer side, which must
     // have been walked first.
@@ -140,11 +170,22 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         return build_delim_join(op, delim, ctx);
     }
 
-    let mut inputs = op
+    let inputs = op
         .children()?
         .into_iter()
         .map(|child| build_node(child, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>();
+    let mut inputs = match (inputs, &kind) {
+        (Ok(inputs), _) => inputs,
+        // A child that fails under an insert may only be failing to compute a
+        // value for a column the table cannot be written to; that is the
+        // error to report, by the column's name.
+        (Err(child_error), DuckOperator::Insert(insert)) => {
+            operator::refuse_insert_into_unwritable_table(*insert)?;
+            return Err(child_error);
+        }
+        (Err(child_error), _) => return Err(child_error),
+    };
 
     // DuckDB's optimizer pushes simple `column <op> constant` predicates down
     // into the scan itself (its `table_filters`), so the `Filter` operator that
@@ -193,12 +234,14 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::TableScan(scan) => {
             // The pushdown lift is a walk-level transform (it wraps the scan in a
             // Filter below), so it stays here rather than in `Input::from_handle`.
+            let input = Input::from_handle(scan, ctx)?;
             pushed_conditions = build_pushed_conditions(scan.pushed_conditions()?)?;
-            Operator::Input(Input::from_handle(scan, ctx)?)
+            Operator::Input(input)
         }
         DuckOperator::TableFunctionScan(view) => {
+            let table_function_scan = TableFunctionScan::from_handle(view, ctx)?;
             pushed_conditions = build_pushed_conditions(view.pushed_conditions()?)?;
-            Operator::TableFunctionScan(TableFunctionScan::from_handle(view, ctx)?)
+            Operator::TableFunctionScan(table_function_scan)
         }
         DuckOperator::CreateTable(c) => Operator::CreateTable(CreateTable::from_handle(c)?),
         DuckOperator::CreateSchema(c) => Operator::CreateSchema(CreateSchema::from_handle(c)?),
@@ -233,9 +276,6 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
         DuckOperator::CreateUser(c) => Operator::CreateUser(CreateUser::from_handle(c)?),
         // No view to construct from: this carries no kind-specific payload.
         DuckOperator::DummyScan => Operator::DummyScan(DummyScan),
-        DuckOperator::Explain(explain) => Operator::Explain(Explain {
-            analyze: explain.is_analyze()?,
-        }),
         DuckOperator::ComparisonJoin(join) => {
             return build_join(op, join, inputs, ctx);
         }
@@ -251,6 +291,15 @@ fn build_node(op: LogicalOp<'_>, ctx: &mut BuildCtx) -> Result<PlanNode, Operato
                 return Ok(inputs.pop().expect("one input was just counted"));
             }
             Operator::UnionAll(UnionAll::from_inputs(&inputs)?)
+        }
+        // DuckDB parses an EXPLAIN only as a whole statement, which
+        // `build_statement` builds.
+        DuckOperator::Explain(_) => {
+            unreachable!("an EXPLAIN is always a whole statement")
+        }
+        // A DELETE is refused above, before its children.
+        DuckOperator::Delete => {
+            unreachable!("a DELETE inside a query is refused before its children")
         }
         // A delim join is walked above, before its children.
         DuckOperator::DelimJoin(_) => {
@@ -1484,18 +1533,7 @@ fn build_late_materialization(
     // field extract DuckDB pushed into the Get survives; fetching by bare
     // storage index would hand back the whole document column where the query
     // asked for a single field.
-    let columns = match op.child(0)?.operator()? {
-        DuckOperator::TableScan(wide_scan) => build_scan_columns(wide_scan.output_columns()?)?,
-        DuckOperator::TableFunctionScan(wide_scan) => {
-            build_scan_columns(wide_scan.output_columns()?)?
-        }
-        _ => {
-            return Err(OperatorError::Unsupported(
-                "late materialization without a Pivot-backed wide scan is not supported"
-                    .to_string(),
-            ));
-        }
-    };
+    let wide_scan = op.child(0)?.operator()?;
 
     // Child 1 is the narrow pipeline; translate it normally.
     let mut child = build_node(op.child(1)?, ctx)?;
@@ -1506,6 +1544,32 @@ fn build_late_materialization(
             "late materialization without a Pivot-backed narrow scan is not supported".to_string(),
         )
     })?;
+
+    // The wide Get reads columns the narrow scan does not, so it is checked
+    // for unreadable ones on its own.
+    let columns = match wide_scan {
+        DuckOperator::TableScan(wide_scan) => {
+            operator::refuse_scan_of_unreadable_columns(
+                &table.columns(),
+                wide_scan.storage_columns()?,
+            )?;
+            build_scan_columns(wide_scan.output_columns()?)?
+        }
+        DuckOperator::TableFunctionScan(wide_scan) => {
+            let output_columns = wide_scan.output_columns()?;
+            operator::refuse_scan_of_unreadable_columns(
+                &table.columns(),
+                output_columns.iter().map(|(column_idx, _, _)| *column_idx),
+            )?;
+            build_scan_columns(output_columns)?
+        }
+        _ => {
+            return Err(OperatorError::Unsupported(
+                "late materialization without a Pivot-backed wide scan is not supported"
+                    .to_string(),
+            ));
+        }
+    };
 
     Ok(PlanNode {
         name: "Materialize".to_string(),

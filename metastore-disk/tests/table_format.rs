@@ -24,8 +24,8 @@ fn read_recorded_table_format(location: &Path) -> String {
     index["table_format"].as_str().unwrap().to_string()
 }
 
-#[test]
-fn a_pivotlake_datastore_names_the_table_format_of_a_new_database() {
+#[tokio::test]
+async fn a_pivotlake_datastore_names_the_table_format_of_a_new_database() {
     let directory = tempfile::tempdir().unwrap();
     let location = |name: &str| directory.path().join(name);
     let yaml = format!(
@@ -43,7 +43,10 @@ fn a_pivotlake_datastore_names_the_table_format_of_a_new_database() {
     )
     .unwrap();
 
-    let datastores = metastore.open_datastores(dispatch.dispatcher()).unwrap();
+    let datastores = metastore
+        .open_datastores(dispatch.dispatcher())
+        .await
+        .unwrap();
 
     assert_eq!(datastores.len(), 3);
     assert_eq!(read_recorded_table_format(&location("hot")), "delta");

@@ -7,6 +7,8 @@ publish.workspace = true
 description = "Disk-backed metastore provider for PivotDB."
 
 [dependencies]
+async-trait = "0.1"
+tokio = { workspace = true, features = ["rt"] }
 catalog = { workspace = true }
 datastore-pivotlake = { workspace = true }
 datastore-iceberg = { workspace = true }
@@ -22,5 +24,6 @@ pgwire = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
 tempfile = { workspace = true }

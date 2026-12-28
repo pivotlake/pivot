@@ -4,14 +4,16 @@
 //! prunes its own view without affecting anyone else, is over a
 //! [`BoundCatalogTable`].
 
-use catalog::CommitQueue;
-use dispatch::RecordBatchOperatorSpec;
+use std::sync::Arc;
+
+use catalog::{CommitQueue, build_staging_spec};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use parquet_engine::{ParquetBackedTable, ScanSelection};
 use planner::catalog::{Column, Error as CatalogError, Result as CatalogResult, TableRevision};
 use planner::expression::Expression;
 
 use super::insert_sink::build_insert_spec;
-use super::{CatalogTable, PivotlakeDatastore};
+use super::{CatalogTable, PendingDelete, PivotlakeDatastore};
 
 /// What the binding of a catalog table resolved from one transaction is
 /// bound to: the snapshot's copy of the table and the queue of the
@@ -27,8 +29,8 @@ pub struct BoundCatalogTable {
     table: CatalogTable,
     /// The transaction's staging queue, shared with the
     /// [`PivotlakeTransaction`](super::PivotlakeTransaction) that produced this
-    /// binding, so the append an INSERT compiled by this binding stages as it
-    /// runs is applied by that transaction's commit.
+    /// binding, so what an INSERT or a DELETE compiled by this binding stages
+    /// as it runs is applied by that transaction's commit.
     commit_actions: CommitQueue<PivotlakeDatastore>,
 }
 
@@ -100,5 +102,24 @@ impl ParquetBackedTable for BoundCatalogTable {
             self.commit_actions.clone(),
             input,
         )?)
+    }
+
+    /// Whether the table can delete by `conditions` is decided by the
+    /// transaction's commit, on the version it selects the rows in.
+    fn compile_delete(
+        &self,
+        conditions: &[Expression],
+        dispatcher: &DataFlowDispatcher,
+    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        let pending_delete = PendingDelete {
+            table_id: self.table.id(),
+            conditions: Arc::from(conditions),
+            planned_field_ids: self.table.field_ids(),
+        };
+        Ok(build_staging_spec(
+            dispatcher,
+            &self.commit_actions,
+            pending_delete,
+        ))
     }
 }

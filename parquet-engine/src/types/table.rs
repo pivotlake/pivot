@@ -11,6 +11,7 @@ use crate::thrift::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
 use crate::types::columns::{ColumnResolution, TableColumns};
 use crate::types::leaves::leaf_count;
 use crate::types::metadata::{ColumnChunkMeta, FileLeafStatistics, RowGroupMetadata};
+use crate::types::page_locations::FilePageLocations;
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -20,7 +21,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal64Array, Decimal128Array, PrimitiveArray, Scalar,
     TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use dispatch::DataFlowDispatcher;
 use object_storage::DataFile;
 use planner::catalog::Column;
@@ -74,6 +75,11 @@ pub struct ParquetTable {
     /// empty schema for a fully-pruned table, panicking any scan that projects a
     /// column.
     schema: SchemaRef,
+    /// Whether the table format's metadata counts no NaN of each column, in
+    /// the schema's order, in any of the files the row groups come from: what
+    /// a row group whose footer has no NaN count is taken to hold. `false`
+    /// for every column of a table whose format counts no NaNs.
+    nan_free_columns: Arc<[bool]>,
 }
 
 impl Debug for ParquetTable {
@@ -91,7 +97,11 @@ impl ParquetTable {
             .first()
             .map(|rg| rg.schema.clone())
             .unwrap_or_else(|| EMPTY_SCHEMA.clone());
-        Self { row_groups, schema }
+        Self {
+            row_groups,
+            nan_free_columns: vec![false; schema.fields().len()].into(),
+            schema,
+        }
     }
 
     /// A table of `schema` without row groups: a scan whose files were all
@@ -99,8 +109,28 @@ impl ParquetTable {
     pub fn empty(schema: SchemaRef) -> Self {
         Self {
             row_groups: Vec::new(),
+            nan_free_columns: vec![false; schema.fields().len()].into(),
             schema,
         }
+    }
+
+    /// This table, told what its format's metadata counts: whether each
+    /// column, in the schema's order, holds no NaN in any of the files the
+    /// row groups come from.
+    pub fn with_nan_free_columns(mut self, nan_free_columns: Vec<bool>) -> Self {
+        assert_eq!(
+            nan_free_columns.len(),
+            self.schema.fields().len(),
+            "every column of the schema has a flag"
+        );
+        self.nan_free_columns = nan_free_columns.into();
+        self
+    }
+
+    /// Whether the table format's metadata counts no NaN of each column, in
+    /// the schema's order, in any of the files the row groups come from.
+    pub(crate) fn nan_free_columns(&self) -> Arc<[bool]> {
+        Arc::clone(&self.nan_free_columns)
     }
 
     /// Read-only view of this table's row groups.
@@ -175,23 +205,32 @@ impl ParquetTable {
         Ok(Self::new(row_groups))
     }
 
-    /// How many rows the table holds, summed over its row groups' footers less
-    /// their deleted rows: the exact count with no data pages read.
+    /// How many rows the table holds, summed over its row groups' footers:
+    /// the exact count with no data pages read.
+    ///
+    /// # Panics
+    ///
+    /// When a file has deleted rows: the table format that left their
+    /// positions to the scan counts the table's rows.
     pub fn total_rows(&self) -> i64 {
-        self.row_groups
-            .iter()
-            .map(|row_group| row_group.live_rows())
-            .sum()
+        let count_stored_rows = |row_group: &Arc<RowGroupMetadata>| {
+            assert!(
+                row_group.deletes.is_none(),
+                "the rows of a file with deleted rows are counted once those are read"
+            );
+            row_group.num_rows
+        };
+        self.row_groups.iter().map(count_stored_rows).sum()
     }
 
     /// The `column`'s lower and upper bound over every row group, folded from
     /// the row-group statistics, or `None` when any row group lacks an exact
     /// bound (or the table has none): only a complete set of bounds that are
     /// values the column really holds answers a query's MIN/MAX without a
-    /// scan. A bound held by a row group handed
-    /// deleted rows is no bound either, as the rows holding it may be the
-    /// deleted ones; a row group handed none has none. The scalars carry the
-    /// column's physical storage type.
+    /// scan. A bound held by a row group that may hold deleted rows, read
+    /// yet or not, is no bound either, as the rows holding it may be the
+    /// deleted ones; a row group handed no deletes has none. The scalars
+    /// carry the column's physical storage type.
     pub fn column_min_max(&self, column: usize) -> Option<(Scalar<ArrayRef>, Scalar<ArrayRef>)> {
         if self.row_groups.is_empty() {
             return None;
@@ -214,7 +253,7 @@ impl ParquetTable {
         }
         let (min, min_row_group) = min?;
         let (max, max_row_group) = max?;
-        if min_row_group.deleted_rows.is_some() || max_row_group.deleted_rows.is_some() {
+        if min_row_group.deletes.is_some() || max_row_group.deletes.is_some() {
             return None;
         }
         Some((min, max))
@@ -241,24 +280,13 @@ pub(crate) fn scalar_lt(a: &Scalar<ArrayRef>, b: &Scalar<ArrayRef>) -> bool {
 /// second read.
 pub(crate) const FOOTER_PROBE_BYTES: usize = 64 * 1024;
 
-/// Parse raw thrift footer bytes into this file's row groups (file-local
-/// indices), tying each to `open_file` for the column-chunk reads that follow.
-/// `table_columns` is the table's declared schema and how the file's columns
-/// match it (see [`resolve_column_layout`]).
-pub(crate) fn row_groups_from_footer(
-    footer: &[u8],
-    open_file: dispatch::io::OpenFile,
-    table_columns: &TableColumns,
-) -> Result<Vec<RowGroupMetadata>> {
-    let file_meta = parse_footer_thrift(footer)?;
-    row_groups_from_metadata(file_meta, open_file, table_columns)
-}
-
-/// Build the per-row-group metadata from a parsed footer and the (local or
-/// remote) open file. Shared by the local and remote readers and by the writer's
-/// upload path, which already holds the footer metadata it wrote and so skips the
-/// parse. Row groups carry only their *file-local* index; the global index is the
-/// row group's eventual position in the table's flat list.
+/// Build the per-row-group metadata from a parsed footer, the file's page
+/// locations and the (local or remote) open file. Shared by the local and
+/// remote readers and by the writer's upload path, which already holds the
+/// footer metadata and the page locations it wrote and so skips the parse.
+/// `page_locations` has an entry for every column chunk of the footer. Row
+/// groups carry only their *file-local* index; the global index is the row
+/// group's eventual position in the table's flat list.
 ///
 /// The file's leaves are read in the file's own order, then laid out as
 /// `table_columns` resolves them: a row group's `schema`, `columns` and
@@ -266,6 +294,7 @@ pub(crate) fn row_groups_from_footer(
 /// same way whatever the file stored.
 pub(crate) fn row_groups_from_metadata(
     file_meta: FileMetaData,
+    page_locations: FilePageLocations,
     open_file: dispatch::io::OpenFile,
     table_columns: &TableColumns,
 ) -> Result<Vec<RowGroupMetadata>> {
@@ -313,6 +342,7 @@ pub(crate) fn row_groups_from_metadata(
             .into_iter()
             .enumerate()
             .map(|(j, cc)| {
+                let pages = page_locations.find_pages_of_chunk(i * file_leaf_count + j);
                 let meta = cc.meta_data.expect("missing column metadata");
                 let physical_type = meta.physical_type;
                 leaf_physical_types[j] = physical_type;
@@ -330,6 +360,7 @@ pub(crate) fn row_groups_from_metadata(
                     fixed_len_byte_width: leaf_infos[j].type_length,
                     data_pages_all_dictionary,
                     absent: false,
+                    pages,
                 }
             })
             .collect();
@@ -358,6 +389,7 @@ pub(crate) fn row_groups_from_metadata(
             .iter()
             .enumerate()
             .map(|(leaf, source)| match source {
+                LeafSource::File(_) if *leaves[leaf].data_type() == REPEATED_LEAF_TYPE => None,
                 LeafSource::File(file_leaf) => decode_leaf_statistics(
                     std::mem::take(&mut leaf_stats[*file_leaf]),
                     leaves[leaf].data_type(),
@@ -368,6 +400,8 @@ pub(crate) fn row_groups_from_metadata(
             .collect::<Vec<_>>(),
     );
 
+    let page_locations = page_locations.into_pages();
+    let file_row_count = row_counts.iter().sum::<i64>() as u64;
     let mut file_row_offset = 0u64;
     Ok(row_groups
         .into_iter()
@@ -378,9 +412,11 @@ pub(crate) fn row_groups_from_metadata(
                 schema: schema.clone(),
                 columns,
                 statistics: statistics.clone(),
+                page_locations: page_locations.clone(),
                 num_rows,
                 file_row_offset,
-                deleted_rows: None,
+                file_row_count,
+                deletes: None,
                 file_row_group_idx: i,
                 live_decompressed_pages: Arc::new(AtomicUsize::new(0)),
             };
@@ -400,6 +436,7 @@ fn absent_leaf_statistics(row_counts: &[i64]) -> FileLeafStatistics {
         max_is_exact: vec![false; row_counts.len()],
         null_counts: row_counts.iter().map(|rows| Some(*rows)).collect(),
         distinct_counts: row_counts.iter().map(|_| Some(0)).collect(),
+        nan_counts: Vec::new(),
     }
 }
 
@@ -545,8 +582,13 @@ fn decode_leaf_statistics(
     let mut max_is_exact = Vec::with_capacity(chunks.len());
     let mut null_counts = Vec::with_capacity(chunks.len());
     let mut distinct_counts = Vec::with_capacity(chunks.len());
+    let mut nan_counts = Vec::new();
+    let is_float = matches!(data_type, DataType::Float32 | DataType::Float64);
     let mut recorded = false;
     for chunk in chunks {
+        if is_float {
+            nan_counts.push(chunk.as_ref().and_then(|stats| stats.nan_count));
+        }
         let (min, max, null_count, distinct_count) = match chunk {
             Some(stats) => {
                 let min_exact_flag = stats.min_value.as_ref().and(stats.is_min_value_exact);
@@ -583,6 +625,7 @@ fn decode_leaf_statistics(
         max_is_exact,
         null_counts,
         distinct_counts,
+        nan_counts,
     })
 }
 
@@ -810,7 +853,7 @@ fn i128_from_be_bytes(bytes: &[u8]) -> Option<i128> {
 }
 
 /// Deserialises raw Thrift bytes into a [`FileMetaData`].
-fn parse_footer_thrift(buf: &[u8]) -> Result<FileMetaData> {
+pub(crate) fn parse_footer_thrift(buf: &[u8]) -> Result<FileMetaData> {
     let mut prot = ThriftSliceInputProtocol::new(buf);
     FileMetaData::read_thrift(&mut prot)
         .map_err(|e| Error::IO(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))
@@ -844,7 +887,7 @@ fn schema_elements_to_arrow(
     let mut field_ids = Vec::new();
     for _ in 0..elements[0].num_children.unwrap_or(0) {
         field_ids.push(elements.get(cursor).and_then(|element| element.field_id));
-        let (field, next) = parse_schema_element(elements, cursor, 0, 0, &mut leaf_infos)?;
+        let (field, next) = parse_schema_element(elements, cursor, 0, 0, false, &mut leaf_infos)?;
         fields.push(field);
         cursor = next;
     }
@@ -865,6 +908,9 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 ///
 /// A declared VARCHAR may retype unannotated binary data as text. A declared
 /// VARIANT accepts any struct shape because shredding adds fields per file.
+///
+/// A declared type no scan reads (see [`Type::is_scannable`]) accepts
+/// whatever the file stores, including leaves the page decoder cannot read.
 ///
 /// Other declared types must match the file's storage type. Undeclared file
 /// fields are unchanged.
@@ -896,8 +942,8 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
             // timestamp column accepts any microsecond-timestamp leaf, and
             // also a bare INT64 one (which says nothing about its own unit),
             // re-labelling it to the declared type; that is how a file written
-            // by another engine, or by an older pivot, reads. Any other
-            // timestamp unit was rejected when the footer was read.
+            // by another engine, or by an older pivot, reads. A leaf in any
+            // other timestamp unit falls through to the mismatch below.
             if matches!(declared, Type::Timestamp | Type::TimestampTz)
                 && matches!(
                     file_type,
@@ -913,6 +959,9 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
             }
             let matches_declared = match declared {
                 Type::Variant => matches!(file_type, DataType::Struct(_)),
+                // No scan reads the column, so whatever the file stores for
+                // it is left as the file describes it.
+                unreadable if !unreadable.is_scannable() => true,
                 _ => *file_type == planner::types::physical_arrow_type(declared),
             };
             if matches_declared {
@@ -933,11 +982,18 @@ fn apply_declared_types(schema: Schema, declared_columns: &[Column]) -> Result<S
 /// level contributed by ancestors (each optional ancestor adds one). Returns
 /// the Arrow field and the index just past this subtree, appending one entry
 /// per leaf to `leaf_infos` in depth-first (column-chunk) order.
+///
+/// A leaf at or under a REPEATED element (the LIST/MAP encodings) needs
+/// repetition-level decoding, which the page decoder does not do. It keeps
+/// its place among the leaves as a [`REPEATED_LEAF_TYPE`] field, so a file
+/// holding one still serves its other columns; `under_repeated` says an
+/// ancestor is REPEATED.
 fn parse_schema_element(
     elements: &[crate::thrift::footer::SchemaElement],
     idx: usize,
     parent_def: i16,
     depth: usize,
+    under_repeated: bool,
     leaf_infos: &mut Vec<LeafSchemaInfo>,
 ) -> Result<(Field, usize)> {
     use crate::thrift::footer::LogicalType;
@@ -955,15 +1011,7 @@ fn parse_schema_element(
         )));
     }
     // repetition_type: 0=REQUIRED, 1=OPTIONAL, 2=REPEATED.
-    // REPEATED elements (the LIST/MAP encodings) need repetition-level
-    // decoding, which the page decoder doesn't do; accepting them here would
-    // silently misdecode their pages.
-    if elem.repetition_type == Some(2) {
-        return Err(Error::UnsupportedType(format!(
-            "repeated field '{}' (LIST/MAP columns are not supported)",
-            elem.name
-        )));
-    }
+    let under_repeated = under_repeated || elem.repetition_type == Some(2);
     let nullable = elem.repetition_type == Some(1);
     let def_level = parent_def + nullable as i16;
 
@@ -980,8 +1028,14 @@ fn parse_schema_element(
             let mut children = Vec::with_capacity(n as usize);
             let mut cursor = idx + 1;
             for _ in 0..n {
-                let (child, next) =
-                    parse_schema_element(elements, cursor, def_level, depth + 1, leaf_infos)?;
+                let (child, next) = parse_schema_element(
+                    elements,
+                    cursor,
+                    def_level,
+                    depth + 1,
+                    under_repeated,
+                    leaf_infos,
+                )?;
                 children.push(child);
                 cursor = next;
             }
@@ -1000,11 +1054,20 @@ fn parse_schema_element(
                 def_level,
                 type_length: elem.type_length,
             });
-            let data_type = super::arrow_map::parquet_to_arrow(elem)?;
+            let data_type = if under_repeated {
+                REPEATED_LEAF_TYPE
+            } else {
+                super::arrow_map::parquet_to_arrow(elem)?
+            };
             Ok((Field::new(&elem.name, data_type, nullable), idx + 1))
         }
     }
 }
+
+/// The Arrow type standing for a file leaf at or under a REPEATED element. A
+/// leaf there cannot keep its own type: its pages carry repetition levels, so
+/// a decoder built for that type would misread them.
+pub const REPEATED_LEAF_TYPE: DataType = DataType::Null;
 
 /// The canonical Arrow extension type name for a Parquet variant. The reader
 /// stamps it onto a VARIANT group's field and the writer looks for it to decide
@@ -1024,6 +1087,14 @@ pub fn variant_extension_metadata() -> std::collections::HashMap<String, String>
     .into()
 }
 
+/// The canonical unshredded layout of a variant column.
+pub(crate) fn unshredded_variant_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("metadata", DataType::BinaryView, false),
+        Field::new("value", DataType::BinaryView, true),
+    ])
+}
+
 /// Whether `field` is a variant column — a struct carrying the Arrow variant
 /// extension tag, stamped either by [`parse_schema_element`] when reading a
 /// VARIANT group back or by a producer building one to write.
@@ -1040,17 +1111,20 @@ pub fn is_variant_field(field: &Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::deleted_rows;
+    use crate::PushedPredicate;
+    use crate::test_utils::build_unread_deletes;
     use crate::types::metadata::ColumnStatistics;
     use arrow_array::{
         BinaryViewArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, Scalar,
         StringViewArray,
     };
     use arrow_schema::Field;
-    use dispatch::{DataFlowDispatcher, Dispatch};
+    use dispatch::{BoundarySlot, DataFlowDispatcher, Dispatch};
     use parquet::arrow::ArrowWriter;
     use parquet::basic::{Compression, ZstdLevel};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use planner::catalog::DynamicScanPredicate;
+    use planner::expression::{Compare, CompareType, Expression, Ref};
     use std::fs::File;
     use std::sync::{Arc, OnceLock};
     use tempfile::TempDir;
@@ -1090,9 +1164,9 @@ mod tests {
         bound.expect("bound should be present").into_inner()
     }
 
-    /// A table of two row groups, `[1, 9, 9]` and `[2, 9, 9]`, with the rows
-    /// `deleted` of each row group marked deleted.
-    fn two_row_groups_with_deleted(deleted: [&[u32]; 2]) -> (TempDir, ParquetTable) {
+    /// A table of two row groups, `[1, 9, 9]` and `[2, 9, 9]`, each marked
+    /// with deletes where `has_deletes` says so.
+    fn two_row_groups_with_deletes(has_deletes: [bool; 2]) -> (TempDir, ParquetTable) {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 9, 9, 2, 9, 9]));
         let batch = RecordBatch::try_from_iter([("v", values)]).unwrap();
         let dir = TempDir::new().unwrap();
@@ -1106,9 +1180,8 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let mut table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
-        for (row_group, rows) in table.row_groups_mut().iter_mut().zip(deleted) {
-            let row_group = Arc::get_mut(row_group).unwrap();
-            row_group.deleted_rows = deleted_rows(row_group.file_row_offset, rows);
+        for (row_group, has_deletes) in table.row_groups_mut().iter_mut().zip(has_deletes) {
+            Arc::get_mut(row_group).unwrap().deletes = has_deletes.then(build_unread_deletes);
         }
         (dir, table)
     }
@@ -1124,8 +1197,8 @@ mod tests {
 
     #[test]
     fn a_bound_held_by_a_row_group_with_deleted_rows_is_no_bound() {
-        let (_dir, deleted_in_second) = two_row_groups_with_deleted([&[], &[0]]);
-        let (_dir, deleted_in_first) = two_row_groups_with_deleted([&[0], &[]]);
+        let (_dir, deleted_in_second) = two_row_groups_with_deletes([false, true]);
+        let (_dir, deleted_in_first) = two_row_groups_with_deletes([true, false]);
 
         let (min, max) = deleted_in_second
             .column_min_max(0)
@@ -1199,13 +1272,6 @@ mod tests {
     }
 
     #[test]
-    fn total_rows_leaves_out_deleted_rows() {
-        let (_dir, table) = two_row_groups_with_deleted([&[0, 2], &[1]]);
-
-        assert_eq!(table.total_rows(), 3);
-    }
-
-    #[test]
     fn binary_view_statistics_decode_as_raw_bytes() {
         // Setup
         let values: ArrayRef = Arc::new(BinaryViewArray::from(vec![
@@ -1236,6 +1302,54 @@ mod tests {
                 .value(0),
             &[2]
         );
+    }
+
+    #[test]
+    fn a_row_group_lists_the_data_pages_of_each_column_chunk() {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..10));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let (_dir, table) = write_parquet(&batch, EnabledStatistics::Chunk);
+
+        let row_group = &table.row_groups()[0];
+        let pages = row_group.list_pages(0);
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].offset,
+            row_group.columns[0].data_page_offset as u64
+        );
+        assert_eq!(pages[0].first_row, 0);
+    }
+
+    /// With a thousand row groups the footer is longer than the end of the
+    /// file that is read first, so the offset indexes take a read of their
+    /// own.
+    #[test]
+    fn a_file_with_a_long_footer_lists_its_data_pages_too() {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let table = ParquetTable::from_files(test_dispatcher(), &[path], &[]).unwrap();
+
+        assert_eq!(table.row_groups().len(), 1000);
+        for row_group in table.row_groups() {
+            let pages = row_group.list_pages(0);
+            assert_eq!(pages.len(), 1);
+            assert_eq!(
+                pages[0].offset,
+                row_group.columns[0].data_page_offset as u64
+            );
+        }
     }
 
     #[test]
@@ -1398,11 +1512,10 @@ mod tests {
         }
     }
 
-    /// A REPEATED element (the LIST/MAP encoding) fails the load cleanly:
-    /// the page decoder has no repetition-level support, so accepting it
-    /// would silently misdecode.
+    /// The page decoder has no repetition-level support, so a leaf under a
+    /// REPEATED element (the LIST/MAP encoding) is kept as one no scan reads.
     #[test]
-    fn repeated_schema_elements_fail_the_load() {
+    fn a_leaf_under_a_repeated_element_is_unreadable() {
         let elements = vec![
             schema_element("root", None, Some(1), None),
             schema_element("tags", Some(1), Some(1), None),
@@ -1410,9 +1523,27 @@ mod tests {
             schema_element("element", Some(1), None, Some(2)),
         ];
 
-        let err = schema_elements_to_arrow(&elements).unwrap_err();
+        let (schema, _, leaf_infos) = schema_elements_to_arrow(&elements).unwrap();
 
-        assert!(err.to_string().contains("not supported"), "{err}");
+        let leaves = crate::types::leaves::leaf_fields(schema.fields());
+        assert_eq!(leaf_infos.len(), 1);
+        assert_eq!(*leaves[0].data_type(), REPEATED_LEAF_TYPE);
+    }
+
+    #[test]
+    fn a_declared_list_column_accepts_a_file_column_the_decoder_cannot_read() {
+        let elements = vec![
+            schema_element("root", None, Some(1), None),
+            schema_element("tags", Some(1), Some(1), None),
+            schema_element("list", Some(2), Some(1), None),
+            schema_element("element", Some(1), None, Some(2)),
+        ];
+        let (schema, _, _) = schema_elements_to_arrow(&elements).unwrap();
+        let declared = [column("tags", Type::List(Box::new(Type::Int64)))];
+
+        let reconciled = apply_declared_types(schema, &declared);
+
+        assert!(reconciled.is_ok(), "{reconciled:?}");
     }
 
     /// A group claiming more children than the footer holds is malformed and
@@ -1467,6 +1598,41 @@ mod tests {
 
         assert_eq!(table.schema(), &schema);
         assert_eq!(table.schema().fields().len(), 2);
+    }
+
+    #[test]
+    fn a_row_group_without_a_nan_count_is_skipped_by_its_bounds_only_in_a_nan_free_column() {
+        let readings: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        let batch = RecordBatch::try_from_iter([("reading", readings)]).unwrap();
+        let (_dir, uncounted) = write_parquet(&batch, EnabledStatistics::Chunk);
+        let nan_free = uncounted.clone().with_nan_free_columns(vec![true]);
+        let hundred: ArrayRef = Arc::new(Float64Array::from(vec![100.0]));
+        let above_hundred = PushedPredicate::from_filter(&Expression::Compare(Compare {
+            left: Box::new(Expression::Ref(Ref {
+                column_idx: 0,
+                return_type: Type::Float64,
+                name: None,
+            })),
+            right: Box::new(Expression::Constant(Scalar::new(Arc::clone(&hundred)))),
+            compare_type: CompareType::Greater,
+            return_type: Type::Boolean,
+        }));
+        let slot = Arc::new(BoundarySlot::new());
+        slot.publish_value(hundred);
+
+        let [of_uncounted, of_nan_free] = [&uncounted, &nan_free].map(|table| {
+            let top_n = DynamicScanPredicate {
+                column_idx: 0,
+                compare_type: CompareType::Greater,
+                slot: Arc::clone(&slot),
+            };
+            let top_n = table.build_row_group_filter(vec![top_n]).unwrap();
+            let kept_by_filter = table.prune_row_groups(&above_hundred).row_groups().len();
+            (kept_by_filter, top_n(&table.row_groups()[0]))
+        });
+
+        assert_eq!(of_uncounted, (1, true));
+        assert_eq!(of_nan_free, (0, false));
     }
 
     /// All data pages dictionary-encoded → prunable.
@@ -1984,8 +2150,8 @@ mod tests {
                 &table,
                 0,
                 crate::types::metadata::RowSelection::All,
+                Arc::new(projection),
             ),
-            &projection,
         );
         let batch = scan(&table, vec![1]);
 

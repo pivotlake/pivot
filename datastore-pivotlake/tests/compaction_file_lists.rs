@@ -55,7 +55,11 @@ fn build_layout_only_config() -> CompactionConfig {
 /// The files of the table `t`, in the order the table holds them.
 fn list_files(database: &Database) -> Vec<FileRef> {
     let name = SchemaQualifiedTableName::in_default_schema("t");
-    database.datastore.table_files(&name).unwrap().unwrap()
+    database
+        .runtime
+        .block_on(database.datastore.table_files(&name))
+        .unwrap()
+        .unwrap()
 }
 
 /// A datastore of its own over the directory of `database`, as another
@@ -224,7 +228,10 @@ fn a_round_after_a_merge_and_another_processes_commits_merges_the_output_with_it
         for value in 7..=11 {
             insert_rows(&other_process, "t", vec![int_batch(&[value])]);
         }
-        database.datastore.refresh_from_store().unwrap();
+        database
+            .runtime
+            .block_on(database.datastore.refresh_from_store())
+            .unwrap();
 
         let passes = database.compact("t", false);
 
@@ -258,7 +265,10 @@ fn a_round_after_another_process_rewrote_its_merges_output_names_the_rewrite_alo
             insert_rows(&other_process, "t", vec![int_batch(&[value])]);
         }
         run_round(&other_process, "t");
-        database.datastore.refresh_from_store().unwrap();
+        database
+            .runtime
+            .block_on(database.datastore.refresh_from_store())
+            .unwrap();
 
         let passes = database.compact("t", false);
 
@@ -285,26 +295,33 @@ fn a_round_merges_what_another_writer_left_of_the_files_the_round_before_saw() {
     database.compact("t", false);
     let retired = list_files(&database).remove(0).path;
     let (root, directory) = (database.root_uri(), database.table_directory("t"));
-    commit_external_replace(
-        &root,
-        &directory,
-        &[retired.as_str()],
-        "outside-3.parquet",
-        &int_parquet_bytes(&[3]),
-        1,
-    )
-    .unwrap();
-    for value in 4..=7 {
-        commit_external_append(
+    database
+        .runtime
+        .block_on(commit_external_replace(
             &root,
             &directory,
-            &format!("outside-{value}.parquet"),
-            &int_parquet_bytes(&[value]),
+            &[retired.as_str()],
+            "outside-3.parquet",
+            &int_parquet_bytes(&[3]),
             1,
-        )
+        ))
         .unwrap();
+    for value in 4..=7 {
+        database
+            .runtime
+            .block_on(commit_external_append(
+                &root,
+                &directory,
+                &format!("outside-{value}.parquet"),
+                &int_parquet_bytes(&[value]),
+                1,
+            ))
+            .unwrap();
     }
-    database.datastore.refresh_from_store().unwrap();
+    database
+        .runtime
+        .block_on(database.datastore.refresh_from_store())
+        .unwrap();
 
     database.compact("t", false);
 

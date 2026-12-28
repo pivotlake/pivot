@@ -1,4 +1,4 @@
-//! Which codec page bodies are compressed with.
+//! Select the page codec and compress page bodies into reusable buffers.
 
 use std::sync::OnceLock;
 
@@ -32,16 +32,47 @@ fn zstd_level() -> i32 {
     })
 }
 
-/// Compress one page body: LZ4 is the raw block format, one block per page;
-/// zstd is one frame per page. Only reachable with a codec [`page_codec`]
-/// hands out.
-pub(super) fn compress(codec: CompressionCodec, raw: &[u8]) -> WriteResult<Vec<u8>> {
-    Ok(match codec {
-        CompressionCodec::SNAPPY => snap::raw::Encoder::new().compress_vec(raw)?,
-        CompressionCodec::LZ4_RAW => lz4_flex::block::compress(raw),
-        CompressionCodec::ZSTD => zstd::bulk::compress(raw, zstd_level())?,
+/// Worst-case output size for a page body of `raw_len` bytes.
+pub(super) fn max_compressed_len(codec: CompressionCodec, raw_len: usize) -> usize {
+    match codec {
+        CompressionCodec::SNAPPY => snap::raw::max_compress_len(raw_len),
+        CompressionCodec::LZ4_RAW => lz4_flex::block::get_maximum_output_size(raw_len),
+        CompressionCodec::ZSTD => zstd::zstd_safe::compress_bound(raw_len),
         other => panic!("the writer has no encoder for {other}"),
-    })
+    }
+}
+
+/// Compresses page bodies, one after another.
+pub(super) struct PageCompressor {
+    /// Reuse Snappy’s match table across pages.
+    snappy: snap::raw::Encoder,
+}
+
+impl PageCompressor {
+    pub(super) fn new() -> Self {
+        Self {
+            snappy: snap::raw::Encoder::new(),
+        }
+    }
+
+    /// Write one page into a buffer sized by [`max_compressed_len`] and
+    /// return the number of bytes written.
+    pub(super) fn compress(
+        &mut self,
+        codec: CompressionCodec,
+        raw: &[u8],
+        compressed: &mut [u8],
+    ) -> WriteResult<usize> {
+        Ok(match codec {
+            CompressionCodec::SNAPPY => self.snappy.compress(raw, compressed)?,
+            CompressionCodec::LZ4_RAW => lz4_flex::block::compress_into(raw, compressed)
+                .expect("the output has room for the most lz4 can produce"),
+            CompressionCodec::ZSTD => {
+                zstd::bulk::compress_to_buffer(raw, compressed, zstd_level())?
+            }
+            other => panic!("the writer has no encoder for {other}"),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -71,7 +102,11 @@ mod tests {
             CompressionCodec::LZ4_RAW,
             CompressionCodec::ZSTD,
         ] {
-            let compressed = compress(codec, &raw).unwrap();
+            let mut compressed = vec![0; max_compressed_len(codec, raw.len())];
+            let compressed_len = PageCompressor::new()
+                .compress(codec, &raw, &mut compressed)
+                .unwrap();
+            compressed.truncate(compressed_len);
 
             let read = match codec {
                 CompressionCodec::SNAPPY => snap::raw::Decoder::new().decompress_vec(&compressed),

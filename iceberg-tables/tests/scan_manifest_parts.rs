@@ -8,17 +8,17 @@ mod support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, Scalar};
 use iceberg::spec::Transform;
 use iceberg_tables::Table;
 use iceberg_tables::files::data_files::AddedDataFile;
 use object_storage::{FileRef, ObjectPath};
-use parquet_engine::FileStats;
+use parquet_engine::{FileStats, PushedPredicate};
 use planner::expression::{Compare, CompareType, Expression, Ref};
 use planner::types::Type;
 use support::{
-    append, column, create_partitioned_table, create_table_of, int_scalar, load, repartition,
-    selected, v_equals,
+    Fixture, append, column, create_partitioned_table, create_table_of, int_scalar, load,
+    repartition, selected, v_equals,
 };
 
 /// The filter `w = value`, on the second column of a table of `v` and `w`.
@@ -51,21 +51,120 @@ fn entry_of_v_and_w(name: &str, v: i64, w: i64) -> AddedDataFile {
             min_values: bounds.clone(),
             max_values: bounds,
             null_counts: HashMap::from([("v".to_string(), 0), ("w".to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }
 }
 
-#[test]
-fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
-    let (fixture, created) = create_partitioned_table();
+/// Write `name`, a Parquet file whose column `v` holds `values`, into the
+/// table's directory, and hand back its entry. The footer bounds `v` by the
+/// numbers among the values and counts no NaNs; the entry records no bounds
+/// and counts `nan_count` NaNs.
+fn write_file_of_floats(
+    fixture: &Fixture,
+    name: &str,
+    values: Vec<f64>,
+    nan_count: Option<i64>,
+) -> AddedDataFile {
+    let entry = AddedDataFile {
+        file: FileRef {
+            path: ObjectPath::new(format!("{name}.parquet")),
+            size: 0,
+        },
+        partition: None,
+        stats: Some(Arc::new(FileStats {
+            num_records: Some(values.len() as i64),
+            min_values: HashMap::new(),
+            max_values: HashMap::new(),
+            null_counts: HashMap::from([("v".to_string(), 0)]),
+            nan_counts: nan_count
+                .map(|nans| ("v".to_string(), nans))
+                .into_iter()
+                .collect(),
+        })),
+        sort_order_id: None,
+    };
+    fixture.write_rows(entry, Arc::new(Float64Array::from(values)))
+}
+
+/// How many files a scan of `table` for `v > 100` opens, and the name of
+/// the file of each row group its statistics leave to read.
+fn scan_above_hundred(table: &Table) -> (usize, Vec<String>) {
+    let hundred: ArrayRef = Arc::new(Float64Array::from(vec![100.0]));
+    let above_hundred = Expression::Compare(Compare {
+        left: Box::new(Expression::Ref(Ref {
+            column_idx: 0,
+            return_type: Type::Float64,
+            name: None,
+        })),
+        right: Box::new(Expression::Constant(Scalar::new(hundred))),
+        compare_type: CompareType::Greater,
+        return_type: Type::Boolean,
+    });
+    let predicates = PushedPredicate::from_filter(&above_hundred);
+    let scan = table.select_scan(&[above_hundred]).unwrap();
+    let kept = scan.row_groups.prune_row_groups(&predicates);
+    let names = kept.row_groups().iter().map(|row_group| {
+        let location = row_group.open_file.location();
+        location.rsplit('/').next().unwrap().to_string()
+    });
+    (scan.files_selected, names.collect())
+}
+
+#[tokio::test]
+async fn a_row_group_whose_nans_nobody_counted_is_kept_for_a_filter_a_nan_may_satisfy() {
+    let (fixture, created) = create_table_of(&[column("v", Type::Float64)], &[], &[]).await;
+    let uncounted = write_file_of_floats(&fixture, "uncounted", vec![1.0, f64::NAN], None);
+    append(&created, vec![uncounted]).await;
+
+    let (files_opened, row_groups_kept) = scan_above_hundred(&load(&fixture));
+
+    assert_eq!(files_opened, 1);
+    assert_eq!(row_groups_kept, ["uncounted.parquet"]);
+}
+
+#[tokio::test]
+async fn row_groups_are_skipped_by_their_bounds_where_every_selected_file_counts_no_nan() {
+    let (fixture, created) = create_table_of(&[column("v", Type::Float64)], &[], &[]).await;
+    let entries = vec![
+        write_file_of_floats(&fixture, "first", vec![1.0], Some(0)),
+        write_file_of_floats(&fixture, "second", vec![2.0], Some(0)),
+    ];
+    append(&created, entries).await;
+
+    let (files_opened, row_groups_kept) = scan_above_hundred(&load(&fixture));
+
+    assert_eq!(files_opened, 2);
+    assert_eq!(row_groups_kept, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn one_selected_file_whose_nans_nobody_counted_keeps_the_row_groups_of_every_file() {
+    let (fixture, created) = create_table_of(&[column("v", Type::Float64)], &[], &[]).await;
+    let entries = vec![
+        write_file_of_floats(&fixture, "counted", vec![1.0], Some(0)),
+        write_file_of_floats(&fixture, "uncounted", vec![1.0, f64::NAN], None),
+    ];
+    append(&created, entries).await;
+
+    let (files_opened, row_groups_kept) = scan_above_hundred(&load(&fixture));
+
+    assert_eq!(files_opened, 2);
+    assert_eq!(row_groups_kept, ["counted.parquet", "uncounted.parquet"]);
+}
+
+#[tokio::test]
+async fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
+    let (fixture, created) = create_partitioned_table().await;
     append(
         &created,
         vec![
             fixture.write_file("seven", 7),
             fixture.write_file("nine", 9),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     selected(&opened, &[]);
     fixture.delete_data_manifests(&opened);
@@ -75,16 +174,17 @@ fn a_second_scan_of_every_partition_reads_no_manifest_that_holds_several() {
     assert_eq!(files, ["seven.parquet", "nine.parquet"]);
 }
 
-#[test]
-fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held() {
-    let (fixture, created) = create_partitioned_table();
+#[tokio::test]
+async fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held() {
+    let (fixture, created) = create_partitioned_table().await;
     append(
         &created,
         vec![
             fixture.write_file("seven", 7),
             fixture.write_file("nine", 9),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     selected(&opened, &v_equals(7));
     fixture.delete_data_manifests(&opened);
@@ -94,17 +194,18 @@ fn a_scan_of_one_partition_leaves_the_files_of_the_others_in_its_manifest_held()
     assert_eq!(files, ["nine.parquet"]);
 }
 
-#[test]
-fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
+#[tokio::test]
+async fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
     let columns = [column("v", Type::Int64), column("w", Type::Int64)];
-    let (fixture, created) = create_table_of(&columns, &[], &[]);
+    let (fixture, created) = create_table_of(&columns, &[], &[]).await;
     append(
         &created,
         vec![
             entry_of_v_and_w("low", 1, 10),
             entry_of_v_and_w("high", 2, 20),
         ],
-    );
+    )
+    .await;
     let opened = load(&fixture);
     opened.select_scan(&v_equals(5)).unwrap();
     fixture.delete_data_manifests(&opened);
@@ -114,10 +215,10 @@ fn a_scan_filtered_on_a_column_no_scan_compared_before_reads_no_manifest() {
     assert!(selection.row_groups.row_groups().is_empty());
 }
 
-#[test]
-fn a_version_under_another_partition_spec_scans_through_the_parts_an_earlier_one_read() {
-    let (fixture, created) = create_partitioned_table();
-    let written = append(&created, vec![fixture.write_file("seven", 7)]);
+#[tokio::test]
+async fn a_version_under_another_partition_spec_scans_through_the_parts_an_earlier_one_read() {
+    let (fixture, created) = create_partitioned_table().await;
+    let written = append(&created, vec![fixture.write_file("seven", 7)]).await;
     written.select_scan(&[]).unwrap();
     let repartitioned = repartition(&fixture, &[("v", "v_bucket", Transform::Bucket(4))]);
     fixture.delete_data_manifests(&repartitioned);
@@ -135,11 +236,11 @@ fn list_manifest_paths(table: &Table) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others_held() {
-    let (fixture, created) = create_partitioned_table();
-    let first = append(&created, vec![fixture.write_file("seven", 7)]);
-    let second = append(&first, vec![fixture.write_file("nine", 9)]);
+#[tokio::test]
+async fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others_held() {
+    let (fixture, created) = create_partitioned_table().await;
+    let first = append(&created, vec![fixture.write_file("seven", 7)]).await;
+    let second = append(&first, vec![fixture.write_file("nine", 9)]).await;
     selected(&second, &[]);
     let manifests = list_manifest_paths(&second);
     let forgotten = fixture.location.find_path_for_uri(&manifests[0]).unwrap();
@@ -152,10 +253,10 @@ fn forgetting_a_manifest_leaves_no_part_of_it_cached_and_the_parts_of_the_others
     assert!(!second.list_cached_manifest_parts(&manifests[1]).is_empty());
 }
 
-#[test]
-fn a_forgotten_manifest_is_read_again() {
-    let (fixture, created) = create_partitioned_table();
-    let written = append(&created, vec![fixture.write_file("seven", 7)]);
+#[tokio::test]
+async fn a_forgotten_manifest_is_read_again() {
+    let (fixture, created) = create_partitioned_table().await;
+    let written = append(&created, vec![fixture.write_file("seven", 7)]).await;
     written.select_scan(&[]).unwrap();
     let manifests = list_manifest_paths(&written);
     let forgotten = fixture.location.find_path_for_uri(&manifests[0]).unwrap();

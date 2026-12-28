@@ -18,14 +18,14 @@ use duckdb_planner::handle::{
     CopyFromStdin as CopyFromStdinView, CreateSchema as CreateSchemaView,
     CreateTable as CreateTableView, CreateUser as CreateUserView, Distinct as DistinctView,
     Drop as DropView, Expr, Expression as DuckExpression, Filter as FilterView,
-    Insert as InsertView, Limit as LimitView, OrderBy as OrderByView, OrderKey,
-    Projection as ProjectionView, Reset as ResetView, RunningFrame, Set as SetView,
-    TableFunctionScan as TableFunctionScanView, TableScan as TableScanView, TopN as TopNView,
-    Unnest as UnnestView, UnnestedList as UnnestedListView, Values as ValuesView,
-    Window as WindowView,
+    Insert as InsertView, Limit as LimitView, LogicalOp, Operator as DuckOperator,
+    OrderBy as OrderByView, OrderKey, Projection as ProjectionView, Reset as ResetView,
+    RunningFrame, Set as SetView, TableFunctionScan as TableFunctionScanView,
+    TableScan as TableScanView, TopN as TopNView, Unnest as UnnestView,
+    UnnestedList as UnnestedListView, Values as ValuesView, Window as WindowView,
 };
 
-use super::{BuildCtx, build_scan_columns};
+use super::{BuildCtx, build_pushed_conditions, build_scan_columns};
 use crate::catalog::{
     BoundTable, Column, CreateSchemaRequest, CreateTableRequest, DropTableRequest,
     DuckDBTableAdapter,
@@ -33,13 +33,15 @@ use crate::catalog::{
 use crate::dynamic_filter::JoinFilterScanInfo;
 use crate::expression::{Error as ExpressionError, Expression, Ref};
 use crate::operator::{
-    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Distinct,
-    DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
+    Aggregate, Compact, CopyFormat, CopyFromStdin, CreateSchema, CreateTable, CreateUser, Delete,
+    Distinct, DropTable, Error as OperatorError, Filter, Input, Insert, Limit, Operator, OrderBy,
     OrderByDirection, OrderByNode, Projection, SetVariable, TableFunctionScan, TopN, Unnest,
     UnnestedList, Values, Window, WindowFunction,
 };
 use crate::plan::PlanNode;
-use crate::types::{Type, build_scalar_value, physical_arrow_type, type_from_logical};
+use crate::types::{
+    Type, build_scalar_value, physical_arrow_type, sql_type_name, type_from_logical,
+};
 
 impl Projection {
     pub(crate) fn from_handle(view: ProjectionView<'_>) -> Result<Projection, OperatorError> {
@@ -101,9 +103,80 @@ impl Insert {
         }
         let column_map = view.column_map()?;
         let table = bind_table(*view.take_table()?);
+        refuse_write_to_unreadable_columns(&table.columns())?;
         let column_list = build_column_list_projection(&column_map, &table.columns())?;
         Ok((Insert { table }, column_list))
     }
+}
+
+impl Delete {
+    /// Build the DELETE whose rows `source`, the operator under it, reads:
+    /// the target's scan, or a filter over it. The conditions of the WHERE
+    /// clause are split between the two.
+    pub(super) fn from_source(source: LogicalOp<'_>) -> Result<Delete, OperatorError> {
+        let (filter, scan) = match source.operator()? {
+            DuckOperator::Filter(filter) => (Some(filter), source.child(0)?.operator()?),
+            scan => (None, scan),
+        };
+        let DuckOperator::TableScan(scan) = scan else {
+            return Err(OperatorError::Unsupported(
+                "DELETE does not support USING, nor a WHERE clause with a subquery, a long IN \
+                 list or a condition that is never true"
+                    .to_string(),
+            ));
+        };
+        // The scan under a DELETE is of the table it deletes from.
+        let table = bind_table(*scan.take_table()?);
+        let table_columns = table.columns();
+        let mut conditions = build_pushed_conditions(scan.pushed_conditions()?)?;
+        let mut read_columns =
+            resolve_table_columns(&mut conditions, &scan.storage_columns()?, &table_columns)?;
+        if let Some(filter) = filter {
+            let scanned_columns: Vec<usize> = scan
+                .output_columns()?
+                .into_iter()
+                .map(|(column_idx, _, _)| column_idx)
+                .collect();
+            let mut filter_conditions = Filter::from_handle(filter)?.conditions;
+            read_columns.extend(resolve_table_columns(
+                &mut filter_conditions,
+                &scanned_columns,
+                &table_columns,
+            )?);
+            conditions.extend(filter_conditions);
+        }
+        refuse_scan_of_unreadable_columns(&table_columns, read_columns)?;
+        Ok(Delete { table, conditions })
+    }
+}
+
+/// Point the column references of `conditions`, positions in
+/// `scanned_columns`, at the table's own columns, and return those columns.
+/// Each is named too, so that the table can tell at the commit whether the
+/// column is still the one the statement was written about.
+fn resolve_table_columns(
+    conditions: &mut [Expression],
+    scanned_columns: &[usize],
+    table_columns: &[Column],
+) -> Result<Vec<usize>, OperatorError> {
+    let mut read_columns = Vec::new();
+    for condition in conditions {
+        condition.visit_column_refs_mut(&mut |column| {
+            column.column_idx = scanned_columns[column.column_idx];
+            let table_column = table_columns.get(column.column_idx);
+            column.name = table_column.map(|table_column| table_column.name.clone());
+            read_columns.push(column.column_idx);
+        });
+    }
+    if read_columns
+        .iter()
+        .any(|column_idx| *column_idx >= table_columns.len())
+    {
+        return Err(OperatorError::Unsupported(
+            "DELETE can only filter on the table's own columns".to_string(),
+        ));
+    }
+    Ok(read_columns)
 }
 
 /// Reshape the child of an `INSERT INTO t (b, a) ...`, which emits only the
@@ -630,9 +703,12 @@ impl Input {
             }),
             None => None,
         };
+        let table = bind_table(*scan.take_table()?);
+        refuse_scan_of_unreadable_columns(&table.columns(), scan.storage_columns()?)?;
+        let output_columns = scan.output_columns()?;
         Ok(Input {
-            table: bind_table(*scan.take_table()?),
-            columns: build_scan_columns(scan.output_columns()?)?,
+            table,
+            columns: build_scan_columns(output_columns)?,
             dynamic_filters: scan
                 .dynamic_filters()?
                 .into_iter()
@@ -666,10 +742,15 @@ impl TableFunctionScan {
             )));
         }
         let bound_table = bind_table(*view.bound_table()?);
+        let output_columns = view.output_columns()?;
+        refuse_scan_of_unreadable_columns(
+            &bound_table.columns(),
+            output_columns.iter().map(|(column_idx, _, _)| *column_idx),
+        )?;
         Ok(TableFunctionScan::new(
             view.function_name()?,
             view.params()?,
-            build_scan_columns(view.output_columns()?)?,
+            build_scan_columns(output_columns)?,
             bound_table,
             view.dynamic_filters()?
                 .into_iter()
@@ -768,6 +849,7 @@ impl Compact {
 impl CopyFromStdin {
     pub(crate) fn from_handle(view: CopyFromStdinView<'_>) -> Result<CopyFromStdin, OperatorError> {
         let table = bind_table(*view.take_table()?);
+        refuse_write_to_unreadable_columns(&table.columns())?;
         let columns = view.column_indexes()?;
         // Formats are case-insensitive; canonicalize before interpreting.
         let format = view.format()?.map(|format| format.to_lowercase());
@@ -808,6 +890,57 @@ fn build_orders(keys: Vec<OrderKey<'_>>) -> Result<Vec<OrderByNode>, ExpressionE
             })
         })
         .collect()
+}
+
+/// Refuse a scan that reads a column of a type no scan decodes (see
+/// [`Type::is_scannable`]), naming the column. `read_columns` are positions
+/// in `table_columns`; a position past them is a virtual column, which is not
+/// a stored one.
+pub(super) fn refuse_scan_of_unreadable_columns(
+    table_columns: &[Column],
+    read_columns: impl IntoIterator<Item = usize>,
+) -> Result<(), OperatorError> {
+    for column_idx in read_columns {
+        let Some(column) = table_columns.get(column_idx) else {
+            continue;
+        };
+        if !column.col_type.is_scannable() {
+            return Err(OperatorError::Unsupported(format!(
+                "column \"{}\" has type {}, which Pivot cannot read yet; \
+                 the table's other columns can be queried",
+                column.name,
+                sql_type_name(&column.col_type)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an insert whose target table holds a column no writer encodes.
+/// This takes the insert's table, so it is only for an insert that is not
+/// going to be built.
+pub(super) fn refuse_insert_into_unwritable_table(
+    view: InsertView<'_>,
+) -> Result<(), OperatorError> {
+    let table = bind_table(*view.take_table()?);
+    refuse_write_to_unreadable_columns(&table.columns())
+}
+
+/// Refuse a statement that writes rows to a table holding a column of a type
+/// no writer encodes, naming the column.
+fn refuse_write_to_unreadable_columns(table_columns: &[Column]) -> Result<(), OperatorError> {
+    match table_columns
+        .iter()
+        .find(|column| !column.col_type.is_scannable())
+    {
+        Some(column) => Err(OperatorError::Unsupported(format!(
+            "cannot write to a table whose column \"{}\" has type {}, \
+             which Pivot cannot write yet",
+            column.name,
+            sql_type_name(&column.col_type)
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Resolve a bound catalog entry into the Pivot [`BoundTable`] it wraps.

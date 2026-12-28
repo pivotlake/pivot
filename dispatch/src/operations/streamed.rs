@@ -90,7 +90,7 @@ impl<T> Clone for ChannelSourceFactory<T> {
 impl<T: Send> ChannelSourceFactory<T> {
     /// Build the producer and per-worker-source halves. `wakers` must be the
     /// worker pool's waker set, so pushes reach parked workers.
-    pub(crate) fn new(
+    pub fn new(
         capacity: usize,
         on_claim: Box<dyn Fn() + Send + Sync>,
         wakers: WakerSet,

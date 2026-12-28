@@ -112,7 +112,7 @@ async fn queries_bind_tables_by_datastore_name() {
     )
     .unwrap();
 
-    let port = start_server(64, move |dispatch| {
+    let port = start_server(64, async move |dispatch| {
         let config = Config::open(&config_path).unwrap();
         let Some(MetastoreStore::File { path }) = config.metastore else {
             panic!("the config names its metastore file");
@@ -125,7 +125,10 @@ async fn queries_bind_tables_by_datastore_name() {
             )
             .unwrap(),
         );
-        let datastores = metastore.open_datastores(dispatch.dispatcher()).unwrap();
+        let datastores = metastore
+            .open_datastores(dispatch.dispatcher())
+            .await
+            .unwrap();
         CatalogFixture::new(Arc::new(
             PivotCatalog::new(
                 datastores,

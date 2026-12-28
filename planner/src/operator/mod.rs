@@ -22,6 +22,7 @@ mod create_schema;
 mod create_table;
 mod create_user;
 mod cte;
+mod delete;
 mod distinct;
 mod drop_table;
 mod dummy_scan;
@@ -51,6 +52,7 @@ pub use create_schema::CreateSchema;
 pub use create_table::CreateTable;
 pub use create_user::CreateUser;
 pub use cte::{Cte, CteScan};
+pub use delete::Delete;
 pub use distinct::Distinct;
 pub use drop_table::DropTable;
 pub use dummy_scan::DummyScan;
@@ -108,6 +110,9 @@ pub enum Operator {
     Input(Input),
     Values(Values),
     Insert(Insert),
+    /// `DELETE FROM <table> [WHERE ...]`: compiles into a dataflow that stages
+    /// the removal, which the transaction's commit performs.
+    Delete(Delete),
     /// A scan over a table-valued function (e.g. `generate_series`).
     TableFunctionScan(TableFunctionScan),
     Projection(Projection),
@@ -238,7 +243,8 @@ impl Operator {
             // speaks for the output.
             Operator::UnionAll(_) => Ok(inputs[0].clone()),
             // Statements, not queries: no result columns.
-            Operator::CreateTable(_)
+            Operator::Delete(_)
+            | Operator::CreateTable(_)
             | Operator::CreateSchema(_)
             | Operator::DropTable(_)
             | Operator::CreateUser(_)
@@ -348,7 +354,8 @@ impl Operator {
             Operator::UnionAll(_) => (0..inputs[0].len())
                 .map(|column| inputs.iter().any(|input| input[column]))
                 .collect(),
-            Operator::CreateTable(_)
+            Operator::Delete(_)
+            | Operator::CreateTable(_)
             | Operator::CreateSchema(_)
             | Operator::DropTable(_)
             | Operator::CreateUser(_)
@@ -372,6 +379,7 @@ impl fmt::Display for Operator {
             Operator::Input(i) => write!(f, "{i}"),
             Operator::Values(v) => write!(f, "{v}"),
             Operator::Insert(i) => write!(f, "{i}"),
+            Operator::Delete(d) => write!(f, "{d}"),
             Operator::TableFunctionScan(t) => write!(f, "{t}"),
             Operator::Projection(p) => write!(f, "{p}"),
             Operator::OrderBy(o) => write!(f, "{o}"),

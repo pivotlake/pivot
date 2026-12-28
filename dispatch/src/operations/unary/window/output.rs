@@ -57,7 +57,7 @@
 //!   bucket read the same runs.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
@@ -72,37 +72,14 @@ use crate::gather_barrier::GatherBarrier;
 use crate::memory::SlabAllocator;
 use crate::operations::channels::Sender;
 use crate::operations::unary;
-use crate::operations::unary::order_by::{
-    KWayMergePlan, KWayMergeTask, MergeRun, MergedOutput, RunSampler,
-};
-use crate::operations::unary::order_by_limit::OrderBy;
+use crate::operations::unary::order_by::{KWayMergePlan, KWayMergeTask, MergeRun, MergedOutput};
 use crate::operations::unary::pipeline_breaker::{OutputStatus, Outputter};
 use crate::waker::waker_set;
-
-/// A run of a bucket with the number it is known by in the workers' sample
-/// (see [`RunSampler`]).
-pub struct NumberedRun {
-    pub run: MergeRun,
-    pub run_number: u32,
-}
-
-/// What one worker hands over for one bucket when it has finished consuming.
-pub struct WorkerBucketRuns {
-    pub runs: Vec<NumberedRun>,
-    /// The rows the worker sampled of these runs, as runs of sampled rows:
-    /// one run when the worker sorted them together, and otherwise a run for
-    /// each of `runs`. Empty for a window without a sort key.
-    pub sample_runs: Vec<MergeRun>,
-}
 
 /// One unit of output-phase work.
 enum BucketTask {
     /// Plan the merge of the runs of the bucket with this index.
     PlanMerge(usize),
-    /// Produce one slice of the merged sample of the runs of the bucket with
-    /// this index. A bucket with many rows or many runs has its sample
-    /// merged before its merge is planned.
-    MergeSampleSlice(usize, KWayMergeTask),
     /// Produce one slice of a bucket's merged output.
     MergeSlice(KWayMergeTask),
 }
@@ -172,20 +149,7 @@ pub struct SharedBuckets {
     /// grows with the number of workers times the number of buckets, and
     /// each one reads only runs it wrote itself. Workers add to a bucket at
     /// once without waiting for each other.
-    runs_by_bucket: Box<[SegQueue<NumberedRun>]>,
-    /// Per bucket, the rows that the workers sampled of their runs of the
-    /// bucket, as the runs of sampled rows the workers handed over. Together
-    /// they hold a sample of every run of the bucket.
-    sample_runs_by_bucket: Box<[SegQueue<MergeRun>]>,
-    /// Per bucket, its runs while the workers merge the sample of them. Only
-    /// a bucket whose merge takes its boundaries from the sample puts its
-    /// runs here.
-    runs_awaiting_sample: Box<[Mutex<Option<Vec<NumberedRun>>>]>,
-    /// Per node, the slices of sample merges that wait to be run, each with
-    /// the bucket whose sample it merges.
-    sample_slices_by_node: Box<[Injector<(usize, KWayMergeTask)>]>,
-    /// The sort key of the rows the workers sample of their runs.
-    sample_sort_key: Arc<[OrderBy]>,
+    runs_by_bucket: Box<[SegQueue<MergeRun>]>,
     /// Counts the workers that have added their runs. The last one queues
     /// the buckets' merges.
     workers_arrived: GatherBarrier<()>,
@@ -203,10 +167,6 @@ impl SharedBuckets {
     pub fn new(layout: &WindowLayout, topology: Topology) -> Self {
         Self {
             runs_by_bucket: (0..layout.bucket_count).map(|_| SegQueue::new()).collect(),
-            sample_runs_by_bucket: (0..layout.bucket_count).map(|_| SegQueue::new()).collect(),
-            runs_awaiting_sample: (0..layout.bucket_count).map(|_| Mutex::new(None)).collect(),
-            sample_slices_by_node: (0..topology.node_count).map(|_| Injector::new()).collect(),
-            sample_sort_key: RunSampler::build_sample_order_by(&layout.sort_key).into(),
             workers_arrived: GatherBarrier::new(topology.total_workers()),
             unplanned_by_node: (0..topology.node_count).map(|_| Injector::new()).collect(),
             planned_by_node: (0..topology.node_count)
@@ -217,16 +177,6 @@ impl SharedBuckets {
         }
     }
 
-    /// How many workers run the operator.
-    pub fn worker_count(&self) -> usize {
-        self.topology.total_workers()
-    }
-
-    /// The sort key of the rows the workers sample of their runs.
-    pub fn sample_sort_key(&self) -> &[OrderBy] {
-        &self.sample_sort_key
-    }
-
     /// The node that `bucket` is given to (see the module docs).
     pub fn find_node_of_bucket(&self, bucket: usize) -> usize {
         bucket % self.topology.node_count
@@ -235,13 +185,10 @@ impl SharedBuckets {
     /// Hands over the runs per bucket of worker `worker_id`, which has
     /// finished consuming. The last worker to arrive starts the output
     /// phase.
-    pub fn arrive(&self, worker_id: usize, runs_by_bucket: Vec<WorkerBucketRuns>) {
+    pub fn arrive(&self, worker_id: usize, runs_by_bucket: Vec<Vec<MergeRun>>) {
         for (bucket, worker_runs) in runs_by_bucket.into_iter().enumerate() {
-            for sample_run in worker_runs.sample_runs {
-                self.sample_runs_by_bucket[bucket].push(sample_run);
-            }
-            for numbered_run in worker_runs.runs {
-                self.runs_by_bucket[bucket].push(numbered_run);
+            for run in worker_runs {
+                self.runs_by_bucket[bucket].push(run);
             }
         }
         self.workers_arrived
@@ -272,23 +219,8 @@ impl SharedBuckets {
         }
     }
 
-    /// Makes the slices of the sample merge of `bucket`, a bucket of node
-    /// `node_id`, available to the workers.
-    fn queue_sample_slices(
-        &self,
-        node_id: usize,
-        bucket: usize,
-        sample_slices: Vec<KWayMergeTask>,
-    ) {
-        for sample_slice in sample_slices {
-            self.sample_slices_by_node[node_id].push((bucket, sample_slice));
-            waker_set().notify_one_near(node_id);
-        }
-    }
-
     /// Takes a task for a worker on node `node_id`: a bucket to plan while
-    /// one waits, then a slice of a sample merge, which a bucket's merge
-    /// waits for, and a slice of a bucket's merge otherwise. Each is taken
+    /// one waits, and a slice of a bucket's merge otherwise. Each is taken
     /// from the worker's own node when it has one, otherwise from the first
     /// other node that does.
     fn claim_task(&self, node_id: usize) -> Option<BucketTask> {
@@ -302,18 +234,6 @@ impl SharedBuckets {
             while !unplanned.is_empty() {
                 match unplanned.steal() {
                     Steal::Success(bucket) => return Some(BucketTask::PlanMerge(bucket)),
-                    Steal::Retry => continue,
-                    Steal::Empty => break,
-                }
-            }
-        }
-        for node in nodes_from_own.clone() {
-            let sample_slices = &self.sample_slices_by_node[node];
-            while !sample_slices.is_empty() {
-                match sample_slices.steal() {
-                    Steal::Success((bucket, sample_slice)) => {
-                        return Some(BucketTask::MergeSampleSlice(bucket, sample_slice));
-                    }
                     Steal::Retry => continue,
                     Steal::Empty => break,
                 }
@@ -398,15 +318,6 @@ impl WindowOutputter {
     ) -> unary::Result<()> {
         match task {
             BucketTask::PlanMerge(bucket) => self.plan_bucket_merge(bucket, sender)?,
-            BucketTask::MergeSampleSlice(bucket, sample_slice) => {
-                let allocator = self
-                    .allocator
-                    .get_or_insert_with(|| SlabAllocator::new(false));
-                // Only the slice that finishes last returns the sorted sample.
-                if let Some(sorted_sample) = sample_slice.execute(allocator)? {
-                    self.plan_bucket_merge_from_sorted_sample(bucket, sorted_sample, sender)?;
-                }
-            }
             BucketTask::MergeSlice(slice) => {
                 let allocator = self
                     .allocator
@@ -420,9 +331,7 @@ impl WindowOutputter {
         Ok(())
     }
 
-    /// Plans the merge of the runs of `bucket`, or, for a bucket whose merge
-    /// takes its boundaries from the workers' sample, the merge of that
-    /// sample, which comes first.
+    /// Plans the merge of the runs of `bucket`.
     fn plan_bucket_merge(
         &mut self,
         bucket: usize,
@@ -431,96 +340,11 @@ impl WindowOutputter {
         // Only this task takes the bucket's runs, and every worker added
         // its runs before the bucket was queued.
         let bucket_runs = &self.shared.runs_by_bucket[bucket];
-        let mut numbered_runs: Vec<NumberedRun> =
-            std::iter::from_fn(|| bucket_runs.pop()).collect();
-        // The workers arrive in any order, and a merge that reads its
-        // boundaries off the sample needs the runs in the order of their
-        // numbers.
-        numbered_runs.sort_by_key(|numbered_run| numbered_run.run_number);
-        let row_count = numbered_runs
-            .iter()
-            .map(|numbered_run| numbered_run.run.row_count())
-            .sum();
-        let node_count = self.shared.topology.node_count;
+        let runs: Vec<MergeRun> = std::iter::from_fn(|| bucket_runs.pop()).collect();
         // A bucket's merge tasks are run by the workers of the bucket's node.
-        let node_workers = self.shared.topology.workers_per_node;
-        // Without a sort key the runs are in no order: nothing is merged and
-        // nothing was sampled.
-        if self.layout.sort_key.is_empty()
-            || !KWayMergePlan::needs_sorted_sample(numbered_runs.len(), row_count)
-        {
-            // This bucket's merge does not use the samples of its runs. They
-            // are freed here, by the worker that plans the bucket, so that
-            // the workers share that work. Left where they are, the samples
-            // of every bucket would be freed by one thread when the operator
-            // is dropped, which took 1% of a partitioned window's time.
-            let unused_sample_runs = &self.shared.sample_runs_by_bucket[bucket];
-            while unused_sample_runs.pop().is_some() {}
-            let runs = numbered_runs
-                .into_iter()
-                .map(|numbered_run| numbered_run.run)
-                .collect();
-            let plan = KWayMergePlan::try_new(
-                self.layout.sort_key.clone(),
-                runs,
-                node_count,
-                node_workers,
-            )?;
-            return self.start_bucket_merge(bucket, plan, sender);
-        }
-
-        let bucket_sample_runs = &self.shared.sample_runs_by_bucket[bucket];
-        let sample_runs: Vec<MergeRun> = std::iter::from_fn(|| bucket_sample_runs.pop()).collect();
-        *self.shared.runs_awaiting_sample[bucket]
-            .lock()
-            .expect("no worker panics while it holds a bucket's runs") = Some(numbered_runs);
-        let sample_plan = KWayMergePlan::try_new(
-            self.shared.sample_sort_key.clone(),
-            sample_runs,
-            node_count,
-            node_workers,
-        )?;
-        match sample_plan {
-            KWayMergePlan::Empty => unreachable!("every run has a sampled row"),
-            KWayMergePlan::Identity(sorted_sample) => {
-                self.plan_bucket_merge_from_sorted_sample(bucket, sorted_sample, sender)
-            }
-            KWayMergePlan::Parallel(sample_slices) => {
-                let bucket_node = self.shared.find_node_of_bucket(bucket);
-                self.shared
-                    .queue_sample_slices(bucket_node, bucket, sample_slices);
-                Ok(())
-            }
-        }
-    }
-
-    /// Plans the merge of the runs of `bucket`, now that the workers' sample
-    /// of them is sorted, with the boundaries between the merge tasks read
-    /// off that sample.
-    fn plan_bucket_merge_from_sorted_sample(
-        &mut self,
-        bucket: usize,
-        sorted_sample: MergedOutput,
-        sender: &mut dyn Sender<RecordBatch>,
-    ) -> unary::Result<()> {
-        let numbered_runs = self.shared.runs_awaiting_sample[bucket]
-            .lock()
-            .expect("no worker panics while it holds a bucket's runs")
-            .take()
-            .expect("a bucket's sample is merged once, after its runs were set aside");
-        let run_numbers: Vec<u32> = numbered_runs
-            .iter()
-            .map(|numbered_run| numbered_run.run_number)
-            .collect();
-        let runs = numbered_runs
-            .into_iter()
-            .map(|numbered_run| numbered_run.run)
-            .collect();
-        let plan = KWayMergePlan::try_new_from_sorted_sample(
+        let plan = KWayMergePlan::try_new(
             self.layout.sort_key.clone(),
             runs,
-            &run_numbers,
-            &sorted_sample,
             self.shared.topology.node_count,
             self.shared.topology.workers_per_node,
         )?;

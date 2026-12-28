@@ -91,10 +91,21 @@ build_side() {
         # that cold runs on the full dataset execute (where IO waits exhaust
         # any spin budget), and records it deterministically instead of
         # drawing a timing-dependent mix per build.
-        LLVM_PROFILE_FILE="$pgo/%m-%p.profraw" PIVOT_SPIN_LIMIT=0 \
-            "target-client/release/pivot-bench" \
-            --server-bin "target-pgogen/$host_target/release/pivot" \
-            --source "$pgo_subset" --iterations 2 --skip-check >/dev/null
+        train_suite() {
+            LLVM_PROFILE_FILE="$pgo/%m-%p.profraw" PIVOT_SPIN_LIMIT=0 \
+                "target-client/release/pivot-bench" --suite "$1" \
+                --server-bin "target-pgogen/$host_target/release/pivot" \
+                --source "$pgo_subset" --iterations "$2" --skip-check >/dev/null
+        }
+        # The surrounding `if !` turns off `set -e`, so a failed run exits here.
+        train_suite clickbench 2 || exit 1
+        # Each side trains on its own tree's queries, which its server is sure
+        # to support. A tree that predates this suite trains without it.
+        if [[ -d grouped-min-max ]]; then
+            train_suite grouped-min-max 1 || exit 1
+        else
+            echo "$side server: its tree has no grouped-min-max suite, training without it"
+        fi
         "$llvm_profdata" merge -o "$pgo/merged.profdata" "$pgo"/*.profraw
         PGO_USE_TARGET_DIR=target-pgouse \
             just pgo-use-with "$pgo/merged.profdata" build --release -p bin --bin pivot --features unbounded-park

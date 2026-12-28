@@ -13,7 +13,7 @@ use crate::thrift::footer::Statistics;
 use crate::thrift::general::Encoding;
 use arrow_array::ArrayRef;
 use arrow_schema::SchemaRef;
-use dispatch::memory::{FileBytes, Slab};
+use dispatch::memory::FileBytes;
 use dispatch::{
     Identifier, KWayMergeTask, LocatedBatch, MergeRun, MergedOutput, NodeIdOutput, OrderBy,
     WorkerIdOutput,
@@ -34,10 +34,6 @@ pub(crate) struct FileAssemblyInfo {
     pub(crate) partition: Option<crate::PartitionValues>,
     /// What the file's rows are in order of; see [`AssembledFile::sorted_by`].
     pub(crate) sorted_by: Arc<[String]>,
-    /// Compressed row-group body target for compaction output; Parquet headers
-    /// and footers are excluded. `None` for INSERT. An individually oversized
-    /// row group remains one file.
-    pub(crate) max_file_size: Option<usize>,
 }
 
 /// A complete Parquet file and the metadata needed to add it to the table.
@@ -48,11 +44,11 @@ pub struct AssembledFile {
     pub bytes: FileBytes,
     /// Retained to avoid parsing the footer immediately after writing it.
     pub metadata: crate::thrift::footer::FileMetaData,
+    /// The file's page locations, retained for the same reason.
+    pub page_locations: crate::types::page_locations::FilePageLocations,
     pub partition: Option<crate::PartitionValues>,
-    /// The columns the file's rows are in order of, each ascending with NULLs
-    /// first, as the stages that ordered them report it: an INSERT's sort
-    /// columns, and a compaction's when every row it merged arrived in their
-    /// order. Empty for a file whose rows are in no such order.
+    /// INSERT sort columns in ascending order with NULLs first. Empty for
+    /// an unsorted file.
     pub sorted_by: Arc<[String]>,
 }
 
@@ -79,7 +75,6 @@ pub(crate) struct FilePlan {
     /// What the file's rows are in order of; see [`AssembledFile::sorted_by`].
     pub(crate) sorted_by: Arc<[String]>,
     pub(crate) target_rows_per_group: usize,
-    pub(crate) max_file_size: Option<usize>,
 }
 
 /// A file whose row order is final and ready for row-group planning.
@@ -238,7 +233,8 @@ pub(crate) struct EncodedPage {
     pub(crate) num_rows: i64,
     pub(crate) uncompressed_size: usize,
     pub(crate) header_len: usize,
-    pub(crate) bytes: Slab,
+    /// Header and body in file order. A large page can span several ring buffers.
+    pub(crate) bytes: FileBytes,
 }
 
 /// Encoded pages and footer data for one primitive Parquet leaf.
@@ -252,6 +248,17 @@ pub(crate) struct EncodedLeaf {
     /// The codec this leaf's pages were compressed with, which the footer
     /// records per column chunk.
     pub(crate) codec: CompressionCodec,
+}
+
+impl EncodedLeaf {
+    /// Pages arrive here in file order, with the optional dictionary first.
+    pub(super) fn with_pages(mut self, mut pages: Vec<EncodedPage>) -> Self {
+        if self.data_page_encoding == Encoding::RLE_DICTIONARY {
+            self.dictionary_page = Some(pages.remove(0));
+        }
+        self.data_pages = pages;
+        self
+    }
 }
 
 /// One fully encoded primitive leaf of one row group, on its way to the file's

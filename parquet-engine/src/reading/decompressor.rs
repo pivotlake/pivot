@@ -15,10 +15,10 @@ use crate::thrift::headers::PageHeader;
 use crate::thrift::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
 use crate::types::page::{CompressedPage, DataPage, DecompressedPage, DecompressedPageType};
 use bytes::Bytes;
-use dispatch::DefaultUnaryFactory;
 use dispatch::Sender;
 use dispatch::Unary;
-use dispatch::memory::{CacheKey, DecompressedPageMeta, memory_ctx};
+use dispatch::memory::{CacheKey, DecompressedPageMeta, Slab, SlabAllocator, memory_ctx};
+use dispatch::{Built, BuiltUnary, OperatorBuildContext, UnaryFactory};
 use snap::raw::Decoder;
 use thiserror::Error;
 use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
@@ -45,7 +45,20 @@ pub enum Error {
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Factory for creating [`Decompressor`] instances, one per worker thread.
-pub type DecompressorFactory = DefaultUnaryFactory<Decompressor>;
+pub struct DecompressorFactory {
+    pub use_page_cache: bool,
+}
+
+impl UnaryFactory<CompressedPage, DecompressedPage> for DecompressorFactory {
+    type Unary = Decompressor;
+
+    fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
+        Built::new(Decompressor {
+            use_page_cache: self.use_page_cache,
+            ..Decompressor::default()
+        })
+    }
+}
 
 /// Decompressor that converts [`CompressedPage`]s into [`DecompressedPage`]s,
 /// dispatching on each page's codec.
@@ -53,6 +66,9 @@ pub type DecompressorFactory = DefaultUnaryFactory<Decompressor>;
 /// Holds a reusable snappy decoder and zstd context to avoid per-page
 /// allocation of decoder state.
 pub struct Decompressor {
+    use_page_cache: bool,
+    /// Working memory for uncached pages, allocated only on first use.
+    page_allocator: Option<SlabAllocator>,
     snappy_decoder: Decoder,
     zstd_decoder: DCtx<'static>,
 }
@@ -60,6 +76,8 @@ pub struct Decompressor {
 impl Default for Decompressor {
     fn default() -> Self {
         Self {
+            use_page_cache: true,
+            page_allocator: None,
             snappy_decoder: Decoder::new(),
             zstd_decoder: DCtx::create(),
         }
@@ -82,81 +100,18 @@ impl Decompressor {
         let data = if let Some(decompressed) = page.decompressed.take() {
             decompressed
         } else if page.codec == CompressionCodec::UNCOMPRESSED {
-            // Nothing to decode: forward the page's bytes zero-copy (they stay
-            // backed by the compressed cache), skipping the reservation and the
-            // decompressed cache entirely - caching a byte-identical copy of
-            // already-resident bytes would be pure waste.
+            // The input buffers already contain the decoded bytes.
             let written: usize = page.data.iter().map(|b| b.len()).sum();
             let expected = page.header.uncompressed_page_size as usize;
             if written != expected {
                 return Err(Error::DecompressedLength { written, expected });
             }
             std::mem::take(&mut page.data)
+        } else if page.header.uncompressed_page_size == 0 {
+            // An unused dictionary can have no entries. Codecs reject empty output.
+            Vec::new()
         } else {
-            // The decompressed bytes depend only on the compressed input, not on the
-            // per-query filter mask, so a cache hit reuses them across queries; the
-            // mask is attached to the `DataPage` below either way.
-            let key = CacheKey::new(
-                page.row_group.get_metadata().open_file.clone(),
-                page.file_offset,
-                page.span,
-            );
-            let cache = &memory_ctx().page_caches().decompressed;
-            match cache.get(&key) {
-                Some(cached) => cached.data,
-                // An empty page decompresses to no bytes, and the decoders
-                // reject zero input/output buffers. This happens for the
-                // dictionary page of an all-null column, e.g. the unused `value`
-                // fallback leaf of a shredded variant path (every value went to
-                // its typed leaf). Nothing to cache either.
-                None if page.header.uncompressed_page_size == 0 => Vec::new(),
-                None => {
-                    // Decompress straight into the cache's fill region and
-                    // publish. The header is stored alongside the bytes, opaque
-                    // to the cache, so a later range lookup can hand a caller a
-                    // full page without touching disk (see
-                    // `requests::parse_page_header`).
-                    let uncompressed_size = page.header.uncompressed_page_size as usize;
-                    let input: Vec<&[u8]> = page.data.iter().map(|b: &Bytes| b.as_ref()).collect();
-                    let header = serialize_header(&page.header);
-                    let live_pages = page
-                        .row_group
-                        .get_metadata()
-                        .live_decompressed_pages
-                        .clone();
-                    let codec = page.codec;
-                    let snappy_decoder = &mut self.snappy_decoder;
-                    let zstd_decoder = &mut self.zstd_decoder;
-                    let decompressed_page = cache.insert(key, |fill| {
-                        let mut slabs = fill.get_bytes(uncompressed_size);
-                        let mut outputs: Vec<&mut [u8]> =
-                            slabs.iter_mut().map(|slab| slab.as_mut_slice()).collect();
-                        let written = match codec {
-                            CompressionCodec::SNAPPY => {
-                                snappy_decoder.decompress_scattered(&input, outputs)?
-                            }
-                            CompressionCodec::LZ4_RAW => {
-                                lz4_flex::block::decompress_scattered(&input, &mut outputs)?
-                            }
-                            CompressionCodec::ZSTD => {
-                                decompress_zstd_scattered(zstd_decoder, &input, &mut outputs)?
-                            }
-                            // UNCOMPRESSED took the zero-copy passthrough above.
-                            other => return Err(Error::UnsupportedCodec(other)),
-                        };
-                        // Verify the decoded byte count against the footer's
-                        // recorded size before publishing anything.
-                        if written != uncompressed_size {
-                            return Err(Error::DecompressedLength {
-                                written,
-                                expected: uncompressed_size,
-                            });
-                        }
-                        Ok(DecompressedPageMeta::new(header, live_pages))
-                    })?;
-                    decompressed_page.data
-                }
-            }
+            self.decompress_body(&page)?
         };
 
         let payload = if is_dict {
@@ -180,6 +135,59 @@ impl Decompressor {
             idx: page.page_idx,
             first_row: page.first_row,
         })
+    }
+
+    fn decompress_body(&mut self, page: &CompressedPage) -> Result<Vec<Bytes>> {
+        let size = page.header.uncompressed_page_size as usize;
+        if !self.use_page_cache {
+            let allocator = self
+                .page_allocator
+                .get_or_insert_with(|| SlabAllocator::new(false));
+            let mut slabs = allocator.get_aligned_slabs(size, 1);
+            self.decode_into(page, &mut slabs)?;
+            return Ok(slabs
+                .into_iter()
+                .map(|slab| Bytes::from_owner(slab.freeze()))
+                .collect());
+        }
+
+        // Another worker may have filled the cache while this read was in flight.
+        let metadata = page.row_group.get_metadata();
+        let key = CacheKey::new(metadata.open_file.clone(), page.file_offset, page.span);
+        let cache = &memory_ctx().page_caches().decompressed;
+        if let Some(cached) = cache.get(&key) {
+            return Ok(cached.data);
+        }
+        let cached = cache.insert(key, |fill| {
+            self.decode_into(page, &mut fill.get_bytes(size))?;
+            Ok::<_, Error>(DecompressedPageMeta::new(
+                serialize_header(&page.header),
+                metadata.live_decompressed_pages.clone(),
+            ))
+        })?;
+        Ok(cached.data)
+    }
+
+    fn decode_into(&mut self, page: &CompressedPage, slabs: &mut [Slab]) -> Result<()> {
+        let input: Vec<&[u8]> = page.data.iter().map(Bytes::as_ref).collect();
+        let mut outputs: Vec<_> = slabs.iter_mut().map(Slab::as_mut_slice).collect();
+        let written = match page.codec {
+            CompressionCodec::SNAPPY => {
+                self.snappy_decoder.decompress_scattered(&input, outputs)?
+            }
+            CompressionCodec::LZ4_RAW => {
+                lz4_flex::block::decompress_scattered(&input, &mut outputs)?
+            }
+            CompressionCodec::ZSTD => {
+                decompress_zstd_scattered(&mut self.zstd_decoder, &input, &mut outputs)?
+            }
+            other => return Err(Error::UnsupportedCodec(other)),
+        };
+        let expected = page.header.uncompressed_page_size as usize;
+        if written != expected {
+            return Err(Error::DecompressedLength { written, expected });
+        }
+        Ok(())
     }
 }
 

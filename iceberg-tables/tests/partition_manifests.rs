@@ -22,23 +22,25 @@ use support::{
 /// entry admits the partition 2, of which it holds none; the one before it
 /// holds files of the partitions 2 and 3; the oldest holds one file, of the
 /// partition 2, which its entry names.
-fn create_table_of_three_manifests() -> (Fixture, Table) {
-    let (fixture, created) = create_partitioned_table();
-    let oldest = append(&created, vec![fixture.write_file("two-a", 2)]);
+async fn create_table_of_three_manifests() -> (Fixture, Arc<Table>) {
+    let (fixture, created) = create_partitioned_table().await;
+    let oldest = append(&created, vec![fixture.write_file("two-a", 2)]).await;
     let middle = append(
         &oldest,
         vec![
             fixture.write_file("two-b", 2),
             fixture.write_file("three-b", 3),
         ],
-    );
+    )
+    .await;
     let newest = append(
         &middle,
         vec![
             fixture.write_file("one-c", 1),
             fixture.write_file("three-c", 3),
         ],
-    );
+    )
+    .await;
     (fixture, newest)
 }
 
@@ -56,9 +58,10 @@ fn v_at_least(value: i64) -> Vec<Expression> {
     })]
 }
 
-#[test]
-fn a_scan_of_the_partition_its_filter_names_selects_its_files_from_every_manifest_that_holds_one() {
-    let (fixture, _written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_scan_of_the_partition_its_filter_names_selects_its_files_from_every_manifest_that_holds_one()
+ {
+    let (fixture, _written) = create_table_of_three_manifests().await;
     let opened = load(&fixture);
 
     let files = selected(&opened, &v_equals(2));
@@ -66,9 +69,9 @@ fn a_scan_of_the_partition_its_filter_names_selects_its_files_from_every_manifes
     assert_eq!(files, ["two-b.parquet", "two-a.parquet"]);
 }
 
-#[test]
-fn a_scan_of_the_partitions_its_manifests_hold_selects_each_in_turn_manifest_by_manifest() {
-    let (fixture, _written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_scan_of_the_partitions_its_manifests_hold_selects_each_in_turn_manifest_by_manifest() {
+    let (fixture, _written) = create_table_of_three_manifests().await;
     let opened = load(&fixture);
 
     let files = selected(&opened, &v_at_least(2));
@@ -82,9 +85,9 @@ fn a_scan_of_the_partitions_its_manifests_hold_selects_each_in_turn_manifest_by_
     assert_eq!(files, expected);
 }
 
-#[test]
-fn a_scan_of_the_same_partitions_selects_the_same_files_once_their_manifests_were_read() {
-    let (fixture, _written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_scan_of_the_same_partitions_selects_the_same_files_once_their_manifests_were_read() {
+    let (fixture, _written) = create_table_of_three_manifests().await;
     let opened = load(&fixture);
     let first = selected(&opened, &v_at_least(2));
 
@@ -95,9 +98,10 @@ fn a_scan_of_the_same_partitions_selects_the_same_files_once_their_manifests_wer
     assert_eq!(again, first);
 }
 
-#[test]
-fn a_description_lists_the_files_manifest_by_manifest_and_a_manifests_partition_by_partition() {
-    let (fixture, _written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_description_lists_the_files_manifest_by_manifest_and_a_manifests_partition_by_partition()
+{
+    let (fixture, _written) = create_table_of_three_manifests().await;
     let opened = load(&fixture);
 
     let description = describe(&opened);
@@ -114,9 +118,9 @@ fn a_description_lists_the_files_manifest_by_manifest_and_a_manifests_partition_
     assert_eq!(paths, expected);
 }
 
-#[test]
-fn a_description_reads_each_manifest_once_when_nothing_is_cached() {
-    let (fixture, _written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_description_reads_each_manifest_once_when_nothing_is_cached() {
+    let (fixture, _written) = create_table_of_three_manifests().await;
     let faults = Arc::new(Faults::default());
     let opened = load_over_faulty_store(&fixture, &faults);
     fixture
@@ -132,9 +136,9 @@ fn a_description_reads_each_manifest_once_when_nothing_is_cached() {
     assert_eq!(requests.manifests_sourced, 3);
 }
 
-#[test]
-fn a_lookup_finds_a_partitions_files_in_every_manifest_that_holds_one() {
-    let (fixture, written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_lookup_finds_a_partitions_files_in_every_manifest_that_holds_one() {
+    let (fixture, written) = create_table_of_three_manifests().await;
     let partition = find_partition_holding(&written, "two-a.parquet");
     let opened = load(&fixture);
     let paths = ["two-a.parquet", "two-b.parquet", "three-b.parquet"].map(ObjectPath::new);
@@ -145,12 +149,13 @@ fn a_lookup_finds_a_partitions_files_in_every_manifest_that_holds_one() {
     assert_eq!(is_found, [true, true, false]);
 }
 
-#[test]
-fn a_merge_replaces_a_partitions_files_in_every_manifest_that_holds_one() {
-    let (fixture, written) = create_table_of_three_manifests();
+#[tokio::test]
+async fn a_merge_replaces_a_partitions_files_in_every_manifest_that_holds_one() {
+    let (fixture, written) = create_table_of_three_manifests().await;
     let merged_file = vec![fixture.write_file("two-merged", 2)];
 
     let merged = commit_replace(&written, &["two-a.parquet", "two-b.parquet"], merged_file)
+        .await
         .unwrap()
         .expect("no other writer");
 

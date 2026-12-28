@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Scalar, TimestampMicrosecondArray};
+use arrow_array::{Array, ArrayRef, Datum, Scalar, TimestampMicrosecondArray};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 
 use planner::expression::{CompareType, Expression, Function, JsonPath};
 use planner::types::{Type, UTC_TIMEZONE, physical_arrow_type};
 
-use super::row_group_stats::row_group_eliminated;
+use super::row_group_stats::{is_float_nan, row_group_eliminated};
 use super::types::leaves::{
     first_leaf, leaf_fields, variant_shredded_leaves, variant_value_leaf_is_semantically_null,
 };
@@ -154,11 +154,14 @@ impl PushedPredicate {
 }
 
 /// The equality predicates among `predicates`, in the shape a scan applies
-/// per row group (dictionary pruning and batch pre-filtering).
+/// per row group (dictionary pruning and batch pre-filtering). An equality
+/// with a NaN is left out: both compare with `==`, which is never true of a
+/// NaN, while SQL takes a NaN to equal itself.
 pub fn equality_predicates(predicates: &[PushedPredicate]) -> Vec<ScanEqualityPredicate> {
     predicates
         .iter()
         .filter(|predicate| matches!(predicate.compare_type, CompareType::Equal))
+        .filter(|predicate| is_float_nan(predicate.value.get().0) != Some(true))
         .map(|predicate| ScanEqualityPredicate {
             column_idx: predicate.column_idx,
             path: predicate.path.clone(),
@@ -173,7 +176,8 @@ impl ParquetTable {
     /// when every row group is removed.
     pub fn prune_row_groups(&self, predicates: &[PushedPredicate]) -> ParquetTable {
         let mut pruned = self.clone();
-        let mut pruner = StatisticsPruner::new(predicates);
+        let nan_free_columns = self.nan_free_columns();
+        let mut pruner = StatisticsPruner::new(predicates, &nan_free_columns);
         pruned.row_groups_mut().retain(|rg| !pruner.eliminates(rg));
         pruned
     }
@@ -189,7 +193,8 @@ impl ParquetTable {
         predicates: &[PushedPredicate],
         dispatcher: &DataFlowDispatcher,
     ) {
-        let mut pruner = StatisticsPruner::new(predicates);
+        let nan_free_columns = self.nan_free_columns();
+        let mut pruner = StatisticsPruner::new(predicates, &nan_free_columns);
         for row_group in self.row_groups() {
             if pruner.eliminates(row_group) {
                 dispatcher.report_planning_stat(ROW_GROUP_PRUNED_BY_STATISTICS, || {
@@ -203,6 +208,8 @@ impl ParquetTable {
 /// Tests row groups against the statistics of pushed predicates.
 struct StatisticsPruner<'predicates> {
     predicates: &'predicates [PushedPredicate],
+    /// The table's [`ParquetTable::nan_free_columns`].
+    nan_free_columns: &'predicates [bool],
     /// The first leaf of each column of the schema of the row group tested
     /// last. Row groups that share a schema share these, so they are counted
     /// once per schema.
@@ -210,9 +217,13 @@ struct StatisticsPruner<'predicates> {
 }
 
 impl<'predicates> StatisticsPruner<'predicates> {
-    fn new(predicates: &'predicates [PushedPredicate]) -> Self {
+    fn new(
+        predicates: &'predicates [PushedPredicate],
+        nan_free_columns: &'predicates [bool],
+    ) -> Self {
         Self {
             predicates,
+            nan_free_columns,
             first_leaves_of_schema: None,
         }
     }
@@ -239,8 +250,14 @@ impl<'predicates> StatisticsPruner<'predicates> {
             predicate
                 .leaf_for_row_group(row_group, first_leaves)
                 .is_some_and(|leaf| {
-                    row_group_eliminated(row_group, leaf, predicate.compare_type, &predicate.value)
-                        .unwrap_or(false)
+                    row_group_eliminated(
+                        row_group,
+                        leaf,
+                        self.nan_free_columns[predicate.column_idx],
+                        predicate.compare_type,
+                        &predicate.value,
+                    )
+                    .unwrap_or(false)
                 })
         })
     }

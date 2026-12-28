@@ -1,5 +1,6 @@
 //! Writing to a catalog table: the catalog as the keeper of the table's
-//! current version, an INSERT's target, and the commit that adds its files.
+//! current version, an INSERT's target and the commit that adds its files,
+//! and the commit a DELETE removes whole files with.
 //!
 //! The data files are written by the shared table crate's sink, through
 //! Pivot's own store with the credentials the catalog vended. The commit is
@@ -14,11 +15,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use catalog::{CommitAction, CommitQueue};
-use dispatch::RecordBatchOperatorSpec;
+use catalog::{CommitAction, CommitQueue, build_staging_spec};
+use dispatch::{DataFlowDispatcher, RecordBatchOperatorSpec};
 use iceberg::spec::{FormatVersion, Schema};
 use iceberg_tables::Table;
 use iceberg_tables::commit::COMMIT_RETRIES;
+use iceberg_tables::delete::DeleteOutcome;
 use iceberg_tables::files::data_files::AddedDataFile;
 use iceberg_tables::io::sink::InsertTarget;
 use iceberg_tables::metadata::layout::DATA_PATH_PROPERTY;
@@ -26,6 +28,7 @@ use object_storage::FileRef;
 use parquet_engine::FileStats;
 use parquet_engine::writing::upload::{UploadedFile, UploadedFiles};
 use planner::catalog::Result as CatalogResult;
+use planner::expression::Expression;
 
 use crate::{Error, IcebergDatastore, Result, TableEntry};
 
@@ -41,7 +44,6 @@ fn plan_insert_target(table: &Table) -> Result<InsertTarget> {
         }
         .into());
     }
-    let schema = metadata.current_schema();
     let columns = table.columns().to_vec();
     let partition_keys = table.plan_partition_keys()?;
     let data_directory = table.location().data_directory_for(
@@ -50,15 +52,13 @@ fn plan_insert_target(table: &Table) -> Result<InsertTarget> {
             .get(DATA_PATH_PROPERTY)
             .map(String::as_str),
     )?;
-    // The table's columns are its schema's top-level fields, in order.
-    let field_ids = schema.as_struct().fields().iter().map(|field| field.id);
     Ok(InsertTarget {
         uploaded_files: UploadedFiles::new(),
         store: table.location().store().clone(),
         directory: data_directory,
         columns,
         nullability: table.schema_nullability(),
-        field_ids: Some(field_ids.collect()),
+        field_ids: Some(table.field_ids()),
         partition_keys,
         sort_by: table.sort_by().to_vec(),
     })
@@ -100,6 +100,7 @@ pub(crate) struct PendingInsert {
     pub uploaded_files: UploadedFiles,
 }
 
+#[async_trait::async_trait]
 impl CommitAction<IcebergDatastore> for PendingInsert {
     /// Commit the files as one append snapshot and publish the table at the
     /// committed version into the datastore's index, so the next query sees the
@@ -108,12 +109,12 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
     /// commit whose outcome is unknown may have succeeded, so its files stay.
     /// Once the commit has succeeded so has the statement: a version
     /// that cannot be entered now is seen at the next refresh.
-    fn apply(self: Box<Self>, datastore: &IcebergDatastore) -> CatalogResult<()> {
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
         let uploads = self.uploaded_files.take();
         if uploads.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        match self.commit_append(&uploads) {
+        match self.commit_append(&uploads).await {
             Ok(committed) => {
                 datastore.publish_entry(self.table.name(), TableEntry::of_version(&committed))
             }
@@ -126,12 +127,16 @@ impl CommitAction<IcebergDatastore> for PendingInsert {
             }
             Err(error) => {
                 if !error.may_have_committed() {
-                    uploads.iter().for_each(UploadedFile::delete);
+                    tokio::task::spawn_blocking(move || {
+                        uploads.iter().for_each(UploadedFile::delete)
+                    })
+                    .await
+                    .expect("deleting uncommitted files panicked");
                 }
                 return Err(error.into());
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     /// Delete every file the INSERT uploaded: none is in a snapshot, so no
@@ -157,14 +162,14 @@ impl PendingInsert {
     /// it before anything of it is read: its files are elsewhere, and the
     /// INSERT's are not its own. A current schema Pivot cannot read refuses
     /// that refresh too.
-    fn commit_append(&self, files: &[UploadedFile]) -> Result<Table> {
+    async fn commit_append(&self, files: &[UploadedFile]) -> Result<Table> {
         let mut held = Arc::clone(&self.table);
         for _ in 0..COMMIT_RETRIES {
             let entries = self.build_entries(&held, files)?;
-            if let Some(committed) = held.commit(&[], entries)? {
+            if let Some(committed) = held.commit(Vec::new(), entries).await? {
                 return Ok(committed);
             }
-            if let Some(latest) = held.refresh()? {
+            if let Some(latest) = held.refresh().await? {
                 held = Arc::new(latest);
             }
         }
@@ -226,6 +231,97 @@ impl PendingInsert {
     }
 }
 
+/// The rows one DELETE is to remove, waiting for its transaction to commit.
+/// Nothing is selected before that, so all it carries is what picks them.
+struct PendingDelete {
+    /// The table as the query's index had it when the DELETE was bound: its
+    /// name in the catalog, which the commit is addressed to, the version the
+    /// latest one is found from, and the columns the conditions read.
+    table: Arc<Table>,
+    /// What the statement requires of a row it removes, all of them to be
+    /// true; none for every row.
+    conditions: Arc<[Expression]>,
+}
+
+/// Build the dataflow that stages the removal of the rows `conditions` are
+/// all true of for the statement's transaction to commit.
+pub(crate) fn build_delete_spec(
+    table: &Arc<Table>,
+    commit_actions: &CommitQueue<IcebergDatastore>,
+    conditions: &[Expression],
+    dispatcher: &DataFlowDispatcher,
+) -> RecordBatchOperatorSpec {
+    let pending_delete = PendingDelete {
+        table: Arc::clone(table),
+        conditions: Arc::from(conditions),
+    };
+    build_staging_spec(dispatcher, commit_actions, pending_delete)
+}
+
+#[async_trait::async_trait]
+impl CommitAction<IcebergDatastore> for PendingDelete {
+    /// Remove the rows as one snapshot and publish the table at the
+    /// committed version into the datastore's index, as an INSERT does. Once
+    /// the commit has succeeded so has the statement: a version that cannot
+    /// be entered now is seen at the next refresh.
+    async fn apply(self: Box<Self>, datastore: Arc<IcebergDatastore>) -> CatalogResult<u64> {
+        let deleted_rows = self.commit_delete(&datastore).await?;
+        Ok(deleted_rows)
+    }
+
+    /// A delete writes nothing before its commit.
+    fn discard(self: Box<Self>) {}
+}
+
+impl PendingDelete {
+    /// Commit the removal of the rows and return how many the committed
+    /// version removed; with nothing to remove, nothing is committed.
+    ///
+    /// Every attempt, the first too, asks the catalog for the latest version
+    /// and selects what to remove in it, up to [`COMMIT_RETRIES`] commits in
+    /// all: the rows removed are those the table holds when the delete takes
+    /// effect, whatever another writer committed since the statement was
+    /// bound. A version found this way is published into the datastore's
+    /// index whatever becomes of the delete, so the next query reads what
+    /// the delete was decided on.
+    async fn commit_delete(&self, datastore: &IcebergDatastore) -> Result<u64> {
+        let planned_field_ids = self.table.field_ids();
+        let mut held = Arc::clone(&self.table);
+        for _ in 0..COMMIT_RETRIES {
+            if let Some(latest) = held.refresh().await? {
+                held = Arc::new(latest);
+                datastore.publish_entry(self.table.name(), TableEntry::of_version(&held));
+            }
+            match held
+                .delete_rows(&self.conditions, &planned_field_ids)
+                .await?
+            {
+                DeleteOutcome::NothingToDelete => return Ok(0),
+                DeleteOutcome::Committed {
+                    table,
+                    deleted_rows,
+                } => {
+                    match table {
+                        Ok(committed) => datastore
+                            .publish_entry(self.table.name(), TableEntry::of_version(&committed)),
+                        Err(error) => tracing::warn!(
+                            table = %self.table.name(),
+                            error = %error,
+                            "the delete was committed, but its version could not be entered; the next refresh enters it"
+                        ),
+                    }
+                    return Ok(deleted_rows);
+                }
+                DeleteOutcome::OutOfDate => {}
+            }
+        }
+        Err(iceberg_tables::Error::CommitRacesExhausted {
+            attempts: COMMIT_RETRIES,
+        }
+        .into())
+    }
+}
+
 /// `stats` of a file whose columns are `bound_schema`'s top-level fields,
 /// keyed by their names there, re-keyed by the names the same field ids have
 /// in `current_schema`; a column `current_schema` no longer has is left out.
@@ -256,5 +352,6 @@ fn file_stats_under_current_names(
         min_values: rekey(stats.min_values, &current_names),
         max_values: rekey(stats.max_values, &current_names),
         null_counts: rekey(stats.null_counts, &current_names),
+        nan_counts: rekey(stats.nan_counts, &current_names),
     }
 }

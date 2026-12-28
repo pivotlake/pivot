@@ -51,7 +51,7 @@ SQL refers to it. `kind` selects the implementation:
 | Kind | Description |
 | --- | --- |
 | `pivotlake` | Pivot's own read-write tables, stored as Delta Lake tables of Parquet files in a local directory or a bucket. Also accepted as `pivot`. |
-| `iceberg` | The tables of an Iceberg REST catalog, read and appended to with `INSERT`. |
+| `iceberg` | The tables of an Iceberg REST catalog, read, appended to with `INSERT`, and deleted from with `DELETE`. |
 
 ### Default datastore
 
@@ -89,9 +89,9 @@ datastores:
 | `location` | Required | Where the datastore's tables are stored. See the table below. |
 | `default` | `false` | Whether this is the [default datastore](#default-datastore). |
 | `compact` | `true` | Run background compaction. See [Compaction](#compaction). |
-| `compact_bytes` | `64m` | The target size of a compacted file. |
-| `compact_merge_bytes` | 1.3 × `compact_bytes` | How many bytes of small files trigger a merge. |
-| `compact_min_files` | `100` | How many small files may trigger a merge even below `compact_merge_bytes`. |
+| `compact_bytes` | `1g` | The target size of a compacted file. |
+| `compact_merge_bytes` | 5 × `compact_bytes` | Maximum total input size for one small-file merge. |
+| `compact_min_files` | `2` | Minimum number of small files in a merge. |
 | `compact_parallelism` | `1` | How many merges run at once. |
 | `vacuum` | `true` | Run background vacuum. See [Vacuum](#vacuum). |
 
@@ -135,17 +135,52 @@ at every [refresh](#refresh).
 `INSERT` and `COPY` append to a catalog table: the rows are written as Parquet
 files under the table's data path, partitioned as the table's partition spec
 says (a transform such as `day(ts)` or `bucket(16, id)` is computed per row),
-and committed as one append snapshot through the catalog. A table is created
-and dropped through the catalog itself, and maintained by it: compaction,
-snapshot expiry and vacuum are the catalog's, not Pivot's. An `INSERT` into a
-format version 1 table is refused; a `NULL` in a column the table declares
-`required` fails the statement.
+and committed as one append snapshot through the catalog.
+[`DELETE`](/docs/reference/statements/delete/), which currently removes only
+whole files, commits one delete snapshot. A table is created and dropped
+through the catalog itself, and maintained by it: compaction, snapshot expiry
+and vacuum are the catalog's, not Pivot's. An `INSERT` into, or a `DELETE` from, a format
+version 1 table is refused; a `NULL` in a column the table declares `required`
+fails the statement.
 
-Format version 3 deletion vectors are supported. A table carrying any other
-kind of delete file is refused rather than read with the deleted rows present.
+A table is served whatever types its columns have. Columns of the types
+Pivot does not read yet (`list`, `map`, `struct`, `binary`, `fixed`, `uuid`,
+`time`, and the nanosecond timestamps) appear in the table's schema, and a
+query that reads one fails when it is planned, naming the column; queries
+over the table's other columns run as usual. An `INSERT` or `COPY` into a
+table with such a column is refused.
+
+Row-level deletes are applied when they are format version 3 deletion vectors
+or Parquet position-delete files. A table carrying an equality-delete file, or
+a position-delete file in another format, is refused rather than read with the
+deleted rows present. A delete file that cannot be read fails the query.
 
 If the catalog becomes unreachable, the datastore keeps serving the tables it
 last loaded and retries on the next [refresh](#refresh).
+
+#### Amazon S3 Tables and AWS Glue
+
+The Iceberg REST endpoints of Amazon S3 Tables and AWS Glue need no `secret`.
+Pivot recognises them by the host of `uri` and signs every catalog request with
+AWS Signature Version 4, using the keys of the [S3 secret](#s3-secrets) written
+without a `scope`, else the server's own AWS identity:
+
+```yaml
+datastores:
+  lake:
+    kind: iceberg
+    uri: https://s3tables.us-east-1.amazonaws.com/iceberg
+    warehouse: arn:aws:s3tables:us-east-1:111122223333:bucket/example-table-bucket
+```
+
+| Catalog | `uri` | `warehouse` |
+| --- | --- | --- |
+| Amazon S3 Tables | `https://s3tables.<region>.amazonaws.com/iceberg` | The table bucket's ARN. |
+| AWS Glue | `https://glue.<region>.amazonaws.com/iceberg` | `<account-id>:s3tablescatalog/<table-bucket>` for a table bucket, or the account ID. |
+
+AWS Glue vends credentials for the tables Lake Formation grants access to; the
+Amazon S3 Tables endpoint vends none, so its tables' files are read with
+[storage credentials](#storage-credentials).
 
 ## Storage credentials
 
@@ -344,10 +379,9 @@ into files of about `compact_bytes`, and re-sorts files whose sort-key ranges
 overlap within a partition, so that queries read fewer files and skip more of
 them.
 
-A file smaller than half of `compact_bytes` is a small file. Small files are
-merged once their total size reaches `compact_merge_bytes`, or earlier once
-there are `compact_min_files` of them and they are close enough in size to be
-worth merging.
+Files smaller than half of `compact_bytes` qualify for small-file compaction.
+With the defaults, each candidate is smaller than 512 MiB. A merge takes
+at least two files and at most 5 GiB of input.
 
 Each merge holds its input rows in memory until its output is written. Raise
 `compact_parallelism` only on a server with memory to spare.
@@ -363,7 +397,7 @@ To compact a table on demand, use [`COMPACT`](/docs/reference/statements/compact
 
 ### Vacuum
 
-Compaction, `DROP TABLE`, and new commits leave files that the current
+Compaction, `DELETE`, `DROP TABLE`, and new commits leave files that the current
 version of a table no longer references. Vacuum deletes them once they are
 older than the table's retention window:
 

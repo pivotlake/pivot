@@ -1,9 +1,13 @@
 pub mod arrow_map;
 pub mod columns;
+pub mod deletes;
+pub mod deletion_bitmap;
+pub mod deletion_bitmap_builder;
 pub mod filter_mask;
 pub(crate) mod leaves;
 pub mod metadata;
 pub mod page;
+pub mod page_locations;
 pub mod projection;
 pub mod requests;
 pub mod table;

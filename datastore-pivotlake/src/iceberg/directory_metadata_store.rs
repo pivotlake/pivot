@@ -128,6 +128,23 @@ impl DirectoryMetadataStore {
         }
     }
 
+    /// The metadata of the table's current version: the one this store
+    /// remembers when that is still the current version, which costs one
+    /// short listing and no read, else read and remembered.
+    pub(crate) fn read_latest(&self) -> Result<MetadataFile> {
+        let version = self
+            .find_current_version()?
+            .ok_or_else(|| Error::TableMetadataMissing {
+                table: self.location.table_uri(),
+            })?;
+        // Copied out, so the lock is not held while the store is asked.
+        let latest_seen = self.latest_seen.lock().unwrap().clone();
+        match latest_seen {
+            Some(seen) if seen.version == version => Ok(seen.metadata_file),
+            _ => self.read_and_remember_metadata(version),
+        }
+    }
+
     /// The version the table's hint names, or `None` when the table has no
     /// hint, as one that has not reached version [`VERSION_HINT_INTERVAL`]
     /// has none. A hint that does not parse is an error.
@@ -393,22 +410,11 @@ impl DirectoryMetadataStore {
 
 #[async_trait]
 impl MetadataStore for DirectoryMetadataStore {
-    /// The metadata of the table's current version: the one this store
-    /// remembers when that is still the current version, which costs one
-    /// short listing and no read, else read and remembered. The store is
-    /// one table's directory, so the table's name tells it nothing.
-    fn load_latest(&self, _name: &SchemaQualifiedTableName) -> Result<MetadataFile> {
-        let version = self
-            .find_current_version()?
-            .ok_or_else(|| Error::TableMetadataMissing {
-                table: self.location.table_uri(),
-            })?;
-        // Copied out, so the lock is not held while the store is asked.
-        let latest_seen = self.latest_seen.lock().unwrap().clone();
-        match latest_seen {
-            Some(seen) if seen.version == version => Ok(seen.metadata_file),
-            _ => self.read_and_remember_metadata(version),
-        }
+    async fn load_latest(&self, _name: &SchemaQualifiedTableName) -> Result<MetadataFile> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.read_latest())
+            .await
+            .map_err(Error::RefreshTask)?
     }
 
     /// Apply the commit to the base's metadata and publish the result as the

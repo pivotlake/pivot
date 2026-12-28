@@ -215,6 +215,22 @@ pub(crate) enum CommitOutcome {
     MissingFile(ObjectPath),
 }
 
+/// What a deletion from a version came to.
+pub(crate) enum DeleteOutcome {
+    /// The version holds no file to delete, so nothing was committed.
+    NothingToDelete,
+    /// The deletion committed a version, which removed `deleted_rows` rows.
+    Committed {
+        /// The version, or why it could not be loaded: the rows are deleted
+        /// either way.
+        table: Result<Arc<dyn Table>>,
+        deleted_rows: u64,
+    },
+    /// Another writer committed a version first: the caller refreshes and
+    /// retries.
+    OutOfDate,
+}
+
 /// One live data file as the compacter keeps it between its rounds: what
 /// the record a format keeps of the file tells of it. A format holds a
 /// record in a form of its own, and what it tells where that suits the
@@ -251,6 +267,7 @@ pub(crate) trait CompactionFile: Send + Sync + 'static {
 }
 
 /// What creates and loads tables in one format on one database's storage.
+#[async_trait::async_trait]
 pub(crate) trait TableFactory: Send + Sync {
     /// Write the initial version of a new table at `directory` (its own
     /// directory under the database root) holding `adopted`, whose footers
@@ -259,7 +276,7 @@ pub(crate) trait TableFactory: Send + Sync {
     /// a transform of one (`day(ts)`): a term the format cannot partition
     /// the table by is refused before anything is written.
     #[allow(clippy::too_many_arguments)] // one call per table creation; each field is needed
-    fn create_table(
+    async fn create_table(
         &self,
         directory: &ObjectPath,
         name: &SchemaQualifiedTableName,
@@ -286,9 +303,18 @@ pub(crate) trait TableFactory: Send + Sync {
     fn forget_cached_table(&self, id: Uuid);
 }
 
+/// The meaning of the partition tuple a writer stored with its files.
+/// Only files written for the same layout can share a commit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PartitionLayout {
+    IcebergSpec(i32),
+    DeltaColumns(Vec<String>),
+}
+
 /// One table at one committed version, as its format holds it. Immutable: a
 /// refresh or a commit hands back the next version as a new value, so a
 /// copy handed to a query never changes under it.
+#[async_trait::async_trait]
 pub(crate) trait Table: Send + Sync {
     /// The committed version this value is at: monotonic per table, so a
     /// published copy is newer than the catalog's exactly when its version is
@@ -300,6 +326,7 @@ pub(crate) trait Table: Send + Sync {
     /// `CREATE TABLE` spells it: which of them the rows carry as columns,
     /// and how the others are computed from a row.
     fn plan_partition_keys(&self) -> Result<PartitionKeys>;
+    fn partition_layout(&self) -> PartitionLayout;
     fn sort_by(&self) -> &[String];
 
     /// What names the manifests the live files of this version come in, in
@@ -365,7 +392,7 @@ pub(crate) trait Table: Send + Sync {
     /// answer nullability for more files than the scan reads.
     fn select_scan(&self, filters: &[Expression]) -> Result<ScanSelection>;
     /// The latest committed version, or `None` when this one is still current.
-    fn refresh(&self) -> Result<Option<Arc<dyn Table>>>;
+    async fn refresh(self: Arc<Self>) -> Result<Option<Arc<dyn Table>>>;
     /// Commit, on top of this version, the removal of `removed`, each a
     /// file of the partition it names, and the addition of `added`, whose
     /// footers the writer holds, as one new version: the one way a
@@ -375,12 +402,24 @@ pub(crate) trait Table: Send + Sync {
     /// for a rearrangement (compaction) that leaves the table's rows as
     /// they were. Nothing is committed when this version does not hold one
     /// of `removed` in its partition.
-    fn commit(
+    async fn commit(
         &self,
         removed: &[RemovedFile<'_>],
         added: &[TableFile],
         data_change: bool,
     ) -> Result<CommitOutcome>;
+    /// Commit, on top of this version, the removal of its files whose rows
+    /// `conditions` are all true of, every one when there are none, as one
+    /// new version. `planned_field_ids` are the [`field_ids`](Self::field_ids)
+    /// of the version the conditions were planned on. Refused, with nothing
+    /// committed, by a format that does not delete, when the conditions may
+    /// split a file, and when a column they read is no longer the one they
+    /// were planned with.
+    async fn delete_rows(
+        &self,
+        conditions: &Arc<[Expression]>,
+        planned_field_ids: Option<&[i32]>,
+    ) -> Result<DeleteOutcome>;
     /// How long a file this table no longer references is kept before it may
     /// be deleted.
     fn deleted_file_retention(&self) -> Result<Duration>;
@@ -392,7 +431,7 @@ pub(crate) trait Table: Send + Sync {
     /// nothing. A table the format
     /// does not expire, as an Iceberg table with a branch or a tag besides
     /// `main`, is refused with an error before anything is committed.
-    fn expire_snapshots(&self, now_ms: u64) -> Result<Option<SnapshotExpiry>>;
+    async fn expire_snapshots(&self, now_ms: u64) -> Result<Option<SnapshotExpiry>>;
     /// Delete, through `storage`, what the snapshots `expired` left unused
     /// in this version, the one their expiry committed, logging
     /// what it could not delete: it fails nothing. It reads manifests and

@@ -33,7 +33,9 @@ pub(crate) struct BuildRows {
     pub(crate) output_batches: Vec<RecordBatch>,
     /// Each output column prepared for gathering matched rows by row id.
     pub(crate) output_columns: Vec<ChunkedColumn>,
-    /// One flag per row id for a build-side outer join.
+    /// One flag per row id, set once a probe row has matched the row. Held
+    /// for the build-side outer, anti and semi joins, and empty for every
+    /// other kind.
     pub(crate) matched: MultiSlabBuffer<u8>,
 }
 

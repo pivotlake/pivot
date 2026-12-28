@@ -368,6 +368,7 @@ impl TableFiles<'_> {
                 min_values,
                 max_values,
                 null_counts,
+                nan_counts: Default::default(),
             })),
             sorted_by: Arc::default(),
         }
@@ -443,7 +444,9 @@ impl Harness {
     /// would, and publish the version that wrote.
     fn commit(&self, removed: &[ObjectPath], added: &[FileEntry]) {
         let mut table = self.find_table();
-        table.replace_data_files(removed, added).unwrap();
+        self.runtime
+            .block_on(table.replace_data_files(removed, added))
+            .unwrap();
         self.datastore.publish_table(table);
     }
 

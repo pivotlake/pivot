@@ -55,8 +55,8 @@ pub fn build_schema(columns: &[Column]) -> Result<Schema> {
 }
 
 /// The Iceberg type a Pivot column type is declared as, or `None` for a type
-/// with no Iceberg form (`Int128`, `Interval`) and for a `Struct`, which
-/// exists only inside a query, so no table declares one. A `Variant` is
+/// with no Iceberg form (`Int128`, `Interval`) and for a struct, list or map,
+/// whose nested fields would each need an Iceberg field id. A `Variant` is
 /// Iceberg's own `variant`: one field with one id, whose Parquet group of
 /// `metadata`, `value` and shredded `typed_value` the format defines.
 pub fn to_iceberg_type(pivot_type: &Type) -> Option<IcebergType> {
@@ -75,7 +75,14 @@ pub fn to_iceberg_type(pivot_type: &Type) -> Option<IcebergType> {
         Type::Timestamp => PrimitiveType::Timestamp,
         Type::TimestampTz => PrimitiveType::Timestamptz,
         Type::Variant => return Some(IcebergType::Variant(VariantType)),
-        Type::Int128 | Type::Interval | Type::Struct(_) => return None,
+        Type::Binary => PrimitiveType::Binary,
+        Type::Time => PrimitiveType::Time,
+        Type::TimestampNs => PrimitiveType::TimestampNs,
+        Type::TimestampTzNs => PrimitiveType::TimestamptzNs,
+        Type::Uuid => PrimitiveType::Uuid,
+        Type::Int128 | Type::Interval | Type::Struct(_) | Type::List(_) | Type::Map { .. } => {
+            return None;
+        }
     };
     Some(IcebergType::Primitive(primitive))
 }

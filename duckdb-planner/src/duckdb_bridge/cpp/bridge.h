@@ -6,6 +6,8 @@
 #include <memory>
 #include <vector>
 
+uint32_t convert_case(uint32_t codepoint, bool uppercase);
+
 struct CatalogContext;
 struct TransactionContext;
 struct OptionalTableWrapper;

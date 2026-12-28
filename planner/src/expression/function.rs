@@ -69,6 +69,14 @@ pub enum Function {
     Length(Length),
     /// `strlen(string)` — the number of bytes in a string.
     ByteLength(ByteLength),
+    Coalesce {
+        arguments: Vec<Expression>,
+        return_type: Type,
+    },
+    ChangeCase {
+        input: Box<Expression>,
+        uppercase: bool,
+    },
     /// `format_bytes(bytes)` — a byte count rendered in binary units.
     FormatBytes(FormatBytes),
     RegexpReplace(RegexpReplace),
@@ -142,6 +150,8 @@ impl Function {
             }
             Function::Length(l) => visit(&l.input),
             Function::ByteLength(b) => visit(&b.input),
+            Function::Coalesce { arguments, .. } => arguments.iter().for_each(visit),
+            Function::ChangeCase { input, .. } => visit(input),
             Function::FormatBytes(b) => visit(&b.input),
             Function::RegexpReplace(r) => visit(&r.input),
             Function::RegexpExtract(r) => visit(&r.input),
@@ -195,6 +205,8 @@ impl Function {
             }
             Function::Length(l) => visit(&mut l.input),
             Function::ByteLength(b) => visit(&mut b.input),
+            Function::Coalesce { arguments, .. } => arguments.iter_mut().for_each(visit),
+            Function::ChangeCase { input, .. } => visit(input),
             Function::FormatBytes(b) => visit(&mut b.input),
             Function::RegexpReplace(r) => visit(&mut r.input),
             Function::RegexpExtract(r) => visit(&mut r.input),
@@ -234,6 +246,18 @@ impl Display for Function {
             Function::Suffix(s) => write!(f, "{s}"),
             Function::Like(l) => write!(f, "{l}"),
             Function::Arithmetic(a) => write!(f, "{a}"),
+            Function::ChangeCase { input, uppercase } => {
+                write!(f, "{}({input})", if *uppercase { "upper" } else { "lower" })
+            }
+            Function::Coalesce { arguments, .. } => write!(
+                f,
+                "coalesce({})",
+                arguments
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Function::Length(l) => write!(f, "{l}"),
             Function::ByteLength(b) => write!(f, "{b}"),
             Function::FormatBytes(b) => write!(f, "{b}"),
@@ -272,10 +296,17 @@ impl Function {
     pub fn nullability(&self, input: &[bool]) -> bool {
         match self {
             // A path that a document does not have reads as NULL.
-            Function::VariantGet(_) => true,
+            Function::VariantGet(_)
+            | Function::Arithmetic(Arithmetic {
+                op: super::ArithmeticOp::Rem,
+                ..
+            }) => true,
             // Building a struct always yields a struct, whatever its fields
             // hold.
             Function::StructPack(_) => false,
+            Function::Coalesce { arguments, .. } => {
+                arguments.iter().all(|arg| arg.nullability(input))
+            }
             Function::StructExtract(s) => s.nullability(input),
             _ => {
                 let mut any_argument_nullable = false;
@@ -300,6 +331,8 @@ impl Function {
             Function::Arithmetic(a) => a.return_type.clone(),
             Function::Length(l) => l.return_type.clone(),
             Function::ByteLength(b) => b.return_type.clone(),
+            Function::Coalesce { return_type, .. } => return_type.clone(),
+            Function::ChangeCase { .. } => Type::Utf8,
             Function::DatePart(d) => d.return_type.clone(),
             // The regex replacers and extractor, substring and concatenation rewrite
             // strings, and a formatted byte count is one.
@@ -346,6 +379,64 @@ impl Function {
             Function::Arithmetic(a) => a.compile(),
             Function::Length(l) => l.compile(),
             Function::ByteLength(b) => b.compile(),
+            Function::Coalesce {
+                arguments,
+                return_type,
+            } => compile_coalesce(arguments, *return_type == Type::Variant),
+            Function::ChangeCase { input, uppercase } => {
+                use arrow_array::cast::AsArray;
+                let uppercase = *uppercase;
+                let builder = input.compile()?;
+                Ok(Box::new(move || {
+                    let mut evaluate = builder();
+                    let mut converted = String::new();
+                    Box::new(move |batch: &RecordBatch| {
+                        let values = evaluate(batch).into_array(batch.num_rows());
+                        let mut result = arrow_array::builder::StringViewBuilder::with_capacity(
+                            batch.num_rows(),
+                        );
+                        for value in values.as_string_view().iter() {
+                            let Some(value) = value else {
+                                result.append_null();
+                                continue;
+                            };
+                            converted.clear();
+                            // An ASCII string keeps its length, so its copy is
+                            // converted in place, many bytes at a time.
+                            if value.is_ascii() {
+                                converted.push_str(value);
+                                if uppercase {
+                                    converted.make_ascii_uppercase();
+                                } else {
+                                    converted.make_ascii_lowercase();
+                                }
+                                result.append_value(&converted);
+                                continue;
+                            }
+                            // DuckDB folds constants one codepoint at a time, including ß and İ.
+                            converted.extend(value.chars().map(|character| {
+                                if character.is_ascii() {
+                                    if uppercase {
+                                        character.to_ascii_uppercase()
+                                    } else {
+                                        character.to_ascii_lowercase()
+                                    }
+                                } else {
+                                    char::from_u32(
+                                        duckdb_planner::duckdb_bridge::ffi::convert_case(
+                                            character as u32,
+                                            uppercase,
+                                        ),
+                                    )
+                                    .unwrap()
+                                }
+                            }));
+                            result.append_value(&converted);
+                        }
+                        ExprResult::Array(Arc::new(result.finish()))
+                    }) as crate::compile::ExprEvalFn
+                }))
+            }
             Function::FormatBytes(b) => b.compile(),
             Function::RegexpReplace(r) => r.compile(),
             Function::RegexpExtract(r) => r.compile(),
@@ -394,5 +485,175 @@ mod tests {
 
         assert_eq!(rows.len(), 1);
         assert!(only_column(&rows[0]).as_i64().unwrap() >= 0);
+    }
+}
+
+/// Evaluate fallbacks only for rows still missing a value, so a failing
+/// expression in an unused arm cannot fail the query.
+fn compile_coalesce(arguments: &[Expression], variant: bool) -> Result<ExprFn, compile::Error> {
+    use arrow::compute::{
+        filter_record_batch, is_null,
+        kernels::{interleave::interleave, zip::zip},
+    };
+    use dispatch::arrays::variant::unshred_and_normalize;
+
+    let first = arguments[0].compile()?;
+    let mut fallbacks = Vec::new();
+    for argument in &arguments[1..] {
+        // Columns and constants can be zipped directly, including scalar broadcasts.
+        // For computed fallbacks, filter only the columns the expression reads.
+        if matches!(argument, Expression::Ref(_) | Expression::Constant(_)) {
+            fallbacks.push((argument.compile()?, None));
+            continue;
+        }
+        let mut expression = argument.clone();
+        let mut columns = Vec::new();
+        expression.visit_column_refs_mut(&mut |reference| {
+            let column = reference.column_idx;
+            reference.column_idx = columns
+                .iter()
+                .position(|&index| index == column)
+                .unwrap_or_else(|| {
+                    columns.push(column);
+                    columns.len() - 1
+                });
+        });
+        fallbacks.push((expression.compile()?, Some(columns)));
+    }
+    Ok(Box::new(move || {
+        let mut first = first();
+        let mut evaluators = fallbacks
+            .iter()
+            .map(|(build, columns)| (build(), columns.clone()))
+            .collect::<Vec<_>>();
+        let mut indices = Vec::new();
+        Box::new(move |batch: &RecordBatch| {
+            let mut result = first(batch).into_array(batch.num_rows());
+            for (fallback, columns) in &mut evaluators {
+                if result.null_count() == 0 {
+                    break;
+                }
+                let projected;
+                let input = if let Some(columns) = columns {
+                    projected = batch.project(columns).unwrap();
+                    &projected
+                } else {
+                    batch
+                };
+                if result.null_count() == batch.num_rows() {
+                    result = fallback(input).into_array(batch.num_rows());
+                    continue;
+                }
+                let missing = is_null(result.as_ref()).unwrap();
+                let mut replacements = if columns.is_some() {
+                    fallback(&filter_record_batch(input, &missing).unwrap())
+                } else {
+                    fallback(input)
+                };
+                if variant && result.data_type() != replacements.as_datum().get().0.data_type() {
+                    result = unshred_and_normalize(&result).unwrap();
+                    let count = if columns.is_some() {
+                        result.null_count()
+                    } else {
+                        batch.num_rows()
+                    };
+                    replacements = ExprResult::Array(
+                        unshred_and_normalize(&replacements.into_array(count)).unwrap(),
+                    );
+                }
+                if columns.is_none() {
+                    result = zip(&missing, replacements.as_datum(), &result).unwrap();
+                    continue;
+                }
+                let replacements = replacements.into_array(result.null_count());
+                let mut replacement = 0;
+                indices.clear();
+                indices.extend((0..batch.num_rows()).map(|row| {
+                    if missing.value(row) {
+                        replacement += 1;
+                        (1, replacement - 1)
+                    } else {
+                        (0, row)
+                    }
+                }));
+                result = interleave(&[result.as_ref(), replacements.as_ref()], &indices).unwrap();
+            }
+            ExprResult::Array(result)
+        }) as crate::compile::ExprEvalFn
+    }))
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use crate::test_support::*;
+    use crate::types::Type;
+    use arrow_array::StringViewArray;
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[rstest]
+    fn coalesce_filters_only_missing_rows_before_casting(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT coalesce(CASE WHEN a < 5 THEN a END,
+                   CAST(CASE WHEN b = 50 THEN '9' ELSE 'bad' END AS INT)) AS v
+                   FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows[0]["v"], 1);
+        assert_eq!(rows[4]["v"], 9);
+    }
+
+    #[rstest]
+    fn first_non_null_argument(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT coalesce(CASE WHEN a < 3 THEN a END, CASE WHEN a < 5 THEN b END, 99) AS v FROM example_table ORDER BY a";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["v"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 30, 40, 99]
+        );
+    }
+
+    #[rstest]
+    fn unicode_case_conversion(mut testing_planner: TestingPlanner) {
+        testing_planner.add_table(
+            "words",
+            &[(
+                "word",
+                Type::Utf8,
+                Arc::new(StringViewArray::from(vec![Some("Été"), None])),
+            )],
+        );
+
+        let rows = run(
+            &mut testing_planner,
+            "SELECT upper(word) AS u, lower(word) AS l FROM words ORDER BY word NULLS LAST",
+        );
+
+        assert_eq!(rows[0]["u"], "ÉTÉ");
+        assert_eq!(rows[0]["l"], "été");
+        assert!(rows[1]["u"].is_null() && rows[1]["l"].is_null());
+    }
+
+    #[rstest]
+    fn ascii_case_conversion(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT upper(name) AS u, lower(upper(name)) AS l FROM example_table WHERE a = 1";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"u":"ALICE", "l":"alice"})]);
+    }
+
+    #[rstest]
+    fn runtime_case_matches_folded_literals(mut testing_planner: TestingPlanner) {
+        let sql = "SELECT upper(word) = upper('straße') AS u, lower(other) = lower('İΟΣ') AS l
+                   FROM (VALUES ('straße', 'İΟΣ')) words(word, other)";
+
+        let rows = run(&mut testing_planner, sql);
+
+        assert_eq!(rows, [serde_json::json!({"u":true, "l":true})]);
     }
 }

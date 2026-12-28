@@ -128,6 +128,29 @@ fn open_runs_commands_in_order() {
 }
 
 #[test]
+fn a_delete_prints_how_many_rows_it_removed() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let output = open_command(
+        directory.path(),
+        &[
+            "-c",
+            "CREATE TABLE t (a BIGINT) PARTITIONED BY (a)",
+            "-c",
+            "INSERT INTO t VALUES (7), (7), (8)",
+            "-c",
+            "DELETE FROM t WHERE a = 7",
+        ],
+    )
+    .output()
+    .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.ends_with("DELETE 2\n"), "{stdout}");
+}
+
+#[test]
 fn open_runs_a_file_and_its_unterminated_last_statement() {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("script.sql");

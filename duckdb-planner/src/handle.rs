@@ -241,6 +241,7 @@ impl<'plan> LogicalOp<'plan> {
             L::LOGICAL_PROJECTION => Operator::Projection(Projection { raw: self.raw }),
             L::LOGICAL_EXPRESSION_GET => Operator::Values(Values { raw: self.raw }),
             L::LOGICAL_INSERT => Operator::Insert(Insert { raw: self.raw }),
+            L::LOGICAL_DELETE => Operator::Delete,
             L::LOGICAL_FILTER => Operator::Filter(Filter { raw: self.raw }),
             L::LOGICAL_AGGREGATE_AND_GROUP_BY => Operator::Aggregate(Aggregate { raw: self.raw }),
             L::LOGICAL_DISTINCT => Operator::Distinct(Distinct { raw: self.raw }),
@@ -294,6 +295,8 @@ pub enum Operator<'plan> {
     Projection(Projection<'plan>),
     Values(Values<'plan>),
     Insert(Insert<'plan>),
+    /// A `DELETE`: its child reads the rows it deletes from their table.
+    Delete,
     Filter(Filter<'plan>),
     Aggregate(Aggregate<'plan>),
     /// A `DISTINCT` over the child's rows.
@@ -1429,6 +1432,7 @@ impl<'plan> Expr<'plan> {
             T::VALUE_CONSTANT => Expression::Constant(Constant { raw: self.raw }),
             T::BOUND_AGGREGATE => Expression::AggregateFunc(AggregateFunc { raw: self.raw }),
             T::BOUND_FUNCTION => Expression::Function(Function { raw: self.raw }),
+            T::OPERATOR_COALESCE => Expression::Coalesce(Coalesce { raw: self.raw }),
             T::COMPARE_IN | T::COMPARE_NOT_IN => Expression::InList(InList { raw: self.raw }),
             T::CONJUNCTION_AND | T::CONJUNCTION_OR => {
                 Expression::Conjunction(Conjunction { raw: self.raw })
@@ -1461,6 +1465,7 @@ pub enum Expression<'plan> {
     Function(Function<'plan>),
     /// `input IN (v0, v1, …)`.
     InList(InList<'plan>),
+    Coalesce(Coalesce<'plan>),
     /// A boolean `AND`/`OR`.
     Conjunction(Conjunction<'plan>),
     Case(Case<'plan>),
@@ -1489,6 +1494,7 @@ define_handles! { ffi::Expression;
     Function,
     /// An `input IN (v0, v1, …)` membership test.
     InList,
+    Coalesce,
     /// A boolean `AND`/`OR` over child predicates.
     Conjunction,
     /// A `CASE WHEN … THEN … ELSE … END` expression.
@@ -1648,6 +1654,18 @@ impl<'plan> Function<'plan> {
     /// The function's result type.
     pub fn return_type(self) -> Result<BoundLogicalType> {
         bound_type_from_logical_type(ffi::expr_return_type(self.raw)?)
+    }
+}
+
+impl<'plan> Coalesce<'plan> {
+    pub fn children(self) -> Result<Vec<Expr<'plan>>> {
+        (0..ffi::expr_operator_child_count(self.raw)?)
+            .map(|i| {
+                Ok(Expr {
+                    raw: ffi::expr_operator_child(self.raw, i)?,
+                })
+            })
+            .collect()
     }
 }
 

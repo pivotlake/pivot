@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, Scalar};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_schema::{Field, Schema as ArrowSchema};
 use catalog::datastore::DatastoreTableMetadata;
 use dispatch::io::{LocalFile, OpenFile};
 use dispatch::{DataFlowDispatcher, Dispatch};
@@ -24,7 +24,7 @@ use iceberg_tables::table_metadata_cache::{
     DEFAULT_TABLE_METADATA_CACHE_BYTES, TableCacheSlot, TableMetadataCache,
 };
 use iceberg_tables::test_support::{Faults, FaultyStore, MemoryMetadataStore};
-use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
+use iceberg_tables::{Error, MetadataFile, MetadataStore, Table, TableLocation};
 use object_storage::{DataFileLocation, FileRef, LocalStore, ObjectPath, ObjectStore};
 use parquet::arrow::ArrowWriter;
 use parquet_engine::{FileStats, PartitionValues};
@@ -36,10 +36,11 @@ use uuid::Uuid;
 pub const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// One worker pool shared by every test in the binary, for the reads a
-/// load makes over it.
+/// load makes over it. Its ring has the slots for every test of a binary to
+/// run a scan at once, each scan holding a few on each worker while it runs.
 pub fn test_pool() -> DataFlowDispatcher {
     static POOL: OnceLock<Dispatch> = OnceLock::new();
-    POOL.get_or_init(|| Dispatch::spin_up(2, 64, None))
+    POOL.get_or_init(|| Dispatch::spin_up(2, 128, None))
         .dispatcher()
         .clone()
 }
@@ -151,7 +152,7 @@ impl Fixture {
     /// A table partitioned by `v`, created in this directory under an id
     /// in the fixture's cache, a UUID and a metadata store of its own: what a table created after
     /// a drop of the one the directory held is.
-    pub fn create_table_again(&self) -> Table {
+    pub async fn create_table_again(&self) -> Arc<Table> {
         Table::create(
             &test_pool(),
             MemoryMetadataStore::new(self.location.clone()),
@@ -169,7 +170,9 @@ impl Fixture {
                 adopted: Vec::new(),
             },
         )
+        .await
         .unwrap()
+        .into()
     }
 
     /// Delete the data manifests of `table` from the store.
@@ -189,26 +192,25 @@ impl Fixture {
     /// the file of `entry`, and hand the entry back with the size of what
     /// was written.
     pub fn write_data_file(&self, entry: AddedDataFile, value: i64) -> AddedDataFile {
-        self.write_rows(entry, vec![value; 10])
+        self.write_rows(entry, Arc::new(Int64Array::from(vec![value; 10])))
     }
 
     /// Write a Parquet file of no rows where the table names the file of
     /// `entry`, and hand the entry back with the size of what was written.
     pub fn write_empty_data_file(&self, entry: AddedDataFile) -> AddedDataFile {
-        self.write_rows(entry, Vec::new())
+        self.write_rows(entry, Arc::new(Int64Array::from(Vec::<i64>::new())))
     }
 
-    /// Write a Parquet file of the rows `v = value` for each of `values`
-    /// where the table names the file of `entry`, and hand the entry back
-    /// with the size of what was written.
-    fn write_rows(&self, mut entry: AddedDataFile, values: Vec<i64>) -> AddedDataFile {
+    /// Write a Parquet file of one column `v` that holds `values` where the
+    /// table names the file of `entry`, and hand the entry back with the size
+    /// of what was written.
+    pub fn write_rows(&self, mut entry: AddedDataFile, values: ArrayRef) -> AddedDataFile {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "v",
-            DataType::Int64,
+            values.data_type().clone(),
             false,
         )]));
-        let rows: ArrayRef = Arc::new(Int64Array::from(values));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![rows]).unwrap();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values]).unwrap();
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
         writer.write(&batch).unwrap();
@@ -244,21 +246,24 @@ pub fn columns() -> Vec<Column> {
     vec![column("v", Type::Int64)]
 }
 
-pub fn create_table(partition_by: &[String]) -> (Fixture, Table) {
-    create_table_laid_out_by(partition_by, &[])
+pub async fn create_table(partition_by: &[String]) -> (Fixture, Arc<Table>) {
+    create_table_laid_out_by(partition_by, &[]).await
 }
 
-pub fn create_table_laid_out_by(partition_by: &[String], sort_by: &[String]) -> (Fixture, Table) {
-    create_table_of(&columns(), partition_by, sort_by)
+pub async fn create_table_laid_out_by(
+    partition_by: &[String],
+    sort_by: &[String],
+) -> (Fixture, Arc<Table>) {
+    create_table_of(&columns(), partition_by, sort_by).await
 }
 
 /// A table of `columns`, partitioned by `partition_by` and sorted by
 /// `sort_by`, created in a directory of its own.
-pub fn create_table_of(
+pub async fn create_table_of(
     columns: &[Column],
     partition_by: &[String],
     sort_by: &[String],
-) -> (Fixture, Table) {
+) -> (Fixture, Arc<Table>) {
     let fixture = Fixture::new();
     let table = Table::create(
         &test_pool(),
@@ -274,8 +279,9 @@ pub fn create_table_of(
             adopted: Vec::new(),
         },
     )
+    .await
     .unwrap();
-    (fixture, table)
+    (fixture, Arc::new(table))
 }
 
 /// A partition field: its source column, its name, and its transform.
@@ -283,7 +289,7 @@ pub type SpecField = (&'static str, &'static str, Transform);
 
 /// Make `fields` the spec the table of `fixture` is written under from now
 /// on, and load the table at that version.
-pub fn repartition(fixture: &Fixture, fields: &[SpecField]) -> Table {
+pub fn repartition(fixture: &Fixture, fields: &[SpecField]) -> Arc<Table> {
     let current = load(fixture);
     let schema = current.metadata().current_schema();
     publish_changed(fixture, |builder| {
@@ -311,20 +317,23 @@ pub fn describe(table: &Table) -> DatastoreTableMetadata {
 }
 
 /// The table partitioned by its column `v`.
-pub fn create_partitioned_table() -> (Fixture, Table) {
-    create_table(&["v".to_string()])
+pub async fn create_partitioned_table() -> (Fixture, Arc<Table>) {
+    create_table(&["v".to_string()]).await
 }
 
 /// The table as another copy loads it.
-pub fn load(fixture: &Fixture) -> Table {
-    Table::load(
+pub fn load(fixture: &Fixture) -> Arc<Table> {
+    Table::at(
         &test_pool(),
         fixture.metadata_store.clone(),
         fixture.location.clone(),
         &table_name(),
         fixture.cache_slot.clone(),
+        fixture.metadata_store.read_latest().unwrap(),
+        None,
     )
     .unwrap()
+    .into()
 }
 
 /// The fixture's table location over a store that fails the way `faults`
@@ -344,16 +353,29 @@ pub fn open_faulty_location(fixture: &Fixture, faults: &Arc<Faults>) -> TableLoc
 
 /// The fixture's table as a writer loads it whose store fails the way
 /// `faults` says, and counts the whole objects read from it.
-pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Table {
+pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Arc<Table> {
+    load_over_faulty_stores(fixture, fixture.metadata_store.clone(), faults)
+}
+
+/// [`load_over_faulty_store`], of a table that commits through
+/// `metadata_store`.
+pub fn load_over_faulty_stores(
+    fixture: &Fixture,
+    metadata_store: Arc<dyn MetadataStore>,
+    faults: &Arc<Faults>,
+) -> Arc<Table> {
     let location = open_faulty_location(fixture, faults);
-    Table::load(
+    Table::at(
         &test_pool(),
-        fixture.metadata_store.clone(),
+        metadata_store,
         location,
         &table_name(),
         fixture.cache_slot.clone(),
+        fixture.metadata_store.read_latest().unwrap(),
+        None,
     )
     .unwrap()
+    .into()
 }
 
 /// The table after `change` to its current metadata is published as
@@ -361,12 +383,12 @@ pub fn load_over_faulty_store(fixture: &Fixture, faults: &Arc<Faults>) -> Table 
 pub fn publish_changed(
     fixture: &Fixture,
     change: impl FnOnce(TableMetadataBuilder) -> TableMetadataBuilder,
-) -> Table {
+) -> Arc<Table> {
     fixture.metadata_store.publish_changed(change);
     load(fixture)
 }
 
-pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Table {
+pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Arc<Table> {
     publish_changed(fixture, |builder| {
         builder
             .set_properties(HashMap::from([(
@@ -378,7 +400,7 @@ pub fn with_retention_of_one_millisecond(fixture: &Fixture) -> Table {
 }
 
 /// `table` with the tag `release` on its current snapshot.
-pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{SnapshotReference, SnapshotRetention};
     let tagged_snapshot_id = table.metadata().current_snapshot_id().unwrap();
     publish_changed(fixture, |builder| {
@@ -397,7 +419,7 @@ pub fn with_tag_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
 }
 
 /// `table` with a second branch, `audit`, on its current snapshot.
-pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{SnapshotReference, SnapshotRetention};
     let branched_snapshot_id = table.metadata().current_snapshot_id().unwrap();
     publish_changed(fixture, |builder| {
@@ -420,7 +442,7 @@ pub fn with_branch_on_current_snapshot(fixture: &Fixture, table: &Table) -> Tabl
 /// `table` with one more snapshot that no reference points at: a child of
 /// its current snapshot that was written and never made current, naming
 /// the current snapshot's manifest list.
-pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Table {
+pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Arc<Table> {
     use iceberg::spec::{Operation, Snapshot, Summary};
     let metadata = table.metadata();
     let current = metadata.current_snapshot().unwrap();
@@ -442,7 +464,7 @@ pub fn with_staged_snapshot(fixture: &Fixture, table: &Table) -> Table {
 
 /// The fixture's table set to merge its data manifests into one as soon
 /// as a commit lists two of them.
-pub fn lower_manifest_merge_threshold(fixture: &Fixture) -> Table {
+pub fn lower_manifest_merge_threshold(fixture: &Fixture) -> Arc<Table> {
     publish_changed(fixture, |builder| {
         builder
             .set_properties(HashMap::from([(
@@ -476,6 +498,7 @@ pub fn entry(name: &str, rows: i64, low: i64, high: i64) -> AddedDataFile {
             min_values: HashMap::from([("v".to_string(), bound(low))]),
             max_values: HashMap::from([("v".to_string(), bound(high))]),
             null_counts: HashMap::from([("v".to_string(), 0)]),
+            nan_counts: HashMap::new(),
         })),
         sort_order_id: None,
     }
@@ -496,11 +519,13 @@ pub fn partition_entry(name: &str, value: i64, nulls: i64) -> AddedDataFile {
     entry
 }
 
-pub fn append(table: &Table, entries: Vec<AddedDataFile>) -> Table {
+pub async fn append(table: &Arc<Table>, entries: Vec<AddedDataFile>) -> Arc<Table> {
     table
-        .commit(&[], entries)
+        .commit(Vec::new(), entries)
+        .await
         .unwrap()
         .expect("no other writer")
+        .into()
 }
 
 /// The partition the live file of `table` at `path` sits in.
@@ -520,30 +545,29 @@ pub fn find_partition_holding(table: &Table, path: &str) -> Arc<iceberg_tables::
 
 /// Commit to `table` the replacement of its live files at `removed`, each
 /// in the partition that holds it, by `added`.
-pub fn commit_replace(
-    table: &Table,
+pub async fn commit_replace(
+    table: &Arc<Table>,
     removed: &[&str],
     added: Vec<AddedDataFile>,
 ) -> iceberg_tables::Result<Option<Table>> {
-    let partitions: Vec<Arc<iceberg_tables::Partition>> = removed
+    let removed = removed
         .iter()
-        .map(|path| find_partition_holding(table, path))
+        .map(|path| RemovedFile {
+            partition: find_partition_holding(table, path),
+            path: ObjectPath::new(*path),
+        })
         .collect();
-    let paths: Vec<ObjectPath> = removed.iter().map(|path| ObjectPath::new(*path)).collect();
-    let removed: Vec<RemovedFile<'_>> = partitions
-        .iter()
-        .zip(&paths)
-        .map(|(partition, path)| RemovedFile { partition, path })
-        .collect();
-    table.commit(&removed, added)
+    table.commit(removed, added).await
 }
 
 /// `table` after a commit that replaces its live files at `removed` with
 /// one file named `added`, as a compaction does.
-pub fn replace(table: &Table, removed: &[&str], added: &str) -> Table {
+pub async fn replace(table: &Arc<Table>, removed: &[&str], added: &str) -> Arc<Table> {
     commit_replace(table, removed, vec![entry(added, 1, 1, 1)])
+        .await
         .unwrap()
         .expect("no other writer")
+        .into()
 }
 
 /// The id of the first row of the live file of `table` at `path`, as the
@@ -574,8 +598,8 @@ pub fn read_first_row_id(table: &Table, path: &str) -> Option<i64> {
 
 /// Expire what of `table` has outlived its retention window as of `now_ms`,
 /// which something has, with no other writer committing.
-pub fn expire_at(table: &Table, now_ms: i64) -> SnapshotExpiry {
-    match table.expire_snapshots(now_ms).unwrap() {
+pub async fn expire_at(table: &Table, now_ms: i64) -> SnapshotExpiry {
+    match table.expire_snapshots(now_ms).await.unwrap() {
         ExpiryOutcome::Expired(expiry) => *expiry,
         ExpiryOutcome::NothingExpired => panic!("nothing has outlived the window"),
         ExpiryOutcome::OutOfDate => panic!("another writer committed first"),
@@ -719,7 +743,11 @@ pub fn choose_next_snapshot_id(table: &Table) -> i64 {
 /// its manifest list naming `manifests`, the way a writer other than Pivot
 /// commits one: the list is written with the spec crate's writer, and the
 /// snapshot made the head of `main`.
-pub fn commit_manifests(fixture: &Fixture, table: &Table, manifests: Vec<ManifestFile>) -> Table {
+pub async fn commit_manifests(
+    fixture: &Fixture,
+    table: &Table,
+    manifests: Vec<ManifestFile>,
+) -> Arc<Table> {
     let metadata = table.metadata();
     let parent_id = metadata.current_snapshot_id();
     let snapshot_id = choose_next_snapshot_id(table);
@@ -727,18 +755,16 @@ pub fn commit_manifests(fixture: &Fixture, table: &Table, manifests: Vec<Manifes
     let location = &fixture.location;
     let file_io = location.build_file_io();
     let manifest_list = location.build_metadata_uri(&format!("snap-{snapshot_id}-by-hand.avro"));
-    iceberg_tables::block_on(async {
-        let output = file_io.new_output(&manifest_list).unwrap();
-        let mut writer = ManifestListWriter::v3(
-            output.writer().await.unwrap(),
-            snapshot_id,
-            parent_id,
-            sequence_number,
-            Some(metadata.next_row_id()),
-        );
-        writer.add_manifests(manifests.into_iter()).unwrap();
-        writer.close().await.unwrap();
-    });
+    let output = file_io.new_output(&manifest_list).unwrap();
+    let mut writer = ManifestListWriter::v3(
+        output.writer().await.unwrap(),
+        snapshot_id,
+        parent_id,
+        sequence_number,
+        Some(metadata.next_row_id()),
+    );
+    writer.add_manifests(manifests.into_iter()).unwrap();
+    writer.close().await.unwrap();
     let snapshot = Snapshot::builder()
         .with_snapshot_id(snapshot_id)
         .with_parent_snapshot_id(parent_id)
