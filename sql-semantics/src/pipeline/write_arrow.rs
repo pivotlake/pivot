@@ -2,11 +2,17 @@
 //!
 //! Verus does not read this file.
 
-use crate::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
+use crate::pipeline::column_value::{
+    Bytes, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
+};
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::ring_memory::{SlabAllocator, TextBlocks};
-use arrow_array::types::{Decimal128Type, DecimalType, StringViewType};
-use arrow_array::{ArrayRef, Decimal128Array};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    BinaryViewType, ByteViewType, Decimal128Type, DecimalType, StringViewType,
+};
+use arrow_array::{Array, ArrayRef, Decimal128Array, FixedSizeBinaryArray};
+use arrow_buffer::IntervalMonthDayNano;
 use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION};
 use dispatch::UnaryError;
 use dispatch::arrays::{ArrayBuilder, PrimitiveBuilder, ValidityBuilder, ViewBuilder};
@@ -97,6 +103,18 @@ impl From<Nanoseconds> for i64 {
     }
 }
 
+impl From<TimeOfDay> for i64 {
+    fn from(time: TimeOfDay) -> i64 {
+        time.0
+    }
+}
+
+impl From<Interval> for IntervalMonthDayNano {
+    fn from(interval: Interval) -> IntervalMonthDayNano {
+        IntervalMonthDayNano::new(interval.months, interval.days, interval.nanoseconds)
+    }
+}
+
 impl From<Days> for i32 {
     fn from(day: Days) -> i32 {
         day.0
@@ -165,40 +183,95 @@ impl CreateWriter for WriteDecimals {
     }
 }
 
-pub struct WriteTexts {
-    views: WriteElements<ViewBuilder<StringViewType>>,
+/// Writes texts or binary values.
+pub struct WriteViews<V: ByteViewType> {
+    views: WriteElements<ViewBuilder<V>>,
     blocks: TextBlocks,
 }
 
-impl CreateWriter for WriteTexts {
+impl<V: ByteViewType> WriteViews<V> {
+    fn write_bytes(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        bytes: Option<&[u8]>,
+    ) -> Result<(), UnaryError> {
+        let view = bytes.map(|bytes| self.blocks.store(allocator, bytes));
+        self.views.write_element(view.transpose()?);
+        Ok(())
+    }
+
+    fn into_array(mut self) -> ArrayRef {
+        self.views.values.buffers = self.blocks.into_buffers();
+        self.views.into_array()
+    }
+}
+
+impl<V: ByteViewType> CreateWriter for WriteViews<V> {
     fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
-        WriteTexts {
+        WriteViews {
             views: WriteElements::with_capacity(allocator, capacity),
             blocks: TextBlocks::default(),
         }
     }
 }
 
-impl<'a> WriteColumn<&'a [u8]> for WriteTexts {
+impl<'a> WriteColumn<&'a [u8]> for WriteViews<StringViewType> {
     fn write(
         &mut self,
         allocator: &mut SlabAllocator,
         text: Option<&'a [u8]>,
     ) -> Result<(), UnaryError> {
-        let view = match text {
-            Some(text) => {
-                str::from_utf8(text).map_err(|error| UnaryError::Operator(error.into()))?;
-                Some(self.blocks.store(allocator, text)?)
-            }
-            None => None,
-        };
-        self.views.write_element(view);
+        if let Some(text) = text {
+            str::from_utf8(text).map_err(|error| UnaryError::Operator(error.into()))?;
+        }
+        self.write_bytes(allocator, text)
+    }
+
+    fn finish(self) -> ArrayRef {
+        self.into_array()
+    }
+}
+
+impl<'a> WriteColumn<Bytes<'a>> for WriteViews<BinaryViewType> {
+    fn write(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        value: Option<Bytes<'a>>,
+    ) -> Result<(), UnaryError> {
+        self.write_bytes(allocator, value.map(|value| value.0))
+    }
+
+    fn finish(self) -> ArrayRef {
+        self.into_array()
+    }
+}
+
+/// Writes UUIDs, whose 16 bytes are those of a number with 128 bits.
+pub struct WriteUuids {
+    numbers: WriteElements<PrimitiveBuilder<Decimal128Type>>,
+}
+
+impl CreateWriter for WriteUuids {
+    fn new(allocator: &mut SlabAllocator, capacity: usize) -> Self {
+        WriteUuids {
+            numbers: WriteElements::with_capacity(allocator, capacity),
+        }
+    }
+}
+
+impl WriteColumn<Uuid> for WriteUuids {
+    fn write(&mut self, _: &mut SlabAllocator, uuid: Option<Uuid>) -> Result<(), UnaryError> {
+        let number = uuid.map(|uuid| i128::from_ne_bytes(uuid.0));
+        self.numbers.write_element(number);
         Ok(())
     }
 
-    fn finish(mut self) -> ArrayRef {
-        self.views.values.buffers = self.blocks.into_buffers();
-        self.views.into_array()
+    fn finish(self) -> ArrayRef {
+        let numbers = self.numbers.into_array();
+        let numbers = numbers.as_primitive::<Decimal128Type>();
+        let bytes = numbers.values().inner().clone();
+        let uuids = FixedSizeBinaryArray::new(16, bytes, numbers.nulls().cloned());
+        Arc::new(uuids)
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! - `batch` says what Arrow's functions on a batch do, and adds some, whose code is in
 //!   `arrow_batch`. `column` reads the values of a column, and `column_value` lists the Rust
-//!   types that they can have.
+//!   types that they can have. `nested_column` reads structs, lists and maps.
 //! - `column_type` says which values the columns of each type can have, and `stored_integer`
 //!   which integers Arrow holds for them.
 //! - `extract` reads what a variant has at a path.
@@ -56,6 +56,8 @@ pub mod join;
 pub mod limit;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod map;
+#[cfg_attr(verus_only, verus::trusted)]
+pub mod nested_column;
 #[cfg_attr(verus_only, verus::trusted)]
 pub mod new_column;
 #[cfg_attr(verus_only, verus::trusted)]

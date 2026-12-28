@@ -579,14 +579,11 @@ fn find_defined_type(value_type: &Type) -> Option<&'static str> {
         Type::Date => "Days",
         Type::Timestamp | Type::TimestampTz => "Microseconds",
         Type::TimestampNs | Type::TimestampTzNs => "Nanoseconds",
-        Type::Interval
-        | Type::Variant
-        | Type::Struct(_)
-        | Type::Binary
-        | Type::Time
-        | Type::Uuid
-        | Type::List(_)
-        | Type::Map { .. } => return None,
+        Type::Time => "TimeOfDay",
+        Type::Interval => "Interval",
+        Type::Binary => "Bytes",
+        Type::Uuid => "Uuid",
+        Type::Variant | Type::Struct(_) | Type::List(_) | Type::Map { .. } => return None,
     })
 }
 

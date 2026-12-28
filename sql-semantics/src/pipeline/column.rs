@@ -6,7 +6,7 @@ use crate::pipeline::arrow_batch::wrap_integers;
 use crate::pipeline::batch::ColumnValues;
 #[cfg(verus_only)]
 use crate::pipeline::column_value::value_or_null;
-use crate::pipeline::column_value::{ColumnValue, Days, Microseconds, Nanoseconds};
+use crate::pipeline::column_value::{ColumnValue, Days, Microseconds, Nanoseconds, TimeOfDay};
 #[cfg(not(verus_only))]
 use arrow_array::Array;
 use arrow_array::ArrayRef;
@@ -106,6 +106,13 @@ impl<'a> SliceValue<'a> for Microseconds {
 }
 
 impl<'a> SliceValue<'a> for Nanoseconds {
+    #[cfg(not(verus_only))]
+    fn as_slice(values: &Self::Values) -> &[Self] {
+        wrap_integers(values.values())
+    }
+}
+
+impl<'a> SliceValue<'a> for TimeOfDay {
     #[cfg(not(verus_only))]
     fn as_slice(values: &Self::Values) -> &[Self] {
         wrap_integers(values.values())

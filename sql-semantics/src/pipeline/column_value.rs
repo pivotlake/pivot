@@ -3,20 +3,24 @@
 #[cfg(verus_only)]
 use crate::pipeline::column_type::{HasColumnType, is_narrow_decimal};
 #[cfg(not(verus_only))]
-use crate::pipeline::write_arrow::{WriteColumn, WriteDecimals, WriteElements, WriteTexts};
+use crate::pipeline::write_arrow::{
+    WriteColumn, WriteDecimals, WriteElements, WriteUuids, WriteViews,
+};
 #[cfg(verus_only)]
 use crate::sql::function::PivotFunction;
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
 #[cfg(not(verus_only))]
 use arrow_array::types::{
-    Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    BinaryViewType, Date32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    IntervalMonthDayNanoType, StringViewType, Time64MicrosecondType, TimestampMicrosecondType,
     TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 #[cfg(not(verus_only))]
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, StringViewArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
+    FixedSizeBinaryArray, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    IntervalMonthDayNanoArray, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 #[cfg(not(verus_only))]
@@ -182,7 +186,7 @@ impl<'a> ColumnValue<'a> for &'a [u8] {
     type Values = StringViewArray;
 
     #[cfg(not(verus_only))]
-    type Writer = WriteTexts;
+    type Writer = WriteViews<StringViewType>;
 
     open spec fn sql_value(self) -> Value {
         Value::Text(self@)
@@ -299,6 +303,146 @@ impl<'a> ColumnValue<'a> for Days {
     unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
         // SAFETY: the caller promises that there is such a row.
         Days(unsafe { values.value_unchecked(row) })
+    }
+}
+
+/// The time of a day, as a column of type `TIME` holds it: in microseconds since the start of the
+/// day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct TimeOfDay(pub i64);
+
+impl<'a> ColumnValue<'a> for TimeOfDay {
+    #[cfg(not(verus_only))]
+    type Values = Time64MicrosecondArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<Time64MicrosecondType>>;
+
+    open spec fn sql_value(self) -> Value {
+        Value::Time(self.0 as int)
+    }
+
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type == Self::column_type()
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(Time64MicrosecondArray::from_value(self.0, 1))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        TimeOfDay(unsafe { values.value_unchecked(row) })
+    }
+}
+
+/// A span of time. Neither a month nor a day has a fixed length, so these stay apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interval {
+    pub months: i32,
+    pub days: i32,
+    pub nanoseconds: i64,
+}
+
+impl<'a> ColumnValue<'a> for Interval {
+    #[cfg(not(verus_only))]
+    type Values = IntervalMonthDayNanoArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteElements<PrimitiveBuilder<IntervalMonthDayNanoType>>;
+
+    open spec fn sql_value(self) -> Value {
+        Value::Interval {
+            months: self.months as int,
+            days: self.days as int,
+            nanoseconds: self.nanoseconds as int,
+        }
+    }
+
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type == Self::column_type()
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(IntervalMonthDayNanoArray::from_value(self.into(), 1))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        let interval = unsafe { values.value_unchecked(row) };
+        Interval {
+            months: interval.months,
+            days: interval.days,
+            nanoseconds: interval.nanoseconds,
+        }
+    }
+}
+
+/// A value of a column of type `BLOB`, which does not have to be text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bytes<'a>(pub &'a [u8]);
+
+impl<'a> ColumnValue<'a> for Bytes<'a> {
+    #[cfg(not(verus_only))]
+    type Values = BinaryViewArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteViews<BinaryViewType>;
+
+    open spec fn sql_value(self) -> Value {
+        Value::Binary(self.0@)
+    }
+
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type == Self::column_type()
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        Arc::new(BinaryViewArray::from_iter_values([self.0]))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        Bytes(unsafe { values.value_unchecked(row) })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uuid(pub [u8; 16]);
+
+impl<'a> ColumnValue<'a> for Uuid {
+    #[cfg(not(verus_only))]
+    type Values = FixedSizeBinaryArray;
+
+    #[cfg(not(verus_only))]
+    type Writer = WriteUuids;
+
+    open spec fn sql_value(self) -> Value {
+        Value::Uuid(self.0@)
+    }
+
+    open spec fn can_read(column_type: Type) -> bool {
+        column_type == Self::column_type()
+    }
+
+    #[cfg(not(verus_only))]
+    fn into_array(self) -> ArrayRef {
+        let uuid = FixedSizeBinaryArray::try_from_iter([self.0].iter());
+        Arc::new(uuid.expect("an array can have values of 16 bytes"))
+    }
+
+    #[cfg(not(verus_only))]
+    unsafe fn read_from(values: &'a Self::Values, row: usize) -> Self {
+        // SAFETY: the caller promises that there is such a row.
+        let bytes = unsafe { values.value_unchecked(row) };
+        Uuid(bytes.try_into().expect("a UUID has 16 bytes"))
     }
 }
 

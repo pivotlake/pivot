@@ -4,10 +4,11 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::DataType;
 use dispatch::UnaryError;
 use dispatch::memory::init_test_free_pool;
+use planner::types::{Type, physical_arrow_type};
 use sql_semantics::pipeline::batch::Batch;
 use sql_semantics::pipeline::column_type::HasColumnType;
 use sql_semantics::pipeline::column_value::{
-    ColumnValue, Days, Decimal, Microseconds, Nanoseconds,
+    Bytes, ColumnValue, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid,
 };
 use sql_semantics::pipeline::new_column::{ColumnBuilder, MAX_NEW_ROWS};
 use sql_semantics::pipeline::ring_memory::SlabAllocator;
@@ -50,7 +51,7 @@ macro_rules! assert_is_kept {
 
 #[test]
 fn keeps_values_of_each_type() {
-    init_test_free_pool(16);
+    init_test_free_pool(64);
 
     assert_is_kept!(true, bool);
     assert_is_kept!(i8::MIN, i8);
@@ -67,6 +68,33 @@ fn keeps_values_of_each_type() {
     assert_is_kept!(Nanoseconds(-7), Nanoseconds);
     assert_is_kept!(f64::INFINITY, f64);
     assert_is_kept!(Days(3), Days);
+    assert_is_kept!(TimeOfDay(86_399_999_999), TimeOfDay);
+    assert_is_kept!(Bytes(b"\xff"), Bytes);
+    assert_is_kept!(Bytes(b"\xff and more than twelve bytes"), Bytes);
+    assert_is_kept!(Uuid(std::array::from_fn(|i| i as u8)), Uuid);
+    let interval = Interval {
+        months: -1,
+        days: 40,
+        nanoseconds: i64::MIN,
+    };
+    assert_is_kept!(interval, Interval);
+}
+
+#[test]
+fn a_new_column_has_the_arrow_type_of_its_values() {
+    init_test_free_pool(16);
+
+    let batches = [
+        (create_batch([Some(TimeOfDay(7))].into_iter()), Type::Time),
+        (create_batch([Some(Bytes(b"a"))].into_iter()), Type::Binary),
+        (create_batch([Some(Uuid([7; 16]))].into_iter()), Type::Uuid),
+        (create_batch([None::<Interval>].into_iter()), Type::Interval),
+    ];
+
+    for (batch, column_type) in batches {
+        let expected = physical_arrow_type(&column_type);
+        assert_eq!(batch.unwrap().column(0).data_type(), &expected);
+    }
 }
 
 #[test]

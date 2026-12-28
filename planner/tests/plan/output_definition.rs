@@ -185,6 +185,17 @@ fn defines_values_of_every_type(mut testing_planner: TestingPlanner) {
 }
 
 #[rstest]
+fn knows_the_type_of_an_interval(mut testing_planner: TestingPlanner) {
+    let sql = "SELECT b, INTERVAL '2 days' FROM example_table";
+
+    let definition = testing_planner.plan(sql).unwrap().define_output().unwrap();
+
+    let output: String = definition.module.split_whitespace().collect();
+    assert!(output.contains("is_null_or::<Interval>(constants,0)"));
+    assert!(output.contains("types[0]==Type::Interval"));
+}
+
+#[rstest]
 fn takes_functions_that_are_not_spelled_out_as_arguments(mut testing_planner: TestingPlanner) {
     let documents: ArrayRef = Arc::new(StringArray::from(vec![r#"{"port": 80}"#]));
     let documents: ArrayRef = Arc::new(json_to_variant(&documents).unwrap().into_inner());

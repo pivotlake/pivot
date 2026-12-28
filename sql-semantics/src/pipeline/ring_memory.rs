@@ -300,7 +300,7 @@ impl TextBlocks {
         }
         if text.len() > self.bytes_left {
             if text.len() > BUFFER_SIZE {
-                return Err(create_error("a text is longer than a buffer of the ring"));
+                return Err(create_error("a value is longer than a buffer of the ring"));
             }
             let size = text.len().max(Self::BLOCK_SIZE);
             self.blocks.push(SlabColumn::with_capacity(allocator, size));

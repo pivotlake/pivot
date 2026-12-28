@@ -2,7 +2,7 @@
 //!
 //! Verus does not read this file. It has to do what `batch` says.
 
-use crate::pipeline::column_value::{Days, Microseconds, Nanoseconds};
+use crate::pipeline::column_value::{Days, Microseconds, Nanoseconds, TimeOfDay};
 use crate::pipeline::new_column::MAX_NEW_ROWS;
 use crate::pipeline::operator::create_error;
 use crate::pipeline::ring_memory::SlabAllocator;
@@ -208,4 +208,5 @@ pub(crate) unsafe trait WrapsInteger<N> {}
 
 unsafe impl WrapsInteger<i64> for Microseconds {}
 unsafe impl WrapsInteger<i64> for Nanoseconds {}
+unsafe impl WrapsInteger<i64> for TimeOfDay {}
 unsafe impl WrapsInteger<i32> for Days {}

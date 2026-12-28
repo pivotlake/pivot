@@ -6,7 +6,8 @@
 
 #[cfg(verus_only)]
 use crate::pipeline::column_value::{
-    Days, Decimal, Microseconds, Nanoseconds, has_scale, is_null_or,
+    Bytes, Days, Decimal, Interval, Microseconds, Nanoseconds, TimeOfDay, Uuid, has_scale,
+    is_null_or,
 };
 #[cfg(verus_only)]
 use crate::sql::value::{Row, Value};
@@ -92,15 +93,14 @@ pub open spec fn is_null_or_value(row: Row, column: int, column_type: Type) -> b
         Type::Float32 | Type::Float64 => is_null_or::<f64>(row, column),
         Type::Utf8 => is_null_or::<&[u8]>(row, column),
         Type::Variant => 0 <= column < row.len() && (row[column] is Null || row[column] is Variant),
-        Type::Interval => 0 <= column < row.len() && (row[column] is Null
-            || row[column] is Interval),
+        Type::Interval => is_null_or::<Interval>(row, column),
         Type::Struct(_) => 0 <= column < row.len() && (row[column] is Null
             || row[column] is Struct),
         Type::List(_) => 0 <= column < row.len() && (row[column] is Null || row[column] is List),
         Type::Map { .. } => 0 <= column < row.len() && (row[column] is Null || row[column] is Map),
-        Type::Binary => 0 <= column < row.len() && (row[column] is Null || row[column] is Binary),
-        Type::Uuid => 0 <= column < row.len() && (row[column] is Null || row[column] is Uuid),
-        Type::Time => 0 <= column < row.len() && (row[column] is Null || row[column] is Time),
+        Type::Binary => is_null_or::<Bytes>(row, column),
+        Type::Uuid => is_null_or::<Uuid>(row, column),
+        Type::Time => is_null_or::<TimeOfDay>(row, column),
     }
 }
 
@@ -175,6 +175,12 @@ impl HasColumnType for &[u8] {
     }
 }
 
+impl HasColumnType for crate::pipeline::column_value::Bytes<'_> {
+    open spec fn column_type() -> Type {
+        Type::Binary
+    }
+}
+
 } // verus!
 macro_rules! define_column_types {
     ($(($value:ty, $column_type:ident),)*) => {
@@ -205,5 +211,8 @@ define_column_types! {
     (crate::pipeline::column_value::Days, Date),
     (crate::pipeline::column_value::Microseconds, Timestamp),
     (crate::pipeline::column_value::Nanoseconds, TimestampNs),
+    (crate::pipeline::column_value::TimeOfDay, Time),
+    (crate::pipeline::column_value::Interval, Interval),
+    (crate::pipeline::column_value::Uuid, Uuid),
     (f64, Float64),
 }

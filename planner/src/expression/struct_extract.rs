@@ -49,9 +49,11 @@ impl StructExtract {
         Ok(Box::new(move || {
             let mut input_eval = input_builder();
             Box::new(move |batch: &RecordBatch| match input_eval(batch) {
-                ExprResult::Array(structs) => ExprResult::Array(read_field(&structs, field_idx)),
+                ExprResult::Array(structs) => {
+                    ExprResult::Array(read_struct_field(&structs, field_idx))
+                }
                 ExprResult::Scalar(one_struct) => {
-                    let field = read_field(&one_struct.into_inner(), field_idx);
+                    let field = read_struct_field(&one_struct.into_inner(), field_idx);
                     ExprResult::Scalar(Scalar::new(field))
                 }
             }) as ExprEvalFn
@@ -63,7 +65,7 @@ impl StructExtract {
 /// The column is shared with the struct, not copied, unless the struct column
 /// has NULL rows of its own: a field of a NULL struct is NULL, so those rows
 /// are then marked NULL in the field column as well.
-fn read_field(structs: &ArrayRef, field_idx: usize) -> ArrayRef {
+pub fn read_struct_field(structs: &ArrayRef, field_idx: usize) -> ArrayRef {
     let field_column = structs.as_struct().column(field_idx);
     let struct_nulls = match structs.nulls() {
         Some(struct_nulls) if struct_nulls.null_count() > 0 => struct_nulls,
