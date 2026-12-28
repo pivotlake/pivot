@@ -2,6 +2,7 @@
 
 use crate::compile::{Error, ExprEvalFn, ExprFn};
 use crate::expression::Expression;
+use crate::output_definition::{self, DefinitionParameters, define_expressions, write_call};
 use arrow::buffer::BooleanBuffer;
 use arrow_array::{Array, ArrayRef, BooleanArray, NullArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -53,6 +54,15 @@ impl Filter {
             },
             delivery,
         ))
+    }
+
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let conditions = define_expressions(&self.conditions, parameters)?;
+        Ok(write_call("filter", &[input, conditions]))
     }
 }
 

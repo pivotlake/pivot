@@ -160,6 +160,10 @@ impl BoundTable for TestTable {
         Box::new(self.clone())
     }
 
+    fn supports_late_materialization(&self) -> bool {
+        true
+    }
+
     fn materialize(
         &self,
         input: RecordBatchOperatorSpec,

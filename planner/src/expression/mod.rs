@@ -92,6 +92,7 @@ pub use time_bucket::{BucketGrid, TimeBucket};
 pub use variant_get::{JsonPath, VariantGet};
 
 use crate::compile::{self, ExprFn, ExprResult, stateless_expr};
+use crate::output_definition::{self, DefinitionParameters, define_expressions, write_fields};
 use crate::types::{self, Type};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_array::{ArrayRef, Datum, RecordBatch, Scalar};
@@ -199,6 +200,91 @@ impl Expression {
             Expression::IsNull(n) => 1 + n.input.count_kernels(),
             Expression::Cast(c) => 1 + c.source.count_kernels(),
         }
+    }
+
+    /// Writes down the value of this expression on a row (see
+    /// [`output_definition`]).
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        match self {
+            Expression::Ref(column) => Ok(format!("Expression::Column({})", column.column_idx)),
+            Expression::Constant(value) if value.get().0.is_null(0) => {
+                Ok("Expression::Constant(Value::Null)".to_string())
+            }
+            Expression::Constant(value) => {
+                let name = parameters.add_constant(value, &self.result_type()?);
+                Ok(format!("Expression::Constant({name})"))
+            }
+            Expression::Parameter(parameter) => {
+                let name = parameters.name_argument(parameter.index);
+                Ok(format!("Expression::Constant({name})"))
+            }
+            Expression::Compare(compare) => compare.define_value(parameters),
+            Expression::Between(between) => between.define_value(parameters),
+            Expression::InList(in_list) => in_list.define_value(parameters),
+            Expression::Conjunction(conjunction) => conjunction.define_value(parameters),
+            Expression::Not(not) => not.define_value(parameters),
+            Expression::IsNull(is_null) => is_null.define_value(parameters),
+            Expression::Case(case) => case.define_value(parameters),
+            Expression::MaybeError(maybe_error) => maybe_error.define_value(parameters),
+            Expression::Cast(cast) => match cast.define_value(parameters)? {
+                Some(definition) => Ok(definition),
+                None => self.define_call(parameters),
+            },
+            Expression::Function(function) => match function.define_value(parameters)? {
+                Some(definition) => Ok(definition),
+                None => self.define_call(parameters),
+            },
+            Expression::AggregateFunc(_) => {
+                Err(output_definition::Error::UndefinedExpression(self.clone()))
+            }
+        }
+    }
+
+    /// Defines the value of a function as what the code of the function returns, for one whose
+    /// result is not spelled out. Its arguments still are, except for constants: some functions
+    /// only take a constant, like the pattern of a regular expression.
+    fn define_call(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let mut call = self.clone();
+        let mut arguments = Vec::new();
+        let mut take_argument = |argument: &mut Expression| {
+            if matches!(argument, Expression::Constant(_)) {
+                return Ok(());
+            }
+            let column = Expression::Ref(Ref {
+                column_idx: arguments.len(),
+                return_type: argument.result_type()?,
+                name: None,
+            });
+            arguments.push(std::mem::replace(argument, column));
+            Ok::<_, compile::Error>(())
+        };
+        match &mut call {
+            Expression::Function(function) => {
+                let mut taken = Ok(());
+                function.for_each_argument_mut(&mut |argument| {
+                    if taken.is_ok() {
+                        taken = take_argument(argument);
+                    }
+                });
+                taken?;
+            }
+            Expression::Cast(cast) => take_argument(&mut cast.source)?,
+            other => unreachable!("{other} is not a function"),
+        }
+        let argument_types = arguments
+            .iter()
+            .map(Expression::result_type)
+            .collect::<Result<Vec<_>, _>>()?;
+        let arguments = define_expressions(&arguments, parameters)?;
+        let function = parameters.add_function(call, &argument_types)?;
+        let fields = [("function", function), ("arguments", arguments)];
+        Ok(write_fields("Expression::Call", &fields))
     }
 
     /// Collect the column indices this expression reads into `out`. Exact

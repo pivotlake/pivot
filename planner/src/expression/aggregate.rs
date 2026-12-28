@@ -3,7 +3,9 @@
 //! aggregates have no per-row `compile`; they are lowered by the Aggregate
 //! operator (see [`crate::compile`]).
 
-use super::{Expression, Ref};
+use super::{Cast, Expression, Ref};
+use crate::compile;
+use crate::output_definition::{self, DefinitionParameters, write_fields};
 use crate::types::Type;
 use std::fmt::{self, Display};
 
@@ -40,6 +42,38 @@ impl NumericAggregate {
             Expression::Ref(r) => r,
             other => unreachable!("aggregate argument not materialised to a column: {other}"),
         }
+    }
+
+    fn define_value(
+        &self,
+        function: &str,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let argument = self.argument.define_value(parameters)?;
+        Ok(format!("AggregateFunction::{function}({argument})"))
+    }
+
+    /// Writes down the sum of `argument`.
+    pub(crate) fn define_sum_of(
+        argument: &Expression,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let argument_type = argument.result_type()?;
+        let argument = argument.define_value(parameters)?;
+        Ok(match argument_type {
+            Type::Float64 => format!("AggregateFunction::SumOfFloats({argument})"),
+            // Floats of 32 bits are added up as ones of 64.
+            Type::Float32 => {
+                let target = "NumberType::Double".to_string();
+                let argument = Cast::define_cast(&argument, target);
+                format!("AggregateFunction::SumOfFloats({argument})")
+            }
+            Type::Decimal { scale, .. } => {
+                let fields = [("argument", argument), ("scale", scale.to_string())];
+                write_fields("AggregateFunction::SumOfDecimals", &fields)
+            }
+            _ => format!("AggregateFunction::Sum({argument})"),
+        })
     }
 }
 
@@ -100,6 +134,41 @@ impl AggregateFunc {
             | AggregateFunc::AnyValue(a) => Some(a.argument.as_ref()),
         }
         .into_iter()
+    }
+
+    /// Writes down what the call returns for a group (see [`output_definition`]).
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        match self {
+            AggregateFunc::CountStar(_) => Ok("AggregateFunction::CountStar".to_string()),
+            AggregateFunc::Count(count) => count.define_value("Count", parameters),
+            AggregateFunc::Sum(sum) => NumericAggregate::define_sum_of(&sum.argument, parameters),
+            AggregateFunc::Min(min) => min.define_value("Min", parameters),
+            AggregateFunc::Max(max) => max.define_value("Max", parameters),
+            AggregateFunc::CountDistinct(count) => count.define_value("CountDistinct", parameters),
+            AggregateFunc::First(first) => first.define_value("First", parameters),
+            AggregateFunc::AnyValue(value) => value.define_value("AnyValue", parameters),
+            AggregateFunc::Avg(_) => Err(output_definition::Error::UndefinedExpression(
+                Expression::AggregateFunc(self.clone()),
+            )),
+        }
+    }
+
+    /// Whether the call can return one of several values for the same rows.
+    pub(crate) fn has_several_answers(&self) -> Result<bool, compile::Error> {
+        Ok(match self {
+            AggregateFunc::Sum(sum) | AggregateFunc::Avg(sum) => {
+                matches!(sum.argument.result_type()?, Type::Float32 | Type::Float64)
+            }
+            AggregateFunc::First(_) | AggregateFunc::AnyValue(_) => true,
+            AggregateFunc::CountStar(_)
+            | AggregateFunc::Count(_)
+            | AggregateFunc::CountDistinct(_)
+            | AggregateFunc::Min(_)
+            | AggregateFunc::Max(_) => false,
+        })
     }
 
     /// Mutable view of [`arguments`](Self::arguments), for rewriting each argument

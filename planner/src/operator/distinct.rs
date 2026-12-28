@@ -6,9 +6,11 @@
 //! feeding the subquery side's delim scans.
 
 use crate::compile::Error;
+use crate::operator::Projection;
 use crate::operator::aggregate::grouped::build_dedup_operator;
 use crate::operator::aggregate::key_output_type;
 use crate::operator::aggregate::reinterpret::reinterpret_output;
+use crate::output_definition::{self, DefinitionParameters, write_call};
 use crate::types::Type;
 use dispatch::RecordBatchOperatorSpec;
 use std::fmt;
@@ -29,6 +31,16 @@ impl fmt::Display for Distinct {
 }
 
 impl Distinct {
+    pub(crate) fn define_output(
+        &self,
+        input: String,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let keys = Projection::of_columns(self.keys.iter().cloned());
+        let keys = keys.define_output(input, parameters)?;
+        Ok(write_call("distinct", &[keys]))
+    }
+
     pub(crate) fn compile(
         &self,
         input: RecordBatchOperatorSpec,

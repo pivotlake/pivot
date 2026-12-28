@@ -5,8 +5,11 @@ use crate::compile::{Error, RuntimeFilterSlots};
 use crate::dynamic_filter::{DynamicFilter, JoinFilterScanInfo, KeyBitsetFilter};
 use crate::expression::{Expression, Function, Ref, VariantGet};
 use crate::operator::Projection;
+use crate::output_definition::{
+    self, DefinitionParameters, define_column_type, define_expressions, define_type, write_call,
+};
 use crate::types::{Type, physical_arrow_type};
-use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
+use arrow_array::{Array, ArrayRef, RecordBatch, Scalar, new_null_array};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
 use dispatch::{
     DataFlowDispatcher, Projection as DispatchProjection, RECORD_BATCH_SIZE,
@@ -107,6 +110,53 @@ impl Input {
             None => scan,
         };
         Ok(self.add_placeholder_columns(scan))
+    }
+
+    /// Defines the scan as reading every row of the table. It may skip rows that the
+    /// filters pushed into it rule out, but the plan still has those filters above the
+    /// scan, so it returns the same rows either way. The same goes for a dynamic or a
+    /// key-bitset filter: it rules out rows that the operator which publishes it would drop.
+    pub(crate) fn define_output(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let table_columns = self.table.columns();
+        let mut row_facts = vec![format!("row.len() == {}", table_columns.len())];
+        let mut type_facts = vec![format!("types.len() == {}", table_columns.len())];
+        let mut columns = self.columns.clone();
+        if self.emit_row_group_metadata {
+            columns.extend_from_slice(parameters.late_columns());
+        }
+        for column in &mut columns {
+            match column {
+                Expression::Ref(placeholder) if placeholder.column_idx == usize::MAX => {
+                    let value = new_null_array(&physical_arrow_type(&placeholder.return_type), 1);
+                    *column = Expression::Constant(Scalar::new(value));
+                }
+                column => column.visit_column_refs_mut(&mut |column| {
+                    row_facts.extend(define_type("row", column.column_idx, &column.return_type));
+                    let place = format!("types[{}]", column.column_idx);
+                    type_facts.push(define_column_type(&place, &column.return_type));
+                }),
+            }
+        }
+        let table = parameters.add_table(self.table.clone_box(), &row_facts, &type_facts);
+        let columns = define_expressions(&columns, parameters)?;
+        Ok(write_call("project", &[table, columns]))
+    }
+
+    /// The `conditions` on the columns that the scan returns, as conditions on the columns of
+    /// its table.
+    pub(crate) fn find_table_conditions(&self, conditions: &[Expression]) -> Vec<Expression> {
+        let mut conditions = conditions.to_vec();
+        for condition in &mut conditions {
+            condition.visit_leaves_mut(&mut |leaf| {
+                if let Expression::Ref(column) = leaf {
+                    *leaf = self.columns[column.column_idx].clone();
+                }
+            });
+        }
+        conditions
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

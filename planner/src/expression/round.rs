@@ -2,6 +2,9 @@
 
 use super::{Expression, Function};
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{
+    self, DefinitionParameters, LARGEST_EXACT_POWER, define_number_type, write_box, write_fields,
+};
 use crate::types::{MAX_DECIMAL64_PRECISION, Type, physical_arrow_type};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -51,6 +54,36 @@ impl Display for Round {
 }
 
 impl Round {
+    /// `None` if the result is not spelled out.
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<Option<String>, output_definition::Error> {
+        let Some(result) = define_number_type(&self.return_type) else {
+            return Ok(None);
+        };
+        let is_float = matches!(self.return_type, Type::Float32 | Type::Float64);
+        let places = match self.rounding {
+            Rounding::Floor => None,
+            // The definition multiplies and divides by the exact power of ten.
+            Rounding::Nearest { digits }
+                if is_float && digits.unsigned_abs() > LARGEST_EXACT_POWER =>
+            {
+                return Ok(None);
+            }
+            Rounding::Nearest { digits } => Some(digits),
+        };
+        let input = write_box(&self.input.define_value(parameters)?);
+        Ok(Some(match places {
+            Some(places) => {
+                let places = places.to_string();
+                let fields = [("input", input), ("places", places), ("result", result)];
+                write_fields("Expression::Round", &fields)
+            }
+            None => write_fields("Expression::Floor", &[("input", input), ("result", result)]),
+        }))
+    }
+
     pub fn compile(&self) -> Result<ExprFn, compile::Error> {
         match (self.input.result_type()?, self.rounding) {
             (Type::Float32, Rounding::Floor) => {

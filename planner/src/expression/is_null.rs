@@ -2,6 +2,7 @@
 
 use super::Expression;
 use crate::compile::{self, ExprEvalFn, ExprFn, ExprResult};
+use crate::output_definition::{self, DefinitionParameters};
 use arrow::compute::kernels::boolean::{is_not_null, is_null};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::ArrowError;
@@ -42,6 +43,18 @@ impl IsNull {
                 ExprResult::Array(Arc::new(kernel(arr).unwrap()) as ArrayRef)
             }) as ExprEvalFn
         }))
+    }
+
+    pub(crate) fn define_value(
+        &self,
+        parameters: &mut DefinitionParameters,
+    ) -> Result<String, output_definition::Error> {
+        let input = self.input.define_value(parameters)?;
+        let is_null = format!("Expression::IsNull(Box::new({input}))");
+        Ok(match self.negated {
+            true => format!("Expression::Not(Box::new({is_null}))"),
+            false => is_null,
+        })
     }
 }
 
