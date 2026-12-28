@@ -12,7 +12,8 @@
 
 use std::sync::Arc;
 
-use crate::{ParquetTable, table_input};
+use crate::ParquetTable;
+use crate::test_utils::table_input;
 use arrow::compute::cast;
 use arrow_array::types::{
     Date32Type, Decimal64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,

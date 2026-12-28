@@ -94,6 +94,9 @@ struct RangeContents {
     /// The scan's count of row groups claimed but not yet decoded, released
     /// with the row group's last range.
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
+    /// The worker that claimed the row group. It is the worker that cut this
+    /// range.
+    claiming_worker: usize,
 }
 
 impl DecodeRange {
@@ -107,6 +110,10 @@ impl DecodeRange {
 
     pub fn rows(&self) -> Range<u32> {
         self.0.rows.clone()
+    }
+
+    pub fn claiming_worker(&self) -> usize {
+        self.0.claiming_worker
     }
 
     pub fn column(&self, leaf: usize) -> &RangeColumn {
@@ -307,6 +314,7 @@ impl RowGroupPages {
             columns,
             ranges_left: self.ranges_left.clone(),
             outstanding_row_groups: self.outstanding_row_groups.clone(),
+            claiming_worker: dispatch::worker::WORKER_IDX.get(),
         }))
     }
 

@@ -29,12 +29,12 @@ use iceberg_tables::Table;
 use iceberg_tables::test_support::Faults;
 use object_storage::ObjectPath;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
-use parquet_engine::{ScanSelection, table_input};
+use parquet_engine::ScanSelection;
 use planner::expression::Expression;
 use roaring::RoaringTreemap;
 use support::{
     Fixture, append, choose_next_snapshot_id, commit_manifests, create_partitioned_table,
-    create_table, entry, load_over_faulty_store, repartition, selected, test_pool, v_equals,
+    create_table, entry, load_over_faulty_store, repartition, selected, table_input, v_equals,
 };
 
 /// The field ids the spec reserves for a position-delete file's columns.
@@ -432,14 +432,9 @@ fn scan_deleted_rows(
     names: Vec<String>,
     selection: &ScanSelection,
 ) -> Result<Vec<(String, Vec<u32>)>, String> {
-    let row_positions = table_input(
-        &test_pool(),
-        &selection.row_groups,
-        Projection::columns([]),
-        true,
-    )
-    .collect()
-    .map_err(|error| error.to_string())?;
+    let row_positions = table_input(&selection.row_groups, Projection::columns([]), true)
+        .collect()
+        .map_err(|error| error.to_string())?;
     let mut live: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
     for batch in &row_positions {
         let row_group = batch.column(0).as_run::<Int32Type>().values();
@@ -471,14 +466,9 @@ fn list_deleted_rows(table: &Table, filters: &[Expression]) -> Vec<(String, Vec<
 /// How many rows a scan of `table` that reads no column emits.
 fn count_live_rows(table: &Table) -> usize {
     let selection = table.select_scan(&[]).unwrap();
-    let batches = table_input(
-        &test_pool(),
-        &selection.row_groups,
-        Projection::columns([]),
-        false,
-    )
-    .collect()
-    .unwrap();
+    let batches = table_input(&selection.row_groups, Projection::columns([]), false)
+        .collect()
+        .unwrap();
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
 

@@ -28,7 +28,7 @@
 //! use std::path::Path;
 //! use std::sync::Arc;
 //!
-//! use parquet_engine::{ParquetTable, table_input};
+//! use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
 //! use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
 //! use planner::Planner;
 //! use planner::catalog::{
@@ -50,8 +50,9 @@
 //!     fn table_revision(&self) -> TableRevision {
 //!         TableRevision { identity: "hits".into(), version: "0".into() }
 //!     }
-//!     fn compile(&self, dispatcher: &DataFlowDispatcher, projection: Projection, _filters: Vec<DynamicScanPredicate>, _emit_row_group_metadata: bool) -> planner::catalog::Result<RecordBatchOperatorSpec> {
-//!         Ok(table_input(dispatcher, &self.parquet, projection, false))
+//!     fn compile(&self, dispatcher: &DataFlowDispatcher, projection: Projection, _filters: Vec<DynamicScanPredicate>, _emit_row_group_metadata: bool, _conditions: &[Expression]) -> planner::catalog::Result<(RecordBatchOperatorSpec, bool)> {
+//!         let scan = table_input_with_filter_and_eq_predicates(dispatcher, &self.parquet, projection, false, None, None, Arc::default());
+//!         Ok((scan, false))
 //!     }
 //!     fn columns(&self) -> Vec<Column> { self.columns.clone() }
 //!     fn clone_box(&self) -> Box<dyn BoundTable> { Box::new(MyTable { parquet: self.parquet.clone(), columns: self.columns.clone() }) }

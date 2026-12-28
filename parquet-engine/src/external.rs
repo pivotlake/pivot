@@ -16,6 +16,7 @@ use planner::catalog::{
 use planner::expression::Expression;
 use planner::types::{Type, type_from_physical};
 
+use crate::reading::fetching_filter::{FetchingFilterPlan, table_input_with_fetching_filter};
 use crate::{
     ParquetTable, PushedPredicate, is_variant_field, materialize,
     table_input_with_filter_and_eq_predicates,
@@ -103,8 +104,9 @@ impl BoundTable for ExternalParquetTable {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
-    ) -> CatalogResult<RecordBatchOperatorSpec> {
-        let equality_predicates = crate::equality_predicates(&self.predicates);
+        conditions: &[Expression],
+    ) -> CatalogResult<(RecordBatchOperatorSpec, bool)> {
+        let equality_predicates = Arc::new(crate::equality_predicates(&self.predicates));
         let parquet = Arc::new(self.parquet.prune_row_groups(&self.predicates));
         // Only a query with live stats is told how many row groups the
         // files hold and which of them that removed.
@@ -116,15 +118,30 @@ impl BoundTable for ExternalParquetTable {
             self.parquet
                 .report_row_groups_pruned_by_statistics(&self.predicates, dispatcher);
         }
-        Ok(table_input_with_filter_and_eq_predicates(
+        let row_group_filter = parquet.build_row_group_filter(dynamic_filters);
+        // The scan applies the conditions itself when it can. It cannot when it
+        // has to emit the row group and position of each row.
+        if !emit_row_group_metadata
+            && let Some(plan) = FetchingFilterPlan::try_new(&parquet, &projection, conditions)
+        {
+            let scan = table_input_with_fetching_filter(
+                dispatcher,
+                plan,
+                row_group_filter,
+                equality_predicates,
+            );
+            return Ok((scan, true));
+        }
+        let scan = table_input_with_filter_and_eq_predicates(
             dispatcher,
             &parquet,
             projection,
             emit_row_group_metadata,
-            parquet.build_row_group_filter(dynamic_filters),
+            row_group_filter,
             None,
-            Arc::new(equality_predicates),
-        ))
+            equality_predicates,
+        );
+        Ok((scan, false))
     }
 
     fn applies_variant_extracts(&self) -> bool {

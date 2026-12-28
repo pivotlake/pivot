@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use common::*;
 use dispatch::{AggregationKind, AggregationSlot, Projection};
-use parquet_engine::{ParquetTable, table_input};
+use parquet_engine::ParquetTable;
 
 #[test]
 fn scan_all_columns() {

@@ -41,7 +41,7 @@ pub use shared_work_queue::{
 pub use stealable::{StealableChannelFactory, stealable, stealable_fifo};
 
 mod mpsc;
-pub use mpsc::{MpscReceiver, MpscSender, mpsc_channel};
+pub use mpsc::{MpscReceiver, MpscSender, mpsc_channel, mpsc_channel_to};
 
 mod fan_in;
 pub use fan_in::{FanInChannelFactory, fan_in};

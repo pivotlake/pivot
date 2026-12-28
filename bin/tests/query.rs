@@ -114,6 +114,22 @@ async fn create_table_and_query(#[future] conn: Conn) {
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_two_columns_returns_the_rows_that_pass_both(#[future] conn: Conn) {
+    let dir = write_parquet(&people_batch());
+    create_people_table(&conn, "people_two_conditions", dir.path()).await;
+
+    let rows = select_rows(
+        &conn,
+        "SELECT name FROM people_two_conditions WHERE id >= 2 AND name <> 'bob'",
+    )
+    .await;
+
+    assert_eq!(rows, vec![vec![Some("carol".into())]]);
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn create_table_if_not_exists_is_a_noop_on_an_existing_table(#[future] conn: Conn) {
     let dir = write_parquet(&people_batch());
     create_people_table(&conn, "people_if_not_exists", dir.path()).await;

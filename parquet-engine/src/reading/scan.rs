@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use crate::RowGroupFilter;
+use crate::reading::decoding::DecodedBatch;
 use crate::reading::deleted_positions::{
     DecodingDeleteFiles, DeleteFileDecoding, DeletedPositionsCollectorFactory,
     DeletedPositionsOpenerFactory, FetchedPositions, count_delete_file_columns,
@@ -22,7 +23,8 @@ use crate::reading::empty_projection_scan::{
     LiveRowEmitterFactory, count_rows_to_emit_per_row_group, empty_projection_scan,
 };
 use crate::reading::fetching::{
-    ScanDeleteQueuesFactory, ScanSource, create_scan_source, has_data_files_awaiting_deletes,
+    QueryRowGroupMetadataBuilder, ScanDeleteQueuesFactory, ScanSource, create_scan_source,
+    has_data_files_awaiting_deletes,
 };
 use crate::types::metadata::QueryRowGroupMetadata;
 use arrow_array::RecordBatch;
@@ -113,7 +115,7 @@ where
                 .collect(),
             super::indexer::FifoIndexerFactory::create_for_workers(workers),
         );
-        decode_pages(
+        RecordBatchOperatorSpec::from_spec(decode_pages::<RecordBatch>(
             pages,
             shared_work_queue_waking_io_waiters(workers)
                 .into_iter()
@@ -122,34 +124,41 @@ where
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
-        )
+        ))
     } else {
         let topology = input.dispatcher().topology();
         let pages = input.chain(
             stealable(topology).into_iter().collect(),
             IndexerFactory::create_for_workers(workers),
         );
-        decode_pages(
+        RecordBatchOperatorSpec::from_spec(decode_pages::<RecordBatch>(
             pages,
             stealable(topology).into_iter().collect(),
             populate_page_cache,
             add_row_group_metadata,
             eq_predicates,
             outstanding_row_groups,
-        )
+        ))
     }
 }
 
 /// Decompress each page and return it to the worker that claimed the read
 /// so that worker can assemble decode ranges for the entire row group.
-fn decode_pages(
+///
+/// `Output` is the type the decoders send. It is a plain `RecordBatch`, or
+/// a [`DecodedBatch`], which also names the worker that claimed the row
+/// group.
+pub(super) fn decode_pages<Output>(
     pages: OperatorSpec<CompressedPage, impl OperatorFactory<CompressedPage> + 'static>,
     page_channels: Vec<impl dispatch::ChannelFactory<CompressedPage> + 'static>,
     populate_page_cache: bool,
     add_row_group_metadata: bool,
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     outstanding_row_groups: Option<Arc<AtomicUsize>>,
-) -> RecordBatchOperatorSpec {
+) -> OperatorSpec<Output, impl OperatorFactory<Output> + 'static>
+where
+    Output: From<DecodedBatch> + Send + 'static,
+{
     let n = pages.dispatcher().worker_count();
     let topology = pages.dispatcher().topology();
     let decompressed = pages.chain(
@@ -169,7 +178,7 @@ fn decode_pages(
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
     let batch_allocators: Vec<Arc<WorkerAllocator>> =
         (0..n).map(|_| Arc::new(WorkerAllocator::new())).collect();
-    let decoded = decompressed
+    decompressed
         .chain(
             return_to_worker_mpsc::<DecompressedPage>(n)
                 .into_iter()
@@ -198,51 +207,21 @@ fn decode_pages(
                     allocator,
                 })
                 .collect(),
-        );
-    RecordBatchOperatorSpec::from_spec(decoded)
+        )
 }
 
 /// A [`RecordBatchOperatorSpec`] that scans a Parquet table.
-pub fn table_input(
-    dispatcher: &DataFlowDispatcher,
-    table: &Arc<ParquetTable>,
-    projection: Projection,
-    add_row_group_metadata: bool,
-) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
-        dispatcher,
-        table,
-        projection,
-        add_row_group_metadata,
-        None,
-        None,
-        Arc::new(Vec::new()),
-    )
-}
-
-/// Like [`table_input`] but with a dynamic [`RowGroupFilter`] consulted as each
-/// row group is stolen (a Top-N above the scan pruning against a live predicate).
-pub fn table_input_with_filter(
-    dispatcher: &DataFlowDispatcher,
-    table: &Arc<ParquetTable>,
-    projection: Projection,
-    add_row_group_metadata: bool,
-    filter: Option<RowGroupFilter>,
-) -> RecordBatchOperatorSpec {
-    table_input_with_filter_and_eq_predicates(
-        dispatcher,
-        table,
-        projection,
-        add_row_group_metadata,
-        filter,
-        None,
-        Arc::new(Vec::new()),
-    )
-}
-
-/// Like [`table_input`] but with both a dynamic [`RowGroupFilter`] and
-/// pushed-down equality predicates (the decoder pruning row groups by
-/// dictionary contents). Either can be inert (`None` / empty `Vec`).
+///
+/// - `filter` is consulted when a row group is claimed. A row group it
+///   rejects is not read. A Top-N above the scan uses it to prune against
+///   its live boundary.
+/// - `scan_order` makes the scan claim row groups in the order of a key,
+///   for such a Top-N.
+/// - `eq_predicates` are pushed-down equality predicates. A row group whose
+///   dictionary does not hold a predicate's constant is dropped without
+///   decoding its data pages.
+///
+/// Each of the three can be inert (`None`, or an empty `Vec`).
 pub fn table_input_with_filter_and_eq_predicates(
     dispatcher: &DataFlowDispatcher,
     table: &Arc<ParquetTable>,
@@ -286,14 +265,14 @@ pub fn table_input_with_filter_and_eq_predicates(
     let (fetched, outstanding_row_groups) =
         fetch_row_groups(dispatcher, table, projection, filter, scan_order, &[]);
     let indexers = IndexerFactory::create_for_workers(dispatcher.worker_count());
-    decode_pages(
+    RecordBatchOperatorSpec::from_spec(decode_pages::<RecordBatch>(
         take_row_groups(dispatcher, fetched, indexers),
         stealable(dispatcher.topology()).into_iter().collect(),
         true, // populate_page_cache
         add_row_group_metadata,
         eq_predicates,
         outstanding_row_groups,
-    )
+    ))
 }
 
 /// What sends row groups to one worker's stage that takes a scan's (see
@@ -376,6 +355,7 @@ fn fetch_row_groups(
         in_memory_injector,
         read_injector,
         delete_queues,
+        queues,
         outstanding_row_groups,
     } = create_scan_source(
         table,
@@ -415,7 +395,8 @@ fn fetch_row_groups(
                 reads_ahead_of_cpu_work,
                 read_injector.clone(),
                 row_group_cache_misses,
-            );
+            )
+            .build_metadata_with(QueryRowGroupMetadataBuilder::WholeRowGroups(queues.clone()));
             if let Some(fetched_positions) = fetched_positions {
                 fetcher = fetcher
                     .enable_deleted_positions_reads(delete_queues.clone(), fetched_positions);

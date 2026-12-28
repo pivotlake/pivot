@@ -184,7 +184,8 @@ impl BoundTable for BoundSeries {
         projection: Projection,
         _dynamic_filters: Vec<DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
-    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        _conditions: &[crate::expression::Expression],
+    ) -> CatalogResult<(RecordBatchOperatorSpec, bool)> {
         if !projection
             .column_indices
             .iter()
@@ -196,7 +197,7 @@ impl BoundTable for BoundSeries {
         }
         let projected_schema = self.projected_schema(&projection);
         let column_indices = Arc::new(projection.column_indices);
-        Ok(self.compile_full(dispatcher).project(move || {
+        let projected = self.compile_full(dispatcher).project(move || {
             let projected_schema = projected_schema.clone();
             let column_indices = column_indices.clone();
             move |batch| {
@@ -210,7 +211,8 @@ impl BoundTable for BoundSeries {
                     batch.project(&column_indices)?
                 })
             }
-        }))
+        });
+        Ok((projected, false))
     }
 
     fn columns(&self) -> Vec<Column> {

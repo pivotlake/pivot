@@ -16,7 +16,7 @@ use dispatch::Sender;
 use dispatch::WorkStatus;
 use dispatch::memory::SlabAllocator;
 use dispatch::{Built, BuiltUnary};
-use dispatch::{Unary, UnaryFactory};
+use dispatch::{Unary, UnaryFactory, WorkerIdOutput};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod leaf_decoders;
@@ -72,6 +72,31 @@ impl Default for WorkerAllocator {
     }
 }
 
+/// A decoded batch, together with the worker that claimed its row group.
+///
+/// A decoder sends its batches as the type the next stage takes. An ordinary
+/// scan takes the plain [`RecordBatch`], on whichever worker decoded it. A scan
+/// with a [`FetchingFilter`](crate::reading::fetching_filter) takes a
+/// `DecodedBatch`. Its channel reads `claiming_worker` to return the batch to
+/// the worker that claimed the row group (see
+/// [`dispatch::return_to_worker_mpsc`]).
+pub struct DecodedBatch {
+    pub batch: RecordBatch,
+    pub claiming_worker: usize,
+}
+
+impl From<DecodedBatch> for RecordBatch {
+    fn from(decoded: DecodedBatch) -> Self {
+        decoded.batch
+    }
+}
+
+impl WorkerIdOutput for DecodedBatch {
+    fn worker_id(&self) -> usize {
+        self.claiming_worker
+    }
+}
+
 /// Factory for creating [`Decoder`] instances, one per worker thread.
 pub struct DecoderFactory {
     /// Maximum number of rows per output [`RecordBatch`].
@@ -83,7 +108,7 @@ pub struct DecoderFactory {
     pub allocator: Arc<WorkerAllocator>,
 }
 
-impl UnaryFactory<DecodeRange, RecordBatch> for DecoderFactory {
+impl<Output: From<DecodedBatch>> UnaryFactory<DecodeRange, Output> for DecoderFactory {
     type Unary = Decoder;
 
     fn build_unary(self, _context: &OperatorBuildContext) -> BuiltUnary<Self::Unary> {
@@ -135,31 +160,16 @@ impl Decoder {
         }
     }
 
-    /// Sends `batch`, whose rows are all of row group `group`.
-    fn send(
-        &self,
-        batch: RecordBatch,
-        group: usize,
-        sender: &mut dyn Sender<RecordBatch>,
-    ) -> dispatch::UnaryResult<()> {
-        let batch = if self.add_row_group_metadata {
-            with_row_group(batch, group)
-        } else {
-            batch
-        };
-        sender.send(batch)?;
-        Ok(())
-    }
-
     /// Emits one batch of the active range, retiring the range once its
     /// rows are all decoded. Returns whether a batch was decoded.
-    fn produce_batch(
+    fn produce_batch<Output: From<DecodedBatch>>(
         &mut self,
-        sender: &mut dyn Sender<RecordBatch>,
+        sender: &mut dyn Sender<Output>,
     ) -> dispatch::UnaryResult<bool> {
         let Some(decoder) = self.active.as_mut() else {
             return Ok(false);
         };
+        let claiming_worker = decoder.claiming_worker();
         let Some(batch) = self
             .allocator
             .with(|allocator| decoder.try_read(allocator))
@@ -179,17 +189,25 @@ impl Decoder {
         }
         // A batch whose rows were all deleted has none to send.
         if batch.num_rows() > 0 {
-            self.send(batch, group, sender)?;
+            let batch = if self.add_row_group_metadata {
+                with_row_group(batch, group)
+            } else {
+                batch
+            };
+            sender.send(Output::from(DecodedBatch {
+                batch,
+                claiming_worker,
+            }))?;
         }
         Ok(true)
     }
 }
 
-impl Unary<DecodeRange, RecordBatch> for Decoder {
+impl<Output: From<DecodedBatch>> Unary<DecodeRange, Output> for Decoder {
     fn consume(
         &mut self,
         range: DecodeRange,
-        output: &mut dyn Sender<RecordBatch>,
+        output: &mut dyn Sender<Output>,
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<()> {
         assert!(self.active.is_none(), "a decoder takes one range at a time");
@@ -215,7 +233,7 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
 
     fn run(
         &mut self,
-        sender: &mut dyn Sender<RecordBatch>,
+        sender: &mut dyn Sender<Output>,
         _io: &mut dispatch::OperatorIO,
     ) -> dispatch::UnaryResult<WorkStatus> {
         if self.produce_batch(sender)? {
@@ -225,7 +243,7 @@ impl Unary<DecodeRange, RecordBatch> for Decoder {
         }
     }
 
-    fn finish(&mut self, _output: &mut dyn Sender<RecordBatch>) -> dispatch::UnaryResult<bool> {
+    fn finish(&mut self, _output: &mut dyn Sender<Output>) -> dispatch::UnaryResult<bool> {
         // No range arrives after this, so the decoders kept for a next range
         // are done with.
         self.idle.clear();
@@ -659,7 +677,8 @@ pub(crate) mod tests {
         let mut ranges = cut(pages);
         let mut decoder = new_decoder(20_000);
 
-        let batches = dispatch::test_utils::feed_unary(&mut decoder, vec![ranges.remove(0)]);
+        let batches: Vec<RecordBatch> =
+            dispatch::test_utils::feed_unary(&mut decoder, vec![ranges.remove(0)]);
 
         assert_eq!(batches[0].num_rows(), 16_384);
         assert!(first_page.upgrade().is_none());
@@ -682,7 +701,7 @@ pub(crate) mod tests {
         prices.insert(1, taxes.into_iter().next().unwrap());
 
         let ranges = run_unary_to_completion(new_cutter(Vec::new()), prices);
-        let batches = run_unary_to_completion(new_decoder(20_000), ranges);
+        let batches: Vec<RecordBatch> = run_unary_to_completion(new_decoder(20_000), ranges);
 
         let names: Vec<_> = batches
             .iter()

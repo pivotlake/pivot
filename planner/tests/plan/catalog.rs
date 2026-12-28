@@ -61,7 +61,8 @@ impl BoundTable for RecordingTable {
         _projection: Projection,
         _dynamic_filters: Vec<planner::catalog::DynamicScanPredicate>,
         _emit_row_group_metadata: bool,
-    ) -> planner::catalog::Result<RecordBatchOperatorSpec> {
+        _conditions: &[planner::expression::Expression],
+    ) -> planner::catalog::Result<(RecordBatchOperatorSpec, bool)> {
         unreachable!("plan-only test should not reach compile")
     }
 

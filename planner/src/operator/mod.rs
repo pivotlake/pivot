@@ -57,7 +57,7 @@ pub use distinct::Distinct;
 pub use drop_table::DropTable;
 pub use dummy_scan::DummyScan;
 pub use explain::Explain;
-pub use filter::Filter;
+pub use filter::{ConditionMask, Filter};
 pub use input::Input;
 pub use insert::Insert;
 pub use join::{Join, JoinKind};

@@ -136,13 +136,15 @@ impl TableFunctionScan {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
-        let scan = self
+        // No filter offers its conditions to a table function's scan.
+        let (scan, _) = self
             .table
             .compile_scan(
                 dispatcher,
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
+                &[],
             )
             .map_err(Error::TableScan)?;
         match extract_projection {

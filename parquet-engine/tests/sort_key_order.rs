@@ -753,11 +753,14 @@ fn row_groups_store_columns_in_schema_order_even_when_the_sort_key_is_third() {
 }
 
 fn warm_columns(table: &Arc<ParquetTable>, columns: &[usize]) {
-    parquet_engine::table_input(
+    parquet_engine::table_input_with_filter_and_eq_predicates(
         test_dispatcher(),
         table,
         Projection::columns(columns.iter().copied()),
         false,
+        None,
+        None,
+        Arc::default(),
     )
     .collect()
     .unwrap();
@@ -808,11 +811,14 @@ fn compaction_does_not_warm_either_query_cache() {
     compact(&table, &["key".into()], None).unwrap();
     File::create(directory.path().join("input-0.parquet")).unwrap();
 
-    let result = parquet_engine::table_input(
+    let result = parquet_engine::table_input_with_filter_and_eq_predicates(
         test_dispatcher(),
         &table,
         Projection::columns([0, 1]),
         false,
+        None,
+        None,
+        Arc::default(),
     )
     .collect();
 

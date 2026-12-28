@@ -136,13 +136,9 @@ impl Drop for ClaimedDataFile {
 pub struct ScanClaim(ClaimKind);
 
 enum ClaimKind {
-    /// The row group at `index` of the table, which waits for no deleted
-    /// position, with the queues of its scan: they hold what its metadata is
-    /// built from.
-    RowGroup {
-        queues: Arc<ScanQueues>,
-        index: usize,
-    },
+    /// The row group at this index of the table, which waits for no deleted
+    /// position.
+    RowGroup(usize),
     /// A row group of a data file whose deleted rows are at hand: it holds
     /// them, pinned, when one falls in it. Its metadata was built with the
     /// data file's.
@@ -152,6 +148,13 @@ enum ClaimKind {
 }
 
 impl ScanClaim {
+    /// Creates a claim of the row group at `index` of the table. It is for a
+    /// row group that does not come off the scan's queues, such as one a
+    /// `FetchingFilter` sends back for another read.
+    pub(crate) fn of_row_group(index: usize) -> Self {
+        Self(ClaimKind::RowGroup(index))
+    }
+
     /// Claim `next`, taken off a planned queue of `queues`, for a worker of
     /// `node`: `None` (and the ticket released) when the row-group filter
     /// [prunes](ScanQueues::prune) the row group, or every row group of the
@@ -172,10 +175,7 @@ impl ScanClaim {
                     return None;
                 }
                 queues.admit_claim(ticket, node);
-                ClaimKind::RowGroup {
-                    queues: queues.clone(),
-                    index,
-                }
+                ClaimKind::RowGroup(index)
             }
             PlannedItem::DataFileAwaitingDeletes(file_index) => {
                 let row_group_indices =
@@ -211,10 +211,16 @@ impl ScanClaim {
 }
 
 /// What a fetcher takes, off its input channel or off what is expected to
-/// need a read, with the metadata its row groups are read through.
+/// need a read.
 pub enum FetcherInput {
-    /// A row group whose projected column chunks are fetched.
+    /// A row group, with the metadata for reading it already built.
     RowGroup(QueryRowGroupMetadata),
+    /// A row group of the scanned table, given by its index. The fetcher builds
+    /// the metadata for reading it, with its [`QueryRowGroupMetadataBuilder`].
+    ///
+    /// [`QueryRowGroupMetadataBuilder`]:
+    ///     crate::reading::fetching::QueryRowGroupMetadataBuilder
+    RowGroupIndex(usize),
     /// A data file whose deleted positions its row groups wait for.
     DataFileAwaitingDeletes(DataFileAwaitingDeletes),
 }
@@ -226,14 +232,12 @@ impl From<QueryRowGroupMetadata> for FetcherInput {
 }
 
 impl From<ScanClaim> for FetcherInput {
-    /// Build, on the calling worker, the metadata the claimed row groups
-    /// are read through. A row group whose live rows are counted emits that
-    /// many with none of its file's deleted positions read.
+    /// A claimed row group is passed on as its index, and the fetcher builds
+    /// its metadata. The row groups of a claimed data file get their metadata
+    /// built here, on the calling worker.
     fn from(claim: ScanClaim) -> Self {
         match claim.0 {
-            ClaimKind::RowGroup { queues, index } => {
-                Self::RowGroup(queues.build_claimed_row_group(index))
-            }
+            ClaimKind::RowGroup(index) => Self::RowGroupIndex(index),
             ClaimKind::RowGroupWithPinnedDeletes(row_group) => Self::RowGroup(row_group),
             ClaimKind::DataFileAwaitingDeletes(data_file) => {
                 Self::DataFileAwaitingDeletes(data_file.build())

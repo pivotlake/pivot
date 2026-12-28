@@ -336,6 +336,24 @@ impl PlanNode {
             return Ok(spec);
         }
 
+        // Peephole: a filter directly above a table scan offers its conditions
+        // to the scan. If the scan applies them, it emits only the rows that
+        // pass, and the filter adds no operator. If the scan declines, the
+        // filter runs above it as usual.
+        if let crate::Operator::Filter(filter) = &self.operator
+            && let crate::Operator::Input(scan) = &self.inputs[0].operator
+        {
+            let scan_dispatcher = dispatcher.clone().for_plan_node(Some(plan_node_id + 1));
+            let (scan, applies_conditions) =
+                scan.compile(&scan_dispatcher, slots, &filter.conditions)?;
+            let scan = scan.for_plan_node(Some(plan_node_id));
+            return if applies_conditions {
+                Ok(scan)
+            } else {
+                filter.compile(scan)
+            };
+        }
+
         // EXPLAIN renders its (already-optimized) child plan as text and emits
         // that. The child is formatted here, not compiled, so the explained
         // query never runs. This must happen before the input-compile loop below.
@@ -366,7 +384,9 @@ impl PlanNode {
         }
 
         match &self.operator {
-            crate::Operator::Input(o) => o.compile(dispatcher, slots),
+            // This scan has no filter directly above it, so it is offered no
+            // conditions.
+            crate::Operator::Input(o) => o.compile(dispatcher, slots, &[]).map(|(scan, _)| scan),
             crate::Operator::Values(o) => o.compile(dispatcher),
             crate::Operator::TableFunctionScan(o) => o.compile(dispatcher, slots),
             crate::Operator::Projection(o) => o.compile(inputs.remove(0)),

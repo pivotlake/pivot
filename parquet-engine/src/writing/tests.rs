@@ -328,7 +328,7 @@ fn a_scan_distinguishes_empty_and_missing_shredded_objects() {
     let dispatch = Dispatch::spin_up(2, RING_BUFFERS, None);
     let table = crate::ParquetTable::from_files(dispatch.dispatcher(), &[path], &[]).unwrap();
 
-    let batches = crate::table_input(
+    let batches = crate::test_utils::table_input(
         dispatch.dispatcher(),
         &Arc::new(table),
         dispatch::Projection::columns([0]),

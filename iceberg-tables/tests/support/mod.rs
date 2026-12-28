@@ -38,6 +38,23 @@ pub const HOUR_MS: i64 = 60 * 60 * 1000;
 /// One worker pool shared by every test in the binary, for the reads a
 /// load makes over it. Its ring has the slots for every test of a binary to
 /// run a scan at once, each scan holding a few on each worker while it runs.
+/// A scan of `table` on the tests' pool that prunes no row group.
+pub fn table_input(
+    table: &Arc<parquet_engine::ParquetTable>,
+    projection: dispatch::Projection,
+    add_row_group_metadata: bool,
+) -> dispatch::RecordBatchOperatorSpec {
+    parquet_engine::table_input_with_filter_and_eq_predicates(
+        &test_pool(),
+        table,
+        projection,
+        add_row_group_metadata,
+        None,
+        None,
+        Arc::default(),
+    )
+}
+
 pub fn test_pool() -> DataFlowDispatcher {
     static POOL: OnceLock<Dispatch> = OnceLock::new();
     POOL.get_or_init(|| Dispatch::spin_up(2, 128, None))

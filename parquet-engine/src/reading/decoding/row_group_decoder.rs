@@ -214,6 +214,14 @@ impl RowGroupDecoder {
         self.metadata.row_group_index
     }
 
+    /// Returns the worker that claimed the row group this decoder is decoding.
+    pub fn claiming_worker(&self) -> usize {
+        let range = self.range.as_ref();
+        range
+            .expect("a decoder emits batches of an attached range")
+            .claiming_worker()
+    }
+
     /// Whether every range of the row group is decoded, on any worker, so
     /// no further range can arrive.
     pub fn row_group_done(&self) -> bool {

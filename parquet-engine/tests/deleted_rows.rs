@@ -22,13 +22,50 @@ use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet_engine::{
     CheckedRoaringBitmap, DataFileDeletes, DeleteFile, DeletedPositionsBlob, FileRowGroups,
-    ParquetTable, RowGroupFilter, ScanOrder, TableColumns, table_input, table_input_with_filter,
+    ParquetTable, RowGroupFilter, ScanOrder, TableColumns,
     table_input_with_filter_and_eq_predicates,
 };
 use planner::catalog::Column;
 use planner::types::Type;
 use roaring::RoaringTreemap;
 use tempfile::TempDir;
+
+/// A scan of `table` that prunes no row group.
+fn table_input(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+) -> RecordBatchOperatorSpec {
+    table_input_with_filter_and_eq_predicates(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        None,
+        None,
+        Arc::default(),
+    )
+}
+
+/// A scan of `table` that reads only the row groups `filter` keeps.
+fn table_input_with_filter(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+    filter: Option<RowGroupFilter>,
+) -> RecordBatchOperatorSpec {
+    table_input_with_filter_and_eq_predicates(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        filter,
+        None,
+        Arc::default(),
+    )
+}
 
 /// A one-worker dispatch pool shared by this file's tests, for the footer
 /// reads and the scans they drive.
@@ -451,7 +488,7 @@ fn an_extracted_sub_variant_is_read_for_the_rows_left_live() {
         ],
     );
 
-    let batches = parquet_engine::table_input(test_dispatcher(), &table, projection, false)
+    let batches = table_input(test_dispatcher(), &table, projection, false)
         .collect()
         .unwrap();
 

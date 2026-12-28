@@ -134,7 +134,7 @@ pub use operations::channels::{
     ChannelFactory, FanInChannelFactory, MpscReceiver, NodeIdOutput, NodeWorkQueueChannelFactory,
     Receiver, ReturnToWorkerMpscFactory, RootChannelFactory, SharedWorkQueueChannelFactory,
     SharedWorkQueueReceiver, SharedWorkQueueSender, StealableChannelFactory, WorkerAwareSender,
-    WorkerIdOutput, fan_in, mpsc_channel, node_work_queue, return_to_worker_mpsc,
+    WorkerIdOutput, fan_in, mpsc_channel, mpsc_channel_to, node_work_queue, return_to_worker_mpsc,
     shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
     to_single_worker_mpsc,
 };

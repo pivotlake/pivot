@@ -21,11 +21,12 @@ use iceberg_tables::metadata::layout::METADATA_PATH_PROPERTY;
 use iceberg_tables::test_support::MemoryMetadataStore;
 use iceberg_tables::{Error, MetadataFile, Table, TableLocation};
 use object_storage::{DataFile, DataFileLocation, LocalStore, ObjectPath, ObjectStore};
-use parquet_engine::{ScanSelection, table_input};
+use parquet_engine::ScanSelection;
 use planner::catalog::SchemaQualifiedTableName;
 use support::{
     Fixture, append, choose_next_snapshot_id, columns, commit_manifests, commit_replace, entry,
-    live_entry, lower_manifest_merge_threshold, paths, table_name, test_pool, v_equals,
+    live_entry, lower_manifest_merge_threshold, paths, table_input, table_name, test_pool,
+    v_equals,
 };
 use uuid::Uuid;
 
@@ -305,14 +306,9 @@ async fn delete_row_four(fixture: &Fixture, table: &Table, references: &[&str]) 
 /// sorted. The scan reads the deleted positions its files still have to
 /// have read.
 fn scan_live_positions(selection: &ScanSelection) -> Vec<u32> {
-    let batches = table_input(
-        &test_pool(),
-        &selection.row_groups,
-        Projection::columns([]),
-        true,
-    )
-    .collect()
-    .unwrap();
+    let batches = table_input(&selection.row_groups, Projection::columns([]), true)
+        .collect()
+        .unwrap();
     let mut positions: Vec<u32> = batches
         .iter()
         .flat_map(|batch| {

@@ -22,7 +22,7 @@
 //! the three ways a flag column arrives: PLAIN bits, RLE runs (what other
 //! writers emit for a column with long runs), and PLAIN bits with nulls.
 //!
-//! Then it scans one column at a time with `table_input(..).collect()`, driving
+//! Then it scans one column at a time with a table scan's `collect()`, driving
 //! fetch → snappy-decompress → decode → Arrow materialize. Every scenario is a
 //! whole scan: what a change inside a decoder is worth is what it is worth to
 //! one, which is the number this reports. The delta scenarios are here for the
@@ -55,7 +55,7 @@ use parquet::file::properties::WriterProperties;
 use tempfile::TempDir;
 
 use dispatch::{Dispatch, Projection};
-use parquet_engine::{ParquetTable, table_input};
+use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -308,9 +308,16 @@ fn bench_decode(c: &mut Criterion, dispatch: &Dispatch, table: &Arc<ParquetTable
         g.throughput(Throughput::Elements(rows as u64));
         g.bench_function(name, |b| {
             b.iter(|| {
-                let out = table_input(d, table, proj.clone(), false)
-                    .collect()
-                    .unwrap();
+                let scan = table_input_with_filter_and_eq_predicates(
+                    d,
+                    table,
+                    proj.clone(),
+                    false,
+                    None,
+                    None,
+                    Arc::default(),
+                );
+                let out = scan.collect().unwrap();
                 black_box(out);
             });
         });

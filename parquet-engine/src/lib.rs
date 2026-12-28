@@ -49,12 +49,13 @@ pub mod file_entry;
 pub use external::bind_read_parquet;
 
 pub(crate) mod reading;
+pub use reading::fetching_filter::{FetchingFilterPlan, table_input_with_fetching_filter};
 pub use reading::scan_live_stats;
 pub use reading::{
     ColumnDecoderError, DecodeRange, DecoderFactory, DecompressorError, DecompressorFactory,
     InMemoryInjectorFactory, IndexerFactory, MaterializerFactory, RangeCutterFactory,
-    RowGroupFetcherFactory, ScanEqualityPredicate, WorkerAllocator, materialize, table_input,
-    table_input_with_filter, table_input_with_filter_and_eq_predicates,
+    RowGroupFetcherFactory, ScanEqualityPredicate, WorkerAllocator, materialize,
+    table_input_with_filter_and_eq_predicates,
 };
 
 pub mod writing;
@@ -129,6 +130,24 @@ pub(crate) mod test_utils {
     use object_storage::{DataFile, FileSlice};
     use roaring::RoaringTreemap;
     use std::sync::Arc;
+
+    /// Builds a scan of `table` that prunes no row group.
+    pub fn table_input(
+        dispatcher: &dispatch::DataFlowDispatcher,
+        table: &Arc<ParquetTable>,
+        projection: dispatch::Projection,
+        add_row_group_metadata: bool,
+    ) -> dispatch::RecordBatchOperatorSpec {
+        crate::table_input_with_filter_and_eq_predicates(
+            dispatcher,
+            table,
+            projection,
+            add_row_group_metadata,
+            None,
+            None,
+            Arc::default(),
+        )
+    }
 
     pub fn dummy_row_group() -> Arc<RowGroupMetadata> {
         Arc::new(RowGroupMetadata {

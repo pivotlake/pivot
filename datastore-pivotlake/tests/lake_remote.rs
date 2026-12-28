@@ -22,7 +22,7 @@ use tempfile::TempDir;
 use url::Url;
 
 use dispatch::Projection;
-use parquet_engine::{ParquetTable, table_input};
+use parquet_engine::ParquetTable;
 
 /// Serve `bytes` over loopback HTTP, answering `Range` requests with `206`.
 /// Returns the bound URL. The server thread is detached and lives for the

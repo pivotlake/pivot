@@ -1,9 +1,12 @@
 //! The [`RowGroupFetcher`]: drives the column-chunk IO for in-flight row groups.
 //!
-//! It accepts claimed row groups, as their metadata
-//! ([`QueryRowGroupMetadata`]) or as the claims of a table scan, which it
-//! builds the metadata for (see [`FetcherInput`]), takes the pages
-//! the decompressed cache already holds for each one, and reads the rest of
+//! It accepts claimed row groups (see [`FetcherInput`]). A row group
+//! arrives either with its metadata ([`QueryRowGroupMetadata`]) or as a
+//! claim of a table scan. For a claim, the fetcher builds the metadata with
+//! its [`QueryRowGroupMetadataBuilder`].
+//!
+//! For each row group, it takes the pages
+//! the decompressed cache already holds, and reads the rest of
 //! its projected column chunks — local files via io_uring disk reads, remote
 //! objects via HTTP range reads on the same ring. Non-key compaction reads keep
 //! completed buffers compressed until the shared release order allows them through. The
@@ -135,6 +138,7 @@
 //! claims. Handing one on ends the turn. Otherwise `run` tries the next read,
 //! then sends one ready row group if it has one.
 
+use super::QueryRowGroupMetadataBuilder;
 use super::ReleaseOrder;
 use super::delete_reads::DeleteReadState;
 use crate::reading::fetching::table_source::claims::FetcherInput;
@@ -186,6 +190,12 @@ pub struct RowGroupFetcher<ReadsReceiver> {
     /// to be read, for a late materialization, whose rows already passed a
     /// scan, and for a compaction.
     delete_reads: Option<DeleteReadState>,
+    /// Builds the metadata of a row group that arrives as an index into the
+    /// table. A table scan hands out its row groups that way.
+    ///
+    /// `None` in a late materialization and in a compaction, where every row
+    /// group arrives with its metadata already built.
+    metadata_builder: Option<QueryRowGroupMetadataBuilder>,
     /// The reads of row groups on their way, each with what it counts
     /// against the worker's read-ahead budget.
     row_group_reads_in_flight: HashMap<ReadRequestId, (RowGroupRequest, ReadAheadCharge)>,
@@ -208,6 +218,7 @@ impl<R> RowGroupFetcher<R> {
         row_group_cache_misses: Option<CacheMissQueue>,
         release_order: Option<Arc<ReleaseOrder>>,
         delete_reads: Option<DeleteReadState>,
+        metadata_builder: Option<QueryRowGroupMetadataBuilder>,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
@@ -218,11 +229,21 @@ impl<R> RowGroupFetcher<R> {
             populate_cache,
             row_group_cache_misses,
             delete_reads,
+            metadata_builder,
             row_group_reads_in_flight: HashMap::new(),
             release_order,
             fetched_row_groups: VecDeque::new(),
             custom_stat_sender,
         }
+    }
+
+    /// Builds the metadata for reading the row group at `row_group_index` of
+    /// the scanned table.
+    fn build_row_group_metadata(&self, row_group_index: usize) -> QueryRowGroupMetadata {
+        let metadata_builder = self.metadata_builder.as_ref();
+        metadata_builder
+            .expect("a row group taken by its index reaches a table scan's fetcher")
+            .build(row_group_index)
     }
 
     fn next_ready_read(&mut self) -> Option<RowGroupBuffer> {
@@ -258,6 +279,10 @@ impl<R> RowGroupFetcher<R> {
         match self.take_next_to_read() {
             None => return Ok(WorkStatus::Pending),
             Some(FetcherInput::RowGroup(row_group)) => self.read_row_group(row_group, io)?,
+            Some(FetcherInput::RowGroupIndex(row_group_index)) => {
+                let row_group = self.build_row_group_metadata(row_group_index);
+                self.read_row_group(row_group, io)?
+            }
             Some(FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes)) => {
                 let delete_reads = self.delete_reads.as_mut();
                 let delete_reads = delete_reads
@@ -281,8 +306,7 @@ impl<R> RowGroupFetcher<R> {
     ///   were expected in the cache of deleted rows and were not all there;
     /// - 3, the expected reads: what the receiver's `try_recv` hands out,
     ///   then what its `steal` does. For a table scan that is this worker's
-    ///   node's queues, then every node's. What the receiver hands out has
-    ///   its metadata built here.
+    ///   node's queues, then every node's.
     fn take_next_to_read<I>(&self) -> Option<FetcherInput>
     where
         I: Into<FetcherInput>,
@@ -388,6 +412,9 @@ where
     ) -> dispatch::UnaryResult<()> {
         let row_group = match claimed.into() {
             FetcherInput::RowGroup(row_group) => row_group,
+            FetcherInput::RowGroupIndex(row_group_index) => {
+                self.build_row_group_metadata(row_group_index)
+            }
             FetcherInput::DataFileAwaitingDeletes(data_file_awaiting_deletes) => {
                 let delete_reads = self.delete_reads.as_ref();
                 let delete_reads = delete_reads

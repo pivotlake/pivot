@@ -20,7 +20,6 @@ use tempfile::TempDir;
 use catalog::datastore::DatastoreTransaction;
 use datastore_pivotlake::PivotlakeDatastore;
 use dispatch::Projection;
-use parquet_engine::table_input;
 use planner::DEFAULT_DATASTORE_NAME;
 use planner::catalog::{
     BoundTable, Column, CreateTableRequest, Result as CatalogResult, SchemaQualifiedTableName,

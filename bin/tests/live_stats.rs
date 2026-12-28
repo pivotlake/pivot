@@ -136,6 +136,32 @@ async fn a_dataflows_operators_and_their_inputs_are_described_before_any_workers
 #[rstest]
 #[awt]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_filter_over_a_table_scan_is_applied_by_the_scan(#[future] conn: Conn) {
+    conn.simple_query("CREATE TABLE scan_applies_filter (id BIGINT, name VARCHAR)")
+        .await
+        .unwrap();
+    conn.simple_query("INSERT INTO scan_applies_filter VALUES (1, 'a'), (2, 'b')")
+        .await
+        .unwrap();
+
+    let response = run_on_one_connection(&[
+        "SET live_stats_interval_ms = 1",
+        "SELECT name FROM scan_applies_filter WHERE id = 2",
+    ])
+    .await;
+
+    let live_stats = parse_live_stats(&response);
+    let operator_names: Vec<&str> = find_described_operators(&live_stats)
+        .iter()
+        .map(|operator| operator["name"].as_str().unwrap())
+        .collect();
+    assert!(operator_names.contains(&"FetchingFilter"));
+    assert!(!operator_names.contains(&"Filter"));
+}
+
+#[rstest]
+#[awt]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_statements_plan_is_described_before_the_operators_created_for_its_nodes(
     #[future] conn: Conn,
 ) {

@@ -84,21 +84,41 @@ impl Input {
         )
     }
 
+    /// Compiles the scan.
+    ///
+    /// `conditions` are the conditions of a filter directly above this scan.
+    /// They name this scan's `columns` by position. The returned flag says
+    /// whether the table's scan applies them. If it does, the caller adds no
+    /// filter above the scan.
     pub(crate) fn compile(
         &self,
         dispatcher: &DataFlowDispatcher,
         slots: &mut RuntimeFilterSlots,
-    ) -> Result<RecordBatchOperatorSpec, Error> {
+        conditions: &[Expression],
+    ) -> Result<(RecordBatchOperatorSpec, bool), Error> {
         let (projection, extract_projection) =
             plan_scan_projection(&self.columns, self.table.as_ref())?;
         let dynamic_filters = build_dynamic_scan_predicates(&self.dynamic_filters, slots);
-        let scan = self
+        // The conditions name `columns` by position, so the table's scan can
+        // take them only when it emits exactly `columns`. It does not when an
+        // extract projection runs above it. It also does not when it leaves a
+        // placeholder column out, which makes its projection shorter than
+        // `columns`. In both cases the conditions stay with the filter.
+        let emits_exactly_columns =
+            extract_projection.is_none() && projection.indices().len() == self.columns.len();
+        let offered_conditions = if emits_exactly_columns {
+            conditions
+        } else {
+            &[]
+        };
+        let (scan, applies_conditions) = self
             .table
             .compile_scan(
                 dispatcher,
                 projection,
                 dynamic_filters,
                 self.emit_row_group_metadata,
+                offered_conditions,
             )
             .map_err(Error::TableScan)?;
         let scan = self.attach_key_bitset_filters(scan, slots);
@@ -106,7 +126,7 @@ impl Input {
             Some(extract_projection) => extract_projection.compile(scan)?,
             None => scan,
         };
-        Ok(self.add_placeholder_columns(scan))
+        Ok((self.add_placeholder_columns(scan), applies_conditions))
     }
 
     /// Emit a NULL column for each placeholder among `columns`.

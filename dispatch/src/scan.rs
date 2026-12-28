@@ -80,6 +80,25 @@ impl Projection {
         }
     }
 
+    /// Returns a projection that reads only some of this projection's output
+    /// columns. `output_indices` are the positions of those columns in this
+    /// projection. Each column keeps its pushed extract, if it has one.
+    pub fn select_outputs(&self, output_indices: &[usize]) -> Self {
+        Self {
+            column_indices: output_indices
+                .iter()
+                .map(|&output_idx| self.column_indices[output_idx])
+                .collect(),
+            // `extracts` is either empty or as long as `column_indices`. `get`
+            // finds nothing in an empty `extracts`, so the result stays empty
+            // too.
+            extracts: output_indices
+                .iter()
+                .filter_map(|&output_idx| self.extracts.get(output_idx).cloned())
+                .collect(),
+        }
+    }
+
     /// Create a projection for specific column indices.
     pub fn columns(indices: impl IntoIterator<Item = usize>) -> Self {
         Self {

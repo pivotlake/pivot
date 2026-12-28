@@ -258,13 +258,13 @@ impl RowSelector {
 /// the next condition's mask, counting the selected rows, and collecting
 /// their positions each cost one pass, and the words are the batch's mask as
 /// they lie. A null condition result always excludes its row.
-struct ConditionMask<'a> {
+pub struct ConditionMask<'a> {
     selected_row_bits: &'a mut Vec<u64>,
     active: bool,
 }
 
 impl<'a> ConditionMask<'a> {
-    fn over(selected_row_bits: &'a mut Vec<u64>) -> Self {
+    pub fn over(selected_row_bits: &'a mut Vec<u64>) -> Self {
         Self {
             selected_row_bits,
             active: false,
@@ -281,7 +281,7 @@ impl<'a> ConditionMask<'a> {
 
     /// Intersect a condition's mask into the selection and return how many
     /// rows remain selected.
-    fn intersect(&mut self, mask: &BooleanArray, rows: usize) -> usize {
+    pub fn intersect(&mut self, mask: &BooleanArray, rows: usize) -> usize {
         if !self.active {
             let word_count = rows.div_ceil(64);
             self.selected_row_bits.clear();
@@ -301,7 +301,7 @@ impl<'a> ConditionMask<'a> {
     }
 
     /// The ascending selected row positions, written into `selected_indices`.
-    fn collect_indices(&self, selected_indices: &mut Vec<u32>) {
+    pub fn collect_indices(&self, selected_indices: &mut Vec<u32>) {
         selected_indices.clear();
         let selected_count: usize = self
             .selected_row_bits

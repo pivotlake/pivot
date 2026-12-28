@@ -12,7 +12,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
-use parquet_engine::{ParquetTable, table_input_with_filter};
+use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
 use planner::catalog::{
     BoundTable, CatalogTransaction, Column, DynamicScanPredicate, TableReference, TableRevision,
 };
@@ -132,14 +132,18 @@ impl BoundTable for TestTable {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
-    ) -> planner::catalog::Result<RecordBatchOperatorSpec> {
-        Ok(table_input_with_filter(
+        _conditions: &[planner::expression::Expression],
+    ) -> planner::catalog::Result<(RecordBatchOperatorSpec, bool)> {
+        let scan = table_input_with_filter_and_eq_predicates(
             dispatcher,
             &self.parquet_table,
             projection,
             emit_row_group_metadata,
             self.parquet_table.build_row_group_filter(dynamic_filters),
-        ))
+            None,
+            Arc::default(),
+        );
+        Ok((scan, false))
     }
 
     fn columns(&self) -> Vec<Column> {

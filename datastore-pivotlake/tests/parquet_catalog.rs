@@ -691,12 +691,11 @@ fn timestamp_cast_pushdown_prunes_native_timestamp_row_groups() {
 
     // Compile the scan by itself, before the plan's runtime Filter. Only the
     // 120-second row group should survive statistics pruning.
-    let batches = input
+    let (scan, _) = input
         .table
-        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false)
-        .unwrap()
-        .collect()
+        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false, &[])
         .unwrap();
+    let batches = scan.collect().unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 }
 
@@ -745,15 +744,12 @@ fn scanned_row_count(datastore: &Arc<PivotlakeDatastore>, sql: &str) -> usize {
     .unwrap();
     let plan = planner.plan(sql, catalog.begin_transaction()).unwrap();
     let input = first_input(&plan.root).expect("query has a table scan");
-    input
+    let (scan, _) = input
         .table
-        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false)
-        .unwrap()
-        .collect()
-        .unwrap()
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum()
+        .compile_scan(&dispatcher(), Projection::all(0), Vec::new(), false, &[])
+        .unwrap();
+    let batches = scan.collect().unwrap();
+    batches.iter().map(RecordBatch::num_rows).sum()
 }
 
 /// DuckDB offers a two-sided range on one column as a single BETWEEN, so both

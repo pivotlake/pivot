@@ -11,8 +11,8 @@ use tempfile::TempDir;
 
 use catalog::datastore::{Datastore, DatastoreTransaction};
 use catalog::metastore::{DEFAULT_USER_NAME, Metastore, UserAuth};
-use dispatch::{DataFlowDispatcher, Dispatch};
-use parquet_engine::ParquetTable;
+use dispatch::{DataFlowDispatcher, Dispatch, Projection, RecordBatchOperatorSpec};
+use parquet_engine::{ParquetTable, table_input_with_filter_and_eq_predicates};
 use planner::catalog::{Result as CatalogResult, SchemaQualifiedTableName};
 use std::collections::HashMap;
 
@@ -138,6 +138,24 @@ pub fn commit_datastore_transaction(
     transaction: Arc<dyn DatastoreTransaction>,
 ) -> CatalogResult<()> {
     test_runtime().block_on(transaction.commit()).map(|_| ())
+}
+
+/// A scan of `table` that prunes no row group.
+pub fn table_input(
+    dispatcher: &DataFlowDispatcher,
+    table: &Arc<ParquetTable>,
+    projection: Projection,
+    add_row_group_metadata: bool,
+) -> RecordBatchOperatorSpec {
+    table_input_with_filter_and_eq_predicates(
+        dispatcher,
+        table,
+        projection,
+        add_row_group_metadata,
+        None,
+        None,
+        Arc::default(),
+    )
 }
 
 pub fn test_runtime() -> tokio::runtime::Runtime {

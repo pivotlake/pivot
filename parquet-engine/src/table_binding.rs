@@ -17,6 +17,7 @@ use planner::catalog::{
 };
 use planner::expression::Expression;
 
+use crate::reading::fetching_filter::{FetchingFilterPlan, table_input_with_fetching_filter};
 use crate::reading::scan_live_stats::{
     FILES_IN_TABLE, FILES_SELECTED, ROW_GROUPS_IN_SELECTED_FILES,
 };
@@ -230,7 +231,8 @@ impl BoundTable for ParquetTableBinding {
         projection: Projection,
         dynamic_filters: Vec<DynamicScanPredicate>,
         emit_row_group_metadata: bool,
-    ) -> CatalogResult<RecordBatchOperatorSpec> {
+        conditions: &[Expression],
+    ) -> CatalogResult<(RecordBatchOperatorSpec, bool)> {
         // The file set this query was bound against, less what the pushed
         // predicates rule out by partition, by file bounds and by row-group
         // statistics.
@@ -261,15 +263,29 @@ impl BoundTable for ParquetTableBinding {
         // Order the scan by the Top-N's key so its boundary tightens after the
         // first row group and the rest get pruned, instead of racing file order.
         let scan_order = scan_order_from(&dynamic_filters);
-        Ok(table_input_with_filter_and_eq_predicates(
+        let row_group_filter = parquet.build_row_group_filter(dynamic_filters);
+        let eq_predicates = Arc::new(eq_predicates);
+        // The scan applies the conditions itself when it can. It cannot when it
+        // has to emit the row group and position of each row, or when it reads
+        // row groups in the order of a Top-N.
+        if !emit_row_group_metadata
+            && scan_order.is_none()
+            && let Some(plan) = FetchingFilterPlan::try_new(&parquet, &projection, conditions)
+        {
+            let scan =
+                table_input_with_fetching_filter(dispatcher, plan, row_group_filter, eq_predicates);
+            return Ok((scan, true));
+        }
+        let scan = table_input_with_filter_and_eq_predicates(
             dispatcher,
             &parquet,
             projection,
             emit_row_group_metadata,
-            parquet.build_row_group_filter(dynamic_filters),
+            row_group_filter,
             scan_order,
-            Arc::new(eq_predicates),
-        ))
+            eq_predicates,
+        );
+        Ok((scan, false))
     }
 
     fn compile_insert(
