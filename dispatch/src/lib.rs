@@ -107,8 +107,8 @@ pub use memory::{MemoryBlockState, MemoryBlockStatus, block_size_bytes};
 pub use memory::{MemoryContextFactory, init_memory_context, memory_ctx};
 pub use memory::{SpillDirectory, SpillDirectoryError};
 pub use numa::{Topology, default_worker_count, dominant_node};
-pub use operations::channels::{MpscSender, Sender};
-pub use operations::nullary::Result as NullaryResult;
+pub use operations::channels::{Error as ChannelError, MpscSender, Sender};
+pub use operations::nullary::{Error as NullaryError, Result as NullaryResult};
 pub use operations::unary::filter::{
     RowDelivery, RowSelection, SelectionScratch, collect_selected_indices,
 };
@@ -133,10 +133,10 @@ pub use stats::{
 pub use operations::channels::{
     ChannelFactory, FanInChannelFactory, MpscReceiver, NodeIdOutput, NodeWorkQueueChannelFactory,
     Receiver, ReturnToWorkerMpscFactory, RootChannelFactory, SharedWorkQueueChannelFactory,
-    SharedWorkQueueReceiver, SharedWorkQueueSender, StealableChannelFactory, WorkerAwareSender,
-    WorkerIdOutput, fan_in, mpsc_channel, node_work_queue, return_to_worker_mpsc,
-    shared_work_queue, shared_work_queue_waking_io_waiters, stealable, stealable_fifo,
-    to_single_worker_mpsc,
+    SharedWorkQueueReceiver, SharedWorkQueueSender, SingleWorkerMpscFactory,
+    StealableChannelFactory, WorkerAwareSender, WorkerIdOutput, fan_in, mpsc_channel,
+    node_work_queue, return_to_worker_mpsc, shared_work_queue, shared_work_queue_waking_io_waiters,
+    stealable, stealable_fifo, to_single_worker_mpsc,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use operations::unary::test_utils;
@@ -148,18 +148,19 @@ pub use operations::unary::{
 pub use operations::unary::{WindowFunction, WindowRowLimit, WindowSpec};
 pub use operations::{
     AggregationKind, AggregationSlot, AggregationValue, Cell, Compiled, Count, CountSlot,
-    CountValidSlot, Distinct, Dynamic, Fold, GroupLimit, HashOnlyIntKeyExtractor, IntCell,
-    IntKeyExtractor, IntPairKeyExtractor, IntRead, IntStrKeyExtractor, Max, MaxSlot, Min, MinSlot,
-    NoKeyConfig, NoRead, NoSeenMask, Nullary, NullaryFactory, NullaryOperatorFactory,
-    OneShotNullaryFactory, OpTuple, Operator, OrderBy, Read, Result as OperatorResult,
-    RowKeyExtractor, RowKeySchema, StrMax, StrMin, StrRead, StringKeyExtractor, Sum, SumSlot,
-    WideSum,
+    CountValidSlot, Distinct, Dynamic, F64Cell, Fold, GroupLimit, HashOnlyIntKeyExtractor, IntCell,
+    IntKeyExtractor, IntPairKeyExtractor, IntRead, IntStrKeyExtractor, KeyExtractor, Max, MaxSlot,
+    Min, MinSlot, NoKeyConfig, NoRead, NoSeenMask, Nullary, NullaryFactory, NullaryOperatorFactory,
+    OneShotNullaryFactory, OpTuple, Operator, OrderBy, Pair, Read, Result as OperatorResult,
+    RowKeyExtractor, RowKeySchema, SeenMask, StrMax, StrMin, StrRead, StringCell,
+    StringKeyExtractor, Sum, SumSlot, ValidRead, WideCell, WideSum,
 };
 pub use operations::{
     ChannelInputFull, ChannelInputSender, ChannelSourceFactory, Consumer,
-    ConvergingUnaryOperatorFactory, DefaultUnaryFactory, MapFactory, OutputStatus, Outputter,
-    PipelineBreaker, RootUnaryOperatorFactory, SingleWorkerUnary, SingleWorkerUnaryFactory, Unary,
-    UnaryFactory, UnaryOperator, UnaryOperatorFactory,
+    ConvergingUnaryOperatorFactory, DefaultUnaryFactory, Forward, InjectorSourceFactory, Map,
+    MapFactory, MergedInputsFactory, OutputStatus, Outputter, PipelineBreaker,
+    RootUnaryOperatorFactory, SingleWorkerUnary, SingleWorkerUnaryFactory, Unary, UnaryFactory,
+    UnaryOperator, UnaryOperatorFactory,
 };
 
 // `max_background_threads` is capped well below its default (one per core):

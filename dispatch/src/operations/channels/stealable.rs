@@ -124,25 +124,21 @@ impl<I> Receiver<I> for StealableReceiver<I> {
 /// Create one [`StealableChannelFactory`] per worker, each wired to steal from
 /// its same-node peers only (see the module docs for why stealing never
 /// crosses NUMA nodes). The local worker pops its newest message first.
-pub fn stealable<T: Send>(
-    topology: Topology,
-) -> impl IntoIterator<Item = StealableChannelFactory<T>> {
+pub fn stealable<T: Send>(topology: Topology) -> Vec<StealableChannelFactory<T>> {
     stealable_with(topology, Worker::new_lifo)
 }
 
 /// Like [`stealable`], but the local worker pops its oldest message first,
 /// for messages that form a sequence the worker should follow in order.
 /// Thieves take the oldest message in both flavours.
-pub fn stealable_fifo<T: Send>(
-    topology: Topology,
-) -> impl IntoIterator<Item = StealableChannelFactory<T>> {
+pub fn stealable_fifo<T: Send>(topology: Topology) -> Vec<StealableChannelFactory<T>> {
     stealable_with(topology, Worker::new_fifo)
 }
 
 fn stealable_with<T: Send>(
     topology: Topology,
     new_worker: fn() -> Worker<T>,
-) -> impl IntoIterator<Item = StealableChannelFactory<T>> {
+) -> Vec<StealableChannelFactory<T>> {
     let workers: Vec<_> = (0..topology.total_workers())
         .map(|_| new_worker())
         .collect();
@@ -157,6 +153,7 @@ fn stealable_with<T: Send>(
             worker_idx,
             topology,
         })
+        .collect()
 }
 
 #[cfg(test)]

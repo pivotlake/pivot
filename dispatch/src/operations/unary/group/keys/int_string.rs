@@ -156,7 +156,7 @@ unsafe impl<T: ArrowPrimitiveType> Send for IntStrKeyExtractor<T> {}
 
 impl<T: ArrowPrimitiveType + Send + 'static> KeyExtractor for IntStrKeyExtractor<T>
 where
-    T::Native: Copy + Default + Hash + Eq + Send + Sync,
+    T::Native: PersistedKey + Hash + Eq,
 {
     type Config = NoKeyConfig;
     type Persisted = IntStrKey<T::Native>;

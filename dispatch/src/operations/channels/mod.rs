@@ -51,8 +51,7 @@ mod to_single_worker;
 pub use return_to_worker::{
     ReturnToWorkerMpscFactory, WorkerAwareSender, WorkerIdOutput, return_to_worker_mpsc,
 };
-pub(crate) use to_single_worker::SingleWorkerMpscFactory;
-pub use to_single_worker::to_single_worker_mpsc;
+pub use to_single_worker::{SingleWorkerMpscFactory, to_single_worker_mpsc};
 
 pub(crate) mod row_counting;
 

@@ -5,8 +5,8 @@ use crate::operations::channels::{
 };
 use crate::operations::{
     ChannelInputSender, ChannelSourceFactory, DefaultUnaryFactory, Forward, InjectorSourceFactory,
-    MapFactory, RootUnaryOperatorFactory, SingleWorkerUnaryFactory, UnaryFactory,
-    UnaryOperatorFactory,
+    MapFactory, MergedInputsFactory, RootUnaryOperatorFactory, SingleWorkerUnaryFactory,
+    UnaryFactory, UnaryOperatorFactory,
 };
 use crate::stats::DataFlowLiveStats;
 use crate::{DataFlowBuilder, DataFlowDispatcher, DataFlowHandle, OperatorGraphBuilder};
@@ -56,6 +56,17 @@ impl<O, OF: OperatorFactory<O>> OperatorSpec<O, OF> {
 
     pub fn factories(self) -> VecDeque<OF> {
         self.factories
+    }
+
+    /// The same spec with a type that does not list its stages, so that specs
+    /// built from different stages can be used in one place.
+    pub fn boxed(self) -> OperatorSpec<O, Box<dyn OperatorFactory<O>>>
+    where
+        OF: 'static,
+    {
+        let factories = self.factories.into_iter();
+        let factories = factories.map(|factory| Box::new(factory) as Box<dyn OperatorFactory<O>>);
+        OperatorSpec::new(self.dispatcher, factories)
     }
 }
 
@@ -175,14 +186,11 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         UnaryOperatorFactory<O, O2, SingleWorkerUnaryFactory<UF>, SingleWorkerMpscFactory<O>, OF>,
     >
     where
-        O: Send + 'static,
         O2: Send + 'static,
         UF: UnaryFactory<O, O2>,
     {
         let worker_count = self.factories.len();
-        let channels: Vec<_> = to_single_worker_mpsc::<O>(worker_count, worker)
-            .into_iter()
-            .collect();
+        let channels = to_single_worker_mpsc::<O>(worker_count, worker);
         let unaries = SingleWorkerUnaryFactory::create_for_workers(unary, worker_count, worker);
         self.chain(channels, unaries)
     }
@@ -207,11 +215,75 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
         F: FnMut(O) -> crate::UnaryResult<O2> + Clone + Send + 'static,
     {
         let worker_count = self.factories.len();
-        let channels: Vec<_> = stealable::<O>(self.dispatcher.topology())
-            .into_iter()
-            .collect();
+        let channels = stealable::<O>(self.dispatcher.topology());
         let unaries: Vec<_> = (0..worker_count).map(|_| MapFactory(f.clone())).collect();
         self.chain(channels, unaries)
+    }
+}
+
+impl<O: Send + 'static> OperatorSpec<O, Box<dyn OperatorFactory<O>>> {
+    /// The items of this spec and of every spec in `others`, in whatever order they arrive.
+    /// All of them run concurrently in the one dataflow.
+    #[allow(clippy::type_complexity)] // the fully-spelled builder factory type is the point
+    pub fn union_all<I: IntoIterator<Item = Self>>(
+        self,
+        others: I,
+    ) -> OperatorSpec<
+        O,
+        MergedInputsFactory<O, StealableChannelFactory<O>, DefaultUnaryFactory<Forward<O>>>,
+    > {
+        let worker_count = self.factories.len();
+        let channels = stealable::<O>(self.dispatcher.topology());
+        let transforms = DefaultUnaryFactory::<Forward<O>>::create_for_workers(worker_count);
+        self.merge_inputs(others, channels, transforms)
+    }
+
+    pub(super) fn merge_inputs<O2: 'static, C, UF>(
+        self,
+        others: impl IntoIterator<Item = Self>,
+        channels: impl IntoIterator<Item = C>,
+        transforms: impl IntoIterator<Item = UF>,
+    ) -> OperatorSpec<O2, MergedInputsFactory<O, C, UF>>
+    where
+        C: ChannelFactory<O>,
+        C::Sender: Clone,
+        UF: UnaryFactory<O, O2>,
+    {
+        let workers = self.factories.len();
+        let mut inputs_by_worker: Vec<_> =
+            self.factories.into_iter().map(|head| vec![head]).collect();
+        for other in others {
+            assert_eq!(
+                workers,
+                other.factories.len(),
+                "inputs must use the same worker count"
+            );
+            assert!(
+                self.dispatcher
+                    .waker_set
+                    .wakes_same_pool(&other.dispatcher.waker_set),
+                "inputs must use the same worker pool"
+            );
+            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
+                inputs.push(head);
+            }
+        }
+        let siblings_left = Arc::new(AtomicUsize::new(workers));
+        let plan_node_id = self.dispatcher.plan_node_id();
+        let factories = inputs_by_worker
+            .into_iter()
+            .zip(channels)
+            .zip(transforms)
+            .map(
+                |((inputs, channel_factory), transform)| MergedInputsFactory {
+                    inputs,
+                    channel_factory,
+                    transform,
+                    siblings_left: siblings_left.clone(),
+                    plan_node_id,
+                },
+            );
+        OperatorSpec::new(self.dispatcher, factories)
     }
 }
 
@@ -222,9 +294,9 @@ impl<O: Send + 'static, OF: OperatorFactory<O> + Send + 'static> OperatorSpec<O,
 /// in-memory, any-type counterpart of `table_input`.
 /// Chain [`map_each`](OperatorSpec::map_each) to process each item in parallel.
 #[allow(clippy::type_complexity)]
-pub fn values_input<T: Send + 'static>(
+pub fn values_input<T: Send + 'static, I: IntoIterator<Item = T>>(
     dispatcher: &DataFlowDispatcher,
-    items: impl IntoIterator<Item = T>,
+    items: I,
 ) -> OperatorSpec<
     T,
     RootUnaryOperatorFactory<T, T, DefaultUnaryFactory<Forward<T>>, InjectorSourceFactory<T>>,

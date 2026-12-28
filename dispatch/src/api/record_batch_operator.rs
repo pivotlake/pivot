@@ -209,15 +209,25 @@ impl RecordBatchOperatorSpec {
     pub fn from_spec<OF: OperatorFactory<RecordBatch> + 'static>(
         spec: OperatorSpec<RecordBatch, OF>,
     ) -> Self {
-        let (dispatcher, factories) = spec.into_parts();
+        let (dispatcher, factories) = spec.boxed().into_parts();
         Self {
             dispatcher,
-            factories: factories
-                .into_iter()
-                .map(|f| Box::new(f) as Box<dyn OperatorFactory<RecordBatch>>)
-                .collect(),
+            factories,
             stream_ordered: false,
         }
+    }
+
+    /// The batches as an [`OperatorSpec`], to chain stages that do not emit record batches.
+    pub fn into_spec(self) -> OperatorSpec<RecordBatch, Box<dyn OperatorFactory<RecordBatch>>> {
+        OperatorSpec::new(self.dispatcher, self.factories)
+    }
+
+    /// Say that the batches are in an order that matters, as they are after
+    /// [`order_by`](Self::order_by). The stages after this one then keep it. One
+    /// worker has to emit all batches.
+    pub fn keep_order(mut self) -> Self {
+        self.stream_ordered = true;
+        self
     }
 
     /// Decompose into the dispatcher and per-worker factories, so out-of-crate
@@ -236,9 +246,9 @@ impl RecordBatchOperatorSpec {
     /// Each factory is wrapped in a [`NullaryOperatorFactory`] and the actual nullary is
     /// built on the worker thread. This is useful for source-like or side-effect-only
     /// operators such as DDL.
-    pub fn from_nullary<NF: NullaryFactory<RecordBatch>>(
+    pub fn from_nullary<NF: NullaryFactory<RecordBatch>, I: IntoIterator<Item = NF>>(
         dispatcher: &DataFlowDispatcher,
-        nullary_factories: impl IntoIterator<Item = NF>,
+        nullary_factories: I,
     ) -> Self {
         Self::from_spec(OperatorSpec::new(
             dispatcher.clone(),
@@ -353,12 +363,24 @@ impl RecordBatchOperatorSpec {
 
     /// Feed every stream directly to one worker, retaining each batch's schema.
     /// The transform finishes only after every input has drained.
-    pub fn merge_on_single_worker<O: 'static, UF: UnaryFactory<RecordBatch, O>>(
+    #[allow(clippy::type_complexity)] // the fully-spelled builder factory type is the point
+    pub fn merge_on_single_worker<
+        O: 'static,
+        UF: UnaryFactory<RecordBatch, O>,
+        I: IntoIterator<Item = Self>,
+    >(
         self,
-        others: impl IntoIterator<Item = Self>,
+        others: I,
         worker: usize,
         transform: UF,
-    ) -> OperatorSpec<O, impl OperatorFactory<O> + 'static> {
+    ) -> OperatorSpec<
+        O,
+        MergedInputsFactory<
+            RecordBatch,
+            crate::FanInChannelFactory<RecordBatch>,
+            SingleWorkerUnaryFactory<UF>,
+        >,
+    > {
         let workers = self.worker_count();
         self.merge_inputs(
             others,
@@ -372,47 +394,17 @@ impl RecordBatchOperatorSpec {
         others: impl IntoIterator<Item = Self>,
         channels: impl IntoIterator<Item = C>,
         transforms: impl IntoIterator<Item = UF>,
-    ) -> OperatorSpec<O, MergedInputsFactory<C, UF>>
+    ) -> OperatorSpec<O, MergedInputsFactory<RecordBatch, C, UF>>
     where
         C: crate::ChannelFactory<RecordBatch>,
         C::Sender: Clone,
         UF: UnaryFactory<RecordBatch, O>,
     {
-        let workers = self.worker_count();
-        let mut inputs_by_worker: Vec<_> =
-            self.factories.into_iter().map(|head| vec![head]).collect();
-        for other in others {
-            assert_eq!(
-                workers,
-                other.worker_count(),
-                "inputs must use the same worker count"
-            );
-            assert!(
-                self.dispatcher
-                    .waker_set
-                    .wakes_same_pool(&other.dispatcher.waker_set),
-                "inputs must use the same worker pool"
-            );
-            for (inputs, head) in inputs_by_worker.iter_mut().zip(other.factories) {
-                inputs.push(head);
-            }
-        }
-        let siblings_left = Arc::new(AtomicUsize::new(workers));
-        let plan_node_id = self.dispatcher.plan_node_id();
-        let factories = inputs_by_worker
+        let others = others
             .into_iter()
-            .zip(channels)
-            .zip(transforms)
-            .map(
-                |((inputs, channel_factory), transform)| MergedInputsFactory {
-                    inputs,
-                    channel_factory,
-                    transform,
-                    siblings_left: siblings_left.clone(),
-                    plan_node_id,
-                },
-            );
-        OperatorSpec::new(self.dispatcher, factories)
+            .map(|other| OperatorSpec::new(other.dispatcher, other.factories));
+        OperatorSpec::new(self.dispatcher, self.factories)
+            .merge_inputs(others, channels, transforms)
     }
 
     /// Borrow the dispatcher this spec was built against.
