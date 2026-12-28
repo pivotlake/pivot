@@ -15,7 +15,13 @@
 //! decompressor drops the ones still to come.
 
 pub(crate) mod row_group_pages;
-pub use row_group_pages::DecodeRange;
+mod stored_column;
+mod stored_variant;
+pub use row_group_pages::{DecodeRange, StoredPage};
+pub use stored_column::{DictionaryPage, PageBytes, PhysicalType, StoredColumn};
+pub use stored_variant::{
+    ObjectPresence, StoredField, StoredObject, StoredVariant, TypedValue, VariantNode,
+};
 
 use crate::reading::decoding::leaf_decoders::{BuiltDictionary, LeafDecoder};
 use crate::reading::decoding::{DecodePlan, ScanEqualityPredicate, WorkerAllocator};
@@ -41,6 +47,10 @@ pub struct RangeCutterFactory {
     pub outstanding_row_groups: Option<Arc<AtomicUsize>>,
     /// The worker's allocator for the dictionaries it builds.
     pub allocator: Arc<WorkerAllocator>,
+    /// Whether the ranges also have the dictionary pages as they were stored.
+    /// The [`Decoder`](crate::Decoder) does not need them, and they stay in
+    /// memory as long as a range of their row group.
+    pub keep_dictionary_pages: bool,
 }
 
 impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
@@ -51,6 +61,7 @@ impl UnaryFactory<DecompressedPage, DecodeRange> for RangeCutterFactory {
             self.eq_predicates,
             self.outstanding_row_groups,
             self.allocator,
+            self.keep_dictionary_pages,
             context.create_custom_stat_sender(),
         ))
     }
@@ -72,6 +83,7 @@ pub struct RangeCutter {
     eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
     /// Slab allocator for the dictionaries built here, the worker's own.
     allocator: Arc<WorkerAllocator>,
+    keep_dictionary_pages: bool,
     /// What this cutter reports each row group a dictionary prunes through.
     /// It sends nothing for a query without live stats.
     custom_stat_sender: dispatch::CustomStatSender,
@@ -86,11 +98,13 @@ impl RangeCutter {
         eq_predicates: Arc<Vec<ScanEqualityPredicate>>,
         outstanding_row_groups: Option<Arc<AtomicUsize>>,
         allocator: Arc<WorkerAllocator>,
+        keep_dictionary_pages: bool,
         custom_stat_sender: dispatch::CustomStatSender,
     ) -> Self {
         Self {
             eq_predicates,
             allocator,
+            keep_dictionary_pages,
             custom_stat_sender,
             open: HashMap::default(),
             outstanding_row_groups,
@@ -170,6 +184,13 @@ impl Unary<DecompressedPage, DecodeRange> for RangeCutter {
         let column = page.column_idx;
         match page.data {
             DecompressedPageType::Dict { header, data } => {
+                if self.keep_dictionary_pages {
+                    let page = DictionaryPage {
+                        entry_count: header.num_values as usize,
+                        buffers: data.clone(),
+                    };
+                    open.pages.insert_dictionary_page(column, page);
+                }
                 // Built once here, for every decoder of the row group to
                 // read through; a dictionary excluding the pushed-down
                 // constant prunes the row group before any range is cut.
@@ -258,7 +279,7 @@ mod tests {
                 total_compressed_size: 0,
                 total_uncompressed_size: 0,
                 max_def_level: 0,
-                physical_type: 0,
+                physical_type: crate::thrift::general::Type::INT32 as i32,
                 fixed_len_byte_width: None,
                 data_pages_all_dictionary: true,
                 absent: false,
@@ -374,6 +395,7 @@ mod tests {
             Arc::new(Vec::new()),
             Some(outstanding.clone()),
             Arc::new(WorkerAllocator::new()),
+            false,
             dispatch::CustomStatSender::default(),
         );
 
@@ -382,6 +404,38 @@ mod tests {
         let before_decode = outstanding.load(Ordering::Relaxed);
         ranges.remove(0).decoded();
         assert_eq!((before_decode, outstanding.load(Ordering::Relaxed)), (1, 0));
+    }
+
+    /// An operator that decodes the range itself gets the bytes of the
+    /// dictionary and of the page of positions in it.
+    #[test]
+    fn a_range_has_the_bytes_of_its_pages() {
+        init_test_free_pool(4);
+        let metadata = crate::test_utils::first_row_group_metadata(
+            &i32_dictionary_table(2),
+            RowSelection::All,
+        );
+        let dict = i32_dict_page(metadata.clone(), &[10, 20]);
+        let page = make_rle_data_page(metadata, 0, &[1, 0], 0);
+        let cutter = RangeCutter::new(
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(WorkerAllocator::new()),
+            true,
+            dispatch::CustomStatSender::default(),
+        );
+
+        let ranges = run_unary_to_completion(cutter, vec![dict, page]);
+
+        let column = ranges[0].stored_column(0).unwrap();
+        let entries = column.dictionary_page().unwrap();
+        assert_eq!(column.physical_type(), PhysicalType::Int32);
+        assert_eq!(entries.entry_count, 2);
+        assert_eq!(entries.buffers, vec![Bytes::from(encode_i32s(&[10, 20]))]);
+        let PageBytes::Dictionary(positions) = column.pages()[0].bytes() else {
+            panic!("the page has positions in the dictionary");
+        };
+        assert_eq!(positions, [Bytes::from(vec![8, 2, 1, 2, 0])]);
     }
 
     /// A dictionary that excludes the pushed-down constant prunes the row
@@ -396,6 +450,7 @@ mod tests {
             Arc::new(vec![i32_eq_predicate(5)]),
             None,
             Arc::new(WorkerAllocator::new()),
+            false,
             dispatch::CustomStatSender::default(),
         );
 
