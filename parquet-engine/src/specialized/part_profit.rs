@@ -552,7 +552,7 @@ impl RowGroupConsumer for PartConsumer {
         self.rows_with_word.clear();
         ByteArrayChunk::find_rows_holding(
             row_group.column(self.name)?,
-            self.word.as_bytes(),
+            &[self.word.as_bytes()],
             &mut self.rows_with_word,
         )?;
         if self.rows_with_word.is_empty() {

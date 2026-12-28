@@ -353,47 +353,222 @@ impl<'a> DeltaReader<'a> {
 /// How many lengths of a page of byte arrays are decoded at a time.
 const LENGTHS_TOGETHER: usize = 1024;
 
-/// A search for a needle in the bytes of a page that memory holds in
-/// parts, from the start of the page on.
-struct PartsSearch<'a> {
-    finder: &'a memchr::memmem::Finder<'a>,
-    needle_len: usize,
-    parts: &'a [Bytes],
-    /// The part searched now, and where in the page it starts.
-    part: usize,
-    part_start: usize,
+/// How many values' ends are compared at once with a place found, to tell
+/// which value the place is in.
+const ENDS_TOGETHER: usize = 32;
+
+/// How many bytes of a page are looked through for the places a word may
+/// be at before those places are looked at: few enough for the bytes to
+/// be at hand still.
+const BYTES_PER_STRETCH: usize = 16 << 10;
+
+/// A word looked for in bytes. Three of its bytes are looked for first,
+/// in many places at a time; the word is compared whole only where those
+/// are.
+struct Word<'a> {
+    bytes: &'a [u8],
+    /// Where in the word the second byte looked for is: after the first,
+    /// or the first itself in a word of one byte.
+    second_offset: usize,
+    /// The word's first bytes, eight at most, as one number, and which
+    /// bits of eight bytes they take.
+    head: u64,
+    head_mask: u64,
 }
 
-impl PartsSearch<'_> {
-    /// Where in the page the needle first starts at or after `from`, which
-    /// is not before where an earlier search was asked to start.
-    fn find_from(&mut self, from: usize) -> Option<usize> {
-        loop {
-            let part = self.parts.get(self.part)?;
-            let part_end = self.part_start + part.len();
-            if from < part_end {
-                let offset = from.saturating_sub(self.part_start);
-                if let Some(found) = self.finder.find(&part[offset..]) {
-                    return Some(self.part_start + offset + found);
-                }
-                // A needle that starts in this part and ends in a later
-                // one starts in the part's last bytes, one fewer than the
-                // needle has: they are copied before as many of the bytes
-                // that follow.
-                let seam_start = offset.max(part.len().saturating_sub(self.needle_len - 1));
-                let mut seam = part[seam_start..].to_vec();
-                let seam_end = seam.len() + self.needle_len - 1;
-                for later in &self.parts[self.part + 1..] {
-                    let taken = (seam_end - seam.len()).min(later.len());
-                    seam.extend_from_slice(&later[..taken]);
-                }
-                if let Some(found) = self.finder.find(&seam) {
-                    return Some(self.part_start + seam_start + found);
-                }
-            }
-            self.part_start = part_end;
-            self.part += 1;
+impl<'a> Word<'a> {
+    /// `bytes` is not empty.
+    fn new(bytes: &'a [u8]) -> Self {
+        let head_len = bytes.len().min(8);
+        let mut head = [0; 8];
+        head[..head_len].copy_from_slice(&bytes[..head_len]);
+        Self {
+            bytes,
+            second_offset: bytes.len().min(2) - 1,
+            head: u64::from_le_bytes(head),
+            head_mask: u64::MAX >> (64 - 8 * head_len),
         }
+    }
+
+    /// Whether `bytes` starts with the word.
+    #[inline]
+    fn starts(&self, bytes: &[u8]) -> bool {
+        match bytes.first_chunk::<8>() {
+            Some(first_bytes) => {
+                (u64::from_le_bytes(*first_bytes) ^ self.head) & self.head_mask == 0
+                    && (self.bytes.len() <= 8
+                        || bytes.len() >= self.bytes.len()
+                            && bytes[8..self.bytes.len()] == self.bytes[8..])
+            }
+            None => bytes.len() >= self.bytes.len() && bytes[..self.bytes.len()] == *self.bytes,
+        }
+    }
+
+    /// Whether `bytes` has, from `place` on, the three bytes of the word
+    /// that are looked for first. The word's length from `place` is
+    /// inside `bytes`.
+    #[inline]
+    fn may_be_at(&self, bytes: &[u8], place: usize) -> bool {
+        let last_offset = self.bytes.len() - 1;
+        bytes[place] == self.bytes[0]
+            && bytes[place + self.second_offset] == self.bytes[self.second_offset]
+            && bytes[place + last_offset] == self.bytes[last_offset]
+    }
+
+    /// Appends to `places` every place from `from` to before `to` where
+    /// the word may be in `bytes`, in ascending order, each raised by
+    /// `base`. The word's length from every such place is inside `bytes`.
+    /// The bytes are looked at 64 at a time, and what is done for 64 of
+    /// them does not depend on where the word may be among them.
+    fn list_possible_places(
+        &self,
+        bytes: &[u8],
+        from: usize,
+        to: usize,
+        base: usize,
+        places: &mut Vec<usize>,
+    ) {
+        let last_offset = self.bytes.len() - 1;
+        assert!(from >= to || to + last_offset <= bytes.len());
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut at = from;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: each load reads sixteen bytes that start at most 48
+        // after `at + last_offset`, and `at + 64 + last_offset` is not
+        // past `to + last_offset`, which is inside `bytes`. There is room
+        // in `places` for a place a byte looked at, and two more.
+        unsafe {
+            use std::arch::aarch64::*;
+            places.reserve(to.saturating_sub(from) + 2);
+            let mut place_count = places.len();
+            let places_start = places.as_mut_ptr();
+            let firsts = vdupq_n_u8(self.bytes[0]);
+            let seconds = vdupq_n_u8(self.bytes[self.second_offset]);
+            let lasts = vdupq_n_u8(self.bytes[last_offset]);
+            let bit_of_each_byte: [u8; 16] =
+                [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            let bit_of_each_byte = vld1q_u8(bit_of_each_byte.as_ptr());
+            // For sixteen places, the bit of each one the word may be at.
+            let find_in_sixteen = |at: usize| {
+                let start = bytes.as_ptr().add(at);
+                let are_first = vceqq_u8(vld1q_u8(start), firsts);
+                let are_second = vceqq_u8(vld1q_u8(start.add(self.second_offset)), seconds);
+                let are_last = vceqq_u8(vld1q_u8(start.add(last_offset)), lasts);
+                vandq_u8(
+                    vandq_u8(are_first, are_second),
+                    vandq_u8(are_last, bit_of_each_byte),
+                )
+            };
+            while at + 64 <= to {
+                // The bits of 64 places are added up into one number.
+                let low_half = vpaddq_u8(find_in_sixteen(at), find_in_sixteen(at + 16));
+                let high_half = vpaddq_u8(find_in_sixteen(at + 32), find_in_sixteen(at + 48));
+                let quarters = vpaddq_u8(low_half, high_half);
+                let found = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(quarters, quarters)), 0);
+                // There are mostly none or one: two are written whatever
+                // there are, and only the ones there are are counted.
+                let after_first = found & found.wrapping_sub(1);
+                let first_place = base + at + found.trailing_zeros() as usize;
+                let second_place = base + at + after_first.trailing_zeros() as usize;
+                places_start.add(place_count).write(first_place);
+                places_start.add(place_count + 1).write(second_place);
+                let found_count = found.count_ones() as usize;
+                if found_count > 2 {
+                    let mut left = after_first & (after_first - 1);
+                    let mut written = place_count + 2;
+                    while left != 0 {
+                        let place = base + at + left.trailing_zeros() as usize;
+                        places_start.add(written).write(place);
+                        written += 1;
+                        left &= left - 1;
+                    }
+                }
+                place_count += found_count;
+                at += 64;
+            }
+            places.set_len(place_count);
+        }
+        for place in at..to {
+            if self.may_be_at(bytes, place) {
+                places.push(base + place);
+            }
+        }
+    }
+
+    /// The first place from `from` on where `bytes` has the word, whole
+    /// before `to`.
+    fn find_between(&self, bytes: &[u8], from: usize, to: usize) -> Option<usize> {
+        // The first place the word does not fit at before `to`.
+        let places_end = (to + 1).saturating_sub(self.bytes.len());
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut at = from;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: each load reads sixteen bytes that start at most
+        // `last_offset` after `at`, and end inside `bytes`.
+        unsafe {
+            use std::arch::aarch64::*;
+            let last_offset = self.bytes.len() - 1;
+            let firsts = vdupq_n_u8(self.bytes[0]);
+            let seconds = vdupq_n_u8(self.bytes[self.second_offset]);
+            let lasts = vdupq_n_u8(self.bytes[last_offset]);
+            while at < places_end && at + last_offset + 16 <= bytes.len() {
+                let start = bytes.as_ptr().add(at);
+                let are_first = vceqq_u8(vld1q_u8(start), firsts);
+                let are_second = vceqq_u8(vld1q_u8(start.add(self.second_offset)), seconds);
+                let are_last = vceqq_u8(vld1q_u8(start.add(last_offset)), lasts);
+                let found = vandq_u8(vandq_u8(are_first, are_second), are_last);
+                // Four bits a place, of which one is kept.
+                let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(found), 4);
+                let mut found =
+                    vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) & 0x8888_8888_8888_8888;
+                let places_left = places_end - at;
+                if places_left < 16 {
+                    found &= (1 << (4 * places_left)) - 1;
+                }
+                while found != 0 {
+                    let place = at + found.trailing_zeros() as usize / 4;
+                    if self.starts(&bytes[place..]) {
+                        return Some(place);
+                    }
+                    found &= found - 1;
+                }
+                at += 16;
+            }
+        }
+        (at..places_end)
+            .find(|place| self.may_be_at(bytes, *place) && self.starts(&bytes[*place..]))
+    }
+}
+
+/// The last parts of the parts memory holds a page in.
+struct PageParts<'a> {
+    parts: &'a [Bytes],
+    /// Where in the page the first of them starts.
+    start: usize,
+}
+
+impl PageParts<'_> {
+    /// The page's bytes from `from` to `to`, neither before the parts nor
+    /// past them: as memory holds them when one part has them all, copied
+    /// to `copied` otherwise.
+    fn read_span<'b>(&'b self, from: usize, to: usize, copied: &'b mut Vec<u8>) -> &'b [u8] {
+        let mut part = 0;
+        let mut part_start = self.start;
+        while from >= part_start + self.parts[part].len() && part + 1 < self.parts.len() {
+            part_start += self.parts[part].len();
+            part += 1;
+        }
+        let offset = from - part_start;
+        if to - part_start <= self.parts[part].len() {
+            return &self.parts[part][offset..to - part_start];
+        }
+        copied.clear();
+        copied.extend_from_slice(&self.parts[part][offset..]);
+        for later in &self.parts[part + 1..] {
+            let taken = (to - from - copied.len()).min(later.len());
+            copied.extend_from_slice(&later[..taken]);
+        }
+        copied
     }
 }
 
@@ -514,19 +689,27 @@ impl ByteArrayChunk {
         Ok(values)
     }
 
-    /// Appends to `rows` the rows of `chunk` whose value holds `needle`,
-    /// which is not empty, in ascending order. A page's values are searched
-    /// as they lie end to end, not one by one, and where memory holds them:
-    /// only the few bytes around the seam between two parts are copied.
-    /// Fails for a chunk with a page in another encoding.
+    /// Appends to `rows` the rows of `chunk` whose value holds `words` one
+    /// after another, none inside another, in ascending order. There is at
+    /// least one word and none is empty. A page's values are looked
+    /// through for the first word as they lie end to end, not one by one,
+    /// and where memory holds them: only the few bytes around the seam
+    /// between two parts are copied. The other words are looked for in a
+    /// value that has the first. Fails for a chunk with a page in another
+    /// encoding.
     pub fn find_rows_holding(
         chunk: &ColumnChunkPages,
-        needle: &[u8],
+        words: &[impl AsRef<[u8]>],
         rows: &mut Vec<usize>,
     ) -> Result<(), Error> {
-        let finder = memchr::memmem::Finder::new(needle);
+        let word = Word::new(words[0].as_ref());
+        let later_words: Vec<Word<'_>> = words[1..]
+            .iter()
+            .map(|word| Word::new(word.as_ref()))
+            .collect();
+        let mut possible_places = Vec::new();
+        let mut copied = Vec::new();
         let mut first_row = 0;
-        let mut lengths = Vec::new();
         let mut ends = Vec::new();
         for page in &chunk.pages {
             if page.header.encoding != Encoding::DELTA_LENGTH_BYTE_ARRAY {
@@ -540,49 +723,111 @@ impl ByteArrayChunk {
             let mut decoder = DeltaDecoder::new_from_parts(parts.clone());
             // Where each value ends, counted from the start of the first:
             // the lengths are added up as they are decoded, a few at a
-            // time.
-            lengths.resize(LENGTHS_TOGETHER, 0i64);
+            // time. After the values' ends come as many that no place is
+            // past as are looked at together.
             ends.clear();
+            ends.resize(value_count + ENDS_TOGETHER, u32::MAX);
             let mut end = 0u32;
-            while ends.len() < value_count {
-                let decoded = &mut lengths[..LENGTHS_TOGETHER.min(value_count - ends.len())];
-                decoder.read(decoded);
-                ends.extend(decoded.iter().map(|length| {
-                    end += *length as u32;
-                    end
-                }));
+            for lengths in ends[..value_count].chunks_mut(LENGTHS_TOGETHER) {
+                decoder.read_u32(lengths);
+                for length in lengths {
+                    end += *length;
+                    *length = end;
+                }
             }
             let values_start = decoder.find_end();
+            let values_end = values_start + end as usize;
+            // The word is not looked for before this place: values that
+            // hold it are passed whole.
             let mut searched = values_start;
-            let mut search = PartsSearch {
-                finder: &finder,
-                needle_len: needle.len(),
-                parts: &parts,
-                part: 0,
-                part_start: 0,
-            };
-            // The first value that ends after `searched`.
+            // The first value that ends after the last place looked at.
             let mut value = 0;
-            while let Some(start) = search.find_from(searched) {
-                // The value is mostly a few after the one found last.
-                while ends
-                    .get(value)
-                    .is_some_and(|end| values_start + *end as usize <= start)
-                {
-                    value += 1;
-                }
-                let Some(value_end) = ends.get(value).map(|end| values_start + *end as usize)
-                else {
-                    break;
+            let mut part_start = 0;
+            for (part_index, part) in parts.iter().enumerate() {
+                let part_end = (part_start + part.len()).min(values_end);
+                let page_parts = PageParts {
+                    parts: &parts[part_index..],
+                    start: part_start,
                 };
-                if start + needle.len() <= value_end {
-                    rows.push(first_row + value);
-                    searched = value_end;
-                } else {
-                    // Found across the end of one value and the start of
-                    // the next.
-                    searched = start + 1;
+                // The word's length from a part's last places is not
+                // inside the part.
+                let whole_end = part_end.saturating_sub(word.bytes.len() - 1);
+                let mut stretch_start = values_start.max(part_start);
+                while stretch_start < part_end {
+                    let stretch_end = (stretch_start + BYTES_PER_STRETCH).min(part_end);
+                    possible_places.clear();
+                    let listed_end = stretch_end.min(whole_end).max(stretch_start);
+                    word.list_possible_places(
+                        part,
+                        stretch_start - part_start,
+                        listed_end - part_start,
+                        part_start,
+                        &mut possible_places,
+                    );
+                    possible_places.extend(listed_end..stretch_end);
+                    for place in &possible_places {
+                        let place = *place;
+                        let word_end = place + word.bytes.len();
+                        if place < searched || word_end > values_end {
+                            continue;
+                        }
+                        let is_word = if word_end <= part_end {
+                            word.starts(&part[place - part_start..])
+                        } else {
+                            word.starts(page_parts.read_span(place, word_end, &mut copied))
+                        };
+                        if !is_word {
+                            continue;
+                        }
+                        // The value is mostly a few after the one found
+                        // last: the ends are passed a few at a time, with
+                        // no guess at which of them is the last one passed.
+                        let place_in_values = (place - values_start) as u32;
+                        loop {
+                            let ends_ahead: &[u32; ENDS_TOGETHER] = ends
+                                [value..value + ENDS_TOGETHER]
+                                .try_into()
+                                .expect("as many ends as are looked at together");
+                            let passed = ends_ahead
+                                .iter()
+                                .filter(|end| **end <= place_in_values)
+                                .count();
+                            value += passed;
+                            if passed < ENDS_TOGETHER {
+                                break;
+                            }
+                        }
+                        let value_end = values_start + ends[value] as usize;
+                        // A word found across the end of one value and the
+                        // start of the next is in neither.
+                        if word_end > value_end {
+                            continue;
+                        }
+                        // The words after the first are looked for after
+                        // the first place the first is at: what follows a
+                        // later place also follows that one.
+                        let (rest, mut rest_start, rest_end) = if value_end <= part_end {
+                            (&part[..], word_end - part_start, value_end - part_start)
+                        } else {
+                            let rest = page_parts.read_span(word_end, value_end, &mut copied);
+                            (rest, 0, rest.len())
+                        };
+                        let holds_later_words = later_words.iter().all(|later_word| {
+                            later_word
+                                .find_between(rest, rest_start, rest_end)
+                                .is_some_and(|found| {
+                                    rest_start = found + later_word.bytes.len();
+                                    true
+                                })
+                        });
+                        if holds_later_words {
+                            rows.push(first_row + value);
+                        }
+                        searched = value_end;
+                    }
+                    stretch_start = stretch_end;
                 }
+                part_start += part.len();
             }
             first_row += value_count;
         }
@@ -833,11 +1078,26 @@ mod tests {
         let mut rows_with_b = Vec::new();
         let mut rows_with_bc = Vec::new();
 
-        ByteArrayChunk::find_rows_holding(&chunk, b"b", &mut rows_with_b).unwrap();
-        ByteArrayChunk::find_rows_holding(&chunk, b"bc", &mut rows_with_bc).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, &[b"b"], &mut rows_with_b).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, &[b"bc"], &mut rows_with_bc).unwrap();
 
         assert_eq!(rows_with_b, [1, 3]);
         assert_eq!(rows_with_bc, [3]);
+    }
+
+    #[test]
+    fn the_rows_whose_value_holds_words_one_after_another_are_found() {
+        // Lengths 4, 4, 5: the values "abcd", "cdab" and "ababc".
+        let mut page = vec![8, 2, 3, 8, 0, 8, 8, 0, 1, 0, 0];
+        page.extend_from_slice(b"abcdcdabababc");
+        let parts = page.chunks(5).map(<[u8]>::to_vec).collect();
+        let chunk =
+            ColumnChunkPages::from_page_parts(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 3, parts)]);
+        let mut rows = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, &["ab", "c"], &mut rows).unwrap();
+
+        assert_eq!(rows, [0, 2]);
     }
 
     #[test]
@@ -849,9 +1109,54 @@ mod tests {
             ColumnChunkPages::from_page_bodies(vec![(Encoding::DELTA_LENGTH_BYTE_ARRAY, 2, page)]);
         let mut rows_with_aa = Vec::new();
 
-        ByteArrayChunk::find_rows_holding(&chunk, b"aa", &mut rows_with_aa).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, &[b"aa"], &mut rows_with_aa).unwrap();
 
         assert_eq!(rows_with_aa, [1]);
+    }
+
+    #[test]
+    fn a_word_is_found_in_values_of_many_bytes() {
+        // Three values of a hundred bytes each.
+        let mut page = vec![8, 2, 3, 200, 1, 0, 0, 0];
+        let mut values = vec![b'.'; 300];
+        values[70..74].copy_from_slice(b"word");
+        values[120..124].copy_from_slice(b"wo.d");
+        values[198..202].copy_from_slice(b"word");
+        values[296..300].copy_from_slice(b"word");
+        page.extend_from_slice(&values);
+        let chunk = ColumnChunkPages::from_page_parts(vec![(
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            3,
+            vec![page],
+        )]);
+        let mut rows = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, &["word"], &mut rows).unwrap();
+
+        assert_eq!(rows, [0, 2]);
+    }
+
+    #[test]
+    fn words_one_after_another_are_found_in_values_of_many_bytes() {
+        // Three values of a hundred bytes each.
+        let mut page = vec![8, 2, 3, 200, 1, 0, 0, 0];
+        let mut values = vec![b'.'; 300];
+        values[10..40].copy_from_slice(b"word.word.word.word.wo.d.later");
+        values[150..154].copy_from_slice(b"word");
+        values[197..207].copy_from_slice(b"laterlater");
+        values[210..214].copy_from_slice(b"word");
+        values[290..300].copy_from_slice(b"word.later");
+        page.extend_from_slice(&values);
+        let chunk = ColumnChunkPages::from_page_parts(vec![(
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            3,
+            vec![page],
+        )]);
+        let mut rows = Vec::new();
+
+        ByteArrayChunk::find_rows_holding(&chunk, &["word", "later"], &mut rows).unwrap();
+
+        assert_eq!(rows, [0, 2]);
     }
 
     #[test]
@@ -865,8 +1170,8 @@ mod tests {
         let mut rows_with_bbb = Vec::new();
         let mut rows_with_bc = Vec::new();
 
-        ByteArrayChunk::find_rows_holding(&chunk, b"bbb", &mut rows_with_bbb).unwrap();
-        ByteArrayChunk::find_rows_holding(&chunk, b"bc", &mut rows_with_bc).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, &[b"bbb"], &mut rows_with_bbb).unwrap();
+        ByteArrayChunk::find_rows_holding(&chunk, &[b"bc"], &mut rows_with_bc).unwrap();
 
         assert_eq!(rows_with_bbb, [1]);
         assert_eq!(rows_with_bc, [] as [usize; 0]);
