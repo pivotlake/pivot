@@ -199,6 +199,21 @@ pub(crate) fn wrap_integers<N, W: WrapsInteger<N>>(integers: &[N]) -> &[W] {
     unsafe { slice::from_raw_parts(integers.as_ptr().cast(), integers.len()) }
 }
 
+/// The bits from `start` on, which can begin inside a byte. There have to be eight.
+#[inline(always)]
+pub(crate) fn read_eight_bits(bytes: &[u8], start: usize) -> u8 {
+    let shift = start % 8;
+    let last = (start + 7) / 8;
+    let two_bytes = [bytes[start / 8], bytes[last]];
+    (u16::from_le_bytes(two_bytes) >> shift) as u8
+}
+
+/// The integers that `counts` are.
+pub(crate) fn unwrap_integers<N, W: WrapsInteger<N>>(counts: &[W]) -> &[N] {
+    // SAFETY: a `W` is an `N` and nothing else.
+    unsafe { slice::from_raw_parts(counts.as_ptr().cast(), counts.len()) }
+}
+
 /// A type that only has a field of type `N`, and is marked as `repr(transparent)`.
 ///
 /// # Safety

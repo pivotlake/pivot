@@ -9,6 +9,7 @@ use arrow_array::{
 };
 use planner::types::Type;
 use sql_semantics::pipeline::batch::Batch;
+use sql_semantics::pipeline::column::CountedInteger;
 use sql_semantics::pipeline::column_value::{Days, Decimal, Microseconds, Nanoseconds};
 use std::sync::Arc;
 
@@ -125,6 +126,7 @@ fn reads_a_column_as_a_slice() {
     let integers = batch.read_column::<i32>(1);
 
     assert_eq!(times.as_slice()[1], Microseconds(9));
+    assert_eq!(Microseconds::as_integers(times.as_slice())[1], 9);
     assert!(times.has_nulls());
     assert_eq!(integers.as_slice(), [-5, 6]);
     assert!(!integers.has_nulls());

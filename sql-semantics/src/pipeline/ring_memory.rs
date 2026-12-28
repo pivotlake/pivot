@@ -197,6 +197,23 @@ impl<T: Copy> RingArray<T> {
         self.values.spare_mut(values.len()).copy_from_slice(values)
     }
 
+    /// Adds the first `count` of `values`. It writes all of them, which takes the same time for
+    /// every `count`, so there has to be room for all.
+    #[verifier::external_body]
+    #[inline(always)]
+    pub fn extend_from_array<const N: usize>(&mut self, values: [T; N], count: usize)
+        requires
+            count <= N,
+            old(self)@.len() + N <= old(self).capacity(),
+        ensures
+            final(self)@ == old(self)@ + values@.take(count as int),
+            final(self).capacity() == old(self).capacity(),
+    {
+        let len = self.values.len();
+        self.values.spare_mut(N).copy_from_slice(&values);
+        self.values.len = len + count;
+    }
+
     #[verifier::external_body]
     #[inline(always)]
     pub fn as_slice(&self) -> (values: &[T])
