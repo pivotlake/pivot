@@ -575,6 +575,7 @@ pub(crate) mod tests {
             Arc::new(eq_predicates),
             None,
             Arc::new(WorkerAllocator::new()),
+            false,
             dispatch::CustomStatSender::default(),
         )
     }

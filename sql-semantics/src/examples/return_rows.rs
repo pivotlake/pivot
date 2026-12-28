@@ -848,6 +848,7 @@ pub fn turn_pages_into_rows(
             eq_predicates: eq_predicates.clone(),
             outstanding_row_groups: None,
             allocator: Arc::new(WorkerAllocator::new()),
+            keep_dictionary_pages: false,
         };
         wrapped_cutters.push(AddInfoFactory { factory: range_cutter, info: Reader { worker } });
         let decoder = DecoderFactory {

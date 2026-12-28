@@ -29,7 +29,10 @@ pub use decoding::{
 };
 
 mod range_cutter;
-pub use range_cutter::{DecodeRange, RangeCutter, RangeCutterFactory};
+pub use range_cutter::{
+    DecodeRange, DictionaryPage, PageBytes, PhysicalType, RangeCutter, RangeCutterFactory,
+    StoredColumn, StoredPage,
+};
 
 mod materializer;
 pub use materializer::MaterializerFactory;

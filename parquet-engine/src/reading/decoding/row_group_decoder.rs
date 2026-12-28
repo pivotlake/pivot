@@ -114,6 +114,16 @@ impl DecodePlan {
         })
     }
 
+    /// The decoded leaf whose values are those of output column `column`, if
+    /// there is one.
+    pub fn unchanged_scalar_leaf(&self, column: usize) -> Option<usize> {
+        let decoder = &self.column_decoders[column];
+        if decoder.output_field().data_type().is_nested() {
+            return None;
+        }
+        decoder.untransformed_leaf()
+    }
+
     /// How many leaves are decoded.
     pub fn leaf_count(&self) -> usize {
         self.file_leaves.len()

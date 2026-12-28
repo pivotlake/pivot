@@ -10,6 +10,7 @@
 
 use crate::reading::decoding::DecodePlan;
 use crate::reading::decoding::leaf_decoders::SharedDictionary;
+use crate::reading::range_cutter::stored_column::DictionaryPage;
 use crate::thrift::general::Encoding;
 use crate::thrift::headers::DataPageHeader;
 use crate::types::metadata::{QueryRowGroupMetadata, RowSelection};
@@ -72,6 +73,8 @@ pub struct RangeColumn {
     /// The leaf's dictionary, built once by the cutter, when its chunk has
     /// one.
     pub dictionary: Option<SharedDictionary>,
+    /// The page the dictionary was built from, when the cutter keeps it.
+    pub dictionary_page: Option<Arc<DictionaryPage>>,
     /// The pages holding the range's rows, in page order.
     pub pages: Vec<Arc<StoredPage>>,
 }
@@ -130,7 +133,8 @@ impl DecodeRange {
     }
 
     /// Records the range as decoded, and the row group with it when this was
-    /// its last range.
+    /// its last range. Every operator that decodes ranges calls it once for
+    /// each, because the others wait for the last one.
     pub fn decoded(self) {
         if self.0.ranges_left.fetch_sub(1, Ordering::AcqRel) == 1
             && let Some(outstanding) = &self.0.outstanding_row_groups
@@ -142,6 +146,7 @@ impl DecodeRange {
 
 struct ColumnPages {
     dictionary: Option<SharedDictionary>,
+    dictionary_page: Option<Arc<DictionaryPage>>,
     /// Whether a data page of the column is dictionary encoded. Such a
     /// column's ranges are not ready until its dictionary has arrived,
     /// whatever the footer says about a dictionary page.
@@ -202,6 +207,7 @@ impl RowGroupPages {
         let columns = (0..plan.leaf_count())
             .map(|_| ColumnPages {
                 dictionary: None,
+                dictionary_page: None,
                 needs_dictionary: false,
                 pages: Vec::new(),
                 contiguous_pages: 0,
@@ -230,6 +236,11 @@ impl RowGroupPages {
     /// Keeps the built dictionary of `column`.
     pub(crate) fn insert_dictionary(&mut self, column: usize, dictionary: SharedDictionary) {
         self.columns[column].dictionary = Some(dictionary);
+    }
+
+    /// Keeps the page the dictionary of `column` was built from.
+    pub(crate) fn insert_dictionary_page(&mut self, column: usize, page: DictionaryPage) {
+        self.columns[column].dictionary_page = Some(Arc::new(page));
     }
 
     /// Keeps a data page of `column`.
@@ -306,6 +317,7 @@ impl RowGroupPages {
                 }
                 RangeColumn {
                     dictionary: column.dictionary.clone(),
+                    dictionary_page: column.dictionary_page.clone(),
                     pages,
                 }
             })
