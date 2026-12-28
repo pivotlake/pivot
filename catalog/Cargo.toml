@@ -16,6 +16,7 @@ object-storage = { workspace = true }
 # The `system` datastore assembles its relations as Arrow batches.
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 # `DatastoreTransaction::commit` and `CatalogTransaction::commit` are async: a
 # backend decides whether its commit hops to the blocking pool or finishes
